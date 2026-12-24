@@ -1,19 +1,72 @@
 //! Gateway host wiring for the agent monitoring plane: reads `monitoring.*` from the profile's
 //! effective config, builds a runtime-status health snapshot provider, and owns the bounded
-//! [`MonitoringRuntime`] lifecycle. No OpenTelemetry SDK ships with the port; a host/test injects
-//! an [`OtlpExporter`], otherwise startup is fail-open with reason `otlp_unavailable`.
+//! [`MonitoringRuntime`] lifecycle. When monitoring export is configured with an OTLP endpoint the
+//! host builds the built-in OTLP/HTTP JSON exporter (headers resolved at export time from the
+//! profile environment); tests may inject an [`OtlpExporter`] instead. Fail-open throughout.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hermes_config::document as doc;
 use hermes_runtime::monitoring::{
-    GatewayHealthSnapshot, MonitoringRuntime, OtlpExporter, build_gateway_health_snapshot,
-    get_emitter, parse_monitoring_config,
+    GatewayHealthSnapshot, MonitoringRuntime, OtlpExporter, OtlpHttpClient, OtlpHttpExporter,
+    build_gateway_health_snapshot, get_emitter, parse_monitoring_config,
 };
 use serde_json::Value;
 
 use crate::continuity::read_runtime_status;
+
+/// Blocking adapter for the built-in OTLP/HTTP exporter. `reqwest::blocking` is run on a dedicated
+/// OS thread so an export triggered from the async gateway runtime never blocks/panics on the
+/// current-thread runtime drop rules.
+struct ReqwestOtlpHttpClient {
+    timeout: Duration,
+}
+
+impl OtlpHttpClient for ReqwestOtlpHttpClient {
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &str,
+    ) -> Result<u16, String> {
+        let url = url.to_owned();
+        let headers = headers.clone();
+        let body = body.to_owned();
+        let timeout = self.timeout;
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|error| error.to_string())?;
+            let mut request = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(body);
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            let response = request.send().map_err(|error| error.to_string())?;
+            Ok(response.status().as_u16())
+        })
+        .join()
+        .map_err(|_| "OTLP HTTP worker panicked".to_owned())?
+    }
+}
+
+/// Build the built-in OTLP/HTTP exporter from the parsed monitoring config. `headers_env` names
+/// are resolved through the profile's env layers (and process env) at each export, never stored.
+pub fn live_exporter(profile_root: &Path, config: &Value) -> Option<Arc<dyn OtlpExporter>> {
+    let profile_env = hermes_config::credentials::ProfileEnv::load(profile_root);
+    let env = Arc::new(move |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok()));
+    let client = Arc::new(ReqwestOtlpHttpClient {
+        timeout: Duration::from_secs(5),
+    });
+    OtlpHttpExporter::with_env(config, client, env)
+        .map(|exporter| Arc::new(exporter) as Arc<dyn OtlpExporter>)
+}
 
 fn profile_name(profile_root: &Path) -> String {
     profile_root
@@ -67,7 +120,7 @@ pub fn snapshot_provider(
     })
 }
 
-/// Start monitoring for one profile with an injected exporter seam. Never fails startup: any
+/// Start monitoring for one profile with an optional injected exporter. Never fails startup: any
 /// config read error yields a disabled runtime.
 pub fn start_with_exporter(
     profile_root: &Path,
@@ -81,6 +134,7 @@ pub fn start_with_exporter(
             runtime: Some(MonitoringRuntime::disabled("config_unavailable")),
         };
     };
+    let exporter = exporter.or_else(|| live_exporter(profile_root, &config));
     let install_id = parse_monitoring_config(&config).install_id;
     let provider = snapshot_provider(profile_root, &install_id);
     let runtime =
@@ -90,8 +144,8 @@ pub fn start_with_exporter(
     }
 }
 
-/// Start the configured monitoring plane with the default (no OTel SDK) exporter seam. Config is
-/// disabled unless `monitoring.gateway_health_export.enabled` and `monitoring.export.otlp` are set.
+/// Start the configured monitoring plane, building the built-in OTLP/HTTP JSON exporter when
+/// `monitoring.gateway_health_export.enabled` and `monitoring.export.otlp` are configured.
 pub fn start(profile_root: &Path) -> MonitoringGuard {
     start_with_exporter(profile_root, None)
 }
@@ -141,6 +195,8 @@ mod tests {
     use serde_json::json;
     use std::sync::Mutex;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[derive(Default)]
     struct Recorder {
         metrics: Mutex<Vec<MetricSignal>>,
@@ -161,6 +217,7 @@ mod tests {
 
     #[test]
     fn disabled_profile_is_fail_open_and_enabled_profile_uses_injected_exporter() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("profiles").join("coder");
         std::fs::create_dir_all(&root).unwrap();
@@ -207,5 +264,118 @@ mod tests {
         let previous = json!({"gateway_state": "starting"});
         let current = json!({"gateway_state": "running"});
         emit_runtime_status_transition(dir.path(), &previous, &current);
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> (String, String, String) {
+        use std::io::{Read, Write};
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0, "connection closed before headers");
+            raw.extend_from_slice(&buffer[..count]);
+            if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + content_length {
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0, "connection closed before body");
+            raw.extend_from_slice(&buffer[..count]);
+        }
+        let body =
+            String::from_utf8_lossy(&raw[header_end..header_end + content_length]).into_owned();
+        let path = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("")
+            .to_owned();
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let _ = stream.flush();
+        (path, headers, body)
+    }
+
+    #[test]
+    fn configured_live_exporter_posts_metrics_and_traces_to_loopback() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profiles").join("coder");
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                sender.send(request).unwrap();
+            }
+        });
+        std::fs::write(
+            root.join(".env"),
+            "HERMES_TEST_OTLP_TOKEN=loopback-secret-token\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            format!(
+                "monitoring:\n  install_id: install-loopback\n  gateway_health_export:\n    enabled: true\n    metrics_enabled: true\n    diagnostic_events_enabled: true\n  export:\n    otlp:\n      enabled: true\n      endpoint: http://127.0.0.1:{port}/v1/traces\n      headers_env:\n        X-Test-Token: HERMES_TEST_OTLP_TOKEN\n"
+            ),
+        )
+        .unwrap();
+
+        let mut guard = start(&root);
+        let runtime = guard.runtime().unwrap();
+        assert!(runtime.enabled, "{}", runtime.reason);
+        let emitter: Arc<MonitoringEmitter> = get_emitter();
+        assert!(emitter.flush(std::time::Duration::from_secs(2)));
+
+        let first = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first OTLP request");
+        let second = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second OTLP request");
+        let mut requests = vec![first, second];
+        requests.sort_by(|left, right| left.0.cmp(&right.0));
+        let paths: Vec<&str> = requests.iter().map(|(path, _, _)| path.as_str()).collect();
+        assert_eq!(paths, vec!["/v1/metrics", "/v1/traces"]);
+        for (_, headers, body) in &requests {
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("x-test-token: loopback-secret-token"),
+                "{headers}"
+            );
+            assert!(!body.contains("loopback-secret-token"), "{body}");
+            assert!(!body.contains("install-loopback"), "{body}");
+            assert!(body.contains("hermes.gateway.monitoring"), "{body}");
+        }
+        assert!(
+            requests[0].2.contains("hermes.gateway.up"),
+            "{}",
+            requests[0].2
+        );
+        assert!(
+            requests[1].2.contains("resourceSpans") && requests[1].2.contains("gateway_health"),
+            "{}",
+            requests[1].2
+        );
+        guard.shutdown();
+        server.join().unwrap();
     }
 }

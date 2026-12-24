@@ -158,6 +158,18 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
         && record.pid != std::process::id()
         && hermes_config::gateway_pid::alive(&record)
     {
+        crate::logging::append(
+            &profile_root,
+            "gateway.log",
+            "WARNING",
+            "gateway.run",
+            "",
+            &format!(
+                "refusing to start: gateway already running (pid {})",
+                record.pid
+            ),
+        )
+        .ok();
         anyhow::bail!(
             "A gateway is already running (PID {}), so your bots are most likely online already.\n  Check with `hermes gateway status`.\n  To restart it: `hermes gateway restart`. To stop it: `hermes gateway stop`.\n  To replace it from here: `hermes gateway run --replace`.",
             record.pid
@@ -165,8 +177,39 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
     }
     // The pid file (with its start-time fingerprint) is what `gateway status/stop` verify.
     let _ = hermes_config::gateway_pid::write(&profile_root, std::process::id());
+    let _ = crate::logging::append(
+        &profile_root,
+        "gateway.log",
+        "INFO",
+        "gateway.run",
+        "",
+        &format!("gateway starting (pid {})", std::process::id()),
+    );
     let pid_root = profile_root.clone();
+    let log_root = profile_root.clone();
     let result = run_serving(profile_name, profile_root).await;
+    match &result {
+        Ok(()) => {
+            let _ = crate::logging::append(
+                &log_root,
+                "gateway.log",
+                "INFO",
+                "gateway.run",
+                "",
+                "gateway stopped",
+            );
+        }
+        Err(error) => {
+            let _ = crate::logging::append(
+                &log_root,
+                "gateway.log",
+                "ERROR",
+                "gateway.run",
+                "",
+                &format!("gateway exited with error: {error:#}"),
+            );
+        }
+    }
     // Remove only our own record: a replacement gateway may already have written its own.
     if hermes_config::gateway_pid::read(&pid_root)
         .is_some_and(|record| record.pid == std::process::id())
@@ -179,13 +222,40 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
 async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
     let env: SharedEnv = Arc::new(hermes_config::credentials::get);
     let settings = GatewaySettings::load(&profile_root, &*env)?;
-    // Monitoring is opt-in config and fail-open: without an injected OTel exporter this stays
-    // dormant (`otlp_unavailable` when enabled, `disabled` otherwise).
-    let _monitoring = crate::monitoring::start(&profile_root);
+    // Monitoring is opt-in config and fail-open: when configured with an OTLP endpoint the host
+    // builds the built-in HTTP exporter; an injected exporter still wins for tests.
+    let monitoring = crate::monitoring::start(&profile_root);
+    if let Some(runtime) = monitoring.runtime() {
+        let _ = crate::logging::append(
+            &profile_root,
+            "gateway.log",
+            "INFO",
+            "gateway.monitoring",
+            "",
+            &format!(
+                "monitoring runtime: {} (reason: {}, metrics: {})",
+                if runtime.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                runtime.reason,
+                runtime.metrics_enabled
+            ),
+        );
+    }
     let registry = PlatformRegistry::with_builtin();
     let platforms =
         messaging_platforms_for_profile(&registry, &settings, &*env, Some(&profile_root));
     if platforms.is_empty() {
+        let _ = crate::logging::append(
+            &profile_root,
+            "gateway.log",
+            "INFO",
+            "gateway.run",
+            "",
+            "no messaging platforms configured; serving the API server only",
+        );
         return api_server::run(profile_name, profile_root).await;
     }
 
@@ -240,6 +310,14 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         .iter()
         .map(ToString::to_string)
         .collect();
+    let _ = crate::logging::append(
+        &profile_root,
+        "gateway.log",
+        "INFO",
+        "gateway.run",
+        "",
+        &format!("serving platforms: {}", names.join(", ")),
+    );
     let served = Arc::clone(&router).run(shutdown.clone());
     let result = match api {
         Some(mut api) => {
@@ -257,6 +335,28 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         }
         None => served.await,
     };
+    match &result {
+        Ok(()) => {
+            let _ = crate::logging::append(
+                &profile_root,
+                "gateway.log",
+                "INFO",
+                "gateway.run",
+                "",
+                &format!("stopped serving {}", names.join(", ")),
+            );
+        }
+        Err(error) => {
+            let _ = crate::logging::append(
+                &profile_root,
+                "gateway.log",
+                "ERROR",
+                "gateway.run",
+                "",
+                &format!("gateway serving failed: {error:#}"),
+            );
+        }
+    }
     eprintln!("[gateway] stopped serving {}", names.join(", "));
     result
 }

@@ -808,6 +808,7 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
     } else {
         findings.info("gateway not running (start with `hermes gateway start`)");
     }
+    check_service_supervision(root, fix, &mut findings);
 
     println!();
     println!("◆ External Tools");
@@ -1060,6 +1061,71 @@ fn auth_store(root: &Path) -> Option<serde_json::Value> {
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+}
+
+/// Upstream `_check_gateway_supervision` s6/Windows halves: s6 static services + per-profile slots
+/// live under a dedicated section; Windows reports duplicate Scheduled Task / Startup entries and
+/// `--fix` removes the redundant Startup folder launcher when the task is registered. Other hosts
+/// print nothing (preserving existing output).
+fn check_service_supervision(root: &Path, fix: bool, findings: &mut Findings) {
+    let os = crate::gateway_service::paths::TargetOs::detect();
+    let backend = if os == crate::gateway_service::paths::TargetOs::Windows {
+        crate::gateway_service::paths::ServiceBackend::Windows
+    } else if crate::gateway_service::supervision::s6_running_default() {
+        crate::gateway_service::paths::ServiceBackend::S6
+    } else {
+        return;
+    };
+    let state_root = crate::gateway_service::paths::state_root_for_profile(root);
+    let profile = crate::gateway_service::paths::profile_name_for_root(root);
+    let context = crate::gateway_service::paths::ServiceContext::from_environment(
+        &state_root,
+        root,
+        profile.as_deref(),
+        Some(backend),
+        false,
+        None,
+    );
+    let runner = crate::gateway_service::cli::real_runner();
+    let Some(report) = crate::gateway_service::supervision::doctor_report(&context, &runner) else {
+        return;
+    };
+    println!();
+    match report.manager.as_str() {
+        "s6" => println!("◆ s6 Supervision"),
+        "windows" => println!("◆ Windows Gateway Autostart"),
+        other => println!("◆ Service Supervision ({other})"),
+    }
+    if fix && report.manager == "windows" && !report.issues.is_empty() {
+        let paths =
+            crate::gateway_service::supervision::WindowsSupervisionPaths::from_context(&context);
+        match crate::gateway_service::supervision::fix_windows_autostart(&runner, &paths) {
+            Ok(removed) if !removed.is_empty() => {
+                for path in removed {
+                    findings.repaired(&format!("Removed redundant gateway login item: {path}"));
+                }
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => findings.warn(&format!(
+                "Could not reconcile Windows gateway autostart: {error}"
+            )),
+        }
+    }
+    for check in &report.checks {
+        match check.level {
+            crate::gateway_service::supervision::CheckLevel::Ok => {
+                findings.ok(&format!("{}: {}", check.name, check.detail));
+            }
+            crate::gateway_service::supervision::CheckLevel::Info => {
+                findings.info(&format!("{}: {}", check.name, check.detail));
+            }
+            crate::gateway_service::supervision::CheckLevel::Warn => {
+                findings.warn(&format!("{}: {}", check.name, check.detail));
+            }
+        }
+    }
+    findings.issues.extend(report.issues);
 }
 
 /// Upstream `_check_gateway_service_linger`: warn when a systemd user gateway service would stop
