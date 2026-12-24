@@ -76,6 +76,7 @@ struct Call {
 }
 
 type Calls = Arc<Mutex<Vec<Call>>>;
+type SequencedReply = (u16, String, &'static str);
 
 async fn serve(reply: fn(&Call) -> (u16, String, &'static str)) -> (String, Calls) {
     #[derive(Clone)]
@@ -118,11 +119,11 @@ async fn serve(reply: fn(&Call) -> (u16, String, &'static str)) -> (String, Call
     (format!("http://{address}"), calls)
 }
 
-async fn serve_sequence(replies: Vec<(u16, String, &'static str)>) -> (String, Calls) {
+async fn serve_sequence(replies: Vec<SequencedReply>) -> (String, Calls) {
     #[derive(Clone)]
     struct Shared {
         calls: Calls,
-        replies: Arc<Mutex<VecDeque<(u16, String, &'static str)>>>,
+        replies: Arc<Mutex<VecDeque<SequencedReply>>>,
     }
     async fn handle(
         State(shared): State<Shared>,
@@ -980,10 +981,12 @@ fn arg_value(command: &str, prefix: &str) -> Option<String> {
         .map(|value| value.trim_matches('\'').to_owned())
 }
 
+type CommandHandler = Arc<dyn Fn(&str) -> Result<CommandOutput, CommandError> + Send + Sync>;
+
 #[derive(Clone)]
 struct FakeRunner {
     commands: Arc<Mutex<Vec<String>>>,
-    handler: Arc<dyn Fn(&str) -> Result<CommandOutput, CommandError> + Send + Sync>,
+    handler: CommandHandler,
 }
 
 impl FakeRunner {

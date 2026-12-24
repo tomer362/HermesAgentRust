@@ -667,7 +667,7 @@ pub fn managed_fal_http_error(
     let mut message = format!(
         "Nous Subscription gateway rejected {what} '{name}' (HTTP {status}). This model may not yet be enabled on the Nous Portal's FAL proxy. Either:\n  • Set FAL_KEY in your environment to use FAL.ai directly, or\n  • {surface}"
     );
-    if matches!(status, 401 | 402 | 403) {
+    if matches!(status, 401..=403) {
         message.push_str(
             "\n\nNous Tool Gateway is unavailable. Run `hermes model` to refresh your Nous Portal login and billing status.",
         );

@@ -455,7 +455,7 @@ impl ImageGenerate {
                 controls.insert(name.to_owned(), value.clone());
             }
         }
-        let controls_value = (!controls.is_empty()).then(|| Value::Object(controls));
+        let controls_value = (!controls.is_empty()).then_some(Value::Object(controls));
         let declared =
             media_providers::declared_controls(provider.as_ref(), controls_value.as_ref());
         let request = ImageGenRequest {

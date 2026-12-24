@@ -77,27 +77,22 @@ fn mp4_boxes(data: &[u8]) -> Vec<Mp4Box<'_>> {
             data[offset + 6],
             data[offset + 7],
         ];
-        let header_len;
-        let box_size;
-        if size32 == 1 {
+        let (header_len, box_size) = if size32 == 1 {
             let Some(size64) = read_u64(data, offset + 8) else {
                 break;
             };
             if size64 < 16 || size64 > usize::MAX as u64 {
                 break;
             }
-            header_len = 16usize;
-            box_size = size64 as usize;
+            (16usize, size64 as usize)
         } else if size32 == 0 {
-            header_len = 8;
-            box_size = limit - offset;
+            (8, limit - offset)
         } else {
             if size32 < 8 {
                 break;
             }
-            header_len = 8;
-            box_size = size32;
-        }
+            (8, size32)
+        };
         if box_size < header_len || offset + box_size > limit {
             break;
         }
@@ -254,7 +249,7 @@ fn parse_ebml_slice(
             0x1853_8067 | 0x1549_A966 | 0x1654_AE6B | 0xAE | 0xE0 => {
                 parse_ebml_slice(payload, metadata, duration_scale, depth + 1);
             }
-            0x2AD7_B1 => {
+            0x002A_D7B1 => {
                 let value = read_ebml_uint(payload);
                 if value > 0 {
                     *duration_scale = value;

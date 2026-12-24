@@ -243,16 +243,14 @@ impl VisionAnalyze {
         }
         let mut scale_info: Option<ScaleInfo> = None;
         let mut data = media::data_url(&bytes, &mime);
-        if data.len() > MAX_BASE64_BYTES {
-            match image_codec::resize_for_vision(&bytes, &mime, MAX_BASE64_BYTES, None) {
-                Ok((resized, resized_mime, scale)) => {
-                    bytes = resized;
-                    mime = resized_mime;
-                    scale_info = scale;
-                    data = media::data_url(&bytes, &mime);
-                }
-                Err(_) => {}
-            }
+        if data.len() > MAX_BASE64_BYTES
+            && let Ok((resized, resized_mime, scale)) =
+                image_codec::resize_for_vision(&bytes, &mime, MAX_BASE64_BYTES, None)
+        {
+            bytes = resized;
+            mime = resized_mime;
+            scale_info = scale;
+            data = media::data_url(&bytes, &mime);
         }
         if data.len() > MAX_BASE64_BYTES {
             let error = format!(
@@ -274,7 +272,7 @@ impl VisionAnalyze {
             parts: vec![part],
             video_url_part: false,
         };
-        let mut result = match self
+        let mut result = self
             .call_vision(
                 &provider,
                 &base_url,
@@ -284,11 +282,7 @@ impl VisionAnalyze {
                 config.vision.timeout_secs,
                 false,
             )
-            .await
-        {
-            Ok(text) => Ok(text),
-            Err(error) => Err(error),
-        };
+            .await;
         if let Err(error) = &result
             && is_image_size_error(error)
             && data.len() > RESIZE_TARGET_BYTES

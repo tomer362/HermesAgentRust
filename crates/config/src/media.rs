@@ -1217,7 +1217,7 @@ stt:
         assert_eq!(piper.max_text_length, Some(777));
         assert!(piper.voice_compatible);
         assert_eq!(piper.env_passthrough, vec!["MY_KEY"]);
-        assert!(config.tts.providers.get("openai").is_none());
+        assert!(!config.tts.providers.contains_key("openai"));
         assert!(config.tts.providers.get("legacy-cli").unwrap().is_command());
         assert_eq!(config.tts.max_text_length("piper-cli"), 777);
         assert_eq!(config.tts.max_text_length("legacy-cli"), 5000);

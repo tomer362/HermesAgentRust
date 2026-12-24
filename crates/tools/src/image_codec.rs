@@ -93,7 +93,11 @@ impl RgbaImage {
     }
 
     pub fn has_alpha(&self) -> bool {
-        self.pixels.chunks_exact(4).any(|pixel| pixel[3] != 255)
+        self.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 255)
     }
 
     /// Crop to `[x1, y1, x2, y2]`, clamping to image bounds. Zero-area regions return the
@@ -247,10 +251,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
                 saw_ihdr = true;
             }
             b"PLTE" => {
-                palette = data
-                    .chunks_exact(3)
-                    .map(|entry| [entry[0], entry[1], entry[2]])
-                    .collect();
+                palette = data.as_chunks::<3>().0.to_vec();
             }
             b"tRNS" => transparency = data.to_vec(),
             b"IDAT" => idat.extend_from_slice(data),
@@ -382,7 +383,7 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<RgbaImage, String> {
         return Err("BMP dimensions exceed the supported range".to_owned());
     }
     let bytes_per_pixel = (bpp / 8) as usize;
-    let row_stride = ((width as usize * bpp as usize + 31) / 32) * 4;
+    let row_stride = (width as usize * bpp as usize).div_ceil(32) * 4;
     let needed = pixel_offset
         .checked_add(row_stride.saturating_mul(height as usize))
         .ok_or_else(|| "BMP dimensions overflow".to_owned())?;

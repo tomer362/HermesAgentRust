@@ -551,12 +551,10 @@ impl TextToSpeech {
                 .await
                 .map_err(|error| format!("Provider '{}' error: {error}", plugin.name()))?;
             let returned_path = PathBuf::from(returned.trim());
-            if !returned.trim().is_empty() && returned_path != target {
-                if returned_path.is_file() {
-                    let bytes = std::fs::read(&returned_path)
-                        .map_err(|error| format!("read plugin TTS output: {error}"))?;
-                    write_atomic(target, &bytes)?;
-                }
+            if !returned.trim().is_empty() && returned_path != target && returned_path.is_file() {
+                let bytes = std::fs::read(&returned_path)
+                    .map_err(|error| format!("read plugin TTS output: {error}"))?;
+                write_atomic(target, &bytes)?;
             }
             let size = std::fs::metadata(target)
                 .map(|metadata| metadata.len())
@@ -1864,7 +1862,6 @@ impl TranscribeAudio {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     async fn openai_compatible(
         &self,
