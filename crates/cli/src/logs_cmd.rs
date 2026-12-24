@@ -207,7 +207,9 @@ pub(crate) fn append(
     } else {
         format!(" [{session}]")
     };
-    let message = hermes_tools::redact::file_line(message);
+    let message = hermes_tools::redact::redact_log_urls(
+        &hermes_tools::redact::redact_sensitive_text(message, true),
+    );
     let line = format!("{timestamp} {level}{tag} {component}: {message}\n");
     let (max_bytes, backups) = rotation_limits(root);
     let current = fs::metadata(&path)

@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 // Contiguous token shapes from the pinned agent/redact.py prefix table.
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"sk-[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-]){9,}|",
         r"ctx7sk-[A-Za-z0-9_-]{10,}|",
@@ -104,7 +104,42 @@ pub(crate) fn nonreusable(token: &str) -> String {
     }
 }
 
+/// Cheap pre-screen derived from the prefix table: every built-in prefix match contains one
+/// of these literal labels. Keeps the control-split scan off secret-free text.
+pub(crate) fn has_known_prefix_substring(text: &str) -> bool {
+    LABELS.iter().any(|label| text.contains(label))
+}
+
+/// Upstream `_is_glued_identifier`: a token glued to an identifier by `-`/`_` whose body is
+/// not opaque (ordinary project and config names survive).
+pub(crate) fn is_glued_identifier(token: &str, previous: Option<char>) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    if !matches!(previous, '-' | '_') {
+        return false;
+    }
+    !(token.starts_with("GOCSPX-")
+        || token.starts_with("ya29.")
+        || token.starts_with("1//0")
+        || opaque(token))
+}
+
 pub fn mask(line: &str) -> Cow<'_, str> {
+    if has_known_prefix_substring(line)
+        && let Some(redacted) = super::control_split::mask_control_split_tokens(line)
+    {
+        let owned = redacted.into_owned();
+        let contiguous = mask_contiguous(&owned);
+        return match contiguous {
+            Cow::Owned(value) => Cow::Owned(value),
+            Cow::Borrowed(_) => Cow::Owned(owned),
+        };
+    }
+    mask_contiguous(line)
+}
+
+fn mask_contiguous(line: &str) -> Cow<'_, str> {
     let bytes = line.as_bytes();
     let mut output = None::<String>;
     let mut written = 0;

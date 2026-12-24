@@ -1121,7 +1121,7 @@ fn strip_ansi(text: &str) -> String {
 }
 
 fn redact_derived_text(text: &str) -> String {
-    crate::redact::redact_sensitive_text(text, true)
+    crate::redact::redact_derived_text(text)
 }
 
 fn redact_derived_value(value: &Value) -> Value {

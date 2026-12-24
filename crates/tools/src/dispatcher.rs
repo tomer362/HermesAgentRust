@@ -1643,7 +1643,14 @@ impl ToolDispatcher for Tools {
             Tool::ReadFile(_) => read_file::path(&call.arguments).map(|_| ()),
             Tool::SearchFiles(_) => search_files::path(&call.arguments).map(|_| ()),
             Tool::LspDiagnostics { .. } => lsp_diagnostics::path(&call.arguments).map(|_| ()),
-            Tool::WriteFile { workspace, .. } => {
+            Tool::WriteFile {
+                workspace, profile, ..
+            } => {
+                if let Some(raw) = call.arguments.get("path").and_then(Value::as_str)
+                    && let Some(refusal) = write_file::protected_instruction_refusal(profile, raw)
+                {
+                    return Ok(ToolPreparation::Blocked(refusal));
+                }
                 return Ok(
                     match write_file::preflight_with_workspace(workspace, &call.arguments) {
                         Ok(_) => ToolPreparation::Ready(ToolEffect::External),
@@ -1662,7 +1669,36 @@ impl ToolDispatcher for Tools {
             }
             // Read-only over the profile store: no approval, and a replay repeats the read.
             Tool::SessionSearch(_) => Ok(()),
-            Tool::Patch { workspace, .. } => {
+            Tool::Patch {
+                workspace, profile, ..
+            } => {
+                let paths: Vec<String> = if let Some(raw) =
+                    call.arguments.get("path").and_then(Value::as_str)
+                {
+                    vec![raw.to_owned()]
+                } else if let Some(patch_text) = call.arguments.get("patch").and_then(Value::as_str)
+                {
+                    patch_text
+                        .lines()
+                        .filter_map(|line| {
+                            line.strip_prefix("*** Update File: ")
+                                .or_else(|| line.strip_prefix("*** Add File: "))
+                                .or_else(|| line.strip_prefix("*** Delete File: "))
+                                .or_else(|| line.strip_prefix("*** Move to: "))
+                                .map(str::trim)
+                                .filter(|path| !path.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for raw in paths {
+                    if let Some(refusal) = write_file::protected_instruction_refusal(profile, &raw)
+                    {
+                        return Ok(ToolPreparation::Blocked(refusal));
+                    }
+                }
                 return Ok(match patch::preflight(workspace, &call.arguments) {
                     Ok(_) => ToolPreparation::Ready(ToolEffect::External),
                     Err(error) => ToolPreparation::Blocked(error.to_string()),

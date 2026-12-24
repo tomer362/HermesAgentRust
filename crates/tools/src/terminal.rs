@@ -1382,16 +1382,13 @@ fn exit_meaning(command: &str, code: i64) -> Option<String> {
     Some(note.to_owned())
 }
 
-fn redact_lines(text: &str) -> String {
-    text.split('\n')
-        .map(|line| crate::redact::file_line(line).into_owned())
-        .collect::<Vec<_>>()
-        .join("\n")
+fn redact_lines(text: &str, command: Option<&str>) -> String {
+    crate::redact::redact_terminal_output(text, command, false)
 }
 
-fn sanitize_spill(path: &Path) -> Result<(), ()> {
+fn sanitize_spill(path: &Path, command: Option<&str>) -> Result<(), ()> {
     let raw = fs::read_to_string(path).map_err(|_| ())?;
-    let sanitized = redact_lines(&strip_ansi(&raw));
+    let sanitized = redact_lines(&strip_ansi(&raw), command);
     let parent = path.parent().ok_or(())?;
     let temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| ())?;
     fs::write(temporary.path(), sanitized.as_bytes()).map_err(|_| ())?;
@@ -1414,7 +1411,7 @@ fn finalize(
 ) -> String {
     let output = truncate(&outcome.output, 50_000, outcome.dropped_chars);
     let output = strip_ansi(&output);
-    let output = redact_lines(&output);
+    let output = redact_lines(&output, Some(command));
     let output = output.trim().to_owned();
     let exit_note = exit_meaning(command, outcome.exit_code);
     let failure_hint = if outcome.exit_code == 0 {
@@ -1442,7 +1439,7 @@ fn finalize(
                 .map(|text| text.chars().count())
                 .unwrap_or(0)
         };
-        if sanitize_spill(&path).is_ok() {
+        if sanitize_spill(&path, Some(command)).is_ok() {
             let note = format!(
                 "Output exceeded the capture window (head+tail shown). Full output ({} chars) saved to {} — search it with search_files or page it with read_file instead of re-running the command.",
                 thousands(total_chars),
