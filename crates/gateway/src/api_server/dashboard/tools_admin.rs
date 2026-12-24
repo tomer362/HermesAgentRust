@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use super::super::GatewayState;
 use super::{json_error, read_config, state_write_lock};
 use hermes_config::document;
+use hermes_config::toolsets::toolset_allowed_for_platform;
 use hermes_tools::registry::{TOOLSETS, Toolset};
+use hermes_tools::toolset_scope::DisabledToolsets;
 
 const DEFAULT_TOOLSETS: [&str; 6] = [
     "todo",
@@ -36,7 +38,7 @@ fn valid_platform(platform: &str) -> bool {
 }
 
 fn default_toolsets(platform: &str) -> Vec<String> {
-    match platform {
+    let names: Vec<String> = match platform {
         "cli" | "api_server" => DEFAULT_TOOLSETS
             .iter()
             .map(|name| (*name).to_owned())
@@ -45,19 +47,15 @@ fn default_toolsets(platform: &str) -> Vec<String> {
             .iter()
             .map(|toolset| toolset.name().to_owned())
             .collect(),
-    }
-}
-
-fn is_platform_meta(platform: &str, name: &str) -> bool {
-    matches!(name, "hermes" | "hermes-cli")
-        || name == format!("hermes-{}", platform.replace('_', "-"))
+    };
+    hermes_config::toolsets::filter_allowed_toolsets(names, platform)
 }
 
 fn expand_toolsets(platform: &str, current: &[String]) -> Vec<String> {
     let mut expanded: Vec<String> = Vec::new();
     let mut meta_seen = false;
     for name in current {
-        if is_platform_meta(platform, name) {
+        if hermes_config::toolsets::is_platform_meta_toolset(platform, name) {
             meta_seen = true;
             continue;
         }
@@ -68,7 +66,9 @@ fn expand_toolsets(platform: &str, current: &[String]) -> Vec<String> {
     if meta_seen {
         for toolset in TOOLSETS {
             let name = toolset.name().to_owned();
-            if !expanded.iter().any(|entry| entry == &name) {
+            if toolset_allowed_for_platform(&name, platform)
+                && !expanded.iter().any(|entry| entry == &name)
+            {
                 expanded.push(name);
             }
         }
@@ -92,9 +92,6 @@ pub(super) async fn toggle_toolset(
             "Request body must include a boolean 'enabled' field",
         );
     };
-    if Toolset::from_name(&name).is_none() {
-        return json_error(StatusCode::BAD_REQUEST, format!("Unknown toolset: {name}"));
-    }
     let platform = payload
         .get("platform")
         .and_then(Value::as_str)
@@ -113,41 +110,100 @@ pub(super) async fn toggle_toolset(
             format!("Invalid platform name: {platform:?}"),
         );
     }
+    if let Some(allowed) = hermes_config::toolsets::toolset_platform_restrictions(&name)
+        && !toolset_allowed_for_platform(&name, &platform)
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Toolset '{name}' is not available on platform '{platform}' (only: {})",
+                allowed.join(", ")
+            ),
+        );
+    }
+    if Toolset::from_name(&name).is_none() {
+        return json_error(StatusCode::BAD_REQUEST, format!("Unknown toolset: {name}"));
+    }
     let root = state.profile_root.clone();
     let toolset = name.clone();
     let platform_for_write = platform.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
-        let _guard = state_write_lock();
-        let raw = read_config(&root)
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
-        let current = hermes_config::toolsets::platform_toolsets(&raw, &platform_for_write)
-            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?
-            .unwrap_or_else(|| default_toolsets(&platform_for_write));
-        let mut toolsets = expand_toolsets(&platform_for_write, &current);
-        toolsets.retain(|entry| entry != &toolset);
-        if enabled {
-            toolsets.push(toolset.clone());
-        }
-        let value = Value::Array(toolsets.into_iter().map(Value::String).collect());
-        let updated = document::set_text(
-            &raw,
-            &format!("platform_toolsets.{platform_for_write}"),
-            &value,
-            false,
-        )
-        .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
-        hermes_tools::profile_store::write_config(&root, &updated)
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
-        Ok(())
-    })
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<Option<&'static str>, (StatusCode, String)> {
+            let _guard = state_write_lock();
+            let raw = read_config(&root)
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+            let current = hermes_config::toolsets::platform_toolsets(&raw, &platform_for_write)
+                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?
+                .unwrap_or_else(|| default_toolsets(&platform_for_write));
+            let mut toolsets = expand_toolsets(&platform_for_write, &current);
+            let was_enabled = toolsets.iter().any(|entry| entry == &toolset);
+            toolsets.retain(|entry| entry != &toolset);
+            if enabled {
+                toolsets.push(toolset.clone());
+            }
+            toolsets =
+                hermes_config::toolsets::filter_allowed_toolsets(toolsets, &platform_for_write);
+            let value = Value::Array(toolsets.into_iter().map(Value::String).collect());
+            let mut updated = document::set_text(
+                &raw,
+                &format!("platform_toolsets.{platform_for_write}"),
+                &value,
+                false,
+            )
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+            if enabled && !was_enabled {
+                let disabled = DisabledToolsets::load(&updated);
+                let remaining = disabled.remaining_after_enable(std::slice::from_ref(&toolset));
+                if remaining != disabled.entries() {
+                    let value = Value::Array(remaining.into_iter().map(Value::String).collect());
+                    updated =
+                        document::set_text(&updated, "agent.disabled_toolsets", &value, false)
+                            .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+                }
+            }
+            let mut known: Vec<String> = TOOLSETS
+                .iter()
+                .map(|toolset| toolset.name().to_owned())
+                .collect();
+            known.sort();
+            updated = document::set_text(
+                &updated,
+                &format!("known_builtin_toolsets.{platform_for_write}"),
+                &Value::Array(known.into_iter().map(Value::String).collect()),
+                false,
+            )
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+            hermes_tools::profile_store::write_config(&root, &updated)
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+
+            // Install-on-enable: run the same check/hint hook `hermes tools` runs for a provider
+            // whose registered install predicate is unsatisfied (today: cua_driver).
+            let mut started = None;
+            if enabled
+                && let Some(key) = hermes_tools::post_setup::pending_install_key(&root, &toolset)
+            {
+                let lookup = |name: &str| std::env::var(name).ok();
+                let mut sink = Vec::new();
+                let mut ctx = hermes_tools::post_setup::PostSetupContext {
+                    profile: &root,
+                    env: &lookup,
+                    out: &mut sink,
+                };
+                if hermes_tools::post_setup::run_post_setup(&mut ctx, key).is_ok() {
+                    started = Some(key);
+                }
+            }
+            Ok(started)
+        },
+    )
     .await;
     match result {
-        Ok(Ok(())) => Json(json!({
+        Ok(Ok(post_setup_started)) => Json(json!({
             "ok": true,
             "name": name,
             "platform": platform,
             "enabled": enabled,
-            "post_setup_started": Value::Null,
+            "post_setup_started": post_setup_started,
         }))
         .into_response(),
         Ok(Err((status, detail))) => json_error(status, detail),

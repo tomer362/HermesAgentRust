@@ -104,6 +104,8 @@ tests.
   doctor/grant, AX tree capture/downscaling/image persistence, screenshot dedup across
   sessions, Bot Desktop lease/autostart integration, plugin backend registry, or platform
   display checks. The default backend fails closed; tests/hosts inject a backend.
-- **Config/CLI surfaces**: `hermes tools` interactive pickers, `hermes computer-use` and
-  `hermes browser connect` subcommands, `browser.*` migration/doctor live probe and config
-  setter validation beyond the existing schema remain upstream-only.
+- **Config/CLI surfaces**: `hermes tools` now has a numbered interactive picker for the
+  port-supported providers (see `docs/parity/TOOLS_CONFIG_UI_PARITY.md`); `hermes computer-use`
+  and `hermes browser connect` subcommands, browser package downloads, `browser.*`
+  migration/doctor live probe and config setter validation beyond the existing schema remain
+  upstream-only.

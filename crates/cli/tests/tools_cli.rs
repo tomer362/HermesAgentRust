@@ -1,19 +1,38 @@
 #![forbid(unsafe_code)]
 
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
 
-fn cli(state: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_hermes"))
+fn cli_with_input(state: &Path, arguments: &[&str], input: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
         .arg("--state-dir")
         .arg(state)
         .arg("--profile")
         .arg("coder")
         .args(arguments)
-        .output()
-        .unwrap()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+    } else {
+        drop(child.stdin.take());
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn cli(state: &Path, arguments: &[&str]) -> Output {
+    cli_with_input(state, arguments, None)
 }
 
 fn stdout(output: &Output) -> String {
@@ -108,35 +127,175 @@ fn explicit_platform_lists_are_respected() {
 }
 
 #[test]
-fn unknown_toolsets_and_post_setup_are_refused() {
+fn platform_restrictions_and_disabled_toolsets_gate_list_and_enable() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");
-    seed(&state);
-    let unknown = cli(
-        &state,
-        &["tools", "enable", "definitely-unknown", "--platform", "cli"],
+    let profile = seed(&state);
+    let mut text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    text.push_str(
+        "platform_toolsets:\n  telegram: [discord, todo]\n  cli: [todo, memory]\nagent:\n  disabled_toolsets: [memory]\n",
     );
-    assert!(!unknown.status.success());
-    assert!(stderr(&unknown).contains("Unknown toolset 'definitely-unknown'"));
-    let post = cli(&state, &["tools", "post-setup", "chromium"]);
-    assert!(!post.status.success());
-    assert!(stderr(&post).contains("not ported yet"));
+    std::fs::write(profile.join("config.yaml"), text).unwrap();
+
+    // Restricted `discord` is dropped on telegram; disabled `memory` is not enabled on cli.
+    let summary = cli(&state, &["tools", "--summary"]);
+    assert!(summary.status.success(), "{}", stderr(&summary));
+    let summary_text = stdout(&summary);
+    assert!(summary_text.contains("telegram     todo"), "{summary_text}");
+    let cli_line = summary_text
+        .lines()
+        .find(|line| line.trim_start().starts_with("cli "))
+        .unwrap();
+    assert!(!cli_line.contains("memory"), "{summary_text}");
+    assert!(cli_line.contains("todo"), "{summary_text}");
+    let list = cli(&state, &["tools", "list", "--platform", "cli"]);
+    assert!(stdout(&list).contains("\u{2717} disabled  memory"));
+    assert!(stdout(&list).contains("\u{2713} enabled  todo"));
+
+    // Enabling a globally suppressed toolset clears its suppression entry.
+    let enable = cli(&state, &["tools", "enable", "memory", "--platform", "cli"]);
+    assert!(enable.status.success(), "{}", stderr(&enable));
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(
+        !config.contains("disabled_toolsets:\n    - memory")
+            && !config.contains("disabled_toolsets: [memory]"),
+        "{config}"
+    );
+    let list = cli(&state, &["tools", "list", "--platform", "cli"]);
+    assert!(stdout(&list).contains("\u{2713} enabled  memory"));
+
+    // Enable validate rejects a restricted toolset on another platform.
+    let restricted = cli(&state, &["tools", "enable", "discord", "--platform", "cli"]);
+    assert!(!restricted.status.success());
+    assert!(
+        stderr(&restricted).contains("not available on platform 'cli' (only: discord)"),
+        "{}",
+        stderr(&restricted)
+    );
 }
 
 #[test]
-fn summary_and_bare_command_report_enabled_toolsets() {
+fn post_setup_hooks_run_validated_keys_and_refuse_unknown_ones() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");
     seed(&state);
-    let bare = cli(&state, &["tools"]);
-    assert!(bare.status.success(), "{}", stderr(&bare));
-    let text = stdout(&bare);
-    assert!(text.contains("Hermes Tool Configuration"));
-    assert!(text.contains("cli"));
-    assert!(text.contains("api_server"));
-    assert!(text.contains("not ported yet"));
+
+    let ddgs = cli(&state, &["tools", "post-setup", "ddgs"]);
+    assert!(ddgs.status.success(), "{}", stderr(&ddgs));
+    let text = stdout(&ddgs);
+    assert!(text.contains("Running post-setup hook: ddgs"), "{text}");
+    assert!(text.contains("built in"), "{text}");
+    assert!(text.contains("Post-setup 'ddgs' complete"), "{text}");
+
+    let chromium = cli(&state, &["tools", "post-setup", "chromium"]);
+    assert!(chromium.status.success(), "{}", stderr(&chromium));
+    let text = stdout(&chromium);
+    assert!(
+        text.contains("Chromium ready") || text.contains("Chromium is not installed"),
+        "{text}"
+    );
+
+    let local_gap = cli(&state, &["tools", "post-setup", "kittentts"]);
+    assert!(local_gap.status.success(), "{}", stderr(&local_gap));
+    assert!(
+        stdout(&local_gap).contains("not available in this port"),
+        "{}",
+        stdout(&local_gap)
+    );
+
+    let unknown = cli(&state, &["tools", "post-setup", "bogus"]);
+    assert!(!unknown.status.success());
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        stderr(&unknown).contains("Unknown post-setup key: 'bogus'"),
+        "{}",
+        stderr(&unknown)
+    );
+}
+
+#[test]
+fn summary_and_bare_command_report_or_open_configuration() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
 
     let summary = cli(&state, &["tools", "--summary"]);
     assert!(summary.status.success());
+    assert!(stdout(&summary).contains("Hermes Tool Configuration"));
     assert!(stdout(&summary).contains("cli"));
+    assert!(stdout(&summary).contains("api_server"));
+
+    // Bare `hermes tools` opens the numbered UI; EOF is a clean no-op.
+    let bare = cli_with_input(&state, &["tools"], Some(""));
+    assert!(bare.status.success(), "{}", stderr(&bare));
+    let text = stdout(&bare);
+    assert!(text.contains("Hermes Tool Configuration"), "{text}");
+    assert!(text.contains("Configure CLI"), "{text}");
+    assert!(text.contains("Done"), "{text}");
+    assert!(!text.contains("not ported yet"), "{text}");
+}
+
+#[test]
+fn interactive_stdio_toggle_save_and_back_preserve_comments() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let config_path = profile.join("config.yaml");
+    let before = std::fs::read_to_string(&config_path).unwrap();
+
+    // Menu 1 = Configure CLI; 3 = file; b = back without saving; q = quit.
+    let discarded = cli_with_input(&state, &["tools"], Some("1\n3\nb\nq\n"));
+    assert!(discarded.status.success(), "{}", stderr(&discarded));
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+
+    // Menu 1 = Configure CLI; 3 = file; s = save; 5 = Done.
+    let saved = cli_with_input(&state, &["tools"], Some("1\n3\ns\n5\n"));
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    let text = stdout(&saved);
+    assert!(text.contains("Tools for CLI"), "{text}");
+    assert!(text.contains("+ file"), "{text}");
+    assert!(text.contains("Saved CLI configuration"), "{text}");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    assert!(config.contains("# keep this comment"), "{config}");
+    let list = cli(&state, &["tools", "list", "--platform", "cli"]);
+    assert!(stdout(&list).contains("\u{2713} enabled  file"));
+}
+
+#[test]
+fn interactive_stdio_enabling_web_configures_provider_env_and_hook() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .env_remove("FIRECRAWL_API_KEY")
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .arg("tools")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"1\n7\ns\n2\nfirecrawl-test-key\n5\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Web Search & Extract"), "{text}");
+    assert!(text.contains("Saved FIRECRAWL_API_KEY"), "{text}");
+    assert!(text.contains("Firecrawl configured!"), "{text}");
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(config.contains("backend: firecrawl"), "{config}");
+    let env = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(
+        env.contains("FIRECRAWL_API_KEY=firecrawl-test-key"),
+        "{env}"
+    );
 }

@@ -1738,26 +1738,45 @@ fn record_missed_lines(
 /// The job's native toolsets, and the MCP servers its allowlist (or the cron platform's) admits.
 fn resolve_toolsets(ctx: &Ctx, spec: &Spec) -> Result<(Vec<Toolset>, McpSelection)> {
     let configured = hermes_tools::mcp::load_servers(&ctx.root);
-    let native = |name: &&String| {
-        name.as_str() != "no_mcp" && hermes_tools::mcp::server_name(name, &configured).is_none()
-    };
     let platform = hermes_config::toolsets::platform_toolsets(&ctx.config_source, "cron")
         .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(&ctx.config_source);
+    let toolsets = select_cron_toolsets(
+        spec.enabled_toolsets.as_deref(),
+        platform.as_deref(),
+        &configured,
+        &disabled,
+    )?;
     let mcp = McpSelection::Configured(spec.enabled_toolsets.clone().or_else(|| platform.clone()));
-    let mut toolsets = if let Some(names) = &spec.enabled_toolsets {
+    Ok((toolsets, mcp))
+}
+
+fn select_cron_toolsets(
+    job_names: Option<&[String]>,
+    platform_names: Option<&[String]>,
+    configured: &std::collections::BTreeMap<String, hermes_tools::mcp::config::ServerConfig>,
+    disabled: &hermes_tools::toolset_scope::DisabledToolsets,
+) -> Result<Vec<Toolset>> {
+    let native = |name: &&String| {
+        name.as_str() != "no_mcp" && hermes_tools::mcp::server_name(name, configured).is_none()
+    };
+    let allowed = |name: &str| hermes_config::toolsets::toolset_allowed_for_platform(name, "cron");
+    let mut toolsets = if let Some(names) = job_names {
         names
             .iter()
             .filter(native)
+            .filter(|name| allowed(name) && !disabled.is_disabled(name))
             .map(|name| {
                 Toolset::from_name(name)
                     .with_context(|| format!("unknown toolset in enabled_toolsets: {name}"))
             })
             .collect::<Result<Vec<_>>>()?
     } else {
-        match platform {
+        match platform_names {
             Some(names) => names
                 .iter()
                 .filter(native)
+                .filter(|name| allowed(name) && !disabled.is_disabled(name))
                 .map(|name| {
                     Toolset::from_name(name).with_context(|| {
                         format!("unknown toolset in platform_toolsets.cron: {name}")
@@ -1767,9 +1786,11 @@ fn resolve_toolsets(ctx: &Ctx, spec: &Spec) -> Result<(Vec<Toolset>, McpSelectio
             None => vec![Toolset::TODO, Toolset::MEMORY, Toolset::SKILLS],
         }
     };
+    // `agent.disabled_toolsets` is a denylist that even per-job allowlists cannot widen past.
+    toolsets.retain(|toolset| allowed(toolset.name()) && !disabled.is_disabled(toolset.name()));
     // Upstream always removes interactive toolsets from cron runs.
     toolsets.retain(|toolset| !matches!(*toolset, Toolset::CLARIFY | Toolset::CRONJOB));
-    Ok((toolsets, mcp))
+    Ok(toolsets)
 }
 
 fn load_skill_parts(root: &Path, skills: &[String]) -> (Vec<String>, Vec<String>) {
@@ -3222,6 +3243,32 @@ pub async fn run_daemon(config: SchedulerConfig, options: DaemonOptions) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cron_toolsets_respect_platform_scope_and_disabled_denylist() {
+        let configured = std::collections::BTreeMap::new();
+        let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(
+            "agent:\n  disabled_toolsets: [memory, web]\n",
+        );
+        let todo = "todo".to_owned();
+        let memory = "memory".to_owned();
+        let web = "web".to_owned();
+        let discord = "discord".to_owned();
+        let job = vec![todo.clone(), memory.clone(), web.clone(), discord.clone()];
+        let toolsets = select_cron_toolsets(Some(&job), None, &configured, &disabled).unwrap();
+        assert_eq!(toolsets, [Toolset::TODO]);
+
+        let platform = vec![discord, todo.clone(), memory.clone(), web.clone()];
+        let toolsets = select_cron_toolsets(None, Some(&platform), &configured, &disabled).unwrap();
+        assert_eq!(toolsets, [Toolset::TODO]);
+
+        // Default cron list drops suppressed memory and interactive cronjob/clarify.
+        let toolsets = select_cron_toolsets(None, None, &configured, &disabled).unwrap();
+        assert_eq!(toolsets, [Toolset::TODO, Toolset::SKILLS]);
+
+        let unknown = vec!["not-a-toolset".to_owned()];
+        assert!(select_cron_toolsets(Some(&unknown), None, &configured, &disabled).is_err());
+    }
 
     #[test]
     fn silence_and_failure_markers_match_upstream_shapes() {

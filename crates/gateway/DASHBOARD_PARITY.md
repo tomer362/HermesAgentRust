@@ -275,11 +275,13 @@ with `include_str!`; CI needs no Node toolchain.
   category metadata are not derived from the unified catalog), and `GET /api/env`
   keeps its existing layered/process resolution behavior for redacted presence
   rows.
-- **Tools / skills limits**: toolset toggles write `platform_toolsets.<platform>`
-  only (no post-setup install spawning, provider/model/env panel writes, computer-
-  use permissions, `known_builtin_toolsets` bookkeeping or
-  `agent.disabled_toolsets` reconciliation); terminal backend probes still report
-  non-local backends as `needs_setup` without probing Docker/SSH/Modal/Daytona.
+- **Tools / skills limits**: toolset toggles write `platform_toolsets.<platform>` and
+  `known_builtin_toolsets.<platform>`, reject platform-restricted toolsets, reconcile
+  `agent.disabled_toolsets`, and run the bounded post-setup check/hint hook inline for
+  pending install predicates (`post_setup_started`; no background action spawning/status
+  route yet). Provider/model/env panel writes and computer-use permissions remain unported;
+  terminal backend probes still report non-local backends as `needs_setup` without probing
+  Docker/SSH/Modal/Daytona.
   Skills lack lock/usage sidecar management (`locked` stays false and `usage` 0),
   hub search/install/scan/uninstall, skill prompt-cache invalidation and the hub
   `provenance` classification; delete is exposed as `/api/skills/{name}` /

@@ -76,6 +76,7 @@ mod slash;
 mod slash_registry;
 mod status_cmd;
 mod tools_cmd;
+mod tools_ui;
 mod trace_export;
 mod uninstall_cmd;
 mod update_cmd;
@@ -1969,8 +1970,11 @@ async fn run() -> Result<()> {
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
             let explicit_toolsets = !toolsets.is_empty();
+            let config_source = profiles::read_config(&root)?;
+            let disabled_toolsets =
+                hermes_tools::toolset_scope::DisabledToolsets::load(&config_source);
             let mut mcp_servers = Vec::new();
-            let toolsets: Vec<Toolset> = toolsets
+            let mut toolsets: Vec<Toolset> = toolsets
                 .into_iter()
                 .filter_map(|choice| match choice {
                     ToolsetChoice::Native(toolset) => Some(toolset),
@@ -1980,6 +1984,10 @@ async fn run() -> Result<()> {
                     }
                 })
                 .collect();
+            toolsets.retain(|toolset| {
+                hermes_config::toolsets::toolset_allowed_for_platform(toolset.name(), "cli")
+                    && !disabled_toolsets.is_disabled(toolset.name())
+            });
             anyhow::ensure!(
                 (toolsets.contains(&Toolset::FILE)
                     || toolsets.contains(&Toolset::TERMINAL)
@@ -1994,7 +2002,7 @@ async fn run() -> Result<()> {
             let interactive_chat = query.is_none() && !retry;
             // Interactive chat uses the profile's toolsets. One-shot chat retains explicit tool selection.
             let toolsets = if !explicit_toolsets && interactive_chat && !fixture_tools {
-                hermes_tools::cli_default_toolsets(&profiles::read_config(&root)?)
+                hermes_tools::cli_default_toolsets(&config_source)
                     .context("read selected profile toolsets")?
             } else {
                 toolsets
@@ -2009,9 +2017,7 @@ async fn run() -> Result<()> {
                 workspace,
                 &root,
             );
-            if let Some(search_config) =
-                hermes_tools::deferral::config_from_yaml(&profiles::read_config(&root)?)
-            {
+            if let Some(search_config) = hermes_tools::deferral::config_from_yaml(&config_source) {
                 tools = tools.with_tool_search(search_config);
             }
             // Explicit toolsets are an allowlist, so only named MCP servers join them; otherwise
@@ -2020,11 +2026,8 @@ async fn run() -> Result<()> {
                 hermes_tools::mcp::McpSelection::Only(mcp_servers.clone())
             } else {
                 hermes_tools::mcp::McpSelection::Configured(
-                    hermes_config::toolsets::platform_toolsets(
-                        &profiles::read_config(&root)?,
-                        "cli",
-                    )
-                    .context("read selected profile toolsets")?,
+                    hermes_config::toolsets::platform_toolsets(&config_source, "cli")
+                        .context("read selected profile toolsets")?,
                 )
             };
             if !mcp_servers.is_empty() {

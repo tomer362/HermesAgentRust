@@ -90,14 +90,20 @@ pub const OPT_IN_TOOLSETS: &[Toolset] = &[
 ];
 
 /// Same defaults as [`cli_default_toolsets`], resolved for an arbitrary platform key.
+///
+/// Platform-scoped toolset restrictions (`hermes_config::toolsets`) and the global
+/// `agent.disabled_toolsets` suppression list run last, matching upstream `_get_platform_tools`.
 pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec<Toolset>> {
     let selected = hermes_config::toolsets::platform_toolsets(source, platform)?;
+    let allowed =
+        |name: &str| hermes_config::toolsets::toolset_allowed_for_platform(name, platform);
     let enabled = |name: &str| {
-        selected.as_ref().is_none_or(|names| {
-            names.iter().any(|candidate| {
-                candidate == name || matches!(candidate.as_str(), "hermes-cli" | "hermes")
+        allowed(name)
+            && selected.as_ref().is_none_or(|names| {
+                names.iter().any(|candidate| {
+                    candidate == name || matches!(candidate.as_str(), "hermes-cli" | "hermes")
+                })
             })
-        })
     };
     let mut toolsets: Vec<Toolset> = [
         ("todo", Toolset::TODO),
@@ -114,9 +120,10 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
     // Kanban and the gateway messaging bridge are explicit workflow opt-ins, matching
     // upstream's `scoped_kanban_toolset_selection` (a default/bundle selection is not one).
     let explicitly = |name: &str| {
-        selected
-            .as_ref()
-            .is_some_and(|names| names.iter().any(|candidate| candidate == name))
+        allowed(name)
+            && selected
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|candidate| candidate == name))
     };
     if explicitly("kanban") && !toolsets.contains(&Toolset::KANBAN) {
         toolsets.push(Toolset::KANBAN);
@@ -129,6 +136,8 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
             .iter()
             .filter(|toolset| explicitly(toolset.name())),
     );
+    let disabled = crate::toolset_scope::DisabledToolsets::load(source);
+    toolsets.retain(|toolset| !disabled.is_disabled(toolset.name()));
     Ok(toolsets)
 }
 
