@@ -99,6 +99,12 @@ pub fn path(arguments: &Value) -> std::io::Result<PathBuf> {
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if let Some(error) = crate::redact::project_env_refusal(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            error,
+        ));
+    }
     crate::workspace::reject_nt_namespace(path, "Read")?;
     Workspace::relative_path(path)
 }
@@ -123,8 +129,12 @@ pub async fn invoke_with_mode(
     arguments: &Value,
     programmatic: bool,
 ) -> Result<String, AdapterError> {
-    let path = path(arguments)?;
     let raw_path = arguments["path"].as_str().unwrap_or_default().to_owned();
+    let blocked_path = workspace.root_path().join(&raw_path);
+    if let Some(error) = crate::redact::read_block_error(&raw_path, &blocked_path) {
+        return Ok(json!({"error": error}).to_string());
+    }
+    let path = path(arguments)?;
     let raw_offset = integer_argument(arguments, "offset", 1);
     let limit =
         integer_argument(arguments, "limit", MAX_LINES as i64).clamp(1, MAX_LINES as i64) as usize;

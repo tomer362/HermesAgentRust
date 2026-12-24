@@ -1,14 +1,22 @@
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+mod control_split;
+mod egress;
 mod provider_tokens;
+mod references;
 mod text;
 
+pub use egress::{
+    REDACTION_UNAVAILABLE, command_reads_secret_file, is_env_dump_command, redact_derived_text,
+    redact_for_egress, redact_log_urls, redact_terminal_output,
+};
 pub use text::{
-    is_secret_field_name, redact_code_output, redact_file_text, redact_sensitive_text,
-    redact_sensitive_text_options,
+    RedactOptions, is_secret_field_name, redact_code_output, redact_file_text,
+    redact_sensitive_text, redact_sensitive_text_full, redact_sensitive_text_options,
 };
 
 pub const PRIVATE_KEY_MARKER: &str = "[REDACTED PRIVATE KEY]";
@@ -40,11 +48,28 @@ const SECRET_FILE_BASENAMES: &[&str] = &[
 /// Upstream `_is_secret_file_arg`: env files, shell rc files, credential-store
 /// basenames, `.aws/credentials|config`, and `config.yaml` under a Hermes home.
 pub fn is_secret_file_path(path: &str) -> bool {
-    let normalized = path.trim_matches(['"', '\'']).replace('\\', "/");
+    let mut normalized = path.trim_matches(['"', '\'']).replace('\\', "/");
+    let mut hermes_home = false;
+    for prefix in ["$HERMES_HOME/", "${HERMES_HOME}/"] {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            normalized = rest.to_owned();
+            hermes_home = true;
+            break;
+        }
+    }
+    for prefix in ["$HOME/", "${HOME}/"] {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            normalized = rest.to_owned();
+            break;
+        }
+    }
+    if normalized.contains('$') {
+        return false;
+    }
     let parts: Vec<String> = normalized
         .split('/')
         .filter(|part| !part.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(|part| part.to_ascii_lowercase().replace('ſ', "s"))
         .collect();
     let Some(basename) = parts.last() else {
         return false;
@@ -54,7 +79,7 @@ pub fn is_secret_file_path(path: &str) -> bool {
     }
     let length = parts.len();
     if length >= 2
-        && parts[length - 2] == ".aws"
+        && matches!(parts[length - 2].as_str(), ".aws")
         && matches!(basename.as_str(), "credentials" | "config")
     {
         return true;
@@ -65,18 +90,55 @@ pub fn is_secret_file_path(path: &str) -> bool {
     if !config_copy {
         return false;
     }
-    if parts[..length - 1].iter().any(|part| part == ".hermes") {
+    if hermes_home || parts[..length - 1].iter().any(|part| part == ".hermes") {
         return true;
+    }
+    if let Some(active) = hermes_config::credentials::active_root() {
+        let root = active
+            .canonicalize()
+            .unwrap_or_else(|_| active.clone())
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let target = normalized.to_ascii_lowercase();
+        if !root.is_empty() && (target == root || target.starts_with(&format!("{root}/"))) {
+            return true;
+        }
+        // Named profile homes sit under `<root>/profiles/<name>`.
+        let hermes_root = if active
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name == "profiles")
+        {
+            active
+                .parent()
+                .and_then(|parent| parent.parent())
+                .map(|root| root.to_path_buf())
+        } else {
+            Some(active.clone())
+        };
+        if let Some(hermes_root) = hermes_root {
+            let root_lower = hermes_root
+                .canonicalize()
+                .unwrap_or(hermes_root)
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if !root_lower.is_empty()
+                && (target == root_lower || target.starts_with(&format!("{root_lower}/")))
+            {
+                return true;
+            }
+        }
     }
     for variable in ["HERMES_HOME", "HOME", "USERPROFILE"] {
         if let Ok(home) = std::env::var(variable) {
             let home = home.replace('\\', "/").trim_end_matches('/').to_owned();
             let home_lower = home.to_ascii_lowercase();
-            if !home_lower.is_empty()
-                && normalized
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("{home_lower}/"))
-            {
+            let target = normalized.to_ascii_lowercase();
+            if !home_lower.is_empty() && target.starts_with(&format!("{home_lower}/")) {
                 let under_home = &normalized[home.len() + 1..];
                 let depth = under_home
                     .split('/')
@@ -92,6 +154,214 @@ pub fn is_secret_file_path(path: &str) -> bool {
         }
     }
     false
+}
+
+const BLOCKED_PROJECT_ENV_BASENAMES: [&str; 7] = [
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.production",
+    ".env.test",
+    ".env.staging",
+    ".envrc",
+];
+
+const READ_DENIED_EXACT_FILES: [&str; 22] = [
+    "auth.json",
+    "auth.json.corrupt",
+    "auth.lock",
+    ".anthropic_oauth.json",
+    ".env",
+    ".op.env",
+    "webhook_subscriptions.json",
+    "auth/google_oauth.json",
+    "google_token.json",
+    "google_client_secret.json",
+    "google_oauth_pending.json",
+    "bws_cache.json",
+    "bws_cache.enc.json",
+    "op_cache.json",
+    "photon-sidecar.json",
+    "cache/bws_cache.json",
+    "cache/bws_cache.enc.json",
+    "cache/op_cache.json",
+    "runtime/photon-sidecar.json",
+    "state.db",
+    "sessions",
+    "browser-profile",
+];
+
+const READ_DENIED_DIRS: [&str; 14] = [
+    "mcp-tokens",
+    "vault",
+    "browser-profile",
+    "webapp",
+    "pairing",
+    "platforms/pairing",
+    "whatsapp/session",
+    "platforms/whatsapp/session",
+    "matrix/store",
+    "platforms/matrix/store",
+    "backend_migration",
+    "sessions",
+    "state.db",
+    "skills/.hub",
+];
+
+fn fold_name(name: &str) -> String {
+    name.to_lowercase().replace('ſ', "s")
+}
+
+fn is_project_env_basename(name: &str) -> bool {
+    let folded = fold_name(name);
+    BLOCKED_PROJECT_ENV_BASENAMES.contains(&folded.as_str())
+}
+
+/// Upstream `get_read_block_error` project-env refusal (shared by read_file and media denial).
+pub fn project_env_refusal(raw: &str) -> Option<String> {
+    let normalized = raw.trim_matches(['"', '\'']).replace('\\', "/");
+    let name = normalized.rsplit('/').next().unwrap_or("");
+    if !is_project_env_basename(name) {
+        return None;
+    }
+    Some(format!(
+        "Access denied: {raw} is a secret-bearing environment file and cannot be read to prevent credential leakage. If you need to check the file structure, read .env.example instead. (Defense-in-depth — not a security boundary; the terminal tool can still bypass.)"
+    ))
+}
+
+fn hermes_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut add = |path: PathBuf| {
+        let resolved = path.canonicalize().unwrap_or(path);
+        if !roots.contains(&resolved) {
+            roots.push(resolved);
+        }
+    };
+    if let Some(active) = hermes_config::credentials::active_root() {
+        add(active.clone());
+        if active
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name == "profiles")
+            && let Some(root) = active.parent().and_then(|parent| parent.parent())
+        {
+            add(root.to_path_buf());
+        }
+    }
+    if let Ok(home) = std::env::var("HERMES_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            add(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            add(PathBuf::from(trimmed).join(".hermes"));
+        }
+    }
+    roots
+}
+
+fn denied_relative(relative: &str) -> Option<&'static str> {
+    let lower = relative.replace('\\', "/").to_lowercase();
+    let lower = lower.trim_start_matches('/');
+    if READ_DENIED_EXACT_FILES.contains(&lower) {
+        return Some("credential");
+    }
+    for (dir, kind) in READ_DENIED_DIRS.iter().map(|dir| {
+        (
+            *dir,
+            if *dir == "skills/.hub" {
+                "hub"
+            } else if *dir == "vault" {
+                "vault"
+            } else if *dir == "webapp" {
+                "webapp"
+            } else if *dir == "browser-profile" {
+                "browser"
+            } else if *dir == "mcp-tokens" {
+                "tokens"
+            } else {
+                "credential"
+            },
+        )
+    }) {
+        if lower == dir || lower.starts_with(&format!("{dir}/")) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+fn read_block_message(raw: &str, kind: &str) -> String {
+    let suffix =
+        " (Defense-in-depth — not a security boundary; the terminal tool can still bypass.)";
+    let reason = match kind {
+        "vault" => {
+            "is inside the Hermes credential vault (encrypted secrets + local key) and cannot be read directly (browser_vault resolves them server-side)."
+        }
+        "webapp" => {
+            "is a Hermes Webapp sign-in file (the browser credential or its sign-in records) and cannot be read directly."
+        }
+        "browser" => {
+            "is inside the Hermes real-profile browser snapshot (copied cookies/logins) and cannot be read directly."
+        }
+        "tokens" => "is a Hermes MCP token file and cannot be read directly.",
+        "hub" => {
+            "is an internal Hermes cache file and cannot be read directly to prevent prompt injection. Use the skills_list or skill_view tools instead."
+        }
+        _ => {
+            "is a Hermes credential store and cannot be read directly. Provider tools consume these credentials through internal channels."
+        }
+    };
+    format!("Access denied: {raw} {reason}{suffix}")
+}
+
+/// Upstream `agent.file_safety.get_read_block_error`: refuse project `.env*` files anywhere
+/// and Hermes credential stores/vault/webapp/browser-profile/MCP token paths under the active
+/// Hermes home/root/profile homes.
+pub fn read_block_error(raw: &str, path: &Path) -> Option<String> {
+    if let Some(error) = project_env_refusal(raw) {
+        return Some(error);
+    }
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Some(name) = resolved.file_name().and_then(|name| name.to_str())
+        && is_project_env_basename(name)
+    {
+        return Some(format!(
+            "Access denied: {raw} is a secret-bearing environment file and cannot be read to prevent credential leakage. If you need to check the file structure, read .env.example instead. (Defense-in-depth — not a security boundary; the terminal tool can still bypass.)"
+        ));
+    }
+    let roots = hermes_roots();
+    for root in &roots {
+        if let Ok(relative) = resolved.strip_prefix(root) {
+            let relative = relative.to_string_lossy();
+            if let Some(kind) = denied_relative(&relative) {
+                return Some(read_block_message(raw, kind));
+            }
+        }
+        // Also accept non-canonical paths (missing target leaf) lexically under the root.
+        if let Ok(relative) = path.strip_prefix(root) {
+            let relative = relative.to_string_lossy();
+            if let Some(kind) = denied_relative(&relative) {
+                return Some(read_block_message(raw, kind));
+            }
+        }
+    }
+    // Any path that names a `.hermes` home or a `profiles/<name>` home: check the suffix after it.
+    let text = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(marker) = text.to_lowercase().rfind("/.hermes/") {
+        let rest = &text[marker + "/.hermes/".len()..];
+        let rest = rest
+            .strip_prefix("profiles/")
+            .and_then(|after| after.split_once('/').map(|(_, rest)| rest))
+            .unwrap_or(rest);
+        if let Some(kind) = denied_relative(rest) {
+            return Some(read_block_message(raw, kind));
+        }
+    }
+    None
 }
 
 static KEY_DELIMITER: LazyLock<Regex> = LazyLock::new(|| {
@@ -141,15 +411,9 @@ static HEADER: LazyLock<Regex> = LazyLock::new(|| {
 });
 static COOKIE_PAIR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[!#$%&'*+\-.^_\x60|~0-9A-Za-z]+=").expect("cookie pair regex"));
-static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\A(?:\$[A-Z_][A-Z0-9_]*|\$env:[A-Za-z_]\w*|\$\{(?:env:)?[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\}|",
-        r"\{[A-Za-z_][\w.]*\}|<[A-Za-z][\w.-]*>|%[A-Z_][A-Z0-9_]*%|%s)\z",
-    ))
-    .expect("credential reference regex")
-});
 static AUTH_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\A(\x60?[A-Za-z][\w.+-]*[ \t]+)?([^\s"']+)"#).expect("authorization value regex")
+    Regex::new(r#"\A(\x60?[A-Za-z][\w.+-]*[ \t]+)?(\$\([^)\r\n]*\)|[^\s"']+)"#)
+        .expect("authorization value regex")
 });
 
 pub fn file_line(line: &str) -> Cow<'_, str> {
@@ -172,7 +436,7 @@ fn http_header(line: &str) -> Cow<'_, str> {
     let name = header["name"].to_ascii_lowercase();
     let payload = &line[prefix.len()..];
     let value = payload.strip_suffix('\r').unwrap_or(payload);
-    if value.is_empty() || REFERENCE.is_match(value.trim()) {
+    if value.is_empty() || references::is_reference_value(value.trim()) {
         return Cow::Borrowed(line);
     }
     let suffix = &payload[value.len()..];
@@ -193,7 +457,9 @@ fn redact_authorization(value: &str) -> Option<String> {
     let unpunctuated = token
         .as_str()
         .trim_end_matches(['`', ')', ']', ',', '.', ';', ':', '!', '?']);
-    if REFERENCE.is_match(token.as_str())
+    if references::is_reference_value(token.as_str())
+        || (token.as_str().starts_with("$(") && references::reference_at(value, token.start()))
+        || references::reference_at(value, token.start())
         || matches!(
             unpunctuated.to_ascii_lowercase().as_str(),
             "bearer" | "basic" | "bot" | "token" | "digest" | "negotiate" | "ntlm" | "oauth"
@@ -201,11 +467,12 @@ fn redact_authorization(value: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
-        "{prefix}{}{}",
-        mask_token(token.as_str()),
-        &value[token.end()..]
-    ))
+    let masked = if token.as_str().starts_with("$(") {
+        "***".to_owned()
+    } else {
+        mask_token(token.as_str())
+    };
+    Some(format!("{prefix}{masked}{}", &value[token.end()..]))
 }
 
 fn mask_token(token: &str) -> String {

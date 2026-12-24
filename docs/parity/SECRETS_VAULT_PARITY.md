@@ -1,5 +1,9 @@
 # Secrets and Vault Flows — Parity Notes
 
+See also `docs/parity/SECURITY_REDACTION_PARITY.md` for the redaction depth slice
+(control-split tokens, mode distinctions, secret-reader references, file-read refusal
+policies and terminal/egress helpers).
+
 Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10b9e678`
 (read-only checkout at `/Users/rachelbernadsky/tmp/hermes-agent-upstream`).
 
@@ -89,10 +93,14 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 - `hermes config check` reports locked/corrupt vault, loose key permissions and unresolved vault
   references as saved-configuration diagnostics; `config show` shows vault state.
 - `hermes dump` resolves config refs fail-closed and applies exact-value redaction before output.
-- Exact-value redaction registry (`hermes_config::vault::redact_registered_values`) is invoked at
-  the end of `hermes_tools::redact::redact_impl`, so text/file/code-output/delegate/session redaction
-  paths scrub opaque vault secrets that shape patterns cannot recognize. Existing regex passes and
-  tests are unchanged when the registry is empty.
+- Exact-value redaction registry (`hermes_config::vault`) is invoked at the start of
+  `hermes_tools::redact::redact_impl`, so text/file/code-output/delegate/session redaction paths
+  scrub opaque vault secrets that shape patterns cannot recognize before shape passes can partially
+  transform them. Vault and secret-source forms are bounded per profile scope (and per publisher
+  origin); text redaction uses the active profile scope when one is activated and falls back to the
+  legacy union when library users have no active profile. Secret-source publishes replace that
+  origin's exact set (including empty maps for revocation/disabled sources) and register JSON/URL
+  escaped forms, CR/LF-stripped joins, and PEM body lines from raw or JSON-embedded key values.
 
 ### External secret sources (`crates/config/src/secret_sources/`)
 
@@ -159,6 +167,8 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   locked/missing errors, recursive config values, model/custom-provider/config resolution.
 - `crates/tools/src/mcp/tests.rs`: vault refs in MCP args/env and fail-closed locked/missing.
 - `crates/tools/src/redact/text.rs`: exact-value vault redaction.
+- `crates/tools/tests/redaction_security.rs`: mode distinctions, control-split, Telegram/phone/
+  Webapp/Azure/secret-reader passes, registry-scope and file-read refusal tests.
 - `crates/cli/tests/secrets_vault_cli.rs`: non-interactive vault/secrets lifecycle and 0600/0700
   permissions, lock/unlock enforcement across CLI/config, tampered vault no-leak, config/doctor/
   dump redaction & fail-closed behavior, key permission diagnostics/fix, migrate-xai reference
@@ -197,10 +207,12 @@ roundtrip check and real `ring` randomness for storage operations. No network is
 - **Config reference scope**: upstream intentionally does not resolve `${vault:...}` inline in
   `config.yaml` (external sources inject env vars); this port adds inline `${vault:NAME}` /
   `${secret:NAME}` resolution as requested, while keeping env/external behavior compatible.
-- **Redaction registry**: process-wide exact-value registry bounded to 64 forms per scope; upstream
-  keys per profile home and also splits PEM lines/escaped JSON forms from secret-source pulls.
-  Registry is populated as vault values resolve rather than on every config load; it is never
-  persisted.
+- **Redaction registry**: exact-value registry is profile-scoped (active scope used for text
+  redaction; legacy union remains for callers with no activated profile), bounded to 64 forms per
+  scope/origin, and never persisted. Vault values register as they resolve rather than on every
+  config load; secret-source hydration publishes/replaces the `secret-sources` origin so values a
+  source stops supplying are unmasked. Log listeners do not yet carry a per-record profile scope in
+  this port, so they scrub the process active profile.
 - **Diagnostics**: `config check` reports secret/vault problems as diagnostics without changing
   its exit status (matching config-check warning behavior); `doctor` fails with issues. No
   interactive prompts, TUI/dashboard vault unlock cards, or gateway multiplex per-profile secret

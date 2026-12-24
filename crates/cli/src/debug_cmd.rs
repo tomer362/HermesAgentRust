@@ -106,10 +106,7 @@ pub struct ShareOptions {
 }
 
 fn redact_text(text: &str) -> String {
-    text.split('\n')
-        .map(|line| hermes_tools::redact::file_line(line).into_owned())
-        .collect::<Vec<_>>()
-        .join("\n")
+    hermes_tools::redact::redact_log_urls(&hermes_tools::redact::redact_sensitive_text(text, true))
 }
 
 fn tail_budget(name: &str, lines: usize) -> usize {
