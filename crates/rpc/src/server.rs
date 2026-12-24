@@ -876,6 +876,7 @@ impl RpcServer {
             limit,
             title: title.clone(),
             include_hidden: param_flag(params, "include_hidden"),
+            include_archived: param_flag(params, "include_archived"),
             ..SessionFilters::default()
         };
         let entries = tokio::task::spawn_blocking(move || list_sessions(&root, &filters))
@@ -897,6 +898,8 @@ impl RpcServer {
                     "started_at": entry.last_active,
                     "message_count": entry.message_count,
                     "source": entry.source.unwrap_or_default(),
+                    "pinned": entry.pinned,
+                    "archived": entry.archived,
                     "_lineage_root_id": null,
                 })
             })
@@ -1092,8 +1095,11 @@ impl RpcServer {
     }
 
     async fn session_title(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
-        let session = self.resolve_live(params)?;
-        let session_key = session.id.clone();
+        let target = param_string(params, "session_id");
+        if target.is_empty() {
+            return Err(RpcError::new(SESSION_NOT_LIVE, "session not found"));
+        }
+        let (session_key, live) = self.resolve_target(&target).await?;
         if let Some(value) = params.get("title") {
             let title = value
                 .as_str()
@@ -1116,25 +1122,37 @@ impl RpcServer {
                     format!("Title already in use by session {owner}"),
                 ));
             }
-            {
-                let mut state = lock(&session.state);
-                state.title = Some(title.clone());
-                state.last_active = now_secs();
+            if let Some(session) = live.as_ref() {
+                {
+                    let mut state = lock(&session.state);
+                    state.title = Some(title.clone());
+                    state.last_active = now_secs();
+                }
+                let info = {
+                    let state = lock(&session.state);
+                    self.session_info(&session.id, &state)
+                };
+                self.emit(&session.id, "session.info", Some(info));
             }
-            let info = {
-                let state = lock(&session.state);
-                self.session_info(&session.id, &state)
-            };
-            self.emit(&session.id, "session.info", Some(info));
             return Ok(json!({
                 "title": title,
                 "session_key": session_key,
                 "pending": false,
             }));
         }
-        let title = {
+        let title = if let Some(session) = live {
             let state = lock(&session.state);
             state.title.clone().unwrap_or_default()
+        } else {
+            let id: SessionId = session_key
+                .parse()
+                .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+            hermes_sqlite::session_export_metadata(self.inner.profile_root.clone(), id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|metadata| metadata.title)
+                .unwrap_or_default()
         };
         Ok(json!({"title": title, "session_key": session_key}))
     }
@@ -1222,10 +1240,18 @@ impl RpcServer {
     }
 
     async fn session_history(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
-        let session = self.resolve_live(params)?;
-        let mut messages = lock(&session.state).messages.clone();
+        let target = param_string(params, "session_id");
+        if target.is_empty() {
+            return Err(RpcError::new(SESSION_NOT_LIVE, "session not found"));
+        }
+        let (session_key, live) = self.resolve_target(&target).await?;
+        let mut messages = if let Some(session) = live {
+            lock(&session.state).messages.clone()
+        } else {
+            Vec::new()
+        };
         if messages.is_empty()
-            && let Some(stored) = self.stored_transcript(&session.id).await
+            && let Some(stored) = self.stored_transcript(&session_key).await
         {
             messages = stored;
         }
@@ -6515,7 +6541,13 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "follow_profile_config",
             "idempotency_key",
         ]),
-        "session.list" => Some(&["profile", "title", "limit", "include_hidden"]),
+        "session.list" => Some(&[
+            "profile",
+            "title",
+            "limit",
+            "include_hidden",
+            "include_archived",
+        ]),
         "session.resume" => Some(&[
             "session_id",
             "profile",

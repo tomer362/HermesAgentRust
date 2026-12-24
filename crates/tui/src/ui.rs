@@ -9,8 +9,8 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, ClarifyUi, ConnectionState, ModelPickerState, PanelState, PendingPrompt, PromptKind, Role,
-    SessionPickerState, short_id,
+    App, ClarifyUi, ConnectionState, ModelPickerState, PanelState, PendingPrompt, PickerEditor,
+    PromptKind, Role, SessionPickerState, TranscriptSearchState, help_text, short_id,
 };
 use crate::markdown;
 use crate::protocol::{ToolStatus, ToolTrace, truncate_chars};
@@ -49,8 +49,13 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             width: area.width,
             height: body_height,
         };
-        if let Some(PanelState::ModelPicker(picker)) = app.panel.as_ref() {
-            render_model_picker(frame, body, picker, app);
+        match app.panel.as_ref() {
+            Some(PanelState::ModelPicker(picker)) => render_model_picker(frame, body, picker, app),
+            Some(PanelState::TranscriptSearch(search)) => {
+                render_transcript_search(frame, body, search, app)
+            }
+            Some(PanelState::Help) => render_help_panel(frame, body, app),
+            None => {}
         }
         render_footer(frame, footer_area, app, FooterMode::Panel);
         return;
@@ -139,21 +144,31 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let lines = transcript_lines(app, area.width as usize);
+    let (lines, entry_starts) = transcript_layout(app, area.width as usize);
     let height = area.height as usize;
     let max_scroll = lines.len().saturating_sub(height);
-    let scroll = app.scroll_from_bottom.min(max_scroll);
-    let end = lines.len().saturating_sub(scroll);
-    let start = end.saturating_sub(height);
+    let (start, end) = if let Some(focus) = app
+        .focused_entry
+        .filter(|index| *index < entry_starts.len() && *index < app.transcript.len())
+    {
+        let start = entry_starts[focus].min(max_scroll);
+        (start, (start + height).min(lines.len()))
+    } else {
+        let scroll = app.scroll_from_bottom.min(max_scroll);
+        let end = lines.len().saturating_sub(scroll);
+        (end.saturating_sub(height), end)
+    };
     let visible: Vec<Line<'static>> = lines[start..end].to_vec();
     let paragraph = Paragraph::new(Text::from(visible));
     frame.render_widget(paragraph, area);
 }
 
-fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
     let palette = &app.theme.palette;
     let mut lines = Vec::new();
+    let mut entry_starts = Vec::new();
     for entry in &app.transcript {
+        entry_starts.push(lines.len());
         match entry.role {
             Role::User => {
                 push_prefixed(
@@ -273,7 +288,7 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             )));
         }
     }
-    lines
+    (lines, entry_starts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -756,6 +771,123 @@ fn clarify_content(clarify: &ClarifyUi, width: usize) -> (String, Vec<Line<'stat
     (title, lines)
 }
 
+fn render_transcript_search(
+    frame: &mut Frame,
+    area: Rect,
+    search: &TranscriptSearchState,
+    app: &App,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let palette = &app.theme.palette;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title(Span::styled(
+            " Transcript Search ",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let inner_height = area.height.saturating_sub(2).max(1) as usize;
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        truncate_chars(
+            &format!(
+                "Search: {}▌  ({} match{})",
+                search.query,
+                search.matches.len(),
+                if search.matches.len() == 1 { "" } else { "es" }
+            ),
+            inner_width,
+        ),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let available = inner_height.saturating_sub(2).max(1);
+    if search.matches.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No matches. Type to search, Backspace edits, Esc closes.",
+            Style::default().fg(palette.muted),
+        )));
+    } else {
+        let selected = search.selected.min(search.matches.len().saturating_sub(1));
+        let start = (selected + 1)
+            .saturating_sub(available)
+            .min(search.matches.len().saturating_sub(available));
+        for (offset, entry_index) in search
+            .matches
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(available)
+        {
+            let Some(entry) = app.transcript.get(*entry_index) else {
+                continue;
+            };
+            let marker = if offset == selected { "▸ " } else { "  " };
+            let role = match entry.role {
+                Role::User => "you",
+                Role::Assistant => "hermes",
+                Role::System => "sys",
+                Role::Tool => "tool",
+                Role::Error => "err",
+            };
+            let preview = truncate_chars(
+                &entry.text.split_whitespace().collect::<Vec<_>>().join(" "),
+                inner_width.saturating_sub(14),
+            );
+            let text = format!("{marker}{}. [{role}] {preview}", offset + 1);
+            let style = if offset == selected {
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default().fg(palette.system_text)
+            };
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+}
+
+fn render_help_panel(frame: &mut Frame, area: Rect, app: &App) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let palette = &app.theme.palette;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title(Span::styled(
+            " Help & Keys ",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let inner_height = area.height.saturating_sub(2).max(1) as usize;
+    let mut lines = Vec::new();
+    for raw in help_text().lines() {
+        for wrapped in wrap_text(raw, inner_width) {
+            if lines.len() < inner_height {
+                let style = if raw.ends_with(":") || raw.starts_with("Local commands") {
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette.system_text)
+                };
+                lines.push(Line::from(Span::styled(wrapped, style)));
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+}
+
 fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -773,33 +905,72 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
     let inner_height = area.height.saturating_sub(2).max(1) as usize;
     let mut lines = Vec::new();
+    let visible = picker.visible_indices();
+    let mut header = if picker.search_mode {
+        format!("Search: {}▌", picker.query)
+    } else if !picker.query.trim().is_empty() {
+        format!("Filter: {}", picker.query)
+    } else if picker.include_archived {
+        "Showing archived sessions too".to_owned()
+    } else {
+        format!("{} session(s)", visible.len())
+    };
+    if !picker.marked.is_empty() {
+        header.push_str(&format!(" · {} marked", picker.marked.len()));
+    }
+    lines.push(Line::from(Span::styled(
+        truncate_chars(&header, inner_width),
+        Style::default().fg(palette.muted),
+    )));
+    if let PickerEditor::Rename { input } = &picker.editor {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&format!("Rename: {input}▌"), inner_width),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    if let Some(status) = picker.status.as_deref() {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(status, inner_width),
+            Style::default().fg(palette.system),
+        )));
+    }
+    let used_header = lines.len();
+    let available = inner_height.saturating_sub(used_header).max(1);
     if picker.rows.is_empty() {
         lines.push(Line::from(Span::styled(
             "No stored sessions. Press n for a new session, Esc to cancel.",
             Style::default().fg(Color::Gray),
         )));
+    } else if visible.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No matching sessions. Backspace search, o toggles archived, Esc cancel.",
+            Style::default().fg(Color::Gray),
+        )));
     } else {
-        let selected = picker.selected.min(picker.rows.len() - 1);
+        let selected = picker.selected.min(visible.len().saturating_sub(1));
         let start = (selected + 1)
-            .saturating_sub(inner_height)
-            .min(picker.rows.len().saturating_sub(inner_height));
-        for (offset, row) in picker
-            .rows
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(inner_height)
-        {
+            .saturating_sub(available)
+            .min(visible.len().saturating_sub(available));
+        for (slot, row_index) in visible.iter().enumerate().skip(start).take(available) {
+            let row = &picker.rows[*row_index];
             let title = if row.title.trim().is_empty() {
                 "(untitled)".to_owned()
             } else {
                 row.title.clone()
             };
             let preview = truncate_chars(row.preview.trim(), 48);
+            let mark = if picker.marked.contains(&row.id) {
+                "[x] "
+            } else {
+                "[ ] "
+            };
+            let pinned = if row.pinned { "★ " } else { "" };
+            let archived = if row.archived { " (archived)" } else { "" };
             let mut text = format!(
-                "{}. {} · {} msgs · {}",
-                offset + 1,
-                title,
+                "{mark}{}. {pinned}{title}{archived} · {} msgs · {}",
+                slot + 1,
                 row.message_count,
                 short_id(&row.id)
             );
@@ -808,10 +979,12 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app
                 text.push_str(&preview);
             }
             let text = truncate_chars(&text, inner_width);
-            let style = if offset == selected {
+            let style = if slot == selected {
                 Style::default()
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else if row.archived {
+                Style::default().fg(palette.muted)
             } else {
                 Style::default()
             };
@@ -973,9 +1146,18 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
     } else {
         let hints = match mode {
             FooterMode::Picker => {
-                "↑/↓ select · Enter resume · 1-9 quick pick · n new · Esc cancel".to_owned()
+                "↑/↓ select · Enter resume · 1-9 quick pick · / search · Space mark · r rename · a/u archive · d delete · e export · o archived · n new · Esc cancel".to_owned()
             }
-            FooterMode::Panel => "↑/↓ select model · Enter apply · Esc cancel".to_owned(),
+            FooterMode::Panel => match &app.panel {
+                Some(PanelState::ModelPicker(_)) => {
+                    "↑/↓ select model · Enter apply · Esc cancel".to_owned()
+                }
+                Some(PanelState::TranscriptSearch(_)) => {
+                    "type to filter · ↑/↓ match · Enter jump · Esc close".to_owned()
+                }
+                Some(PanelState::Help) => "Esc close".to_owned(),
+                None => String::new(),
+            },
             FooterMode::Prompt(prompt) => match &prompt.kind {
                 PromptKind::Approval(_) => {
                     "↑/↓ select · Enter confirm · 1-N or o/s/a/d quick pick · Esc deny".to_owned()
@@ -994,7 +1176,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
                 if !app.palette_matches().is_empty() {
                     "Tab/↑/↓ complete · Enter run · / commands".to_owned()
                 } else {
-                    "Enter send · Shift+Enter newline · / commands · Ctrl+C interrupt/clear/exit"
+                    "Enter send · Shift+Enter newline · / commands · Ctrl+F search · Ctrl+C interrupt/clear/exit"
                         .to_owned()
                 }
             }
