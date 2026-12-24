@@ -81,13 +81,19 @@ impl LocalCommandWorkerRunner {
 /// The assigned profile's CLI toolsets plus the Kanban lifecycle tools (upstream
 /// `_resolve_worker_cli_toolsets`). `clarify` is left out: nobody can answer a worker.
 fn worker_toolsets(config: &str) -> Result<Vec<Toolset>, String> {
+    let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(config);
     let mut toolsets = hermes_tools::cli_default_toolsets(config)
         .map_err(|error| format!("read assignee toolsets: {error}"))?;
     let selected = hermes_config::toolsets::platform_toolsets(config, "cli")
         .map_err(|error| format!("read assignee toolsets: {error}"))?;
     match &selected {
         Some(names) => {
-            toolsets.extend(names.iter().filter_map(|name| Toolset::from_name(name)));
+            toolsets.extend(
+                names
+                    .iter()
+                    .filter(|name| !disabled.is_disabled(name))
+                    .filter_map(|name| Toolset::from_name(name)),
+            );
             if names
                 .iter()
                 .any(|name| matches!(name.as_str(), "hermes" | "hermes-cli"))
@@ -97,6 +103,7 @@ fn worker_toolsets(config: &str) -> Result<Vec<Toolset>, String> {
         }
         None => toolsets.extend(WORKER_DEFAULT_TOOLSETS),
     }
+    toolsets.retain(|toolset| !disabled.is_disabled(toolset.name()));
     toolsets.push(Toolset::KANBAN);
     let mut unique: Vec<Toolset> = Vec::new();
     for toolset in toolsets {

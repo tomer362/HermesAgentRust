@@ -1950,27 +1950,69 @@ fn default_cron_toolsets() -> Vec<Toolset> {
     vec![Toolset::TODO, Toolset::MEMORY, Toolset::SKILLS]
 }
 
-fn disabled_cron_toolsets(ctx: &Ctx) -> HashSet<String> {
-    let mut disabled = HashSet::new();
-    disabled.insert("messaging".to_owned());
-    disabled.insert("clarify".to_owned());
-    if !ctx.cron_bool(&["cron", "allow_agent_scheduling"], false) {
-        disabled.insert("cronjob".to_owned());
-    }
-    if let Some(items) = ctx
-        .config_doc
-        .get("agent")
-        .and_then(|agent| agent.get("disabled_toolsets"))
-        .and_then(Value::as_array)
-    {
-        for name in items.iter().filter_map(Value::as_str) {
-            let name = name.trim();
-            if !name.is_empty() {
-                disabled.insert(name.to_owned());
+fn filter_cron_toolsets(
+    raw_names: &[String],
+    configured: &BTreeMap<String, hermes_tools::mcp::config::ServerConfig>,
+    disabled: &hermes_tools::toolset_scope::DisabledToolsets,
+    allow_cronjob: bool,
+    source_label: &str,
+) -> Result<Vec<Toolset>> {
+    let blocked = |name: &str| -> bool {
+        disabled.is_disabled(name)
+            || !hermes_config::toolsets::toolset_allowed_for_platform(name, "cron")
+            || matches!(name, "messaging" | "clarify")
+            || (name == "cronjob" && !allow_cronjob)
+    };
+    let mut toolsets = Vec::new();
+    for raw in raw_names {
+        let name = raw.trim();
+        if name.is_empty()
+            || name == "no_mcp"
+            || hermes_tools::mcp::server_name(name, configured).is_some()
+        {
+            continue;
+        }
+        if blocked(name) {
+            continue;
+        }
+        if matches!(name, "hermes" | "hermes-cli" | "hermes-cron") {
+            for toolset in default_cron_toolsets() {
+                if !blocked(toolset.name()) && !toolsets.contains(&toolset) {
+                    toolsets.push(toolset);
+                }
             }
+            continue;
+        }
+        let toolset = Toolset::from_name(name)
+            .with_context(|| format!("unknown toolset in {source_label}: {name}"))?;
+        if !blocked(toolset.name()) && !toolsets.contains(&toolset) {
+            toolsets.push(toolset);
         }
     }
-    disabled
+    Ok(toolsets)
+}
+
+#[cfg(test)]
+fn select_cron_toolsets(
+    job_names: Option<&[String]>,
+    platform_names: Option<&[String]>,
+    configured: &BTreeMap<String, hermes_tools::mcp::config::ServerConfig>,
+    disabled: &hermes_tools::toolset_scope::DisabledToolsets,
+) -> Result<Vec<Toolset>> {
+    let (raw_names, source_label): (Vec<String>, &str) = if let Some(names) = job_names {
+        (names.to_vec(), "enabled_toolsets")
+    } else if let Some(names) = platform_names {
+        (names.to_vec(), "platform_toolsets.cron")
+    } else {
+        (
+            default_cron_toolsets()
+                .iter()
+                .map(|toolset| toolset.name().to_owned())
+                .collect(),
+            "platform_toolsets.cron",
+        )
+    };
+    filter_cron_toolsets(&raw_names, configured, disabled, false, source_label)
 }
 
 /// The job's native toolsets, and the MCP servers its allowlist (or the cron platform's) admits.
@@ -2020,38 +2062,20 @@ fn resolve_toolsets(ctx: &Ctx, spec: &Spec) -> Result<(Vec<Toolset>, McpSelectio
             ),
         },
     };
-    let disabled = disabled_cron_toolsets(ctx);
+    let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(&ctx.config_source);
+    let allow_cronjob = ctx.cron_bool(&["cron", "allow_agent_scheduling"], false);
     let source_label = if spec.enabled_toolsets.is_some() {
         "enabled_toolsets"
     } else {
         "platform_toolsets.cron"
     };
-    let mut toolsets = Vec::new();
-    for raw in raw_names {
-        let name = raw.trim();
-        if name.is_empty()
-            || name == "no_mcp"
-            || hermes_tools::mcp::server_name(name, &configured).is_some()
-        {
-            continue;
-        }
-        if disabled.contains(name) {
-            continue;
-        }
-        if matches!(name, "hermes" | "hermes-cli" | "hermes-cron") {
-            for toolset in default_cron_toolsets() {
-                if !disabled.contains(toolset.name()) && !toolsets.contains(&toolset) {
-                    toolsets.push(toolset);
-                }
-            }
-            continue;
-        }
-        let toolset = Toolset::from_name(name)
-            .with_context(|| format!("unknown toolset in {source_label}: {name}"))?;
-        if !disabled.contains(toolset.name()) && !toolsets.contains(&toolset) {
-            toolsets.push(toolset);
-        }
-    }
+    let toolsets = filter_cron_toolsets(
+        &raw_names,
+        &configured,
+        &disabled,
+        allow_cronjob,
+        source_label,
+    )?;
     Ok((toolsets, mcp))
 }
 
@@ -3761,6 +3785,32 @@ impl hermes_gateway::cron_ticker::CronTick for GatewayTicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cron_toolsets_respect_platform_scope_and_disabled_denylist() {
+        let configured = std::collections::BTreeMap::new();
+        let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(
+            "agent:\n  disabled_toolsets: [memory, web]\n",
+        );
+        let todo = "todo".to_owned();
+        let memory = "memory".to_owned();
+        let web = "web".to_owned();
+        let discord = "discord".to_owned();
+        let job = vec![todo.clone(), memory.clone(), web.clone(), discord.clone()];
+        let toolsets = select_cron_toolsets(Some(&job), None, &configured, &disabled).unwrap();
+        assert_eq!(toolsets, [Toolset::TODO]);
+
+        let platform = vec![discord, todo.clone(), memory.clone(), web.clone()];
+        let toolsets = select_cron_toolsets(None, Some(&platform), &configured, &disabled).unwrap();
+        assert_eq!(toolsets, [Toolset::TODO]);
+
+        // Default cron list drops suppressed memory and interactive cronjob/clarify.
+        let toolsets = select_cron_toolsets(None, None, &configured, &disabled).unwrap();
+        assert_eq!(toolsets, [Toolset::TODO, Toolset::SKILLS]);
+
+        let unknown = vec!["not-a-toolset".to_owned()];
+        assert!(select_cron_toolsets(Some(&unknown), None, &configured, &disabled).is_err());
+    }
 
     #[test]
     fn silence_and_failure_markers_match_upstream_shapes() {

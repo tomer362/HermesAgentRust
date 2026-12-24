@@ -1528,7 +1528,6 @@ impl RpcServer {
         .await
         .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
         let enabled = enabled_toolset_names(&raw, &platform);
-        let all_enabled = enabled.is_empty();
         let mut toolsets: Vec<&hermes_tools::registry::Toolset> = TOOLSETS.iter().collect();
         toolsets.sort_by_key(|toolset| toolset.name());
         let rows: Vec<Value> = toolsets
@@ -1546,7 +1545,7 @@ impl RpcServer {
                 row.insert("tool_count".to_owned(), json!(names.len()));
                 row.insert(
                     "enabled".to_owned(),
-                    json!(all_enabled || enabled.iter().any(|entry| entry == name)),
+                    json!(enabled.iter().any(|entry| entry == name)),
                 );
                 if with_tools {
                     row.insert("tools".to_owned(), json!(names));
@@ -5737,22 +5736,27 @@ fn enabled_toolset_names(raw: &str, platform: &str) -> Vec<String> {
                     .flatten()
             }
         });
-    let Some(selected) = selected else {
-        return defaults;
-    };
-    let meta = format!("hermes-{}", platform.replace('_', "-"));
     let mut out = Vec::new();
-    for item in selected {
-        if matches!(item.as_str(), "hermes" | "hermes-cli") || item == meta {
-            for default in &defaults {
-                if !out.contains(default) {
-                    out.push(default.clone());
+    if let Some(selected) = selected {
+        let meta = format!("hermes-{}", platform.replace('_', "-"));
+        for item in selected {
+            if matches!(item.as_str(), "hermes" | "hermes-cli") || item == meta {
+                for default in &defaults {
+                    if !out.contains(default) {
+                        out.push(default.clone());
+                    }
                 }
+            } else if !out.contains(&item) {
+                out.push(item);
             }
-        } else if !out.contains(&item) {
-            out.push(item);
         }
+    } else {
+        out = defaults;
     }
+    // An explicit empty list stays empty (fail closed); restricted toolsets are unavailable on
+    // other platforms and `agent.disabled_toolsets` is the final suppression list.
+    out.retain(|name| hermes_config::toolsets::toolset_allowed_for_platform(name, platform));
+    hermes_tools::toolset_scope::DisabledToolsets::load(raw).retain_enabled(&mut out);
     out
 }
 
@@ -6248,5 +6252,49 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "_hosted_images",
         ]),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod enabled_toolset_tests {
+    use super::enabled_toolset_names;
+
+    #[test]
+    fn default_cli_toolsets_are_the_ported_defaults() {
+        assert_eq!(
+            enabled_toolset_names("", "cli"),
+            [
+                "todo",
+                "clarify",
+                "memory",
+                "skills",
+                "cronjob",
+                "delegation"
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_empty_list_is_fail_closed_instead_of_all_enabled() {
+        let raw = "platform_toolsets:\n  cli: []\n";
+        assert!(enabled_toolset_names(raw, "cli").is_empty());
+    }
+
+    #[test]
+    fn disabled_toolsets_and_restrictions_gate_enabled_names() {
+        let raw = "platform_toolsets:\n  telegram: [discord, todo, memory]\nagent:\n  disabled_toolsets: '[\"memory\"]'\n";
+        assert_eq!(enabled_toolset_names(raw, "telegram"), ["todo"]);
+
+        let raw = "platform_toolsets:\n  discord: [discord, todo]\n";
+        assert_eq!(enabled_toolset_names(raw, "discord"), ["discord", "todo"]);
+    }
+
+    #[test]
+    fn composite_meta_expands_then_disabled_filter_applies() {
+        let raw = "platform_toolsets:\n  cli: [hermes-cli]\nagent:\n  disabled_toolsets: [web]\n";
+        let enabled = enabled_toolset_names(raw, "cli");
+        assert!(!enabled.contains(&"web".to_owned()));
+        assert!(enabled.contains(&"todo".to_owned()));
+        assert!(enabled.contains(&"memory".to_owned()));
     }
 }

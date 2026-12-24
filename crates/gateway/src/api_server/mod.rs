@@ -489,6 +489,34 @@ fn router(state: GatewayState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
+            "/api/sessions/search",
+            get(dashboard::compat_sessions_search),
+        )
+        .route(
+            "/api/sessions/import",
+            post(dashboard::compat_import).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sessions/prune",
+            post(dashboard::compat_prune).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/sessions/bulk-delete",
+            post(dashboard::compat_bulk_delete).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/sessions/empty/count",
+            get(dashboard::compat_empty_count),
+        )
+        .route(
+            "/api/sessions/empty",
+            axum::routing::delete(dashboard::compat_empty_delete),
+        )
+        .route(
+            "/api/sessions/owner-backfill",
+            post(dashboard::compat_owner_backfill).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
             "/api/sessions/{session_id}",
             get(dashboard::compat_session_get)
                 .patch(dashboard::compat_session_patch)
@@ -498,6 +526,22 @@ fn router(state: GatewayState) -> Router {
         .route(
             "/api/sessions/{session_id}/messages",
             get(dashboard::compat_session_messages),
+        )
+        .route(
+            "/api/sessions/{session_id}/messages/around",
+            get(dashboard::compat_session_messages_around),
+        )
+        .route(
+            "/api/sessions/{session_id}/timeline",
+            get(dashboard::compat_session_timeline),
+        )
+        .route(
+            "/api/sessions/{session_id}/mutation-snapshot",
+            get(dashboard::compat_mutation_snapshot),
+        )
+        .route(
+            "/api/sessions/{session_id}/latest-descendant",
+            get(dashboard::compat_latest_descendant),
         )
         .route(
             "/api/sessions/{session_id}/fork",
@@ -1183,15 +1227,20 @@ fn gateway_tools(
     surfaces: &TurnSurfaces,
 ) -> Result<Tools> {
     let selected = platform_toolsets(source, platform).context("read selected profile toolsets")?;
+    let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(source);
+    let allowed =
+        |name: &str| hermes_config::toolsets::toolset_allowed_for_platform(name, platform);
     let bundle = format!("hermes-{}", platform.replace('_', "-"));
     let enabled = |name: &str| {
-        selected.as_ref().is_none_or(|names| {
-            names.iter().any(|candidate| {
-                candidate == name
-                    || *candidate == bundle
-                    || matches!(candidate.as_str(), "hermes" | "hermes-cli")
+        allowed(name)
+            && !disabled.is_disabled(name)
+            && selected.as_ref().is_none_or(|names| {
+                names.iter().any(|candidate| {
+                    candidate == name
+                        || *candidate == bundle
+                        || matches!(candidate.as_str(), "hermes" | "hermes-cli")
+                })
             })
-        })
     };
     let mut toolsets = Vec::new();
     if enabled("todo") {
@@ -1211,9 +1260,11 @@ fn gateway_tools(
     }
     // Kanban and messaging are explicit opt-ins (never implied by a bundle/default).
     let explicitly = |name: &str| {
-        selected
-            .as_ref()
-            .is_some_and(|names| names.iter().any(|candidate| candidate == name))
+        allowed(name)
+            && !disabled.is_disabled(name)
+            && selected
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|candidate| candidate == name))
     };
     if explicitly("kanban") {
         toolsets.push(Toolset::KANBAN);
@@ -1256,21 +1307,15 @@ fn gateway_tools(
     );
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
-    let explicit_web = selected
-        .as_ref()
-        .is_some_and(|names| names.iter().any(|name| name == "web"));
+    let explicit_web = explicitly("web");
     if explicit_web || (enabled("web") && hermes_tools::web::available()) {
         toolsets.push(Toolset::WEB);
     }
     // File tools resolve against the gateway's working directory, as upstream's do. A
     // directory that overlaps the profile state cannot be a workspace, so only the
     // other toolsets stay available.
-    let terminal = selected
-        .as_ref()
-        .is_some_and(|names| names.iter().any(|name| name == "terminal"));
-    let code_execution = selected
-        .as_ref()
-        .is_some_and(|names| names.iter().any(|name| name == "code_execution"));
+    let terminal = explicitly("terminal");
+    let code_execution = explicitly("code_execution");
     let workspace = if enabled("file") || terminal || code_execution {
         env::current_dir()
             .ok()
@@ -1290,7 +1335,12 @@ fn gateway_tools(
         }
     }
     if let Some(names) = &selected {
-        warn_ignored_toolsets(platform, &ignored_toolsets(names, &toolsets, source));
+        let names: Vec<String> = names
+            .iter()
+            .filter(|name| !disabled.is_disabled(name))
+            .cloned()
+            .collect();
+        warn_ignored_toolsets(platform, &ignored_toolsets(&names, &toolsets, source));
     }
     Ok(Tools::new(false, &toolsets, workspace, profile_root).on_unattended_platform())
 }
@@ -3174,6 +3224,28 @@ mod tests {
             .unwrap();
             assert!(!tools.has_tool("session_search"));
         }
+    }
+
+    #[test]
+    fn platform_restrictions_and_disabled_toolsets_gate_gateway_tools() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = "platform_toolsets:\n  telegram: [discord, todo, memory, web]\nagent:\n  disabled_toolsets: [memory, web]\n";
+        let tools = super::gateway_tools(
+            temporary.path(),
+            source,
+            "telegram",
+            &TurnSurfaces::default(),
+        )
+        .unwrap();
+        let selected: Vec<&str> = tools
+            .selected_toolsets()
+            .iter()
+            .map(|toolset| toolset.name())
+            .collect();
+        assert!(selected.contains(&"todo"), "{selected:?}");
+        assert!(!selected.contains(&"memory"), "{selected:?}");
+        assert!(!selected.contains(&"web"), "{selected:?}");
+        assert!(!selected.contains(&"discord"), "{selected:?}");
     }
 
     #[test]

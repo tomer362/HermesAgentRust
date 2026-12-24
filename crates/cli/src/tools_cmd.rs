@@ -1,16 +1,24 @@
-//! `hermes tools` — list and configure the enabled toolsets per platform.
+//! `hermes tools` — list, configure interactively and save enabled toolsets per platform.
 //!
 //! Mirrors the pinned upstream `hermes_cli/subcommands/tools.py` list/enable/disable paths
-//! (`hermes_cli/tools_config_mcp.py::tools_disable_enable_command`). The interactive
-//! configuration UI and `post-setup` hooks remain unported; the port only knows the toolsets
-//! its registry implements.
+//! (`hermes_cli/tools_config_mcp.py::tools_disable_enable_command`), the numbered
+//! configuration UI (`hermes_cli/tools_config.py`; see `tools_ui`), provider post-setup hooks
+//! (`hermes_tools::post_setup`) and platform-scoped toolset restrictions
+//! (`hermes_config::toolsets`, `hermes_tools::toolset_scope`). The port only knows the
+//! toolsets its registry implements.
 
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use hermes_config::document as doc;
+use hermes_config::toolsets::{
+    filter_allowed_toolsets, is_platform_meta_toolset, toolset_allowed_for_platform,
+    toolset_platform_restrictions,
+};
 use hermes_tools::registry::{Toolset, toolset_names};
+use hermes_tools::toolset_scope::DisabledToolsets;
 use serde_json::Value;
 
 use crate::profiles::read_config;
@@ -53,20 +61,21 @@ pub enum ToolsAction {
 pub fn run(root: &Path, action: Option<ToolsAction>, summary: bool) -> Result<()> {
     let had_action = action.is_some();
     match action {
-        None => summary_report(root),
-        Some(ToolsAction::List { platform }) => list(root, &platform),
-        Some(ToolsAction::Enable { names, platform }) => change(root, &platform, &names, true),
-        Some(ToolsAction::Disable { names, platform }) => change(root, &platform, &names, false),
-        Some(ToolsAction::PostSetup { key }) => {
-            bail!(
-                "`hermes tools post-setup {key}` is not ported yet: it needs the provider install hooks."
-            )
+        None => {
+            if summary {
+                summary_report(root)?;
+            } else {
+                crate::tools_ui::run(root)?;
+            }
         }
+        Some(ToolsAction::List { platform }) => list(root, &platform)?,
+        Some(ToolsAction::Enable { names, platform }) => change(root, &platform, &names, true)?,
+        Some(ToolsAction::Disable { names, platform }) => change(root, &platform, &names, false)?,
+        Some(ToolsAction::PostSetup { key }) => post_setup(root, &key)?,
         Some(ToolsAction::Terminal) => {
             println!("{}", terminal_summary(root)?);
-            Ok(())
         }
-    }?;
+    }
     if summary && had_action {
         summary_report(root)?;
     }
@@ -79,6 +88,9 @@ fn list(root: &Path, platform: &str) -> Result<()> {
     println!("Built-in toolsets ({platform}):");
     for toolset in hermes_tools::registry::TOOLSETS {
         let name = toolset.name();
+        if !toolset_allowed_for_platform(name, platform) {
+            continue;
+        }
         let status = if enabled.iter().any(|entry| entry == name) {
             "\u{2713} enabled"
         } else {
@@ -93,6 +105,32 @@ fn list(root: &Path, platform: &str) -> Result<()> {
         };
         println!("  {status}  {name}  {}{note}", label(*toolset));
     }
+    Ok(())
+}
+
+/// `hermes tools post-setup <key>` — non-interactive hook runner (upstream
+/// `tools_config_post_setup.py::run_post_setup_command`: exit code 0 ok, 2 unknown key).
+pub(crate) fn post_setup(root: &Path, key: &str) -> Result<()> {
+    if !hermes_tools::post_setup::is_valid_post_setup_key(key) {
+        eprintln!(
+            "Unknown post-setup key: '{key}'. Valid keys: {}",
+            hermes_tools::post_setup::valid_post_setup_keys().join(", ")
+        );
+        std::process::exit(2);
+    }
+    println!("Running post-setup hook: {key}");
+    let lookup = |name: &str| std::env::var(name).ok();
+    let mut stdout = std::io::stdout();
+    let mut ctx = hermes_tools::post_setup::PostSetupContext {
+        profile: root,
+        env: &lookup,
+        out: &mut stdout,
+    };
+    if let Err(error) = hermes_tools::post_setup::run_post_setup(&mut ctx, key) {
+        bail!("Post-setup failed: {error}");
+    }
+    let _ = stdout.flush();
+    println!("Post-setup '{key}' complete");
     Ok(())
 }
 
@@ -137,24 +175,49 @@ const API_SERVER_OFFERED: [&str; 6] = ["todo", "memory", "skills", "web", "cronj
 
 /// The toolsets a platform gets when `platform_toolsets.<platform>` is absent, as the port's
 /// runtimes resolve them (upstream's `hermes-<platform>` default, cut to what is ported).
-fn platform_default(platform: &str) -> Vec<String> {
-    match platform {
+pub(crate) fn platform_default(platform: &str) -> Vec<String> {
+    let names: Vec<String> = match platform {
         "cli" => CLI_OFFERED.iter().map(|name| (*name).to_owned()).collect(),
         "api_server" => API_SERVER_OFFERED
             .iter()
             .map(|name| (*name).to_owned())
             .collect(),
         _ => toolset_names().map(str::to_owned).collect(),
-    }
+    };
+    filter_allowed_toolsets(names, platform)
 }
 
 /// Whether `name` is a composite toolset that stands for the platform default.
-fn is_platform_meta(platform: &str, name: &str) -> bool {
-    matches!(name, "hermes" | "hermes-cli")
-        || name == format!("hermes-{}", platform.replace('_', "-"))
+pub(crate) fn is_platform_meta(platform: &str, name: &str) -> bool {
+    is_platform_meta_toolset(platform, name)
 }
 
-fn label(toolset: Toolset) -> &'static str {
+pub(crate) fn platform_label(platform: &str) -> String {
+    match platform {
+        "cli" => "CLI".to_owned(),
+        "api_server" => "API Server".to_owned(),
+        "cron" => "Cron".to_owned(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => other.to_owned(),
+            }
+        }
+    }
+}
+
+/// Toolsets offered by the interactive checklist for `platform` (registry-backed and
+/// platform-scope filtered, matching upstream `_checklist_toolset_keys`).
+pub(crate) fn checklist_toolsets(platform: &str) -> Vec<Toolset> {
+    hermes_tools::registry::TOOLSETS
+        .iter()
+        .copied()
+        .filter(|toolset| toolset_allowed_for_platform(toolset.name(), platform))
+        .collect()
+}
+
+pub(crate) fn label(toolset: Toolset) -> &'static str {
     match toolset.name() {
         "todo" => "Task list",
         "clarify" => "Clarifying questions",
@@ -193,16 +256,7 @@ fn summary_report(root: &Path) -> Result<()> {
     println!("\n\u{2634} Hermes Tool Configuration");
     println!("  Enable or disable toolsets per platform.\n");
     let raw = read_config(root)?;
-    let mut platforms = vec!["cli".to_owned(), "api_server".to_owned()];
-    let parsed = doc::parse_document(&raw)?;
-    if let Some(Value::Object(map)) = doc::get_path(&parsed, "platform_toolsets")? {
-        for key in map.keys() {
-            if !platforms.contains(key) {
-                platforms.push(key.clone());
-            }
-        }
-    }
-    for platform in platforms {
+    for platform in known_platforms(&raw)? {
         let enabled = enabled_toolsets(&raw, &platform)?;
         let names: Vec<&str> = enabled.iter().map(String::as_str).collect();
         println!(
@@ -215,12 +269,44 @@ fn summary_report(root: &Path) -> Result<()> {
         );
     }
     println!(
-        "\n  Interactive tool configuration is not ported yet; use `hermes tools list|enable|disable`."
+        "\n  Run `hermes tools` to configure interactively; use `hermes tools --summary` for this summary."
     );
     Ok(())
 }
 
-fn change(root: &Path, platform: &str, names: &[String], enable: bool) -> Result<()> {
+/// Platforms shown by the summary and interactive UI: `cli` and `api_server` plus any platform
+/// keys already present under `platform_toolsets`.
+pub(crate) fn known_platforms(raw: &str) -> Result<Vec<String>> {
+    let mut platforms = vec!["cli".to_owned(), "api_server".to_owned()];
+    let parsed = doc::parse_document(raw)?;
+    if let Some(Value::Object(map)) = doc::get_path(&parsed, "platform_toolsets")? {
+        for key in map.keys() {
+            if !platforms.contains(key) {
+                platforms.push(key.clone());
+            }
+        }
+    }
+    Ok(platforms)
+}
+
+pub(crate) fn change(root: &Path, platform: &str, names: &[String], enable: bool) -> Result<()> {
+    let restricted: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            toolset_platform_restrictions(name).is_some()
+                && !toolset_allowed_for_platform(name, platform)
+        })
+        .collect();
+    if !restricted.is_empty() {
+        let allowed = toolset_platform_restrictions(restricted[0])
+            .unwrap_or(&[])
+            .join(", ");
+        bail!(
+            "Toolset '{}' is not available on platform '{platform}' (only: {allowed})",
+            restricted[0]
+        );
+    }
     let known: Vec<&str> = toolset_names().collect();
     let unknown: Vec<&str> = names
         .iter()
@@ -261,8 +347,11 @@ fn change(root: &Path, platform: &str, names: &[String], enable: bool) -> Result
             .map(|name| Value::String(name.clone()))
             .collect(),
     );
-    let updated = doc::set_text(&raw, &format!("platform_toolsets.{platform}"), &list, false)
+    let mut updated = doc::set_text(&raw, &format!("platform_toolsets.{platform}"), &list, false)
         .context("write platform_toolsets")?;
+    if enable {
+        updated = reconcile_disabled_toolsets(&updated, &changed)?;
+    }
     crate::config_cmd::write_config(root, &updated)?;
     println!(
         "{}: {}",
@@ -286,6 +375,36 @@ fn change(root: &Path, platform: &str, names: &[String], enable: bool) -> Result
         );
     }
     Ok(())
+}
+
+/// Record the built-in toolsets this port offers for `platform` (`known_builtin_toolsets`),
+/// matching `_save_platform_tools`: an unchecked toolset stays distinguishable from one that
+/// shipped after the save.
+pub(crate) fn record_known_builtin_toolsets(raw: &str, platform: &str) -> Result<String> {
+    let mut names: Vec<String> = toolset_names().map(str::to_owned).collect();
+    names.sort();
+    let value = Value::Array(names.into_iter().map(Value::String).collect());
+    doc::set_text(
+        raw,
+        &format!("known_builtin_toolsets.{platform}"),
+        &value,
+        false,
+    )
+    .context("record known_builtin_toolsets")
+}
+
+/// Clear `agent.disabled_toolsets` entries for toolsets just enabled (and subset entries whose
+/// tools they cover), preserving every other suppression entry. Mirrors `_save_platform_tools`'s
+/// reconciliation (`#49995`, `#134593`). Returns the original text unchanged when nothing clears.
+pub(crate) fn reconcile_disabled_toolsets(raw: &str, newly_enabled: &[String]) -> Result<String> {
+    let disabled = DisabledToolsets::load(raw);
+    let remaining = disabled.remaining_after_enable(newly_enabled);
+    if remaining == disabled.entries() {
+        return Ok(raw.to_owned());
+    }
+    let value = Value::Array(remaining.into_iter().map(Value::String).collect());
+    doc::set_text(raw, "agent.disabled_toolsets", &value, false)
+        .context("reconcile agent.disabled_toolsets")
 }
 
 /// `hermes tools terminal`: configured backend, key settings and requirement status.
@@ -348,26 +467,33 @@ fn terminal_summary(root: &Path) -> Result<String> {
 
 /// The toolsets configured for a platform. An explicit `platform_toolsets.<platform>` list
 /// wins, with composite names (`hermes`, `hermes-cli`, `hermes-<platform>`) expanded to the
-/// platform default; otherwise the platform default applies.
-fn enabled_toolsets(raw: &str, platform: &str) -> Result<Vec<String>> {
-    let Some(list) = hermes_config::toolsets::platform_toolsets(raw, platform)
+/// platform default; otherwise the platform default applies. Platform-scoped toolset
+/// restrictions and `agent.disabled_toolsets` are applied last, as upstream `_get_platform_tools`
+/// does.
+pub(crate) fn enabled_toolsets(raw: &str, platform: &str) -> Result<Vec<String>> {
+    let mut enabled = match hermes_config::toolsets::platform_toolsets(raw, platform)
         .context("read platform_toolsets")?
-    else {
-        return Ok(platform_default(platform));
-    };
-    let mut enabled: Vec<String> = Vec::new();
-    for name in list {
-        let expanded = if is_platform_meta(platform, &name) {
-            platform_default(platform)
-        } else {
-            vec![name]
-        };
-        for name in expanded {
-            if !enabled.contains(&name) {
-                enabled.push(name);
+    {
+        None => platform_default(platform),
+        Some(list) => {
+            let mut enabled: Vec<String> = Vec::new();
+            for name in list {
+                let expanded = if is_platform_meta(platform, &name) {
+                    platform_default(platform)
+                } else {
+                    vec![name]
+                };
+                for name in expanded {
+                    if !enabled.contains(&name) {
+                        enabled.push(name);
+                    }
+                }
             }
+            enabled
         }
-    }
+    };
+    enabled.retain(|name| toolset_allowed_for_platform(name, platform));
+    DisabledToolsets::load(raw).retain_enabled(&mut enabled);
     Ok(enabled)
 }
 
@@ -462,5 +588,31 @@ mod tests {
             enabled_toolsets(raw, "api_server").unwrap(),
             ["todo", "file"]
         );
+    }
+
+    #[test]
+    fn platform_restrictions_drop_discord_outside_discord() {
+        let raw = "platform_toolsets:\n  telegram: [discord, todo]\n  discord: [discord, todo]\n";
+        assert_eq!(enabled_toolsets(raw, "telegram").unwrap(), ["todo"]);
+        assert_eq!(
+            enabled_toolsets(raw, "discord").unwrap(),
+            ["discord", "todo"]
+        );
+    }
+
+    #[test]
+    fn disabled_toolsets_and_list_literals_gate_resolved_names() {
+        let raw = "platform_toolsets:\n  cli: '[\"todo\", \"memory\", \"web\"]'\nagent:\n  disabled_toolsets: \"['memory']\"\n";
+        assert_eq!(enabled_toolsets(raw, "cli").unwrap(), ["todo", "web"]);
+    }
+
+    #[test]
+    fn enabling_reconciles_the_global_suppression_list() {
+        let raw = "agent:\n  disabled_toolsets: [web, memory]\n";
+        let updated = reconcile_disabled_toolsets(raw, &["web".to_owned()]).unwrap();
+        let parsed = doc::parse_document(&updated).unwrap();
+        let disabled = doc::get_path(&parsed, "agent.disabled_toolsets").unwrap();
+        let expected = Value::Array(vec![Value::String("memory".to_owned())]);
+        assert_eq!(disabled, Some(&expected));
     }
 }

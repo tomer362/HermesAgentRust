@@ -557,12 +557,15 @@ impl ProfileBackend {
             .context("resolve platform toolsets")?;
         let selected = hermes_config::toolsets::platform_toolsets(&raw_config, &self.platform)
             .context("read platform toolsets")?;
+        let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(&raw_config);
         let enabled = |name: &str| {
-            selected.as_ref().is_none_or(|names| {
-                names.iter().any(|candidate| {
-                    candidate == name || matches!(candidate.as_str(), "hermes" | "hermes-cli")
+            hermes_config::toolsets::toolset_allowed_for_platform(name, &self.platform)
+                && !disabled.is_disabled(name)
+                && selected.as_ref().is_none_or(|names| {
+                    names.iter().any(|candidate| {
+                        candidate == name || matches!(candidate.as_str(), "hermes" | "hermes-cli")
+                    })
                 })
-            })
         };
         let wants_workspace = enabled("file") || enabled("terminal") || enabled("code_execution");
         let workspace = wants_workspace

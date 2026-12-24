@@ -418,6 +418,7 @@ fn execution_policy(state: &GatewayState, target_profile: &str) -> Result<Value,
     let mut toolsets: Vec<String> = identifier_list(&document)
         .into_iter()
         .filter_map(|name| validate_identifier(&name, "enabled_toolset").ok())
+        .filter(|name| hermes_config::toolsets::toolset_allowed_for_platform(name, "api_server"))
         .collect();
     toolsets.push("bot_room".to_owned());
     toolsets.sort();

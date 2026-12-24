@@ -2331,10 +2331,7 @@ fn platform_toolset_warnings(config: &Value) -> Vec<String> {
                 .strip_prefix("mcp-")
                 .is_some_and(|server| servers.contains(server))
     };
-    let allowed = |name: &str, platform: &str| match name {
-        "discord" | "discord_admin" => platform == "discord",
-        _ => true,
-    };
+    let allowed = hermes_config::toolsets::toolset_allowed_for_platform;
     let known_bundle = |platform: &str, name: &str| {
         name == format!("hermes-{platform}") && PLATFORMS.contains(&platform)
     };

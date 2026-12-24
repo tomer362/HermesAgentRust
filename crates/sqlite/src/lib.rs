@@ -22,6 +22,8 @@ mod message_reactions;
 mod prompt_refresh;
 mod response_store;
 mod run_idempotency;
+mod session_dashboard;
+mod session_projection;
 mod session_resources;
 mod session_search;
 mod state_meta;
@@ -107,6 +109,21 @@ pub use response_store::{IDENTITY_RETENTION_FACTOR, MAX_STORED_RESPONSES, Sqlite
 pub use run_idempotency::{
     ACKNOWLEDGED_RETENTION_SECONDS, FindOrClose, Lookup, MAX_STATUS_GRANT_TTL_SECONDS,
     RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
+};
+pub use session_dashboard::{
+    BulkDeleteOutcome, DashboardAroundPage, DashboardListPage, DashboardListQuery, DashboardPatch,
+    DashboardPruneQuery, DashboardSearchQuery, DashboardSession, DashboardSessionError,
+    DashboardTimelineEntry, DashboardTimelinePage, ImportOutcome, PruneOutcome, ReceiptIdentity,
+    SessionLease, SessionMutationSnapshot, acquire_session_lease, count_empty_sessions,
+    dashboard_bulk_delete, dashboard_delete_session, dashboard_import_sessions,
+    dashboard_latest_descendant, dashboard_list_sessions, dashboard_mutation_snapshot,
+    dashboard_owner_backfill, dashboard_patch_session, dashboard_prune_sessions,
+    dashboard_search_sessions, dashboard_session_detail, dashboard_session_messages,
+    dashboard_session_messages_around, dashboard_session_timeline, delete_empty_sessions,
+    validate_dashboard_import,
+};
+pub use session_projection::{
+    project_message_for_display, project_messages_for_display, timeline_prompt_preview,
 };
 pub use session_resources::{
     ApiSession, ForkSession, GatewaySessionIdentity, LockUpdate, MAX_SESSION_ID_CHARS,
