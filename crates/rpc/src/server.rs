@@ -1784,11 +1784,13 @@ impl RpcServer {
                 "key_env": if key_env.is_empty() { Value::Null } else { json!(key_env) },
             }));
         }
-        if let Some(custom) = hermes_providers::custom::main_route(
-            &hermes_config::model::ModelConfig::parse(
-                &hermes_config::profile_config::read_config(&root).unwrap_or_default(),
-            )
-            .unwrap_or_default(),
+        let raw_config = hermes_config::profile_config::read_config(&root).unwrap_or_default();
+        let parsed_config =
+            hermes_config::model::ModelConfig::parse_for_profile(&root, &raw_config)
+                .unwrap_or_default();
+        if let Some(custom) = hermes_providers::custom::main_route_for_profile(
+            Some(&root),
+            &parsed_config,
             None,
             None,
         ) {

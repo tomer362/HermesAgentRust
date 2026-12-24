@@ -3698,8 +3698,9 @@ impl Repl {
                 .provider
                 .clone()
                 .filter(|name| !name.eq_ignore_ascii_case("auto"));
-            custom = crate::providers::main_route(&config, None, None)
-                .map(|route| route.with_session_id(Some(&session_id)));
+            custom =
+                crate::providers::main_route_for_profile(Some(&self.root), &config, None, None)
+                    .map(|route| route.with_session_id(Some(&session_id)));
             target = config
                 .model
                 .clone()

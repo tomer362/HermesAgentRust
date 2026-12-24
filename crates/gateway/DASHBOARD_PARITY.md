@@ -137,18 +137,52 @@ with `include_str!`; CI needs no Node toolchain.
   `model.default`, `model.provider` and `model.base_url` in `config.yaml`
   (comment-preserving dotted edits; rejects `api_key` writes and auxiliary
   slots).
-- **Config / env redaction**: `GET /api/config` strips top-level `_` keys,
+- **Config / env read + write**: `GET /api/config` strips top-level `_` keys,
   flattens the model section like upstream `_normalize_config_for_web`, masks
   credential-shaped keys to `***` while preserving `${VAR}` placeholders, and
   passes string values through `hermes_tools::redact::redact_sensitive_text`.
-  `GET /api/env` returns the `OPTIONAL_ENV_VARS` catalog plus custom profile
-  `.env` rows with `is_set` booleans and `«redacted-secret»` previews only.
+  `PUT /api/config` accepts a partial `{"config": {...}}` object (or `?dry_run=1`
+  / `{"dry_run": true}` for validation-only preview), rejects internal `_` keys,
+  redacted previews and literal credential writes (placeholders `${VAR}` stay
+  allowed), type-checks known schema leaves, preserves omitted keys and comments,
+  handles the flattened `model` / `model_context_length` fields without dropping
+  provider/base_url, and atomically replaces `config.yaml` under the shared
+  in-process state-write lock. `GET /api/env` returns the `OPTIONAL_ENV_VARS`
+  catalog plus custom profile `.env` rows with `is_set` booleans and
+  `«redacted-secret»` previews only; `PUT /api/env` validates the identifier,
+  enforces the full launch-only/subprocess managed-key denylist, rejects redacted
+  previews, and atomically writes the profile `.env`; `DELETE /api/env` removes one
+  key (404 when absent); `POST /api/env/reveal` returns one real profile-`.env`
+  value only (never the process environment), rate-limited to 5 attempts / 30 s
+  with `env_reveal` audit entries that never include the value.
 - **Tools / skills**: `GET /api/tools/toolsets` (ported registry toolsets,
-  tool names, api_server platform enablement), `GET /api/tools/terminal/backends`
-  (local active, other backends `needs_setup`), `GET /api/skills` (all local
-  profile skills including disabled with `enabled`/`locked`/`usage`/
-  `provenance` fields), `GET /api/skills/content?name=...` (bounded SKILL.md
-  via the existing safe `SkillsTool::view`).
+  tool names, api_server platform enablement), `PUT /api/tools/toolsets/{name}`
+  (enable/disable via the comment-preserving `platform_toolsets.<platform>` list;
+  default `api_server`, optional `platform` body/query, composite meta names
+  expanded, unknown toolsets 400), `GET /api/tools/terminal/backends` and
+  `PUT /api/tools/terminal/backend` (persists `terminal.backend`).
+  `GET /api/skills` (all local profile skills including disabled with `enabled`/
+  `locked`/`usage`/`provenance` fields), `GET /api/skills/content?name=...`
+  (raw SKILL.md readable even while disabled), `POST /api/skills`,
+  `PUT /api/skills/content` and `DELETE /api/skills/{name}` (also
+  `DELETE /api/skills?name=...`) through the existing `skill_manage` guard/scanner
+  and comment/atomic writer seam (dashboard authentication bypasses only the
+  interactive write-approval staging gate), `PUT /api/skills/toggle` (global or
+  platform-scoped `skills.disabled` / `skills.platform_disabled.<platform>` with
+  the essential `hermes-agent` guard), and shared trust/tap management:
+  `GET/PUT/DELETE /api/skills/trust` for `skills.trusted_project_dirs` and
+  `GET/POST/DELETE /api/skills/taps` for `skills/.hub/taps.json`.
+- **Profile administration**: `GET /api/profiles` lists profiles with model/
+  provider, `.env`/skill counts and metadata; `POST /api/profiles` creates fresh
+  profiles or clones (`clone_from`, `clone_all`, `clone_from_default`,
+  `no_skills`, `description`) via the existing staging create/clone API;
+  `GET/POST /api/profiles/active` reads and updates the sticky active marker
+  without retargeting the running listener; `DELETE /api/profiles/{name}` removes a
+  named profile (stops its gateway, retargets the active marker to `default`) with
+  destructive guards refusing `default` (400) and the profile currently served by
+  this dashboard (409), plus a side-effect-free preview via `?dry_run=1` /
+  `{"dry_run": true}`. `POST /api/profiles` also accepts `dry_run` for create/clone
+  validation.
 - **Embedded UI**: `GET /`, `/login`, `/assets/dashboard.css`,
   `/assets/dashboard.js`, `/assets/login.js`, `/favicon.svg` / `/favicon.ico`
   implement token login, logout, status cards, session browser with transcript,
@@ -196,7 +230,9 @@ with `include_str!`; CI needs no Node toolchain.
   runs each line as a local shell command through the terminal backend and
   emits upstream-shaped ready/output/complete/error frames.
 - **One profile per listener**: no `?profile=` switching; the dashboard reads and
-  writes the profile served by this gateway only.
+  writes the profile served by this gateway only. Profile administration routes
+  manage the host's profile directory/active marker, but the running listener
+  keeps serving its own profile.
 - **Session mutations**: create/rename/pin/archive/delete/export/fork/model-lock
   and status are ported, but there are still no import/prune/bulk-delete/
   mutation-snapshot/revision-receipt/search/timeline/around routes and no
@@ -230,25 +266,40 @@ with `include_str!`; CI needs no Node toolchain.
   `/api/model/set`, or model assignment side effects on live sessions (the
   saved default applies to new sessions; per-session locks use
   `/api/sessions/{id}/model`).
-- **Config / env writes**: config/env remain read-only except the bounded
-  main-model assignment route above. No `PUT /api/config`, raw YAML editing,
-  env set/delete/reveal, custom endpoint CRUD/validate, provider OAuth, or
-  dashboard font/theme/plugin persistence. `/api/env` catalog provider metadata
-  is simplified (provider grouping/category metadata are not derived from the
-  unified catalog).
-- **Tools / skills**: read-only. No toolset toggle/env/provider/model/post-setup
-  writes, terminal backend selection, computer-use status, skill editor/create/
-  toggle/lock/hub/usage/lock provenance. `provenance` is always `agent`,
-  `locked` false and `usage` 0; plugin/bundled/hub/external classification is
-  not implemented. Terminal backend probes report non-local backends as
-  `needs_setup` without probing Docker/SSH/Modal/Daytona.
+- **Config / env write limits**: `PUT /api/config` does not support raw YAML
+  editing/replacement, credential mirror rotation or secret lifecycle sync with
+  `auth.json` credential pools/`config.yaml` mirrors after env set/delete, custom
+  endpoint CRUD/validate, provider OAuth, or dashboard font/theme/plugin
+  persistence. `POST /api/env/reveal` audits to `dashboard-auth.log` rather than an
+  app log. `/api/env` catalog provider metadata is simplified (provider grouping/
+  category metadata are not derived from the unified catalog), and `GET /api/env`
+  keeps its existing layered/process resolution behavior for redacted presence
+  rows.
+- **Tools / skills limits**: toolset toggles write `platform_toolsets.<platform>`
+  only (no post-setup install spawning, provider/model/env panel writes, computer-
+  use permissions, `known_builtin_toolsets` bookkeeping or
+  `agent.disabled_toolsets` reconciliation); terminal backend probes still report
+  non-local backends as `needs_setup` without probing Docker/SSH/Modal/Daytona.
+  Skills lack lock/usage sidecar management (`locked` stays false and `usage` 0),
+  hub search/install/scan/uninstall, skill prompt-cache invalidation and the hub
+  `provenance` classification; delete is exposed as `/api/skills/{name}` /
+  `?name=` beyond upstream's create/edit/toggle surface.
+- **Profile administration limits**: rename, SOUL/description/model editing,
+  export/import, setup-command/open-terminal/describe-auto, desktop overlay,
+  alias/wrapper creation and live multiplexer hot-serving are not ported.
+  Profile create is bounded to the existing core create/clone behavior (no
+  credential mirroring, auth sharing, MCP server seeding, hub skill installs or
+  `keep_skills` filtering from upstream's provisioning chain). The listener still
+  serves one profile per process.
 - **Dashboard plugins / themes**: plugin discovery/hub/install/assets and theme
   definitions/user theme discovery are not ported; only the built-in theme name
   list and active `dashboard.theme` value are returned. No `/ds-assets/`,
   `/fonts/`, `/dashboard-plugins/` routes.
 - **Other web routers**: analytics, cron UI, MCP OAuth, files/uploads, audio,
-  ops/diagnostics, profiles, git, messaging, transfer, webapp/relay, logs,
+  ops/diagnostics, git, messaging, transfer, webapp/relay, logs,
   portal/cloud, curator, learning graph and SSH ownership routes are not ported.
+  Profile session fan-out/tree routes are also not ported; profile
+  create/clone/list/active/delete are the bounded administration subset.
   Memory-provider status/selection/config/reset routes are ported
   (`GET /api/memory`, `PUT /api/memory/provider`, `POST /api/memory/reset`,
   `GET/PUT /api/memory/providers/{name}/config`); the provider dependency

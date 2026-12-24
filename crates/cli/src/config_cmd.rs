@@ -36,97 +36,6 @@ const SHOW_API_KEYS: [(&str, &str); 10] = [
     ("BROWSER_USE_API_KEY", "Browser Use"),
     ("FAL_KEY", "FAL"),
 ];
-const LAUNCH_ONLY: [&str; 4] = [
-    "HERMES_MANAGED_DIR",
-    "HERMES_HOME",
-    "GATEWAY_STATUS_REPORT_URL",
-    "HERMES_INSTALL_STATE_DIR",
-];
-/// Upstream `_ENV_VAR_NAME_DENY_PREFIXES`: families that steer execution or config injection.
-const ENV_DENY_PREFIXES: [&str; 3] = ["LD_", "DYLD_", "GIT_CONFIG_"];
-/// Upstream `_ENV_VAR_NAME_DENYLIST` (hermes_cli/config.py): names that influence how the next
-/// subprocess executes, or Hermes runtime location and security policy. Enforced on write only.
-/// `HOME`, `USER` and `LOGNAME` are kept from the port's earlier list.
-const ENV_DENYLIST: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "LD_DEBUG",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
-    "DYLD_FALLBACK_FRAMEWORK_PATH",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONSTARTUP",
-    "PYTHONUSERBASE",
-    "PYTHONEXECUTABLE",
-    "PYTHONNOUSERSITE",
-    "PYTHONBREAKPOINT",
-    "PYTHONCASEOK",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "PERL5OPT",
-    "PERL5LIB",
-    "PERLLIB",
-    "RUBYOPT",
-    "RUBYLIB",
-    "CLASSPATH",
-    "JAVA_TOOL_OPTIONS",
-    "_JAVA_OPTIONS",
-    "JDK_JAVA_OPTIONS",
-    "GOFLAGS",
-    "RUSTFLAGS",
-    "PATH",
-    "SHELL",
-    "BROWSER",
-    "EDITOR",
-    "VISUAL",
-    "PAGER",
-    "MANPAGER",
-    "GIT_SSH_COMMAND",
-    "GIT_EXEC_PATH",
-    "GIT_SHELL",
-    "GIT_SSH",
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    "SUDO_ASKPASS",
-    "GIT_EDITOR",
-    "GIT_SEQUENCE_EDITOR",
-    "GIT_PAGER",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_PROXY_COMMAND",
-    "GIT_TEMPLATE_DIR",
-    "GIT_DIR",
-    "BASH_ENV",
-    "ENV",
-    "ZDOTDIR",
-    "PROMPT_COMMAND",
-    "VIMINIT",
-    "EXINIT",
-    "HERMES_HOME",
-    "HERMES_PROFILE",
-    "HERMES_CONFIG",
-    "HERMES_ENV",
-    "HERMES_CONFIG_PATH",
-    "HERMES_ENV_PATH",
-    "HERMES_OPTIONAL_MCPS",
-    "HERMES_YOLO_MODE",
-    "HERMES_ACCEPT_HOOKS",
-    "HERMES_REDACT_SECRETS",
-    "HERMES_INTERACTIVE",
-    "HERMES_EXEC_ASK",
-    "HERMES_GATEWAY_SESSION",
-    "HERMES_CRON_SESSION",
-    "HERMES_SINGLE_QUERY_SESSION",
-    "HERMES_SESSION_KEY",
-    "HERMES_SESSION_PLATFORM",
-    "HOME",
-    "USER",
-    "LOGNAME",
-];
-
 #[derive(Subcommand)]
 pub enum ConfigAction {
     /// Show current configuration.
@@ -4390,116 +4299,21 @@ pub(crate) fn write_config(root: &Path, content: &str) -> Result<()> {
 }
 
 pub(crate) fn set_env_value(root: &Path, key: &str, value: &str) -> Result<()> {
-    let key = key.to_ascii_uppercase();
-    refuse_managed_env_key(&key, "set")?;
-    validate_env_key(&key)?;
-    let mut lines: Vec<String> = fs::read_to_string(env_path(root))
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let assignment = format_env_value(&key, value);
-    let mut found = false;
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        let (prefix, body) = if let Some(rest) = trimmed.strip_prefix("export ") {
-            ("export ", rest)
-        } else {
-            ("", trimmed)
-        };
-        if body
-            .split_once('=')
-            .is_some_and(|(name, _)| name.trim() == key)
-        {
-            *line = format!("{prefix}{assignment}");
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        lines.push(assignment);
-    }
-    write_env(root, &lines.join("\n"))
+    hermes_config::env_file::set_env_value(root, key, value)
 }
 
 pub(crate) fn unset_env_value(root: &Path, key: &str) -> Result<bool> {
-    let key = key.to_ascii_uppercase();
-    refuse_managed_env_key(&key, "unset")?;
-    validate_env_key(&key)?;
-    let path = env_path(root);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("read profile .env"),
-    };
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let before = lines.len();
-    lines.retain(|line| {
-        let trimmed = line.trim_start();
-        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-        !body
-            .split_once('=')
-            .is_some_and(|(name, _)| name.trim() == key)
-    });
-    if lines.len() == before {
-        return Ok(false);
-    }
-    write_env(root, &lines.join("\n"))?;
-    Ok(true)
+    hermes_config::env_file::remove_env_value(root, key)
 }
 
+#[cfg(test)]
 fn validate_env_key(key: &str) -> Result<()> {
-    ensure!(
-        // Upstream `_ENV_VAR_NAME_RE` (config.py:84): `^[A-Za-z_][A-Za-z0-9_]*$`.
-        key.chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
-            && key
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
-        "invalid environment key {key:?}"
-    );
-    ensure!(
-        !LAUNCH_ONLY.contains(&key)
-            && !ENV_DENYLIST.contains(&key)
-            && !ENV_DENY_PREFIXES
-                .iter()
-                .any(|prefix| key.starts_with(prefix)),
-        "refusing to write {key}: it is launch-only or on the writer denylist (names that \
-         influence subprocess execution or Hermes runtime location and security policy); \
-         edit the profile .env directly if you really need it"
-    );
-    Ok(())
+    hermes_config::env_file::validate_env_key(key)
 }
 
+#[cfg(test)]
 fn format_env_value(key: &str, value: &str) -> String {
-    // Upstream `_quote_env_value` (config.py:2434): quote values with `#`, quotes or any whitespace.
-    if value.contains(['\n', '\r', '"', '\'', '#']) || value.chars().any(char::is_whitespace) {
-        format!(
-            "{key}={}",
-            serde_json::to_string(value).expect("string serializes")
-        )
-    } else {
-        format!("{key}={value}")
-    }
-}
-
-fn write_env(root: &Path, content: &str) -> Result<()> {
-    fs::create_dir_all(root)?;
-    let path = env_path(root);
-    let mut updated = content.to_owned();
-    if !updated.is_empty() {
-        updated.push('\n');
-    }
-    let mut staged = tempfile::NamedTempFile::new_in(root).context("stage profile .env")?;
-    staged
-        .write_all(updated.as_bytes())
-        .context("write profile .env")?;
-    staged
-        .persist(&path)
-        .map_err(|error| error.error)
-        .context("replace profile .env")?;
-    Ok(())
+    hermes_config::env_file::format_env_value(key, value)
 }
 
 const PLATFORM_IDS: [&str; 36] = [
