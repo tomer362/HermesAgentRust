@@ -129,19 +129,19 @@ pub fn pool_summary_and_limit(
                 dead += 1;
                 "dead"
             }
-            Some(STATUS_EXHAUSTED) => {
+            Some(STATUS_EXHAUSTED)
                 if credential
                     .exhausted_until(sole)
-                    .is_some_and(|until| now < until)
-                {
-                    exhausted += 1;
-                    "exhausted"
-                } else {
-                    if !credential.runtime_key().trim().is_empty() {
-                        available += 1;
-                    }
-                    "ok"
+                    .is_some_and(|until| now < until) =>
+            {
+                exhausted += 1;
+                "exhausted"
+            }
+            Some(STATUS_EXHAUSTED) => {
+                if !credential.runtime_key().trim().is_empty() {
+                    available += 1;
                 }
+                "ok"
             }
             _ => {
                 if !credential.runtime_key().trim().is_empty() {

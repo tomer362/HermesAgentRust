@@ -201,6 +201,7 @@ fn custom_provider_aliases(name: &str, slug: &str) -> Vec<String> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row_metadata_fields(
     row: &mut Map<String, Value>,
     root: &Path,

@@ -619,26 +619,26 @@ pub async fn run(root: &Path, options: ModelOptions) -> Result<()> {
     println!("Current provider: {provider}");
     let current_model_name = if model == "(not set)" { "" } else { &model };
     let current_provider_name = if provider == "(auto)" { "" } else { &provider };
-    if !current_model_name.is_empty() {
-        if let Some(info) = models_dev::get_model_info(
+    if !current_model_name.is_empty()
+        && let Some(info) = models_dev::get_model_info(
             &registry,
             current_provider_name,
             current_model_name,
             Some(&config_value),
-        ) {
-            println!("Context window:   {} tokens", info.context_window);
-            println!("Capabilities:     {}", info.format_capabilities());
-            if info.has_cost_data() {
-                println!(
-                    "Pricing:          {} input / {} output per Mtok",
-                    hermes_providers::pricing::format_price_per_mtok(
-                        &hermes_providers::pricing::per_token(info.cost_input)
-                    ),
-                    hermes_providers::pricing::format_price_per_mtok(
-                        &hermes_providers::pricing::per_token(info.cost_output)
-                    ),
-                );
-            }
+        )
+    {
+        println!("Context window:   {} tokens", info.context_window);
+        println!("Capabilities:     {}", info.format_capabilities());
+        if info.has_cost_data() {
+            println!(
+                "Pricing:          {} input / {} output per Mtok",
+                hermes_providers::pricing::format_price_per_mtok(
+                    &hermes_providers::pricing::per_token(info.cost_input)
+                ),
+                hermes_providers::pricing::format_price_per_mtok(
+                    &hermes_providers::pricing::per_token(info.cost_output)
+                ),
+            );
         }
     }
     println!();

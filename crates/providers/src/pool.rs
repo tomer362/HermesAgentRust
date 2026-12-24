@@ -731,12 +731,13 @@ impl Pool {
                 .iter()
                 .filter_map(|entry| entry.model_cooldown_until(Some(model), now))
                 .collect();
-            if !usable.is_empty() && waits.len() == usable.len() {
-                if let Some(until) = waits.into_iter().fold(None, |min: Option<f64>, value| {
+            if !usable.is_empty()
+                && waits.len() == usable.len()
+                && let Some(until) = waits.into_iter().fold(None, |min: Option<f64>, value| {
                     Some(min.map_or(value, |m| m.min(value)))
-                }) {
-                    cooled.insert(model.clone(), until);
-                }
+                })
+            {
+                cooled.insert(model.clone(), until);
             }
         }
         (!cooled.is_empty()).then_some(PoolLimitState::Models { models: cooled })

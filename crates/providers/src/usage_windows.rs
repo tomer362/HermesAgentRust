@@ -204,8 +204,8 @@ pub fn parse_timestamp(value: &Value) -> Option<f64> {
             if let Ok(number) = text.parse::<f64>() {
                 return number.is_finite().then_some(number);
             }
-            let normalized = if text.ends_with('Z') {
-                format!("{}+00:00", &text[..text.len() - 1])
+            let normalized = if let Some(stripped) = text.strip_suffix('Z') {
+                format!("{stripped}+00:00")
             } else {
                 text.to_owned()
             };

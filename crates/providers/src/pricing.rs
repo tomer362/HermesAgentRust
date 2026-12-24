@@ -236,18 +236,18 @@ pub fn parse_pricing_payload(
             entry.usage_multiplier = Some(multiplier);
         }
         if include_sale_original {
-            if let Some(name) = object.get("name").and_then(Value::as_str).map(str::trim) {
-                if !name.is_empty() && name != mid {
-                    entry.name = Some(name.to_owned());
-                }
+            if let Some(name) = object.get("name").and_then(Value::as_str).map(str::trim)
+                && !name.is_empty()
+                && name != mid
+            {
+                entry.name = Some(name.to_owned());
             }
-            if let Some(supported) = object.get("supported_parameters").and_then(Value::as_array) {
-                if !supported
+            if let Some(supported) = object.get("supported_parameters").and_then(Value::as_array)
+                && !supported
                     .iter()
                     .any(|param| param.as_str() == Some("tools"))
-                {
-                    entry.tools = Some(false);
-                }
+            {
+                entry.tools = Some(false);
             }
             if crate::catalog::catalog_item_is_generation(&item) {
                 entry.generation = Some(true);
@@ -624,6 +624,7 @@ impl PricingCache {
     }
 
     /// Fetch-or-cache with an injected fetch callback (no network in this module).
+    #[allow(clippy::too_many_arguments)]
     pub fn fetch_with(
         &self,
         base_url: &str,
