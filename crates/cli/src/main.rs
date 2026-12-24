@@ -2108,7 +2108,7 @@ async fn run() -> Result<()> {
             let plugin_turn_hooks = plugin_host
                 .clone()
                 .map(|host| host as Arc<dyn hermes_runtime::TurnHooks>);
-            let (tools, memory_manager, _lifecycle_hooks) =
+            let (mut tools, memory_manager, _lifecycle_hooks) =
                 crate::memory_host::attach(&root, id.as_str(), "cli", tools, plugin_turn_hooks);
             let profile_config =
                 ModelConfig::parse_for_profile(&root, &profiles::read_config(&root)?)
@@ -2196,6 +2196,7 @@ async fn run() -> Result<()> {
                 host_base_url.clone(),
                 host_mode,
             );
+            let approval_context = tools.approval_context();
             let host = std::sync::Arc::new(hermes_tools::delegation::DelegationHost::new(
                 hermes_tools::delegation::DelegationHostOptions {
                     profile: root.clone(),
@@ -2214,9 +2215,29 @@ async fn run() -> Result<()> {
                         .as_ref()
                         .and_then(FixtureModel::delegation_schedule),
                     compaction: compaction.clone(),
+                    approval_context,
                 },
             ));
-            let mut tools = tools.with_delegation_host(host);
+            let host_dyn: Arc<dyn hermes_runtime::subagent::SubagentHost> = host.clone();
+            let mut interactive_subagents = None;
+            if interactive_chat {
+                let runner = Arc::new(hermes_runtime::subagent::HostBackgroundRunner::new(
+                    Arc::clone(&host_dyn),
+                ));
+                let registry = Arc::new(
+                    hermes_runtime::subagent::BackgroundSubagentRegistry::new(
+                        runner,
+                        Arc::new(hermes_runtime::clock::SystemClock),
+                        root.clone(),
+                    )
+                    .with_journal(Arc::new(hermes_sqlite::SqliteSubagentJournal::new(
+                        root.clone(),
+                    ))),
+                );
+                tools = tools.with_subagent_registry(Arc::clone(&registry));
+                interactive_subagents = Some(registry);
+            }
+            let mut tools = tools.with_delegation_host(host_dyn);
             let prompt_identity = if fixture.is_some() {
                 PromptIdentity::new(None, None, "cli")
             } else {
@@ -2438,6 +2459,7 @@ async fn run() -> Result<()> {
                     plugin_host: plugin_host.clone(),
                     prompt_cache: Some(prompt_cache),
                     memory_manager: memory_manager.clone(),
+                    subagents: interactive_subagents,
                 })
                 .await?;
             } else {

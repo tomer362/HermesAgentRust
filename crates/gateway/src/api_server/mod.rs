@@ -1655,6 +1655,7 @@ async fn prepare_gateway_turn(
             parent_api_key: host_api_key,
             fixture: None,
             compaction: Some(compaction.clone()),
+            approval_context: hermes_tools::write_file::ApprovalContext::UnattendedPlatform,
         },
     ));
     let mut tools = tools

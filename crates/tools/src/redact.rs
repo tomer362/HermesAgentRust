@@ -237,24 +237,107 @@ fn mask_token(token: &str) -> String {
     head
 }
 
-/// Redact model-facing child summary/error strings in a `delegate_task` result object.
-/// Mirrors upstream `redact_child_result` for the fields this port returns.
+/// Redact model-facing child summary/error strings and nested trace metadata in a
+/// `delegate_task` result object. Mirrors upstream `redact_child_result` for the fields this
+/// port returns: accounting/host-owned metadata is preserved, child-produced values are scrubbed
+/// recursively (tool traces, targets, schema errors, nested batch results).
 pub fn redact_sensitive_value(value: &mut serde_json::Value) {
-    let Some(results) = value
+    if let Some(results) = value
         .get_mut("results")
         .and_then(serde_json::Value::as_array_mut)
-    else {
+    {
+        for entry in results {
+            redact_child_entry(entry);
+        }
+    } else if value.get("summary").is_some() || value.get("error").is_some() {
+        redact_child_entry(value);
+    }
+}
+
+fn redact_child_entry(entry: &mut serde_json::Value) {
+    let Some(object) = entry.as_object_mut() else {
+        redact_child_value(entry);
         return;
     };
-    for entry in results {
-        let Some(object) = entry.as_object_mut() else {
+    let original_summary = object
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    for (key, value) in object.iter_mut() {
+        if matches!(
+            key.as_str(),
+            "task_index" | "model" | "group" | "_child_role" | "status" | "exit_reason" | "subagent_id"
+        ) {
             continue;
-        };
-        for key in ["summary", "error", "schema_note"] {
-            if let Some(serde_json::Value::String(text)) = object.get_mut(key) {
-                *text = redact_sensitive_text(text, false);
+        }
+        if matches!(key.as_str(), "summary" | "error" | "schema_note") {
+            if let Some(text) = value.as_str() {
+                *value = serde_json::Value::String(redact_sensitive_text(text, false));
+            }
+        } else if matches!(key.as_str(), "schema_errors") {
+            redact_child_value(value);
+        } else if matches!(
+            key.as_str(),
+            "tool_trace" | "live_transcript" | "tokens" | "cost_usd" | "cost_status"
+                | "schema_valid" | "schema_retries" | "truncated" | "api_calls"
+                | "duration_seconds"
+        ) {
+            redact_child_value(value);
+        } else {
+            redact_child_value(value);
+        }
+    }
+    let changed = original_summary.as_deref()
+        != object
+            .get("summary")
+            .and_then(serde_json::Value::as_str);
+    if changed && object.get("schema_valid") == Some(&serde_json::Value::Bool(true)) {
+        object.insert("schema_valid".to_owned(), serde_json::Value::Bool(false));
+        object.remove("schema_errors");
+        object.remove("schema_note");
+        object.insert(
+            "schema_errors".to_owned(),
+            serde_json::json!(["The redacted summary has not been validated against the original output_schema."]),
+        );
+        object.insert(
+            "schema_note".to_owned(),
+            serde_json::Value::String(
+                "Secret redaction changed the delivered summary; do not treat it as validated output."
+                    .to_owned(),
+            ),
+        );
+    } else if changed {
+        object.remove("schema_errors");
+    }
+}
+
+fn redact_child_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = redact_sensitive_text(text, false);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_child_value(item);
             }
         }
+        serde_json::Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if is_secret_field_name(key) {
+                    if let Some(text) = item.as_str() {
+                        *item = serde_json::Value::String(redact_sensitive_text(
+                            &serde_json::json!({ key: text }).to_string(),
+                            false,
+                        ));
+                    } else {
+                        redact_child_value(item);
+                    }
+                } else {
+                    redact_child_value(item);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

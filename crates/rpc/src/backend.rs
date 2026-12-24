@@ -19,13 +19,17 @@ use hermes_contracts::{Message, SessionId, TokenUsage, TurnEvent};
 use hermes_providers::{ApiMode, ChatModel, FixtureModel};
 use hermes_providers::{auxiliary, custom as providers};
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, PromptChoice, SessionApprovals};
+use hermes_runtime::clock::SystemClock;
 use hermes_runtime::compaction::CompactionPolicy;
 use hermes_runtime::reliability::ReliabilityPolicy;
+use hermes_runtime::subagent::{
+    BackgroundSubagentRegistry, HostBackgroundRunner, SubagentHost,
+};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Session, SteerQueue, ToolDispatcher, ToolPreparation,
     TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
 };
-use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession};
+use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
 use hermes_tools::dispatcher::platform_default_toolsets;
 use hermes_tools::workspace::Workspace;
@@ -135,6 +139,11 @@ pub struct ProfileBackend {
     fixture: Option<PathBuf>,
     platform: String,
     timeout: Duration,
+    /// Shared with [`crate::RpcServer`] so `subagent.*` methods see the registry the turn's
+    /// `delegate_task` tool dispatches into.
+    subagent_registry_slot:
+        Option<Arc<std::sync::Mutex<Option<Arc<BackgroundSubagentRegistry>>>>>,
+    subagent_runner: std::sync::Mutex<Option<Arc<HostBackgroundRunner>>>,
 }
 
 impl ProfileBackend {
@@ -144,12 +153,69 @@ impl ProfileBackend {
             fixture: None,
             platform: DEFAULT_PLATFORM.to_owned(),
             timeout: DEFAULT_TURN_TIMEOUT,
+            subagent_registry_slot: None,
+            subagent_runner: std::sync::Mutex::new(None),
         }
     }
 
     pub fn with_fixture(mut self, fixture: PathBuf) -> Self {
         self.fixture = Some(fixture);
         self
+    }
+
+    pub fn with_subagent_registry_slot(
+        mut self,
+        slot: Arc<std::sync::Mutex<Option<Arc<BackgroundSubagentRegistry>>>>,
+    ) -> Self {
+        self.subagent_registry_slot = Some(slot);
+        self
+    }
+
+    fn subagent_registry(
+        &self,
+        host: Arc<dyn SubagentHost>,
+        root: &Path,
+    ) -> Arc<BackgroundSubagentRegistry> {
+        let Some(slot) = &self.subagent_registry_slot else {
+            let runner = Arc::new(HostBackgroundRunner::new(host));
+            return Arc::new(
+                BackgroundSubagentRegistry::new(
+                    runner,
+                    Arc::new(SystemClock),
+                    root.to_path_buf(),
+                )
+                .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf()))),
+            );
+        };
+        let mut slot_guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = slot_guard.as_ref() {
+            if let Some(runner) = self
+                .subagent_runner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                runner.set_host(host);
+            }
+            return Arc::clone(existing);
+        }
+        let runner = Arc::new(HostBackgroundRunner::new(host));
+        let registry = Arc::new(
+            BackgroundSubagentRegistry::new(
+                Arc::clone(&runner) as Arc<dyn hermes_runtime::subagent::BackgroundSubagentRunner>,
+                Arc::new(SystemClock),
+                root.to_path_buf(),
+            )
+            .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf()))),
+        );
+        *self
+            .subagent_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runner);
+        *slot_guard = Some(Arc::clone(&registry));
+        registry
     }
 
     pub fn with_platform(mut self, platform: impl Into<String>) -> Self {
@@ -533,6 +599,72 @@ impl ProfileBackend {
         if let Some(search_config) = hermes_tools::deferral::config_from_yaml(&raw_config) {
             tools = tools.with_tool_search(search_config);
         }
+        let host_workspace_root = tools.workspace_root().map(PathBuf::from);
+        let host_toolsets = tools.selected_toolsets();
+        let host_mcp_tools = tools.mcp_tools();
+        let host_approval_context = tools.approval_context();
+        let fixture_schedule = self
+            .fixture
+            .as_ref()
+            .and_then(|path| FixtureModel::open(path).ok())
+            .and_then(|model| model.delegation_schedule());
+        let (host_base_url, host_mode, host_api_key) = if self.fixture.is_some() {
+            let base = config.base_url.clone().unwrap_or_default();
+            let mode = ApiMode::resolve_for(
+                provider_name.as_deref(),
+                None,
+                config.api_mode.as_deref(),
+                &base,
+                Some(&model_name),
+            )
+            .unwrap_or(ApiMode::ChatCompletions);
+            (base, mode, None)
+        } else {
+            let base = route
+                .as_ref()
+                .map(|route| route.base_url.clone())
+                .or_else(|| config.base_url.clone())
+                .unwrap_or_default();
+            let mode = match &route {
+                Some(route) => route.mode,
+                None => ApiMode::resolve_for(
+                    provider_name.as_deref(),
+                    None,
+                    config.api_mode.as_deref(),
+                    &base,
+                    Some(&model_name),
+                )
+                .unwrap_or(ApiMode::ChatCompletions),
+            };
+            let key = route
+                .as_ref()
+                .map(|route| route.key.clone())
+                .filter(|key| !key.is_empty());
+            (base, mode, key)
+        };
+        let host: Arc<dyn SubagentHost> = Arc::new(hermes_tools::delegation::DelegationHost::new(
+            hermes_tools::delegation::DelegationHostOptions {
+                profile: root.clone(),
+                workspace_root: host_workspace_root,
+                workspace_state: root.clone(),
+                toolsets: host_toolsets,
+                mcp_tools: host_mcp_tools,
+                depth: 0,
+                parent_session_id: Some(request.session_id.to_string()),
+                parent_model: model_name.clone(),
+                parent_provider: provider_name.clone(),
+                parent_base_url: host_base_url,
+                parent_mode: host_mode,
+                parent_api_key: host_api_key,
+                fixture: fixture_schedule,
+                compaction: None,
+                approval_context: host_approval_context,
+            },
+        ));
+        let registry = self.subagent_registry(Arc::clone(&host), &root);
+        tools = tools
+            .with_delegation_host(host)
+            .with_subagent_registry(registry);
 
         let soul = read_soul(&root).context("read profile SOUL.md")?;
         let static_system_prefix = tools.static_system_prefix(soul.as_deref());

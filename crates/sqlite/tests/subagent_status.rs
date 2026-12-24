@@ -1,0 +1,114 @@
+#![forbid(unsafe_code)]
+
+use std::str::FromStr;
+
+use hermes_contracts::SessionId;
+use hermes_runtime::subagent::{SubagentJournal, SubagentStatusRecord};
+use hermes_sqlite::{
+    SqliteSession, SqliteSubagentJournal, SUBAGENT_LINEAGE_STATUS_KEY, SUBAGENT_STATUS_PREFIX,
+    list_subagent_statuses, load_subagent_status, save_subagent_status, set_delegation_lineage,
+    state_meta_get_sync, state_meta_list_prefix, state_meta_set_sync,
+};
+
+#[tokio::test]
+async fn subagent_status_and_tail_reuse_state_meta_and_lineage_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("profile");
+    std::fs::create_dir_all(&root).unwrap();
+    let parent = "parent-session".to_owned();
+    let child_id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let _session = SqliteSession::open(root.clone(), child_id.clone(), false)
+        .await
+        .unwrap();
+    set_delegation_lineage(
+        root.clone(),
+        child_id.clone(),
+        &parent,
+        "sa-0-status",
+        Some("child-model"),
+        Some("custom"),
+    )
+    .await
+    .unwrap();
+
+    let running = SubagentStatusRecord {
+        subagent_id: "sa-0-status".to_owned(),
+        delegation_id: "deleg_1".to_owned(),
+        task_index: 0,
+        parent_session_id: Some(parent.clone()),
+        child_session_id: Some(child_id.to_string()),
+        goal: "inspect parser".to_owned(),
+        model: Some("child-model".to_owned()),
+        status: "running".to_owned(),
+        exit_reason: None,
+        started_at: 100.0,
+        updated_at: 100.0,
+        completed_at: None,
+        live_transcript: Some(
+            root.join("cache/delegation/live/deleg_1/task-0.log")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        transcript_tail: Some("kickoff: inspect parser".to_owned()),
+        summary: None,
+        error: None,
+        resume: None,
+        missed_steer: None,
+        root: None,
+    };
+    save_subagent_status(&root, &running).unwrap();
+    let loaded = load_subagent_status(&root, "sa-0-status").unwrap().unwrap();
+    assert_eq!(loaded.status, "running");
+    assert_eq!(loaded.goal, "inspect parser");
+    assert_eq!(loaded.transcript_tail.as_deref(), Some("kickoff: inspect parser"));
+
+    let prefix_rows = state_meta_list_prefix(&root, SUBAGENT_STATUS_PREFIX).unwrap();
+    assert_eq!(prefix_rows.len(), 1);
+    assert_eq!(prefix_rows[0].0, "subagent.status.sa-0-status");
+    assert!(
+        state_meta_get_sync(&root, "subagent.status.sa-0-status")
+            .unwrap()
+            .unwrap()
+            .contains("inspect parser")
+    );
+
+    // A malformed sibling row stays out of the roster without hiding valid records.
+    state_meta_set_sync(&root, "subagent.status.broken", "{not json").unwrap();
+    let journal = SqliteSubagentJournal::new(root.clone());
+    let completed = SubagentStatusRecord {
+        status: "completed".to_owned(),
+        exit_reason: Some("completed".to_owned()),
+        updated_at: 105.0,
+        completed_at: Some(105.0),
+        transcript_tail: Some("end status=completed".to_owned()),
+        summary: Some("done".to_owned()),
+        ..running.clone()
+    };
+    journal.record(&completed);
+    let rows = list_subagent_statuses(&root).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].subagent_id, "sa-0-status");
+    assert_eq!(rows[0].status, "completed");
+    assert_eq!(rows[0].transcript_tail.as_deref(), Some("end status=completed"));
+    assert_eq!(rows[0].parent_session_id.as_deref(), Some(parent.as_str()));
+
+    // Lineage markers stamped at spawn survive, with `_delegate_status` mirrored.
+    let database = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let model_config: String = database
+        .query_row(
+            "SELECT model_config FROM session_metadata WHERE session_id = ?1",
+            [child_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let model_config: serde_json::Value = serde_json::from_str(&model_config).unwrap();
+    assert_eq!(model_config["_delegate_from"], serde_json::json!(parent));
+    assert_eq!(
+        model_config["_subagent_id"],
+        serde_json::json!("sa-0-status")
+    );
+    assert_eq!(
+        model_config[SUBAGENT_LINEAGE_STATUS_KEY],
+        serde_json::json!("completed")
+    );
+}

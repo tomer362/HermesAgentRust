@@ -25,6 +25,7 @@ mod session_resources;
 mod session_search;
 mod state_meta;
 mod store_health;
+mod subagent_status;
 mod tool_pin;
 
 pub use approval::SqliteApprovalGrants;
@@ -120,6 +121,11 @@ pub use state_meta::{
 };
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,
+};
+pub use subagent_status::{
+    SUBAGENT_LINEAGE_STATUS_KEY, SUBAGENT_STATUS_PREFIX, SqliteSubagentJournal,
+    list_subagent_statuses, load_subagent_status, save_subagent_status, status_key,
+    update_subagent_lineage_status,
 };
 pub use tool_pin::{stored_tool_pin, write_tool_pin};
 

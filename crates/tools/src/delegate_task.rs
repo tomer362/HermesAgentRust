@@ -11,7 +11,10 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use hermes_runtime::subagent::{MAX_TASK_IMAGES, SubagentHost, SubagentTask, run_delegation};
+use hermes_runtime::subagent::{
+    BackgroundDispatchOptions, BackgroundSubagentRegistry, MAX_TASK_IMAGES, SubagentHost,
+    SubagentTask, run_delegation,
+};
 
 pub const TOOL: &str = "delegate_task";
 const MIN_BATCH_GOAL_LEN: usize = 10;
@@ -23,7 +26,7 @@ static TEMPLATE_MARKER: LazyLock<Regex> = LazyLock::new(|| {
         .expect("template marker regex")
 });
 
-const DESCRIPTION_HEAD: &str = "Spawn isolated subagents. Each gets its own conversation, terminal session, and toolset, and only its final summary returns to you.\n\nParallel children are joined and their results return in this tool call. This port runs delegations synchronously; background control actions (list/steer/stop/continue) are not available.\n\nUSE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\nDO NOT USE FOR (use these instead):\n- Mechanical multi-step work with no reasoning needed -> execute_code\n- A single tool call -> call the tool directly\n- Tasks needing user interaction -> subagents cannot ask questions\n\nRULES:\n- Children know nothing of this conversation: pass everything needed via 'context', including any required output language, tone, or style (e.g. \"respond in Chinese\").\n- Child summaries are SELF-REPORTS, not verified facts: a child claiming \"uploaded successfully\" or \"file written\" may be wrong. For external side effects (uploads, remote writes, publishing), require a verifiable handle (URL, ID, absolute path) and verify it yourself before telling the user the operation succeeded.\n- Children cannot close tracked work: a child asked to close it returns findings instead; the parent applies the transition.";
+const DESCRIPTION_HEAD: &str = "Spawn isolated subagents. Each gets its own conversation, terminal session, and toolset, and only its final summary returns to you.\n\nParallel children are joined and their results return in this tool call by default. Pass background=true to dispatch live background children; action list/steer/stop/continue control them (list/steer/stop) and resume finished children (continue).\n\nUSE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\nDO NOT USE FOR (use these instead):\n- Mechanical multi-step work with no reasoning needed -> execute_code\n- A single tool call -> call the tool directly\n- Tasks needing user interaction -> subagents cannot ask questions\n\nRULES:\n- Children know nothing of this conversation: pass everything needed via 'context', including any required output language, tone, or style (e.g. \"respond in Chinese\").\n- Child summaries are SELF-REPORTS, not verified facts: a child claiming \"uploaded successfully\" or \"file written\" may be wrong. For external side effects (uploads, remote writes, publishing), require a verifiable handle (URL, ID, absolute path) and verify it yourself before telling the user the operation succeeded.\n- Children cannot close tracked work: a child asked to close it returns findings instead; the parent applies the transition.";
 const DESCRIPTION_TAIL: &str = "- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml.";
 
 fn text_property(description: &str) -> Value {
@@ -34,6 +37,7 @@ fn text_property(description: &str) -> Value {
 /// (max concurrent children, spawn depth and independent-completion grouping).
 pub struct DelegateTask {
     host: Arc<Mutex<Option<Arc<dyn SubagentHost>>>>,
+    registry: Arc<Mutex<Option<Arc<BackgroundSubagentRegistry>>>>,
 }
 
 impl Default for DelegateTask {
@@ -46,6 +50,7 @@ impl DelegateTask {
     pub fn new() -> Self {
         Self {
             host: Arc::new(Mutex::new(None)),
+            registry: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -56,8 +61,22 @@ impl DelegateTask {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
     }
 
+    pub fn set_registry(&self, registry: Arc<BackgroundSubagentRegistry>) {
+        *self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
     fn host(&self) -> Option<Arc<dyn SubagentHost>> {
         self.host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn registry(&self) -> Option<Arc<BackgroundSubagentRegistry>> {
+        self.registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -123,12 +142,17 @@ impl DelegateTask {
             },
             "action": {
                 "type": "string",
-                "description": "Only 'spawn' is implemented in this port. Upstream's 'list', 'steer', 'stop' and 'continue' live-control actions require background delegation and return an explicit error here.",
+                "description": "Live control of background children: 'list' = ids/goals/status/transcripts; 'steer' = queue course-correction text into one child without stopping it; 'stop' = end one child early (partial result still returns); 'continue' = give a FINISHED child a follow-up, resuming its own conversation and returning like a spawn. Control actions return immediately; tasks are ignored unless spawning.",
                 "enum": ["spawn", "list", "steer", "stop", "continue"],
                 "default": "spawn",
             },
-            "subagent_id": text_property("Required upstream for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
-            "message": text_property("Required upstream for action='steer' or 'continue'."),
+            "background": {
+                "type": "boolean",
+                "description": "Opt in to background dispatch when the session supports it (default false joins parallel children and returns their results in this tool call, preserving synchronous batch behavior).",
+                "default": false,
+            },
+            "subagent_id": text_property("Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
+            "message": text_property("Required for action='steer' or 'continue'."),
         });
         json!({
             "name": TOOL,
@@ -166,9 +190,52 @@ impl DelegateTask {
         match action.as_str() {
             "" | "spawn" => {}
             "list" | "steer" | "stop" | "continue" => {
-                return Err(format!(
-                    "delegate_task action '{action}' is not available in this port: delegations run synchronously in the calling tool round and only action='spawn' is implemented."
-                ));
+                let registry = self.registry().ok_or_else(|| {
+                    format!(
+                        "delegate_task action '{action}' is not available in this session: background delegation is not enabled (one-shot sessions join children synchronously in the calling tool round)."
+                    )
+                })?;
+                let parent = host.parent_session_id().ok_or_else(|| {
+                    "delegate_task requires a parent agent context.".to_owned()
+                })?;
+                return match action.as_str() {
+                    "list" => Ok(registry.list(Some(&parent))),
+                    "steer" => {
+                        let subagent_id = arguments
+                            .get("subagent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let message = arguments
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        registry.steer(Some(&parent), subagent_id, message)
+                    }
+                    "stop" => {
+                        let subagent_id = arguments
+                            .get("subagent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        registry.stop(Some(&parent), subagent_id)
+                    }
+                    "continue" => {
+                        let subagent_id = arguments
+                            .get("subagent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let message = arguments
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        registry.continue_subagent(
+                            Some(&parent),
+                            subagent_id,
+                            message,
+                            BackgroundDispatchOptions::default(),
+                        )
+                    }
+                    _ => unreachable!("matched control action"),
+                };
             }
             other => {
                 return Err(format!(
@@ -185,6 +252,17 @@ impl DelegateTask {
             ));
         }
         let tasks = normalize_tasks(arguments, limits.max_concurrent_children)?;
+        let background = arguments
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if background && let Some(registry) = self.registry() {
+            return registry.dispatch(
+                host.parent_session_id(),
+                tasks,
+                BackgroundDispatchOptions::default(),
+            );
+        }
         run_delegation(host, tasks, cancel).await
     }
 }
