@@ -1441,9 +1441,17 @@ enum SkillsAction {
     },
     /// Re-enable bundled-skill seeding (undo opt-out).
     OptIn {
-        /// Re-seed bundled skills after removing the marker (not ported).
+        /// Re-seed bundled skills after removing the marker.
         #[arg(long)]
         sync: bool,
+    },
+    /// Backfill or restore official optional skills from repo source.
+    RepairOfficial {
+        name: String,
+        #[arg(long)]
+        restore: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Trust a project so its repo-local skills load.
     Trust {
@@ -1462,7 +1470,7 @@ enum SkillsAction {
     },
     /// List installed skills from the selected profile's skills directory.
     List {
-        /// Restrict to installed source types; only profile-local skills are loaded by this port.
+        /// Restrict to installed source types (local/create_dir/external/project roots are loaded).
         #[arg(long, default_value = "all", value_parser = ["all", "hub", "builtin", "local"])]
         source: String,
         /// Hide skills disabled in the selected profile's config.yaml.
@@ -1481,7 +1489,7 @@ enum SkillsAction {
         #[arg(long)]
         json: bool,
     },
-    /// Search installed skills and hub lock entries (remote registries not ported).
+    /// Search local skills plus configured Skills Hub registries.
     Search {
         query: String,
         #[arg(long, default_value = "all")]
@@ -1491,7 +1499,7 @@ enum SkillsAction {
         #[arg(long)]
         json: bool,
     },
-    /// Install a skill from a local directory (quarantine + Skills Guard scan + hub lock).
+    /// Install a skill from a local directory, URL or registry identifier (quarantine + scan).
     Install {
         identifier: String,
         #[arg(long, default_value = "")]
@@ -1509,7 +1517,7 @@ enum SkillsAction {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Check installed hub skills for updates (remote adapters not ported).
+    /// Check installed hub skills for upstream updates.
     Check { name: Option<String> },
     /// Re-scan installed hub skills; --deep adds the Python AST diagnostic.
     Audit {
@@ -3795,8 +3803,7 @@ async fn run() -> Result<()> {
             }
             SkillsAction::OptOut { remove, yes } => {
                 let root = profiles.select(cli.profile.as_deref())?;
-                let _ = yes;
-                skills_opt::opt_out(&root, remove)?;
+                skills_opt::opt_out(&root, remove, yes)?;
             }
             SkillsAction::OptIn { sync } => {
                 let root = profiles.select(cli.profile.as_deref())?;
@@ -3877,6 +3884,10 @@ async fn run() -> Result<()> {
             SkillsAction::Reset { name, restore, yes } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_hub_cmd::reset(&root, &name, restore, yes)?;
+            }
+            SkillsAction::RepairOfficial { name, restore, yes } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::repair_official(&root, &name, restore, yes)?;
             }
         },
         Action::Curator { action } => {

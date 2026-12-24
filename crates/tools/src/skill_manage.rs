@@ -1317,13 +1317,17 @@ impl SkillManage {
     fn is_external_location(&self, location: &SkillLocation) -> bool {
         let config = self.skills.config();
         let target = std::path::absolute(&location.root).unwrap_or_else(|_| location.root.clone());
-        hermes_config::skills::external_dirs(&self.profile, &config)
-            .iter()
-            .any(|root| {
-                let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-                let target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-                root == target
-            })
+        let target = std::fs::canonicalize(&target).unwrap_or(target);
+        let mut roots = hermes_config::skills::external_dirs(&self.profile, &config);
+        roots.extend(hermes_config::skills::project_skill_dirs_for(
+            &self.profile,
+            &config,
+            self.skills.project_cwd(),
+        ));
+        roots.iter().any(|root| {
+            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            root == target
+        })
     }
 
     fn profile_name(&self) -> String {

@@ -18,6 +18,15 @@ use sha2::{Digest, Sha256};
 use crate::skill_usage;
 use crate::skills_guard;
 
+pub mod http;
+pub mod remote;
+pub mod sources;
+pub mod zip;
+
+pub use http::{HttpClient, HttpRequest, HttpResponse, HubClient, ReqwestHttp};
+pub use remote::{HubRouter, HubSettings};
+pub use sources::{SkillBundle, SkillMeta, SkillSource};
+
 const EXCLUDED_BUNDLE_DIRS: &[&str] = &[
     ".git",
     ".hub",
@@ -483,19 +492,135 @@ pub fn install_directory(
             source_dir.display()
         ));
     }
+    let candidate = frontmatter_name(&files).unwrap_or_else(|| {
+        source_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("skill")
+            .to_owned()
+    });
     let name = match name_override.filter(|name| !name.trim().is_empty()) {
         Some(name) => validate_skill_name(name)?,
-        None => {
-            let candidate = frontmatter_name(&files).unwrap_or_else(|| {
-                source_dir
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("skill")
-                    .to_owned()
-            });
-            validate_skill_name(&candidate)?
-        }
+        None => validate_skill_name(&candidate)?,
     };
+    install_prepared(
+        profile,
+        name,
+        files,
+        category,
+        force,
+        source_label,
+        &source_dir.display().to_string(),
+        source_label,
+        trust_level,
+        None,
+    )
+}
+
+/// Convert a remote bundle's source into the scan source/trust used by the Skills Guard.
+/// Reserved origin markers (`official`, `agent-created`) never elevate a publisher-chosen
+/// identifier (a ClawHub slug named `official` stays community); only the official adapter's own
+/// optional-skills bytes get builtin trust, and its upstream catalog stubs get trusted.
+fn scan_source_for_bundle(bundle: &SkillBundle) -> (String, Option<String>) {
+    let metadata = bundle.metadata_object();
+    match bundle.source.as_str() {
+        "official" => {
+            if let Some(repo) = metadata.get("upstream_repo").and_then(Value::as_str)
+                && !repo.is_empty()
+            {
+                (repo.to_owned(), Some("trusted".to_owned()))
+            } else {
+                ("official".to_owned(), Some("builtin".to_owned()))
+            }
+        }
+        "github" => {
+            let candidate = if bundle.identifier.is_empty() {
+                bundle.name.clone()
+            } else {
+                bundle.identifier.clone()
+            };
+            let resolved = skills_guard::resolve_trust_level(&candidate);
+            if matches!(resolved, "builtin" | "agent-created") {
+                ("community".to_owned(), Some("community".to_owned()))
+            } else {
+                (candidate, None)
+            }
+        }
+        "skills-sh" | "skills.sh" => {
+            let candidate = bundle.identifier.clone();
+            let resolved = skills_guard::resolve_trust_level(&candidate);
+            if matches!(resolved, "builtin" | "agent-created") {
+                ("community".to_owned(), Some("community".to_owned()))
+            } else {
+                (candidate, None)
+            }
+        }
+        "clawhub" | "url" => {
+            let candidate = if bundle.identifier.is_empty() {
+                "community".to_owned()
+            } else {
+                bundle.identifier.clone()
+            };
+            let resolved = skills_guard::resolve_trust_level(&candidate);
+            if matches!(resolved, "builtin" | "agent-created") {
+                ("community".to_owned(), Some("community".to_owned()))
+            } else {
+                (candidate, Some("community".to_owned()))
+            }
+        }
+        _ => (bundle.source.clone(), None),
+    }
+}
+
+/// Install a downloaded [`SkillBundle`] through the same quarantine staging, Skills Guard scan
+/// and trust policy as a local install, recording the bundle's provenance/metadata in the lock.
+pub fn install_bundle(
+    profile: &Path,
+    bundle: &SkillBundle,
+    category: &str,
+    name_override: Option<&str>,
+    force: bool,
+) -> Result<InstallOutcome, String> {
+    let name = match name_override.filter(|name| !name.trim().is_empty()) {
+        Some(name) => validate_skill_name(name)?,
+        None => validate_skill_name(&bundle.name)?,
+    };
+    if !bundle.files.contains_key("SKILL.md") {
+        return Err(format!("skill '{}' does not contain a SKILL.md", name));
+    }
+    let (scan_source, scan_trust) = scan_source_for_bundle(bundle);
+    let metadata = if bundle.metadata.is_null() {
+        None
+    } else {
+        Some(bundle.metadata.clone())
+    };
+    install_prepared(
+        profile,
+        name,
+        bundle.files.clone(),
+        category,
+        force,
+        &bundle.source,
+        &bundle.identifier,
+        &scan_source,
+        scan_trust.as_deref(),
+        metadata,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_prepared(
+    profile: &Path,
+    name: String,
+    files: BTreeMap<String, Vec<u8>>,
+    category: &str,
+    force: bool,
+    source_label: &str,
+    identifier: &str,
+    scan_source: &str,
+    scan_trust: Option<&str>,
+    metadata: Option<Value>,
+) -> Result<InstallOutcome, String> {
     let existing = get_installed(profile, &name);
     if existing.is_some() && !force {
         let install_path = existing
@@ -547,7 +672,7 @@ pub fn install_directory(
     let staged_skill = staging.path().join(&name);
     fs::create_dir(&staged_skill).map_err(|error| error.to_string())?;
     write_files(&staged_skill, &files)?;
-    let scan = skills_guard::scan_skill(&staged_skill, source_label, trust_level, None);
+    let scan = skills_guard::scan_skill(&staged_skill, scan_source, scan_trust, None);
     let (allowed, reason) = skills_guard::should_allow_install(&scan, force);
     if allowed != Some(true) {
         let report = skills_guard::format_scan_report(&scan);
@@ -596,13 +721,13 @@ pub fn install_directory(
         profile,
         &name,
         source_label,
-        &source_dir.display().to_string(),
+        identifier,
         &scan.trust_level,
         &scan.verdict,
         &installed_hash,
         &install_rel,
         &file_list,
-        None,
+        metadata,
     )?;
     skill_usage::record_installed(profile, &name);
     append_audit_log(
@@ -627,6 +752,41 @@ pub fn install_directory(
         updated: existing.is_some(),
         report,
     })
+}
+
+/// Download a remote bundle through an injected router (seam for CLI install and tests).
+pub fn download_bundle(
+    router: &HubRouter,
+    identifier: &str,
+    source_id: Option<&str>,
+) -> Option<SkillBundle> {
+    router.fetch(identifier, source_id)
+}
+
+/// Resolve metadata + bundle from one matching adapter.
+pub fn resolve_bundle(
+    router: &HubRouter,
+    identifier: &str,
+    source_id: Option<&str>,
+) -> Option<(Option<SkillMeta>, SkillBundle, String)> {
+    router.resolve(identifier, source_id)
+}
+
+/// Update-check rows using an injected router (remote adapters/search/update check seam).
+pub fn check_for_skill_updates_with(
+    profile: &Path,
+    name: Option<&str>,
+    router: &HubRouter,
+) -> Vec<Value> {
+    router.check_for_updates(profile, name)
+}
+
+pub(crate) fn resolve_lock_path_for_check(
+    profile: &Path,
+    install_path: &str,
+    skill_name: &str,
+) -> Result<PathBuf, String> {
+    resolve_lock_install_path(profile, install_path, skill_name)
 }
 
 /// Remove a hub-installed skill; refuses unsafe paths and builtins.
@@ -730,6 +890,9 @@ pub fn audit_targets(
 /// valid existing install reports `unavailable`; missing/replaced directories are `orphaned`
 /// and poisoned lock paths `invalid_install`.
 pub fn check_for_skill_updates(profile: &Path, name: Option<&str>) -> Vec<Value> {
+    if let Some(router) = remote::router_from_env(profile) {
+        return router.check_for_updates(profile, name);
+    }
     let installed = list_installed(profile);
     let mut results = Vec::new();
     for entry in installed {

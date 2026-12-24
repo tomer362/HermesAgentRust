@@ -1,6 +1,7 @@
-//! `hermes skills search|install|uninstall|check|audit|list-modified|diff|reset` — the local
-//! Skills Hub CLI slice. Remote registry adapters are not ported; `search` covers installed
-//! skills + the local hub lock and `install` accepts a local skill directory.
+//! `hermes skills search|install|uninstall|check|audit|list-modified|diff|reset|repair-official`
+//! — the Skills Hub CLI slice. Remote adapters (official optional skills, GitHub, ClawHub,
+//! skills.sh, direct URLs) run when endpoint overrides or `HERMES_SKILLS_HUB_REMOTE` are set, or
+//! library callers inject a router; offline runs keep the local catalog/install behavior.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use hermes_tools::skills_hub::sources::UrlSource;
 use hermes_tools::{
     skill_usage, skills_ast_audit, skills_guard, skills_hub, skills_sync, skills_tool::SkillsTool,
 };
@@ -92,6 +94,23 @@ pub fn search(
         }
         rows.push(row);
     }
+    if !matches!(source, "local" | "builtin")
+        && let Some(router) = skills_hub::remote::router_from_env(profile)
+    {
+        for meta in router.search(query, source, limit.max(1)) {
+            if seen.contains(&meta.name) {
+                continue;
+            }
+            if source != "all"
+                && !source_matches(source, &meta.source)
+                && !source_matches(source, "hub")
+            {
+                continue;
+            }
+            seen.insert(meta.name.clone());
+            rows.push(meta.to_row());
+        }
+    }
     rows.truncate(limit.max(1));
     if json_output {
         println!(
@@ -102,7 +121,7 @@ pub fn search(
     }
     if rows.is_empty() {
         println!(
-            "No matching installed skills. Remote hub registry search is not ported; install a local skill with `hermes skills install <path>`."
+            "No matching skills found. Enable remote registries with HERMES_SKILLS_HUB_REMOTE=1 or endpoint overrides, or install a local skill with `hermes skills install <path>`."
         );
         return Ok(());
     }
@@ -129,8 +148,14 @@ pub fn search(
 fn source_matches(filter: &str, source: &str) -> bool {
     filter == "all"
         || filter == source
-        || (filter == "local" && source == "agent")
+        || (filter == "local" && matches!(source, "agent" | "local" | "create_dir" | "project"))
         || (filter == "github" && source == "github")
+        || (filter == "skills-sh" && source == "skills.sh")
+        || (filter == "hub"
+            && matches!(
+                source,
+                "hub" | "github" | "clawhub" | "skills-sh" | "skills.sh" | "url"
+            ))
         || (filter == "official" && matches!(source, "bundled" | "hub" | "official"))
 }
 
@@ -143,51 +168,176 @@ pub fn install(
     skip_confirm: bool,
 ) -> Result<()> {
     let raw = identifier.trim();
-    if raw.starts_with("http://") || raw.starts_with("https://") {
-        fail(
-            "direct URL installs are not ported (SSRF-guarded HTTP fetch adapters are unavailable). Download the skill and pass a local directory path instead.",
-        );
+    if raw.is_empty() {
+        fail("skill identifier is required");
     }
     let path = Path::new(raw);
-    let source_dir = if path.is_file() && path.file_name().is_some_and(|file| file == "SKILL.md") {
-        path.parent().unwrap_or(path)
+    let local_dir = if !raw.starts_with("http://") && !raw.starts_with("https://") {
+        if path.is_file() && path.file_name().is_some_and(|file| file == "SKILL.md") {
+            Some(path.parent().unwrap_or(path).to_path_buf())
+        } else if path.is_dir() {
+            Some(path.to_path_buf())
+        } else {
+            None
+        }
     } else {
-        path
+        None
     };
-    if !source_dir.is_dir() {
-        fail(&format!(
-            "No local skill directory at '{raw}'. Remote registry adapters are not ported; pass a local skill directory path (e.g. `hermes skills install ./path/to/skill`)."
-        ));
+    if let Some(source_dir) = local_dir {
+        if !skip_confirm
+            && !force
+            && !confirm(&format!(
+                "Install skill from {}? [y/N]: ",
+                source_dir.display()
+            ))
+        {
+            println!("Cancelled.");
+            return Ok(());
+        }
+        return match skills_hub::install_directory(
+            profile,
+            &source_dir,
+            category,
+            name,
+            force,
+            "local",
+            None,
+        ) {
+            Ok(outcome) => {
+                print_outcome(outcome);
+                Ok(())
+            }
+            Err(error) => fail(&error),
+        };
     }
-    if !skip_confirm
-        && !force
-        && !confirm(&format!(
-            "Install skill from {}? [y/N]: ",
-            source_dir.display()
-        ))
+    // A bundled skill identifier restores the repo-shipped copy instead of fetching/rescanning
+    // the same content from a hub as community trust.
+    if name.is_none_or(|value| value.trim().is_empty())
+        && let Some(bundled) = bundled_dir()
+        && let Some(builtin) = skills_sync::ops::bundled_skill_for_install(&bundled, raw)
     {
-        println!("Cancelled.");
-        return Ok(());
-    }
-    match skills_hub::install_directory(profile, source_dir, category, name, force, "local", None) {
-        Ok(outcome) => {
-            if outcome.already_installed {
-                println!(
-                    "Warning: '{}' is already installed at {}",
-                    outcome.name, outcome.install_path
-                );
-                println!("Use --force to reinstall.");
+        let result = skills_sync::ops::ensure_bundled_skill(profile, &bundled, &builtin);
+        if result.get("ok") != Some(&Value::Bool(true)) {
+            fail(
+                result
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("could not restore bundled skill"),
+            );
+        }
+        match result.get("action").and_then(Value::as_str) {
+            Some("present") => {
+                let where_at = result
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(|path| format!(" at {path}"))
+                    .unwrap_or_default();
+                println!("'{builtin}' is a built-in skill and is already available{where_at}.");
                 return Ok(());
             }
-            if !outcome.report.is_empty() {
-                println!("{}", outcome.report);
+            Some("hub_shadowed") => fail(
+                result
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("hub install shadows this built-in"),
+            ),
+            _ => {
+                println!(
+                    "Restored built-in skill: {builtin} ({})",
+                    result.get("path").and_then(Value::as_str).unwrap_or("")
+                );
+                return Ok(());
             }
-            println!("Installed: {}", outcome.install_path);
-            println!("Files: {}", outcome.files.join(", "));
+        }
+    }
+    let Some(router) = skills_hub::remote::router_from_env(profile) else {
+        fail(
+            "No local skill directory found and remote Skills Hub adapters are disabled. Set HERMES_SKILLS_HUB_REMOTE=1 (or endpoint overrides) for registry/URL installs, or pass a local skill directory path (e.g. `hermes skills install ./path/to/skill`).",
+        );
+    };
+    let resolved_identifier = match router.resolve_identifier(raw, "all") {
+        Ok(identifier) => identifier,
+        Err(error) => fail(&error),
+    };
+    let Some((meta, mut bundle, source_id)) =
+        skills_hub::resolve_bundle(&router, &resolved_identifier, None)
+    else {
+        fail(&format!("Could not download '{resolved_identifier}'."));
+    };
+    let url_unnamed = bundle.source == "url"
+        && (bundle.name.trim().is_empty()
+            || bundle
+                .metadata
+                .get("awaiting_name")
+                .and_then(Value::as_bool)
+                == Some(true));
+    if url_unnamed {
+        match name {
+            Some(override_name) if UrlSource::valid_skill_name(override_name) => {
+                bundle.name = override_name.trim().to_ascii_lowercase();
+                if let Some(metadata) = bundle.metadata.as_object_mut() {
+                    metadata.insert("awaiting_name".into(), Value::Bool(false));
+                }
+            }
+            Some(_) => fail(
+                "Invalid --name: must be a lowercase identifier (letters, digits, hyphens, underscores; starts with a letter).",
+            ),
+            None => fail(&format!(
+                "Cannot install from URL: {}\nThe SKILL.md has no `name:` in its frontmatter, and the URL path doesn't produce a valid identifier. Retry with an explicit name: hermes skills install <url> --name <your-name>",
+                resolved_identifier
+            )),
+        }
+    }
+    let mut category = category.trim().to_owned();
+    if category.is_empty() && source_id == "official" {
+        let bundle_identifier = if bundle.identifier.is_empty() {
+            resolved_identifier.as_str()
+        } else {
+            bundle.identifier.as_str()
+        };
+        let parts: Vec<&str> = bundle_identifier.split('/').collect();
+        if parts.first() == Some(&"official") && parts.len() > 2 {
+            category = parts[1..parts.len() - 1].join("/");
+        }
+    }
+    if !skip_confirm && !force {
+        let source_label = meta
+            .as_ref()
+            .map(|meta| meta.source.clone())
+            .unwrap_or_else(|| source_id.clone());
+        let label = if source_id == "official" {
+            "official optional skill"
+        } else {
+            source_label.as_str()
+        };
+        if !confirm(&format!("Install '{}' from {label}? [y/N]: ", bundle.name)) {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+    match skills_hub::install_bundle(profile, &bundle, &category, name, force) {
+        Ok(outcome) => {
+            print_outcome(outcome);
             Ok(())
         }
         Err(error) => fail(&error),
     }
+}
+
+fn print_outcome(outcome: skills_hub::InstallOutcome) {
+    if outcome.already_installed {
+        println!(
+            "Warning: '{}' is already installed at {}",
+            outcome.name, outcome.install_path
+        );
+        println!("Use --force to reinstall.");
+        return;
+    }
+    if !outcome.report.is_empty() {
+        println!("{}", outcome.report);
+    }
+    println!("Installed: {}", outcome.install_path);
+    println!("Files: {}", outcome.files.join(", "));
 }
 
 pub fn uninstall(profile: &Path, name: &str, skip_confirm: bool) -> Result<()> {
@@ -371,4 +521,78 @@ pub fn reset(profile: &Path, name: &str, restore: bool, skip_confirm: bool) -> R
     } else {
         fail(&message);
     }
+}
+
+/// Backfill or restore official optional skills from the repo `optional-skills/` source.
+pub fn repair_official(
+    profile: &Path,
+    name: &str,
+    restore: bool,
+    skip_confirm: bool,
+) -> Result<()> {
+    if restore
+        && !skip_confirm
+        && !confirm(&format!(
+            "\nRestore official optional skill '{name}' from repo source? [y/N]: "
+        ))
+    {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    let Some(optional_dir) = skills_sync::optional::optional_dir() else {
+        println!(
+            "No official optional skills directory found (set HERMES_SKILLS_HUB_OPTIONAL_SKILLS)."
+        );
+        return Ok(());
+    };
+    let result = skills_sync::optional::restore_official_optional_skill(
+        profile,
+        &optional_dir,
+        name,
+        restore,
+    );
+    if result.get("ok") != Some(&Value::Bool(true)) {
+        println!(
+            "Error: {}",
+            result
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("repair failed")
+        );
+        return Ok(());
+    }
+    println!(
+        "{}",
+        result
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Official optional skill repair complete.")
+    );
+    for (key, label) in [
+        ("restored", "Restored"),
+        ("backfilled", "Backfilled provenance"),
+    ] {
+        let items: Vec<&str> = result
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !items.is_empty() {
+            println!("{label}: {}", items.join(", "));
+        }
+    }
+    if let Some(backed) = result.get("backed_up").and_then(Value::as_array)
+        && !backed.is_empty()
+    {
+        let items: Vec<&str> = backed.iter().filter_map(Value::as_str).collect();
+        println!("Backed up: {}", items.join(", "));
+        if let Some(dir) = result.get("backup_dir").and_then(Value::as_str) {
+            if !dir.is_empty() {
+                println!("Backup dir: {dir}");
+            }
+        }
+    }
+    Ok(())
 }
