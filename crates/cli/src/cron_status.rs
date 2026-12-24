@@ -61,6 +61,32 @@ pub fn status(root: &Path) -> Result<()> {
     } else {
         println!("  Gateway not running; run `hermes gateway start` to fire jobs.");
     }
+    let now = chrono::Utc::now().timestamp() as f64
+        + f64::from(chrono::Utc::now().timestamp_subsec_millis()) / 1000.0;
+    if let Some(age) = hermes_gateway::cron_ticker::ticker_heartbeat_age(root, now) {
+        let writer = if hermes_gateway::cron_ticker::ticker_heartbeat_writer_alive(root) {
+            "writer alive"
+        } else {
+            "writer not alive"
+        };
+        match hermes_gateway::cron_ticker::ticker_success_age(root, now) {
+            Some(success_age) => println!(
+                "  Cron ticker heartbeat {:.0}s ago ({writer}); last success {:.0}s ago.",
+                age, success_age
+            ),
+            None => println!(
+                "  Cron ticker heartbeat {:.0}s ago ({writer}); no successful tick recorded.",
+                age
+            ),
+        }
+        if let Some(error) = hermes_gateway::cron_ticker::ticker_last_error(root) {
+            println!("  Last cron tick error: {error}");
+        }
+    } else if hermes_gateway::cron_ticker::ticker_success_age(root, now).is_none()
+        && let Some(error) = hermes_gateway::cron_ticker::ticker_last_error(root)
+    {
+        println!("  Last cron tick error: {error}");
+    }
     println!();
     print_summary(&jobs);
     println!();

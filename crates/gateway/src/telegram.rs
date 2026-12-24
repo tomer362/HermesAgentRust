@@ -40,7 +40,7 @@ pub mod interactions_api {
     pub use super::interactions::*;
 }
 use interactions::{
-    CallbackAction, CallbackQuery, approval_buttons, clarify_buttons, inline_keyboard,
+    CallbackAction, CallbackQuery, approval_buttons_for, clarify_buttons, inline_keyboard,
     is_stale_query_error, parse_callback_query, slash_confirm_buttons, truncate_utf16,
 };
 
@@ -79,6 +79,14 @@ struct PromptState {
     resolved: bool,
 }
 
+#[derive(Debug, Clone)]
+struct TelegramApprovalCard {
+    chat_id: String,
+    message_id: String,
+    prompt_id: String,
+    text: String,
+}
+
 pub struct TelegramPlatform {
     client: reqwest::Client,
     /// `base_url` with the token appended, without a trailing slash.
@@ -95,6 +103,9 @@ pub struct TelegramPlatform {
     max_download_bytes: u64,
     callbacks: bool,
     approval_prompts: Mutex<HashMap<String, PromptState>>,
+    approval_requests: Mutex<HashMap<String, String>>,
+    approval_cards: Mutex<HashMap<String, TelegramApprovalCard>>,
+    approval_registry: Mutex<Option<std::sync::Arc<crate::approval::ApprovalRegistry>>>,
     slash_confirms: Mutex<HashMap<String, PromptState>>,
     clarify_prompts: Mutex<HashMap<String, PromptState>>,
     clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
@@ -565,6 +576,9 @@ impl TelegramPlatform {
             max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
             callbacks: false,
             approval_prompts: Mutex::default(),
+            approval_requests: Mutex::default(),
+            approval_cards: Mutex::default(),
+            approval_registry: Mutex::default(),
             slash_confirms: Mutex::default(),
             clarify_prompts: Mutex::default(),
             clarify_registry: Mutex::default(),
@@ -1011,28 +1025,157 @@ impl TelegramPlatform {
         session_key: &str,
         description: Option<&str>,
     ) -> SendResult {
+        self.send_exec_approval_options(
+            chat_id,
+            command,
+            session_key,
+            description,
+            true,
+            true,
+            true,
+            false,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_exec_approval_options(
+        &self,
+        chat_id: &str,
+        command: &str,
+        session_key: &str,
+        description: Option<&str>,
+        allow_once: bool,
+        allow_session: bool,
+        allow_permanent: bool,
+        smart_denied: bool,
+        request_id: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
         let prompt_id = self.next_id();
         let mut text = format!("⚠️ Approval required\n\n{command}");
         if let Some(description) = description.filter(|value| !value.trim().is_empty()) {
             text.push_str("\n\n");
             text.push_str(description);
         }
-        let keyboard = inline_keyboard(&approval_buttons(&prompt_id));
-        let (result, _message_id) = self.send_prompt(chat_id, &text, Some(keyboard), None).await;
+        if smart_denied {
+            text.push_str("\n\nThis approval covers one operation only.");
+        }
+        let keyboard = inline_keyboard(&approval_buttons_for(
+            &prompt_id,
+            allow_once,
+            allow_session,
+            allow_permanent,
+            smart_denied,
+        ));
+        let (result, message_id) = self
+            .send_prompt(chat_id, &text, Some(keyboard), metadata)
+            .await;
         if result.success {
             self.approval_prompts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
-                    prompt_id,
+                    prompt_id.clone(),
                     PromptState {
                         session_key: session_key.to_owned(),
                         choices: Vec::new(),
                         resolved: false,
                     },
                 );
+            if let Some(request_id) = request_id.filter(|id| !id.is_empty()) {
+                self.approval_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(prompt_id.clone(), request_id.to_owned());
+                if let Some(message_id) = message_id {
+                    self.approval_cards
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            request_id.to_owned(),
+                            TelegramApprovalCard {
+                                chat_id: chat_id.to_owned(),
+                                message_id,
+                                prompt_id,
+                                text,
+                            },
+                        );
+                }
+            }
         }
         result
+    }
+
+    /// Send a shared approval card bound to a live gateway approval request.
+    pub async fn send_approval_card(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_exec_approval_options(
+            chat_id,
+            &card.command,
+            &card.session_key,
+            card.description.as_deref(),
+            card.allow_once,
+            card.allow_session,
+            card.allow_permanent,
+            card.smart_denied,
+            Some(&card.request_id),
+            metadata,
+        )
+        .await
+    }
+
+    async fn retire_approval_card_inner(&self, request_id: &str, notice: &str) {
+        let Some(record) = self
+            .approval_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id)
+        else {
+            return;
+        };
+        self.approval_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&record.prompt_id);
+        self.approval_prompts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&record.prompt_id);
+        let original = record.text.trim_end();
+        let text = if original.is_empty() {
+            notice.to_owned()
+        } else {
+            format!("{original}\n\n{notice}")
+        };
+        let message_id = record
+            .message_id
+            .parse::<i64>()
+            .map_or_else(|_| json!(record.message_id), |id| json!(id));
+        let body = json!({
+            "chat_id": record.chat_id,
+            "message_id": message_id,
+            "text": text,
+            "reply_markup": {"inline_keyboard": []},
+        });
+        if let Err(error) = self
+            .call("editMessageText", &body, Duration::from_secs(15))
+            .await
+        {
+            let description = error.description.to_ascii_lowercase();
+            if !description.contains("not modified") {
+                eprintln!(
+                    "[telegram] failed to retire approval card: {}",
+                    redact(&error.to_string(), self.token())
+                );
+            }
+        }
     }
 
     /// Send a three-button slash-command confirmation prompt.
@@ -1210,23 +1353,20 @@ impl TelegramPlatform {
         });
         match action {
             CallbackAction::Approval { choice, prompt_id } => {
-                let locked = {
-                    let mut prompts = self
+                let state_info = {
+                    let prompts = self
                         .approval_prompts
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match prompts.get_mut(&prompt_id) {
+                    match prompts.get(&prompt_id) {
                         None => Err("This prompt has expired."),
                         Some(state) if state.resolved => {
                             Err("This approval has already been resolved.")
                         }
-                        Some(state) => {
-                            state.resolved = true;
-                            Ok(state.session_key.clone())
-                        }
+                        Some(state) => Ok(state.session_key.clone()),
                     }
                 };
-                let session_key = match locked {
+                let mut session_key = match state_info {
                     Ok(key) => key,
                     Err(message) => {
                         self.answer_callback_query(&query.id, Some(message), true)
@@ -1234,6 +1374,86 @@ impl TelegramPlatform {
                         return true;
                     }
                 };
+                let request_id = self
+                    .approval_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&prompt_id)
+                    .cloned();
+                let registry = self
+                    .approval_registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(registry) = registry.as_ref()
+                    && let Some(request_id) = request_id.as_deref()
+                {
+                    let actor = query.user_id.as_deref().unwrap_or_default();
+                    let resolution = match crate::approval::prompt_choice(&choice) {
+                        Some((_, choice)) => {
+                            registry.resolve_request_for_actor(request_id, choice, actor, &[], true)
+                        }
+                        None => Ok(None),
+                    };
+                    match resolution {
+                        Err(refusal) => {
+                            self.answer_callback_query(&query.id, Some(&refusal.text()), true)
+                                .await;
+                            return true;
+                        }
+                        Ok(None) => {
+                            self.answer_callback_query(
+                                &query.id,
+                                Some("This approval has already been resolved."),
+                                true,
+                            )
+                            .await;
+                            return true;
+                        }
+                        Ok(Some(pending)) => {
+                            session_key = pending.session_key;
+                            {
+                                let mut prompts = self
+                                    .approval_prompts
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if let Some(state) = prompts.get_mut(&prompt_id) {
+                                    state.resolved = true;
+                                }
+                            }
+                            self.approval_requests
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&prompt_id);
+                            self.approval_cards
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(request_id);
+                        }
+                    }
+                } else {
+                    let locked = {
+                        let mut prompts = self
+                            .approval_prompts
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match prompts.get_mut(&prompt_id) {
+                            None => Err("This prompt has expired."),
+                            Some(state) if state.resolved => {
+                                Err("This approval has already been resolved.")
+                            }
+                            Some(state) => {
+                                state.resolved = true;
+                                Ok(())
+                            }
+                        }
+                    };
+                    if let Err(message) = locked {
+                        self.answer_callback_query(&query.id, Some(message), true)
+                            .await;
+                        return true;
+                    }
+                }
                 let label = match choice.as_str() {
                     "once" => "Approved once",
                     "session" => "Approved for session",
@@ -1593,6 +1813,33 @@ impl Platform for TelegramPlatform {
             .clarify_registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn attach_approval_registry(
+        &self,
+        registry: std::sync::Arc<crate::approval::ApprovalRegistry>,
+    ) {
+        *self
+            .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_approval_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_approval(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        TelegramPlatform::send_approval_card(self, chat_id, card, metadata).await
+    }
+
+    async fn retire_approval_card(&self, request_id: &str, notice: &str) {
+        self.retire_approval_card_inner(request_id, notice).await;
     }
 
     fn renders_clarify_buttons(&self) -> bool {

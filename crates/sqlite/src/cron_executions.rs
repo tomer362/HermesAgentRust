@@ -11,8 +11,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::connect;
 
 pub const MAX_TERMINAL_EXECUTIONS: i64 = 1000;
+/// Grace before a freshly handed-off execution may be recovered as unknown.
+pub const HANDOFF_ADOPTION_GRACE_SECONDS: f64 = 30.0;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CronExecution {
     pub id: String,
     pub job_id: String,
@@ -28,6 +30,8 @@ pub struct CronExecution {
     pub delivery_outcome: Option<String>,
     pub scheduled_instant: Option<String>,
     pub progress_at: Option<String>,
+    pub handoff_pending: bool,
+    pub handoff_started_at: Option<f64>,
 }
 
 fn db_path(root: &Path) -> PathBuf {
@@ -74,6 +78,22 @@ fn open_conn(root: &Path) -> Result<Connection, AdapterError> {
          CREATE INDEX IF NOT EXISTS idx_executions_status_claimed
              ON executions(status, claimed_at DESC, id DESC);",
     )?;
+    let columns: Vec<String> = connection
+        .prepare("PRAGMA table_info(executions)")?
+        .query_map([], |record| record.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    for (name, ddl) in [
+        ("handoff_pending", "INTEGER NOT NULL DEFAULT 0"),
+        ("handoff_started_at", "REAL"),
+        ("delivery_outcome", "TEXT"),
+        ("scheduled_instant", "TEXT"),
+        ("progress_at", "TEXT"),
+    ] {
+        if !columns.iter().any(|column| column == name) {
+            connection.execute_batch(&format!("ALTER TABLE executions ADD COLUMN {name} {ddl}"))?;
+        }
+    }
     Ok(connection)
 }
 
@@ -93,19 +113,25 @@ fn row(record: &rusqlite::Row<'_>) -> rusqlite::Result<CronExecution> {
         delivery_outcome: record.get(11)?,
         scheduled_instant: record.get(12)?,
         progress_at: record.get(13)?,
+        handoff_pending: record.get::<_, i64>(14)? != 0,
+        handoff_started_at: record.get(15)?,
     })
 }
 
 const SELECT: &str = "SELECT id, job_id, source, process_id, pid, process_started_at, status, \
-     claimed_at, started_at, finished_at, error, delivery_outcome, scheduled_instant, progress_at \
+     claimed_at, started_at, finished_at, error, delivery_outcome, scheduled_instant, progress_at, \
+     handoff_pending, handoff_started_at \
      FROM executions";
 
 fn prune(connection: &Connection) -> rusqlite::Result<()> {
+    // Terminal retention is ordered by finished time (upstream `julianday(finished_at)`), so a
+    // long-running old attempt that finished recently is kept ahead of newer already-finished rows.
     connection.execute(
         "DELETE FROM executions WHERE id IN (
              SELECT id FROM executions
              WHERE status IN ('completed','failed','unknown','cancelled','missed')
-             ORDER BY claimed_at DESC, id DESC LIMIT -1 OFFSET ?1
+             ORDER BY finished_at IS NULL, finished_at DESC, claimed_at DESC, id DESC
+             LIMIT -1 OFFSET ?1
          )",
         [MAX_TERMINAL_EXECUTIONS],
     )?;
@@ -170,7 +196,53 @@ impl CronExecutions {
             delivery_outcome: None,
             scheduled_instant: scheduled_instant.map(str::to_owned),
             progress_at: None,
+            handoff_pending: false,
+            handoff_started_at: None,
         }))
+    }
+
+    /// Mark a claimed attempt as handed to an external worker (`handoff_pending=1`); recovery
+    /// leaves it alone for [`HANDOFF_ADOPTION_GRACE_SECONDS`] so the worker can adopt it.
+    pub fn mark_handoff_pending(
+        &self,
+        id: &str,
+        started_at: f64,
+    ) -> Result<Option<CronExecution>, AdapterError> {
+        let connection = open_conn(&self.root)?;
+        let changed = connection.execute(
+            "UPDATE executions SET handoff_pending=1, handoff_started_at=?
+             WHERE id=? AND status='claimed'",
+            params![started_at, id],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        self.get(id)
+    }
+
+    /// Adopt a handed-off `claimed` attempt as this process's `running` execution. The
+    /// handoff marker is cleared so dead-owner recovery treats the adopting worker normally.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt_claimed_execution(
+        &self,
+        id: &str,
+        process_id: &str,
+        pid: i64,
+        process_started_at: Option<i64>,
+        now: &str,
+    ) -> Result<Option<CronExecution>, AdapterError> {
+        let connection = open_conn(&self.root)?;
+        let changed = connection.execute(
+            "UPDATE executions
+             SET status='running', started_at=COALESCE(started_at, ?), process_id=?, pid=?,
+                 process_started_at=?, handoff_pending=0
+             WHERE id=? AND status='claimed' AND handoff_pending=1",
+            params![now, process_id, pid, process_started_at, id],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        self.get(id)
     }
 
     /// `claimed` -> `running` under the owning process fence.
@@ -464,6 +536,50 @@ mod tests {
                 .is_none()
         );
         assert_eq!(store.latest("job").unwrap().unwrap(), done);
+    }
+
+    #[test]
+    fn handoff_pending_grace_and_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CronExecutions::open(dir.path().into()).unwrap();
+        let claimed = store
+            .create(
+                "job",
+                "builtin",
+                None,
+                "firer",
+                42,
+                Some(99),
+                "2030-01-01T10:00:00Z",
+            )
+            .unwrap();
+        assert!(!claimed.handoff_pending);
+        let pending = store
+            .mark_handoff_pending(&claimed.id, 1000.0)
+            .unwrap()
+            .unwrap();
+        assert!(pending.handoff_pending);
+        assert_eq!(pending.handoff_started_at, Some(1000.0));
+        assert!(
+            store
+                .mark_handoff_pending("missing", 1.0)
+                .unwrap()
+                .is_none()
+        );
+        let adopted = store
+            .adopt_claimed_execution(&claimed.id, "worker", 77, Some(123), "2030-01-01T10:00:05Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(adopted.status, "running");
+        assert_eq!(adopted.process_id, "worker");
+        assert_eq!(adopted.pid, 77);
+        assert!(!adopted.handoff_pending);
+        assert!(
+            store
+                .adopt_claimed_execution(&claimed.id, "worker2", 78, None, "2030-01-01T10:00:06Z")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

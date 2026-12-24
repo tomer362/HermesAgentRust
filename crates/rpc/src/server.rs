@@ -155,6 +155,7 @@ struct Inner {
     peers: Mutex<HashMap<u64, Peer>>,
     next_peer_id: AtomicU64,
     requests: ServerRequestRegistry,
+    subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
 }
 
 #[derive(Clone)]
@@ -185,6 +186,14 @@ impl DispatchOutcome {
 
 impl RpcServer {
     pub fn new(profile_root: PathBuf, runner: Arc<dyn TurnRunner>) -> Self {
+        Self::new_with_subagent_slot(profile_root, runner, Arc::new(Mutex::new(None)))
+    }
+
+    fn new_with_subagent_slot(
+        profile_root: PathBuf,
+        runner: Arc<dyn TurnRunner>,
+        subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 profile_root,
@@ -195,18 +204,44 @@ impl RpcServer {
                 peers: Mutex::new(HashMap::new()),
                 next_peer_id: AtomicU64::new(1),
                 requests: ServerRequestRegistry::default(),
+                subagents,
             }),
         }
     }
 
     pub fn with_profile_backend(profile_root: PathBuf) -> Self {
-        let runner = Arc::new(ProfileBackend::new(profile_root.clone()));
-        Self::new(profile_root, runner)
+        let slot = Arc::new(Mutex::new(None));
+        let runner = Arc::new(
+            ProfileBackend::new(profile_root.clone())
+                .with_subagent_registry_slot(Arc::clone(&slot)),
+        );
+        Self::new_with_subagent_slot(profile_root, runner, slot)
     }
 
     pub fn with_fixture(profile_root: PathBuf, fixture: PathBuf) -> Self {
-        let runner = Arc::new(ProfileBackend::new(profile_root.clone()).with_fixture(fixture));
-        Self::new(profile_root, runner)
+        let slot = Arc::new(Mutex::new(None));
+        let runner = Arc::new(
+            ProfileBackend::new(profile_root.clone())
+                .with_fixture(fixture)
+                .with_subagent_registry_slot(Arc::clone(&slot)),
+        );
+        Self::new_with_subagent_slot(profile_root, runner, slot)
+    }
+
+    /// Inject a background subagent registry (tests/embeddings). Keeps the built-in
+    /// synchronous delegation default when omitted.
+    pub fn with_subagent_registry(
+        self,
+        registry: Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>,
+    ) -> Self {
+        *lock(&self.inner.subagents) = Some(registry);
+        self
+    }
+
+    pub fn subagent_registry(
+        &self,
+    ) -> Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>> {
+        lock(&self.inner.subagents).clone()
     }
 
     pub fn profile_root(&self) -> &Path {
@@ -374,6 +409,12 @@ impl RpcServer {
             "approval.pending" => self.approval_pending(params)?,
             "approval.received" => self.approval_received(params)?,
             "approval.respond" => self.approval_respond(params)?,
+            "subagent.list" => self.subagent_list(params)?,
+            "subagent.roster" => self.subagent_roster(params)?,
+            "subagent.tail" => self.subagent_tail(params)?,
+            "subagent.steer" => self.subagent_steer(params)?,
+            "subagent.interrupt" => self.subagent_interrupt(params)?,
+            "subagent.continue" => self.subagent_continue(params)?,
             "prompt.submit" => {
                 return self.prompt_submit(request, peer).await;
             }
@@ -4659,6 +4700,179 @@ impl RpcServer {
         Ok(json!({ "status": if answered { "ok" } else { "expired" } }))
     }
 
+    fn subagent_list(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let registry = self.subagent_registry();
+        let mut entries = registry
+            .as_ref()
+            .map(|registry| registry.list_snapshot(&session.id))
+            .unwrap_or_default();
+        let live_ids: HashSet<String> = entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .get("subagent_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        if let Ok(persisted) = hermes_sqlite::list_subagent_statuses(&self.inner.profile_root) {
+            for record in persisted {
+                if record.parent_session_id.as_deref() != Some(session.id.as_str())
+                    || live_ids.contains(&record.subagent_id)
+                {
+                    continue;
+                }
+                entries.push(json!({
+                    "subagent_id": record.subagent_id,
+                    "parent_id": Value::Null,
+                    "goal": record.goal,
+                    "delegation_id": record.delegation_id,
+                    "model": record.model,
+                    "started_at": record.started_at,
+                    "completed_at": record.completed_at,
+                    "status": record.status,
+                    "accepting_steer": false,
+                    "live_transcript": record.live_transcript,
+                    "child_session_id": record.child_session_id,
+                    "finished": record.completed_at.is_some(),
+                }));
+            }
+        }
+        Ok(json!({"subagents": entries, "delegations": []}))
+    }
+
+    fn subagent_roster(&self, _params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let sessions: Vec<Value> = self
+            .subagent_registry()
+            .map(|registry| {
+                registry
+                    .roster_counts()
+                    .into_iter()
+                    .map(|(session_id, count)| {
+                        json!({
+                            "session_id": session_id,
+                            "subagents": count,
+                            "background": 0,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(json!({"sessions": sessions}))
+    }
+
+    fn subagent_tail(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let subagent_id = param_string(params, "subagent_id");
+        if subagent_id.is_empty() {
+            return Err(RpcError::new(4000, "subagent_id required"));
+        }
+        let session = self.resolve_live(params)?;
+        let max_bytes = params
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map(|value| value.clamp(1, 65_536) as usize)
+            .unwrap_or(16_384);
+        let mut result = self
+            .subagent_registry()
+            .map(|registry| registry.tail(Some(&session.id), &subagent_id, max_bytes))
+            .unwrap_or_else(|| {
+                json!({
+                    "subagent_id": subagent_id,
+                    "available": false,
+                    "text": "",
+                    "truncated": false,
+                })
+            });
+        if result.get("available") != Some(&json!(true))
+            && let Ok(persisted) = hermes_sqlite::list_subagent_statuses(&self.inner.profile_root)
+            && let Some(record) = persisted.into_iter().find(|record| {
+                record.subagent_id == subagent_id
+                    && record.parent_session_id.as_deref() == Some(session.id.as_str())
+            })
+        {
+            if let Some(path) = record.live_transcript.as_deref()
+                && let Some((text, truncated)) =
+                    hermes_runtime::subagent::read_tail_path(Path::new(path), max_bytes)
+            {
+                result = json!({
+                    "subagent_id": subagent_id,
+                    "available": true,
+                    "text": text,
+                    "truncated": truncated,
+                });
+            } else if let Some(text) = record.transcript_tail {
+                result = json!({
+                    "subagent_id": subagent_id,
+                    "available": true,
+                    "text": text,
+                    "truncated": false,
+                });
+            }
+        }
+        Ok(result)
+    }
+
+    fn subagent_steer(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let subagent_id = param_string(params, "subagent_id");
+        if subagent_id.is_empty() {
+            return Err(RpcError::new(4000, "subagent_id required"));
+        }
+        let text = param_string(params, "text");
+        if text.is_empty() {
+            return Err(RpcError::new(TEXT_REQUIRED, "text is required"));
+        }
+        let session = self.resolve_live(params)?;
+        let queued = self.subagent_registry().is_some_and(|registry| {
+            registry
+                .steer(Some(&session.id), &subagent_id, &text)
+                .is_ok()
+        });
+        Ok(json!({
+            "status": if queued { "queued" } else { "rejected" },
+            "subagent_id": subagent_id,
+            "text": text,
+        }))
+    }
+
+    fn subagent_interrupt(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let subagent_id = param_string(params, "subagent_id");
+        if subagent_id.is_empty() {
+            return Err(RpcError::new(4000, "subagent_id required"));
+        }
+        let session = self.resolve_live(params)?;
+        let found = self
+            .subagent_registry()
+            .is_some_and(|registry| registry.stop(Some(&session.id), &subagent_id).is_ok());
+        Ok(json!({
+            "found": found,
+            "subagent_id": subagent_id,
+        }))
+    }
+
+    fn subagent_continue(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let subagent_id = param_string(params, "subagent_id");
+        if subagent_id.is_empty() {
+            return Err(RpcError::new(4000, "subagent_id required"));
+        }
+        let message = param_string(params, "message");
+        if message.is_empty() {
+            return Err(RpcError::new(TEXT_REQUIRED, "message is required"));
+        }
+        let session = self.resolve_live(params)?;
+        let registry = self.subagent_registry().ok_or_else(|| {
+            RpcError::new(4000, "background subagents are not enabled in this session")
+        })?;
+        registry
+            .continue_subagent(
+                Some(&session.id),
+                &subagent_id,
+                &message,
+                hermes_runtime::subagent::BackgroundDispatchOptions::default(),
+            )
+            .map_err(|message| RpcError::new(4000, message))
+    }
+
     fn approval_pending(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session = self.resolve_live(params)?;
         let approvals = self.inner.requests.open_params(&session.id, "approval");
@@ -5853,6 +6067,12 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "request_id",
             "reason",
         ]),
+        "subagent.list" => Some(&["session_id", "profile"]),
+        "subagent.roster" => Some(&["profile"]),
+        "subagent.tail" => Some(&["session_id", "profile", "subagent_id", "max_bytes"]),
+        "subagent.steer" => Some(&["session_id", "profile", "subagent_id", "text"]),
+        "subagent.interrupt" => Some(&["session_id", "profile", "subagent_id"]),
+        "subagent.continue" => Some(&["session_id", "profile", "subagent_id", "message"]),
         "session.close" => Some(&["session_id", "profile"]),
         "session.delete" => Some(&["session_id", "profile"]),
         "session.active_list" => Some(&["profile", "current_session_id"]),

@@ -78,12 +78,41 @@ pub fn rows_of_two(buttons: Vec<InlineButton>) -> Vec<Vec<InlineButton>> {
 }
 
 pub fn approval_buttons(approval_id: &str) -> Vec<Vec<InlineButton>> {
-    rows_of_two(vec![
-        InlineButton::new("✅ Approve once", format!("ea:once:{approval_id}")),
-        InlineButton::new("🔁 Approve session", format!("ea:session:{approval_id}")),
-        InlineButton::new("♾️ Approve always", format!("ea:always:{approval_id}")),
-        InlineButton::new("❌ Deny", format!("ea:deny:{approval_id}")),
-    ])
+    approval_buttons_for(approval_id, true, true, true, false)
+}
+
+/// Approval buttons honouring the request's offered choices (two per row).
+pub fn approval_buttons_for(
+    approval_id: &str,
+    allow_once: bool,
+    allow_session: bool,
+    allow_permanent: bool,
+    smart_denied: bool,
+) -> Vec<Vec<InlineButton>> {
+    let mut buttons = Vec::new();
+    if allow_once {
+        buttons.push(InlineButton::new(
+            "✅ Approve once",
+            format!("ea:once:{approval_id}"),
+        ));
+    }
+    if allow_session && !smart_denied {
+        buttons.push(InlineButton::new(
+            "🔁 Approve session",
+            format!("ea:session:{approval_id}"),
+        ));
+    }
+    if allow_permanent && allow_session && !smart_denied {
+        buttons.push(InlineButton::new(
+            "♾️ Approve always",
+            format!("ea:always:{approval_id}"),
+        ));
+    }
+    buttons.push(InlineButton::new(
+        "❌ Deny",
+        format!("ea:deny:{approval_id}"),
+    ));
+    rows_of_two(buttons)
 }
 
 pub fn slash_confirm_buttons(confirm_id: &str) -> Vec<Vec<InlineButton>> {
