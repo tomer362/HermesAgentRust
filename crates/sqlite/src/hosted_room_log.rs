@@ -471,6 +471,126 @@ pub fn hosted_room_record(
     load_room(&connection, room_id)
 }
 
+/// Bounded room list ordered by most recent change (`updated_at DESC, room_id ASC`).
+pub fn list_hosted_rooms(
+    profile_root: &Path,
+    include_disbanded: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<HostedRoomRecord>, String> {
+    if !(1..=500).contains(&limit) {
+        return Err("limit must be between 1 and 500".to_owned());
+    }
+    if offset < 0 {
+        return Err("offset must be a non-negative integer".to_owned());
+    }
+    let connection = open_room_db(profile_root)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT room_id, name, members_json, authority_gateway_id, authority_epoch, \
+             next_seq, revision, created_at, updated_at, disbanded_at FROM hosted_rooms \
+             WHERE disbanded_at IS NULL OR ?1 ORDER BY updated_at DESC, room_id ASC \
+             LIMIT ?2 OFFSET ?3",
+        )
+        .map_err(store_error)?;
+    let rows = statement
+        .query_map(
+            params![include_disbanded as i64, limit, offset],
+            room_from_row,
+        )
+        .map_err(store_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(store_error)
+}
+
+/// Rename a live room and append its `room.renamed` event atomically. Repeating the same
+/// event id + name replays; different content or a stale authority fails closed.
+pub fn rename_hosted_room(
+    profile_root: &Path,
+    room_id: &str,
+    name: &str,
+    authority_gateway_id: &str,
+    authority_epoch: i64,
+    event_id: &str,
+    now: f64,
+) -> Result<HostedRoomRecord, String> {
+    let room_id = validate_identifier(room_id, "room_id")?;
+    let name = validate_name(name)?;
+    let authority_gateway_id = validate_identifier(authority_gateway_id, "authority_gateway_id")?;
+    let event_id = validate_identifier(event_id, "event_id")?;
+    if authority_epoch < 1 {
+        return Err("authority_epoch must be a positive integer".to_owned());
+    }
+    let actor_json = serde_json::to_string(&serde_json::json!({
+        "kind": "system",
+        "id": "room-control",
+    }))
+    .map_err(store_error)?;
+    let payload_json =
+        serde_json::to_string(&serde_json::json!({"name": name})).map_err(store_error)?;
+    let mut connection = open_room_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    let room = require_live_room(&transaction, &room_id)?;
+    if room.authority_gateway_id != authority_gateway_id || room.authority_epoch != authority_epoch
+    {
+        return Err("hosted room authority changed".to_owned());
+    }
+    if let Some(existing) = load_event(&transaction, &room_id, &event_id)? {
+        if existing.kind != "room.renamed" || existing.payload_json != payload_json {
+            return Err("event_id already exists with different content".to_owned());
+        }
+        return Ok(room);
+    }
+    let seq = room.next_seq;
+    transaction
+        .execute(
+            "UPDATE hosted_rooms SET name = ?2, next_seq = next_seq + 1, \
+             revision = revision + 1, updated_at = ?3 WHERE room_id = ?1",
+            params![room_id, name, now],
+        )
+        .map_err(store_error)?;
+    transaction
+        .execute(
+            "INSERT INTO hosted_room_events(room_id, seq, event_id, kind, actor_json, \
+             authority_epoch, payload_json, created_at) VALUES (?1, ?2, ?3, 'room.renamed', ?4, ?5, ?6, ?7)",
+            params![
+                room_id,
+                seq,
+                event_id,
+                actor_json,
+                authority_epoch,
+                payload_json,
+                now
+            ],
+        )
+        .map_err(store_error)?;
+    let renamed = require_live_room(&transaction, &room_id)?;
+    transaction.commit().map_err(store_error)?;
+    Ok(renamed)
+}
+
+/// Latest `authority.claimed` event for the room's current epoch, if any.
+pub fn hosted_room_authority_claim(
+    profile_root: &Path,
+    room_id: &str,
+) -> Result<Option<HostedRoomEvent>, String> {
+    let connection = open_room_db(profile_root)?;
+    let Some(room) = load_room(&connection, room_id)? else {
+        return Ok(None);
+    };
+    connection
+        .query_row(
+            "SELECT room_id, seq, event_id, kind, actor_json, authority_epoch, payload_json, \
+             created_at FROM hosted_room_events WHERE room_id = ?1 AND kind = 'authority.claimed' \
+             AND authority_epoch = ?2 ORDER BY seq DESC LIMIT 1",
+            params![room_id, room.authority_epoch],
+            event_from_row,
+        )
+        .optional()
+        .map_err(store_error)
+}
+
 /// Whether a room grant's authority still matches the durable room log. A room identity that has
 /// never been materialized in this store is allowed (legacy Desktop-driven grants); once a room
 /// exists, stale epochs/gateways and disbanded rooms fail closed.
@@ -598,5 +718,51 @@ mod tests {
         disband_hosted_room(&root, "room-1", "gw-2", 2, 30.0).unwrap();
         assert!(!hosted_room_authority_permits(&root, "room-1", "gw-2", 2).unwrap());
         assert!(read_hosted_room_events(&root, "room-1", 0, 10).is_ok());
+    }
+
+    #[test]
+    fn list_rename_claim_lookup_and_authority_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profiles").join("p");
+        std::fs::create_dir_all(&root).unwrap();
+        create_hosted_room(&root, "room-a", "Alpha", "[]", "gw", 10.0).unwrap();
+        create_hosted_room(&root, "room-b", "Beta", "[]", "gw", 11.0).unwrap();
+        let listed = list_hosted_rooms(&root, false, 10, 0).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].room_id, "room-b");
+        assert_eq!(
+            list_hosted_rooms(&root, false, 1, 1).unwrap()[0].room_id,
+            "room-a"
+        );
+        assert!(list_hosted_rooms(&root, false, 0, 0).is_err());
+
+        let renamed =
+            rename_hosted_room(&root, "room-a", "Gamma", "gw", 1, "rename-1", 20.0).unwrap();
+        assert_eq!(renamed.name, "Gamma");
+        assert_eq!(renamed.revision, 2);
+        let replay =
+            rename_hosted_room(&root, "room-a", "Gamma", "gw", 1, "rename-1", 21.0).unwrap();
+        assert_eq!(replay.revision, 2);
+        assert!(rename_hosted_room(&root, "room-a", "Delta", "gw", 1, "rename-1", 22.0).is_err());
+        assert!(
+            rename_hosted_room(&root, "room-a", "Delta", "gw-other", 1, "rename-2", 22.0).is_err()
+        );
+        let events = read_hosted_room_events(&root, "room-a", 0, 10).unwrap();
+        assert_eq!(events.last().unwrap().kind, "room.renamed");
+        assert!(
+            hosted_room_authority_claim(&root, "room-a")
+                .unwrap()
+                .is_none()
+        );
+        claim_hosted_room_authority(&root, "room-a", "gw", 1, "gw-2", "claim-a", 30.0).unwrap();
+        let claim = hosted_room_authority_claim(&root, "room-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.event_id, "claim-a");
+        assert_eq!(claim.authority_epoch, 2);
+        rename_hosted_room(&root, "room-a", "Renamed", "gw-2", 2, "rename-3", 31.0).unwrap();
+        disband_hosted_room(&root, "room-a", "gw-2", 2, 40.0).unwrap();
+        assert_eq!(list_hosted_rooms(&root, false, 10, 0).unwrap().len(), 1);
+        assert_eq!(list_hosted_rooms(&root, true, 10, 0).unwrap().len(), 2);
     }
 }

@@ -209,12 +209,25 @@ pub(super) async fn answer(
     };
     if let Some(generation) = body.get("execution_generation")
         && !generation.is_null()
-        && generation.as_i64().is_none()
+        && (generation.as_i64().is_none() || generation.is_boolean())
     {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "execution_generation must be an integer.",
             Some("invalid_params"),
+        );
+    }
+    if let Some(generation) = body
+        .get("execution_generation")
+        .filter(|value| !value.is_null())
+        .and_then(Value::as_i64)
+        && let Some(expected) = state.runs.execution_generation(&run_id, &owner)
+        && generation != expected
+    {
+        return openai_error(
+            StatusCode::CONFLICT,
+            "stale_generation",
+            Some("stale_generation"),
         );
     }
     if !pending.iter().any(|entry| entry.clarify_id == request_id) {

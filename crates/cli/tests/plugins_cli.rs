@@ -957,27 +957,20 @@ fn plugins_install_local_update_and_catalog_basics() {
     );
     assert!(bypass.status.success(), "{}", stderr(&bypass));
 
-    let remote = cli(&state, &["install", "owner/repo"]);
-    assert!(!remote.status.success());
-    let text = stderr(&remote);
-    assert!(text.contains("remote Git install"), "{text}");
-    assert!(text.contains("not ported yet"), "{text}");
-
-    let catalog_install = cli(&state, &["install", "catalog-demo"]);
-    assert!(!catalog_install.status.success());
+    let missing_catalog = cli(&state, &["install", "catalog-missing"]);
+    assert!(!missing_catalog.status.success());
     assert!(
-        stderr(&catalog_install).contains("remote catalog installs are not ported yet"),
+        stderr(&missing_catalog).contains("is not in the Hermes plugin catalog"),
         "{}",
-        stderr(&catalog_install)
+        stderr(&missing_catalog)
     );
 
     let update_all = cli(&state, &["update"]);
-    assert!(!update_all.status.success());
-    assert!(
-        stderr(&update_all).contains("without a name (update-all) is not ported yet"),
-        "{}",
-        stderr(&update_all)
-    );
+    assert!(update_all.status.success(), "{}", stderr(&update_all));
+    let text = stdout(&update_all);
+    assert!(text.contains("No plugin updates to apply."), "{text}");
+    assert!(text.contains("skipped local-demo"), "{text}");
+
     let ref_install = cli(&state, &["install", source.to_str().unwrap(), "--ref", sha]);
     assert!(!ref_install.status.success());
     assert!(
@@ -1004,11 +997,9 @@ fn plugins_catalog_requires_local_catalog_and_explains_live_parity_gap() {
     let search = cli(&state, &["search"]);
     assert!(!search.status.success());
     let text = stderr(&search);
-    assert!(
-        text.contains("live plugin catalog is not ported yet"),
-        "{text}"
-    );
+    assert!(text.contains("no plugin catalog configured"), "{text}");
     assert!(text.contains("HERMES_PLUGIN_CATALOG_DIR"), "{text}");
+    assert!(text.contains("HERMES_PLUGIN_CATALOG_URL"), "{text}");
 }
 
 #[test]

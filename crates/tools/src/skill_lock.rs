@@ -128,6 +128,7 @@ fn skills_roots(profile: &Path) -> Vec<PathBuf> {
 fn all_skill_dirs(profile: &Path) -> Vec<(String, PathBuf)> {
     let config = hermes_config::skills::read_skills_config(profile);
     let mut roots = local_roots(profile);
+    roots.extend(hermes_config::skills::project_skill_dirs(profile, &config));
     roots.extend(hermes_config::skills::external_dirs(profile, &config));
     let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
     for root in roots {

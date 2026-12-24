@@ -53,18 +53,13 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
 
 ## Gaps
 
-- Remote Skills Hub registries/adapters (`skills_hub_github/clawhub/lobehub/skills-sh/
-  well-known/official/...`), URL installs with SSRF-guarded fetch, and network update
-  checks are not ported; local `skills search` covers installed/local catalog + hub lock
-  entries, and installs accept local skill directories.
-- Skills Hub remote OCR/dedup index, optional/bundled official repair (`repair-official`),
-  publishing, snapshot export/import and whole-tree curator backup snapshots/rollback are
-  not ported.
-- `skill_lock::path_refusal` is not yet wired into the generic `write_file`/`patch` tools
-  (they do not carry the active profile root); `skill_manage` and `terminal` enforce locks.
-- `skill_view` repeat-view dedup registry (`skills_tool_dedup.py`) is not ported.
-- Project-local trusted skill loading (`.hermes/skills`, `.agents/skills`) remains a runtime
-  gap; `skills trust` only manages the config list.
+- Remote Skills Hub registries/adapters, URL installs, update checks, project-local trusted
+  skill loading, view dedup and file-tool lock wiring are covered by the bounded follow-up
+  slice in [`SKILLS_REMOTE_PROJECT_PARITY.md`](SKILLS_REMOTE_PROJECT_PARITY.md).
+- Skills Hub remote OCR/dedup index, LobeHub/browse.sh/well-known adapters, publishing,
+  snapshot export/import and whole-tree curator backup snapshots/rollback are not ported.
+- `skill_manage` and `terminal` enforce locks; `write_file`/`patch` path-refusal wiring is
+  covered in the follow-up parity doc.
 - The LLM curator review/consolidation pass (`hermes curator run`) and plugin lifecycle
   hooks are not ported; deterministic prune/archive/adopt/lock/ledger flows are ported.
 - Scanner rules are a Rust-regex-compatible subset (no look-around): a few context-sensitive
@@ -82,4 +77,5 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
   ledger rollback, usage bumps.
 - `crates/cli/tests/skills_curator.rs`, `crates/cli/tests/skills_hub_seam.rs`: CLI
   curator lock/pin/adopt/archive/restore/prune/ledger/rollback and hub install/search/audit/
-  uninstall/check/bundled sync/reset/external listing.
+  uninstall/check/bundled sync/reset/external listing; follow-up remote/project/opt tests are
+  listed in `SKILLS_REMOTE_PROJECT_PARITY.md`.

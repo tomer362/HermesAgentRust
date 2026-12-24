@@ -72,14 +72,18 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
 
 ## Remaining parity gaps (not in this slice)
 
-- **Clarify / resolve-unknown session authority**: `POST /v1/runs/{id}/clarify` now resolves a
-  pending streamed clarify (and emits `clarify.request` events), but full upstream
-  `session_authority` FIFO/admission ownership, `execution_generation` checks, durable pending
-  approval/clarify projections, forced owner epoch recovery, and authority-integrated
-  steer/stop are not ported. Streamed run approvals now share the gateway approval registry and
-  messaging authority/transport (see `docs/parity/GATEWAY_APPROVAL_PARITY.md`). `/resolve-unknown` still answers `409 not_found`;
-  `run_unknown_resolution` remains advertised `false` and omitted from
-  `/v1/capabilities.endpoints`.
+- **Clarify / resolve-unknown session authority**: bounded authority identity is now attached to
+  every admitted `/v1/runs` and session-stream run (`admission_id`, per-session
+  `execution_generation`); `POST /v1/runs/{id}/clarify` validates a supplied generation against
+  the authority (`409 stale_generation`), and `/resolve-unknown` resolves an exact unknown
+  admission/generation once, replays the committed receipt idempotently and settles the run as
+  `cancelled`/`interrupted`; capabilities advertise `run_unknown_resolution: true` and
+  `endpoints.run_resolve_unknown`. Still not ported: full upstream `session_authority` durable
+  FIFO/admission ownership, durable pending approval/clarify projections, forced owner epoch
+  recovery and authority-integrated steer/stop. Marking a run unknown on owner loss is a
+  process seam (`RunRegistry::mark_unknown`) and hydrated statuses already `unknown` are
+  preserved. Streamed run approvals share the gateway approval registry and messaging
+  authority/transport (see `docs/parity/GATEWAY_APPROVAL_PARITY.md`).
 - **Startup gate / live adapters**: the listener binds only after profile state
   and stores are initialized, and this standalone listener has no gateway
   runner/adapters map. There is no cold-boot wait-for-adapters gate, no
@@ -183,6 +187,16 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
 - Hosted-room driver/attachment paths are bounded library primitives exercised by tests and grant
   authority checks; the TUI gateway relay/driver runtime, WebSocket attachment routes and full
   policy checkpoint/discussion projections remain open.
+- Hosted-room depth extension (`crates/rpc/src/groups.rs`, `crates/sqlite/src/hosted_room_{log,driver}.rs`,
+  `crates/rpc/tests/groups.rs`): `groups.capabilities|list|create|state|send|rename|log|disband`
+  and `groups.authority.claim` are now served over the authenticated TUI JSON-RPC dispatcher
+  (stdio and `/api/ws`), backed by SQLite room listing, atomic rename (`room.renamed` event),
+  server-owned `message.user` actor/event-id hashing, payload validation, replayable disband and
+  authority claim lookup. `groups.driver` exposes lease acquire/renew/release/recover and task
+  admit/list/get/start/settle/cancel/two-phase cancel/resolve/requeue/defer; release now checks
+  the room's live authority epoch. Full upstream hosted-room service worker (Discussions,
+  RoomLink peer routing/grant network routes, replication/promote/demote, attachments over RPC,
+  context/stop/approve/retry/continue and read-receipt policy checkpoints) remains open.
 
 
 ## Approval transport and live waiter binding slice

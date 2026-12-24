@@ -158,6 +158,12 @@ with `include_str!`; CI needs no Node toolchain.
   with 16 MiB frame cap, bounded per-connection mailbox, bounded replay ring,
   and a 64-session live-session cap that evicts idle unsubscribed sessions or
   refuses with `SESSION_BUSY`. 32 concurrent dashboard WS connections max.
+- **WebSocket ACP relay (`/api/acp`, `GET /api/acp/sessions`)**: ticket socket scoping `acp`
+  (single-use ticket or deployment token/cookie/bearer, served profile only), 16-connection
+  cap, `/api/acp/sessions` dashboard-gated relay snapshot, `session/update` broadcast,
+  `lastSeenSeq` replay / `session/replay_gap`, multi-viewer attach/detach, `session/ended`
+  notification and validated/fingerprinted editor `mcpServers` (see
+  `docs/parity/ACP_SERVER_PARITY.md`).
 - **WebSocket event channels (`/api/pub`, `/api/events`)**: same ticket /
   token / cookie / bearer auth gate and host guard, socket/profile ticket
   scoping and logout revocation; `/api/pub` also accepts the internal

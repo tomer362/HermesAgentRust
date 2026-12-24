@@ -75,6 +75,9 @@ pub(super) fn test_state(
         dashboard,
         metrics: Arc::new(super::super::ApiMetrics::default()),
         ws_chat: Arc::new(RpcServer::new(root.to_path_buf(), runner)),
+        acp: Arc::new(hermes_acp::AcpServer::with_profile_backend(
+            root.to_path_buf(),
+        )),
     }
 }
 
@@ -101,7 +104,7 @@ pub(super) async fn spawn_gateway(state: GatewayState) -> (String, tokio::task::
     (format!("http://{address}"), handle)
 }
 
-fn ws_url(http_url: &str, path_and_query: &str) -> String {
+pub(super) fn ws_url(http_url: &str, path_and_query: &str) -> String {
     format!(
         "ws://{}{}",
         http_url.strip_prefix("http://").unwrap_or(http_url),

@@ -364,6 +364,12 @@ pub fn release_driver_lease(
     let Some(row) = lease_row(&transaction, &lease.room_id)? else {
         return Ok(json!({"released": true, "idempotent": true}));
     };
+    require_room_authority(
+        &transaction,
+        &lease.room_id,
+        &lease.gateway_id,
+        lease.authority_epoch,
+    )?;
     if row.0 != lease.gateway_id
         || row.1 != lease.authority_epoch
         || row.2 != lease.process_generation
@@ -922,6 +928,395 @@ pub fn get_driver_task(
     task_view(&connection, &identity)
 }
 
+/// Start a two-phase cancellation for running/indeterminate work; the task moves to `stopping`
+/// under the next cancel generation and replays idempotently for the same cancel id.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_driver_task_cancel(
+    profile_root: &Path,
+    room_id: &str,
+    task_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    cancel_id: &str,
+    expected_cancel_generation: i64,
+    now: f64,
+) -> Result<Value, String> {
+    let cancel_id = validate_identifier(cancel_id, "cancel_id")?;
+    if expected_cancel_generation < 0 {
+        return Err("expected_cancel_generation must be non-negative".to_owned());
+    }
+    let identity = DriverTaskId {
+        room_id: validate_identifier(room_id, "room_id")?,
+        task_id: validate_identifier(task_id, "task_id")?,
+        thread_id: validate_identifier(thread_id, "thread_id")?,
+        turn_id: validate_identifier(turn_id, "turn_id")?,
+    };
+    let mut connection = open_driver_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    let task =
+        task_view(&transaction, &identity)?.ok_or_else(|| "driver task not found".to_owned())?;
+    let status = task["status"].as_str().unwrap_or_default();
+    if matches!(status, "settled" | "failed" | "cancelled" | "queued") {
+        return Err(format!("cannot request remote stop in state '{status}'"));
+    }
+    if status == "stopping"
+        && task["cancel_id"] == json!(cancel_id)
+        && task["cancel_generation"] == json!(expected_cancel_generation + 1)
+    {
+        let mut replay = task;
+        if let Some(object) = replay.as_object_mut() {
+            object.insert("idempotent".to_owned(), json!(true));
+        }
+        return Ok(replay);
+    }
+    if task["cancel_generation"] != json!(expected_cancel_generation) {
+        return Err("task cancellation generation changed".to_owned());
+    }
+    transaction
+        .execute(
+            "UPDATE hosted_room_driver_tasks SET status = 'stopping', \
+             cancel_generation = cancel_generation + 1, cancel_id = ?5, updated_at = ?6 \
+             WHERE room_id = ?1 AND task_id = ?2 AND thread_id = ?3 AND turn_id = ?4",
+            params![
+                identity.room_id,
+                identity.task_id,
+                identity.thread_id,
+                identity.turn_id,
+                cancel_id,
+                now
+            ],
+        )
+        .map_err(store_error)?;
+    let mut view = task_view(&transaction, &identity)?
+        .ok_or_else(|| "stopping task could not be reloaded".to_owned())?;
+    if let Some(object) = view.as_object_mut() {
+        object.insert("idempotent".to_owned(), json!(false));
+    }
+    transaction.commit().map_err(store_error)?;
+    Ok(view)
+}
+
+/// Commit cancellation once the remote stop was acknowledged for the exact cancel generation.
+#[allow(clippy::too_many_arguments)]
+pub fn complete_driver_task_cancel(
+    profile_root: &Path,
+    room_id: &str,
+    task_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    cancel_id: &str,
+    expected_cancel_generation: i64,
+    now: f64,
+) -> Result<Value, String> {
+    let cancel_id = validate_identifier(cancel_id, "cancel_id")?;
+    if expected_cancel_generation < 1 {
+        return Err("expected_cancel_generation must be a positive integer".to_owned());
+    }
+    let identity = DriverTaskId {
+        room_id: validate_identifier(room_id, "room_id")?,
+        task_id: validate_identifier(task_id, "task_id")?,
+        thread_id: validate_identifier(thread_id, "thread_id")?,
+        turn_id: validate_identifier(turn_id, "turn_id")?,
+    };
+    let mut connection = open_driver_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    let task =
+        task_view(&transaction, &identity)?.ok_or_else(|| "driver task not found".to_owned())?;
+    let status = task["status"].as_str().unwrap_or_default();
+    if status == "cancelled"
+        && task["cancel_id"] == json!(cancel_id)
+        && task["cancel_generation"] == json!(expected_cancel_generation)
+    {
+        let mut replay = task;
+        if let Some(object) = replay.as_object_mut() {
+            object.insert("idempotent".to_owned(), json!(true));
+        }
+        return Ok(replay);
+    }
+    if status != "stopping"
+        || task["cancel_id"] != json!(cancel_id)
+        || task["cancel_generation"] != json!(expected_cancel_generation)
+    {
+        return Err("task stop acknowledgement is stale".to_owned());
+    }
+    transaction
+        .execute(
+            "UPDATE hosted_room_driver_tasks SET status = 'cancelled', terminal_at = ?5, \
+             updated_at = ?5 WHERE room_id = ?1 AND task_id = ?2 AND thread_id = ?3 AND turn_id = ?4",
+            params![
+                identity.room_id,
+                identity.task_id,
+                identity.thread_id,
+                identity.turn_id,
+                now
+            ],
+        )
+        .map_err(store_error)?;
+    let mut view = task_view(&transaction, &identity)?
+        .ok_or_else(|| "cancelled task could not be reloaded".to_owned())?;
+    if let Some(object) = view.as_object_mut() {
+        object.insert("idempotent".to_owned(), json!(false));
+    }
+    transaction.commit().map_err(store_error)?;
+    Ok(view)
+}
+
+fn require_active_lease_for_driver(
+    connection: &Connection,
+    lease: &DriverLease,
+    now: f64,
+) -> Result<(), String> {
+    require_lease(connection, lease, now, false)?;
+    require_room_authority(
+        connection,
+        &lease.room_id,
+        &lease.gateway_id,
+        lease.authority_epoch,
+    )?;
+    Ok(())
+}
+
+/// Resolve an `indeterminate` attempt with its verified terminal result under the current lease.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_indeterminate_driver_task(
+    profile_root: &Path,
+    lease: &DriverLease,
+    room_id: &str,
+    task_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    expected_execution_generation: i64,
+    expected_cancel_generation: i64,
+    settlement_id: &str,
+    status: &str,
+    result_json: &str,
+    now: f64,
+) -> Result<Value, String> {
+    let settlement_id = validate_identifier(settlement_id, "settlement_id")?;
+    if !matches!(status, "settled" | "failed") {
+        return Err("status must be 'settled' or 'failed'".to_owned());
+    }
+    if expected_execution_generation < 1 || expected_cancel_generation < 0 {
+        return Err("stopping settlement generations are invalid".to_owned());
+    }
+    let result: Value =
+        serde_json::from_str(result_json).map_err(|_| "result must be valid JSON".to_owned())?;
+    let result_json = serde_json::to_string(&result).map_err(store_error)?;
+    let identity = DriverTaskId {
+        room_id: validate_identifier(room_id, "room_id")?,
+        task_id: validate_identifier(task_id, "task_id")?,
+        thread_id: validate_identifier(thread_id, "thread_id")?,
+        turn_id: validate_identifier(turn_id, "turn_id")?,
+    };
+    if lease.room_id != identity.room_id {
+        return Err("lease and task belong to different rooms".to_owned());
+    }
+    let mut connection = open_driver_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    require_active_lease_for_driver(&transaction, lease, now)?;
+    let task =
+        task_view(&transaction, &identity)?.ok_or_else(|| "driver task not found".to_owned())?;
+    let task_status = task["status"].as_str().unwrap_or_default();
+    if matches!(task_status, "settled" | "failed") {
+        let same = task["settlement_id"] == json!(settlement_id)
+            && task["settlement_status"] == json!(status)
+            && task["result"] == result;
+        if same {
+            let mut replay = task;
+            if let Some(object) = replay.as_object_mut() {
+                object.insert("idempotent".to_owned(), json!(true));
+            }
+            return Ok(replay);
+        }
+        return Err("task already has a different terminal settlement".to_owned());
+    }
+    if task_status != "indeterminate"
+        || task["execution_generation"] != json!(expected_execution_generation)
+        || task["cancel_generation"] != json!(expected_cancel_generation)
+    {
+        return Err("task attempt is stale or cancelled".to_owned());
+    }
+    transaction
+        .execute(
+            "UPDATE hosted_room_driver_tasks SET status = ?5, settlement_id = ?6, \
+             settlement_status = ?5, result_json = ?7, terminal_at = ?8, updated_at = ?8 \
+             WHERE room_id = ?1 AND task_id = ?2 AND thread_id = ?3 AND turn_id = ?4",
+            params![
+                identity.room_id,
+                identity.task_id,
+                identity.thread_id,
+                identity.turn_id,
+                status,
+                settlement_id,
+                result_json,
+                now
+            ],
+        )
+        .map_err(store_error)?;
+    let mut view = task_view(&transaction, &identity)?
+        .ok_or_else(|| "resolved task could not be reloaded".to_owned())?;
+    if let Some(object) = view.as_object_mut() {
+        object.insert("idempotent".to_owned(), json!(false));
+    }
+    transaction.commit().map_err(store_error)?;
+    Ok(view)
+}
+
+/// Return an `indeterminate` task to the queue under the current lease.
+#[allow(clippy::too_many_arguments)]
+pub fn requeue_indeterminate_driver_task(
+    profile_root: &Path,
+    lease: &DriverLease,
+    room_id: &str,
+    task_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    expected_execution_generation: i64,
+    expected_cancel_generation: i64,
+    now: f64,
+) -> Result<Value, String> {
+    if expected_execution_generation < 1 || expected_cancel_generation < 0 {
+        return Err("stopping settlement generations are invalid".to_owned());
+    }
+    let identity = DriverTaskId {
+        room_id: validate_identifier(room_id, "room_id")?,
+        task_id: validate_identifier(task_id, "task_id")?,
+        thread_id: validate_identifier(thread_id, "thread_id")?,
+        turn_id: validate_identifier(turn_id, "turn_id")?,
+    };
+    if lease.room_id != identity.room_id {
+        return Err("lease and task belong to different rooms".to_owned());
+    }
+    let mut connection = open_driver_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    require_active_lease_for_driver(&transaction, lease, now)?;
+    let task =
+        task_view(&transaction, &identity)?.ok_or_else(|| "driver task not found".to_owned())?;
+    let task_status = task["status"].as_str().unwrap_or_default();
+    if task_status == "queued"
+        && task["execution_generation"] == json!(expected_execution_generation)
+        && task["cancel_generation"] == json!(expected_cancel_generation)
+    {
+        let mut replay = task;
+        if let Some(object) = replay.as_object_mut() {
+            object.insert("idempotent".to_owned(), json!(true));
+        }
+        return Ok(replay);
+    }
+    if task_status != "indeterminate"
+        || task["execution_generation"] != json!(expected_execution_generation)
+        || task["cancel_generation"] != json!(expected_cancel_generation)
+    {
+        return Err("task attempt is stale or cancelled".to_owned());
+    }
+    transaction
+        .execute(
+            "UPDATE hosted_room_driver_tasks SET status = 'queued', \
+             run_gateway_id = NULL, run_process_generation = NULL, run_lease_generation = NULL, \
+             updated_at = ?5 WHERE room_id = ?1 AND task_id = ?2 AND thread_id = ?3 AND turn_id = ?4",
+            params![
+                identity.room_id,
+                identity.task_id,
+                identity.thread_id,
+                identity.turn_id,
+                now
+            ],
+        )
+        .map_err(store_error)?;
+    let mut view = task_view(&transaction, &identity)?
+        .ok_or_else(|| "requeued task could not be reloaded".to_owned())?;
+    if let Some(object) = view.as_object_mut() {
+        object.insert("idempotent".to_owned(), json!(false));
+    }
+    transaction.commit().map_err(store_error)?;
+    Ok(view)
+}
+
+/// Fence an uncertain attempt as `deferred` with a retryable reason; the same deferral replays.
+#[allow(clippy::too_many_arguments)]
+pub fn defer_indeterminate_driver_task(
+    profile_root: &Path,
+    lease: &DriverLease,
+    room_id: &str,
+    task_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    expected_execution_generation: i64,
+    expected_cancel_generation: i64,
+    reason: &str,
+    now: f64,
+) -> Result<Value, String> {
+    let reason = validate_identifier(reason, "defer_reason")?;
+    if expected_execution_generation < 1 || expected_cancel_generation < 0 {
+        return Err("stopping settlement generations are invalid".to_owned());
+    }
+    let identity = DriverTaskId {
+        room_id: validate_identifier(room_id, "room_id")?,
+        task_id: validate_identifier(task_id, "task_id")?,
+        thread_id: validate_identifier(thread_id, "thread_id")?,
+        turn_id: validate_identifier(turn_id, "turn_id")?,
+    };
+    if lease.room_id != identity.room_id {
+        return Err("lease and task belong to different rooms".to_owned());
+    }
+    let result = json!({"reason": reason, "retryable": true});
+    let result_json = serde_json::to_string(&result).map_err(store_error)?;
+    let mut connection = open_driver_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    require_active_lease_for_driver(&transaction, lease, now)?;
+    let task =
+        task_view(&transaction, &identity)?.ok_or_else(|| "driver task not found".to_owned())?;
+    let task_status = task["status"].as_str().unwrap_or_default();
+    if task_status == "deferred"
+        && task["execution_generation"] == json!(expected_execution_generation)
+        && task["cancel_generation"] == json!(expected_cancel_generation)
+        && task["result"] == result
+    {
+        let mut replay = task;
+        if let Some(object) = replay.as_object_mut() {
+            object.insert("idempotent".to_owned(), json!(true));
+        }
+        return Ok(replay);
+    }
+    if task_status != "indeterminate"
+        || task["execution_generation"] != json!(expected_execution_generation)
+        || task["cancel_generation"] != json!(expected_cancel_generation)
+    {
+        return Err("task attempt is stale or cancelled".to_owned());
+    }
+    transaction
+        .execute(
+            "UPDATE hosted_room_driver_tasks SET status = 'deferred', result_json = ?5, \
+             updated_at = ?6 WHERE room_id = ?1 AND task_id = ?2 AND thread_id = ?3 AND turn_id = ?4",
+            params![
+                identity.room_id,
+                identity.task_id,
+                identity.thread_id,
+                identity.turn_id,
+                result_json,
+                now
+            ],
+        )
+        .map_err(store_error)?;
+    let mut view = task_view(&transaction, &identity)?
+        .ok_or_else(|| "deferred task could not be reloaded".to_owned())?;
+    if let Some(object) = view.as_object_mut() {
+        object.insert("idempotent".to_owned(), json!(false));
+    }
+    transaction.commit().map_err(store_error)?;
+    Ok(view)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,5 +1472,105 @@ mod tests {
         );
         let tasks = list_driver_tasks(&root, "room", None).unwrap();
         assert_eq!(tasks.len(), 2);
+    }
+
+    #[test]
+    fn two_phase_cancel_and_indeterminate_resolution_are_generation_fenced() {
+        let (_dir, root) = setup();
+        let lease = acquire_driver_lease(&root, "room", "gw", 1, "proc", 60.0, 100.0).unwrap();
+        admit_driver_task(
+            &root, "room", "task-1", "thread-1", "turn-1", "p", "hello", 1, 100.0,
+        )
+        .unwrap();
+        let attempt = start_driver_task(
+            &root, &lease, "room", "task-1", "thread-1", "turn-1", 0, 101.0,
+        )
+        .unwrap();
+        let stopping = begin_driver_task_cancel(
+            &root, "room", "task-1", "thread-1", "turn-1", "cancel-1", 0, 102.0,
+        )
+        .unwrap();
+        assert_eq!(stopping["status"], "stopping");
+        assert_eq!(stopping["cancel_generation"], json!(1));
+        let replay = begin_driver_task_cancel(
+            &root, "room", "task-1", "thread-1", "turn-1", "cancel-1", 0, 103.0,
+        )
+        .unwrap();
+        assert_eq!(replay["idempotent"], json!(true));
+        assert!(
+            complete_driver_task_cancel(
+                &root, "room", "task-1", "thread-1", "turn-1", "cancel-1", 0, 104.0
+            )
+            .is_err()
+        );
+        let cancelled = complete_driver_task_cancel(
+            &root, "room", "task-1", "thread-1", "turn-1", "cancel-1", 1, 105.0,
+        )
+        .unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+        let replay = complete_driver_task_cancel(
+            &root, "room", "task-1", "thread-1", "turn-1", "cancel-1", 1, 106.0,
+        )
+        .unwrap();
+        assert_eq!(replay["idempotent"], json!(true));
+
+        admit_driver_task(
+            &root, "room", "task-2", "thread-2", "turn-2", "p", "next", 2, 110.0,
+        )
+        .unwrap();
+        let attempt2 = start_driver_task(
+            &root, &lease, "room", "task-2", "thread-2", "turn-2", 0, 111.0,
+        )
+        .unwrap();
+        // A successor process reclaims the lease and fences the old attempt indeterminate.
+        let successor =
+            acquire_driver_lease(&root, "room", "gw", 1, "proc-b", 60.0, 200.0).unwrap();
+        let recovery = recover_driver_tasks(&root, &successor, 201.0).unwrap();
+        assert_eq!(recovery.indeterminate.len(), 1);
+        let resolved = resolve_indeterminate_driver_task(
+            &root,
+            &successor,
+            "room",
+            "task-2",
+            "thread-2",
+            "turn-2",
+            attempt2.execution_generation,
+            attempt2.cancel_generation,
+            "settle-2",
+            "settled",
+            r#"{"text":"done"}"#,
+            202.0,
+        )
+        .unwrap();
+        assert_eq!(resolved["status"], "settled");
+        assert_eq!(resolved["result"]["text"], "done");
+        let replay = resolve_indeterminate_driver_task(
+            &root,
+            &successor,
+            "room",
+            "task-2",
+            "thread-2",
+            "turn-2",
+            attempt2.execution_generation,
+            attempt2.cancel_generation,
+            "settle-2",
+            "settled",
+            r#"{"text":"done"}"#,
+            203.0,
+        )
+        .unwrap();
+        assert_eq!(replay["idempotent"], json!(true));
+        assert!(
+            settle_driver_task(
+                &root, &attempt, &lease, "s-old", "settled", "{}", false, 204.0
+            )
+            .is_err()
+        );
+        assert!(
+            begin_driver_task_cancel(
+                &root, "room", "task-2", "thread-2", "turn-2", "late", 0, 205.0
+            )
+            .is_err()
+        );
     }
 }
