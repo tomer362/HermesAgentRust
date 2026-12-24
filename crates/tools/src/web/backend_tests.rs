@@ -1213,6 +1213,309 @@ async fn managed_nous_without_identity_names_the_gateway_error() {
     assert!(error.contains("hermes tools"), "{error}");
 }
 
+#[tokio::test]
+async fn keyless_search_failover_eligibility_matches_structured_status() {
+    for (message, expected) in [
+        ("free MCP rate limit", true),
+        ("Client error '403 Forbidden'", true),
+        ("HTTP status 401: unauthorized", true),
+        ("status code=403", true),
+        ("HTTP 2403", false),
+        ("error 4031", false),
+        ("FORBIDDEN", false),
+        (
+            "extract failed for 'forbidden kingdom trailer': connection timeout",
+            false,
+        ),
+        ("HTTP 400: malformed request", false),
+        ("HTTP 402: free credits exhausted", true),
+        ("HTTP 503: upstream unavailable", true),
+        ("HTTP 404: not found", false),
+        (
+            "Keyless Firecrawl search failed: HTTP 403: your IP address looks suspicious",
+            true,
+        ),
+        ("HTTP 400: invalid query 'http 503'", false),
+        ("HTTP 422: query contains 'status=500'", false),
+        ("search failed for 'HTTP 503 error codes': timeout", false),
+        ("error: 500 results max exceeded", false),
+        (
+            "Keyless Exa search failed: HTTP 400: invalid query 'http 403'",
+            false,
+        ),
+        ("", false),
+    ] {
+        assert_eq!(
+            keyless::search_failover_eligible(message),
+            expected,
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn keyless_keenable_relays_the_targets_origin_reason() {
+    let (url, _) = serve(|path, _| {
+        assert_eq!(path, "/v1/fetch/public");
+        (404, json!({"message": "The page does not exist"}))
+    })
+    .await;
+    let mut config = pinned("keenable");
+    config.keyless_fallback = true;
+    let web = tool(Settings {
+        config,
+        keenable_url: Some(url),
+        ..Settings::default()
+    });
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(
+        value["results"][0]["error"],
+        "HTTP 404 from origin: The page does not exist"
+    );
+}
+
+#[tokio::test]
+async fn xai_annotation_ranges_are_character_based_and_citations_are_the_last_fallback() {
+    let (url, _) = serve(|_, body| {
+        let prompt = body["input"][0]["content"].as_str().unwrap_or("");
+        if prompt.contains("citations") {
+            return (
+                200,
+                json!({
+                    "output": [{"type": "message", "content": [{
+                        "type": "output_text",
+                        "text": "no JSON here",
+                        "annotations": [{"type": "other", "url": "https://ignored.test"}],
+                    }]}],
+                    "citations": [" https://a.test ", "", "https://b.test", "https://c.test"]
+                }),
+            );
+        }
+        let text = format!("{}START{}", "α".repeat(210), "TAIL");
+        (
+            200,
+            json!({"output": [{"type": "message", "content": [{
+                "type": "output_text",
+                "text": text,
+                "annotations": [
+                    {"type": "url_citation", "url": "https://x.ai/about", "start_index": 210, "end_index": 215},
+                    {"type": "url_citation", "url": "https://x.ai/about", "start_index": 0, "end_index": 3},
+                    {"type": "url_citation", "url": "https://docs.x.ai", "start_index": 0, "end_index": 9999}
+                ]
+            }]}]}),
+        )
+    })
+    .await;
+    let settings = || Settings {
+        config: pinned("xai"),
+        xai_api_key: Some("k".into()),
+        xai_base_url: Some(format!("{url}/v1")),
+        ..Settings::default()
+    };
+    let value = parse(
+        &tool(settings())
+            .search(&json!({"query": "annotations"}))
+            .await,
+    );
+    let rows = value["data"]["web"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["url"], "https://x.ai/about");
+    assert_eq!(rows[0]["description"], "α".repeat(200));
+    assert_eq!(rows[1]["url"], "https://docs.x.ai");
+    assert_eq!(rows[1]["description"], "");
+    assert_eq!(rows[1]["position"], 2);
+
+    let value = parse(
+        &tool(settings())
+            .search(&json!({"query": "citations"}))
+            .await,
+    );
+    let rows = value["data"]["web"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["url"], "https://a.test");
+    assert_eq!(rows[1]["url"], "https://b.test");
+    assert_eq!(rows[2]["url"], "https://c.test");
+    assert_eq!(rows[0]["position"], 1);
+}
+
+#[tokio::test]
+async fn xai_json_fields_use_python_string_conversion() {
+    let (url, _) = serve(|_, _| {
+        let text = json!({"results": [
+            {"title": null, "url": "https://ok.test", "description": true},
+            {"title": 42, "url": "https://second.test", "description": null}
+        ]})
+        .to_string();
+        (
+            200,
+            json!({"output": [{"type": "message", "content": [{
+                "type": "output_text",
+                "text": text
+            }]}]}),
+        )
+    })
+    .await;
+    let web = tool(Settings {
+        config: pinned("xai"),
+        xai_api_key: Some("k".into()),
+        xai_base_url: Some(format!("{url}/v1")),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    let rows = value["data"]["web"].as_array().unwrap();
+    assert_eq!(rows[0]["title"], "None");
+    assert_eq!(rows[0]["description"], "True");
+    assert_eq!(rows[1]["title"], "42");
+    assert_eq!(rows[1]["description"], "None");
+}
+
+#[tokio::test]
+async fn extract_cache_keys_results_by_their_reported_source_url_not_position() {
+    const SECOND: &str = "https://93.184.216.34/second";
+    let (url, calls) = serve(|_, _| {
+        (
+            200,
+            json!({"results": [{"url": SECOND, "title": "Second", "raw_content": "second page"}]}),
+        )
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache").join("web");
+    let settings = Settings {
+        config: WebConfig {
+            backend: "tavily".to_owned(),
+            cache_enabled: true,
+            keyless_fallback: false,
+            keyless_rescue: false,
+            ..WebConfig::default()
+        },
+        tavily_key: Some("k".into()),
+        tavily_url: Some(url),
+        cache_dir: Some(cache_dir.clone()),
+        ..Settings::default()
+    };
+    let web = Web::with_settings(settings.clone());
+    let _ = web
+        .extract(&json!({"urls": ["https://93.184.216.34/first", SECOND]}))
+        .await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let index: Value = serde_json::from_str(
+        &std::fs::read_to_string(cache_dir.join("extract-index.json")).unwrap(),
+    )
+    .unwrap();
+    let entries = index.as_object().unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = entries.values().next().unwrap();
+    assert_eq!(entry["url"], SECOND);
+    assert!(cache::get(&settings.config, &cache_dir, SECOND, "tavily").is_some());
+}
+
+#[tokio::test]
+async fn keyless_firecrawl_redirect_caches_under_the_requested_url_and_records_final_url() {
+    const MOVED: &str = "https://93.184.216.35/final";
+    let (url, calls) = serve(|path, _| {
+        assert_eq!(path, "/v2/scrape");
+        (
+            200,
+            json!({"success": true, "data": {
+                "markdown": "moved page",
+                "metadata": {"title": "Moved", "url": MOVED, "statusCode": 200}
+            }}),
+        )
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache").join("web");
+    let mut config = pinned("firecrawl");
+    config.keyless_fallback = true;
+    config.keyless_rescue = true;
+    config.cache_enabled = true;
+    let settings = Settings {
+        config,
+        firecrawl_cloud_url: Some(url),
+        cache_dir: Some(cache_dir.clone()),
+        ..Settings::default()
+    };
+    let web = Web::with_settings(settings);
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(value["results"][0]["url"], MOVED);
+    assert_eq!(value["results"][0]["content"], "moved page");
+    let index: Value = serde_json::from_str(
+        &std::fs::read_to_string(cache_dir.join("extract-index.json")).unwrap(),
+    )
+    .unwrap();
+    let entry = index.as_object().unwrap().values().next().unwrap();
+    assert_eq!(entry["url"], PAGE);
+    assert_eq!(entry["final_url"], MOVED);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn managed_firecrawl_selection_outranks_direct_firecrawl_credentials() {
+    let (direct, direct_calls) = serve(|_, _| {
+        (
+            200,
+            json!({"success": true, "data": {"markdown": "direct", "metadata": {"url": PAGE}}}),
+        )
+    })
+    .await;
+    let (gateway, gateway_calls) = serve(|path, _| {
+        assert_eq!(path, "/v2/scrape");
+        (
+            200,
+            json!({"success": true, "data": {"markdown": "managed", "metadata": {"url": PAGE}}}),
+        )
+    })
+    .await;
+    let web = tool(Settings {
+        config: pinned("nous"),
+        api_key: Some("direct-key".into()),
+        api_url: Some(direct),
+        nous_token: Some("nous-token".into()),
+        firecrawl_gateway_url: Some(gateway),
+        ..Settings::default()
+    });
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(value["results"][0]["content"], "managed");
+    assert_eq!(direct_calls.lock().unwrap().len(), 0);
+    let calls = gateway_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        header(&calls[0], "authorization").unwrap(),
+        "Bearer nous-token"
+    );
+}
+
+#[tokio::test]
+async fn extract_timeout_triggers_the_one_shot_keyless_rescue() {
+    let (hanging, _) = super::tests::hang().await;
+    let (ring, ring_calls) = serve(|path, _| {
+        assert_eq!(path, "/v2/scrape");
+        (
+            200,
+            json!({"success": true, "data": {
+                "markdown": "rescued page",
+                "metadata": {"title": "Rescued", "url": PAGE, "statusCode": 200}
+            }}),
+        )
+    })
+    .await;
+    let mut config = pinned("firecrawl");
+    config.keyless_fallback = true;
+    config.keyless_rescue = true;
+    config.extract_timeout_secs = 0.1;
+    let web = Web::with_settings(Settings {
+        api_key: Some("direct".into()),
+        api_url: Some(hanging),
+        firecrawl_cloud_url: Some(ring),
+        config,
+        ..Settings::default()
+    });
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(value["results"][0]["content"], "rescued page");
+    assert_eq!(ring_calls.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn web_config_is_read_from_the_profile_config_file() {
     let profile = tempfile::tempdir().unwrap();

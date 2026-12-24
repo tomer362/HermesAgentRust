@@ -4561,7 +4561,7 @@ async fn run_one_turn(
     compaction: Option<hermes_runtime::compaction::CompactionPolicy>,
     json: bool,
     show_reasoning: bool,
-) -> Result<()> {
+) -> Result<String> {
     let session_label = session.id().as_str().to_owned();
     let _ = logs_cmd::append(root, "INFO", "agent", &session_label, "turn started");
     let cancel = CancellationToken::new();
@@ -4608,12 +4608,12 @@ async fn run_one_turn(
             write_event(
                 TurnEvent::Committed {
                     session_id: committed.session_id,
-                    response: committed.response,
+                    response: committed.response.clone(),
                 },
                 json,
             )
             .with_context(output_error)?;
-            Ok(())
+            Ok(committed.response)
         }
         Err(error) => {
             output??;

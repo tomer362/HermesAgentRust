@@ -109,6 +109,32 @@ async fn mock() -> (String, Seen) {
     (format!("http://{address}/"), seen)
 }
 
+/// A loopback API endpoint that records the request and never responds (timeout/cancel tests).
+pub(super) async fn hang() -> (String, tokio::sync::oneshot::Receiver<()>) {
+    #[derive(Clone)]
+    struct Shared {
+        hit: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    }
+    async fn block(State(shared): State<Shared>) -> &'static str {
+        if let Some(tx) = shared.hit.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        std::future::pending::<()>().await;
+        ""
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let app = Router::new()
+        .route("/v2/search", post(block))
+        .route("/v2/scrape", post(block))
+        .with_state(Shared {
+            hit: Arc::new(Mutex::new(Some(tx))),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}/"), rx)
+}
+
 /// Tests asserting exact vendor requests keep the process-wide search memo out of the way.
 fn uncached() -> WebConfig {
     WebConfig {
@@ -870,6 +896,232 @@ async fn extract_cache_reruns_the_blocklist_on_hits_and_their_final_urls() {
         refused["results"][0]["blocked_by_policy"]["host"],
         "93.184.216.34"
     );
+}
+
+#[tokio::test]
+async fn search_cancellation_and_timeouts_stop_pending_http_requests() {
+    let (url, hit) = hang().await;
+    let tool = web(Some(url.clone()), Some("k"));
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let task = tokio::spawn(async move {
+        tool.search_cancelled(&json!({"query": "q"}), Some(&token))
+            .await
+    });
+    hit.await.unwrap();
+    cancel.cancel();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("cancelled search must return promptly")
+        .unwrap();
+    assert_eq!(
+        parse(&output),
+        json!({"error": "Interrupted", "success": false})
+    );
+
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let output = web(None, None)
+        .search_cancelled(&json!({"query": "q"}), Some(&pre_cancelled))
+        .await;
+    assert_eq!(
+        parse(&output),
+        json!({"error": "Interrupted", "success": false})
+    );
+
+    // web_extract interruption returns per-URL Interrupted entries without caching.
+    let (url, hit) = hang().await;
+    let dir = tempfile::tempdir().unwrap();
+    let tool = cached(url, dir.path(), None);
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let task = tokio::spawn(async move {
+        tool.extract_cancelled(&json!({"urls": ["https://93.184.216.34/ok"]}), Some(&token))
+            .await
+    });
+    hit.await.unwrap();
+    cancel.cancel();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("cancelled extract must return promptly")
+        .unwrap();
+    let results = &parse(&output)["results"];
+    assert_eq!(results[0]["error"], "Interrupted");
+    assert_eq!(results[0]["content"], "");
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+
+    // A configured extract_timeout bounds a hanging backend with per-URL timeout errors.
+    let (url, _) = hang().await;
+    let mut config = uncached();
+    config.extract_timeout_secs = 0.1;
+    let tool = Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(url),
+        config,
+        ..Settings::default()
+    });
+    let started = std::time::Instant::now();
+    let output = tool
+        .extract(&json!({"urls": [
+            "https://93.184.216.34/one",
+            "https://93.184.216.34/two",
+        ]}))
+        .await;
+    let results = parse(&output)["results"].as_array().unwrap().clone();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("Extract timed out after"), "{error}");
+        assert!(error.contains("via firecrawl"), "{error}");
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    // timeout 0 disables the cap (fast backend still succeeds).
+    let (url, _) = mock().await;
+    let mut config = uncached();
+    config.extract_timeout_secs = 0.0;
+    let tool = Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(url),
+        config,
+        ..Settings::default()
+    });
+    let output = parse(
+        &tool
+            .extract(&json!({"urls": ["https://93.184.216.34/ok"]}))
+            .await,
+    );
+    assert_eq!(output["results"][0]["content"], "# Hello\n\nbody text");
+}
+
+#[tokio::test]
+async fn extract_uses_configured_char_limit_and_stores_the_full_text() {
+    let (url, _) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache").join("web");
+    let tool = Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(url),
+        cache_dir: Some(cache_dir.clone()),
+        config: WebConfig {
+            extract_char_limit: 2_500,
+            keyless_fallback: false,
+            keyless_rescue: false,
+            ..WebConfig::default()
+        },
+        ..Settings::default()
+    });
+    let output = parse(
+        &tool
+            .extract(&json!({"urls": ["https://93.184.216.34/long"]}))
+            .await,
+    );
+    let content = output["results"][0]["content"].as_str().unwrap();
+    assert!(content.contains("[TRUNCATED]"));
+    assert!(content.chars().count() < 3_600);
+    let path_line = content
+        .lines()
+        .find(|line| line.starts_with("Full text saved to: "))
+        .expect("footer carries the stored path");
+    let stored_path = path_line
+        .strip_prefix("Full text saved to: ")
+        .unwrap()
+        .trim();
+    assert!(stored_path.ends_with(".md") && !stored_path.ends_with(".cache.md"));
+    let stored = std::fs::read_to_string(stored_path).unwrap();
+    assert!(stored.contains("line 0000 of the page"));
+    assert!(stored.contains("line 1999 of the page"));
+    assert!(content.contains(&format!(
+        "To read the omitted middle: read_file path=\"{stored_path}\" offset="
+    )));
+
+    // An explicit caller budget wins over the configured default.
+    let output = parse(
+        &tool
+            .extract(&json!({
+                "urls": ["https://93.184.216.34/long"],
+                "char_limit": 400_000,
+            }))
+            .await,
+    );
+    assert!(
+        !output["results"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[TRUNCATED]")
+    );
+
+    // Stored full text is bounded to MAX_STORED_TEXT_CHARS with a marker.
+    let huge = "x".repeat(2_000_010);
+    let path = cache::store_full_text(&cache_dir, "https://93.184.216.34/huge", &huge).unwrap();
+    let stored = std::fs::read_to_string(path).unwrap();
+    assert!(stored.chars().count() <= 2_000_000 + 200);
+    assert!(stored.contains("stored copy truncated"));
+}
+
+#[tokio::test]
+async fn extract_without_a_cache_dir_keeps_the_could_not_store_footer() {
+    let (url, _) = mock().await;
+    let output = web(Some(url), Some("k"))
+        .extract(&json!({"urls": ["https://93.184.216.34/long"], "char_limit": 3000}))
+        .await;
+    let content = parse(&output)["results"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(content.contains("Full text could not be stored;"));
+}
+
+#[tokio::test]
+async fn extract_refuses_a_policy_blocked_redirect_without_keyless_rescue() {
+    let (direct, _) = mock().await;
+    let (ring, ring_seen) = mock().await;
+    let mut config = uncached();
+    config.keyless_fallback = true;
+    config.keyless_rescue = true;
+    let tool = Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(direct),
+        firecrawl_cloud_url: Some(ring),
+        policy: Some(blocking("93.184.216.35")),
+        config,
+        ..Settings::default()
+    });
+    let output = parse(
+        &tool
+            .extract(&json!({"urls": ["https://93.184.216.34/hop"]}))
+            .await,
+    );
+    let entry = &output["results"][0];
+    assert_eq!(entry["blocked_by_policy"]["host"], "93.184.216.35");
+    assert_eq!(entry["content"], "");
+    assert_eq!(
+        ring_seen.lock().unwrap().len(),
+        0,
+        "intentional policy blocks are never rescued"
+    );
+}
+
+#[tokio::test]
+async fn search_subset_toolset_offers_only_web_search() {
+    let profile = tempfile::tempdir().unwrap();
+    let tools = crate::Tools::new(false, &[crate::Toolset::SEARCH], None, profile.path());
+    let names: Vec<String> = tools
+        .definitions()
+        .unwrap()
+        .iter()
+        .map(|definition| definition["function"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["web_search"]);
+    let web = crate::Tools::new(false, &[crate::Toolset::WEB], None, profile.path());
+    let names: Vec<String> = web
+        .definitions()
+        .unwrap()
+        .iter()
+        .map(|definition| definition["function"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["web_search", "web_extract"]);
+    assert!(crate::registry::toolset_names().any(|name| name == "search"));
 }
 
 #[tokio::test]

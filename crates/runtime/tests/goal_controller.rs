@@ -9,11 +9,12 @@ use hermes_contracts::{Message, ModelReply, SessionId, ToolCall, TurnEvent};
 use hermes_runtime::clock::{Clock, FakeClock};
 use hermes_runtime::goal::{
     BackgroundProcess, CONTINUATION_PROMPT_TEMPLATE, CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE,
-    CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE, DEFAULT_MAX_TURNS, FakeProbes, FnGateRunner,
-    FnGoalJudge, GOAL_ALREADY_SEEN_KICK, GateResult, GoalContract, GoalGate, GoalJudge,
-    GoalJudgeRequest, GoalManager, GoalState, GoalVerdict, JudgeError, MAX_BARRIER_WAIT_S,
-    WaitDirective, clear_goal, goal_kick_prompt, load_goal, meta_key, migrate_goal_to_session,
-    parse_contract, parse_judge_response, run_gate, save_goal,
+    CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE, DEFAULT_MAX_TURNS, DRAFT_CONTRACT_SYSTEM_PROMPT,
+    FakeProbes, FnAsyncGoalJudge, FnGateRunner, FnGoalJudge, GOAL_ALREADY_SEEN_KICK, GateResult,
+    GoalContract, GoalGate, GoalJudge, GoalJudgeRequest, GoalManager, GoalState, GoalVerdict,
+    JudgeError, MAX_BARRIER_WAIT_S, WaitDirective, clear_goal, draft_contract_prompt,
+    goal_kick_prompt, load_goal, meta_key, migrate_goal_to_session, parse_contract,
+    parse_drafted_contract, parse_judge_response, run_gate, save_goal,
 };
 use hermes_runtime::state_meta::{MemoryStateMeta, StateMetaStore};
 use hermes_runtime::{
@@ -755,4 +756,57 @@ async fn fake_model_auto_continuation_runs_until_judge_done_and_persists() {
     copy.goal = "copy".to_owned();
     assert!(save_goal(&*store, "copy-session", &copy));
     assert_eq!(load_goal(&*store, "copy-session").unwrap().goal, "copy");
+}
+
+#[test]
+fn async_judge_evaluates_gates_and_draft_contract_reply_parses() {
+    let store = Arc::new(MemoryStateMeta::new());
+    let clock = Arc::new(FakeClock::new(1000.0));
+    let probes = Arc::new(FakeProbes::new());
+    let mut manager = fixture("async-session", store, clock, probes);
+    manager.set("ship it", Some(4), None).unwrap();
+    manager.add_gate("true", None, None).unwrap();
+    let gates = passthrough_gates();
+    let judge = FnAsyncGoalJudge(|system: String, prompt: String| async move {
+        assert!(system.contains("strict judge"));
+        assert!(prompt.contains("Goal:\nship it"));
+        assert!(prompt.contains("done work"));
+        Ok::<String, JudgeError>(r#"{"verdict":"done","reason":"verified"}"#.to_owned())
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let decision =
+        runtime.block_on(manager.evaluate_after_turn_async(&judge, &gates, "done work", &[], 0));
+    assert_eq!(decision.verdict, "done");
+    assert_eq!(decision.status.as_deref(), Some("done"));
+    assert!(decision.message.contains("Goal achieved"));
+    assert_eq!(manager.state().unwrap().gates[0].last_exit_code, Some(0));
+    assert_eq!(manager.state().unwrap().turns_used, 1);
+
+    // A park/lift cycle returns a continuation prompt once.
+    let store = Arc::new(MemoryStateMeta::new());
+    let clock = Arc::new(FakeClock::new(1000.0));
+    let probes = Arc::new(FakeProbes::new());
+    let mut manager = fixture("parked-session", store, clock.clone(), probes);
+    manager.set("parked goal", Some(4), None).unwrap();
+    manager.wait_for_seconds(30, "backoff", 0).unwrap();
+    assert!(manager.take_parked_resume().is_none());
+    clock.advance(31.0);
+    let prompt = manager.take_parked_resume().unwrap();
+    assert!(prompt.contains("parked goal"));
+    assert!(manager.state().unwrap().waiting_until == 0.0);
+    assert!(manager.take_parked_resume().is_none());
+
+    assert!(DRAFT_CONTRACT_SYSTEM_PROMPT.contains("outcome"));
+    assert!(draft_contract_prompt("ship the API").contains("Objective:\nship the API"));
+    let contract = parse_drafted_contract(
+        r#"{"outcome":"API shipped","verification":"cargo test","constraints":"no unsafe","boundaries":"src","stop_when":"blocked"}"#,
+    )
+    .unwrap();
+    assert_eq!(contract.outcome, "API shipped");
+    assert_eq!(contract.verification, "cargo test");
+    assert!(parse_drafted_contract("{}").is_none());
+    assert!(parse_drafted_contract("not json").is_none());
 }

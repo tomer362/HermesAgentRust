@@ -14,8 +14,7 @@ use hermes_config::toolsets as config_toolsets;
 use crate::registry::{self, TOOLSETS};
 
 /// Legacy toolsets upstream still accepts in `agent.disabled_toolsets`.
-const LEGACY_TOOLSET_TOOLS: [(&str, &[&str]); 9] = [
-    ("search", &["web_search"]),
+const LEGACY_TOOLSET_TOOLS: [(&str, &[&str]); 8] = [
     ("web_tools", &["web_search", "web_extract"]),
     ("terminal_tools", &["terminal"]),
     ("vision_tools", &["vision_analyze"]),
@@ -51,7 +50,7 @@ pub fn tool_names_for_toolset(name: &str) -> Vec<&'static str> {
     if let Some(toolset) = registry::Toolset::from_name(name) {
         return registry::ALL
             .iter()
-            .filter(|entry| entry.toolset == Some(toolset))
+            .filter(|entry| entry.offers(toolset))
             .map(|entry| entry.name)
             .collect();
     }
@@ -161,6 +160,16 @@ pub fn registry_toolset_names() -> impl Iterator<Item = &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_is_the_web_search_subset_toolset() {
+        assert_eq!(tool_names_for_toolset("search"), ["web_search"]);
+        assert_eq!(tool_names_for_toolset("web"), ["web_search", "web_extract"]);
+        assert_eq!(
+            tool_names_for_toolset("web_tools"),
+            ["web_search", "web_extract"]
+        );
+    }
 
     #[test]
     fn disabled_names_and_composites_drop_enabled_toolsets() {

@@ -1336,6 +1336,9 @@ fn gateway_tools(
             .iter()
             .filter(|toolset| explicitly(toolset.name())),
     );
+    if explicitly("search") {
+        toolsets.push(Toolset::SEARCH);
+    }
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = explicitly("web");
