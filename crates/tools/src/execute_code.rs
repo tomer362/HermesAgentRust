@@ -679,11 +679,11 @@ fn spill_full_stdout(profile: &Path, stdout_text: &str) -> Option<String> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let dir = profile.join("cache").join("exec");
-    let existed = dir.exists();
     std::fs::create_dir_all(&dir).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let existed = dir.exists();
         if existed {
             if let Ok(metadata) = std::fs::metadata(&dir) {
                 // Drop world bits only; keep group (and setgid) access of a shared home.
