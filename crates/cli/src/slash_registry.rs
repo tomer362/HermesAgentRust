@@ -46,6 +46,9 @@ pub const REGISTRY: &[CommandDef] = &[
     CommandDef { name: "refine", description: "Review this conversation now and save lessons to memory/skills", category: "Session", aliases: &[], args_hint: "[focus instructions]", gateway_only: false },
     CommandDef { name: "review", description: "Spawn an independent subagent to review the work just discussed (PR, code, docs)", category: "Session", aliases: &[], args_hint: "[review instructions]", gateway_only: false },
     CommandDef { name: "loop", description: "Re-run a prompt on a recurring interval in this session", category: "Session", aliases: &[], args_hint: "[interval] <prompt> [--times N] [--forever] [--later] [--until <condition>] | status | pause | resume | stop", gateway_only: false },
+    // Upstream retired `/heartbeat` into `/loop … --later --forever`; this port keeps the direct
+    // command over its durable `heartbeat:<session_id>` manager and driver.
+    CommandDef { name: "heartbeat", description: "Set a recurring session heartbeat instruction", category: "Session", aliases: &["hb"], args_hint: "[every <interval> <prompt> | status | pause | resume | stop]", gateway_only: false },
     CommandDef { name: "plan", description: "Write a markdown implementation plan to .hermes/plans/ without executing anything", category: "Session", aliases: &[], args_hint: "[task]", gateway_only: false },
     CommandDef { name: "moa", description: "Run one prompt through the default Mixture of Agents preset, then restore your model", category: "Session", aliases: &[], args_hint: "<prompt>", gateway_only: false },
     CommandDef { name: "status", description: "Show session, model, token, and context info", category: "Session", aliases: &[], args_hint: "", gateway_only: false },

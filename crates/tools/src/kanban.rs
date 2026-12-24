@@ -1382,7 +1382,7 @@ async fn download_url_with_cap(
     url: &str,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, Option<String>), String> {
-    let client = reqwest::Client::builder()
+    let client = crate::web::safety::pinned_client_builder(false, &[])
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()

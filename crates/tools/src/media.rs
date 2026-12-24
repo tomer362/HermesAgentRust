@@ -405,7 +405,7 @@ async fn download(
     timeout: Duration,
 ) -> Result<(Vec<u8>, Option<String>), String> {
     check_url(profile, url).await?;
-    let client = reqwest::Client::builder()
+    let client = crate::web::safety::pinned_client_builder(allow_private(profile), &[])
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
