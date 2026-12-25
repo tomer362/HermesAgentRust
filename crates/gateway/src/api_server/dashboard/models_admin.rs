@@ -30,8 +30,8 @@ use hermes_config::profile_config::read_config;
 use hermes_providers::capabilities::EFFORT_LADDER;
 use hermes_providers::pool::{Pool, Strategy};
 use hermes_providers::{
-    catalog, catalog_manifest, catalog_metadata, context_lengths, models_dev, pricing,
-    usage_windows,
+    catalog, catalog_manifest, catalog_metadata, context_lengths, live_pricing, models_dev,
+    pricing, usage_windows,
 };
 use serde_json::{Map, Value, json};
 
@@ -212,6 +212,7 @@ fn row_metadata_fields(
     pool_provider: &str,
     models: &[String],
     now: f64,
+    live_pricing_rows: Option<&std::collections::BTreeMap<String, pricing::PricingEntry>>,
 ) -> Option<Value> {
     row.insert(
         "models_dev_id".to_owned(),
@@ -232,7 +233,13 @@ fn row_metadata_fields(
     if metadata.as_object().is_some_and(|map| !map.is_empty()) {
         row.insert("model_metadata".to_owned(), metadata);
     }
-    let pricing = catalog_metadata::pricing_map(registry, provider, models, Some(config));
+    let pricing = catalog_metadata::pricing_map_with_live(
+        registry,
+        provider,
+        models,
+        Some(config),
+        live_pricing_rows,
+    );
     if pricing.as_object().is_some_and(|map| !map.is_empty()) {
         row.insert("pricing".to_owned(), pricing);
     }
@@ -260,11 +267,17 @@ pub(super) async fn model_options(State(state): State<GatewayState>, uri: Uri) -
     let include_unconfigured = query_bool(query, "include_unconfigured", false);
     let explicit_only = query_bool(query, "explicit_only", false);
     let refresh = query_bool(query, "refresh", false);
-    Json(model_options_payload_full(
+    let root = state.profile_root.as_path();
+    let raw = read_config(root).unwrap_or_default();
+    let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
+    let now = now_epoch();
+    let live = collect_live_pricing_for_dashboard(root, &config, now, refresh).await;
+    Json(model_options_payload_full_with_live(
         &state,
         include_unconfigured,
         explicit_only,
         refresh,
+        &live,
     ))
 }
 
@@ -281,6 +294,116 @@ pub(super) fn model_options_payload_full(
     include_unconfigured: bool,
     explicit_only: bool,
     refresh: bool,
+) -> Value {
+    model_options_payload_full_with_live(
+        state,
+        include_unconfigured,
+        explicit_only,
+        refresh,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+fn live_provider_credentials(root: &Path, provider: &str) -> (String, String) {
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    let resolve = |name: &str| {
+        profile_env
+            .resolve(name, |variable| std::env::var(variable).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let canonical = catalog::normalize_provider(provider);
+    let data = hermes_providers::provider_data::provider_data(&canonical);
+    let profile = hermes_providers::registry::profile(&canonical)
+        .or_else(|| hermes_providers::registry::route_profile(&canonical));
+    let mut base_url = data
+        .map(|row| row.base_url.to_owned())
+        .or_else(|| profile.map(|row| row.base_url.to_owned()))
+        .unwrap_or_default();
+    let base_override = match canonical.as_str() {
+        "openrouter" => Some("OPENROUTER_BASE_URL"),
+        "nous" => Some("NOUS_INFERENCE_BASE_URL"),
+        "novita" => Some("NOVITA_BASE_URL"),
+        "kilocode" => Some("KILOCODE_BASE_URL"),
+        "deepinfra" => Some("DEEPINFRA_BASE_URL"),
+        "ai-gateway" => Some("AI_GATEWAY_BASE_URL"),
+        _ => None,
+    };
+    if let Some(url) = base_override.and_then(&resolve) {
+        base_url = url.trim_end_matches('/').to_owned();
+    }
+    if base_url.is_empty()
+        && let Some(profile) = profile
+        && let Some(url) = profile
+            .route_base_url_env
+            .and_then(&resolve)
+            .or_else(|| profile.aux_base_url_env.and_then(&resolve))
+    {
+        base_url = url.trim_end_matches('/').to_owned();
+    }
+    let mut key = String::new();
+    if let Some(profile) = profile {
+        key = resolve(profile.key_env).unwrap_or_default();
+    }
+    if key.is_empty()
+        && let Some(data) = data
+    {
+        key = data
+            .env_vars
+            .iter()
+            .filter(|name| {
+                name.ends_with("_API_KEY") || name.ends_with("_KEY") || name.ends_with("_TOKEN")
+            })
+            .find_map(|name| resolve(name))
+            .unwrap_or_default();
+    }
+    (base_url, key)
+}
+
+/// Live pricing rows for the dashboard: explicit `refresh` fetches network catalogs (loopback
+/// fixtures included); the hot path only peeks the process cache and never dials.
+pub(super) async fn collect_live_pricing_for_dashboard(
+    root: &Path,
+    config: &Value,
+    now: f64,
+    refresh: bool,
+) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, pricing::PricingEntry>> {
+    let _ = config;
+    let mut out = std::collections::BTreeMap::new();
+    for entry in catalog::canonical_providers() {
+        if !live_pricing::supports_live_pricing(entry.slug) {
+            continue;
+        }
+        let (base_url, key) = live_provider_credentials(root, entry.slug);
+        if base_url.is_empty() {
+            continue;
+        }
+        let loopback = base_url.contains("127.0.0.1") || base_url.contains("localhost");
+        // Never dial unconfigured providers from a refresh; loopback fixtures opt in explicitly.
+        if key.trim().is_empty() && !loopback {
+            continue;
+        }
+        let rows = if refresh {
+            live_pricing::provider_pricing(entry.slug, &base_url, &key, true, now).await
+        } else {
+            live_pricing::peek_provider_pricing(entry.slug, &base_url, &key, now)
+        };
+        if !rows.is_empty() {
+            out.insert(entry.slug.to_owned(), rows);
+        }
+    }
+    out
+}
+
+pub(super) fn model_options_payload_full_with_live(
+    state: &GatewayState,
+    include_unconfigured: bool,
+    explicit_only: bool,
+    refresh: bool,
+    live_pricing_rows: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, pricing::PricingEntry>,
+    >,
 ) -> Value {
     let root = state.profile_root.as_path();
     let profile_env = hermes_config::credentials::ProfileEnv::load(root);
@@ -403,6 +526,7 @@ pub(super) fn model_options_payload_full(
             entry.slug,
             &models,
             now,
+            live_pricing_rows.get(entry.slug),
         );
         rows.push(Value::Object(row));
     }
@@ -483,6 +607,7 @@ pub(super) fn model_options_payload_full(
             &pool_key,
             &models,
             now,
+            live_pricing_rows.get(&slug),
         );
         rows.push(Value::Object(row));
     }
@@ -542,6 +667,7 @@ pub(super) fn model_options_payload_full(
             &effective_provider,
             &models,
             now,
+            live_pricing_rows.get(&effective_provider),
         );
         rows.push(Value::Object(row));
     }

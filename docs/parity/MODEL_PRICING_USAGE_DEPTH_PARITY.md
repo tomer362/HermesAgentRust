@@ -1,0 +1,149 @@
+# Model pricing, live catalogs, actual cost and auxiliary usage depth
+
+Upstream source: pinned `403e2102` checkout of `NousResearch/hermes-agent`:
+`agent/usage_pricing.py`, `hermes_cli/models_pricing.py`, `gateway/session_usage.py`,
+`agent/aux_accounting.py`, `agent/auxiliary_client.py`, `persistence/sqlite/_schema.py`,
+`persistence/sqlite/conversation/_store/usage.py`,
+`persistence/sqlite/conversation/usage_analytics.py` and
+`hermes_cli/web_routers/analytics.py`.
+
+This branch is a bounded extension over the existing session usage accounting, provider pricing
+cache/display layer and dashboard analytics. Existing provider routing, catalog metadata and
+durable per-call accounting behavior are preserved.
+
+## Implemented
+
+### Bundled pricing routes, served tiers and fast mode (`crates/runtime/src/pricing.rs`)
+
+- Official-docs snapshot additions:
+  - OpenAI GPT-6 Astra / Sol / Luna, GPT-6.1 Sol and GPT-6.2 Astra / Sol rows with the
+    272K whole-request context tier; `-pro` / `-900k` aliases and `-900k` stripping on the
+    official OpenAI endpoint.
+  - Bedrock on-demand rows for current Claude families (Opus 4.6/4.7/4.8, Opus 5/5.5,
+    Fable 5.2, Sonnet 4.5/4.6/5, Haiku 4.5) and Amazon Nova Pro/Lite/Micro, with Bedrock
+    region-prefix (`us.`, `eu.`, `global.`, `apac.`, ...), dotted-version and
+    date/revision-profile normalization (`-20250514-v1:0`).
+  - Fireworks Standard and distinct fast/turbo router rows
+    (`accounts/fireworks/routers/kimi-k2p6-fast`, ...), including host inference for
+    `api.fireworks.ai`.
+  - MiniMax (`minimax`, `minimax-cn`) `minimax-m2.7` rows and host inference.
+  - Anthropic dedicated `claude-opus-4-8-fast` snapshot row and fast-mode rate card for
+    Opus 4.8 / Opus 5 / Opus 5.5 / Fable 5.2 / Mythos 5.2 (`usage.speed == "fast"`).
+  - OpenAI served service tiers: `ultrafast` rows for GPT-6 Astra / GPT-6.1 Sol and
+    GPT-6.2 Priority 2x / Ultrafast 3x (discount through 2027-03-01 08:00 UTC) then 6x,
+    with deterministic `estimate_usage_cost_at` / `usage_record_at` clockeable variants.
+    Only the tier the provider reports as *served* is billed; a requested tier that was
+    downgraded stays Standard.
+- Provider adapters now pass their configured provider name into billing routes, parse
+  response-level `service_tier` (Chat Completions and Responses, buffered and streamed),
+  `usage.speed == "fast"`, and provider-reported actual cost (`usage.cost` /
+  `usage.total_cost`, e.g. OpenRouter). Anthropic Messages sends `speed: "fast"` for
+  fast-capable models when the requested tier is priority/fast.
+
+### Actual cost accounting (`crates/contracts`, `crates/runtime`, `crates/sqlite`)
+
+- `TokenUsage` carries non-serialized-when-default `service_tier`, `fast_mode` and
+  `actual_cost_usd`; `TokenUsage::merge` folds continuation attempts consistently across
+  runtime, gateway, ACP, RPC and subagent paths.
+- `UsageRecord.actual_cost_usd` is populated from provider-reported cost, with
+  `cost_status = "actual"` / `cost_source = "provider_generation_api"` when present.
+- SQLite `apply_usage` / `record_model_usage` now update `session_metadata.actual_cost_usd`
+  and `session_model_usage.actual_cost_usd` with upstream delta/absolute semantics.
+  `SessionUsageTotals`, `ModelUsageRow`, `UsageSummary` and `ModelUsageSummary` expose the
+  billed figure; absent actual costs stay `NULL`/`0` and preserve existing estimates.
+
+### Live pricing catalogs (`crates/providers/src/live_pricing.rs`)
+
+- Injectable `PricingJsonSource` seam plus bounded `HttpPricingJsonSource` (HTTPS or
+  loopback HTTP, no redirects, timeout, JSON body).
+- Parsers for OpenRouter `prompt`/`completion`, Nous Portal sale chrome
+  (`pricing.original`, billing mode, usage multiplier, display name, tools/generation
+  flags), Vercel AI Gateway `input`/`output`, Kilo Gateway (`isFree` zeroing and `-1`
+  sentinel skipping), Novita per-million 0.0001-USD units and DeepInfra tagged-chat
+  `metadata.pricing`.
+- Fetch-or-cache integration with the existing `PricingCache` keyed by endpoint + hashed
+  credential fingerprint, failed-fetch 120 s backoff, credential rotation isolation and the
+  Nous 300 s catalog TTL. `peek_provider_pricing` is a no-I/O hot-path read.
+- CLI `hermes model --json --refresh` (and loopback fixtures) layers live rows over the
+  models.dev cache; dashboard `GET /api/model/options?refresh=1` fetches configured
+  providers and non-refresh reads peek the process cache. Unconfigured non-loopback
+  providers are never dialed.
+
+### Auxiliary usage and durable/gateway reporting
+
+- `AuxiliaryTaskClient` (goal judge, `/loop --until` judge, `/goal draft`) now records
+  `session_model_usage` rows under `goal_judge` when a session ID is present, without
+  touching session counters or route; provider label, model, tokens, cost and base URL are
+  recorded best-effort through the shared auxiliary recorder.
+- Vision/video tool calls parse OpenAI-compatible, Anthropic and Gemini usage (including
+  cache/reasoning counters and provider actual cost) and record under the `vision` task
+  when the toolset is bound to a session. Compaction (`compression`) and background review
+  (`background_review`) accounting are preserved.
+- `hermes_sqlite::usage_analytics_report` adds the dashboard analytics reads: local-day
+  daily series, per-call route attribution (`task=''`) with auxiliary rows folded into
+  matching `(model, provider)` pairs (aux-only models get their own row), per-task
+  summary and sessions-aggregate fallback for older stores. `GET /api/analytics/usage` and
+  `GET /api/analytics/models` now return daily series, per-task breakdown, route providers,
+  actual cost and auxiliary-model rows instead of empty placeholders.
+- Gateway and CLI durable accounting share the same per-call path and now both persist
+  provider actual cost (covered by loopback CLI and gateway tests).
+
+### One-time legacy seed migration (`crates/sqlite/src/lib.rs`)
+
+- `initialize_session_schema` stamps a `state_meta` marker
+  (`migration.session_model_usage_seed_v1`) and, once, backfills `session_model_usage`
+  from `session_metadata` aggregate counters with `INSERT OR IGNORE` (newer per-model rows
+  win), matching upstream `_SESSION_MODEL_USAGE_V20_SEED_SQL`. Zero-usage sessions are
+  skipped, legacy metadata tables without `started_at`/`ended_at` are supported, and
+  session recovery clears the staged marker before copying source tables so a recovered
+  legacy store still runs the seed and source `state_meta` rows copy cleanly.
+
+## Deterministic tests
+
+- `crates/runtime/src/pricing.rs`: Bedrock normalization/rows, Fireworks fast router and
+  MiniMax rows, GPT-6 context tiers/aliases, served Priority/Ultrafast rows (including the
+  GPT-6.2 discount cutoff), Anthropic fast mode, provider actual cost record.
+- `crates/providers/tests/model_pricing_depth.rs`: loopback OpenRouter/ Nous/ Kilo catalog
+  fetches, cache hit, credential rotation, failed-fetch TTL and recovery, Nous TTL, sale
+  chrome, Gateway/Novita/DeepInfra parsers.
+- `crates/providers/src/live_pricing.rs`: upstream endpoint URL shapes, parser sentinels,
+  HTTPS/loopback-only validation.
+- `crates/providers/src/auxiliary_client.rs`: loopback goal-judge call records a
+  `goal_judge` breakdown row without touching session counters.
+- `crates/providers/src/model/anthropic.rs`: priority tier sends `speed: "fast"` only for
+  fast-capable models.
+- `crates/tools/tests/media_tools.rs`: loopback vision call records `vision` usage,
+  cache/reasoning counters and provider actual cost.
+- `crates/cli/tests/model_cli.rs`: `hermes model --json --refresh` loopback live pricing
+  overrides stale models.dev rows.
+- `crates/gateway/src/api_server/dashboard/models_admin_tests.rs`: dashboard refresh fetch
+  and cached-only peek with the loopback server stopped.
+- `crates/sqlite/tests/usage_migration.rs`: one-time seed preservation/zero-skip, marker
+  one-time behavior, actual-cost delta/absolute accumulation.
+- `crates/sqlite/tests/usage_analytics.rs`: daily series, route attribution, auxiliary
+  folding, task summary, source filtering and sessions fallback.
+- `crates/cli/tests/usage_accounting.rs` / `gateway_usage.rs`: loopback provider actual
+  cost persisted on session and breakdown rows; gateway cumulative totals and rate limits.
+- `crates/gateway/src/api_server/dashboard/ops_tests.rs`: updated analytics payloads.
+- Existing runtime, provider, sqlite, tools, CLI model/usage/compaction and gateway suite
+  tests remain green.
+
+## Remaining gaps
+
+- Runtime cost estimation still prices from the bundled snapshot plus served/fast tiers;
+  arbitrary endpoint `/models` metadata pricing and models.dev fallback for direct
+  first-party models absent from the snapshot remain `unknown` in session accounting (the
+  picker/dashboard live catalog surfaces do show them).
+- Live pricing catalogs are process-cached and fetched on explicit refresh/loopback; the
+  upstream background prewarm single-flight, router disk mirror/warmer and org-policy
+  gating for Nous Portal are not ported.
+- Provider actual cost capture is limited to response usage fields (`usage.cost` /
+  `usage.total_cost`); OpenRouter generation reconciliation, provider cost APIs and
+  plugin/profile `get_usage_cost` hooks are not ported.
+- Auxiliary LLM tasks that are not ported as LLM calls (title generation, web-extract
+  synthesis hooks, plugin tasks, MCP sampling, profile describer, curator review,
+  kanban decomposer/specifier, memory query rewrite, `session_search` has no LLM) have no
+  session usage rows; `session_search` remains deterministic DB recall with no model call.
+  Vision usage covers the in-tree `vision_analyze` / `video_analyze` HTTP calls only.
+- Bedrock control-plane model discovery, Vertex/Azure live `/models` pricing and
+  Bedrock Mantle fast-tier request routing remain outside this slice.

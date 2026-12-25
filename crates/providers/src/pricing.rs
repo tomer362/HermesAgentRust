@@ -133,14 +133,18 @@ pub fn per_token(per_mtok: f64) -> String {
         return String::new();
     }
     let value = per_mtok / 1_000_000.0;
-    let mut text = format!("{value}");
-    if text.contains('.') && !text.contains('e') && !text.contains('E') {
+    // Fixed 15-place rendering avoids binary-float tails (`0.2 / 1e6`), then trims zeros.
+    let mut text = format!("{value:.15}");
+    if text.contains('.') {
         while text.ends_with('0') {
             text.pop();
         }
         if text.ends_with('.') {
             text.pop();
         }
+    }
+    if text == "-0" {
+        return "0".to_owned();
     }
     text
 }
@@ -460,14 +464,21 @@ pub fn pricing_row(entry: &PricingEntry, provider: &str) -> Value {
     Value::Object(row)
 }
 
-/// Build `{model: formatted pricing row}` for the models offered by a provider.
-pub fn formatted_pricing_map(
+/// Build `{model: formatted pricing row}` for the models offered by a provider, merging live
+/// catalog rows over models.dev rows (live wins when both know a model).
+pub fn formatted_pricing_map_with_live(
     registry: &Value,
     provider: &str,
     models: &[String],
     config: Option<&Value>,
+    live: Option<&BTreeMap<String, PricingEntry>>,
 ) -> Value {
-    let raw = models_dev_pricing(registry, provider, config);
+    let mut raw = models_dev_pricing(registry, provider, config);
+    if let Some(live) = live {
+        for (model, entry) in live {
+            raw.insert(model.clone(), entry.clone());
+        }
+    }
     let mut out = Map::new();
     for model in models {
         if let Some(entry) = raw.get(model) {
@@ -475,6 +486,16 @@ pub fn formatted_pricing_map(
         }
     }
     Value::Object(out)
+}
+
+/// Build `{model: formatted pricing row}` for the models offered by a provider.
+pub fn formatted_pricing_map(
+    registry: &Value,
+    provider: &str,
+    models: &[String],
+    config: Option<&Value>,
+) -> Value {
+    formatted_pricing_map_with_live(registry, provider, models, config, None)
 }
 
 fn strip_v1(url: &str) -> &str {

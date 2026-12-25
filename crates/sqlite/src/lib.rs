@@ -33,6 +33,7 @@ mod state_meta;
 mod store_health;
 mod subagent_status;
 mod tool_pin;
+mod usage_analytics;
 mod webhook_ledger;
 
 pub use approval::SqliteApprovalGrants;
@@ -174,6 +175,9 @@ pub use subagent_status::{
     update_subagent_lineage_status,
 };
 pub use tool_pin::{stored_tool_pin, write_tool_pin};
+pub use usage_analytics::{
+    AuxTaskUsage, DailyUsage, UsageAnalyticsReport, UsageRouteRow, usage_analytics_report,
+};
 pub use webhook_ledger::{MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, SqliteWebhookLedger};
 
 use std::collections::HashMap;
@@ -613,6 +617,7 @@ pub struct UsageSummary {
     pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
     pub estimated_cost_usd: f64,
+    pub actual_cost_usd: f64,
     pub models: Vec<ModelUsageSummary>,
 }
 
@@ -627,6 +632,7 @@ pub struct ModelUsageSummary {
     pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
     pub estimated_cost_usd: f64,
+    pub actual_cost_usd: f64,
 }
 
 /// Read aggregate usage from an existing store; a missing store is empty.
@@ -640,6 +646,7 @@ pub fn usage_summary(root: &Path) -> Result<UsageSummary, AdapterError> {
         cache_write_tokens: 0,
         reasoning_tokens: 0,
         estimated_cost_usd: 0.0,
+        actual_cost_usd: 0.0,
         models: Vec::new(),
     };
     let root = match root.canonicalize() {
@@ -674,7 +681,8 @@ pub fn usage_summary(root: &Path) -> Result<UsageSummary, AdapterError> {
             "SELECT COUNT(*), COALESCE(SUM(api_call_count), 0), COALESCE(SUM(input_tokens), 0), \
              COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), \
              COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(reasoning_tokens), 0), \
-             COALESCE(SUM(estimated_cost_usd), 0) FROM session_metadata",
+             COALESCE(SUM(estimated_cost_usd), 0), COALESCE(SUM(actual_cost_usd), 0) \
+             FROM session_metadata",
             [],
             |row| {
                 Ok(UsageSummary {
@@ -686,6 +694,7 @@ pub fn usage_summary(root: &Path) -> Result<UsageSummary, AdapterError> {
                     cache_write_tokens: row.get::<_, i64>(5)? as u64,
                     reasoning_tokens: row.get::<_, i64>(6)? as u64,
                     estimated_cost_usd: row.get(7)?,
+                    actual_cost_usd: row.get(8)?,
                     models: Vec::new(),
                 })
             },
@@ -696,7 +705,8 @@ pub fn usage_summary(root: &Path) -> Result<UsageSummary, AdapterError> {
             "SELECT model, billing_provider, COALESCE(SUM(api_call_count), 0), \
              COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), \
              COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0), \
-             COALESCE(SUM(reasoning_tokens), 0), COALESCE(SUM(estimated_cost_usd), 0) \
+             COALESCE(SUM(reasoning_tokens), 0), COALESCE(SUM(estimated_cost_usd), 0), \
+             COALESCE(SUM(actual_cost_usd), 0) \
              FROM session_model_usage GROUP BY model, billing_provider \
              ORDER BY COALESCE(SUM(estimated_cost_usd), 0) DESC, model",
         )?;
@@ -711,6 +721,7 @@ pub fn usage_summary(root: &Path) -> Result<UsageSummary, AdapterError> {
                 cache_write_tokens: row.get::<_, i64>(6)? as u64,
                 reasoning_tokens: row.get::<_, i64>(7)? as u64,
                 estimated_cost_usd: row.get(8)?,
+                actual_cost_usd: row.get(9)?,
             })
         })?;
         summary.models = rows.collect::<Result<Vec<_>, _>>()?;
@@ -2853,6 +2864,73 @@ pub(crate) fn initialize_session_schema(
             )?;
         }
     }
+    seed_session_model_usage_once(transaction)?;
+    Ok(())
+}
+
+/// Key marking the one-time v20-equivalent backfill of `session_model_usage` from sessions
+/// that only carry aggregate counters (`_SESSION_MODEL_USAGE_V20_SEED_SQL`).
+const SESSION_MODEL_USAGE_SEED_KEY: &str = "migration.session_model_usage_seed_v1";
+
+fn seed_session_model_usage_once(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute(
+        "CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT)",
+        [],
+    )?;
+    let seeded: Option<String> = transaction
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            [SESSION_MODEL_USAGE_SEED_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if seeded.is_some() {
+        return Ok(());
+    }
+    let metadata_columns: std::collections::HashSet<String> = transaction
+        .prepare("SELECT name FROM pragma_table_info('session_metadata')")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let first_seen = if metadata_columns.contains("started_at") {
+        "started_at"
+    } else {
+        "NULL"
+    };
+    let last_seen =
+        if metadata_columns.contains("started_at") && metadata_columns.contains("ended_at") {
+            "COALESCE(ended_at, started_at)"
+        } else if metadata_columns.contains("started_at") {
+            "started_at"
+        } else {
+            "NULL"
+        };
+    transaction.execute(
+        &format!(
+            "INSERT OR IGNORE INTO session_model_usage (\
+                session_id, model, billing_provider, billing_base_url, billing_mode, \
+                api_call_count, input_tokens, output_tokens, cache_read_tokens, \
+                cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd, \
+                cost_status, cost_source, first_seen, last_seen) \
+             SELECT session_id, COALESCE(model, 'unknown'), \
+                    COALESCE(billing_provider, ''), COALESCE(billing_base_url, ''), \
+                    COALESCE(billing_mode, ''), COALESCE(api_call_count, 0), \
+                    COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), \
+                    COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), \
+                    COALESCE(reasoning_tokens, 0), COALESCE(estimated_cost_usd, 0), \
+                    COALESCE(actual_cost_usd, 0), cost_status, cost_source, \
+                    {first_seen}, {last_seen} \
+             FROM session_metadata \
+             WHERE COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
+                   + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) \
+                   + COALESCE(reasoning_tokens, 0) > 0"
+        ),
+        [],
+    )?;
+    transaction.execute(
+        "INSERT INTO state_meta (key, value) VALUES (?1, '1') \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SESSION_MODEL_USAGE_SEED_KEY],
+    )?;
     Ok(())
 }
 
@@ -4378,6 +4456,13 @@ fn apply_usage(
     } else {
         "api_call_count = COALESCE(api_call_count, 0) + ?15".to_owned()
     });
+    assignments.push(if absolute.is_some() {
+        "actual_cost_usd = CASE WHEN ?16 IS NULL THEN actual_cost_usd ELSE ?16 END".to_owned()
+    } else {
+        "actual_cost_usd = CASE WHEN ?16 IS NULL THEN actual_cost_usd \
+            ELSE COALESCE(actual_cost_usd, 0) + ?16 END"
+            .to_owned()
+    });
     let sql = format!(
         "UPDATE session_metadata SET {}, \
             cost_status = COALESCE(?8, cost_status), \
@@ -4409,6 +4494,7 @@ fn apply_usage(
             record.billing_mode,
             record.model,
             api_calls,
+            record.actual_cost_usd,
         ],
     )?;
     if absolute.is_none() {
@@ -4467,7 +4553,7 @@ fn record_model_usage(
             api_call_count, input_tokens, output_tokens, cache_read_tokens, \
             cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd, \
             cost_status, cost_source, first_seen, last_seen) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?16) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17) \
          ON CONFLICT(session_id, model, billing_provider, billing_base_url, billing_mode, task) \
          DO UPDATE SET \
             api_call_count = api_call_count + excluded.api_call_count, \
@@ -4495,6 +4581,7 @@ fn record_model_usage(
             count(usage.cache_write_tokens),
             count(usage.reasoning_tokens),
             record.estimated_cost_usd.unwrap_or(0.0),
+            record.actual_cost_usd.unwrap_or(0.0),
             record.cost_status,
             record.cost_source,
             now,
@@ -4519,6 +4606,7 @@ pub struct ModelUsageRow {
     pub cache_write_tokens: i64,
     pub reasoning_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub actual_cost_usd: f64,
     pub cost_status: Option<String>,
     pub cost_source: Option<String>,
 }
@@ -4532,6 +4620,7 @@ pub struct SessionUsageTotals {
     pub cache_write_tokens: i64,
     pub reasoning_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub actual_cost_usd: f64,
     pub cost_status: Option<String>,
     pub cost_source: Option<String>,
     pub pricing_version: Option<String>,
@@ -4702,8 +4791,8 @@ impl SqliteSession {
             let mut statement = connection.prepare(
                 "SELECT model, billing_provider, billing_base_url, billing_mode, task, \
                  api_call_count, input_tokens, output_tokens, cache_read_tokens, \
-                 cache_write_tokens, reasoning_tokens, estimated_cost_usd, cost_status, \
-                 cost_source FROM session_model_usage WHERE session_id = ?1 \
+                 cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd, \
+                 cost_status, cost_source FROM session_model_usage WHERE session_id = ?1 \
                  ORDER BY task, model, billing_provider, billing_base_url, billing_mode",
             )?;
             let rows = statement.query_map([id], |row| {
@@ -4720,8 +4809,9 @@ impl SqliteSession {
                     cache_write_tokens: row.get(9)?,
                     reasoning_tokens: row.get(10)?,
                     estimated_cost_usd: row.get(11)?,
-                    cost_status: row.get(12)?,
-                    cost_source: row.get(13)?,
+                    actual_cost_usd: row.get(12)?,
+                    cost_status: row.get(13)?,
+                    cost_source: row.get(14)?,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -4822,6 +4912,7 @@ impl SqliteSession {
                     "SELECT COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), \
                      COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), \
                      COALESCE(reasoning_tokens, 0), COALESCE(estimated_cost_usd, 0), \
+                     COALESCE(actual_cost_usd, 0), \
                      cost_status, cost_source, pricing_version, billing_provider, \
                      billing_mode, model, COALESCE(api_call_count, 0) \
                      FROM session_metadata WHERE session_id = ?1",
@@ -4834,13 +4925,14 @@ impl SqliteSession {
                             cache_write_tokens: row.get(3)?,
                             reasoning_tokens: row.get(4)?,
                             estimated_cost_usd: row.get(5)?,
-                            cost_status: row.get(6)?,
-                            cost_source: row.get(7)?,
-                            pricing_version: row.get(8)?,
-                            billing_provider: row.get(9)?,
-                            billing_mode: row.get(10)?,
-                            model: row.get(11)?,
-                            api_call_count: row.get(12)?,
+                            actual_cost_usd: row.get(6)?,
+                            cost_status: row.get(7)?,
+                            cost_source: row.get(8)?,
+                            pricing_version: row.get(9)?,
+                            billing_provider: row.get(10)?,
+                            billing_mode: row.get(11)?,
+                            model: row.get(12)?,
+                            api_call_count: row.get(13)?,
                         })
                     },
                 )
@@ -4986,6 +5078,13 @@ pub fn recover_session_database(
     let staged = temporary_path.join("recovered.db");
     initialize_session_store(&staged)?;
     let mut connection = connect(&staged)?;
+    // The staged schema init stamps our one-time migration marker; the recovered store must
+    // reflect the source's own state so a legacy source still runs the seed on first open and
+    // source `state_meta` rows copy without a primary-key conflict.
+    connection.execute(
+        "DELETE FROM state_meta WHERE key = ?1",
+        [SESSION_MODEL_USAGE_SEED_KEY],
+    )?;
     connection.execute(
         "ATTACH DATABASE ?1 AS src",
         [copied.to_string_lossy().as_ref()],

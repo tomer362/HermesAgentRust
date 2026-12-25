@@ -6951,20 +6951,7 @@ fn parse_limit(value: Option<&Value>) -> u32 {
 }
 
 fn add_usage(total: &mut TokenUsage, counts: TokenUsage) {
-    total.input_tokens = total.input_tokens.saturating_add(counts.input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(counts.output_tokens);
-    total.cache_read_tokens = total
-        .cache_read_tokens
-        .saturating_add(counts.cache_read_tokens);
-    total.cache_write_tokens = total
-        .cache_write_tokens
-        .saturating_add(counts.cache_write_tokens);
-    total.reasoning_tokens = total
-        .reasoning_tokens
-        .saturating_add(counts.reasoning_tokens);
-    total.cache_write_1h_tokens = total
-        .cache_write_1h_tokens
-        .saturating_add(counts.cache_write_1h_tokens);
+    *total = total.merge(counts);
 }
 
 fn usage_json(model: &str, usage: TokenUsage, calls: u64) -> Value {
