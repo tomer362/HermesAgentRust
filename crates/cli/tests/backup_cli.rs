@@ -644,12 +644,21 @@ fn manifestless_prefixed_zip_restores_and_recreates_profile_wrappers() {
             "# Demo\n"
         );
         assert!(state.join("profiles/valid/config.yaml").is_file());
+        let wrapper_name = |alias: &str| {
+            if cfg!(windows) {
+                format!("{alias}.bat")
+            } else {
+                alias.to_owned()
+            }
+        };
         assert!(
-            home.join(".local/bin/valid").is_file(),
+            home.join(".local/bin")
+                .join(wrapper_name("valid"))
+                .is_file(),
             "profile wrapper was not restored under {}",
             home.display()
         );
-        assert!(!home.join(".local/bin/empty").exists());
+        assert!(!home.join(".local/bin").join(wrapper_name("empty")).exists());
         assert!(text.contains("Profile aliases restored: valid"), "{text}");
     }
 }

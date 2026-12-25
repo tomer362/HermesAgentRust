@@ -117,13 +117,18 @@ fn launchd_pattern(label: &str) -> bool {
         || label.starts_with("io.nousresearch.hermes-agent.gateway")
 }
 
-fn systemd_unit_dir(user_home: &Path) -> PathBuf {
+fn systemd_unit_dirs(user_home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
         && !config.is_empty()
     {
-        return PathBuf::from(config).join("systemd").join("user");
+        dirs.push(PathBuf::from(config).join("systemd").join("user"));
     }
-    user_home.join(".config").join("systemd").join("user")
+    let default = user_home.join(".config").join("systemd").join("user");
+    if !dirs.contains(&default) {
+        dirs.push(default);
+    }
+    dirs
 }
 
 fn artifact_matches_state(content: &str, state_root: &Path, home: &Path, exact_unit: &str) -> bool {
@@ -191,31 +196,32 @@ fn service_artifacts(
             }
         }
     }
-    let unit_dir = systemd_unit_dir(user_home);
-    if let Ok(entries) = fs::read_dir(&unit_dir) {
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-        paths.sort();
-        for path in paths {
-            let Some(name) = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            if !name.starts_with("hermes-gateway") || !name.ends_with(".service") {
-                continue;
-            }
-            let unit_name = name.strip_suffix(".service").unwrap_or(&name).to_owned();
-            let content = fs::read_to_string(&path).unwrap_or_default();
-            if unit_name == exact_unit
-                || artifact_matches_state(&content, state_root, home, &exact_unit)
-            {
-                artifacts.push(ServiceArtifact {
-                    path,
-                    kind: ServiceKind::SystemdUser,
-                    label_or_unit: name,
-                });
+    for unit_dir in systemd_unit_dirs(user_home) {
+        if let Ok(entries) = fs::read_dir(&unit_dir) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+            paths.sort();
+            for path in paths {
+                let Some(name) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                if !name.starts_with("hermes-gateway") || !name.ends_with(".service") {
+                    continue;
+                }
+                let unit_name = name.strip_suffix(".service").unwrap_or(&name).to_owned();
+                let content = fs::read_to_string(&path).unwrap_or_default();
+                if unit_name == exact_unit
+                    || artifact_matches_state(&content, state_root, home, &exact_unit)
+                {
+                    artifacts.push(ServiceArtifact {
+                        path,
+                        kind: ServiceKind::SystemdUser,
+                        label_or_unit: name,
+                    });
+                }
             }
         }
     }
