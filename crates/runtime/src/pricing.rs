@@ -701,6 +701,17 @@ fn normalize_anthropic(model: &str) -> String {
     dash_versions(lowered.strip_prefix("anthropic/").unwrap_or(&lowered))
 }
 
+fn trim_numeric_trailer(name: String, marker: &str) -> String {
+    let Some((head, tail)) = name.rsplit_once(marker) else {
+        return name;
+    };
+    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+        head.to_owned()
+    } else {
+        name
+    }
+}
+
 const BEDROCK_REGION_PREFIXES: &[&str] = &[
     "global.", "us.", "eu.", "apac.", "ap.", "au.", "jp.", "ca.", "sa.", "me.", "af.",
 ];
@@ -720,17 +731,7 @@ fn normalize_bedrock(model: &str) -> String {
     {
         name = head.to_owned();
     }
-    let trim_trailer = |name: String, marker: &str| -> String {
-        let Some((head, tail)) = name.rsplit_once(marker) else {
-            return name;
-        };
-        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-            head.to_owned()
-        } else {
-            name
-        }
-    };
-    name = trim_trailer(name, "-v");
+    name = trim_numeric_trailer(name, "-v");
     if name.len() > 9 {
         let split = name.len() - 9;
         if name.as_bytes()[split] == b'-'

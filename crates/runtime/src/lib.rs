@@ -12,6 +12,7 @@ pub mod heartbeat;
 pub mod loops;
 pub mod monitoring;
 pub mod pricing;
+pub mod reasoning_timeout;
 pub mod reliability;
 pub mod state_meta;
 pub mod subagent;
@@ -138,6 +139,8 @@ pub struct TextOutput<'a> {
     prompt_tokens: Option<u64>,
     /// Counters reported for this response, summed if an adapter reports more than once.
     usage: Option<TokenUsage>,
+    /// Whether the adapter already streamed a reasoning delta for this reply.
+    reasoning_emitted: bool,
 }
 
 impl TextOutput<'_> {
@@ -145,6 +148,16 @@ impl TextOutput<'_> {
         if !delta.is_empty() {
             self.response.push_str(&delta);
             emit(self.events, TurnEvent::Text { delta }).await?;
+        }
+        Ok(())
+    }
+
+    /// Forward a live reasoning/thinking delta to display surfaces. Reasoning
+    /// is never part of `response` or the durable assistant row.
+    pub async fn push_reasoning(&mut self, delta: String) -> Result<(), TurnError> {
+        if !delta.is_empty() {
+            self.reasoning_emitted = true;
+            emit(self.events, TurnEvent::Reasoning { delta }).await?;
         }
         Ok(())
     }
@@ -176,6 +189,7 @@ pub async fn complete_text(
         response: String::new(),
         prompt_tokens: None,
         usage: None,
+        reasoning_emitted: false,
     };
     let reply = model.reply(messages, &mut output).await;
     let streamed = output.response;
@@ -1075,6 +1089,7 @@ async fn run_turn_core(
                 response: String::new(),
                 prompt_tokens: None,
                 usage: None,
+                reasoning_emitted: false,
             };
             let reply = tokio::select! {
                 biased;
@@ -1082,6 +1097,17 @@ async fn run_turn_core(
                 () = &mut deadline => return Err(TurnError::Deadline),
                 result = model.reply(&request, &mut output) => result.map_err(adapter("model"))?,
             };
+            if !output.reasoning_emitted {
+                let reasoning = match &reply {
+                    ModelReply::Text { reasoning, .. }
+                    | ModelReply::ToolCalls { reasoning, .. }
+                    | ModelReply::Truncated { reasoning, .. } => reasoning,
+                };
+                let text = hermes_contracts::reasoning::reasoning_text(reasoning);
+                if !text.is_empty() {
+                    output.push_reasoning(text).await?;
+                }
+            }
             match reply {
                 ModelReply::Text { chunks, reasoning } => {
                     let chunk_text = chunks.concat();

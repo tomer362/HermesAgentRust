@@ -210,6 +210,8 @@ pub struct ModelConfig {
     pub custom_providers: crate::providers::CustomProviders,
     /// Native provider settings (Bedrock/Vertex/Gemini/Azure).
     pub native: NativeConfig,
+    /// `display.show_reasoning` / `display.reasoning_full` plus platform overrides.
+    pub display: crate::display::ReasoningDisplayConfig,
 }
 
 /// Native cloud-provider settings shared by the Bedrock, Vertex/Gemini and Azure adapters.
@@ -566,6 +568,7 @@ impl ModelConfig {
                 .is_some_and(|value| matches!(value, Scalar::Boolean(true))),
             custom_providers: crate::providers::parse(&root),
             native: parse_native_config(&root),
+            display: crate::display::parse(&root),
         })
     }
 

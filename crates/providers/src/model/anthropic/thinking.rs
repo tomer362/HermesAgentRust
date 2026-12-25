@@ -100,10 +100,10 @@ fn budget(effort: &str) -> u32 {
 /// The thinking fields of one request body.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Thinking {
-    thinking: Option<Value>,
-    effort: Option<&'static str>,
-    manual: bool,
-    floor: u32,
+    pub(super) thinking: Option<Value>,
+    pub(super) effort: Option<&'static str>,
+    pub(super) manual: bool,
+    pub(super) floor: u32,
 }
 
 impl Thinking {

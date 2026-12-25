@@ -586,6 +586,7 @@ async fn run_child_turn(
                         transcript.add_stream_delta(&delta);
                     }
                 }
+                TurnEvent::Reasoning { .. } => {}
                 TurnEvent::ToolFinished { .. }
                 | TurnEvent::ToolBlocked { .. }
                 | TurnEvent::Committed { .. } => {}

@@ -102,6 +102,68 @@ fn param_string(params: &Map<String, Value>, key: &str) -> String {
         .unwrap_or_default()
 }
 
+fn groups_changed_rooms(
+    method: &str,
+    params: &Map<String, Value>,
+    result: &Value,
+) -> Option<Option<Vec<String>>> {
+    let rooms = |room_id: String| {
+        if room_id.is_empty() {
+            None
+        } else {
+            Some(vec![room_id])
+        }
+    };
+    let from_params = || rooms(param_string(params, "room_id"));
+    let from_pointer = |pointer: &str| {
+        rooms(
+            result
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    match method {
+        "groups.create" | "groups.rename" => {
+            Some(from_pointer("/room/room_id").or_else(from_params))
+        }
+        "groups.send" | "groups.context" | "groups.continue" => {
+            Some(from_pointer("/event/room_id").or_else(from_params))
+        }
+        "groups.stop"
+        | "groups.disband"
+        | "groups.retry"
+        | "groups.discard"
+        | "groups.approve"
+        | "groups.peer.register" => Some(from_params()),
+        "groups.driver" => {
+            let action = param_string(params, "action");
+            if !matches!(
+                action.as_str(),
+                "task.admit"
+                    | "task.start"
+                    | "task.settle"
+                    | "task.cancel"
+                    | "task.cancel.begin"
+                    | "task.cancel.complete"
+                    | "task.resolve"
+                    | "task.requeue"
+                    | "task.defer"
+            ) {
+                return None;
+            }
+            Some(
+                from_pointer("/task/room_id")
+                    .or_else(|| from_pointer("/attempt/identity/room_id"))
+                    .or_else(|| from_pointer("/lease/room_id"))
+                    .or_else(from_params),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn default_cwd() -> String {
     std::env::var("TERMINAL_CWD")
         .ok()
@@ -152,6 +214,7 @@ struct LiveState {
     model: Option<String>,
     provider: Option<String>,
     reasoning_effort: String,
+    show_reasoning: bool,
     parent_session_id: Option<String>,
     messages: Vec<Message>,
     queued: VecDeque<QueuedPrompt>,
@@ -173,7 +236,9 @@ struct Inner {
     next_peer_id: AtomicU64,
     requests: ServerRequestRegistry,
     mcp_flows: hermes_tools::mcp::OAuthFlowRegistry,
+    mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
     subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
+    groups_broadcast_counter: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -222,7 +287,9 @@ impl RpcServer {
             next_peer_id: AtomicU64::new(1),
             requests: ServerRequestRegistry::default(),
             mcp_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
+            mcp_host: hermes_tools::mcp::HostInteractiveRegistry::new(),
             subagents,
+            groups_broadcast_counter: AtomicU64::new(1),
         });
         // One idle poller per server instance; a Weak keeps it from pinning the server after
         // tests/hosts drop every handle.
@@ -241,6 +308,13 @@ impl RpcServer {
             });
         }
         Self { inner }
+    }
+
+    /// Shared host/UI registry for server-initiated MCP sampling and elicitation requests.
+    /// Embedders inject [`hermes_tools::mcp::HostSamplingHandler`] /
+    /// [`hermes_tools::mcp::HostElicitationHandler`] backed by this registry into MCP clients.
+    pub fn mcp_host(&self) -> Arc<hermes_tools::mcp::HostInteractiveRegistry> {
+        Arc::clone(&self.inner.mcp_host)
     }
 
     pub fn with_profile_backend(profile_root: PathBuf) -> Self {
@@ -291,12 +365,62 @@ impl RpcServer {
     pub fn ready_frame(&self, websocket: bool) -> Value {
         let mut payload = Map::new();
         payload.insert("skin".to_owned(), json!({}));
-        payload.insert("change_events".to_owned(), json!(false));
+        payload.insert("change_events".to_owned(), json!(true));
         payload.insert("replay_epoch".to_owned(), json!(self.replay_epoch()));
         if websocket {
             payload.insert("heartbeat".to_owned(), json!(true));
         }
         event_frame("gateway.ready", None, Some(Value::Object(payload)))
+    }
+
+    /// Broadcast one `groups.changed` push frame to every connected socket. `room_ids` names the
+    /// rooms that moved; `None` asks every open room view to re-read process-wide state.
+    pub fn broadcast_groups_changed(&self, room_ids: Option<Vec<String>>) -> Value {
+        let payload = match room_ids {
+            Some(ids) if !ids.is_empty() => {
+                let mut ids = ids;
+                ids.sort();
+                ids.dedup();
+                json!({"room_ids": ids})
+            }
+            _ => json!({}),
+        };
+        let counter = self
+            .inner
+            .groups_broadcast_counter
+            .fetch_add(1, Ordering::Relaxed);
+        let mut payload = payload;
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "broadcast_id".to_owned(),
+                json!(format!("{}:{counter}", self.replay_epoch())),
+            );
+        }
+        let frame = event_frame("groups.changed", None, Some(payload));
+        let peers: Vec<(u64, Peer)> = lock(&self.inner.peers)
+            .iter()
+            .map(|(id, peer)| (*id, peer.clone()))
+            .collect();
+        let mut dropped = Vec::new();
+        for (id, peer) in peers {
+            match peer.tx.try_send(frame.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    peer.closed.cancel();
+                    dropped.push(id);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => dropped.push(id),
+            }
+        }
+        if !dropped.is_empty() {
+            let mut registry = lock(&self.inner.peers);
+            for id in &dropped {
+                if let Some(peer) = registry.remove(id) {
+                    peer.closed.cancel();
+                }
+            }
+        }
+        frame
     }
 
     pub(crate) fn open_peer(&self, capacity: usize) -> (Peer, mpsc::Receiver<Value>) {
@@ -449,6 +573,15 @@ impl RpcServer {
             "mcp.servers.oauth.callback" => {
                 crate::mcp::oauth_callback(&self.inner.profile_root, &self.inner.mcp_flows, params)?
             }
+            "mcp.interactive.pending" => {
+                crate::mcp::interactive_pending(&self.inner.mcp_host, params)?
+            }
+            "mcp.interactive.respond" => {
+                crate::mcp::interactive_respond(&self.inner.mcp_host, params)?
+            }
+            "mcp.interactive.cancel" => {
+                crate::mcp::interactive_cancel(&self.inner.mcp_host, params)?
+            }
             "skills.manage" => self.skills_manage(params).await?,
             "skills.reload" => self.skills_reload(params).await?,
             "commands.catalog" => self.commands_catalog(params).await?,
@@ -473,7 +606,12 @@ impl RpcServer {
             "bot_relay.deliver" => self.bot_relay_deliver(params)?,
             "bot_delivery.list" => self.bot_delivery_list(params)?,
             method if method.starts_with("groups.") => {
-                crate::groups::handle(&self.inner.profile_root, method, params)?
+                let result =
+                    crate::groups::handle(&self.inner.profile_root, method, params).await?;
+                if let Some(room_ids) = groups_changed_rooms(method, params, &result) {
+                    let _ = self.broadcast_groups_changed(room_ids);
+                }
+                result
             }
             "prompt.submit" => {
                 return self.prompt_submit(request, peer).await;
@@ -682,6 +820,7 @@ impl RpcServer {
             "provider": provider,
             "reasoning_effort": state.reasoning_effort,
             "reasoning_effort_wire": state.reasoning_effort,
+            "show_reasoning": state.show_reasoning,
             "service_tier": "",
             "fast": false,
             "yolo": false,
@@ -869,6 +1008,7 @@ impl RpcServer {
             .filter(|provider| !provider.is_empty())
             .map(str::to_owned);
         let now = now_secs();
+        let show_reasoning = self.default_show_reasoning();
         let session = Arc::new(LiveSession {
             id: id.clone(),
             state: Mutex::new(LiveState {
@@ -884,6 +1024,7 @@ impl RpcServer {
                 model,
                 provider,
                 reasoning_effort,
+                show_reasoning,
                 parent_session_id: None,
                 messages: Vec::new(),
                 queued: VecDeque::new(),
@@ -1036,6 +1177,7 @@ impl RpcServer {
             .as_ref()
             .and_then(|metadata| metadata.started_at.or(metadata.last_active))
             .unwrap_or(now);
+        let show_reasoning = self.default_show_reasoning();
         let session = Arc::new(LiveSession {
             id: stored_id.clone(),
             state: Mutex::new(LiveState {
@@ -1055,6 +1197,7 @@ impl RpcServer {
                     .as_ref()
                     .and_then(|metadata| metadata.provider.clone()),
                 reasoning_effort: String::new(),
+                show_reasoning,
                 parent_session_id: metadata
                     .as_ref()
                     .and_then(|metadata| metadata.parent_session_id.clone()),
@@ -4608,6 +4751,7 @@ impl RpcServer {
             RpcError::new(SESSION_OPERATION_FAILED, format!("branch failed: {error}"))
         })?;
         let now = now_secs();
+        let show_reasoning = self.default_show_reasoning();
         let session = Arc::new(LiveSession {
             id,
             state: Mutex::new(LiveState {
@@ -4623,6 +4767,7 @@ impl RpcServer {
                 model,
                 provider,
                 reasoning_effort,
+                show_reasoning,
                 parent_session_id: Some(parent_key),
                 messages: history,
                 queued: VecDeque::new(),
@@ -4936,13 +5081,28 @@ impl RpcServer {
             }
             "reasoning" => {
                 let session_id = param_string(params, "session_id");
-                let value = if !session_id.is_empty() {
+                let (value, show) = if !session_id.is_empty() {
                     let session = self.resolve_live(params)?;
-                    lock(&session.state).reasoning_effort.clone()
+                    let state = lock(&session.state);
+                    (state.reasoning_effort.clone(), state.show_reasoning)
                 } else {
-                    String::new()
+                    (String::new(), self.default_show_reasoning())
                 };
-                Ok(json!({"key": "reasoning", "value": value}))
+                Ok(json!({
+                    "key": "reasoning",
+                    "value": value,
+                    "display": if show { "show" } else { "hide" },
+                }))
+            }
+            "show_reasoning" => {
+                let session_id = param_string(params, "session_id");
+                let show = if !session_id.is_empty() {
+                    let session = self.resolve_live(params)?;
+                    lock(&session.state).show_reasoning
+                } else {
+                    self.default_show_reasoning()
+                };
+                Ok(json!({"key": "show_reasoning", "value": show}))
             }
             "busy" => Ok(json!({
                 "key": "busy",
@@ -4988,6 +5148,62 @@ impl RpcServer {
             }
             "reasoning" => {
                 let session_id = param_string(params, "session_id");
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "reasoning value required"))?;
+                let word = raw.to_ascii_lowercase();
+                let display_toggle = match word.as_str() {
+                    "show" | "on" => Some((true, "show", "show_reasoning", true)),
+                    "hide" | "off" => Some((true, "hide", "show_reasoning", false)),
+                    "full" | "all" => Some((false, "full", "reasoning_full", true)),
+                    "clamp" | "collapse" | "short" => {
+                        Some((false, "clamp", "reasoning_full", false))
+                    }
+                    _ => None,
+                };
+                if let Some((updates_session, reported, config_key, flag)) = display_toggle {
+                    if updates_session && !session_id.is_empty() {
+                        let session = self.resolve_live(params)?;
+                        {
+                            let mut state = lock(&session.state);
+                            state.show_reasoning = flag;
+                            state.last_active = now_secs();
+                        }
+                        let info = {
+                            let state = lock(&session.state);
+                            self.session_info(&session.id, &state)
+                        };
+                        self.emit(&session.id, "session.info", Some(info));
+                    }
+                    let root = self.inner.profile_root.clone();
+                    let value = if flag { "true" } else { "false" }.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        hermes_config::profile_config::set_config_value(
+                            &root, "display", config_key, &value,
+                        )
+                    })
+                    .await
+                    .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                    .map_err(|error| {
+                        RpcError::new(
+                            SESSION_OPERATION_FAILED,
+                            format!("write config failed: {error}"),
+                        )
+                    })?;
+                    let mut result = json!({
+                        "key": "reasoning",
+                        "value": reported,
+                    });
+                    if !session_id.is_empty() {
+                        result["scope"] = json!("session");
+                    }
+                    if updates_session && !session_id.is_empty() {
+                        result["display"] = json!(reported);
+                    }
+                    return Ok(result);
+                }
                 if session_id.is_empty() {
                     return Err(RpcError::new(
                         SESSION_NOT_LIVE,
@@ -4995,15 +5211,66 @@ impl RpcServer {
                     ));
                 }
                 let session = self.resolve_live(params)?;
-                let raw = value
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "reasoning value required"))?;
                 let value = self.apply_reasoning_change(&session, raw).await?;
                 Ok(json!({
                     "key": "reasoning",
                     "value": value,
+                    "scope": "session",
+                }))
+            }
+            "show_reasoning" => {
+                let session_id = param_string(params, "session_id");
+                if session_id.is_empty() {
+                    return Err(RpcError::new(
+                        SESSION_NOT_LIVE,
+                        "config.set show_reasoning requires a live session",
+                    ));
+                }
+                let session = self.resolve_live(params)?;
+                let flag = match &value {
+                    Value::Bool(flag) => *flag,
+                    Value::String(text) => !matches!(
+                        text.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off" | ""
+                    ),
+                    _ => {
+                        return Err(RpcError::new(
+                            TEXT_REQUIRED,
+                            "show_reasoning value required",
+                        ));
+                    }
+                };
+                {
+                    let mut state = lock(&session.state);
+                    state.show_reasoning = flag;
+                    state.last_active = now_secs();
+                }
+                let info = {
+                    let state = lock(&session.state);
+                    self.session_info(&session.id, &state)
+                };
+                self.emit(&session.id, "session.info", Some(info));
+                let root = self.inner.profile_root.clone();
+                let value = if flag { "true" } else { "false" }.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_config_value(
+                        &root,
+                        "display",
+                        "show_reasoning",
+                        &value,
+                    )
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("write config failed: {error}"),
+                    )
+                })?;
+                Ok(json!({
+                    "key": "show_reasoning",
+                    "value": flag,
                     "scope": "session",
                 }))
             }
@@ -5315,6 +5582,19 @@ impl RpcServer {
         };
         drop(guard);
         resolution
+    }
+
+    fn profile_reasoning_display(&self) -> hermes_config::display::ReasoningDisplayConfig {
+        hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .ok()
+            .and_then(|raw| hermes_config::model::ModelConfig::parse(&raw).ok())
+            .map(|config| config.display)
+            .unwrap_or_default()
+    }
+
+    fn default_show_reasoning(&self) -> bool {
+        self.profile_reasoning_display()
+            .show_for_platform(Some("tui"))
     }
 
     async fn busy_input_mode(&self) -> String {
@@ -6186,6 +6466,11 @@ impl RpcServer {
                         if !delta.is_empty() {
                             streamed = true;
                             self.emit(&sid, "message.delta", Some(json!({ "text": delta })));
+                        }
+                    }
+                    TurnEvent::Reasoning { delta } => {
+                        if !delta.is_empty() && lock(&session.state).show_reasoning {
+                            self.emit(&sid, "reasoning.delta", Some(json!({ "text": delta })));
                         }
                     }
                     TurnEvent::Usage { counts } => {
@@ -7245,6 +7530,9 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "error",
             "iss",
         ]),
+        "mcp.interactive.pending" => Some(&["profile", "server"]),
+        "mcp.interactive.respond" => Some(&["profile", "id", "result"]),
+        "mcp.interactive.cancel" => Some(&["profile", "id"]),
         "skills.manage" => Some(&["profile", "action", "query", "page", "page_size"]),
         "skills.reload" => Some(&["session_id", "profile"]),
         "commands.catalog" => Some(&["session_id", "profile"]),

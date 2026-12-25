@@ -218,6 +218,15 @@ fn message_item(text: &str) -> Value {
     })
 }
 
+fn reasoning_item(text: &str) -> Value {
+    json!({
+        "id": format!("rs_{}", &uuid_hex()[..24]),
+        "type": "reasoning",
+        "status": "completed",
+        "summary": [{"type": "summary_text", "text": text}],
+    })
+}
+
 fn next_item_id_for(
     response_id: &str,
     counters: &mut HashMap<(String, Option<String>, bool), usize>,
@@ -769,11 +778,20 @@ fn output_items_from_rows(
     final_text: &str,
     response_id: &str,
     identify: bool,
+    include_reasoning: bool,
 ) -> Vec<Value> {
     let mut items = Vec::new();
     for message in rows {
         match message {
-            Message::AssistantToolCalls { calls, .. } => {
+            Message::AssistantToolCalls {
+                calls, reasoning, ..
+            } => {
+                if include_reasoning {
+                    let text = hermes_contracts::reasoning::reasoning_text(reasoning);
+                    if !text.trim().is_empty() {
+                        items.push(reasoning_item(&text));
+                    }
+                }
                 for call in calls {
                     items.push(json!({
                         "id": format!("fc_{}", &uuid_hex()[..24]),
@@ -783,6 +801,14 @@ fn output_items_from_rows(
                         "arguments": call.arguments.to_string(),
                         "call_id": call.id,
                     }));
+                }
+            }
+            Message::Assistant { reasoning, .. } => {
+                if include_reasoning {
+                    let text = hermes_contracts::reasoning::reasoning_text(reasoning);
+                    if !text.trim().is_empty() {
+                        items.push(reasoning_item(&text));
+                    }
                 }
             }
             Message::Tool {
@@ -798,7 +824,7 @@ fn output_items_from_rows(
                     "output": content,
                 }));
             }
-            Message::User { .. } | Message::Assistant { .. } => {}
+            Message::User { .. } => {}
         }
     }
     items.push(message_item(final_text));
@@ -1202,6 +1228,7 @@ pub(super) async fn create(
         &committed.response,
         &response_id,
         durable.is_some(),
+        prepared.show_reasoning,
     );
     let response_data = response_envelope(
         &response_id,
@@ -1358,6 +1385,11 @@ struct ResponseSse {
     message_output_index: Option<u64>,
     message_opened: bool,
     text_parts: String,
+    reasoning_item_id: String,
+    reasoning_output_index: Option<u64>,
+    reasoning_opened: bool,
+    reasoning_parts: String,
+    show_reasoning: bool,
     call_counter: u64,
     sequence_number: u64,
     recorded_events: Vec<Value>,
@@ -1388,6 +1420,7 @@ fn stream_responses(
     let session_id = prepared.session_id.clone();
     let calls = Arc::clone(&prepared.tools.calls);
     let results = Arc::clone(&prepared.tools.results);
+    let show_reasoning = prepared.show_reasoning;
     let (sender, receiver) = mpsc::channel(16);
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
@@ -1420,6 +1453,8 @@ fn stream_responses(
     });
     let message_item_id =
         next_item_id_for(&response_id, &mut HashMap::new(), "message", None, false);
+    let reasoning_item_id =
+        next_item_id_for(&response_id, &mut HashMap::new(), "reasoning", None, false);
     let state = ResponseSse {
         receiver,
         task: GatewayStreamTask {
@@ -1454,6 +1489,11 @@ fn stream_responses(
         message_output_index: None,
         message_opened: false,
         text_parts: String::new(),
+        reasoning_item_id,
+        reasoning_output_index: None,
+        reasoning_opened: false,
+        reasoning_parts: String::new(),
+        show_reasoning,
         call_counter: 0,
         sequence_number: 0,
         recorded_events: Vec::new(),
@@ -1539,7 +1579,111 @@ impl ResponseSse {
         items.into_iter().map(|(_, item)| item).collect()
     }
 
+    async fn on_reasoning(&mut self, delta: String) {
+        if !self.reasoning_opened {
+            self.reasoning_opened = true;
+            let item_id = self.reasoning_item_id.clone();
+            let index = self.allocate_index(&item_id).await;
+            self.reasoning_output_index = Some(index);
+            let item = json!({
+                "id": item_id,
+                "type": "reasoning",
+                "status": "in_progress",
+                "summary": [],
+            });
+            self.insert_item(index, item.clone());
+            self.emit(
+                "response.output_item.added",
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": index,
+                    "item": item,
+                }),
+            );
+            self.emit(
+                "response.reasoning_summary_part.added",
+                json!({
+                    "type": "response.reasoning_summary_part.added",
+                    "item_id": item_id,
+                    "output_index": index,
+                    "summary_index": 0,
+                    "part": {"type": "summary_text", "text": ""},
+                }),
+            );
+        }
+        self.reasoning_parts.push_str(&delta);
+        let item_id = self.reasoning_item_id.clone();
+        let index = self.reasoning_output_index.unwrap_or(0);
+        self.emit(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": item_id,
+                "output_index": index,
+                "summary_index": 0,
+                "delta": delta,
+            }),
+        );
+    }
+
+    async fn close_reasoning_item(&mut self) {
+        if !self.reasoning_opened {
+            return;
+        }
+        self.reasoning_opened = false;
+        let index = self.reasoning_output_index.take().unwrap_or(0);
+        let text = std::mem::take(&mut self.reasoning_parts);
+        let item_id = self.reasoning_item_id.clone();
+        let item = json!({
+            "id": item_id,
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": text}],
+        });
+        if let Some((_, slot)) = self
+            .output_items
+            .iter_mut()
+            .find(|(slot, _)| *slot == index)
+        {
+            *slot = item.clone();
+        }
+        let base = json!({
+            "item_id": item_id,
+            "output_index": index,
+            "summary_index": 0,
+        });
+        self.emit(
+            "response.reasoning_summary_text.done",
+            json!({
+                "type": "response.reasoning_summary_text.done",
+                "item_id": base["item_id"],
+                "output_index": base["output_index"],
+                "summary_index": base["summary_index"],
+                "text": text,
+            }),
+        );
+        self.emit(
+            "response.reasoning_summary_part.done",
+            json!({
+                "type": "response.reasoning_summary_part.done",
+                "item_id": base["item_id"],
+                "output_index": base["output_index"],
+                "summary_index": base["summary_index"],
+                "part": {"type": "summary_text", "text": text},
+            }),
+        );
+        self.emit(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": index,
+                "item": item,
+            }),
+        );
+    }
+
     async fn on_text(&mut self, delta: String) {
+        self.close_reasoning_item().await;
         self.text_parts.push_str(&delta);
         if !self.message_opened {
             self.message_opened = true;
@@ -1582,6 +1726,7 @@ impl ResponseSse {
         if name.starts_with('_') {
             return;
         }
+        self.close_reasoning_item().await;
         self.call_counter += 1;
         let call = self
             .calls
@@ -1779,6 +1924,7 @@ impl ResponseSse {
                     .unwrap_or("The configured model request failed"),
             )
         };
+        self.close_reasoning_item().await;
         if success && !self.message_opened && !display_text.is_empty() {
             self.on_text(display_text.clone()).await;
         }
@@ -1883,6 +2029,11 @@ impl ResponseSse {
                 }
                 Step::Event(Some(TurnEvent::Text { delta })) if !delta.is_empty() => {
                     self.on_text(delta).await;
+                }
+                Step::Event(Some(TurnEvent::Reasoning { delta }))
+                    if !delta.is_empty() && self.show_reasoning =>
+                {
+                    self.on_reasoning(delta).await;
                 }
                 Step::Event(Some(TurnEvent::Usage { counts })) => {
                     self.usage = merge_usage(self.usage, counts);
