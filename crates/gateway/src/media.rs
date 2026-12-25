@@ -5,12 +5,16 @@
 //! allowlist, the system/home/profile credential denylist and the recency window. It also owns
 //! the trusted media cache writer (`cache_media_bytes` → `<profile>/cache/<kind>`) and the
 //! SSRF/redirect-checked downloader used by the Discord and Slack adapters (Slack CDN allowlist,
-//! HTML sign-in rejection, size cap, bounded retry). Remaining gaps: remote sandbox fetches,
-//! Docker path translation, connector download roots, DNS-pinning against rebinding, and media
-//! transcoding/validation by magic bytes.
+//! HTML sign-in rejection, size cap, bounded retry). It also owns magic-byte sniffing for the
+//! inbound image/audio cache, bounded BMP/ICO -> PNG image transcoding, and the per-profile
+//! connector download roots trusted by the delivery policy. Remaining gaps: remote sandbox
+//! fetches, Docker path translation, HEIC/AVIF/ffmpeg voice transcoding and DNS-pinning against
+//! rebinding at connect time.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -101,6 +105,8 @@ const LEGACY_CACHE_DIRS: [&str; 5] = [
     "browser_screenshots",
 ];
 const DEFAULT_RECENT_SECONDS: f64 = 600.0;
+/// Upstream `CONNECTOR_DOWNLOADS_SUBDIR`: host connector downloads are deliverable artifacts.
+const CONNECTOR_DOWNLOADS_SUBDIRS: [&str; 2] = ["downloads", "connectors"];
 
 /// The gateway's media-delivery policy for one profile.
 #[derive(Clone, Debug, PartialEq)]
@@ -201,6 +207,10 @@ impl MediaPolicy {
                     .map(|subdir| home.join("cache").join(subdir)),
             );
             roots.extend(LEGACY_CACHE_DIRS.iter().map(|dir| home.join(dir)));
+            roots.push(
+                home.join(CONNECTOR_DOWNLOADS_SUBDIRS[0])
+                    .join(CONNECTOR_DOWNLOADS_SUBDIRS[1]),
+            );
         }
         roots
     }
@@ -369,6 +379,204 @@ fn recently_produced(path: &Path, now: f64, window: f64) -> bool {
         .unwrap_or(false)
 }
 
+/// Upstream `_FTYP_BRANDS`: ISO-BMFF still-image brands (`ftyp` at 4..8, brand at 8..12).
+fn ftyp_image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return None;
+    }
+    // The ftyp box's own size field must cover size+type+brand+version and fit in the payload.
+    let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if size < 16 || data.len() < size {
+        return None;
+    }
+    match &data[8..12] {
+        b"avif" | b"avis" => Some("image/avif"),
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heim" | b"heis" => {
+            Some("image/heic")
+        }
+        _ => None,
+    }
+}
+
+/// Upstream `_sniff_mime_from_bytes`: detect an image MIME from magic bytes (None when unknown).
+pub fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.is_empty() {
+        return None;
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if data.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if data.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if let Some(mime) = ftyp_image_mime(data) {
+        return Some(mime);
+    }
+    if data.starts_with(b"II*\x00") || data.starts_with(b"MM\x00*") {
+        return Some("image/tiff");
+    }
+    if data.starts_with(b"\x00\x00\x01\x00") {
+        return Some("image/x-icon");
+    }
+    // SVG is text: look for an <svg tag near the start (skip BOM/whitespace).
+    let head = data[..data.len().min(512)]
+        .iter()
+        .copied()
+        .skip_while(u8::is_ascii_whitespace)
+        .collect::<Vec<_>>();
+    let lowered = head.iter().map(u8::to_ascii_lowercase).collect::<Vec<_>>();
+    if (lowered.starts_with(b"<?xml") || lowered.starts_with(b"<svg"))
+        && lowered.windows(4).any(|window| window == b"<svg")
+    {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+/// Upstream `base_image_sniff._looks_like_image`: the gate protecting the inbound image cache
+/// from HTML sign-in pages and arbitrary downloaded bytes.
+pub fn looks_like_image(data: &[u8]) -> bool {
+    if data.len() >= 4
+        && (data.starts_with(b"\x89PNG\r\n\x1a\n")
+            || data.starts_with(b"\xff\xd8\xff")
+            || data.starts_with(b"GIF87a")
+            || data.starts_with(b"GIF89a")
+            || data.starts_with(b"BM")
+            || (data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP"))
+    {
+        return true;
+    }
+    if data.len() < 16 || &data[4..8] != b"ftyp" {
+        return false;
+    }
+    let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if size < 16 || data.len() < size {
+        return false;
+    }
+    matches!(ftyp_image_mime(data), Some("image/heic" | "image/avif"))
+}
+
+/// Upstream `speech.audio_container.sniff_container`: identify an audio/AV container by magic.
+pub fn sniff_audio_container(data: &[u8]) -> Option<&'static str> {
+    if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        if data.len() >= 12
+            && (data[8..12].eq_ignore_ascii_case(b"m4a ")
+                || data[8..12].eq_ignore_ascii_case(b"m4b "))
+        {
+            return Some("m4a");
+        }
+        return Some("mp4");
+    }
+    if data.starts_with(b"OggS") {
+        return Some("ogg");
+    }
+    if data.starts_with(b"fLaC") {
+        return Some("flac");
+    }
+    if data.starts_with(b"ID3") {
+        return Some("mp3");
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        return Some("wav");
+    }
+    if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 {
+        return Some(if (data[1] & 0xF6) == 0xF0 {
+            "aac"
+        } else {
+            "mp3"
+        });
+    }
+    if data.starts_with(b"\x1a\x45\xdf\xa3") {
+        return Some("webm");
+    }
+    None
+}
+
+/// Upstream `sniff_audio_ext`: container-matching extension, falling back to `fallback_ext`.
+/// Generic MP4 maps to `.m4a` because callers already claimed audio.
+pub fn sniff_audio_extension(data: &[u8], fallback_ext: &str) -> String {
+    let fallback = sanitize_extension(fallback_ext);
+    let Some(container) = sniff_audio_container(data) else {
+        return fallback;
+    };
+    match container {
+        "mp4" => ".m4a".to_owned(),
+        other => format!(".{other}"),
+    }
+}
+
+/// Bounded image transcoder for formats not universally accepted by vision providers: decode a
+/// magic-verified BMP/ICO/TGA/PNM image under a byte/dimension limit and re-encode PNG. HEIC,
+/// AVIF, TIFF and SVG are intentionally outside this bounded slice (they need extra codecs).
+pub fn transcode_image_to_png(data: &[u8]) -> Option<Vec<u8>> {
+    use image::{ImageFormat, ImageReader, Limits};
+    let mime = sniff_image_mime(data)?;
+    let format = match mime {
+        "image/bmp" => ImageFormat::Bmp,
+        "image/x-icon" => ImageFormat::Ico,
+        _ => return None,
+    };
+    let mut reader = ImageReader::with_format(Cursor::new(data), format);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let mut png = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
+fn normalize_cached_image<'a>(
+    bytes: &'a [u8],
+    requested_ext: &str,
+) -> io::Result<(Cow<'a, [u8]>, String)> {
+    if !looks_like_image(bytes) {
+        let snippet = String::from_utf8_lossy(&bytes[..bytes.len().min(80)]);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Refusing to cache non-image data as {requested_ext} (starts with: {snippet:?})"
+            ),
+        ));
+    }
+    match sniff_image_mime(bytes) {
+        Some("image/png") => Ok((Cow::Borrowed(bytes), ".png".to_owned())),
+        Some("image/jpeg") => Ok((Cow::Borrowed(bytes), ".jpg".to_owned())),
+        Some("image/gif") => Ok((Cow::Borrowed(bytes), ".gif".to_owned())),
+        Some("image/webp") => Ok((Cow::Borrowed(bytes), ".webp".to_owned())),
+        Some(mime) if matches!(mime, "image/bmp" | "image/x-icon") => {
+            let transcoded = transcode_image_to_png(bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Refusing to cache undecodable {mime} image data"),
+                )
+            })?;
+            Ok((Cow::Owned(transcoded), ".png".to_owned()))
+        }
+        Some(mime) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Refusing to cache {mime} image: transcoding is not supported in this build"),
+        )),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Refusing to cache unknown image data as {requested_ext}"),
+        )),
+    }
+}
+
 /// Media cache subdirectory (upstream `IMAGE_CACHE_DIR`, `AUDIO_CACHE_DIR`, ...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -473,11 +681,15 @@ pub fn cache_media_bytes(
     ext: &str,
     bytes: &[u8],
 ) -> io::Result<PathBuf> {
-    let extension = sanitize_extension(ext);
+    let (content, extension): (Cow<'_, [u8]>, String) = match kind {
+        MediaKind::Image => normalize_cached_image(bytes, ext)?,
+        MediaKind::Audio => (Cow::Borrowed(bytes), sniff_audio_extension(bytes, ext)),
+        _ => (Cow::Borrowed(bytes), sanitize_extension(ext)),
+    };
     let directory = profile.join("cache").join(kind.subdir());
     fs::create_dir_all(&directory)?;
     let mut hasher = Sha256::new();
-    hasher.update(bytes);
+    hasher.update(content.as_ref());
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     let path = directory.join(format!("{}{extension}", &hex[..32]));
@@ -485,7 +697,7 @@ pub fn cache_media_bytes(
         return Ok(path);
     }
     let temporary = directory.join(format!(".{}.{}.tmp", &hex[..32], std::process::id()));
-    fs::write(&temporary, bytes)?;
+    fs::write(&temporary, content.as_ref())?;
     match fs::rename(&temporary, &path) {
         Ok(()) => Ok(path),
         Err(_) if path.is_file() => {
@@ -906,6 +1118,118 @@ mod tests {
         std::os::unix::fs::symlink(other.join("auth.json"), &link).unwrap();
         let policy = policy(&own, "");
         assert_eq!(policy.validate(link.to_str().unwrap(), now()), None);
+    }
+
+    #[test]
+    fn magic_bytes_validate_images_and_audio_extensions() {
+        assert_eq!(
+            sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(sniff_image_mime(b"\xff\xd8\xffrest"), Some("image/jpeg"));
+        assert_eq!(sniff_image_mime(b"GIF89arest"), Some("image/gif"));
+        assert_eq!(
+            sniff_image_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(sniff_image_mime(b"BMrest"), Some("image/bmp"));
+        assert_eq!(sniff_image_mime(b"<html><body>login</body></html>"), None);
+        assert!(!looks_like_image(b"<html><body>login</body></html>"));
+        assert!(!looks_like_image(b"not a png"));
+        // A tiny/truncated ftyp box is not an image even if it contains a brand token.
+        assert_eq!(sniff_image_mime(b"\x00\x00\x00\x0cftypheic"), None);
+        assert!(!looks_like_image(b"\x00\x00\x00\x0cftypheic"));
+        let mut heic = vec![0u8; 24];
+        heic[3] = 24;
+        heic[4..8].copy_from_slice(b"ftyp");
+        heic[8..12].copy_from_slice(b"heic");
+        assert_eq!(sniff_image_mime(&heic), Some("image/heic"));
+        assert!(looks_like_image(&heic));
+
+        assert_eq!(sniff_audio_container(b"OggSrest"), Some("ogg"));
+        assert_eq!(sniff_audio_extension(b"OggSrest", ".bin"), ".ogg");
+        assert_eq!(sniff_audio_container(b"fLaCrest"), Some("flac"));
+        assert_eq!(sniff_audio_container(b"ID3rest"), Some("mp3"));
+        assert_eq!(
+            sniff_audio_container(b"RIFF\x00\x00\x00\x00WAVEfmt "),
+            Some("wav")
+        );
+        let mut m4a = vec![0u8; 16];
+        m4a[4..8].copy_from_slice(b"ftyp");
+        m4a[8..12].copy_from_slice(b"M4A ");
+        assert_eq!(sniff_audio_container(&m4a), Some("m4a"));
+        assert_eq!(sniff_audio_extension(b"unknown", ".ogg"), ".ogg");
+    }
+
+    #[test]
+    fn cache_validates_images_sniffs_audio_and_transcodes_bmp_to_png() {
+        let temporary = TempDir::new().unwrap();
+        let profile = temporary.path();
+        let png = b"\x89PNG\r\n\x1a\npngbytes";
+        let path = cache_media_bytes(profile, MediaKind::Image, ".jpg", png).unwrap();
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert_eq!(fs::read(&path).unwrap(), png);
+
+        let html = cache_media_bytes(profile, MediaKind::Image, ".png", b"<html>sign in</html>");
+        assert!(html.is_err());
+        assert!(html.unwrap_err().to_string().contains("non-image"));
+
+        let audio = cache_media_bytes(profile, MediaKind::Audio, ".bin", b"OggSvoice").unwrap();
+        assert_eq!(audio.extension().and_then(|ext| ext.to_str()), Some("ogg"));
+        assert_eq!(fs::read(&audio).unwrap(), b"OggSvoice");
+
+        // BMP transcodes to PNG under the cache writer.
+        use image::{ImageFormat, Rgb, RgbImage};
+        let mut bmp = Vec::new();
+        RgbImage::from_pixel(2, 2, Rgb([200, 10, 20]))
+            .write_to(&mut std::io::Cursor::new(&mut bmp), ImageFormat::Bmp)
+            .unwrap();
+        assert_eq!(sniff_image_mime(&bmp), Some("image/bmp"));
+        let transcoded = cache_media_bytes(profile, MediaKind::Image, ".bmp", &bmp).unwrap();
+        assert_eq!(
+            transcoded.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+        let bytes = fs::read(&transcoded).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(transcode_image_to_png(&bmp).is_some());
+        assert!(transcode_image_to_png(png).is_none());
+
+        // HEIC is a recognized image but outside the bounded transcoding slice.
+        let mut heic = vec![0u8; 24];
+        heic[3] = 24;
+        heic[4..8].copy_from_slice(b"ftyp");
+        heic[8..12].copy_from_slice(b"heic");
+        let err = cache_media_bytes(profile, MediaKind::Image, ".heic", &heic).unwrap_err();
+        assert!(err.to_string().contains("not supported"));
+    }
+
+    #[test]
+    fn connector_download_roots_are_trusted_delivery_roots() {
+        let temporary = TempDir::new().unwrap();
+        let profile = temporary.path().join("profiles/work");
+        let connector = profile.join("downloads").join("connectors");
+        fs::create_dir_all(&connector).unwrap();
+        let file = connector.join("export.pdf");
+        fs::write(&file, b"pdf").unwrap();
+        let policy = policy(&profile, "gateway:\n  strict: true\n");
+        assert!(
+            policy
+                .cache_roots()
+                .iter()
+                .any(|root| root.ends_with("downloads/connectors"))
+        );
+        // Old connector downloads stay trusted even under strict mode/recency checks.
+        assert_eq!(
+            policy.validate(file.to_str().unwrap(), now() + 100_000.0),
+            Some(fs::canonicalize(&file).unwrap())
+        );
+        let outside = profile.join("secret.txt");
+        fs::write(&outside, b"secret").unwrap();
+        assert_eq!(
+            policy.validate(outside.to_str().unwrap(), now() + 100_000.0),
+            None
+        );
     }
 
     #[test]
