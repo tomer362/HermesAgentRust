@@ -107,6 +107,23 @@ pub fn is_authorized_with_config(
     if source.platform.as_str() == "webhook" {
         return true;
     }
+    let group = is_group_or_forum(source.chat_type);
+    let group_chats = if group {
+        read(env, names.group_chats_env.as_deref())
+    } else {
+        String::new()
+    };
+    // Chat-scoped group allowlists work with or without a sender id and admit bots before the
+    // ALLOW_BOTS block runs (upstream `_chat_scoped_grant`; see `gateway/bot_loop_guard.py`).
+    if group && !source.chat_id.is_empty() {
+        let chats = allow_set(&group_chats);
+        if chats
+            .iter()
+            .any(|chat| chat == "*" || chat == &source.chat_id)
+        {
+            return true;
+        }
+    }
     if source.is_bot {
         if let Some(env_name) = names.allow_bots_env.as_deref() {
             let configured = env(env_name).filter(|value| !value.trim().is_empty());
@@ -132,29 +149,28 @@ pub fn is_authorized_with_config(
     if pairing.is_some_and(|store| store.is_approved(source.platform.as_str(), user_id)) {
         return true;
     }
-    let group = is_group_or_forum(source.chat_type);
     let platform_list = read(env, names.allowed_users_env.as_deref());
     let group_users = if group {
         read(env, names.group_users_env.as_deref())
     } else {
         String::new()
     };
-    let group_chats = if group {
-        read(env, names.group_chats_env.as_deref())
-    } else {
-        String::new()
-    };
     let global = read(env, Some("GATEWAY_ALLOWED_USERS"));
     if platform_list.is_empty()
-        && group_users.is_empty()
         && group_chats.is_empty()
+        && group_users.is_empty()
         && global.is_empty()
     {
         return truthy(env, Some("GATEWAY_ALLOW_ALL_USERS"));
     }
     if group && !source.chat_id.is_empty() {
-        let chats = allow_set(&group_chats);
-        if chats
+        // TELEGRAM_GROUP_ALLOWED_USERS was once misused as a chat-ID allowlist; messages
+        // starting with `-` are chat grants for backward compatibility.
+        let legacy_chats: Vec<String> = allow_set(&group_users)
+            .into_iter()
+            .filter(|value| value.starts_with('-'))
+            .collect();
+        if legacy_chats
             .iter()
             .any(|chat| chat == "*" || chat == &source.chat_id)
         {
@@ -322,6 +338,69 @@ mod tests {
             Some(&store),
             &env(&[("TELEGRAM_ALLOW_ALL_USERS", "1")])
         ));
+    }
+
+    #[test]
+    fn allow_bots_and_group_chat_grants_admit_bot_senders() {
+        let names = AuthzNames {
+            allow_bots_env: Some("TELEGRAM_ALLOW_BOTS".into()),
+            group_users_env: Some("TELEGRAM_GROUP_ALLOWED_USERS".into()),
+            group_chats_env: Some("TELEGRAM_GROUP_ALLOWED_CHATS".into()),
+            allowlist_suppresses_pairing: true,
+            ..AuthzNames::for_platform("telegram")
+        };
+        let mut bot = dm("9");
+        bot.is_bot = true;
+        assert!(!is_authorized(
+            &bot,
+            &names,
+            None,
+            &env(&[("TELEGRAM_ALLOWED_USERS", "1")])
+        ));
+        for mode in ["all", "mentions", "ALL"] {
+            assert!(is_authorized(
+                &bot,
+                &names,
+                None,
+                &env(&[
+                    ("TELEGRAM_ALLOWED_USERS", "1"),
+                    ("TELEGRAM_ALLOW_BOTS", mode)
+                ])
+            ));
+        }
+        // YAML `allow_bots` fallback when the env var is unset.
+        let config = PlatformConfig {
+            enabled: true,
+            enabled_explicit: true,
+            extra: [("allow_bots".to_owned(), json!("all"))]
+                .into_iter()
+                .collect(),
+        };
+        assert!(is_authorized_with_config(
+            &bot,
+            &names,
+            None,
+            &env(&[("TELEGRAM_ALLOWED_USERS", "1")]),
+            Some(&config)
+        ));
+        // Chat-scoped group allowlist admits bots before the ALLOW_BOTS block runs.
+        let mut group_bot = dm("9");
+        group_bot.chat_id = "-100".into();
+        group_bot.chat_type = ChatType::Group;
+        group_bot.is_bot = true;
+        assert!(is_authorized(
+            &group_bot,
+            &names,
+            None,
+            &env(&[
+                ("TELEGRAM_ALLOWED_USERS", "1"),
+                ("TELEGRAM_GROUP_ALLOWED_CHATS", "-100")
+            ])
+        ));
+        assert_eq!(
+            crate::telegram::authz_names().allow_bots_env.as_deref(),
+            Some("TELEGRAM_ALLOW_BOTS")
+        );
     }
 
     #[test]

@@ -123,3 +123,86 @@ fn model_output_displays_cached_catalog_pricing_and_capabilities() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn refresh_json_merges_live_catalog_pricing_over_models_dev() {
+    use axum::Router;
+    use axum::routing::get;
+    use serde_json::json;
+
+    async fn models() -> axum::Json<serde_json::Value> {
+        axum::Json(json!({
+            "data": [
+                {"id": "paid-model", "pricing": {"prompt": "0.000001", "completion": "0.000003",
+                    "input_cache_read": "0.0000001"}},
+                {"id": "kilo-auto/free", "isFree": true,
+                    "pricing": {"prompt": "0.000002", "completion": "0.000004"}},
+                {"id": "varies", "pricing": {"prompt": "-1", "completion": "-1"}}
+            ]
+        }))
+    }
+    let app = Router::new().fallback(get(models));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(
+        &state,
+        "model:\n  default: paid-model\n  provider: kilocode\n",
+    );
+    std::fs::write(
+        profile.join("models_dev_cache.json"),
+        json!({"kilo": {"id": "kilo", "name": "Kilo", "models": {
+            "paid-model": {"id": "paid-model", "tool_call": true,
+                "cost": {"input": 9.0, "output": 9.0}}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(profile.join("sessions.sqlite3"));
+    let state_for_command = state.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_hermes"))
+            .arg("--state-dir")
+            .arg(&state_for_command)
+            .arg("--profile")
+            .arg("coder")
+            .args(["model", "--json", "--refresh"])
+            .env("KILOCODE_API_KEY", "kilo-live-key")
+            .env("KILOCODE_BASE_URL", format!("http://{address}/api/gateway"))
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let row = payload["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "kilocode")
+        .unwrap();
+    assert!(
+        row["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "paid-model")
+    );
+    // Live catalog pricing wins over the stale models.dev cache row.
+    assert_eq!(row["pricing"]["paid-model"]["input"], "$1.00");
+    assert_eq!(row["pricing"]["paid-model"]["output"], "$3.00");
+    assert_eq!(row["pricing"]["paid-model"]["cache"], "$0.10");
+    assert_eq!(row["pricing"]["kilo-auto/free"]["input"], "free");
+    assert_eq!(row["pricing"]["kilo-auto/free"]["output"], "free");
+    assert!(row["pricing"].get("varies").is_none());
+}

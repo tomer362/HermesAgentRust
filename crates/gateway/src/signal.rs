@@ -1505,7 +1505,9 @@ impl SignalPlatform {
             media,
             reply_to_message_id: reply_to_id,
             reply_to_text,
+            reply_to_is_own_message: false,
             timestamp: (timestamp_ms > 0).then(|| timestamp_ms as f64 / 1000.0),
+            admission_seq: None,
         };
         let _ = (quote_author, event.reply_to_message_id.is_some());
         Some(event)

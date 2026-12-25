@@ -27,8 +27,8 @@ use super::truncation::{
     EmptyLadder, INCOMPLETE_NUDGE, content_policy_reply, runaway_stop_copy, terminal_notice,
 };
 use super::{
-    UsageMode, apply_extra_body, azure, model_endpoint, read_response, report_normalized_usage,
-    response_events,
+    UsageMode, apply_extra_body, azure, model_endpoint, read_response,
+    report_normalized_usage_with_tier, response_events,
 };
 use crate::key_cmd::CommandTokenSource;
 use crate::tls::TlsConfig;
@@ -70,7 +70,7 @@ pub struct Responses {
 impl Responses {
     pub(super) fn billing_route(&self) -> hermes_runtime::pricing::BillingRoute {
         hermes_runtime::pricing::BillingRoute {
-            provider: String::new(),
+            provider: self.provider.clone().unwrap_or_default(),
             model: self.model.clone(),
             base_url: self.endpoint.as_str().to_owned(),
         }
@@ -392,7 +392,11 @@ impl Responses {
                 None,
             )
         })?;
-        let usage = super::normalize_usage(response.usage.as_ref(), super::UsageMode::Responses);
+        let usage = super::normalize_usage_with_tier(
+            response.usage.as_ref(),
+            super::UsageMode::Responses,
+            response.service_tier.as_deref(),
+        );
         if !response
             .status
             .as_deref()
@@ -811,6 +815,7 @@ impl Responses {
             .map_err(Into::into);
         }
         let usage = response.usage.clone();
+        let served_tier = response.service_tier.clone();
         let mut text_parts = Vec::new();
         let mut calls = Vec::new();
         let mut reasoning = Vec::new();
@@ -884,7 +889,13 @@ impl Responses {
             if !readable.is_empty() {
                 output.push_reasoning(readable).await?;
             }
-            report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+            report_normalized_usage_with_tier(
+                output,
+                usage.as_ref(),
+                UsageMode::Responses,
+                served_tier.as_deref(),
+            )
+            .await?;
             return Ok(Attempt::Reply(reply, false));
         }
         if !calls.is_empty() {
@@ -912,7 +923,13 @@ impl Responses {
         if !readable.is_empty() {
             output.push_reasoning(readable).await?;
         }
-        report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+        report_normalized_usage_with_tier(
+            output,
+            usage.as_ref(),
+            UsageMode::Responses,
+            served_tier.as_deref(),
+        )
+        .await?;
         Ok(Attempt::Reply(reply, thinking_only))
     }
 
@@ -931,6 +948,7 @@ impl Responses {
         let mut pending_calls = BTreeMap::<usize, PendingCall>::new();
         let mut next_index = 0;
         let mut usage = None;
+        let mut served_tier: Option<String> = None;
         let mut active_summary_index: Option<u64> = None;
         let mut saw_reasoning_delta = false;
         while let Some(event) = events.next().await {
@@ -1067,6 +1085,13 @@ impl Responses {
                     }
                     terminal = true;
                     usage = frame.pointer("/response/usage").cloned();
+                    served_tier = frame
+                        .pointer("/response/service_tier")
+                        .and_then(Value::as_str)
+                        .or_else(|| frame.get("service_tier").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|tier| !tier.is_empty())
+                        .map(str::to_owned);
                     if let Some(items) = frame
                         .pointer("/response/output")
                         .and_then(Value::as_array)
@@ -1202,14 +1227,26 @@ impl Responses {
                 content: None,
                 reasoning,
             };
-            report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+            report_normalized_usage_with_tier(
+                output,
+                usage.as_ref(),
+                UsageMode::Responses,
+                served_tier.as_deref(),
+            )
+            .await?;
             return Ok(Attempt::Reply(reply, false));
         }
         let terminal_text_empty = terminal_text.trim().is_empty();
         if text.is_empty() && !terminal_text.is_empty() {
             output.push(terminal_text).await?;
         }
-        report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+        report_normalized_usage_with_tier(
+            output,
+            usage.as_ref(),
+            UsageMode::Responses,
+            served_tier.as_deref(),
+        )
+        .await?;
         let thinking_only = saw_reasoning && text.trim().is_empty() && terminal_text_empty;
         Ok(Attempt::Reply(
             ModelReply::Text {
@@ -1875,6 +1912,8 @@ struct ApiResponse {
     incomplete_details: Option<Value>,
     error: Option<Value>,
     usage: Option<Value>,
+    #[serde(default)]
+    service_tier: Option<String>,
     #[serde(default)]
     output: Vec<OutputItem>,
     output_text: Option<String>,

@@ -1234,7 +1234,9 @@ impl Inner {
             media,
             reply_to_message_id: reply_to_id,
             reply_to_text: None,
+            reply_to_is_own_message: false,
             timestamp,
+            admission_seq: None,
         })
     }
 }

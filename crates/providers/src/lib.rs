@@ -21,6 +21,7 @@ pub mod fallback;
 mod fixture;
 pub mod key_cmd;
 pub mod live_catalog;
+pub mod live_pricing;
 pub mod model;
 pub mod model_normalize;
 pub mod models_dev;

@@ -21,7 +21,7 @@ use crate::remote::modal::{self, ModalConfig};
 use crate::remote::ssh::{SshBackend, SshConfig, coerce_ssh_remote_cwd};
 use crate::remote::vercel::{self, VercelConfig};
 use crate::remote::{SandboxRunner, SnapshotStyle, UnavailableRunner, snapshots::SnapshotStore};
-use crate::requirements::{self, HostProbe};
+use crate::requirements::{self, HostProbe, RequirementReport};
 
 /// Backends upstream's `_ENV_BUILDERS` knows, in its order.
 pub const BACKEND_NAMES: [&str; 6] = [
@@ -254,6 +254,22 @@ pub fn check_requirements_configured(name: &str, config: &TerminalConfig) -> Res
     check_requirements_with(name, config, &HostProbe)
 }
 
+/// Requirement status plus selection details for doctor / `hermes tools terminal`.
+pub fn check_requirement_report_with(
+    name: &str,
+    config: &TerminalConfig,
+    probe: &dyn requirements::RequirementProbe,
+) -> RequirementReport {
+    requirements::check_requirement_report_with(name, config, probe)
+}
+
+pub fn check_requirement_report_configured(
+    name: &str,
+    config: &TerminalConfig,
+) -> RequirementReport {
+    check_requirement_report_with(name, config, &HostProbe)
+}
+
 /// Build the backend selected by `terminal.backend` from a parsed config. Cloud backends accept an
 /// injected [`SandboxRunner`] (real SDK adapter or test fake); without one their requirement
 /// check fails with an actionable error instead of silently falling back to local.
@@ -338,7 +354,6 @@ pub fn build_configured_backend(
                 disk_mb: config.container_disk,
                 persistent_filesystem: config.container_persistent,
                 task_id: task_id.to_owned(),
-                snapshot_store: Some(profile.join("vercel_sandbox_snapshots.json")),
                 ..DaytonaConfig::default()
             };
             Ok(Arc::new(daytona::backend(config, runner)))
@@ -423,6 +438,22 @@ mod tests {
         );
     }
 
+    struct SshBinariesProbe;
+
+    impl requirements::RequirementProbe for SshBinariesProbe {
+        fn env(&self, _name: &str) -> Option<String> {
+            None
+        }
+
+        fn find_binary(&self, name: &str) -> Option<PathBuf> {
+            matches!(name, "ssh" | "scp").then(|| PathBuf::from(name))
+        }
+
+        fn probe_binary(&self, _binary: &Path, _arg: &str) -> bool {
+            false
+        }
+    }
+
     #[test]
     fn requirement_errors_are_actionable() {
         let error = check_requirements("ssh").unwrap_err();
@@ -436,7 +467,7 @@ mod tests {
             ssh_user: "dev".into(),
             ..TerminalConfig::default()
         };
-        let probe = requirements::HostProbe;
+        let probe = SshBinariesProbe;
         assert_eq!(check_requirements_with("ssh", &config, &probe), Ok(()));
     }
 }

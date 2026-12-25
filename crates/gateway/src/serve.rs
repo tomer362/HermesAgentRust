@@ -209,7 +209,8 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
     let kanban_settings = settings.kanban.clone();
     let pairing =
         PairingStore::open(&profile_root, profile_name).context("open the pairing store")?;
-    let routes = RouteIndex::open(&profile_root).context("open the gateway session routes")?;
+    let mut routes = RouteIndex::open(&profile_root).context("open the gateway session routes")?;
+    routes.set_write_sessions_json(settings.write_sessions_json);
     let messenger = Arc::new(crate::messaging::GatewayMessenger::default());
     let runner = Arc::new(
         api_server::AgentTurnRunner::new(profile_root.clone())

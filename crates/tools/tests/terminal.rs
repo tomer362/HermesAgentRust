@@ -492,3 +492,112 @@ async fn background_completion_writes_a_receipt_retrievable_by_a_fresh_terminal(
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn local_shell_init_files_are_sourced_into_the_session_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let init = dir.path().join("init.sh");
+    std::fs::write(
+        &init,
+        "export HERMES_INIT_PROBE=from-init\nexport PATH=\"/opt/hermes-init-probe/bin:$PATH\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        format!(
+            "terminal:\n  auto_source_bashrc: false\n  shell_init_files:\n    - '{}'\n",
+            init.display()
+        ),
+    )
+    .unwrap();
+    let terminal = terminal(&workspace, &profile);
+    let session = SessionId::try_from("sess-init".to_owned()).unwrap();
+    let result = run(
+        &terminal,
+        &session,
+        "i1",
+        json!({"command": "printf '%s|%s' \"$HERMES_INIT_PROBE\" \"$PATH\""}),
+    )
+    .await;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    let output = result["output"].as_str().unwrap();
+    assert!(output.starts_with("from-init|"), "{output}");
+    assert!(output.contains("/opt/hermes-init-probe/bin"), "{output}");
+}
+
+#[tokio::test]
+async fn pipeline_status_is_surfaced_only_for_multi_segment_pipelines() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let terminal = terminal(&workspace, &profile);
+    let session = SessionId::try_from("sess-pipeline".to_owned()).unwrap();
+    let piped = run(
+        &terminal,
+        &session,
+        "p1",
+        json!({"command": "false | true"}),
+    )
+    .await;
+    assert_eq!(piped["exit_code"], 0, "{piped}");
+    assert_eq!(piped["pipeline_status"], json!([1, 0]), "{piped}");
+    let single = run(&terminal, &session, "p2", json!({"command": "false"})).await;
+    assert_eq!(single["exit_code"], 1, "{single}");
+    assert!(single.get("pipeline_status").is_none(), "{single}");
+}
+
+#[tokio::test]
+async fn sandbox_backend_spills_redacted_overflow_output() {
+    struct BigRunner;
+    #[async_trait::async_trait]
+    impl hermes_exec::SandboxRunner for BigRunner {
+        async fn execute(
+            &self,
+            _request: &hermes_exec::RemoteRequest,
+        ) -> std::io::Result<hermes_exec::RemoteOutput> {
+            let mut output = String::from("Authorization: Bearer abcdef0123456789abcdef\n");
+            output.push_str(&"x".repeat(260_000));
+            Ok(hermes_exec::RemoteOutput {
+                output,
+                exit_code: 0,
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "terminal:\n  backend: modal\n  modal_mode: direct\n",
+    )
+    .unwrap();
+    let mut terminal = terminal(&workspace, &profile);
+    terminal.use_backend_runner("modal", Arc::new(BigRunner));
+    let session = SessionId::try_from("sess-sandbox-spill".to_owned()).unwrap();
+    let result = run(&terminal, &session, "sp1", json!({"command": "echo big"})).await;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("OUTPUT TRUNCATED"),
+        "{result}"
+    );
+    let path = PathBuf::from(result["full_output_path"].as_str().expect("spill path"));
+    assert!(path.exists(), "{}", path.display());
+    assert!(path.starts_with(profile.join("cache").join("terminal-output")));
+    let spilled = std::fs::read_to_string(&path).unwrap();
+    assert!(spilled.contains("xxxx"));
+    assert!(
+        !spilled.contains("abcdef0123456789abcdef"),
+        "sandbox spill leaked credential"
+    );
+}

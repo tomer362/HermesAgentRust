@@ -78,6 +78,15 @@ fn ack_silences_repeats_of_the_same_signature_and_a_new_error_mints_a_new_incide
     assert!(!run(&state, &failing).status.success());
     // Stored where upstream keeps it: cron/executions.db.
     assert!(profile.join("cron/executions.db").is_file());
+    let log = std::fs::read_to_string(profile.join("logs").join("agent.log")).unwrap();
+    assert!(
+        log.contains("INFO cron.scheduler: Running job 'flaky' (ID: jobabcdef12)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("ERROR cron.scheduler: Job 'jobabcdef12':"),
+        "{log}"
+    );
     let listed = stdout(&cli(&state, &["cron", "incidents"]));
     assert!(listed.contains("detected"), "{listed}");
     assert!(listed.contains("1 incident(s)"), "{listed}");

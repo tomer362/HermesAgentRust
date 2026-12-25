@@ -569,3 +569,127 @@ adapters, fail-closed authorization, approval/clarify gating and tests.
   caption; Signal fake-clock scheduler and 32-attachment batches; Mattermost 5-file batches;
   Teams Adaptive Card approval/clarify invoke authorization/expiry/default deny; webhook skills
   injection and home-channel fallback.
+
+---
+
+# Gateway router and messaging depth extension (bounded)
+
+This slice closes the remaining router-side gaps against upstream `gateway/run_inbound.py`,
+`gateway/run_busy.py`, `gateway/bot_loop_guard.py`, `gateway/run_inbound_unauthorized.py`,
+`gateway/inbound_reply_context.py`, `gateway/session.py`/`session_persistence.py` and
+`crates/sqlite` while preserving existing gateway authz/session ownership/transport behavior.
+
+## Implemented
+
+### Slash commands (`crates/gateway/src/router.rs`)
+- Added `/status` (session id/key, model/provider including session override, running/queued state,
+  approval mode and pending count), `/model` (show, `/model <name> [--provider <slug>]`,
+  `/model reset`; non-secret override persisted in the route index and applied by
+  `AgentTurnRunner` through `TurnRoute`), `/approvals [manual|smart|off]` (persistent profile
+  approval mode via `profile_config::set_approval_mode`), `/help`, `/whoami` and `/version` beside
+  the existing `/new`, `/reset`, `/stop`, `/queue`, `/steer`, `/approve`, `/deny` and `/rollback`.
+- `/model` overrides survive router restarts via `RouteEntry.model_override`; `/new`/`/reset` and
+  auto-resets clear the override. The API-only run path keeps its own `TurnRoute` unchanged.
+
+### Reply/media context (`crates/gateway/src/inbound_context.rs`)
+- Inbound turn text prepends upstream-style reply pointers (`[Replying to...: "..."]`), including
+  the cron-delivery reference-only framing, own-message wording and `<TOOLCALL>` markup redaction.
+- Attachment context notes cover documents/text documents/binary extraction guidance, images,
+  audio, voice and video, using sanitized display names and cached paths; media-only messages now
+  produce a non-empty turn instead of being dropped. Telegram/Discord mark replies to the bot's own
+  message (`reply_to_is_own_message`); WhatsApp Cloud inlined document text keeps its inlined note.
+
+### Idle/daily reset policy (`crates/gateway/src/settings.rs`, `routes.rs`)
+- Parses top-level or `gateway.session_reset` (`mode: none|idle|daily|both`, `idle_minutes`,
+  `at_hour`, `notify`, `notify_exclude_platforms`), default `none`.
+- On an idle user turn the router evaluates the route's persisted activity timestamp, rotates the
+  session with `was_auto_reset`/`auto_reset_reason`/`prev_session_id`/`reset_had_activity`
+  bookkeeping, prepends the upstream system note to the new turn when the policy / platform allows
+  it, and posts the auto-reset notice (policy `notify` + `reset_had_activity` + platform not in
+  `notify_exclude_platforms`).
+- Note: pinned upstream `403e2102` retired core timer resets (it warns that `session_reset` is
+  ignored and points at the `hermes-session-reset-policy` plugin). This port keeps the legacy
+  policy as an explicit opt-in bounded feature; default behavior matches upstream (`none`).
+
+### `sessions.json` route store/migration (`crates/gateway/src/routes.rs`)
+- Primary atomic route index remains `<profile>/sessions/gateway_routes.json` (with durable pending
+  events), now mirrored to upstream-compatible `<profile>/sessions/sessions.json`
+  (`_README` sentinel + `session_key`/`origin`/`model_override` entries; `gateway.write_sessions_json`
+  honours disabling the mirror).
+- On open, missing keys are imported from an existing upstream `sessions.json` (including
+  `origin` fields, lowercase `chat_type`, auto-reset bookkeeping and sanitized `model_override`);
+  secrets (`api_key`/`api_mode`) are never written to either file. Session deletion scrubs both
+  indexes.
+
+### Durable admission FIFO (`crates/sqlite/src/gateway_admission.rs`, router)
+- New SQLite `gateway_admissions` table in `sessions.sqlite3`: global `seq` FIFO ordering,
+  `queued`/`running`/`done`/`cancelled` states with outcomes, `ADMISSION_QUEUE_MAX = 32` queued cap
+  per session, exact active `message_id` replay and conflicting-payload refusal, bounded terminal
+  history, running->queued recovery and per-session cancellation.
+- Router records every admitted event before queuing/running it, rejects overflow with
+  `QUEUE_FULL_REPLY` and id conflicts with `ALREADY_ADMITTED_REPLY`, marks started/steered/settled
+  rows, cancels rows on `/stop`/`/new` and replays boot resumption in global FIFO order (legacy
+  route-file pending events remain the fallback). `/steer` continues to inject into the running
+  turn through `SteerQueue`; unsurrendered steer guidance is requeued.
+
+### Bot loop guard and `*_ALLOW_BOTS` (`crates/gateway/src/bot_loop_guard.rs`, `authz.rs`)
+- Ports `GatewaySettings.bot_loop_guard` (`enabled`, `max_events`, `window_seconds`,
+  `cooldown_seconds`, `max_hops`, `bot_replies_expect_reply`) with a deterministic-clock
+  `BotLoopGuard`: sliding-window budget + cooldown, chain rules (human resets, hop cap, repeated
+  asks, reply-to-reply unless `bot_replies_expect_reply`), billing/auth hold/release/settle, and
+  `configured_bot_user` (`platforms.<name>.extra.bot_users` list/CSV).
+- Router marks configured `bot_users` as bots before authz and applies the guard after authz; bot
+  replies call `note_reply`; turn errors classify into billing/auth holds.
+- Telegram declares `TELEGRAM_ALLOW_BOTS` (`allow_bots_env`), and authz admits bots through
+  `{PLATFORM}_ALLOW_BOTS`/YAML `allow_bots` or chat-scoped group allowlists before the bot denial
+  (matching upstream `_chat_scoped_grant`; existing human allowlist/suppression behavior preserved).
+
+### Home-channel owner notices (`crates/gateway/src/unauthorized.rs`, router)
+- Ignored unauthorized DMs log the upstream owner hint (sanitized sender name, allowlist env and
+  profile paths) and post `⚠️ <hint>` once per `(platform, user_id)` per process to that platform's
+  configured `home_channel` (with thread metadata), skipping when no home exists or the stranger's
+  chat is the home chat. No pairing state is created for ignored senders.
+
+### Existing approval/clarify live binding
+- The existing live Telegram/Discord/Slack approval-card and clarify-button waiters
+  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`) remain wired; router changes preserve their
+  resolution/cancel/retire paths and tests. Slash-command confirmation callbacks remain local
+  decisions (no Rust slash command currently uses the upstream destructive `/reload mcp` confirm
+  flow).
+
+## Tests
+- `crates/gateway/src/bot_loop_guard.rs`: settings/configured bots, budget tripping/cooldown/expiry,
+  chain hops/duplicates/reply rule, billing/auth hold/reset and release.
+- `crates/gateway/src/inbound_context.rs`: reply pointers, cron framing, markup redaction, document/
+  media notes, attachment ordering and media-only turns.
+- `crates/gateway/src/settings.rs` + `routes.rs`: policy parsing/evaluation, mirror read/write and
+  legacy migration (secret stripping), model override persistence/sanitization, auto-reset fields.
+- `crates/gateway/src/unauthorized.rs`: hostile-name neutralization and bounded first-seen LRU.
+- `crates/gateway/src/router/tests.rs`: `/status`/`/model`/`/approvals`/`/help`/`/whoami`/`/version`,
+  model override reaching `TurnRequest`, reply/media context in turn text, idle-policy rotation +
+  notice + system note, bot budget/human bypass, owner home-channel notice once, durable admission
+  duplicate/conflict/queue-full and existing session/steer/clarify/approval/restart tests.
+- `crates/sqlite/src/gateway_admission.rs`: FIFO ordering, running recovery, active id replay/
+  conflict/settle, queue cap/cancel and terminal retention bounds.
+- `crates/gateway/src/authz.rs`: `TELEGRAM_ALLOW_BOTS` env/YAML admission and group-chat grant.
+
+## Remaining gaps
+- `/sethome` config persistence (writing nested `platforms.<name>.home_channel` while preserving
+  comments) is not ported; home channels come from config/env parsing.
+- `/model` supports model/provider session overrides only (no interactive model picker,
+  `--global` config write-through, `--once`/reasoning flags, or provider validation); upgrade of a
+  legacy route whose provider/model route is not configured errors on the next turn.
+- Slack inbound replies do not resolve quoted reply text (thread root ids only), so Slack turns rely
+  on thread metadata/context rather than a `[Replying to...]` pointer; Telegram/Discord/WhatsApp
+  document inlining own-message detection are bounded to adapter payload flags.
+- Bot loop guard settings are snapshotted at router construction (no live config hot-reload), and
+  error classification for billing/auth holds is a bounded message heuristic rather than the full
+  upstream error classifier. Bot pairing/grant refusal wording is unchanged.
+- Auto-reset policy is applied on idle non-command user turns only (not slash commands/internal
+  notifications), and does not check active background processes or platform/chat-type policy
+  overrides; continuation notes beyond the inline system note are not ported. Upstream removed
+  timer resets entirely (see above).
+- Durable admissions store raw event JSON and support active-id replay/caps/recovery but not
+  upstream's full admission authority (generations/epoch fencing, authoritative result settlement,
+  `unknown` discard/retry flows, native media capture leases, queue rewrite/fold/supersede and
+  hosted-room/client-specific admission fields).

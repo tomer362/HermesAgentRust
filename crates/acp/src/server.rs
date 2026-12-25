@@ -2421,22 +2421,7 @@ impl AcpServer {
                 TurnEvent::Reasoning { .. } => {}
                 TurnEvent::Usage { counts } => {
                     usage_event = Some(match usage_event {
-                        Some(total) => TokenUsage {
-                            input_tokens: total.input_tokens.saturating_add(counts.input_tokens),
-                            output_tokens: total.output_tokens.saturating_add(counts.output_tokens),
-                            cache_read_tokens: total
-                                .cache_read_tokens
-                                .saturating_add(counts.cache_read_tokens),
-                            cache_write_tokens: total
-                                .cache_write_tokens
-                                .saturating_add(counts.cache_write_tokens),
-                            reasoning_tokens: total
-                                .reasoning_tokens
-                                .saturating_add(counts.reasoning_tokens),
-                            cache_write_1h_tokens: total
-                                .cache_write_1h_tokens
-                                .saturating_add(counts.cache_write_1h_tokens),
-                        },
+                        Some(total) => total.merge(counts),
                         None => counts,
                     });
                 }
@@ -3136,20 +3121,7 @@ fn token_usage_nonzero(usage: TokenUsage) -> bool {
 }
 
 fn accumulate_usage(total: TokenUsage, add: TokenUsage) -> TokenUsage {
-    TokenUsage {
-        input_tokens: total.input_tokens.saturating_add(add.input_tokens),
-        output_tokens: total.output_tokens.saturating_add(add.output_tokens),
-        cache_read_tokens: total
-            .cache_read_tokens
-            .saturating_add(add.cache_read_tokens),
-        cache_write_tokens: total
-            .cache_write_tokens
-            .saturating_add(add.cache_write_tokens),
-        reasoning_tokens: total.reasoning_tokens.saturating_add(add.reasoning_tokens),
-        cache_write_1h_tokens: total
-            .cache_write_1h_tokens
-            .saturating_add(add.cache_write_1h_tokens),
-    }
+    total.merge(add)
 }
 
 fn usage_json(usage: TokenUsage) -> Option<Value> {

@@ -3,9 +3,8 @@
 //! Mirrors the split of upstream `terminal_backends/`: [`backend`] is `backends.py` plus the
 //! `environment.py` contract (spawn, run with a timeout, background start and signal, stdin,
 //! env passthrough, cwd mapping, teardown), [`local`] is `local.py`, [`registry`] is
-//! `process_registry*.py`, and [`capture`] holds output capture shared by every backend.
-//! The `local` and `docker` backends are implemented; the other upstream names resolve to an
-//! explicit "not ported" error rather than falling back to local.
+//! `process_registry*.py`, [`remote`] holds the SSH and injectable cloud sandbox backends, and
+//! [`capture`] / [`shell_state`] hold shared output capture and persistent shell state.
 
 pub mod backend;
 pub mod capture;
@@ -21,7 +20,8 @@ pub mod shell_state;
 
 pub use backend::{
     BACKEND_NAMES, BackendRegistry, CommandSpec, ExecBackend, ExecError, PtyControl, RawOutcome,
-    Signal, Spawned, build_configured_backend, check_requirements, check_requirements_configured,
+    Signal, Spawned, build_configured_backend, check_requirement_report_configured,
+    check_requirement_report_with, check_requirements, check_requirements_configured,
     check_requirements_with, resolve, resolve_docker, sandbox_backend,
 };
 pub use capture::{Collector, SPILL_CAP_CHARS, SPILL_MAX_AGE_SECONDS, prune_spills, strip_ansi};
@@ -51,13 +51,28 @@ pub use registry::{
     PROMOTE_AFTER_WAIT_POLL, Process, ProcessProbe, RESULT_RETENTION_SECONDS, Redactor, Registry,
     SpawnOptions, SystemClock, WaitPolicy, WatcherRoute,
 };
-pub use remote::daytona::{DaytonaConfig, DaytonaConfig as DaytonaBackendConfig};
+pub use remote::daytona::{
+    DaytonaConfig, DaytonaConfig as DaytonaBackendConfig, disk_limit_mb, resolve_remote_home_cwd,
+    sandbox_name as daytona_sandbox_name, shaped_resources as daytona_shaped_resources,
+};
 pub use remote::modal::ModalConfig;
 pub use remote::snapshots::SnapshotStore;
-pub use remote::ssh::{SshBackend, SshConfig, coerce_ssh_remote_cwd, ssh_command_args};
-pub use remote::vercel::{VercelConfig, create_kwargs as vercel_create_kwargs};
-pub use remote::{RemoteOutput, RemoteRequest, SandboxBackend, SandboxRunner, UnavailableRunner};
-pub use requirements::{
-    HostProbe, ModalBackendState, RequirementProbe, coerce_modal_mode, resolve_modal_backend_state,
+pub use remote::ssh::{
+    ControlSocketDir, SshBackend, SshConfig, coerce_ssh_remote_cwd, control_socket_path,
+    open_control_dir, resolve_control_dir_with, ssh_close_master_args, ssh_command_args,
 };
-pub use shell_state::{ParsedOutput, ShellState, shell_quote};
+pub use remote::vercel::{
+    ErrorFacts, VercelConfig, create_kwargs as vercel_create_kwargs, is_transient_error,
+    retry_transient as vercel_retry_transient,
+};
+pub use remote::{
+    RemoteOutput, RemoteRequest, SandboxBackend, SandboxPrepare, SandboxRunner, UnavailableRunner,
+};
+pub use requirements::{
+    HostProbe, ModalBackendState, RequirementProbe, RequirementReport, coerce_modal_mode,
+    resolve_modal_backend_state,
+};
+pub use shell_state::{
+    ParsedOutput, ShellState, prepend_shell_init, resolve_shell_init_files,
+    resolve_terminal_temp_dir, shell_quote,
+};
