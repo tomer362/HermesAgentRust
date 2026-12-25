@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
@@ -538,6 +538,141 @@ pub fn provenance(profile: &Path, name: &str) -> &'static str {
     }
 }
 
+// ── Lifecycle observer seam (`on_skill_lifecycle`) ──────────────────────────────────────────
+
+/// Facts emitted after an authoritative skill-usage state change (observer-only, like
+/// upstream `tools/skill_usage.py::_emit_skill_lifecycle`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkillLifecycleEvent {
+    pub action: String,
+    pub skill_name: String,
+    pub provenance: String,
+    pub task_id: String,
+    pub session_id: String,
+    pub use_count: Option<i64>,
+    pub reused: Option<bool>,
+    pub reuse_after_patch: Option<bool>,
+}
+
+impl SkillLifecycleEvent {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "action": self.action,
+            "skill_name": self.skill_name,
+            "provenance": self.provenance,
+            "task_id": self.task_id,
+            "session_id": self.session_id,
+            "use_count": self.use_count,
+            "reused": self.reused,
+            "reuse_after_patch": self.reuse_after_patch,
+        })
+    }
+}
+
+pub type LifecycleObserver = Arc<dyn Fn(&SkillLifecycleEvent) + Send + Sync>;
+
+struct ObserverRegistry {
+    next_id: u64,
+    observers: Vec<(u64, LifecycleObserver)>,
+}
+
+fn observer_registry() -> &'static Mutex<ObserverRegistry> {
+    static REGISTRY: OnceLock<Mutex<ObserverRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        Mutex::new(ObserverRegistry {
+            next_id: 1,
+            observers: Vec::new(),
+        })
+    })
+}
+
+/// RAII subscription to lifecycle events; dropping it unsubscribes.
+#[must_use = "dropping the subscription unsubscribes the observer"]
+pub struct LifecycleSubscription {
+    id: u64,
+}
+
+impl Drop for LifecycleSubscription {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = observer_registry().lock() {
+            registry.observers.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+pub fn subscribe_lifecycle(observer: LifecycleObserver) -> LifecycleSubscription {
+    let mut registry = observer_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let id = registry.next_id;
+    registry.next_id += 1;
+    registry.observers.push((id, observer));
+    LifecycleSubscription { id }
+}
+
+pub fn telemetry_provenance(
+    profile: &Path,
+    name: &str,
+    record: Option<&Map<String, Value>>,
+) -> &'static str {
+    if is_hub_installed(profile, name) || is_bundled(profile, name) || name.contains(':') {
+        return "installed";
+    }
+    if let Some(created_by) = record
+        .and_then(|record| record.get("created_by"))
+        .and_then(Value::as_str)
+    {
+        match created_by {
+            "installed" => return "installed",
+            "agent" => return "agent_created",
+            _ => {}
+        }
+    }
+    if find_external_skill_dir(profile, name).is_some() {
+        return "external";
+    }
+    if find_local_skill_dir(profile, name).is_some() || record.is_some() {
+        return "local";
+    }
+    "unknown"
+}
+
+pub fn emit_skill_lifecycle(
+    profile: &Path,
+    name: &str,
+    action: &str,
+    record: Option<&Map<String, Value>>,
+    task_id: Option<&str>,
+    session_id: Option<&str>,
+) {
+    let event = SkillLifecycleEvent {
+        action: action.to_owned(),
+        skill_name: name.to_owned(),
+        provenance: telemetry_provenance(profile, name, record).to_owned(),
+        task_id: task_id.unwrap_or("").to_owned(),
+        session_id: session_id.unwrap_or("").to_owned(),
+        use_count: record
+            .and_then(|record| record.get("use_count"))
+            .and_then(Value::as_i64),
+        reused: record
+            .and_then(|record| record.get("reused"))
+            .and_then(Value::as_bool),
+        reuse_after_patch: record
+            .and_then(|record| record.get("reuse_after_patch"))
+            .and_then(Value::as_bool),
+    };
+    let observers: Vec<LifecycleObserver> = observer_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .observers
+        .iter()
+        .map(|(_, observer)| Arc::clone(observer))
+        .collect();
+    for observer in observers {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(&event)));
+    }
+}
+
 // ── Counters and provenance writes ──────────────────────────────────────────────────────────
 
 fn bump(record: &mut Map<String, Value>, count_key: &str, ts_key: &str) {
@@ -553,11 +688,29 @@ pub fn bump_view(profile: &Path, name: &str) {
 }
 
 pub fn bump_use(profile: &Path, name: &str) {
-    mutate_record(profile, name, |record| {
+    bump_use_with_context(profile, name, None, None);
+}
+
+/// `bump_use` with correlation ids; emits `loaded` lifecycle facts after the write commits.
+pub fn bump_use_with_context(
+    profile: &Path,
+    name: &str,
+    task_id: Option<&str>,
+    session_id: Option<&str>,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let facts = update_usage(profile, |data| {
+        let entry = data
+            .entry(name.to_owned())
+            .or_insert_with(|| Value::Object(empty_record()));
+        let mut record = backfilled(Some(entry));
         let uses = non_negative_int(record.get("use_count"));
         let generation = non_negative_int(record.get("patch_generation"));
         let last_reused =
             non_negative_int(record.get("last_reused_patch_generation")).min(generation);
+        let reused = uses > 0;
         let reuse_after_patch = uses > 0 && generation > last_reused;
         record.insert("use_count".into(), json!(uses + 1));
         record.insert("last_used_at".into(), Value::String(now_iso()));
@@ -570,36 +723,127 @@ pub fn bump_use(profile: &Path, name: &str) {
                 last_reused
             }),
         );
+        let mut facts = Map::new();
+        facts.insert(
+            "created_by".into(),
+            record.get("created_by").cloned().unwrap_or(Value::Null),
+        );
+        facts.insert("use_count".into(), json!(uses + 1));
+        facts.insert("reused".into(), json!(reused));
+        facts.insert("reuse_after_patch".into(), json!(reuse_after_patch));
+        *entry = Value::Object(record);
+        (Some(facts), true)
     });
+    if let Some(Some(facts)) = facts {
+        emit_skill_lifecycle(profile, name, "loaded", Some(&facts), task_id, session_id);
+    }
 }
 
 pub fn bump_patch(profile: &Path, name: &str) {
-    mutate_record(profile, name, |record| {
-        bump(record, "patch_count", "last_patched_at");
-        let generation = non_negative_int(record.get("patch_generation")) + 1;
-        record.insert("patch_generation".into(), json!(generation));
-    });
+    bump_patch_with_action(profile, name, "patch", None, None);
 }
 
-/// Record creation provenance: background review creations get `created_by: "agent"` (the
-/// curator-management opt-in); foreground creates get the learning-signal marker `"learn"`.
-pub fn record_created(profile: &Path, name: &str, agent_created: bool) {
-    mutate_record(profile, name, |record| {
+/// `bump_patch` with the skill_manage action name; emits `patched` for `patch` and `edited`
+/// for the other mutating actions.
+pub fn bump_patch_with_action(
+    profile: &Path,
+    name: &str,
+    action: &str,
+    task_id: Option<&str>,
+    session_id: Option<&str>,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let facts = update_usage(profile, |data| {
+        let entry = data
+            .entry(name.to_owned())
+            .or_insert_with(|| Value::Object(empty_record()));
+        let mut record = backfilled(Some(entry));
+        bump(&mut record, "patch_count", "last_patched_at");
+        let generation = non_negative_int(record.get("patch_generation")) + 1;
+        record.insert("patch_generation".into(), json!(generation));
+        let mut facts = Map::new();
+        facts.insert(
+            "created_by".into(),
+            record.get("created_by").cloned().unwrap_or(Value::Null),
+        );
+        *entry = Value::Object(record);
+        (Some(facts), true)
+    });
+    if let Some(Some(facts)) = facts {
+        emit_skill_lifecycle(
+            profile,
+            name,
+            if action == "patch" {
+                "patched"
+            } else {
+                "edited"
+            },
+            Some(&facts),
+            task_id,
+            session_id,
+        );
+    }
+}
+
+pub fn record_created_with_context(
+    profile: &Path,
+    name: &str,
+    agent_created: bool,
+    task_id: Option<&str>,
+    session_id: Option<&str>,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let facts = update_usage(profile, |data| {
+        let entry = data
+            .entry(name.to_owned())
+            .or_insert_with(|| Value::Object(empty_record()));
+        let mut record = backfilled(Some(entry));
         record.clear();
         record.extend(empty_record());
         record.insert(
             "created_by".into(),
             json!(if agent_created { "agent" } else { "learn" }),
         );
+        let mut facts = Map::new();
+        facts.insert("created_by".into(), record["created_by"].clone());
+        *entry = Value::Object(record);
+        (Some(facts), true)
     });
+    if let Some(Some(facts)) = facts {
+        emit_skill_lifecycle(profile, name, "created", Some(&facts), task_id, session_id);
+    }
+}
+
+/// Record creation provenance: background review creations get `created_by: "agent"` (the
+/// curator-management opt-in); foreground creates get the learning-signal marker `"learn"`.
+pub fn record_created(profile: &Path, name: &str, agent_created: bool) {
+    record_created_with_context(profile, name, agent_created, None, None);
 }
 
 pub fn record_installed(profile: &Path, name: &str) {
-    mutate_record(profile, name, |record| {
+    if name.is_empty() {
+        return;
+    }
+    let facts = update_usage(profile, |data| {
+        let entry = data
+            .entry(name.to_owned())
+            .or_insert_with(|| Value::Object(empty_record()));
+        let mut record = backfilled(Some(entry));
         record.insert("created_by".into(), json!("installed"));
         record.insert("state".into(), json!(STATE_ACTIVE));
         record.insert("archived_at".into(), Value::Null);
+        let mut facts = Map::new();
+        facts.insert("created_by".into(), record["created_by"].clone());
+        *entry = Value::Object(record);
+        (Some(facts), true)
     });
+    if let Some(Some(facts)) = facts {
+        emit_skill_lifecycle(profile, name, "installed", Some(&facts), None, None);
+    }
 }
 
 pub fn mark_agent_created(profile: &Path, name: &str) -> bool {
@@ -675,12 +919,20 @@ pub fn set_state(profile: &Path, name: &str, state: &str) -> bool {
     if !VALID_STATES.contains(&state) || !is_curation_eligible(profile, name) {
         return false;
     }
-    mutate_record(profile, name, |record| {
+    if name.is_empty() {
+        return false;
+    }
+    let facts = update_usage(profile, |data| {
+        let entry = data
+            .entry(name.to_owned())
+            .or_insert_with(|| Value::Object(empty_record()));
+        let mut record = backfilled(Some(entry));
         let previous = record
             .get("state")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if previous.as_deref() != Some(state) {
+        let changed = previous.as_deref() != Some(state);
+        if changed {
             record.insert("state".into(), json!(state));
             if state != STATE_STALE {
                 record.insert(
@@ -693,7 +945,94 @@ pub fn set_state(profile: &Path, name: &str, state: &str) -> bool {
                 );
             }
         }
+        let mut facts = Map::new();
+        facts.insert("changed".into(), json!(changed));
+        facts.insert(
+            "created_by".into(),
+            record.get("created_by").cloned().unwrap_or(Value::Null),
+        );
+        facts.insert(
+            "previous_state".into(),
+            previous.map_or(Value::Null, Value::String),
+        );
+        *entry = Value::Object(record);
+        (facts, changed)
+    });
+    let facts = facts.unwrap_or_else(|| {
+        let mut map = Map::new();
+        map.insert("changed".into(), json!(false));
+        map
+    });
+    if facts.get("changed").and_then(Value::as_bool) == Some(true) {
+        let restored = state == STATE_ACTIVE
+            && facts.get("previous_state").and_then(Value::as_str) == Some(STATE_ARCHIVED);
+        let action = if restored {
+            Some("restored")
+        } else {
+            match state {
+                STATE_ARCHIVED => Some("archived"),
+                STATE_STALE => Some("stale"),
+                _ => None,
+            }
+        };
+        if let Some(action) = action {
+            emit_skill_lifecycle(profile, name, action, Some(&facts), None, None);
+        }
+    }
+    facts.get("changed").and_then(Value::as_bool) == Some(true)
+}
+
+/// Seed a baseline record for a curation-eligible skill so its inactivity clock starts at first
+/// sight rather than epoch (`seed_record_if_missing`).
+pub fn seed_record_if_missing(profile: &Path, skill_name: &str) -> bool {
+    if skill_name.is_empty() || !is_curation_eligible(profile, skill_name) {
+        return false;
+    }
+    update_usage(profile, |data| {
+        if data.contains_key(skill_name) {
+            return (false, false);
+        }
+        let mut record = empty_record();
+        record.insert("first_seen_at".into(), Value::String(now_iso()));
+        data.insert(skill_name.to_owned(), Value::Object(record));
+        (true, true)
     })
+    .unwrap_or(false)
+}
+
+/// Re-anchor a never-used bundled skill's clock to now once (`reanchor_clock`).
+pub fn reanchor_clock(profile: &Path, skill_name: &str) -> bool {
+    if skill_name.is_empty() {
+        return false;
+    }
+    mutate_record_leaving_unchanged(profile, skill_name, |record| {
+        let now = now_iso();
+        record.insert("created_at".into(), Value::String(now.clone()));
+        record.insert("first_seen_at".into(), Value::String(now));
+        if record.get("state").and_then(Value::as_str) == Some(STATE_STALE) {
+            record.insert("state".into(), json!(STATE_ACTIVE));
+        }
+    })
+}
+
+/// Like `mutate_record` but keeps writes idempotent for fixture seeding helpers.
+fn mutate_record_leaving_unchanged<F>(profile: &Path, name: &str, mutate: F) -> bool
+where
+    F: FnOnce(&mut Map<String, Value>),
+{
+    if name.is_empty() {
+        return false;
+    }
+    update_usage(profile, |data| {
+        let entry = data
+            .entry(name.to_owned())
+            .or_insert_with(|| Value::Object(empty_record()));
+        let mut record = backfilled(Some(entry));
+        mutate(&mut record);
+        *entry = Value::Object(record);
+        ((), true)
+    })
+    .is_some()
 }
 
 pub fn forget(profile: &Path, name: &str) {
@@ -1088,6 +1427,15 @@ pub fn curated_report(profile: &Path) -> Vec<Map<String, Value>> {
 }
 
 pub fn usage_report(profile: &Path) -> Vec<Map<String, Value>> {
+    usage_report_with_plugin_skills(profile, &[])
+}
+
+/// Usage rows for every skill on disk plus plugin-provided skills (qualified names in
+/// `plugin_skills`, which live outside the skills directory and report provenance `plugin`).
+pub fn usage_report_with_plugin_skills(
+    profile: &Path,
+    plugin_skills: &[String],
+) -> Vec<Map<String, Value>> {
     let usage = load_usage(profile);
     let mut names: BTreeSet<String> = local_skill_names(profile).into_iter().collect();
     for root in external_dirs(profile) {
@@ -1095,14 +1443,33 @@ pub fn usage_report(profile: &Path) -> Vec<Map<String, Value>> {
             names.insert(name);
         }
     }
-    names
+    let mut rows: Vec<Map<String, Value>> = names
         .into_iter()
         .map(|name| {
             let mut row = report_row(profile, &name, usage.get(&name));
             row.insert("_persisted".into(), json!(usage.contains_key(&name)));
             row
         })
-        .collect()
+        .collect();
+    for name in plugin_skills {
+        if rows
+            .iter()
+            .any(|row| row.get("name").and_then(Value::as_str) == Some(name.as_str()))
+        {
+            continue;
+        }
+        let mut row = report_row(profile, name, usage.get(name));
+        row.insert("provenance".into(), json!("plugin"));
+        row.insert("_persisted".into(), json!(usage.contains_key(name)));
+        rows.push(row);
+    }
+    rows.sort_by_key(|row| {
+        row.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    });
+    rows
 }
 
 #[cfg(test)]
@@ -1255,5 +1622,101 @@ mod tests {
         assert_eq!(get_record(profile, "demo")["state"], "active");
         let (ok, _) = archive_skill(profile, "missing");
         assert!(!ok);
+    }
+
+    #[test]
+    fn lifecycle_events_cover_use_patch_create_state_and_plugin_usage() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let events: Arc<Mutex<Vec<SkillLifecycleEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let subscription = subscribe_lifecycle(Arc::new(move |event: &SkillLifecycleEvent| {
+            sink.lock().unwrap().push(event.clone());
+        }));
+        record_created_with_context(profile, "demo", true, Some("task-1"), Some("sess-1"));
+        bump_use_with_context(profile, "demo", Some("task-1"), Some("sess-1"));
+        bump_use_with_context(profile, "demo", Some("task-1"), Some("sess-1"));
+        bump_patch_with_action(profile, "demo", "patch", None, None);
+        bump_use_with_context(profile, "demo", None, None);
+        let _ = set_state(profile, "demo", STATE_STALE);
+        let _ = set_state(profile, "demo", STATE_STALE);
+        let _ = set_state(profile, "demo", STATE_ARCHIVED);
+        let _ = set_state(profile, "demo", STATE_ACTIVE);
+        record_installed(profile, "meshlike:model-3d");
+        drop(subscription);
+        // Delivery after unsubscribe is a no-op.
+        bump_view(profile, "demo");
+
+        let events = events.lock().unwrap().clone();
+        let actions: Vec<&str> = events.iter().map(|event| event.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            [
+                "created",
+                "loaded",
+                "loaded",
+                "patched",
+                "loaded",
+                "stale",
+                "archived",
+                "restored",
+                "installed"
+            ]
+        );
+        let loaded: Vec<&SkillLifecycleEvent> = events
+            .iter()
+            .filter(|event| event.action == "loaded")
+            .collect();
+        assert_eq!(
+            loaded.iter().map(|event| event.reused).collect::<Vec<_>>(),
+            [Some(false), Some(true), Some(true)]
+        );
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|event| event.reuse_after_patch)
+                .collect::<Vec<_>>(),
+            [Some(false), Some(false), Some(true)]
+        );
+        assert_eq!(loaded[0].task_id, "task-1");
+        assert_eq!(loaded[0].session_id, "sess-1");
+        assert_eq!(loaded[0].provenance, "agent_created");
+
+        // Plugin-provided skills appear in usage_report with provenance "plugin" and never in
+        // curated_report/unmanaged reporting.
+        let rows = usage_report_with_plugin_skills(profile, &["meshlike:model-3d".to_owned()]);
+        let plugin_row = rows
+            .iter()
+            .find(|row| row.get("name").and_then(Value::as_str) == Some("meshlike:model-3d"))
+            .unwrap();
+        assert_eq!(plugin_row["provenance"], "plugin");
+        assert_eq!(plugin_row["use_count"], 0);
+        assert!(
+            curated_report(profile)
+                .iter()
+                .all(|row| row.get("name").and_then(Value::as_str) != Some("meshlike:model-3d"))
+        );
+    }
+
+    #[test]
+    fn seed_and_reanchor_anchor_never_used_clocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        seed_skill(profile, "fresh");
+        assert!(seed_record_if_missing(profile, "fresh"));
+        assert!(!seed_record_if_missing(profile, "fresh"));
+        assert!(get_record(profile, "fresh")["first_seen_at"].is_string());
+        let mut seeded = Map::new();
+        seeded.insert(
+            "bundled-demo".to_owned(),
+            json!({"created_by": "installed", "state": STATE_STALE, "created_at": "2020-01-01T00:00:00+00:00"}),
+        );
+        save_usage(profile, &seeded);
+        assert!(reanchor_clock(profile, "bundled-demo"));
+        let record = get_record(profile, "bundled-demo");
+        assert_eq!(record["state"], STATE_ACTIVE);
+        assert_eq!(record["created_at"], record["first_seen_at"]);
+        assert_ne!(record["created_at"], "2020-01-01T00:00:00+00:00");
     }
 }

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -73,9 +74,26 @@ pub trait SkillSource {
 
     fn search(&self, query: &str, limit: usize) -> Vec<SkillMeta>;
 
+    /// Search narrowed to a provider label (e.g. `nvidia`); sources mixing providers override
+    /// this to filter before their top-N cut.
+    fn search_with_provider(
+        &self,
+        query: &str,
+        limit: usize,
+        provider_filter: &str,
+    ) -> Vec<SkillMeta> {
+        let _ = provider_filter;
+        self.search(query, limit)
+    }
+
     fn inspect(&self, identifier: &str) -> Option<SkillMeta>;
 
     fn fetch(&self, identifier: &str) -> Option<SkillBundle>;
+
+    /// Best-effort batch owner enrichment for adapters whose listing API omits it (ClawHub).
+    fn enrich_owners(&self, _skills: &mut [SkillMeta], _budget: Option<Duration>) -> usize {
+        0
+    }
 
     fn current_revision(&self, _identifier: &str) -> String {
         String::new()
@@ -85,6 +103,31 @@ pub trait SkillSource {
         let _ = identifier;
         "community".to_owned()
     }
+}
+
+/// Best available human-facing immutable-source provenance URL for a bundle
+/// (`tools/skills_hub_models.py::source_url_for_bundle`).
+pub fn source_url_for_bundle(bundle: &SkillBundle) -> String {
+    if let Some(explicit) = bundle.metadata_object().iter().find_map(|(key, value)| {
+        matches!(key.as_str(), "source_url" | "url")
+            .then(|| value.as_str())
+            .flatten()
+            .filter(|text| !text.is_empty())
+    }) {
+        return explicit.to_owned();
+    }
+    if bundle.source == "github" {
+        let parts: Vec<&str> = bundle.identifier.splitn(3, '/').collect();
+        if parts.len() >= 2 {
+            let suffix = if parts.len() == 3 {
+                format!("/tree/main/{}", parts[2])
+            } else {
+                String::new()
+            };
+            return format!("https://github.com/{}/{}{suffix}", parts[0], parts[1]);
+        }
+    }
+    bundle.identifier.clone()
 }
 
 pub fn matches_query(query_lower: &str, meta: &SkillMeta) -> bool {
@@ -457,6 +500,25 @@ pub struct GitHubTap {
     pub bucket: Option<String>,
 }
 
+pub fn github_provider_for(repo: &str) -> Option<&'static str> {
+    match repo.trim().to_ascii_lowercase().as_str() {
+        "openai/skills" => Some("OpenAI"),
+        "anthropics/skills" => Some("Anthropic"),
+        "huggingface/skills" => Some("HuggingFace"),
+        "nvidia/skills" => Some("NVIDIA"),
+        "voltagent/awesome-agent-skills" => Some("VoltAgent"),
+        "garrytan/gstack" => Some("gstack"),
+        "minimax-ai/cli" => Some("MiniMax"),
+        "wandb/skills" => Some("Weights & Biases"),
+        "qdrant/skills" => Some("Qdrant"),
+        "pinecone-io/skills" => Some("Pinecone"),
+        "makenotion/skills" => Some("Notion"),
+        "airtable/skills" => Some("Airtable"),
+        "shopify/shopify-ai-toolkit" => Some("Shopify"),
+        _ => None,
+    }
+}
+
 pub fn default_github_taps() -> Vec<GitHubTap> {
     let taps = [
         ("openai/skills", "skills/.curated/"),
@@ -595,7 +657,7 @@ impl GitHubSource {
         }
     }
 
-    fn find_skill_in_repo_tree(&self, repo: &str, skill_name: &str) -> Option<String> {
+    pub(crate) fn find_skill_in_repo_tree(&self, repo: &str, skill_name: &str) -> Option<String> {
         let (_, entries, _) = self.repo_tree(repo)?;
         let suffix = format!("/{skill_name}/SKILL.md");
         let mut skill_dirs = Vec::new();
@@ -632,7 +694,7 @@ impl GitHubSource {
         None
     }
 
-    fn find_repo_root_skill(&self, repo: &str) -> Option<String> {
+    pub(crate) fn find_repo_root_skill(&self, repo: &str) -> Option<String> {
         let (_, entries, _) = self.repo_tree(repo)?;
         let skill_mds: Vec<String> = entries
             .iter()
@@ -665,9 +727,27 @@ impl SkillSource for GitHubSource {
     }
 
     fn search(&self, query: &str, limit: usize) -> Vec<SkillMeta> {
+        self.search_with_provider(query, limit, "")
+    }
+
+    fn search_with_provider(
+        &self,
+        query: &str,
+        limit: usize,
+        provider_filter: &str,
+    ) -> Vec<SkillMeta> {
         let query = query.to_lowercase();
+        let want = provider_filter.trim().to_lowercase();
         let mut results = Vec::new();
         for tap in &self.taps {
+            if !want.is_empty()
+                && github_provider_for(&tap.repo)
+                    .map(str::to_lowercase)
+                    .as_deref()
+                    != Some(want.as_str())
+            {
+                continue;
+            }
             let prefix = tap.path.trim_matches('/');
             let contents_path = if prefix.is_empty() {
                 format!("repos/{}/contents/", tap.repo)
@@ -723,6 +803,10 @@ impl SkillSource for GitHubSource {
             .unwrap_or_else(|| repo.rsplit('/').next().unwrap_or("skill"));
         let name = frontmatter_string(&frontmatter, "name").unwrap_or_else(|| slug.to_owned());
         let description = frontmatter_string(&frontmatter, "description").unwrap_or_default();
+        let mut extra = Map::new();
+        if let Some(provider) = github_provider_for(&repo) {
+            extra.insert("provider".into(), json!(provider));
+        }
         Some(SkillMeta {
             name,
             description,
@@ -732,7 +816,7 @@ impl SkillSource for GitHubSource {
             repo: Some(repo),
             path: Some(path),
             tags: frontmatter_tags(&frontmatter),
-            extra: Map::new(),
+            extra,
         })
     }
 
@@ -942,6 +1026,188 @@ impl SkillsShSource {
             .find_skill_in_repo_tree(&repo, slug)
             .or_else(|| self.github.find_repo_root_skill(&repo))
     }
+
+    fn strip_html(value: &str) -> String {
+        static TAGS: OnceLock<Regex> = OnceLock::new();
+        let tags = TAGS.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+        tags.replace_all(value, "").into_owned()
+    }
+
+    fn extract_first_match(pattern: &Regex, text: &str) -> Option<String> {
+        let caps = pattern.captures(text)?;
+        let value = caps.iter().skip(1).flatten().map(|m| m.as_str()).next()?;
+        let cleaned = Self::strip_html(value).trim().to_owned();
+        (!cleaned.is_empty()).then_some(cleaned)
+    }
+
+    fn extract_repo_slug(repo_value: &str) -> Option<String> {
+        let stripped = repo_value
+            .trim()
+            .strip_prefix("https://github.com/")
+            .unwrap_or(repo_value.trim())
+            .trim_matches('/');
+        let parts: Vec<&str> = stripped.split('/').collect();
+        (parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty())
+            .then(|| format!("{}/{}", parts[0], parts[1]))
+    }
+
+    fn extract_weekly_installs(html: &str) -> Option<String> {
+        static WEEKLY: OnceLock<Regex> = OnceLock::new();
+        let pattern = WEEKLY.get_or_init(|| {
+            Regex::new(r#"Weekly Installs.*?children\\":\\"(?P<count>[0-9.,Kk]+)\\""#).unwrap()
+        });
+        pattern
+            .captures(html)
+            .and_then(|caps| caps.name("count"))
+            .map(|m| m.as_str().to_owned())
+    }
+
+    fn extract_security_audits(html: &str) -> Map<String, Value> {
+        static STATUS: OnceLock<Regex> = OnceLock::new();
+        let status = STATUS.get_or_init(|| Regex::new(r"(?i)(Pass|Warn|Fail)").unwrap());
+        let mut audits = Map::new();
+        for audit in ["agent-trust-hub", "socket", "snyk"] {
+            let needle = format!("/security/{audit}");
+            let Some(index) = html.find(&needle) else {
+                continue;
+            };
+            let slice = &html[index..html.len().min(index + 500)];
+            if let Some(caps) = status.captures(slice) {
+                let raw = caps[1].to_ascii_lowercase();
+                let title = match raw.as_str() {
+                    "pass" => "Pass",
+                    "warn" => "Warn",
+                    _ => "Fail",
+                };
+                audits.insert(audit.to_owned(), json!(title));
+            }
+        }
+        audits
+    }
+
+    fn parse_detail_page(&self, canonical: &str, html: &str) -> Option<Map<String, Value>> {
+        static INSTALL: OnceLock<Regex> = OnceLock::new();
+        static PAGE_H1: OnceLock<Regex> = OnceLock::new();
+        static PROSE_H1: OnceLock<Regex> = OnceLock::new();
+        static PROSE_P: OnceLock<Regex> = OnceLock::new();
+        let (repo_default, skill_default) = split_repo_id(canonical)?;
+        let install_re = INSTALL.get_or_init(|| {
+            Regex::new(r"(?i)npx\s+skills\s+add\s+(?P<repo>https?://github\.com/[^\s<]+|[^\s<]+)(?:\s+--skill\s+(?P<skill>[^\s<]+))?").unwrap()
+        });
+        let page_h1 =
+            PAGE_H1.get_or_init(|| Regex::new(r"(?is)<h1[^>]*>(?P<title>.*?)</h1>").unwrap());
+        let prose_h1 = PROSE_H1.get_or_init(|| {
+            Regex::new(r#"(?is)<div[^>]*class=["'][^"']*prose[^"']*["'][^>]*>.*?<h1[^>]*>(?P<title>.*?)</h1>"#).unwrap()
+        });
+        let prose_p = PROSE_P.get_or_init(|| {
+            Regex::new(r#"(?is)<div[^>]*class=["'][^"']*prose[^"']*["'][^>]*>.*?<p[^>]*>(?P<body>.*?)</p>"#).unwrap()
+        });
+        let mut repo = repo_default;
+        let mut install_skill = skill_default;
+        let mut install_command = None;
+        if let Some(caps) = install_re.captures(html) {
+            let matched = caps.get(0).map(|m| m.as_str().trim().to_owned());
+            if let Some(cmd) = matched {
+                install_command = Some(cmd);
+            }
+            if let Some(skill) = caps.name("skill").map(|m| m.as_str().trim().to_owned()) {
+                if !skill.is_empty() {
+                    install_skill = skill;
+                }
+            }
+            if let Some(found) = caps
+                .name("repo")
+                .and_then(|m| Self::extract_repo_slug(m.as_str()))
+            {
+                repo = found;
+            }
+        }
+        let mut detail = Map::new();
+        detail.insert("repo".into(), json!(repo));
+        detail.insert("install_skill".into(), json!(install_skill));
+        detail.insert(
+            "page_title".into(),
+            Self::extract_first_match(page_h1, html).map_or(Value::Null, Value::String),
+        );
+        detail.insert(
+            "body_title".into(),
+            Self::extract_first_match(prose_h1, html).map_or(Value::Null, Value::String),
+        );
+        detail.insert(
+            "body_summary".into(),
+            Self::extract_first_match(prose_p, html).map_or(Value::Null, Value::String),
+        );
+        detail.insert(
+            "weekly_installs".into(),
+            Self::extract_weekly_installs(html).map_or(Value::Null, Value::String),
+        );
+        detail.insert(
+            "install_command".into(),
+            install_command.map_or(Value::Null, Value::String),
+        );
+        detail.insert(
+            "detail_url".into(),
+            json!(format!("{}/{canonical}", self.base_url)),
+        );
+        detail.insert(
+            "repo_url".into(),
+            json!(format!("https://github.com/{repo}")),
+        );
+        let audits = Self::extract_security_audits(html);
+        if !audits.is_empty() {
+            detail.insert("security_audits".into(), Value::Object(audits));
+        }
+        Some(detail)
+    }
+
+    fn fetch_detail_page(&self, canonical: &str) -> Option<Map<String, Value>> {
+        let url = format!("{}/{canonical}", self.base_url);
+        let html = self.client.get_text(&url, &BTreeMap::new())?;
+        self.parse_detail_page(canonical, &html)
+    }
+
+    fn detail_to_metadata(
+        &self,
+        canonical: &str,
+        detail: Option<&Map<String, Value>>,
+    ) -> Map<String, Value> {
+        let mut metadata = Map::new();
+        metadata.insert(
+            "detail_url".into(),
+            json!(format!("{}/{canonical}", self.base_url)),
+        );
+        let parts: Vec<&str> = canonical.splitn(3, '/').collect();
+        if parts.len() >= 2 {
+            metadata.insert(
+                "repo_url".into(),
+                json!(format!("https://github.com/{}/{}", parts[0], parts[1])),
+            );
+        }
+        if let Some(detail) = detail {
+            for key in [
+                "weekly_installs",
+                "install_command",
+                "repo_url",
+                "detail_url",
+                "security_audits",
+            ] {
+                let Some(value) = detail.get(key) else {
+                    continue;
+                };
+                let truthy = match value {
+                    Value::Null => false,
+                    Value::String(text) => !text.is_empty(),
+                    Value::Array(items) => !items.is_empty(),
+                    Value::Object(map) => !map.is_empty(),
+                    _ => true,
+                };
+                if truthy {
+                    metadata.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+        metadata
+    }
 }
 
 impl SkillSource for SkillsShSource {
@@ -984,6 +1250,7 @@ impl SkillSource for SkillsShSource {
             // are wrapped with the `skills-sh/` prefix.
             return None;
         }
+        let detail = self.fetch_detail_page(&canonical);
         let mut resolved = None;
         for candidate in Self::candidate_identifiers(&canonical) {
             if let Some(meta) = self.github.inspect(&candidate) {
@@ -999,14 +1266,36 @@ impl SkillSource for SkillsShSource {
         meta.source = "skills.sh".into();
         meta.identifier = Self::wrap_identifier(&canonical);
         meta.trust_level = self.trust_level_for(&canonical);
-        meta.extra.insert(
-            "detail_url".into(),
-            json!(format!("{}/{canonical}", self.base_url)),
-        );
+        for (key, value) in self.detail_to_metadata(&canonical, detail.as_ref()) {
+            meta.extra.insert(key, value);
+        }
+        meta.extra
+            .entry("detail_url".to_owned())
+            .or_insert_with(|| json!(format!("{}/{canonical}", self.base_url)));
         meta.extra.insert(
             "repo_url".into(),
             json!(format!("https://github.com/{repo}")),
         );
+        if let Some(detail) = detail.as_ref() {
+            let body_summary = detail
+                .get("body_summary")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty());
+            let weekly = detail
+                .get("weekly_installs")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty());
+            if let Some(summary) = body_summary {
+                meta.description = summary.to_owned();
+            } else if !meta.description.is_empty()
+                && let Some(weekly) = weekly
+            {
+                meta.description = format!(
+                    "{} · {weekly} weekly installs on skills.sh",
+                    meta.description
+                );
+            }
+        }
         Some(meta)
     }
 
@@ -1015,6 +1304,7 @@ impl SkillSource for SkillsShSource {
         if canonical == identifier {
             return None;
         }
+        let detail = self.fetch_detail_page(&canonical);
         let slug = canonical.rsplit('/').next().unwrap_or("skill").to_owned();
         let mut bundle = None;
         for candidate in Self::candidate_identifiers(&canonical) {
@@ -1036,6 +1326,9 @@ impl SkillSource for SkillsShSource {
             bundle.name = slug;
         }
         let mut metadata = bundle.metadata_object();
+        for (key, value) in self.detail_to_metadata(&canonical, detail.as_ref()) {
+            metadata.insert(key, value);
+        }
         metadata.insert(
             "detail_url".into(),
             json!(format!("{}/{canonical}", self.base_url)),
@@ -1427,6 +1720,72 @@ impl ClawHubSource {
             .collect()
     }
 
+    /// Owner handle from the detail API (the listing API lacks it), or `None`.
+    ///
+    /// Bounded retry: 3 immediate attempts on transport/429/5xx (no sleeps, so deterministic and
+    /// test-friendly); other 4xx means the resource doesn't exist. The port intentionally avoids
+    /// `Retry-After` sleeps in this seam; callers wanting backoff can wrap this in their scheduler.
+    fn fetch_owner_handle(&self, slug: &str) -> Option<String> {
+        let url = format!("{}/skills/{}", self.base_url, encode_path(slug));
+        for _ in 0..3 {
+            match self.client.get(&url, &BTreeMap::new()) {
+                Some(response) if response.status == 200 => {
+                    let raw = response.json()?;
+                    let data = Self::coerce_skill_payload(raw)?;
+                    return Self::owner_from_payload(&data);
+                }
+                Some(response)
+                    if response.status == 429 || (500..600).contains(&response.status) =>
+                {
+                    continue;
+                }
+                Some(_) => return None,
+                None => continue,
+            }
+        }
+        None
+    }
+
+    /// Best-effort owner enrichment for listing rows missing `extra.owner`. Aborts after 50
+    /// consecutive failed lookups (systemic outage) and honors an optional wall-clock budget;
+    /// partial results are kept in place. Returns the number of rows enriched.
+    pub fn enrich_owners(&self, skills: &mut [SkillMeta], budget: Option<Duration>) -> usize {
+        let deadline = budget.map(|limit| Instant::now() + limit);
+        let mut enriched = 0usize;
+        let mut consecutive_failures = 0usize;
+        for meta in skills.iter_mut() {
+            if meta.source != "clawhub"
+                || meta
+                    .extra
+                    .get("owner")
+                    .and_then(Value::as_str)
+                    .is_some_and(|owner| !owner.is_empty())
+            {
+                continue;
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
+            let Some((slug, _)) = Self::parse_identifier(&meta.identifier) else {
+                continue;
+            };
+            match self.fetch_owner_handle(&slug) {
+                Some(handle) => {
+                    consecutive_failures = 0;
+                    meta.extra.insert("owner".into(), json!(handle));
+                    enriched += 1;
+                }
+                None => {
+                    consecutive_failures += 1;
+                    if consecutive_failures >= 50 {
+                        break;
+                    }
+                }
+            }
+        }
+        enriched
+    }
+
     fn load_catalog_index(&self, max_items: usize) -> Vec<SkillMeta> {
         let url = format!("{}/skills", self.base_url);
         let mut cursor: Option<String> = None;
@@ -1477,6 +1836,10 @@ impl ClawHubSource {
 impl SkillSource for ClawHubSource {
     fn source_id(&self) -> &str {
         "clawhub"
+    }
+
+    fn enrich_owners(&self, skills: &mut [SkillMeta], budget: Option<Duration>) -> usize {
+        ClawHubSource::enrich_owners(self, skills, budget)
     }
 
     fn search(&self, query: &str, limit: usize) -> Vec<SkillMeta> {

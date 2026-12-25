@@ -9,9 +9,11 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use chrono::{SecondsFormat, Utc};
 use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
 
@@ -105,6 +107,34 @@ impl Finding {
             self.match_text.clone(),
         )
     }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pattern_id": self.pattern_id,
+            "severity": self.severity,
+            "category": self.category,
+            "file": self.file,
+            "line": self.line,
+            "match_text": self.match_text,
+            "description": self.description,
+        })
+    }
+
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+        Some(Self {
+            pattern_id: text("pattern_id")?.to_owned(),
+            severity: text("severity")?.to_owned(),
+            category: text("category")?.to_owned(),
+            file: text("file")?.to_owned(),
+            line: value
+                .get("line")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as usize,
+            match_text: text("match_text").unwrap_or_default().to_owned(),
+            description: text("description").unwrap_or_default().to_owned(),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +145,11 @@ pub struct ScanResult {
     pub verdict: String,
     pub findings: Vec<Finding>,
     pub summary: String,
+    pub scanned_at: String,
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
 impl ScanResult {
@@ -136,8 +171,28 @@ impl ScanResult {
             verdict,
             findings,
             summary,
+            scanned_at: now_iso(),
         }
     }
+}
+
+/// Findings that look like possible embedded or exfiltrated credentials (the static counterpart
+/// of upstream's SkillEvaluator Tier 1 secrets class; advisory, never changes the verdict).
+pub fn is_secret_finding(finding: &Finding) -> bool {
+    finding.category == "credential_exposure"
+        || finding.pattern_id.contains("secret")
+        || finding.pattern_id.contains("exfil")
+        || finding.pattern_id.contains("leaked")
+        || finding.pattern_id.contains("_token")
+        || finding.pattern_id == "private_key"
+}
+
+pub fn secrets_findings<'a>(result: &'a ScanResult) -> Vec<&'a Finding> {
+    result
+        .findings
+        .iter()
+        .filter(|finding| is_secret_finding(finding))
+        .collect()
 }
 
 struct Rule {
@@ -1402,6 +1457,132 @@ pub fn content_hash(skill_path: &Path) -> String {
     format!("sha256:{}", &content_digest(skill_path)[..16])
 }
 
+fn short_hash(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    hex_encode(&digest[..8])
+}
+
+/// Scan plus attestation dict, cached under `cache_dir` keyed by the exact content digest +
+/// source identity and the current scanner version (`skills_guard.scan_skill_cached`). A cached
+/// hit reconstructs the result with `fresh: false`; a miss scans and writes the provenance.
+pub fn scan_skill_cached(
+    skill_path: &Path,
+    source: &str,
+    source_url: &str,
+    cache_dir: Option<&Path>,
+    trust_level: Option<&str>,
+) -> (ScanResult, serde_json::Value) {
+    let digest = content_digest(skill_path);
+    let bundle_hash = format!("sha256:{digest}");
+    let resolved_trust = trust_level
+        .map(str::to_owned)
+        .unwrap_or_else(|| resolve_trust_level(source).to_owned());
+    let source_identity = short_hash(&format!("{source}\0{source_url}"));
+    let cache_file = cache_dir.map(|root| root.join(format!("{digest}-{source_identity}.json")));
+    let expected = |key: &str| -> Option<serde_json::Value> {
+        match key {
+            "bundle_hash" => Some(serde_json::json!(bundle_hash)),
+            "scanner_version" => Some(serde_json::json!(SCANNER_VERSION)),
+            "source" => Some(serde_json::json!(source)),
+            "source_url" => Some(serde_json::json!(source_url)),
+            "trust_level" => Some(serde_json::json!(resolved_trust)),
+            _ => None,
+        }
+    };
+    if let Some(path) = &cache_file
+        && let Ok(text) = fs::read_to_string(path)
+        && let Ok(serde_json::Value::Object(cached)) =
+            serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+        && [
+            "bundle_hash",
+            "scanner_version",
+            "source",
+            "source_url",
+            "trust_level",
+        ]
+        .iter()
+        .all(|key| cached.get(*key) == expected(key).as_ref())
+        && let Some(verdict) = cached.get("verdict").and_then(serde_json::Value::as_str)
+        && let Some(cached_trust) = cached
+            .get("trust_level")
+            .and_then(serde_json::Value::as_str)
+        && let Some(findings) = cached
+            .get("findings")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Finding::from_json)
+                    .collect::<Vec<_>>()
+            })
+    {
+        let skill_name = skill_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("skill")
+            .to_owned();
+        let result = ScanResult {
+            skill_name,
+            source: source.to_owned(),
+            trust_level: cached_trust.to_owned(),
+            verdict: verdict.to_owned(),
+            findings,
+            summary: cached
+                .get("summary")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            scanned_at: cached
+                .get("scanned_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        };
+        let mut provenance = cached;
+        provenance.insert("fresh".into(), serde_json::json!(false));
+        return (result, serde_json::Value::Object(provenance));
+    }
+    let result = scan_skill(skill_path, source, trust_level, None);
+    let findings: Vec<serde_json::Value> = result.findings.iter().map(Finding::to_json).collect();
+    let mut rules: Vec<String> = result
+        .findings
+        .iter()
+        .map(|finding| finding.pattern_id.clone())
+        .collect();
+    rules.sort();
+    rules.dedup();
+    let secrets: Vec<serde_json::Value> = secrets_findings(&result)
+        .into_iter()
+        .map(Finding::to_json)
+        .collect();
+    let provenance = serde_json::json!({
+        "bundle_hash": bundle_hash,
+        "scanner_version": SCANNER_VERSION,
+        "source": source,
+        "source_url": source_url,
+        "trust_level": resolved_trust,
+        "verdict": result.verdict,
+        "findings": findings,
+        "secrets_findings": secrets,
+        "rules": rules,
+        "scanned_at": result.scanned_at,
+        "summary": result.summary,
+        "fresh": true,
+    });
+    if let (Some(root), Some(path)) = (cache_dir, &cache_file)
+        && fs::create_dir_all(root).is_ok()
+        && let Ok(rendered) = serde_json::to_string_pretty(&provenance)
+        && let Ok(mut temp) = tempfile::NamedTempFile::new_in(root)
+        && temp
+            .write_all(rendered.as_bytes())
+            .and_then(|()| temp.write_all(b"\n"))
+            .is_ok()
+    {
+        let _ = temp.persist(path);
+    }
+    (result, provenance)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,5 +1760,61 @@ mod tests {
         assert!(report.starts_with("Scan: demo (community/community)  Verdict: DANGEROUS"));
         assert!(report.find("CRITICAL").unwrap() < report.find("MEDIUM").unwrap());
         assert!(report.contains("Decision: BLOCKED"));
+    }
+
+    #[test]
+    fn cached_scan_records_provenance_and_secrets_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("secret-demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: secret-demo\ndescription: Demo.\n---\n# Demo\nOPENAI_API_KEY = \"sk-abcdefghijklmnopqrstuvwxyz123456\"\n",
+        )
+        .unwrap();
+        let cache = dir.path().join("scan-cache");
+        let (result, provenance) = scan_skill_cached(
+            &skill,
+            "official",
+            "https://example.invalid/secret-demo",
+            Some(&cache),
+            Some("builtin"),
+        );
+        assert_eq!(provenance["fresh"], true);
+        assert_eq!(
+            provenance["source_url"],
+            "https://example.invalid/secret-demo"
+        );
+        assert_eq!(provenance["scanner_version"], SCANNER_VERSION);
+        assert!(
+            provenance["secrets_findings"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        );
+        assert!(!secrets_findings(&result).is_empty());
+        assert!(
+            provenance["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| rule == "openai_key_leaked" || rule == "hardcoded_secret")
+        );
+        let (_, cached) = scan_skill_cached(
+            &skill,
+            "official",
+            "https://example.invalid/secret-demo",
+            Some(&cache),
+            Some("builtin"),
+        );
+        assert_eq!(cached["fresh"], false);
+        // A different source identity does not reuse the cached record.
+        let (_, fresh_other) = scan_skill_cached(
+            &skill,
+            "official",
+            "https://example.invalid/other",
+            Some(&cache),
+            Some("builtin"),
+        );
+        assert_eq!(fresh_other["fresh"], true);
     }
 }
