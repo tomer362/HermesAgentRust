@@ -115,6 +115,15 @@ fn cli(state: &Path, base: &str, arguments: &[&str]) -> Output {
             "HERMES_SKILLS_HUB_SKILLS_SH_URL",
             format!("{base}/skills-sh"),
         )
+        .env(
+            "HERMES_SKILLS_HUB_HERMES_INDEX_URL",
+            format!("{base}/hermes-index/skills-index.json"),
+        )
+        .env("HERMES_SKILLS_HUB_LOBEHUB_URL", format!("{base}/lobehub"))
+        .env(
+            "HERMES_SKILLS_HUB_BROWSE_SH_URL",
+            format!("{base}/browse-sh"),
+        )
         .env("HERMES_ALLOW_PRIVATE_URLS", "true")
         .env_remove("HERMES_BUNDLED_SKILLS")
         .env_remove("HERMES_SKILLS_HUB_OPTIONAL_SKILLS")
@@ -188,6 +197,24 @@ fn cli_remote_search_install_update_check_and_url_install_use_loopback_fixtures(
                         .to_vec(),
                 ),
                 "/SKILL.md" => (200, b"---\ndescription: no name\n---\nBody.\n".to_vec()),
+                "/hermes-index/skills-index.json" => json_response(json!({
+                    "skills": [{
+                        "name": "demo",
+                        "description": "Indexed demo skill.",
+                        "source": "github",
+                        "identifier": "github/acme/skills/skills/demo",
+                        "trust_level": "community",
+                        "repo": "acme/skills",
+                        "path": "skills/demo",
+                        "tags": ["demo"],
+                        "resolved_github_id": "acme/skills/skills/demo",
+                        "extra": {"provider": "NVIDIA"}
+                    }]
+                })),
+                "/skills-sh/acme/skills/skills/demo" => (
+                    200,
+                    b"<html><a href=\"/security/agent-trust-hub\">Pass</a></html>".to_vec(),
+                ),
                 _ => (404, Vec::new()),
             }
         })
@@ -203,7 +230,11 @@ fn cli_remote_search_install_update_check_and_url_install_use_loopback_fixtures(
     let rows: Vec<Value> = serde_json::from_slice(&searched.stdout).unwrap();
     let remote = rows
         .iter()
-        .find(|row| row["identifier"] == "acme/skills/skills/demo")
+        .find(|row| {
+            row["name"] == "demo"
+                && (row["identifier"] == "acme/skills/skills/demo"
+                    || row["identifier"] == "github/acme/skills/skills/demo")
+        })
         .unwrap_or_else(|| panic!("missing remote row in {rows:?}"));
     assert_eq!(remote["source"], "github");
 
@@ -242,6 +273,66 @@ fn cli_remote_search_install_update_check_and_url_install_use_loopback_fixtures(
         stdout(&checked)
     );
 
+    // Index-backed search, provider filter and remote inspect preview.
+    let index_search = cli(
+        &state,
+        &base,
+        &[
+            "skills",
+            "search",
+            "demo",
+            "--source",
+            "hermes-index",
+            "--json",
+        ],
+    );
+    assert!(
+        index_search.status.success(),
+        "{}",
+        String::from_utf8_lossy(&index_search.stderr)
+    );
+    let index_rows: Vec<Value> = serde_json::from_slice(&index_search.stdout).unwrap();
+    assert!(
+        index_rows
+            .iter()
+            .any(|row| row["identifier"] == "github/acme/skills/skills/demo"
+                && row["extra"]["provider"] == "NVIDIA"),
+        "{index_rows:?}"
+    );
+    let provider_search = cli(
+        &state,
+        &base,
+        &["skills", "search", "demo", "--source", "nvidia", "--json"],
+    );
+    let provider_rows: Vec<Value> = serde_json::from_slice(&provider_search.stdout).unwrap();
+    assert!(!provider_rows.is_empty());
+    assert!(
+        provider_rows
+            .iter()
+            .all(|row| row["extra"]["provider"] == "NVIDIA"),
+        "{provider_rows:?}"
+    );
+    let inspected = cli(
+        &state,
+        &base,
+        &["skills", "inspect", "acme/skills/skills/demo", "--json"],
+    );
+    assert!(
+        inspected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let inspected_value: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(inspected_value["name"], "demo");
+    assert_eq!(inspected_value["source"], "github");
+    assert!(
+        inspected_value["skill_md_preview"]
+            .as_str()
+            .unwrap()
+            .contains("Version one"),
+        "{inspected_value}"
+    );
+
     version.store(2, Ordering::SeqCst);
     let update = cli(&state, &base, &["skills", "check", "demo"]);
     assert!(update.status.success());
@@ -259,6 +350,47 @@ fn cli_remote_search_install_update_check_and_url_install_use_loopback_fixtures(
             .any(|target| target.contains("/raw/acme/skills/")
                 || target.contains("/contents/skills/demo"))
     );
+
+    // `skills update` skips locally edited skills unless --force, which overwrites edits but
+    // does not bypass the scan gate.
+    let installed_file = profile.join("skills/demo/SKILL.md");
+    let original = std::fs::read_to_string(&installed_file).unwrap();
+    std::fs::write(&installed_file, format!("{original}\nLocal edit.\n")).unwrap();
+    let skipped = cli(&state, &base, &["skills", "update", "demo"]);
+    assert!(
+        skipped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+    let skipped_text = stdout(&skipped);
+    assert!(skipped_text.contains("Skipping: demo"), "{skipped_text}");
+    assert!(
+        std::fs::read_to_string(&installed_file)
+            .unwrap()
+            .contains("Local edit."),
+    );
+    let forced = cli(&state, &base, &["skills", "update", "demo", "--force"]);
+    assert!(
+        forced.status.success(),
+        "stderr={} stdout={}",
+        String::from_utf8_lossy(&forced.stderr),
+        String::from_utf8_lossy(&forced.stdout)
+    );
+    let forced_text = stdout(&forced);
+    assert!(forced_text.contains("Updated: demo"), "{forced_text}");
+    let updated_file = std::fs::read_to_string(&installed_file).unwrap();
+    assert!(updated_file.contains("Version two."), "{updated_file}");
+    assert!(!updated_file.contains("Local edit."), "{updated_file}");
+    let lock: Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.join("skills/.hub/lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        lock["installed"]["demo"]["metadata"]["source_revision"],
+        "c".repeat(40)
+    );
+    let checked_again = cli(&state, &base, &["skills", "check", "demo"]);
+    assert!(stdout(&checked_again).contains("up_to_date"));
 
     let url = cli(
         &state,

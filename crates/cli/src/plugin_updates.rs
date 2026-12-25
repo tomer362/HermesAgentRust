@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
+use crate::plugin_cadence;
 use crate::plugin_catalog;
 use crate::plugin_download::{MAX_FEED_BYTES, fetch_text, https_update_url};
 use crate::plugin_git;
@@ -462,12 +463,83 @@ pub(crate) fn run_checks(root: &Path) -> Vec<CheckResult> {
         if results.iter().any(|row| row.name == manifest.name) {
             continue;
         }
-        let mut result = CheckResult::new(&manifest.name, "pip");
-        result.current = Some(manifest.version.clone()).filter(|value| !value.is_empty());
-        result.reason = "PyPI probe not ported; update the Python distribution with pip".to_owned();
-        results.push(result);
+        results.push(check_pip_entrypoint(&manifest));
     }
     results
+}
+
+/// Resolve the PyPI JSON probe base (`HERMES_PLUGIN_PYPI_BASE` is a deterministic loopback/seam
+/// override; default is the public PyPI JSON API).
+fn pypi_base() -> String {
+    std::env::var("HERMES_PLUGIN_PYPI_BASE")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://pypi.org".to_owned())
+}
+
+fn percent_encode_path(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// PyPI JSON API latest version for a distribution; `None` when unknown / not on PyPI.
+pub(crate) fn pypi_latest(dist: &str) -> Option<String> {
+    let dist = dist.trim();
+    if dist.is_empty() {
+        return None;
+    }
+    let url = format!("{}/pypi/{}/json", pypi_base(), percent_encode_path(dist));
+    let text = fetch_text(&url, "PyPI package metadata", MAX_FEED_BYTES).ok()?;
+    let data = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()?;
+    data.get("info")
+        .and_then(|info| info.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(str::to_owned)
+}
+
+/// Stateless pip world: one entry-point manifest vs its owning distribution on PyPI.
+pub(crate) fn check_pip_entrypoint(
+    manifest: &hermes_tools::plugins::PluginManifest,
+) -> CheckResult {
+    let mut result = CheckResult::new(&manifest.name, "pip");
+    let distribution = manifest
+        .distribution
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let Some(distribution) = distribution else {
+        result.reason =
+            "entry point has no owning distribution metadata; cannot determine what to check"
+                .to_owned();
+        return result;
+    };
+    let current = manifest.version.trim();
+    if current.is_empty() {
+        result.reason = format!("distribution {distribution:?} not importable");
+        return result;
+    }
+    result.current = Some(current.to_owned());
+    let Some(latest) = pypi_latest(distribution) else {
+        result.reason = "unknown (not on PyPI)".to_owned();
+        return result;
+    };
+    result.latest = Some(latest.clone());
+    result.update_available = plugin_catalog::version_is_newer(&latest, current);
+    if result.update_available.is_none() {
+        result.reason =
+            format!("cannot compare PyPI version {latest:?} with installed {current:?}");
+    }
+    result
 }
 
 fn status_text(row: &CheckResult) -> String {
@@ -492,7 +564,9 @@ fn status_text(row: &CheckResult) -> String {
 }
 
 pub(crate) fn check_updates(root: &Path, json: bool) -> Result<()> {
+    let checked = plugin_cadence::snapshot_installs(root);
     let results = run_checks(root);
+    plugin_cadence::record_check_results(root, &results, &checked);
     if json {
         let rows = results.iter().map(CheckResult::to_json).collect::<Vec<_>>();
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -621,31 +695,16 @@ pub(crate) fn trust_update_url(root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-struct UpdatePlan {
-    movable: Vec<CheckResult>,
-    skipped: Vec<(CheckResult, String)>,
-    current: usize,
+pub(crate) struct UpdatePlan {
+    pub movable: Vec<CheckResult>,
+    pub skipped: Vec<(CheckResult, String)>,
+    pub current: usize,
 }
 
-fn held_with_ref(record: Option<&Value>) -> bool {
-    let Some(record) = record.and_then(Value::as_object) else {
-        return false;
-    };
-    if record.get("pinned").and_then(Value::as_bool) != Some(true) {
-        return false;
-    }
-    let Some(block) = record.get("catalog").and_then(Value::as_object) else {
-        return false;
-    };
-    block
-        .get("pin")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default()
-        .is_empty()
-}
-
-fn plan_update_all(results: Vec<CheckResult>, records: &Map<String, Value>) -> UpdatePlan {
+pub(crate) fn plan_update_all(
+    results: Vec<CheckResult>,
+    records: &Map<String, Value>,
+) -> UpdatePlan {
     let mut plan = UpdatePlan {
         movable: Vec::new(),
         skipped: Vec::new(),
@@ -665,7 +724,7 @@ fn plan_update_all(results: Vec<CheckResult>, records: &Map<String, Value>) -> U
                 ));
                 continue;
             }
-            if held_with_ref(records.get(&row.name)) {
+            if plugin_cadence::held_with_ref(records.get(&row.name)) {
                 plan.skipped.push((
                     row.clone(),
                     format!(
@@ -735,8 +794,10 @@ fn print_plan(plan: &UpdatePlan) {
 
 pub(crate) fn update_all(root: &Path, yes: bool) -> Result<bool> {
     println!("Checking installed plugins for updates...");
+    let checked = plugin_cadence::snapshot_installs(root);
     let results = run_checks(root);
-    let records = read_install_metadata(root).unwrap_or_default();
+    plugin_cadence::record_check_results(root, &results, &checked);
+    let records = checked;
     let plan = plan_update_all(results, &records);
     if plan.movable.is_empty() {
         for (row, reason) in &plan.skipped {

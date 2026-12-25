@@ -18,7 +18,9 @@ use sha2::{Digest, Sha256};
 use crate::skill_usage;
 use crate::skills_guard;
 
+pub mod hermes_index;
 pub mod http;
+pub mod registries;
 pub mod remote;
 pub mod sources;
 pub mod zip;
@@ -207,6 +209,35 @@ pub fn record_install(
     files: &[String],
     metadata: Option<Value>,
 ) -> Result<(), String> {
+    record_install_with_provenance(
+        profile,
+        name,
+        source,
+        identifier,
+        trust_level,
+        scan_verdict,
+        skill_hash,
+        install_path,
+        files,
+        metadata,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_install_with_provenance(
+    profile: &Path,
+    name: &str,
+    source: &str,
+    identifier: &str,
+    trust_level: &str,
+    scan_verdict: &str,
+    skill_hash: &str,
+    install_path: &str,
+    files: &[String],
+    metadata: Option<Value>,
+    scan_provenance: Option<Value>,
+) -> Result<(), String> {
     let safe_name = validate_skill_name(name)?;
     let safe_path = normalize_lock_install_path(install_path, &safe_name)?;
     let installed_at = get_installed(profile, &safe_name)
@@ -231,6 +262,7 @@ pub fn record_install(
                 "install_path": safe_path,
                 "files": files,
                 "metadata": metadata.unwrap_or_else(|| json!({})),
+                "scan_provenance": scan_provenance.unwrap_or_else(|| json!({})),
                 "installed_at": installed_at,
                 "updated_at": now,
             }),
@@ -470,6 +502,7 @@ pub struct InstallOutcome {
     pub already_installed: bool,
     pub updated: bool,
     pub report: String,
+    pub scan_provenance: Value,
 }
 
 /// Install a skill from a local directory: read bundle, quarantine-stage, run the Skills Guard
@@ -509,12 +542,31 @@ pub fn install_directory(
         files,
         category,
         force,
+        false,
         source_label,
         &source_dir.display().to_string(),
         source_label,
         trust_level,
         None,
+        None,
     )
+}
+
+/// `candidate` unless it names a reserved origin marker (`official`, `agent-created`, and
+/// alias-prefixed forms) that `skills_guard` elevates to builtin/agent-created trust. Identifiers
+/// are publisher-chosen, so they never carry that trust (`hermes_cli.skills_hub._untrusted_scan_source`).
+pub fn untrusted_scan_source(candidate: &str, fallback: &str) -> String {
+    for value in [candidate, fallback] {
+        if !value.is_empty()
+            && !matches!(
+                skills_guard::resolve_trust_level(value),
+                "builtin" | "agent-created"
+            )
+        {
+            return value.to_owned();
+        }
+    }
+    "community".to_owned()
 }
 
 /// Convert a remote bundle's source into the scan source/trust used by the Skills Guard.
@@ -581,6 +633,28 @@ pub fn install_bundle(
     name_override: Option<&str>,
     force: bool,
 ) -> Result<InstallOutcome, String> {
+    install_bundle_with(profile, bundle, category, name_override, force, false)
+}
+
+/// Update-flow reinstall: overwrites an existing hub install without treating `force` as a
+/// Skills Guard override (`hermes_cli/skills_hub.py::do_install(reinstall_existing=True)`).
+pub fn reinstall_bundle(
+    profile: &Path,
+    bundle: &SkillBundle,
+    category: &str,
+    name_override: Option<&str>,
+) -> Result<InstallOutcome, String> {
+    install_bundle_with(profile, bundle, category, name_override, false, true)
+}
+
+fn install_bundle_with(
+    profile: &Path,
+    bundle: &SkillBundle,
+    category: &str,
+    name_override: Option<&str>,
+    force: bool,
+    reinstall_existing: bool,
+) -> Result<InstallOutcome, String> {
     let name = match name_override.filter(|name| !name.trim().is_empty()) {
         Some(name) => validate_skill_name(name)?,
         None => validate_skill_name(&bundle.name)?,
@@ -594,17 +668,20 @@ pub fn install_bundle(
     } else {
         Some(bundle.metadata.clone())
     };
+    let source_url = crate::skills_hub::sources::source_url_for_bundle(bundle);
     install_prepared(
         profile,
         name,
         bundle.files.clone(),
         category,
         force,
+        reinstall_existing,
         &bundle.source,
         &bundle.identifier,
         &scan_source,
         scan_trust.as_deref(),
         metadata,
+        Some(source_url),
     )
 }
 
@@ -615,14 +692,16 @@ fn install_prepared(
     files: BTreeMap<String, Vec<u8>>,
     category: &str,
     force: bool,
+    reinstall_existing: bool,
     source_label: &str,
     identifier: &str,
     scan_source: &str,
     scan_trust: Option<&str>,
     metadata: Option<Value>,
+    scan_source_url: Option<String>,
 ) -> Result<InstallOutcome, String> {
     let existing = get_installed(profile, &name);
-    if existing.is_some() && !force {
+    if existing.is_some() && !force && !reinstall_existing {
         let install_path = existing
             .as_ref()
             .and_then(|entry| entry.get("install_path"))
@@ -643,6 +722,11 @@ fn install_prepared(
             already_installed: true,
             updated: false,
             report: String::new(),
+            scan_provenance: existing
+                .as_ref()
+                .and_then(|entry| entry.get("scan_provenance"))
+                .cloned()
+                .unwrap_or_else(|| json!({})),
         });
     }
     let safe_category = validate_install_parent_path(category)?;
@@ -672,7 +756,14 @@ fn install_prepared(
     let staged_skill = staging.path().join(&name);
     fs::create_dir(&staged_skill).map_err(|error| error.to_string())?;
     write_files(&staged_skill, &files)?;
-    let scan = skills_guard::scan_skill(&staged_skill, scan_source, scan_trust, None);
+    let scan_cache_dir = hub_dir(profile).join("scan-cache");
+    let (scan, scan_provenance) = skills_guard::scan_skill_cached(
+        &staged_skill,
+        scan_source,
+        scan_source_url.as_deref().unwrap_or(""),
+        Some(&scan_cache_dir),
+        scan_trust,
+    );
     let (allowed, reason) = skills_guard::should_allow_install(&scan, force);
     if allowed != Some(true) {
         let report = skills_guard::format_scan_report(&scan);
@@ -717,7 +808,7 @@ fn install_prepared(
     fs::rename(&staged_install, &target).map_err(|error| error.to_string())?;
     let installed_hash = skills_guard::content_hash(&target);
     let file_list: Vec<String> = files.keys().cloned().collect();
-    record_install(
+    record_install_with_provenance(
         profile,
         &name,
         source_label,
@@ -728,6 +819,7 @@ fn install_prepared(
         &install_rel,
         &file_list,
         metadata,
+        Some(scan_provenance.clone()),
     )?;
     skill_usage::record_installed(profile, &name);
     append_audit_log(
@@ -751,6 +843,7 @@ fn install_prepared(
         already_installed: false,
         updated: existing.is_some(),
         report,
+        scan_provenance,
     })
 }
 

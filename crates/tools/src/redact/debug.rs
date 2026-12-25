@@ -533,10 +533,10 @@ fn header_argv_quoted_pass(text: &str) -> String {
         let source = current.clone();
         let mut replacements = Vec::new();
         for captures in regex.captures_iter(&source) {
-            if let Some(value) = captures.name("value") {
-                if !is_marker(value.as_str()) {
-                    replacements.push((value.start(), value.end(), REDACTED.to_owned()));
-                }
+            if let Some(value) = captures.name("value")
+                && !is_marker(value.as_str())
+            {
+                replacements.push((value.start(), value.end(), REDACTED.to_owned()));
             }
         }
         if !replacements.is_empty() {

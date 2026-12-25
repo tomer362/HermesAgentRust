@@ -9,6 +9,7 @@ mod cron_incidents;
 mod cron_notepad;
 mod delivery_ledger;
 mod delivery_queue;
+mod discord_recovery;
 mod gateway_admission;
 mod hosted_room_attachments;
 mod hosted_room_context;
@@ -66,6 +67,11 @@ pub use delivery_ledger::{
 pub use delivery_queue::{
     DeliveryQueue, DeliveryQueueStatus, MAX_TERMINAL_DELIVERIES as MAX_TERMINAL_DELIVERIES_QUEUE,
     QueuedDelivery, redact_queue_error,
+};
+pub use discord_recovery::{
+    ACTIVE_CLAIM_MINUTES as DISCORD_ACTIVE_CLAIM_MINUTES, DISCORD_RECOVERY_DB,
+    RETENTION_DAYS as DISCORD_RECOVERY_RETENTION_DAYS, RecoveryMessage, RecoveryScan,
+    SqliteDiscordRecovery, discord_recovery_path,
 };
 pub use gateway_admission::{
     ADMISSION_QUEUE_MAX, AdmissionDecision, AdmissionStatus, GatewayAdmission,

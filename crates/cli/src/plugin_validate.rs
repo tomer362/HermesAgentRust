@@ -5,6 +5,7 @@
 //! provides_tools/provides_hooks shape + built-in collisions, and the bounded plugin scan.
 //! Python capability probing remains a recorded gap (the port does not execute plugin code here).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -12,10 +13,12 @@ use anyhow::Result;
 use hermes_config::document as doc;
 use serde_json::Value;
 
+use crate::plugin_audit::{core_override_findings, private_import_warnings};
 use crate::plugin_download::https_update_url;
+use crate::plugin_probe::run_capability_probe_in_home;
 use crate::plugin_scan::{format_scan_report, scan_plugin};
 
-const HOOKS: [&str; 37] = [
+pub(crate) const HOOKS: [&str; 37] = [
     "pre_tool_call",
     "post_tool_call",
     "transform_terminal_output",
@@ -109,7 +112,7 @@ fn manifest_file(dir: &Path) -> Option<std::path::PathBuf> {
         })
 }
 
-fn check_manifest(manifest: &Value, dir: &Path, report: &mut ValidationReport) {
+fn check_manifest(manifest: &Value, dir: &Path, report: &mut ValidationReport, probe: bool) {
     let missing = ["name", "version", "description"]
         .iter()
         .filter(|field| match manifest.get(*field) {
@@ -425,13 +428,31 @@ fn check_manifest(manifest: &Value, dir: &Path, report: &mut ValidationReport) {
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) => {
             let mut collisions = Vec::new();
+            let platform_name = manifest
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|kind| kind == "platform")
+                .then(|| {
+                    manifest
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                });
             for item in items {
                 let Some(name) = item.as_str().map(str::trim).filter(|name| !name.is_empty())
                 else {
                     tool_problems.push("provides_tools entries must be strings".to_owned());
                     continue;
                 };
-                if hermes_tools::plugins::is_builtin_tool_name(name) {
+                let bundled_platform_handover = platform_name.as_ref().is_some_and(|plugin| {
+                    !plugin.is_empty()
+                        && (name.eq_ignore_ascii_case(plugin)
+                            || name.to_ascii_lowercase().starts_with(&format!("{plugin}_")))
+                });
+                if hermes_tools::plugins::is_builtin_tool_name(name) && !bundled_platform_handover {
                     collisions.push(name.to_owned());
                 }
             }
@@ -511,14 +532,155 @@ fn check_manifest(manifest: &Value, dir: &Path, report: &mut ValidationReport) {
             ));
         }
     }
-    if !dir.join("__init__.py").is_file() {
+    let kind = manifest
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or("standalone");
+    let init_file = dir.join("__init__.py");
+    if !probe {
+        // Doctor runs the capability probe itself against its staged copy.
+    } else if !init_file.is_file() {
         report
             .warnings
             .push("no __init__.py — capability probe skipped (manifest-only plugin)".to_owned());
+        report.add("capability probe", true, "skipped (no __init__.py)");
+    } else {
+        let init_text = fs::read_to_string(&init_file).unwrap_or_default();
+        if init_text.trim().is_empty() {
+            report.add("capability probe", true, "skipped (empty __init__.py)");
+        } else {
+            match run_capability_probe_in_home(dir, kind, manifest, None) {
+                Err(error) => report.add("capability probe", false, error),
+                Ok(recorded) => {
+                    if recorded.providers.is_empty() {
+                        report.add("capability probe", true, "register() ran in isolation");
+                    } else {
+                        report.add(
+                            "capability probe",
+                            true,
+                            format!(
+                                "import registered provider(s): {}",
+                                recorded.providers.join(", ")
+                            ),
+                        );
+                    }
+                    for (kind_name, manifest_key, actual) in [
+                        ("tools", "provides_tools", &recorded.tools),
+                        ("hooks", "provides_hooks", &recorded.hooks),
+                        ("middleware", "provides_middleware", &recorded.middleware),
+                    ] {
+                        let declared: BTreeSet<String> = manifest
+                            .get(manifest_key)
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|item| !item.is_empty())
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let actual_set: BTreeSet<String> = actual.iter().cloned().collect();
+                        let undeclared: Vec<String> =
+                            actual_set.difference(&declared).cloned().collect();
+                        let mut unregistered: Vec<String> =
+                            declared.difference(&actual_set).cloned().collect();
+                        if kind_name == "tools" {
+                            let memory: BTreeSet<String> =
+                                recorded.memory_tools.iter().cloned().collect();
+                            unregistered.retain(|name| !memory.contains(name));
+                        }
+                        if undeclared.is_empty() {
+                            report.add(
+                                &format!("declared {kind_name}"),
+                                true,
+                                "matches registrations",
+                            );
+                        } else {
+                            report.add(
+                                &format!("declared {kind_name}"),
+                                false,
+                                format!(
+                                    "undeclared {kind_name} registered (not in {manifest_key}): {}",
+                                    undeclared.join(", ")
+                                ),
+                            );
+                        }
+                        if !unregistered.is_empty() {
+                            report.warnings.push(format!(
+                                "{manifest_key} declares {} but register() did not register them",
+                                unregistered.join(", ")
+                            ));
+                        }
+                    }
+                    let mut collisions: Vec<String> = recorded
+                        .tools
+                        .iter()
+                        .filter(|name| hermes_tools::plugins::is_builtin_tool_name(name))
+                        .cloned()
+                        .collect();
+                    collisions.sort();
+                    collisions.dedup();
+                    if !collisions.is_empty() {
+                        let detail = format!(
+                            "tool name(s) collide with built-in tools: {}",
+                            collisions.join(", ")
+                        );
+                        if let Some((_, ok, existing)) = report
+                            .checks
+                            .iter_mut()
+                            .find(|(name, _, _)| name == "provides_tools")
+                        {
+                            if *ok {
+                                *ok = false;
+                                *existing = detail;
+                            } else if !existing.contains(&collisions[0]) {
+                                existing.push_str("; ");
+                                existing.push_str(&detail);
+                            }
+                        } else {
+                            report.add("built-in tool collisions", false, detail);
+                        }
+                    }
+                }
+            }
+        }
     }
+    let override_hits = core_override_findings(dir);
+    report.add(
+        "no core override",
+        override_hits.is_empty(),
+        if override_hits.is_empty() {
+            "no runtime rebinds of Hermes core".to_owned()
+        } else {
+            format!(
+                "rebinds Hermes core at runtime (use a public hook, middleware or provider profile): {}{}",
+                override_hits.iter().take(8).cloned().collect::<Vec<_>>().join("; "),
+                if override_hits.len() > 8 {
+                    format!(" (+{} more)", override_hits.len() - 8)
+                } else {
+                    String::new()
+                }
+            )
+        },
+    );
+    report.warnings.extend(private_import_warnings(dir));
 }
 
 pub(crate) fn validate_dir(dir: &Path) -> ValidationReport {
+    validate_dir_inner(dir, true)
+}
+
+/// Static admission checks without executing plugin code (doctor supplies its own staged probe).
+pub(crate) fn validate_dir_static(dir: &Path) -> ValidationReport {
+    validate_dir_inner(dir, false)
+}
+
+fn validate_dir_inner(dir: &Path, probe: bool) -> ValidationReport {
     let mut report = ValidationReport::default();
     if !dir.is_dir() {
         report.add("plugin directory", false, "is not a directory");
@@ -559,7 +721,7 @@ pub(crate) fn validate_dir(dir: &Path) -> ValidationReport {
                             file.file_name().unwrap_or_default().to_string_lossy()
                         ),
                     );
-                    check_manifest(&manifest, dir, &mut report);
+                    check_manifest(&manifest, dir, &mut report, probe);
                     report.isolation = Some(hermes_tools::plugins::audit_plugin_dir(
                         dir,
                         Some(&manifest),

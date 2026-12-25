@@ -2992,6 +2992,7 @@ fn redact_cli_flags(text: &str, masker: &Masker) -> String {
     text
 }
 
+#[allow(clippy::too_many_arguments)]
 fn redact_impl(
     text: &str,
     force: bool,

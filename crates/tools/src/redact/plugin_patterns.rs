@@ -321,9 +321,11 @@ pub fn reset_plugin_redaction_patterns() {
         .clear();
 }
 
+type PatternSnapshot = Vec<(Regex, bool, bool, Option<(bool, Regex)>, String)>;
+
 /// Mask plugin-registered patterns in text. Returns `None` when no pattern matched.
 pub fn mask(text: &str, file_read: bool) -> Option<String> {
-    let snapshot: Vec<(Regex, bool, bool, Option<(bool, Regex)>, String)> = {
+    let snapshot: PatternSnapshot = {
         let registry = PATTERNS
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
