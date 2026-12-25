@@ -20,6 +20,7 @@ use crate::backup_archive::{atomic_write, safe_relative_path, sha256_hex};
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct UpdateArgs {
+    pub state_root: PathBuf,
     pub check: bool,
     pub plan: bool,
     pub yes: bool,
@@ -34,6 +35,100 @@ pub struct UpdateArgs {
     pub force: bool,
     pub no_backup: bool,
     pub json: bool,
+}
+
+/// Upstream `_PRE_UPDATE_SNAPSHOT_KEEP` / `_PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE`.
+const PRE_UPDATE_SNAPSHOT_KEEP: usize = 1;
+const PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE: u64 = 1 << 30;
+
+fn create_pre_update_snapshots(state_root: &Path) {
+    if !state_root.is_dir() {
+        return;
+    }
+    match crate::backup_cmd::create_quick_snapshot(
+        state_root,
+        Some("pre-update"),
+        Some(PRE_UPDATE_SNAPSHOT_KEEP),
+        Some(PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE),
+    ) {
+        Ok(Some(id)) => println!("\u{25c6} Pre-update snapshot: {id}"),
+        Ok(None) => {}
+        Err(error) => println!("  \u{26a0} Could not create pre-update snapshot: {error:#}"),
+    }
+    let profiles_dir = state_root.join("profiles");
+    let Ok(entries) = fs::read_dir(&profiles_dir) else {
+        return;
+    };
+    let mut homes: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            let home = entry.path();
+            (home.join("config.yaml").is_file() || home.join(".env").is_file())
+                .then_some((name, home))
+        })
+        .collect();
+    homes.sort();
+    let mut snapshots = Vec::new();
+    for (name, home) in homes {
+        match crate::backup_cmd::create_quick_snapshot(
+            &home,
+            Some("pre-update"),
+            Some(PRE_UPDATE_SNAPSHOT_KEEP),
+            Some(PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE),
+        ) {
+            Ok(Some(id)) => snapshots.push(format!("{name}={id}")),
+            Ok(None) => {}
+            Err(error) => {
+                println!(
+                    "  \u{26a0} Could not create pre-update snapshot for profile '{name}': {error:#}"
+                );
+            }
+        }
+    }
+    if !snapshots.is_empty() {
+        snapshots.sort();
+        println!(
+            "\u{25c6} Sibling profile snapshot(s): {}",
+            snapshots.join(", ")
+        );
+    }
+}
+
+fn migrate_profile_configs(state_root: &Path) {
+    if !state_root.is_dir() {
+        return;
+    }
+    let mut homes = vec![state_root.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(state_root.join("profiles")) {
+        let mut named: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .filter(|home| home.join("config.yaml").is_file())
+            .collect();
+        named.sort();
+        homes.extend(named);
+    }
+    for home in homes {
+        if !home.join("config.yaml").is_file() {
+            continue;
+        }
+        match crate::config_cmd::migrate_for_update(&home) {
+            Ok(true) => println!("  \u{2713} Configuration migrated for {}", home.display()),
+            Ok(false) => {}
+            Err(error) => println!(
+                "  \u{26a0} Config migration failed for {}: {error:#}",
+                home.display()
+            ),
+        }
+    }
+}
+
+fn run_post_update_hooks(state_root: &Path) {
+    migrate_profile_configs(state_root);
+    crate::gateway_service::restart_after_update(state_root);
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -539,6 +634,9 @@ pub async fn run(args: UpdateArgs) -> Result<i32> {
 
     let bytes = load_artifact(&artifact, args.artifact.as_deref()).await?;
     let digest = validate_artifact(&bytes, &artifact)?;
+    if !args.no_backup {
+        create_pre_update_snapshots(&args.state_root);
+    }
     fs::create_dir_all(&install_dir)
         .with_context(|| format!("create install directory {}", install_dir.display()))?;
     #[cfg(unix)]
@@ -581,6 +679,7 @@ pub async fn run(args: UpdateArgs) -> Result<i32> {
     if let Some(backup) = backup {
         println!("Backup: {}", backup.display());
     }
+    run_post_update_hooks(&args.state_root);
     Ok(0)
 }
 

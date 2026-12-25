@@ -660,6 +660,12 @@ impl Repl {
             .split_once(char::is_whitespace)
             .map_or("", |(_, rest)| rest.trim());
         match def.name {
+            "backup" => {
+                for line in crate::backup_cmd::slash(&self.root, args) {
+                    say(self.json, &line);
+                }
+                Ok(Flow::Continue)
+            }
             "browser" => {
                 let (word, rest) = args
                     .split_once(char::is_whitespace)
