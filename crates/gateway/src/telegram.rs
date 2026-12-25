@@ -61,7 +61,7 @@ pub fn authz_names() -> AuthzNames {
     AuthzNames {
         allowed_users_env: Some("TELEGRAM_ALLOWED_USERS".to_owned()),
         allow_all_env: Some("TELEGRAM_ALLOW_ALL_USERS".to_owned()),
-        allow_bots_env: None,
+        allow_bots_env: Some("TELEGRAM_ALLOW_BOTS".to_owned()),
         group_users_env: Some("TELEGRAM_GROUP_ALLOWED_USERS".to_owned()),
         group_chats_env: Some("TELEGRAM_GROUP_ALLOWED_CHATS".to_owned()),
         allowlist_suppresses_pairing: true,
@@ -2000,6 +2000,16 @@ impl Platform for TelegramPlatform {
                 let bot = self.bot();
                 if !self.should_process_message(message, &event, bot.as_ref()) {
                     continue;
+                }
+                if let Some(bot) = bot.as_ref().filter(|bot| !bot.id.is_empty())
+                    && message
+                        .get("reply_to_message")
+                        .and_then(|reply| reply.get("from"))
+                        .and_then(|from| id_text(from.get("id")))
+                        .as_deref()
+                        == Some(bot.id.as_str())
+                {
+                    event.reply_to_is_own_message = true;
                 }
                 if event.source.chat_type != ChatType::Dm {
                     event.text = clean_trigger_text(

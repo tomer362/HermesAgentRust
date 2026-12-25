@@ -9,6 +9,7 @@ mod cron_incidents;
 mod cron_notepad;
 mod delivery_ledger;
 mod delivery_queue;
+mod gateway_admission;
 mod hosted_room_attachments;
 mod hosted_room_context;
 mod hosted_room_driver;
@@ -64,6 +65,12 @@ pub use delivery_ledger::{
 pub use delivery_queue::{
     DeliveryQueue, DeliveryQueueStatus, MAX_TERMINAL_DELIVERIES as MAX_TERMINAL_DELIVERIES_QUEUE,
     QueuedDelivery, redact_queue_error,
+};
+pub use gateway_admission::{
+    ADMISSION_QUEUE_MAX, AdmissionDecision, AdmissionStatus, GatewayAdmission,
+    MAX_TERMINAL_ADMISSIONS, admit_gateway_admission, cancel_gateway_admissions,
+    gateway_admission_by_seq, mark_gateway_admission_running, pending_gateway_admissions,
+    recover_running_gateway_admissions, settle_gateway_admission,
 };
 pub use hosted_room_attachments::{
     AttachmentData, AttachmentManifestEntry, AttachmentRecord,

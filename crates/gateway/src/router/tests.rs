@@ -80,6 +80,7 @@ impl Platform for StubPlatform {
 #[derive(Default)]
 struct StubRunner {
     seen: StdMutex<Vec<(String, String)>>,
+    model_overrides: StdMutex<Vec<Option<ModelOverride>>>,
     notices: StdMutex<VecDeque<String>>,
     release: Notify,
     started: Notify,
@@ -102,6 +103,10 @@ impl TurnRunner for StubRunner {
             .lock()
             .unwrap()
             .push((request.session_id.to_string(), request.text.clone()));
+        self.model_overrides
+            .lock()
+            .unwrap()
+            .push(request.model_override.clone());
         if request.text.starts_with("slow") {
             self.started.notify_one();
             tokio::select! {
@@ -1090,6 +1095,355 @@ async fn messaging_turn_approval_uses_shared_registry_and_text_reply_resolves_it
     assert!(runner.saw_prompt.load(std::sync::atomic::Ordering::Relaxed));
     assert!(platform.texts().iter().any(|text| text == "done: Once"));
     assert_eq!(platform.retired_approvals.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn durable_admission_fifo_rejects_duplicate_conflict_and_queue_full() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    // Exact duplicate active message id: dropped without queueing a second turn.
+    let slow = dm("1", "slow task");
+    let mut duplicate = slow.clone();
+    duplicate.text = "a different body".into();
+    h.router.handle(slow.clone()).await;
+    h.runner.started.notified().await;
+    h.router.handle(slow.clone()).await;
+    assert_eq!(h.platform.texts().len(), 0);
+    // Same id with different content is refused with the upstream conflict reply.
+    h.router.handle(duplicate).await;
+    assert_eq!(h.platform.texts().last().unwrap(), ALREADY_ADMITTED_REPLY);
+    assert_eq!(h.router.pending_count(), 1);
+    h.runner.release.notify_one();
+    h.router.wait_idle().await;
+    assert_eq!(h.runner.seen.lock().unwrap().len(), 1);
+    assert_eq!(h.router.pending_count(), 0);
+
+    // Queue cap: 32 queued follow-ups are accepted, the 33rd is refused queue_full.
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("1", "slow task")).await;
+    h.runner.started.notified().await;
+    for index in 0..hermes_sqlite::ADMISSION_QUEUE_MAX {
+        h.router.handle(dm("1", &format!("/queue q{index}"))).await;
+    }
+    h.router.handle(dm("1", "overflow")).await;
+    assert_eq!(h.platform.texts().last().unwrap(), QUEUE_FULL_REPLY);
+    h.runner.release.notify_one();
+    h.router.wait_idle().await;
+    assert_eq!(
+        h.runner.seen.lock().unwrap().len(),
+        hermes_sqlite::ADMISSION_QUEUE_MAX + 1
+    );
+    assert_eq!(h.router.pending_count(), 0);
+}
+
+#[tokio::test]
+async fn slash_commands_report_status_switch_model_and_toggle_approvals() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    std::fs::write(
+        h._dir.path().join("config.yaml"),
+        "model:\n  default: base-model\n  provider: openrouter\napprovals:\n  mode: smart\n",
+    )
+    .unwrap();
+    h.router.handle(dm("1", "/status")).await;
+    let status = h.platform.texts().last().unwrap().clone();
+    assert!(status.contains("Model: base-model"), "{status}");
+    assert!(status.contains("Provider: openrouter"), "{status}");
+    assert!(status.contains("State: idle"), "{status}");
+    assert!(status.contains("Approvals: smart (0 pending)"), "{status}");
+
+    h.router.handle(dm("1", "/model")).await;
+    let listing = h.platform.texts().last().unwrap().clone();
+    assert!(listing.contains("Current model: base-model"), "{listing}");
+    assert!(listing.contains("Usage: /model"), "{listing}");
+
+    h.router
+        .handle(dm("1", "/model next-model --provider openrouter"))
+        .await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "✅ Model switched to next-model (provider: openrouter) for this chat."
+    );
+    h.router.handle(dm("1", "hello")).await;
+    h.router.wait_idle().await;
+    assert_eq!(
+        h.runner.model_overrides.lock().unwrap()[0],
+        Some(ModelOverride {
+            model: Some("next-model".into()),
+            provider: Some("openrouter".into()),
+            base_url: None,
+        })
+    );
+    h.router.handle(dm("1", "/status")).await;
+    assert!(
+        h.platform
+            .texts()
+            .last()
+            .unwrap()
+            .contains("Model: next-model")
+    );
+    h.router.handle(dm("1", "/model reset")).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "✅ Session model override cleared. Using the default model: base-model"
+    );
+    h.router.handle(dm("1", "again")).await;
+    h.router.wait_idle().await;
+    assert_eq!(h.runner.model_overrides.lock().unwrap()[1], None);
+
+    h.router.handle(dm("1", "/approvals")).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "Approval mode: smart (persistent profile setting)."
+    );
+    h.router.handle(dm("1", "/approvals off")).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "Approval mode: off (persistent profile setting)."
+    );
+    let config = std::fs::read_to_string(h._dir.path().join("config.yaml")).unwrap();
+    assert!(config.contains("mode: off"), "{config}");
+    h.router.handle(dm("1", "/approvals manual")).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "Approval mode: manual (persistent profile setting)."
+    );
+    h.router.handle(dm("1", "/approvals bogus")).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "Usage: /approvals [manual|smart|off]"
+    );
+    h.router.handle(dm("1", "/help")).await;
+    assert!(h.platform.texts().last().unwrap().contains("/model"));
+    h.router.handle(dm("1", "/whoami")).await;
+    assert!(
+        h.platform
+            .texts()
+            .last()
+            .unwrap()
+            .contains("Platform: telegram")
+    );
+    h.router.handle(dm("1", "/version")).await;
+    assert!(
+        h.platform
+            .texts()
+            .last()
+            .unwrap()
+            .starts_with("Hermes Agent v")
+    );
+}
+
+#[tokio::test]
+async fn reply_and_media_context_reach_the_turn_text() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    let mut event = dm("1", "What does this say?");
+    event.reply_to_message_id = Some("prior-42".into());
+    event.reply_to_text = Some("Japan is great".into());
+    event.media.push(crate::platform::MediaAttachment {
+        kind: MessageType::Document,
+        location: "/profile/cache/documents/doc_contract.pdf".into(),
+        mime_type: Some("application/pdf".into()),
+        file_name: Some("contract.pdf".into()),
+    });
+    h.router.handle(event).await;
+    h.router.wait_idle().await;
+    let seen = h.runner.seen.lock().unwrap().clone();
+    let text = &seen[0].1;
+    assert!(
+        text.starts_with("[Replying to: \"Japan is great\"]"),
+        "{text}"
+    );
+    assert!(text.contains("contract.pdf"), "{text}");
+    assert!(text.contains("/profile/cache/documents/doc_contract.pdf"));
+    assert!(text.ends_with("What does this say?"));
+
+    // Media-only inbound messages are not empty turns: the attachment note becomes the input.
+    let mut media_only = dm("1", "");
+    media_only.message_type = MessageType::Photo;
+    media_only.media.push(crate::platform::MediaAttachment {
+        kind: MessageType::Photo,
+        location: "/profile/cache/images/1_2_cat.png".into(),
+        mime_type: Some("image/png".into()),
+        file_name: Some("cat.png".into()),
+    });
+    h.router.handle(media_only).await;
+    h.router.wait_idle().await;
+    let seen = h.runner.seen.lock().unwrap().clone();
+    let text = &seen[1].1;
+    assert!(text.contains("image: 'cat.png'"), "{text}");
+    assert!(text.contains("/profile/cache/images/1_2_cat.png"), "{text}");
+}
+
+#[tokio::test]
+async fn reset_policy_rotates_idle_routes_and_notifies_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let key = "agent:main:telegram:dm:1";
+    std::fs::write(
+        sessions.join("gateway_routes.json"),
+        serde_json::to_string_pretty(&json!({
+            key: {
+                "session_id": "20200101_000000_aaaaaaaa",
+                "created_at": "2019-01-01T00:00:00+00:00",
+                "updated_at": "2020-01-01T00:00:00+00:00",
+                "platform": "telegram",
+                "chat_id": "1",
+                "chat_type": "dm",
+                "user_id": "1",
+                "origin": {
+                    "platform": "telegram",
+                    "chat_id": "1",
+                    "chat_name": null,
+                    "chat_type": "dm",
+                    "user_id": "1",
+                    "user_name": null,
+                    "thread_id": null,
+                    "parent_chat_id": null,
+                    "scope_id": null,
+                    "message_id": null,
+                    "is_bot": false,
+                    "profile": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pairing = PairingStore::open(dir.path(), None).unwrap();
+    let routes = RouteIndex::open(dir.path()).unwrap();
+    let runner = Arc::new(StubRunner::default());
+    let platform = Arc::new(StubPlatform::default());
+    let vars: HashMap<String, String> =
+        HashMap::from([("TELEGRAM_ALLOWED_USERS".to_owned(), "1".to_owned())]);
+    let settings = GatewaySettings {
+        session_reset: crate::settings::SessionResetPolicy {
+            mode: crate::settings::SessionResetMode::Idle,
+            idle_minutes: 60,
+            notify: true,
+            ..crate::settings::SessionResetPolicy::default()
+        },
+        ..GatewaySettings::default()
+    };
+    let mut router = GatewayRouter::new(
+        settings,
+        None,
+        Some(pairing),
+        routes,
+        runner.clone(),
+        Arc::new(move |name| vars.get(name).cloned()),
+    );
+    router.add_platform(
+        platform.clone(),
+        AuthzNames {
+            allowlist_suppresses_pairing: true,
+            ..AuthzNames::for_platform("telegram")
+        },
+    );
+    let router = Arc::new(router);
+    router.handle(dm("1", "hello")).await;
+    router.wait_idle().await;
+    let texts = platform.texts();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[0].starts_with("◐ Session automatically reset (inactive for 1h)"),
+        "{}",
+        texts[0]
+    );
+    assert!(texts[1].contains("previous session expired due to inactivity"));
+    assert!(texts[1].ends_with("\n\nhello"), "{}", texts[1]);
+    let seen = runner.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_ne!(seen[0].0, "20200101_000000_aaaaaaaa");
+    assert!(
+        texts[0].contains("Use /resume") && texts[0].contains("session_reset"),
+        "{texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn bot_loop_guard_caps_admitted_bots_and_lets_humans_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let pairing = PairingStore::open(dir.path(), None).unwrap();
+    let routes = RouteIndex::open(dir.path()).unwrap();
+    let runner = Arc::new(StubRunner::default());
+    let platform = Arc::new(StubPlatform::default());
+    let vars: HashMap<String, String> = HashMap::from([
+        ("TELEGRAM_ALLOWED_USERS".to_owned(), "human".to_owned()),
+        ("TELEGRAM_ALLOW_BOTS".to_owned(), "all".to_owned()),
+    ]);
+    let settings = GatewaySettings {
+        bot_loop_guard: crate::bot_loop_guard::BotLoopGuardSettings {
+            max_events: 2,
+            window_seconds: 60.0,
+            cooldown_seconds: 60.0,
+            bot_replies_expect_reply: false,
+            ..crate::bot_loop_guard::BotLoopGuardSettings::default()
+        },
+        ..GatewaySettings::default()
+    };
+    let mut router = GatewayRouter::new(
+        settings,
+        None,
+        Some(pairing),
+        routes,
+        runner.clone(),
+        Arc::new(move |name| vars.get(name).cloned()),
+    );
+    router.add_platform(
+        platform.clone(),
+        AuthzNames {
+            allow_bots_env: Some("TELEGRAM_ALLOW_BOTS".into()),
+            allowlist_suppresses_pairing: true,
+            ..AuthzNames::for_platform("telegram")
+        },
+    );
+    let router = Arc::new(router);
+    let in_room = |user: &str, text: &str, is_bot: bool| {
+        let mut source = SessionSource::new(PlatformId::new("telegram"), "room");
+        source.chat_type = ChatType::Group;
+        source.user_id = Some(user.to_owned());
+        source.is_bot = is_bot;
+        let mut event = MessageEvent::text(source, text);
+        event.message_id = Some(format!("m-{user}-{text}"));
+        event
+    };
+    router.handle(in_room("bot1", "ping one", true)).await;
+    router.wait_idle().await;
+    router.handle(in_room("bot2", "ping two", true)).await;
+    router.wait_idle().await;
+    router.handle(in_room("bot1", "ping three", true)).await;
+    router.wait_idle().await;
+    let texts = platform.texts();
+    assert_eq!(texts, vec!["echo: ping one", "echo: ping two"]);
+    // The budget is per conversation; a human is never metered and resets the chain.
+    router
+        .handle(in_room("human", "human message", false))
+        .await;
+    router.wait_idle().await;
+    assert_eq!(platform.texts().last().unwrap(), "echo: human message");
+}
+
+#[tokio::test]
+async fn ignored_dm_notifies_home_channel_once_and_never_the_stranger() {
+    let settings = GatewaySettings::from_config(
+        &json!({"platforms": {"telegram": {"home_channel": {"chat_id": "home-1", "thread_id": "7"}}}}),
+        &|_| None,
+    );
+    let h = harness_with(settings, &[("TELEGRAM_ALLOWED_USERS", "1")], None);
+    h.router.handle(dm("777", "let me in")).await;
+    h.router.handle(dm("777", "hello?")).await;
+    h.router.wait_idle().await;
+    let sent = h.platform.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].chat_id, "home-1");
+    assert!(
+        sent[0]
+            .text
+            .starts_with("⚠️ Dropped a message from unrecognized telegram user")
+    );
+    assert!(sent[0].text.contains("TELEGRAM_ALLOWED_USERS"));
+    assert!(sent[0].text.contains("777"));
+    assert!(sent.iter().all(|message| message.chat_id != "777"));
+    assert!(h.runner.seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
