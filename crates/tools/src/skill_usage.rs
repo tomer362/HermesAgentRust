@@ -1634,21 +1634,29 @@ mod tests {
         let subscription = subscribe_lifecycle(Arc::new(move |event: &SkillLifecycleEvent| {
             sink.lock().unwrap().push(event.clone());
         }));
-        record_created_with_context(profile, "demo", true, Some("task-1"), Some("sess-1"));
-        bump_use_with_context(profile, "demo", Some("task-1"), Some("sess-1"));
-        bump_use_with_context(profile, "demo", Some("task-1"), Some("sess-1"));
-        bump_patch_with_action(profile, "demo", "patch", None, None);
-        bump_use_with_context(profile, "demo", None, None);
-        let _ = set_state(profile, "demo", STATE_STALE);
-        let _ = set_state(profile, "demo", STATE_STALE);
-        let _ = set_state(profile, "demo", STATE_ARCHIVED);
-        let _ = set_state(profile, "demo", STATE_ACTIVE);
-        record_installed(profile, "meshlike:model-3d");
+        const SKILL: &str = "lifecycle-demo";
+        const PLUGIN_SKILL: &str = "meshlike:lifecycle-model-3d";
+        record_created_with_context(profile, SKILL, true, Some("task-1"), Some("sess-1"));
+        bump_use_with_context(profile, SKILL, Some("task-1"), Some("sess-1"));
+        bump_use_with_context(profile, SKILL, Some("task-1"), Some("sess-1"));
+        bump_patch_with_action(profile, SKILL, "patch", None, None);
+        bump_use_with_context(profile, SKILL, None, None);
+        let _ = set_state(profile, SKILL, STATE_STALE);
+        let _ = set_state(profile, SKILL, STATE_STALE);
+        let _ = set_state(profile, SKILL, STATE_ARCHIVED);
+        let _ = set_state(profile, SKILL, STATE_ACTIVE);
+        record_installed(profile, PLUGIN_SKILL);
         drop(subscription);
         // Delivery after unsubscribe is a no-op.
-        bump_view(profile, "demo");
+        bump_view(profile, SKILL);
 
-        let events = events.lock().unwrap().clone();
+        let events: Vec<SkillLifecycleEvent> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.skill_name == SKILL || event.skill_name == PLUGIN_SKILL)
+            .cloned()
+            .collect();
         let actions: Vec<&str> = events.iter().map(|event| event.action.as_str()).collect();
         assert_eq!(
             actions,
@@ -1685,17 +1693,17 @@ mod tests {
 
         // Plugin-provided skills appear in usage_report with provenance "plugin" and never in
         // curated_report/unmanaged reporting.
-        let rows = usage_report_with_plugin_skills(profile, &["meshlike:model-3d".to_owned()]);
+        let rows = usage_report_with_plugin_skills(profile, &[PLUGIN_SKILL.to_owned()]);
         let plugin_row = rows
             .iter()
-            .find(|row| row.get("name").and_then(Value::as_str) == Some("meshlike:model-3d"))
+            .find(|row| row.get("name").and_then(Value::as_str) == Some(PLUGIN_SKILL))
             .unwrap();
         assert_eq!(plugin_row["provenance"], "plugin");
         assert_eq!(plugin_row["use_count"], 0);
         assert!(
             curated_report(profile)
                 .iter()
-                .all(|row| row.get("name").and_then(Value::as_str) != Some("meshlike:model-3d"))
+                .all(|row| row.get("name").and_then(Value::as_str) != Some(PLUGIN_SKILL))
         );
     }
 
