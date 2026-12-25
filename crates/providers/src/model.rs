@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt, stream};
 use hermes_config::model::NativeConfig;
-use hermes_contracts::{Message, ModelReply, TokenUsage, ToolCall};
+use hermes_contracts::{Message, ModelReply, ServiceTier, TokenUsage, ToolCall};
 use hermes_runtime::compaction::{FailureKind, ModelFailure};
 use hermes_runtime::{AdapterError, Model, SummaryRoute, TextOutput};
 use reqwest::{Client, Url};
@@ -152,7 +152,7 @@ impl ChatModel {
     }
 
     /// Apply a per-request service-tier override on routes that carry one (`chat_completions`,
-    /// `codex_responses`). Other wire adapters keep their existing request shape.
+    /// `codex_responses`, and Anthropic Messages `speed: fast` for fast-capable models).
     pub fn set_service_tier(&mut self, service_tier: Option<String>) {
         let service_tier = service_tier
             .map(|tier| tier.trim().to_owned())
@@ -160,7 +160,8 @@ impl ChatModel {
         match self {
             Self::Fixture(_) => {}
             Self::Completions(model) => model.service_tier = service_tier,
-            Self::Messages(_) | Self::Bedrock(_) | Self::Gemini(_) => {}
+            Self::Messages(model) => model.set_service_tier(service_tier),
+            Self::Bedrock(_) | Self::Gemini(_) => {}
             Self::Responses(model) => model.service_tier = service_tier,
         }
     }
@@ -480,7 +481,7 @@ pub struct Completions {
 impl Completions {
     fn billing_route(&self) -> hermes_runtime::pricing::BillingRoute {
         hermes_runtime::pricing::BillingRoute {
-            provider: String::new(),
+            provider: self.provider.clone().unwrap_or_default(),
             model: self.model.clone(),
             base_url: self.endpoint.as_str().to_owned(),
         }
@@ -767,7 +768,11 @@ impl Completions {
         let completion: Completion = serde_json::from_slice(&body).map_err(|_| {
             summary_failure(FailureKind::InvalidJson, "invalid model response", None)
         })?;
-        let usage = normalize_usage(completion.usage.as_ref(), UsageMode::Chat);
+        let usage = normalize_usage_with_tier(
+            completion.usage.as_ref(),
+            UsageMode::Chat,
+            completion.service_tier.as_deref(),
+        );
         let choice = completion.choices.into_iter().next().ok_or_else(|| {
             summary_failure(FailureKind::Empty, "model response has no choices", usage)
         })?;
@@ -941,6 +946,7 @@ impl Completions {
         let completion: Completion = serde_json::from_slice(&body)
             .map_err(|_| io::Error::other("invalid model response"))?;
         let usage = completion.usage.clone();
+        let served_tier = completion.service_tier.clone();
         let choice = completion
             .choices
             .into_iter()
@@ -965,14 +971,26 @@ impl Completions {
         let calls = message.tool_calls.unwrap_or_default();
         let reason = choice.finish_reason.as_deref();
         if reason.is_some_and(is_length) && (calls.is_empty() || tools_enabled) {
-            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            report_normalized_usage_with_tier(
+                output,
+                usage.as_ref(),
+                UsageMode::Chat,
+                served_tier.as_deref(),
+            )
+            .await?;
             return Ok(Attempt::Truncated {
                 text: message.content.unwrap_or_default(),
                 has_call: !calls.is_empty(),
             });
         }
         if reason.is_some_and(is_content_filter) && calls.is_empty() {
-            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            report_normalized_usage_with_tier(
+                output,
+                usage.as_ref(),
+                UsageMode::Chat,
+                served_tier.as_deref(),
+            )
+            .await?;
             return Ok(Attempt::Refused(message.content.unwrap_or_default()));
         }
         if tools_enabled
@@ -983,7 +1001,13 @@ impl Completions {
                 .into_iter()
                 .map(WireCall::into_call)
                 .collect::<Result<_, _>>()?;
-            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            report_normalized_usage_with_tier(
+                output,
+                usage.as_ref(),
+                UsageMode::Chat,
+                served_tier.as_deref(),
+            )
+            .await?;
             return Ok(Attempt::Reply(ModelReply::ToolCalls {
                 reasoning,
                 calls,
@@ -996,7 +1020,13 @@ impl Completions {
             );
         }
         let content = message.content.unwrap_or_default();
-        report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+        report_normalized_usage_with_tier(
+            output,
+            usage.as_ref(),
+            UsageMode::Chat,
+            served_tier.as_deref(),
+        )
+        .await?;
         if truncation::strip_think_blocks(&content).trim().is_empty() {
             let thinking = !reasoning.is_empty()
                 || [&message.reasoning_content, &message.reasoning]
@@ -1248,6 +1278,8 @@ struct Completion {
     choices: Vec<Choice>,
     #[serde(default)]
     usage: Option<Value>,
+    #[serde(default)]
+    service_tier: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -1262,7 +1294,18 @@ pub(super) async fn report_normalized_usage(
     usage: Option<&Value>,
     mode: UsageMode,
 ) -> Result<(), AdapterError> {
-    let Some(usage) = normalize_usage(usage, mode) else {
+    report_normalized_usage_with_tier(output, usage, mode, None).await
+}
+
+/// Report normalized usage with an optional response-level served `service_tier`
+/// (OpenAI reports it on the response body, not inside `usage`).
+pub(super) async fn report_normalized_usage_with_tier(
+    output: &mut TextOutput<'_>,
+    usage: Option<&Value>,
+    mode: UsageMode,
+    service_tier: Option<&str>,
+) -> Result<(), AdapterError> {
+    let Some(usage) = normalize_usage_with_tier(usage, mode, service_tier) else {
         return Ok(());
     };
     output.report_usage(usage).await.map_err(io::Error::other)?;
@@ -1271,6 +1314,16 @@ pub(super) async fn report_normalized_usage(
 
 /// The provider's usage object as normalized counters; `None` without an object.
 pub(super) fn normalize_usage(usage: Option<&Value>, mode: UsageMode) -> Option<TokenUsage> {
+    normalize_usage_with_tier(usage, mode, None)
+}
+
+/// Normalized counters plus per-response pricing metadata (served tier, Anthropic fast mode and
+/// a provider-reported actual cost such as OpenRouter `usage.cost`).
+pub(super) fn normalize_usage_with_tier(
+    usage: Option<&Value>,
+    mode: UsageMode,
+    service_tier: Option<&str>,
+) -> Option<TokenUsage> {
     let usage = usage.filter(|usage| usage.is_object())?;
     let (raw_input, output_tokens, cache_read_tokens, cache_write_tokens) = match mode {
         UsageMode::Chat => (
@@ -1336,6 +1389,19 @@ pub(super) fn normalize_usage(usage: Option<&Value>, mode: UsageMode) -> Option<
     let cache_write_1h_tokens =
         first_nonzero(usage, &[&["cache_creation", "ephemeral_1h_input_tokens"]])
             .min(cache_write_tokens);
+    let served_tier = service_tier
+        .map(str::trim)
+        .filter(|tier| !tier.is_empty())
+        .or_else(|| usage.get("service_tier").and_then(Value::as_str))
+        .map(ServiceTier::from_wire)
+        .unwrap_or_default();
+    let fast_mode = usage
+        .get("speed")
+        .and_then(Value::as_str)
+        .is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast"));
+    let actual_cost_usd = ["cost", "total_cost"]
+        .iter()
+        .find_map(|key| usage_cost(usage.get(*key)));
     Some(TokenUsage {
         input_tokens,
         output_tokens,
@@ -1343,7 +1409,20 @@ pub(super) fn normalize_usage(usage: Option<&Value>, mode: UsageMode) -> Option<
         cache_write_tokens,
         reasoning_tokens,
         cache_write_1h_tokens,
+        service_tier: served_tier,
+        fast_mode,
+        actual_cost_usd,
     })
+}
+
+/// A provider-reported non-negative finite USD cost (number or numeric string, never a bool).
+fn usage_cost(value: Option<&Value>) -> Option<f64> {
+    let value = match value? {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (value.is_finite() && value >= 0.0).then_some(value)
 }
 
 fn first_nonzero(value: &Value, paths: &[&[&str]]) -> u64 {
@@ -1840,6 +1919,8 @@ struct StreamFrame {
     #[serde(default)]
     choices: Vec<StreamChoice>,
     usage: Option<Value>,
+    #[serde(default)]
+    service_tier: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1894,6 +1975,7 @@ async fn read_stream(
     let mut finish = None;
     let mut calls = BTreeMap::<usize, PartialCall>::new();
     let mut usage = None;
+    let mut served_tier: Option<String> = None;
     let mut watch = repetition::RunawayStreamWatch::new();
     let mut reasoning_watch = repetition::RunawayStreamWatch::new();
     let mut detail_watch = repetition::RunawayStreamWatch::new();
@@ -1911,6 +1993,9 @@ async fn read_stream(
         }
         let frame: StreamFrame = serde_json::from_str(&event.data)
             .map_err(|_| io::Error::other("invalid model stream frame"))?;
+        if let Some(tier) = frame.service_tier.filter(|tier| !tier.trim().is_empty()) {
+            served_tier = Some(tier);
+        }
         if let Some(frame_usage) = frame.usage {
             usage = Some(frame_usage);
         }
@@ -2020,19 +2105,37 @@ async fn read_stream(
     );
     let reply = match finish.as_deref() {
         Some(reason) if is_length(reason) && (calls.is_empty() || tools_enabled) => {
-            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            report_normalized_usage_with_tier(
+                output,
+                usage.as_ref(),
+                UsageMode::Chat,
+                served_tier.as_deref(),
+            )
+            .await?;
             return Ok(Attempt::Truncated {
                 text,
                 has_call: !calls.is_empty(),
             });
         }
         Some(reason) if is_content_filter(reason) && calls.is_empty() => {
-            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            report_normalized_usage_with_tier(
+                output,
+                usage.as_ref(),
+                UsageMode::Chat,
+                served_tier.as_deref(),
+            )
+            .await?;
             return Ok(Attempt::Refused(text));
         }
         Some(reason) if reason.eq_ignore_ascii_case("stop") && calls.is_empty() => {
             if truncation::strip_think_blocks(&text).trim().is_empty() {
-                report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+                report_normalized_usage_with_tier(
+                    output,
+                    usage.as_ref(),
+                    UsageMode::Chat,
+                    served_tier.as_deref(),
+                )
+                .await?;
                 return Ok(Attempt::Blank {
                     thinking: saw_reasoning || !reasoning.is_empty(),
                     inline: !text.trim().is_empty(),
@@ -2060,7 +2163,13 @@ async fn read_stream(
             );
         }
     };
-    report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+    report_normalized_usage_with_tier(
+        output,
+        usage.as_ref(),
+        UsageMode::Chat,
+        served_tier.as_deref(),
+    )
+    .await?;
     Ok(Attempt::Reply(reply))
 }
 

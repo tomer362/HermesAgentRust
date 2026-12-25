@@ -818,6 +818,13 @@ fn parse_message(
         .and_then(|referenced| referenced.get("content"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    event.reply_to_is_own_message = bot_id.is_some_and(|bot_id| {
+        referenced
+            .and_then(|referenced| referenced.get("author"))
+            .and_then(|author| id_text(author.get("id")))
+            .as_deref()
+            == Some(bot_id)
+    });
     event.timestamp = parse_timestamp(message.get("timestamp"));
 
     let mut channel_keys = HashSet::new();

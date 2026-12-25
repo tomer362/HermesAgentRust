@@ -90,6 +90,15 @@ async fn due_interval_runs_advances_and_is_not_replayed() {
     assert_eq!(job["next_run_at"], "2030-01-01T11:01:00+00:00");
     assert_eq!(job["last_status"], "ok");
     assert_eq!(job["last_dispatch"]["kind"], "on_time");
+    let log = fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+    assert!(
+        log.contains("INFO cron.scheduler: Running job 'j' (ID: j)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("INFO cron.scheduler: Job 'j' completed successfully"),
+        "{log}"
+    );
     let claims = SqliteCronClaims::open(root.into()).await.unwrap();
     assert!(claims.get("j").await.unwrap().is_none());
     assert_eq!(

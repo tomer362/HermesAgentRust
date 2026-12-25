@@ -13,8 +13,11 @@
 //! 5. persists pending events and route ownership so queued/interrupted turns resume after a
 //!    restart, and refuses new turns while the shared drain marker is active.
 //!
-//! Not ported: home-channel owner notices, reply-to/media context, and streaming edits.
-//! `/new`, `/reset`, `/queue`, `/steer`, `/stop`, `/approve` and `/deny` are handled.
+//! Not ported: streaming edits.
+//! `/new`, `/reset`, `/status`, `/model`, `/approvals`, `/help`, `/whoami`, `/queue`, `/steer`,
+//! `/stop`, `/approve`, `/deny` and `/rollback` are handled; inbound replies carry reply/media
+//! context, bot-authored traffic passes the loop guard, idle/daily reset policy is applied on
+//! access, and admitted events are mirrored into the durable SQLite admission FIFO.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -36,17 +39,20 @@ use crate::approval::{
     approval_timeout_for_profile, authority_for_source as approval_authority_for_source,
 };
 use crate::authz::{AuthzNames, is_authorized_with_config, unauthorized_dm_behavior};
+use crate::bot_loop_guard::{BotLoopGuard, BotTurnResult, configured_bot_user};
 use crate::chunking::chunk_markdown_message_with;
 use crate::clarify::{
     CANCELLED, ClarifyRegistry, MessagingClarifyPrompt, TextOutcome, authority_for_source,
     clarify_timeout_for_profile,
 };
 use crate::continuity::{LifecycleTracker, drain_requested};
+use crate::inbound_context;
 use crate::pairing::{self, PairingStore};
 use crate::platform::{ChatType, MessageEvent, MessageType, Platform, PlatformId, SessionSource};
-use crate::routes::RouteIndex;
+use crate::routes::{ModelOverride, RouteIndex};
 use crate::session_key::build_session_key;
 use crate::settings::{BusyMode, DmBehavior, GatewaySettings};
+use crate::unauthorized::{UnauthorizedOwnerNotifier, owner_hint};
 
 /// Upstream `gateway.turn_error`.
 pub const TURN_ERROR_REPLY: &str = "Sorry, I encountered an error.";
@@ -65,6 +71,14 @@ pub const QUEUE_COMMAND_ACK: &str = "⏳ Queued for the next turn.";
 pub const STEER_COMMAND_ACK: &str = "⚡ Steering the current turn.";
 pub const STEER_QUEUED_REPLY: &str = "⏳ Steer queued for the next turn.";
 pub const STOP_REPLY: &str = "⚡ Stopped the current task.";
+/// Upstream `QUEUE_FULL_REPLY` (`gateway/session_ingress.py`).
+pub const QUEUE_FULL_REPLY: &str = "⏳ Too many messages are already waiting in this conversation; send this again after the current reply.";
+/// Upstream `ALREADY_ADMITTED_REPLY` (`gateway/session_ingress.py`).
+pub const ALREADY_ADMITTED_REPLY: &str = "⚠️ Hermes already received a different message under this message id, so this version was not saved. Send it again as a new message to continue.";
+/// Usage line for `/model`.
+pub const MODEL_USAGE_REPLY: &str = "Usage: /model [<name> [--provider <slug>] | reset]";
+/// Supported gateway slash commands listed by `/help`.
+pub const HELP_REPLY: &str = "Supported commands:\n/new [title], /reset — start a fresh session\n/status — show session, model, state and approvals\n/model [<name> [--provider <slug>]] | /model reset — show or switch this chat's model\n/approvals [manual|smart|off] — show or set the approval mode\n/queue <message>, /steer <message>, /stop — queue, steer or stop turns\n/approve [all] [session|always], /deny [all] [reason] — answer pending approvals\n/rollback [n] — list or restore filesystem checkpoints";
 
 /// One agent turn the router asks for.
 pub struct TurnRequest {
@@ -82,6 +96,8 @@ pub struct TurnRequest {
     pub approval: Option<Arc<dyn hermes_runtime::approval::ApprovalPrompt>>,
     /// Gateway conversation routing key (session-key route) for background process routing.
     pub session_key: Option<String>,
+    /// Session-scoped `/model` override persisted on the route (non-secret keys only).
+    pub model_override: Option<ModelOverride>,
 }
 
 /// Runs agent turns; the production runner is [`crate::api_server::AgentTurnRunner`].
@@ -138,6 +154,12 @@ enum Admission {
     Steered { ack: Option<String> },
 }
 
+enum AdmissionRecord {
+    Proceed(Option<i64>),
+    Dropped,
+    Reply(&'static str),
+}
+
 pub struct GatewayRouter {
     platforms: HashMap<PlatformId, Route>,
     settings: GatewaySettings,
@@ -153,6 +175,8 @@ pub struct GatewayRouter {
     tasks: TaskTracker,
     shutdown: CancellationToken,
     lifecycle: Arc<LifecycleTracker>,
+    bot_loop: BotLoopGuard,
+    owner_notices: Mutex<UnauthorizedOwnerNotifier>,
 }
 
 /// `/name args` → (`/name` lower-cased without an `@bot` suffix, args).
@@ -190,30 +214,23 @@ fn busy_ack(mode: BusyMode, elapsed: Duration) -> String {
     }
 }
 
-/// Upstream `unauthorized_owner_hint`, for the log.
-fn owner_hint(platform: &str, source: &SessionSource, names: &AuthzNames) -> String {
-    let user_id = source.user_id.as_deref().unwrap_or_default();
-    let name: String = source
-        .user_name
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
-        .filter(|ch| !"@<>[]()`*_~#".contains(*ch) && !ch.is_control())
-        .take(64)
-        .collect();
-    let name = name.trim();
-    let who = if name.is_empty() {
-        user_id.to_owned()
-    } else {
-        format!("{name} ({user_id})")
-    };
-    let allowlist = names.allowed_users_env.as_deref().map_or_else(
-        || "add the ID to this platform's allowed-users list and restart the gateway".to_owned(),
-        |env_var| format!("add the ID to {env_var} in the profile .env and restart the gateway"),
-    );
+fn bot_conversation(profile: Option<&str>, source: &SessionSource) -> String {
+    // One budget per conversation, not per sender pair: a per-pair key would hand N bots N budgets.
     format!(
-        "Dropped a message from unrecognized {platform} user {who}. If that is you or someone you trust, {allowlist}; or set `unauthorized_dm_behavior: pair` for {platform} in config.yaml so unknown senders receive a pairing code you can approve with `hermes pairing approve {platform} <code>`."
+        "{}:{}:{}",
+        profile.unwrap_or_default(),
+        source.platform,
+        source.chat_id
     )
+}
+
+fn approval_mode_name(mode: hermes_config::approval::ApprovalMode) -> &'static str {
+    use hermes_config::approval::ApprovalMode;
+    match mode {
+        ApprovalMode::Manual => "manual",
+        ApprovalMode::Smart => "smart",
+        ApprovalMode::Off => "off",
+    }
 }
 
 impl GatewayRouter {
@@ -227,6 +244,7 @@ impl GatewayRouter {
     ) -> Self {
         let profile_root = routes.profile_root();
         let lifecycle = Arc::new(LifecycleTracker::new(&profile_root));
+        let bot_loop = BotLoopGuard::new(settings.bot_loop_guard.clone());
         Self {
             platforms: HashMap::new(),
             settings,
@@ -242,6 +260,8 @@ impl GatewayRouter {
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             lifecycle,
+            bot_loop,
+            owner_notices: Mutex::new(UnauthorizedOwnerNotifier::default()),
         }
     }
 
@@ -310,9 +330,44 @@ impl GatewayRouter {
     }
 
     /// Resume pending events persisted before a restart. Every event is re-authorized by
-    /// [`Self::handle`], so changed allowlists/pairing fail closed.
+    /// [`Self::handle`], so changed allowlists/pairing fail closed. The durable SQLite admission
+    /// FIFO supplies global arrival order; older route-file pending events are the fallback.
     pub async fn resume_pending(self: &Arc<Self>) {
-        let pending = self.routes.pending_events();
+        if let Err(error) = hermes_sqlite::recover_running_gateway_admissions(&self.profile_root) {
+            eprintln!("[gateway] could not recover running admissions: {error:#}");
+        }
+        let admissions = hermes_sqlite::pending_gateway_admissions(&self.profile_root, None)
+            .unwrap_or_else(|error| {
+                eprintln!("[gateway] could not read pending admissions: {error:#}");
+                Vec::new()
+            });
+        let pending: Vec<(String, MessageEvent)> = if admissions.is_empty() {
+            self.routes.pending_events()
+        } else {
+            admissions
+                .into_iter()
+                .filter_map(|row| {
+                    let mut event: MessageEvent = match serde_json::from_str(&row.payload) {
+                        Ok(event) => event,
+                        Err(error) => {
+                            eprintln!(
+                                "[gateway] dropping unreadable admission {}: {error}",
+                                row.seq
+                            );
+                            let _ = hermes_sqlite::settle_gateway_admission(
+                                &self.profile_root,
+                                row.seq,
+                                hermes_sqlite::AdmissionStatus::Cancelled,
+                                Some("invalid_payload"),
+                            );
+                            return None;
+                        }
+                    };
+                    event.admission_seq = Some(row.seq);
+                    Some((row.session_key, event))
+                })
+                .collect()
+        };
         if pending.is_empty() {
             return;
         }
@@ -486,6 +541,7 @@ impl GatewayRouter {
     }
 
     async fn handle_event(self: &Arc<Self>, event: MessageEvent, resumed: bool) {
+        let mut event = event;
         let Some(route) = self.platforms.get(&event.source.platform) else {
             eprintln!(
                 "[gateway] dropping a message for unserved platform {}",
@@ -495,21 +551,31 @@ impl GatewayRouter {
         };
         let platform = route.platform.clone();
         let env = self.env.clone();
+        let names = route.authz.clone();
         let key = self.session_key(&event.source);
+        // Platforms without a native bot flag (Matrix, Signal, IRC, ...) can opt peer bots in
+        // through `platforms.<name>.extra.bot_users`; mark them before authz and the loop guard.
+        if !event.source.is_bot
+            && configured_bot_user(
+                self.settings.platform(event.source.platform.as_str()),
+                event.source.user_id.as_deref(),
+            )
+        {
+            event.source.is_bot = true;
+        }
         if !is_authorized_with_config(
             &event.source,
-            &route.authz,
+            &names,
             self.pairing.as_ref(),
             &|name| env(name),
             self.settings.platform(event.source.platform.as_str()),
         ) {
-            let _ = self.routes.remove_pending(&key, &event);
-            self.unauthorized(&platform, &route.authz, &event.source)
-                .await;
+            self.drop_event(&key, &event, "unauthorized");
+            self.unauthorized(&platform, &names, &event.source).await;
             return;
         }
         if event.text.trim().is_empty() && event.media.is_empty() {
-            let _ = self.routes.remove_pending(&key, &event);
+            self.drop_event(&key, &event, "empty");
             return;
         }
         if drain_requested(&self.profile_root) {
@@ -526,6 +592,49 @@ impl GatewayRouter {
             )
             .await;
             return;
+        }
+        // Bot-to-bot loop guard: admits only authorized bot traffic, caps the per-conversation
+        // sliding budget with a cooldown, and applies the chain rules (hops, duplicate asks,
+        // answer-to-an-answer, billing/auth hold).
+        let conversation = bot_conversation(self.profile.as_deref(), &event.source);
+        if event.source.is_bot {
+            let (allowed, state) = self.bot_loop.admit(&conversation);
+            if !allowed {
+                eprintln!(
+                    "[gateway] Bot loop guard dropped a bot message in {} chat {} ({state})",
+                    event.source.platform, event.source.chat_id
+                );
+                self.drop_event(&key, &event, "bot_loop_guard");
+                return;
+            }
+        }
+        {
+            let (allowed, state) = self.bot_loop.chain_admit(
+                &conversation,
+                event.source.user_id.as_deref().unwrap_or_default(),
+                &event.text,
+                event.source.is_bot,
+            );
+            if !allowed {
+                eprintln!(
+                    "[gateway] Bot loop guard ended a bot exchange in {} chat {} ({state})",
+                    event.source.platform, event.source.chat_id
+                );
+                self.drop_event(&key, &event, "bot_loop_guard");
+                return;
+            }
+        }
+        // Idle/daily reset policy is evaluated on user-activity turns only (not slash commands,
+        // which must keep their command text intact).
+        if !event.text.trim_start().starts_with('/')
+            && !self.is_busy(&key)
+            && let Some(note) = self.apply_reset_policy(&key, &platform, &event).await
+        {
+            event.text = if event.text.trim().is_empty() {
+                note
+            } else {
+                format!("{note}\n\n{}", event.text)
+            };
         }
         // A typed reply to a pending clarify intercepts before commands/busy admission so a
         // numeric choice or free-text answer unblocks the waiting tool instead of queueing as a
@@ -552,6 +661,41 @@ impl GatewayRouter {
             }
             if command == "/stop" {
                 self.stop(&key, &platform, &event).await;
+                return;
+            }
+            if command == "/status" {
+                let reply = self.status_reply(&key);
+                self.send_reply(&platform, &event, &reply).await;
+                return;
+            }
+            if command == "/model" {
+                let reply = self.model_reply(&key, &args);
+                self.send_reply(&platform, &event, &reply).await;
+                return;
+            }
+            if command == "/approvals" {
+                let reply = self.approvals_reply(&key, &args);
+                self.send_reply(&platform, &event, &reply).await;
+                return;
+            }
+            if command == "/help" {
+                self.send_reply(&platform, &event, HELP_REPLY).await;
+                return;
+            }
+            if command == "/whoami" {
+                let reply = format!(
+                    "Platform: {}\nChat: {}\nUser: {}\nSession key: {}",
+                    event.source.platform,
+                    event.source.chat_type.as_str(),
+                    event.source.user_id.as_deref().unwrap_or("?"),
+                    key
+                );
+                self.send_reply(&platform, &event, &reply).await;
+                return;
+            }
+            if command == "/version" {
+                let reply = format!("Hermes Agent v{}", env!("CARGO_PKG_VERSION"));
+                self.send_reply(&platform, &event, &reply).await;
                 return;
             }
             if command == "/rollback" {
@@ -594,6 +738,256 @@ impl GatewayRouter {
         }
         self.admit(key, platform, event, InboundCommand::Auto, resumed)
             .await;
+    }
+
+    fn drop_event(&self, key: &str, event: &MessageEvent, outcome: &str) {
+        let _ = self.routes.remove_pending(key, event);
+        if let Some(seq) = event.admission_seq {
+            let _ = hermes_sqlite::settle_gateway_admission(
+                &self.profile_root,
+                seq,
+                hermes_sqlite::AdmissionStatus::Cancelled,
+                Some(outcome),
+            );
+        }
+    }
+
+    async fn apply_reset_policy(
+        &self,
+        key: &str,
+        platform: &Arc<dyn Platform>,
+        event: &MessageEvent,
+    ) -> Option<String> {
+        let policy = &self.settings.session_reset;
+        if policy.mode == crate::settings::SessionResetMode::None {
+            return None;
+        }
+        let reset = match self
+            .routes
+            .reset_for_policy(key, policy, chrono::Local::now())
+        {
+            Ok(Some(reset)) => reset,
+            Ok(None) => return None,
+            Err(error) => {
+                eprintln!("[gateway] could not apply the session reset policy for {key}: {error}");
+                return None;
+            }
+        };
+        self.clarify.clear_session(key);
+        self.cancel_session_approvals(key, platform, "auto_reset")
+            .await;
+        if policy.notify
+            && reset.had_activity
+            && !policy.excludes_notice(event.source.platform.as_str())
+        {
+            let notice = format!(
+                "◐ Session automatically reset ({}). Conversation history cleared.\nUse /resume to browse and restore a previous session.\nAdjust reset timing in config.yaml under session_reset.",
+                policy.reason_text(reset.reason)
+            );
+            let thread = event.source.thread_id.clone();
+            self.send(
+                platform,
+                &event.source.chat_id,
+                &notice,
+                None,
+                thread.as_deref(),
+            )
+            .await;
+        }
+        Some(match reset.reason {
+            "daily" => "[System note: The user's session was automatically reset by the daily schedule. This is a fresh conversation with no prior context.]".to_owned(),
+            _ => "[System note: The user's previous session expired due to inactivity. This is a fresh conversation with no prior context.]".to_owned(),
+        })
+    }
+
+    fn configured_model_route(&self) -> (Option<String>, Option<String>) {
+        let Ok(source) = hermes_config::profile_config::read_config(&self.profile_root) else {
+            return (None, None);
+        };
+        let Ok(config) =
+            hermes_config::model::ModelConfig::parse_for_profile(&self.profile_root, &source)
+        else {
+            return (None, None);
+        };
+        (config.model, config.provider)
+    }
+
+    fn status_reply(&self, key: &str) -> String {
+        let (default_model, default_provider) = self.configured_model_route();
+        let override_ = self.routes.model_override(key);
+        let model = override_
+            .as_ref()
+            .and_then(|item| item.model.clone())
+            .or(default_model)
+            .unwrap_or_else(|| "(not configured)".to_owned());
+        let provider = override_
+            .as_ref()
+            .and_then(|item| item.provider.clone())
+            .or(default_provider)
+            .unwrap_or_else(|| "default".to_owned());
+        let session_id = self
+            .routes
+            .get(key)
+            .map_or_else(|| "(none yet)".to_owned(), |id| id.to_string());
+        let (running, queued) = {
+            let sessions = self.lock_sessions();
+            match sessions.get(key) {
+                Some(busy) => (true, busy.queue.len()),
+                None => (false, 0),
+            }
+        };
+        let state = if running {
+            if queued > 0 {
+                format!("running ({queued} queued)")
+            } else {
+                "running".to_owned()
+            }
+        } else {
+            "idle".to_owned()
+        };
+        let approval_mode = hermes_config::profile_config::read_config(&self.profile_root)
+            .ok()
+            .and_then(|source| hermes_config::approval::ApprovalPolicy::parse(&source).ok())
+            .map_or("smart", |policy| approval_mode_name(policy.mode));
+        let pending_approvals = self.approvals.pending_for_session(key).len();
+        format!(
+            "Session Status\nSession ID: {session_id}\nSession Key: {key}\nModel: {model}\nProvider: {provider}\nState: {state}\nApprovals: {approval_mode} ({pending_approvals} pending)"
+        )
+    }
+
+    fn model_reply(&self, key: &str, args: &str) -> String {
+        let (default_model, default_provider) = self.configured_model_route();
+        let existing = self.routes.model_override(key);
+        let current_model = existing
+            .as_ref()
+            .and_then(|item| item.model.clone())
+            .or_else(|| default_model.clone())
+            .unwrap_or_else(|| "(not configured)".to_owned());
+        let current_provider = existing
+            .as_ref()
+            .and_then(|item| item.provider.clone())
+            .or_else(|| default_provider.clone());
+        let args = args.trim();
+        if args.is_empty() {
+            let mut reply = format!("Current model: {current_model}");
+            if let Some(provider) = current_provider.as_deref() {
+                reply.push_str(&format!(" (provider: {provider})"));
+            }
+            if existing.is_some() {
+                reply.push_str(" [session override]");
+            }
+            reply.push_str(&format!("\n{MODEL_USAGE_REPLY}"));
+            return reply;
+        }
+        if args.eq_ignore_ascii_case("reset") {
+            if let Err(error) = self.routes.set_model_override(key, None) {
+                return format!("Failed to save model override: {error}");
+            }
+            let shown = default_model.unwrap_or_else(|| "(not configured)".to_owned());
+            return if existing.is_some() {
+                format!("✅ Session model override cleared. Using the default model: {shown}")
+            } else {
+                format!("No session model override is active. Using the default model: {shown}")
+            };
+        }
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        let mut model: Option<String> = None;
+        let mut provider: Option<String> = None;
+        let mut index = 0;
+        while index < tokens.len() {
+            let token = tokens[index];
+            if token == "--provider" {
+                let Some(value) = tokens.get(index + 1) else {
+                    return MODEL_USAGE_REPLY.to_owned();
+                };
+                provider = Some((*value).to_owned());
+                index += 2;
+                continue;
+            }
+            if let Some(value) = token.strip_prefix("--provider=") {
+                provider = Some(value.to_owned());
+                index += 1;
+                continue;
+            }
+            if token == "--session" {
+                index += 1;
+                continue;
+            }
+            if token.starts_with("--") || model.is_some() {
+                return MODEL_USAGE_REPLY.to_owned();
+            }
+            model = Some(token.to_owned());
+            index += 1;
+        }
+        let Some(model) = model.map(|value| value.trim().to_owned()).filter(|value| {
+            !value.is_empty() && value.len() <= 200 && !value.contains(['\n', '\r', '\0'])
+        }) else {
+            return MODEL_USAGE_REPLY.to_owned();
+        };
+        let provider = provider
+            .or_else(|| existing.as_ref().and_then(|item| item.provider.clone()))
+            .or(default_provider)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 80
+                    && value
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-' | ':'))
+            });
+        let override_ = ModelOverride {
+            model: Some(model.clone()),
+            provider: provider.clone(),
+            base_url: existing.and_then(|item| item.base_url),
+        };
+        match self.routes.set_model_override(key, Some(override_)) {
+            Ok(Some(saved)) => {
+                let saved_model = saved.model.unwrap_or(model);
+                match saved.provider {
+                    Some(provider) => {
+                        format!(
+                            "✅ Model switched to {saved_model} (provider: {provider}) for this chat."
+                        )
+                    }
+                    None => format!("✅ Model switched to {saved_model} for this chat."),
+                }
+            }
+            Ok(None) => "Failed to save model override: empty override.".to_owned(),
+            Err(error) => format!("Failed to save model override: {error}"),
+        }
+    }
+
+    fn approvals_reply(&self, _key: &str, args: &str) -> String {
+        use hermes_config::approval::ApprovalPolicy;
+        let requested = args.trim().to_ascii_lowercase();
+        if !requested.is_empty() {
+            if !matches!(requested.as_str(), "manual" | "smart" | "off") {
+                return "Usage: /approvals [manual|smart|off]".to_owned();
+            }
+            if let Err(error) =
+                hermes_config::profile_config::set_approval_mode(&self.profile_root, &requested)
+            {
+                return format!("Failed to save approval mode: {error:#}");
+            }
+            let policy = hermes_config::profile_config::read_config(&self.profile_root)
+                .ok()
+                .and_then(|source| ApprovalPolicy::parse(&source).ok());
+            let Some(policy) = policy else {
+                return "Failed to load approval mode.".to_owned();
+            };
+            let effective = approval_mode_name(policy.mode);
+            if effective != requested {
+                return format!(
+                    "Approval mode remains {effective}; the requested value did not become effective."
+                );
+            }
+            return format!("Approval mode: {effective} (persistent profile setting).");
+        }
+        let mode = hermes_config::profile_config::read_config(&self.profile_root)
+            .ok()
+            .and_then(|source| ApprovalPolicy::parse(&source).ok())
+            .map_or("smart", |policy| approval_mode_name(policy.mode));
+        format!("Approval mode: {mode} (persistent profile setting).")
     }
 
     async fn rollback_reply(&self, key: &str, arg: &str) -> String {
@@ -745,14 +1139,65 @@ impl GatewayRouter {
         .await;
     }
 
+    fn record_admission(
+        &self,
+        key: &str,
+        event: &mut MessageEvent,
+        resumed: bool,
+    ) -> AdmissionRecord {
+        if resumed && event.admission_seq.is_some() {
+            return AdmissionRecord::Proceed(event.admission_seq);
+        }
+        let mut probe = event.clone();
+        probe.admission_seq = None;
+        let Ok(payload) = serde_json::to_string(&probe) else {
+            return AdmissionRecord::Proceed(event.admission_seq);
+        };
+        match hermes_sqlite::admit_gateway_admission(
+            &self.profile_root,
+            key,
+            event.message_id.as_deref(),
+            &payload,
+        ) {
+            Ok(hermes_sqlite::AdmissionDecision::Admitted { admission, created }) => {
+                if !created && !resumed {
+                    // Exact duplicate of an active delivery: the first copy owns the FIFO slot.
+                    return AdmissionRecord::Dropped;
+                }
+                event.admission_seq = Some(admission.seq);
+                AdmissionRecord::Proceed(Some(admission.seq))
+            }
+            Ok(hermes_sqlite::AdmissionDecision::Conflict { .. }) => {
+                AdmissionRecord::Reply(ALREADY_ADMITTED_REPLY)
+            }
+            Ok(hermes_sqlite::AdmissionDecision::QueueFull) => {
+                AdmissionRecord::Reply(QUEUE_FULL_REPLY)
+            }
+            Err(error) => {
+                eprintln!("[gateway] could not persist the admission for {key}: {error:#}");
+                AdmissionRecord::Proceed(event.admission_seq)
+            }
+        }
+    }
+
     async fn admit(
         self: &Arc<Self>,
         key: String,
         platform: Arc<dyn Platform>,
-        event: MessageEvent,
+        mut event: MessageEvent,
         command: InboundCommand,
         resumed: bool,
     ) {
+        match self.record_admission(&key, &mut event, resumed) {
+            AdmissionRecord::Proceed(seq) => {
+                event.admission_seq = seq;
+            }
+            AdmissionRecord::Dropped => return,
+            AdmissionRecord::Reply(reply) => {
+                self.send_reply(&platform, &event, reply).await;
+                return;
+            }
+        }
         let now = Instant::now();
         let mut interrupted = false;
         let admission = {
@@ -885,6 +1330,11 @@ impl GatewayRouter {
             }
         }
         let _ = self.routes.clear_pending(key);
+        if let Err(error) =
+            hermes_sqlite::cancel_gateway_admissions(&self.profile_root, key, "stopped")
+        {
+            eprintln!("[gateway] could not cancel admissions for {key}: {error:#}");
+        }
         self.send_reply(platform, event, STOP_REPLY).await;
     }
 
@@ -1129,6 +1579,14 @@ impl GatewayRouter {
             if consumed_steered {
                 for steered_event in &steered_events {
                     let _ = self.routes.remove_pending(&key, steered_event);
+                    if let Some(seq) = steered_event.admission_seq {
+                        let _ = hermes_sqlite::settle_gateway_admission(
+                            &self.profile_root,
+                            seq,
+                            hermes_sqlite::AdmissionStatus::Done,
+                            Some("steered"),
+                        );
+                    }
                 }
             }
             let _ = self.routes.remove_pending(&key, &event);
@@ -1174,12 +1632,34 @@ impl GatewayRouter {
     ) -> bool {
         let source = &event.source;
         let thread = source.thread_id.as_deref();
+        if let Some(seq) = event.admission_seq {
+            let _ = hermes_sqlite::mark_gateway_admission_running(&self.profile_root, seq);
+        }
+        let conversation = bot_conversation(self.profile.as_deref(), source);
         let session_id = match self.routes.get_or_create(key) {
             Ok(id) => id,
             Err(error) => {
                 eprintln!("[gateway] could not record the session route for {key}: {error}");
                 self.send(platform, &source.chat_id, TURN_ERROR_REPLY, None, thread)
                     .await;
+                self.bot_loop.settle_turn(
+                    &conversation,
+                    &BotTurnResult {
+                        failed: true,
+                        failure_reason: Some("turn_error".to_owned()),
+                        ..BotTurnResult::default()
+                    },
+                );
+                if let Some(seq) = event.admission_seq
+                    && !self.shutdown.is_cancelled()
+                {
+                    let _ = hermes_sqlite::settle_gateway_admission(
+                        &self.profile_root,
+                        seq,
+                        hermes_sqlite::AdmissionStatus::Done,
+                        Some("failed"),
+                    );
+                }
                 return true;
             }
         };
@@ -1221,15 +1701,17 @@ impl GatewayRouter {
                 timeout: approval_timeout_for_profile(&self.profile_root),
                 cancel: cancel.clone(),
             }));
+        let turn_text = inbound_context::prepare_inbound_text(event, source);
         let request = TurnRequest {
             platform: source.platform.clone(),
             session_id,
-            text: event.text.clone(),
+            text: turn_text,
             cancel: cancel.clone(),
             steer,
             clarify,
             approval,
             session_key: Some(key.to_owned()),
+            model_override: self.routes.model_override(key),
         };
         platform.on_processing_start(event).await;
         let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));
@@ -1249,6 +1731,7 @@ impl GatewayRouter {
         };
         let mut success = true;
         let mut cancelled = false;
+        let mut failure_message: Option<String> = None;
         match result {
             Ok(reply) if reply.trim().is_empty() => {}
             Ok(reply) => {
@@ -1260,6 +1743,12 @@ impl GatewayRouter {
                     thread,
                 )
                 .await;
+                if source.is_bot
+                    && !reply.trim().is_empty()
+                    && let Some(user_id) = source.user_id.as_deref().filter(|id| !id.is_empty())
+                {
+                    self.bot_loop.note_reply(&conversation, user_id);
+                }
             }
             Err(_) if cancel.is_cancelled() => {
                 success = false;
@@ -1267,11 +1756,24 @@ impl GatewayRouter {
             }
             Err(error) => {
                 success = false;
-                eprintln!("[gateway] turn failed for {key}: {error:#}");
+                let message = format!("{error:#}");
+                failure_message = Some(message.clone());
+                eprintln!("[gateway] turn failed for {key}: {message}");
                 self.send(platform, &source.chat_id, TURN_ERROR_REPLY, None, thread)
                     .await;
             }
         }
+        let bot_result = if cancelled {
+            BotTurnResult {
+                interrupted: true,
+                ..BotTurnResult::default()
+            }
+        } else if success {
+            BotTurnResult::completed()
+        } else {
+            BotTurnResult::from_error_message(failure_message.as_deref().unwrap_or_default())
+        };
+        self.bot_loop.settle_turn(&conversation, &bot_result);
         let stale = self.approvals.clear_session(key, "turn ended");
         for pending in stale {
             platform
@@ -1280,6 +1782,23 @@ impl GatewayRouter {
         }
         platform.on_processing_complete(event, success).await;
         self.lifecycle.turn_finished(key, queued_for_turn);
+        if let Some(seq) = event.admission_seq
+            && !self.shutdown.is_cancelled()
+        {
+            let (status, outcome) = if success {
+                (hermes_sqlite::AdmissionStatus::Done, "completed")
+            } else if cancelled {
+                (hermes_sqlite::AdmissionStatus::Cancelled, "cancelled")
+            } else {
+                (hermes_sqlite::AdmissionStatus::Done, "failed")
+            };
+            let _ = hermes_sqlite::settle_gateway_admission(
+                &self.profile_root,
+                seq,
+                status,
+                Some(outcome),
+            );
+        }
         !cancelled
     }
 
@@ -1296,6 +1815,11 @@ impl GatewayRouter {
             }
         }
         let _ = self.routes.clear_pending(key);
+        if let Err(error) =
+            hermes_sqlite::cancel_gateway_admissions(&self.profile_root, key, "reset")
+        {
+            eprintln!("[gateway] could not cancel admissions for {key}: {error:#}");
+        }
         let thread = event.source.thread_id.as_deref();
         let text = match self.routes.reset(key) {
             Ok((_, Some(_))) => RESET_EXISTING_REPLY,
@@ -1357,12 +1881,50 @@ impl GatewayRouter {
                 .await;
             }
             DmBehavior::Ignore => {
-                eprintln!(
-                    "[gateway] Unauthorized user (ignored): {}",
-                    owner_hint(&platform_name, source, names)
-                );
+                let hint = owner_hint(&platform_name, source, names, &self.profile_root);
+                eprintln!("[gateway] Unauthorized user (ignored): {hint}");
+                self.notify_owner_ignored(platform, source, &platform_name, &hint)
+                    .await;
             }
         }
+    }
+
+    /// Post the first ignored-DM hint per sender to the platform's home channel (never to the
+    /// stranger); silent when no home channel is configured or the DM itself is the home chat.
+    async fn notify_owner_ignored(
+        &self,
+        platform: &Arc<dyn Platform>,
+        source: &SessionSource,
+        platform_name: &str,
+        hint: &str,
+    ) {
+        let Some(user_id) = source.user_id.as_deref().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let first_time = {
+            let mut notices = self
+                .owner_notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            notices.first_time(platform_name, user_id)
+        };
+        if !first_time {
+            return;
+        }
+        let Some(home) = self.settings.home_channel(platform_name) else {
+            return;
+        };
+        if home.chat_id == source.chat_id {
+            return;
+        }
+        self.send(
+            platform,
+            &home.chat_id,
+            &format!("⚠️ {hint}"),
+            None,
+            home.thread_id.as_deref(),
+        )
+        .await;
     }
 
     async fn offer_pairing_code(

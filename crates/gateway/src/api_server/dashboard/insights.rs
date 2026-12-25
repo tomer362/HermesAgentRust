@@ -2,11 +2,10 @@
 //! `GET /api/analytics/usage`, `GET /api/analytics/models`).
 //!
 //! Bounded port of upstream `hermes_cli/web_routers/analytics.py` and the `hermes insights`
-//! report over the existing `hermes_sqlite::insights_report` core. Supports `days` (1-365,
-//! default 30) and optional `source` filtering; corrupt/unavailable stores answer a structured
-//! 503 `state_db_corrupt` instead of a traceback. Per-call route attribution, auxiliary-usage
-//! folding, per-task cost breakdown and daily usage series remain gaps (documented in
-//! `DASHBOARD_PARITY.md`).
+//! report over the existing `hermes_sqlite::insights_report` and `usage_analytics_report` cores.
+//! Supports `days` (1-365, default 30) and optional `source` filtering, daily usage series,
+//! per-call route attribution with auxiliary-usage folding and per-task cost breakdown;
+//! corrupt/unavailable stores answer a structured 503 `state_db_corrupt` instead of a traceback.
 
 use std::collections::HashMap;
 
@@ -15,7 +14,8 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use hermes_sqlite::{
-    InsightsModel, InsightsOverview, InsightsReport, InsightsSkill, InsightsTool, insights_report,
+    DailyUsage, InsightsModel, InsightsOverview, InsightsReport, InsightsSkill, InsightsTool,
+    UsageAnalyticsReport, UsageRouteRow, insights_report, usage_analytics_report,
 };
 use serde_json::{Value, json};
 
@@ -81,6 +81,56 @@ fn store_error(error: impl std::fmt::Display) -> Response {
         })),
     )
         .into_response()
+}
+
+async fn analytics_for(
+    root: std::path::PathBuf,
+    query: &HashMap<String, String>,
+) -> Result<UsageAnalyticsReport, Response> {
+    let days = parse_days(query)?;
+    let source = parse_source(query)?;
+    let result =
+        tokio::task::spawn_blocking(move || usage_analytics_report(&root, days, source.as_deref()))
+            .await;
+    match result {
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(error)) => Err(store_error(error)),
+        Err(_) => Err(store_error("analytics worker failed")),
+    }
+}
+
+fn daily_json(row: &DailyUsage) -> Value {
+    json!({
+        "day": row.day,
+        "input_tokens": row.input_tokens,
+        "output_tokens": row.output_tokens,
+        "cache_read_tokens": row.cache_read_tokens,
+        "reasoning_tokens": row.reasoning_tokens,
+        "estimated_cost": row.estimated_cost,
+        "actual_cost": row.actual_cost,
+        "sessions": row.sessions,
+        "api_calls": row.api_calls,
+    })
+}
+
+fn route_json(row: &UsageRouteRow) -> Value {
+    json!({
+        "model": row.model,
+        "provider": row.billing_provider,
+        "billing_provider": row.billing_provider,
+        "input_tokens": row.input_tokens,
+        "output_tokens": row.output_tokens,
+        "cache_read_tokens": row.cache_read_tokens,
+        "cache_write_tokens": row.cache_write_tokens,
+        "reasoning_tokens": row.reasoning_tokens,
+        "estimated_cost": row.estimated_cost,
+        "cost": row.estimated_cost,
+        "actual_cost": row.actual_cost,
+        "sessions": row.sessions,
+        "api_calls": row.api_calls,
+        "last_used_at": row.last_used_at,
+        "avg_tokens_per_session": row.avg_tokens_per_session,
+    })
 }
 
 async fn report_for(
@@ -221,6 +271,10 @@ pub(super) async fn get_usage_analytics(
     State(state): State<GatewayState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    let analytics = match analytics_for(state.profile_root.clone(), &query).await {
+        Ok(report) => report,
+        Err(response) => return response,
+    };
     match report_for(state.profile_root.clone(), &query).await {
         Ok(report) => {
             let overview = overview_json(&report.overview);
@@ -235,12 +289,23 @@ pub(super) async fn get_usage_analytics(
                 "estimated_cost": report.overview.estimated_cost,
                 "actual_cost": report.overview.actual_cost,
                 "total_tokens": report.overview.total_tokens,
-                "distinct_models": report.models.len(),
+                "distinct_models": analytics.by_model.len(),
             });
             Json(json!({
-                "daily": [],
-                "by_model": report.models.iter().map(model_json).collect::<Vec<_>>(),
-                "by_task": [],
+                "daily": analytics.daily.iter().map(daily_json).collect::<Vec<_>>(),
+                "by_model": analytics.by_model.iter().map(route_json).collect::<Vec<_>>(),
+                "by_task": analytics.by_task.iter().map(|task| json!({
+                    "task": task.task,
+                    "input_tokens": task.input_tokens,
+                    "output_tokens": task.output_tokens,
+                    "cache_read_tokens": task.cache_read_tokens,
+                    "cache_write_tokens": task.cache_write_tokens,
+                    "reasoning_tokens": task.reasoning_tokens,
+                    "estimated_cost": task.estimated_cost,
+                    "actual_cost": task.actual_cost,
+                    "api_calls": task.api_calls,
+                    "models": task.models,
+                })).collect::<Vec<_>>(),
                 "totals": totals,
                 "overview": overview,
                 "period_days": report.days,
@@ -249,7 +314,6 @@ pub(super) async fn get_usage_analytics(
                 "empty": report.empty,
                 "skills": report.skills.top_skills.iter().map(skill_json).collect::<Vec<_>>(),
                 "tools": report.tools.iter().map(tool_json).collect::<Vec<_>>(),
-                "bounded_note": "Daily/task series and per-call route attribution are not ported.",
             }))
             .into_response()
         }
@@ -262,20 +326,19 @@ pub(super) async fn get_models_analytics(
     State(state): State<GatewayState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    let analytics = match analytics_for(state.profile_root.clone(), &query).await {
+        Ok(report) => report,
+        Err(response) => return response,
+    };
     match report_for(state.profile_root.clone(), &query).await {
         Ok(report) => {
-            let models: Vec<Value> = report
-                .models
+            let models: Vec<Value> = analytics
+                .by_model
                 .iter()
-                .map(|model| {
-                    let mut row = model_json(model);
-                    row["provider"] = json!("");
-                    row["avg_tokens_per_session"] = json!(if model.sessions == 0 {
-                        0.0
-                    } else {
-                        (model.input_tokens + model.output_tokens) as f64 / model.sessions as f64
-                    });
-                    row
+                .map(|row| {
+                    let mut value = route_json(row);
+                    value["capabilities"] = json!({});
+                    value
                 })
                 .collect();
             let totals = json!({
@@ -287,7 +350,7 @@ pub(super) async fn get_models_analytics(
                 "estimated_cost": report.overview.estimated_cost,
                 "actual_cost": report.overview.actual_cost,
                 "total_tokens": report.overview.total_tokens,
-                "distinct_models": report.models.len(),
+                "distinct_models": analytics.by_model.len(),
             });
             Json(json!({
                 "models": models,

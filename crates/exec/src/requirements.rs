@@ -298,13 +298,21 @@ fn check_vercel(config: &TerminalConfig, probe: &dyn RequirementProbe) -> Result
     )))
 }
 
-fn check_ssh(config: &TerminalConfig) -> Result<(), ExecError> {
-    if !config.ssh_host.trim().is_empty() && !config.ssh_user.trim().is_empty() {
-        return Ok(());
+fn check_ssh(config: &TerminalConfig, probe: &dyn RequirementProbe) -> Result<(), ExecError> {
+    if config.ssh_host.trim().is_empty() || config.ssh_user.trim().is_empty() {
+        return Err(unavailable(
+            "the SSH host and user are not configured (TERMINAL_SSH_HOST / TERMINAL_SSH_USER); run `hermes setup terminal` to enter them or pick the 'local' backend",
+        ));
     }
-    Err(unavailable(
-        "the SSH host and user are not configured (TERMINAL_SSH_HOST / TERMINAL_SSH_USER); run `hermes setup terminal` to enter them or pick the 'local' backend",
-    ))
+    for tool in ["ssh", "scp"] {
+        if probe.find_binary(tool).is_none() {
+            return Err(unavailable(format!(
+                "{} is not installed or not in PATH. Install OpenSSH client: apt install openssh-client",
+                tool.to_uppercase()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check_daytona(config: &TerminalConfig, probe: &dyn RequirementProbe) -> Result<(), ExecError> {
@@ -331,6 +339,224 @@ fn check_docker() -> Result<(), ExecError> {
     DockerBackend::new(DockerConfig::default()).check_requirements()
 }
 
+/// Structured requirement status for doctor and `hermes tools terminal`: the backend, whether
+/// it can start, the plain-language unavailable reason + hint, and non-secret selection details
+/// (Modal direct/managed selection, Vercel auth shape, SSH target, Daytona key/SDK state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequirementReport {
+    pub backend: String,
+    pub available: bool,
+    pub reason: Option<String>,
+    pub hint: Option<String>,
+    pub details: Vec<(String, String)>,
+}
+
+impl RequirementReport {
+    /// Human-readable detail lines (`Key: value`) for diagnostics.
+    pub fn detail_lines(&self) -> Vec<String> {
+        self.details
+            .iter()
+            .map(|(label, value)| format!("{label}: {value}"))
+            .collect()
+    }
+}
+
+fn modal_state_for(config: &TerminalConfig, probe: &dyn RequirementProbe) -> ModalBackendState {
+    let managed_enabled = probe.managed_tools_enabled();
+    let has_direct = has_direct_modal_credentials(probe);
+    let managed_ready = probe.managed_gateway_ready("modal");
+    resolve_modal_backend_state(
+        Some(&config.modal_mode),
+        has_direct,
+        managed_ready,
+        Some(managed_enabled),
+    )
+}
+
+fn requirement_details(
+    name: &str,
+    config: &TerminalConfig,
+    probe: &dyn RequirementProbe,
+) -> Vec<(String, String)> {
+    let key_state = |present: bool| {
+        if present {
+            "set".to_owned()
+        } else {
+            "not set".to_owned()
+        }
+    };
+    match name {
+        "local" => vec![("Backend".into(), "local (host execution)".into())],
+        "ssh" => {
+            let target = if config.ssh_host.trim().is_empty() || config.ssh_user.trim().is_empty() {
+                "(not configured)".to_owned()
+            } else {
+                format!(
+                    "{}@{}:{}",
+                    config.ssh_user.trim(),
+                    config.ssh_host.trim(),
+                    config.ssh_port
+                )
+            };
+            let key = if config.ssh_key.trim().is_empty() {
+                "default ssh agent/config".to_owned()
+            } else {
+                config.ssh_key.trim().to_owned()
+            };
+            vec![
+                ("SSH target".into(), target),
+                ("SSH key".into(), key),
+                (
+                    "SSH client".into(),
+                    format!(
+                        "ssh {}, scp {}",
+                        if probe.find_binary("ssh").is_some() {
+                            "found"
+                        } else {
+                            "missing"
+                        },
+                        if probe.find_binary("scp").is_some() {
+                            "found"
+                        } else {
+                            "missing"
+                        }
+                    ),
+                ),
+            ]
+        }
+        "modal" => {
+            let state = modal_state_for(config, probe);
+            let selected = state
+                .selected_backend
+                .clone()
+                .unwrap_or_else(|| "unavailable".to_owned());
+            vec![
+                (
+                    "Modal selection".into(),
+                    format!("{selected} (requested mode: {})", state.requested_mode),
+                ),
+                (
+                    "Modal credentials".into(),
+                    format!(
+                        "direct {}; managed gateway {}",
+                        if state.has_direct { "found" } else { "missing" },
+                        if state.managed_ready && probe.managed_tools_enabled() {
+                            "ready"
+                        } else if state.managed_ready {
+                            "not enabled"
+                        } else {
+                            "unavailable"
+                        }
+                    ),
+                ),
+                (
+                    "Modal SDK/runner".into(),
+                    if probe.has_module("modal") || probe.has_runner("modal") {
+                        "available".into()
+                    } else {
+                        "missing".into()
+                    },
+                ),
+            ]
+        }
+        "daytona" => vec![
+            (
+                "Daytona API key".into(),
+                key_state(
+                    probe
+                        .env("DAYTONA_API_KEY")
+                        .is_some_and(|value| !value.trim().is_empty()),
+                ),
+            ),
+            (
+                "Daytona SDK/runner".into(),
+                if probe.has_module("daytona") || probe.has_runner("daytona") {
+                    "available".into()
+                } else {
+                    "missing".into()
+                },
+            ),
+        ],
+        "vercel_sandbox" => {
+            let non_empty = |name: &str| {
+                probe
+                    .env(name)
+                    .is_some_and(|value| !value.trim().is_empty())
+            };
+            let oidc = non_empty("VERCEL_OIDC_TOKEN");
+            let tuple = [
+                non_empty("VERCEL_TOKEN"),
+                non_empty("VERCEL_PROJECT_ID"),
+                non_empty("VERCEL_TEAM_ID"),
+            ];
+            let auth = if oidc {
+                "OIDC token".to_owned()
+            } else if tuple.iter().all(|present| *present) {
+                "VERCEL_TOKEN/PROJECT_ID/TEAM_ID tuple".to_owned()
+            } else if tuple.iter().any(|present| *present) {
+                format!(
+                    "partial token tuple ({}/3 set)",
+                    tuple.iter().filter(|present| **present).count()
+                )
+            } else {
+                "no supported auth configuration".to_owned()
+            };
+            let runtime = if config.vercel_runtime.trim().is_empty() {
+                "(default image)".to_owned()
+            } else {
+                config.vercel_runtime.trim().to_owned()
+            };
+            vec![
+                ("Vercel auth".into(), auth),
+                ("Vercel runtime".into(), runtime),
+                (
+                    "Vercel SDK/runner".into(),
+                    if probe.has_module("vercel") || probe.has_runner("vercel_sandbox") {
+                        "available".into()
+                    } else {
+                        "missing".into()
+                    },
+                ),
+            ]
+        }
+        "docker" => vec![
+            (
+                "Docker CLI".into(),
+                if probe.find_binary("docker").is_some() {
+                    "found (daemon probe runs on requirement check)".into()
+                } else {
+                    "missing".into()
+                },
+            ),
+            ("Docker image".into(), config.docker_image.clone()),
+        ],
+        other => vec![("Backend".into(), other.to_owned())],
+    }
+}
+
+/// Run the requirement check with an injectable probe and attach selection details.
+pub fn check_requirement_report_with(
+    name: &str,
+    config: &TerminalConfig,
+    probe: &dyn RequirementProbe,
+) -> RequirementReport {
+    let name = name.trim();
+    let name = if name.is_empty() { "local" } else { name };
+    let verdict = check_requirements_with(name, config, probe);
+    let (available, reason, hint) = match verdict {
+        Ok(()) => (true, None, None),
+        Err(ExecError::Unavailable { reason, hint }) => (false, Some(reason), Some(hint)),
+        Err(other) => (false, Some(other.to_string()), Some(String::new())),
+    };
+    RequirementReport {
+        backend: name.to_owned(),
+        available,
+        reason,
+        hint,
+        details: requirement_details(name, config, probe),
+    }
+}
+
 /// Run the requirement checker for `name` with `config` and `probe`.
 pub fn check_requirements_with(
     name: &str,
@@ -342,7 +568,7 @@ pub fn check_requirements_with(
     match name {
         "local" => Ok(()),
         "docker" => check_docker(),
-        "ssh" => check_ssh(config),
+        "ssh" => check_ssh(config, probe),
         "modal" => check_modal(config, probe),
         "vercel_sandbox" => check_vercel(config, probe),
         "daytona" => check_daytona(config, probe),
@@ -423,7 +649,7 @@ mod tests {
 
     #[test]
     fn ssh_requires_host_and_user() {
-        let probe = FakeProbe::default();
+        let mut probe = FakeProbe::default();
         let config = TerminalConfig::default();
         let error = check_requirements_with("ssh", &config, &probe).unwrap_err();
         assert!(
@@ -434,9 +660,115 @@ mod tests {
         let config = TerminalConfig {
             ssh_host: "box".into(),
             ssh_user: "dev".into(),
+            ssh_port: 2222,
             ..TerminalConfig::default()
         };
+        let error = check_requirements_with("ssh", &config, &probe).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("SSH is not installed or not in PATH")
+        );
+        assert!(error.to_string().contains("apt install openssh-client"));
+        probe.binaries.insert("ssh".into(), true);
+        let error = check_requirements_with("ssh", &config, &probe).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("SCP is not installed or not in PATH")
+        );
+        probe.binaries.insert("scp".into(), true);
         assert!(check_requirements_with("ssh", &config, &probe).is_ok());
+
+        let report = check_requirement_report_with("ssh", &config, &probe);
+        assert!(report.available);
+        assert!(report.reason.is_none());
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line == "SSH target: dev@box:2222"),
+            "{:?}",
+            report.details
+        );
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line == "SSH client: ssh found, scp found"),
+            "{:?}",
+            report.details
+        );
+    }
+
+    #[test]
+    fn requirement_report_surfaces_selection_and_auth_details() {
+        let mut modal_probe = FakeProbe {
+            managed_enabled: true,
+            managed_ready: true,
+            runners: vec!["modal".into()],
+            ..FakeProbe::default()
+        };
+        modal_probe.env.insert("MODAL_TOKEN_ID".into(), "id".into());
+        modal_probe
+            .env
+            .insert("MODAL_TOKEN_SECRET".into(), "sec".into());
+        let config = TerminalConfig::default();
+        let report = check_requirement_report_with("modal", &config, &modal_probe);
+        assert!(report.available);
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line == "Modal selection: managed (requested mode: auto)"),
+            "{:?}",
+            report.details
+        );
+
+        let mut vercel = FakeProbe {
+            runners: vec!["vercel_sandbox".into()],
+            ..FakeProbe::default()
+        };
+        vercel.env.insert("VERCEL_OIDC_TOKEN".into(), "oidc".into());
+        let report = check_requirement_report_with("vercel_sandbox", &config, &vercel);
+        assert!(report.available);
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line == "Vercel auth: OIDC token"),
+            "{:?}",
+            report.details
+        );
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line == "Vercel SDK/runner: available"),
+            "{:?}",
+            report.details
+        );
+
+        let report = check_requirement_report_with("daytona", &config, &FakeProbe::default());
+        assert!(!report.available);
+        assert!(
+            report
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("missing its API key or SDK"))
+        );
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line == "Daytona API key: not set"),
+            "{:?}",
+            report.details
+        );
+
+        let local = check_requirement_report_with("", &config, &FakeProbe::default());
+        assert!(local.available);
+        assert_eq!(local.backend, "local");
     }
 
     #[test]

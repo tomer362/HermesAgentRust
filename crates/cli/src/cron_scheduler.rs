@@ -47,6 +47,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::cron_incidents_cmd;
+use crate::cron_log;
 use crate::cron_monitor;
 use crate::cron_output;
 use crate::cron_run::{self, Cancelled, ModelPins};
@@ -294,6 +295,39 @@ impl Ctx {
     }
     fn notify_delivery(&self) -> bool {
         self.cron_bool(&["cron", "delivery", "notify"], true)
+    }
+    /// `cron.failure_repeat_alert_hours` (default 6): `<= 0` re-alerts on every failing run.
+    fn failure_repeat_alert_hours(&self) -> f64 {
+        let Some(value) = self
+            .config_doc
+            .get("cron")
+            .and_then(|cron| cron.get("failure_repeat_alert_hours"))
+        else {
+            return cron_incidents_cmd::DEFAULT_FAILURE_REPEAT_ALERT_HOURS;
+        };
+        match value {
+            Value::Number(number) => number
+                .as_f64()
+                .unwrap_or(cron_incidents_cmd::DEFAULT_FAILURE_REPEAT_ALERT_HOURS),
+            Value::String(text) => text
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|hours| hours.is_finite())
+                .unwrap_or(cron_incidents_cmd::DEFAULT_FAILURE_REPEAT_ALERT_HOURS),
+            _ => cron_incidents_cmd::DEFAULT_FAILURE_REPEAT_ALERT_HOURS,
+        }
+    }
+    /// `display.suppress_warning_notifications` (global + per-platform override) gates automatic
+    /// failure/diagnostic notices; requested results never consult this.
+    fn warning_notifications_enabled(&self, platform: &str) -> bool {
+        hermes_gateway::warning_notifications::warning_notifications_enabled(
+            &self.config_doc,
+            platform,
+        )
+    }
+    fn log(&self, level: &str, component: &str, message: &str) {
+        cron_log::log(&self.root, level, component, message);
     }
     /// Per-job `wrap_response` overrides an explicit `cron.wrap_response`; absent both keeps the
     /// port's existing raw-delivery behavior (the port historically delivered unwrapped output).
@@ -1049,6 +1083,8 @@ enum Disposition {
     Delivered,
     Failed(String),
     Suppressed,
+    /// Failure ping withheld for an operator-acked or already-alerted signature.
+    SuppressedAcked,
     NotConfigured,
 }
 
@@ -1058,6 +1094,7 @@ impl Disposition {
             Self::Delivered => "delivered",
             Self::Failed(_) => "failed",
             Self::Suppressed => "suppressed",
+            Self::SuppressedAcked => "suppressed_acked",
             Self::NotConfigured => "not_configured",
         }
     }
@@ -1314,11 +1351,31 @@ async fn send_delivery_targets(
     targets: &[DeliveryTarget],
     media_errors: Vec<String>,
     now: f64,
+    for_failure: bool,
 ) -> Disposition {
+    // A failure notice for a platform that hides warning notifications is a suppressed
+    // disposition, not a send; requested (non-failure) results are never gated. Upstream applies
+    // the policy at drain time too, so a config change between enqueue and send settles the
+    // queued row suppressed without touching the transport.
+    let effective: Vec<DeliveryTarget> = if for_failure {
+        targets
+            .iter()
+            .filter(|target| {
+                let platform = target.platform.as_str();
+                platform == "bot-chat" || ctx.warning_notifications_enabled(platform)
+            })
+            .cloned()
+            .collect()
+    } else {
+        targets.to_vec()
+    };
+    if for_failure && !targets.is_empty() && effective.is_empty() {
+        return Disposition::Suppressed;
+    }
     let mut errors = media_errors;
     let mut adapter_targets = Vec::new();
     let mut inbox_targets = Vec::new();
-    for target in targets {
+    for target in &effective {
         if target.platform.as_str() == "inbox" {
             inbox_targets.push(target.clone());
         } else {
@@ -1431,7 +1488,10 @@ async fn deliver_content(
     silent: bool,
     withheld: bool,
 ) -> Disposition {
-    if withheld || silent {
+    if withheld {
+        return Disposition::SuppressedAcked;
+    }
+    if silent {
         return Disposition::Suppressed;
     }
     let raw = if failed {
@@ -1498,6 +1558,7 @@ async fn deliver_content(
                 &targets,
                 media_errors,
                 now,
+                failed,
             )
             .await;
             let queue_error = disposition.error().map(sanitize_error);
@@ -1708,6 +1769,7 @@ async fn deliver_claimed_queue_row(ctx: &Ctx, row: &QueuedDelivery) -> QueuedDel
                 &targets,
                 media_errors,
                 now,
+                row.for_failure,
             )
             .await
         }
@@ -1724,6 +1786,14 @@ async fn deliver_claimed_queue_row(ctx: &Ctx, row: &QueuedDelivery) -> QueuedDel
         &ctx.now_iso(),
     );
     ctx.queue.clear_active(&row.execution_id);
+    // A failure ping that actually left the process books the incident alerted; suppressed,
+    // failed or unknown sends leave it detected so the next failing run can alert again.
+    if row.for_failure
+        && matches!(disposition, Disposition::Delivered)
+        && let Some(incident_id) = job.get("_failure_incident_id").and_then(Value::as_str)
+    {
+        cron_incidents_cmd::mark_incident_alerted_at(&ctx.root, Some(incident_id), ctx.now);
+    }
     ctx.queue
         .get_status(&row.execution_id)
         .ok()
@@ -1746,17 +1816,26 @@ async fn drain_delivery_queue(ctx: &Ctx, limit: u32) -> Vec<String> {
         let queued_job = row.job();
         let finished = deliver_claimed_queue_row(ctx, &row).await;
         settle_queue_row(ctx, &finished, &queued_job);
+        let outcome = match finished.status {
+            DeliveryQueueStatus::Delivered => "delivered".to_owned(),
+            DeliveryQueueStatus::Suppressed => "suppressed".to_owned(),
+            _ => finished
+                .error
+                .clone()
+                .unwrap_or_else(|| finished.status.as_str().to_owned()),
+        };
+        let level = match finished.status {
+            DeliveryQueueStatus::Delivered | DeliveryQueueStatus::Suppressed => "INFO",
+            _ => "WARNING",
+        };
+        ctx.log(
+            level,
+            "cron.delivery_queue",
+            &format!("delivery queue {}: {outcome}", finished.execution_id),
+        );
         lines.push(format!(
-            "delivery queue {}: {}",
-            finished.execution_id,
-            match finished.status {
-                DeliveryQueueStatus::Delivered => "delivered".to_owned(),
-                DeliveryQueueStatus::Suppressed => "suppressed".to_owned(),
-                _ => finished
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| finished.status.as_str().to_owned()),
-            }
+            "delivery queue {}: {outcome}",
+            finished.execution_id
         ));
     }
     lines
@@ -2922,6 +3001,23 @@ async fn job(
     }
 
     // Build tools/model before claiming so configuration errors leave nothing to recover.
+    if let Some(pinned) = spec.reasoning_effort.as_deref() {
+        if hermes_config::model::parse_reasoning_effort_value(pinned).is_some() {
+            ctx.log(
+                "INFO",
+                "cron.scheduler",
+                &format!("Job '{id}': using per-job reasoning_effort '{pinned}'"),
+            );
+        } else {
+            ctx.log(
+                "WARNING",
+                "cron.scheduler",
+                &format!(
+                    "Job '{id}': invalid stored reasoning_effort {pinned:?} — ignoring the pin and falling back to config resolution."
+                ),
+            );
+        }
+    }
     let skip_agent = spec.no_agent || early_verdict.is_some();
     let mut tools = if skip_agent {
         Tools::new(false, &[], None, &ctx.root).in_cron()
@@ -3012,6 +3108,14 @@ async fn job(
     );
 
     let mut prompt_used: Option<String> = None;
+    let job_name = object.get("name").and_then(Value::as_str).unwrap_or(id);
+    if early_verdict.is_none() {
+        ctx.log(
+            "INFO",
+            "cron.scheduler",
+            &format!("Running job '{job_name}' (ID: {id})"),
+        );
+    }
     let verdict = if let Some(verdict) = early_verdict {
         verdict
     } else {
@@ -3062,12 +3166,20 @@ async fn job(
         _ => FailurePolicy::None,
     };
     let mut withheld = false;
+    let mut failure_incident_id: Option<String> = None;
     match &verdict {
         Verdict::Failed { error, .. } => {
-            let (repeat_withheld, _) = cron_incidents_cmd::record_failure(&ctx.root, id, error);
+            let (repeat_withheld, incident_id) = cron_incidents_cmd::record_failure_at(
+                &ctx.root,
+                id,
+                error,
+                ctx.now,
+                ctx.failure_repeat_alert_hours(),
+            );
             withheld = repeat_withheld;
+            failure_incident_id = incident_id;
         }
-        Verdict::Success { .. } => cron_incidents_cmd::record_recovery(&ctx.root, id),
+        Verdict::Success { .. } => cron_incidents_cmd::record_recovery_at(&ctx.root, id, ctx.now),
         Verdict::Cancelled => {}
     }
 
@@ -3107,7 +3219,7 @@ async fn job(
     };
     if !verdict.cancelled() {
         let document_prompt = prompt_used.unwrap_or_else(|| spec.prompt.clone());
-        let _ = cron_output::save_run_document(
+        if let Some(path) = cron_output::save_run_document(
             &ctx.root,
             &object,
             id,
@@ -3115,12 +3227,25 @@ async fn job(
             &archive_response,
             &ctx.now_iso(),
             archive_status,
-        );
+        ) {
+            ctx.log(
+                "INFO",
+                "cron.scheduler",
+                &format!("Output saved to: {}", path.display()),
+            );
+        }
     }
 
     let session_id = format!("cron-{}", claim.token);
-    let job_snapshot = delivery_job_snapshot(&object, Some(&session_id));
-    let job_name = object.get("name").and_then(Value::as_str).unwrap_or(id);
+    let mut job_snapshot = delivery_job_snapshot(&object, Some(&session_id));
+    if failed
+        && let Some(incident_id) = failure_incident_id.as_deref()
+        && let Some(snapshot) = job_snapshot.as_object_mut()
+    {
+        // Carried through the durable delivery queue so the drain can book the incident alerted
+        // only when the failure ping actually leaves the process.
+        snapshot.insert("_failure_incident_id".into(), json!(incident_id));
+    }
     let disposition = if verdict.cancelled() {
         Disposition::Suppressed
     } else {
@@ -3141,6 +3266,22 @@ async fn job(
         )
         .await
     };
+    if failed
+        && matches!(
+            disposition,
+            Disposition::Delivered | Disposition::NotConfigured
+        )
+        && let Some(incident_id) = failure_incident_id.as_deref()
+    {
+        cron_incidents_cmd::mark_incident_alerted_at(&ctx.root, Some(incident_id), ctx.now);
+    }
+    if let Some(error) = disposition.error() {
+        ctx.log(
+            "ERROR",
+            "cron.scheduler",
+            &format!("Delivery failed for job {id}: {error}"),
+        );
+    }
 
     record_run(
         ctx,
@@ -3175,6 +3316,18 @@ async fn job(
         delivery_outcome,
         &ctx.now.to_rfc3339_opts(SecondsFormat::Micros, true),
     );
+
+    match &verdict {
+        Verdict::Success { .. } => ctx.log(
+            "INFO",
+            "cron.scheduler",
+            &format!("Job '{job_name}' completed successfully"),
+        ),
+        Verdict::Failed { error, .. } => {
+            ctx.log("ERROR", "cron.scheduler", &format!("Job '{id}': {error}"))
+        }
+        Verdict::Cancelled => ctx.log("INFO", "cron.scheduler", &format!("Job '{id}': cancelled")),
+    }
 
     out.push(match &verdict {
         Verdict::Success { .. } => {
@@ -3275,7 +3428,23 @@ async fn execute_job(
                 alert: Some(alert),
             };
         }
-        if !cron_script::parse_wake_gate(&output) || output.trim().is_empty() {
+        if !cron_script::parse_wake_gate(&output) {
+            ctx.log(
+                "INFO",
+                "cron.scheduler",
+                &format!("Job '{id}' (no_agent): wakeAgent=false gate — silent run"),
+            );
+            return Verdict::Success {
+                response: String::new(),
+                silent: true,
+            };
+        }
+        if output.trim().is_empty() {
+            ctx.log(
+                "INFO",
+                "cron.scheduler",
+                &format!("Job '{id}' (no_agent): empty stdout — silent run"),
+            );
             return Verdict::Success {
                 response: String::new(),
                 silent: true,
@@ -3304,12 +3473,22 @@ async fn execute_job(
             return Verdict::Cancelled;
         }
         if ok && !cron_script::parse_wake_gate(&output) {
+            ctx.log(
+                "INFO",
+                "cron.scheduler",
+                &format!("Job '{id}': wakeAgent=false gate — silent run"),
+            );
             return Verdict::Success {
                 response: String::new(),
                 silent: true,
             };
         }
         if ok && output.trim().is_empty() {
+            ctx.log(
+                "INFO",
+                "cron.scheduler",
+                &format!("Job '{id}': script produced no output, skipping AI call."),
+            );
             return Verdict::Success {
                 response: String::new(),
                 silent: true,
@@ -3365,6 +3544,11 @@ async fn execute_job(
                 };
             }
             if is_silence_response(&response) {
+                ctx.log(
+                    "INFO",
+                    "cron.scheduler",
+                    &format!("Job '{id}': agent returned [SILENT] — skipping delivery"),
+                );
                 Verdict::Success {
                     response: response.clone(),
                     silent: true,
@@ -4838,5 +5022,433 @@ mod tests {
         let stored: Value =
             serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
         assert_eq!(stored["jobs"][0]["last_status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn failure_alerts_mark_incident_alerted_then_respect_cooldown_and_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let job = json!({
+            "id": "j", "name": "Flaky", "prompt": "hi", "enabled": true, "state": "scheduled",
+            "deliver": "telegram:42",
+            "schedule": {"kind": "interval", "minutes": 60},
+            "next_run_at": "2030-01-01T10:00:00+00:00"
+        });
+        let fixture = profile_with_jobs(&root, vec![job], &[]);
+        std::fs::write(&fixture, r#"[{"error":"repeat boom"}]"#).unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_messenger(recording_messenger(fail, sent.clone(), media));
+        let t0 = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let shutdown = CancellationToken::new();
+
+        tick(&config, t0, &shutdown).await.unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let incidents = hermes_sqlite::list_incidents(&root.join("cron"), None).unwrap();
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].state, "alerted");
+        assert!(
+            incidents[0]
+                .alerted_at
+                .as_deref()
+                .unwrap()
+                .starts_with("2030-01-01T10:00:00")
+        );
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        assert_eq!(
+            executions
+                .latest("j")
+                .unwrap()
+                .unwrap()
+                .delivery_outcome
+                .as_deref(),
+            Some("delivered")
+        );
+
+        // Same signature inside the six-hour cooldown: withheld, transport untouched.
+        tick(&config, t0 + ChronoDuration::hours(1), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(
+            executions
+                .latest("j")
+                .unwrap()
+                .unwrap()
+                .delivery_outcome
+                .as_deref(),
+            Some("suppressed_acked")
+        );
+        assert!(incidents[0].error.contains("repeat boom"));
+
+        // After the cooldown one reminder is delivered and re-stamps alerted_at.
+        tick(&config, t0 + ChronoDuration::hours(7), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        let incidents = hermes_sqlite::list_incidents(&root.join("cron"), None).unwrap();
+        assert!(
+            incidents[0]
+                .alerted_at
+                .as_deref()
+                .unwrap()
+                .starts_with("2030-01-01T17:00:00")
+        );
+
+        // `cron.failure_repeat_alert_hours: 0` restores per-run alerts.
+        std::fs::write(
+            root.join("config.yaml"),
+            "timezone: UTC\ncron:\n  failure_repeat_alert_hours: 0\n",
+        )
+        .unwrap();
+        tick(&config, t0 + ChronoDuration::hours(8), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 3);
+
+        let log = std::fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+        assert!(
+            log.contains("INFO cron.scheduler: Running job 'Flaky' (ID: j)"),
+            "{log}"
+        );
+        assert!(
+            log.contains("ERROR cron.scheduler: Job 'j': model failed: repeat boom"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warning_notification_policy_suppresses_failure_without_alerting_incident() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let job = json!({
+            "id": "warn", "name": "Warn", "prompt": "hi", "enabled": true, "state": "scheduled",
+            "deliver": "telegram:42",
+            "schedule": {"kind": "interval", "minutes": 60},
+            "next_run_at": "2030-01-01T10:00:00+00:00"
+        });
+        let fixture = profile_with_jobs(&root, vec![job], &[]);
+        std::fs::write(&fixture, r#"[{"error":"quiet boom"}]"#).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "timezone: UTC\ndisplay:\n  suppress_warning_notifications: true\n",
+        )
+        .unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_messenger(recording_messenger(fail, sent.clone(), media));
+        let t0 = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let shutdown = CancellationToken::new();
+
+        tick(&config, t0, &shutdown).await.unwrap();
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        let execution = executions.latest("warn").unwrap().unwrap();
+        assert_eq!(execution.delivery_outcome.as_deref(), Some("suppressed"));
+        assert!(sent.lock().unwrap().is_empty());
+        let incidents = hermes_sqlite::list_incidents(&root.join("cron"), None).unwrap();
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].state, "detected");
+        assert!(incidents[0].alerted_at.is_none());
+        let queue = DeliveryQueue::open(root.clone());
+        assert_eq!(
+            queue.get_status(&execution.id).unwrap().unwrap().status,
+            DeliveryQueueStatus::Suppressed
+        );
+
+        // A per-platform override re-enables warnings on Telegram and alerts normally.
+        std::fs::write(
+            root.join("config.yaml"),
+            "timezone: UTC\ndisplay:\n  suppress_warning_notifications: true\n  platforms:\n    telegram:\n      suppress_warning_notifications: false\n",
+        )
+        .unwrap();
+        tick(&config, t0 + ChronoDuration::hours(1), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let incidents = hermes_sqlite::list_incidents(&root.join("cron"), None).unwrap();
+        assert_eq!(incidents[0].state, "alerted");
+    }
+
+    #[tokio::test]
+    async fn queued_failure_handoff_marks_incident_alerted_only_when_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let job = json!({
+            "id": "handoff", "name": "Handoff", "prompt": "hi", "enabled": true,
+            "state": "scheduled", "deliver": "telegram:42",
+            "schedule": {"kind": "interval", "minutes": 60},
+            "next_run_at": "2031-01-01T10:00:00+00:00",
+            "last_status": "error",
+            "last_delivery_queued": {"canonical": {"status": "pending"}},
+            "canonical_completions": ["placeholder"]
+        });
+        let _fixture = profile_with_jobs(&root, vec![job], &["unused".to_owned()]);
+        let t0 = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let queue = DeliveryQueue::open(root.clone());
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = SchedulerConfig::new(root.clone()).with_messenger(recording_messenger(
+            fail,
+            sent.clone(),
+            media,
+        ));
+        let shutdown = CancellationToken::new();
+
+        // Delivered failure handoff: the drain leaves the incident alerted.
+        let exec1 = executions
+            .create(
+                "handoff",
+                "worker",
+                None,
+                "proc",
+                42,
+                None,
+                "2030-01-01T09:00:00Z",
+            )
+            .unwrap();
+        executions
+            .finish(
+                &exec1.id,
+                "proc",
+                42,
+                false,
+                Some("boom"),
+                false,
+                Some("queued"),
+                "2030-01-01T09:00:01Z",
+            )
+            .unwrap();
+        let (_, incident1) =
+            cron_incidents_cmd::record_failure_at(&root, "handoff", "boom", t0, 6.0);
+        let incident1 = incident1.unwrap();
+        let mut snapshot1: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        snapshot1["jobs"][0]["canonical_completions"] = json!([exec1.id]);
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            serde_json::to_vec(&snapshot1).unwrap(),
+        )
+        .unwrap();
+        let mut snapshot1 = snapshot1["jobs"][0].clone();
+        snapshot1["_failure_incident_id"] = json!(incident1);
+        queue
+            .enqueue(
+                &exec1.id,
+                &snapshot1,
+                "failure ping",
+                true,
+                "2030-01-01T09:00:00Z",
+            )
+            .unwrap();
+        tick(&config, t0, &shutdown).await.unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(sent.lock().unwrap()[0].1, "failure ping");
+        assert_eq!(
+            queue.get_status(&exec1.id).unwrap().unwrap().status,
+            DeliveryQueueStatus::Delivered
+        );
+        assert_eq!(
+            hermes_sqlite::get_incident(&root.join("cron"), &incident1)
+                .unwrap()
+                .unwrap()
+                .state,
+            "alerted"
+        );
+
+        // Drain-time warning suppression settles the row suppressed and leaves the new incident
+        // detected (never booked alerted because nothing left the process).
+        let exec2 = executions
+            .create(
+                "handoff",
+                "worker",
+                None,
+                "proc",
+                42,
+                None,
+                "2030-01-01T09:30:00Z",
+            )
+            .unwrap();
+        executions
+            .finish(
+                &exec2.id,
+                "proc",
+                42,
+                false,
+                Some("other boom"),
+                false,
+                Some("queued"),
+                "2030-01-01T09:30:01Z",
+            )
+            .unwrap();
+        let (_, incident2) =
+            cron_incidents_cmd::record_failure_at(&root, "handoff", "other boom", t0, 6.0);
+        let incident2 = incident2.unwrap();
+        snapshot1["canonical_completions"] = json!([exec2.id]);
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": [snapshot1]}).to_string(),
+        )
+        .unwrap();
+        let mut snapshot2 = snapshot1.clone();
+        snapshot2["_failure_incident_id"] = json!(incident2);
+        queue
+            .enqueue(
+                &exec2.id,
+                &snapshot2,
+                "suppressed ping",
+                true,
+                "2030-01-01T09:30:00Z",
+            )
+            .unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "timezone: UTC\ndisplay:\n  suppress_warning_notifications: true\n",
+        )
+        .unwrap();
+        tick(&config, t0 + ChronoDuration::hours(1), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(
+            queue.get_status(&exec2.id).unwrap().unwrap().status,
+            DeliveryQueueStatus::Suppressed
+        );
+        assert_eq!(
+            hermes_sqlite::get_incident(&root.join("cron"), &incident2)
+                .unwrap()
+                .unwrap()
+                .state,
+            "detected"
+        );
+        let log = std::fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+        assert!(
+            log.contains(&format!(
+                "INFO cron.delivery_queue: delivery queue {}: delivered",
+                exec1.id
+            )),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_failure_alert_keeps_incident_detected_until_transport_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let job = json!({
+            "id": "transport", "name": "Transport", "prompt": "hi", "enabled": true,
+            "state": "scheduled", "deliver": "telegram:42",
+            "schedule": {"kind": "interval", "minutes": 60},
+            "next_run_at": "2030-01-01T10:00:00+00:00"
+        });
+        let fixture = profile_with_jobs(&root, vec![job], &[]);
+        std::fs::write(&fixture, r#"[{"error":"ping boom"}]"#).unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (fail_sender, attempts_sender) = (fail.clone(), attempts.clone());
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_sender(move |target, _content| {
+                attempts_sender.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let failed = fail_sender.load(std::sync::atomic::Ordering::SeqCst);
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: !failed,
+                    message_id: None,
+                    error: failed.then_some("transport down".to_owned()),
+                }
+            });
+        let t0 = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let shutdown = CancellationToken::new();
+
+        tick(&config, t0, &shutdown).await.unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            hermes_sqlite::list_incidents(&root.join("cron"), None).unwrap()[0].state,
+            "detected"
+        );
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        assert_eq!(
+            executions
+                .latest("transport")
+                .unwrap()
+                .unwrap()
+                .delivery_outcome
+                .as_deref(),
+            Some("failed")
+        );
+
+        // Next failing run retries the alert ledger row and sends the per-run notice; the
+        // delivered notice books the incident alerted.
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        tick(&config, t0 + ChronoDuration::hours(1), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let incidents = hermes_sqlite::list_incidents(&root.join("cron"), None).unwrap();
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].state, "alerted");
+    }
+
+    #[tokio::test]
+    async fn mixed_warning_policy_delivers_only_to_allowed_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let job = json!({
+            "id": "mixed", "name": "Mixed", "prompt": "hi", "enabled": true,
+            "state": "scheduled", "deliver": "slack:muted,telegram:allowed",
+            "schedule": {"kind": "interval", "minutes": 60},
+            "next_run_at": "2030-01-01T10:00:00+00:00"
+        });
+        let fixture = profile_with_jobs(&root, vec![job], &[]);
+        std::fs::write(&fixture, r#"[{"error":"mixed boom"}]"#).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "timezone: UTC\ndisplay:\n  suppress_warning_notifications: true\n  platforms:\n    telegram:\n      suppress_warning_notifications: false\n",
+        )
+        .unwrap();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let targets_sender = targets.clone();
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_sender(move |target, _content| {
+                targets_sender
+                    .lock()
+                    .unwrap()
+                    .push(target.to_target_string());
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: true,
+                    message_id: None,
+                    error: None,
+                }
+            });
+        let t0 = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        tick(&config, t0, &CancellationToken::new()).await.unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["telegram:allowed".to_owned()]
+        );
+        assert_eq!(
+            hermes_sqlite::list_incidents(&root.join("cron"), None).unwrap()[0].state,
+            "alerted"
+        );
     }
 }

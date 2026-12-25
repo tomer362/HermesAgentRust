@@ -734,7 +734,9 @@ impl IrcPlatform {
             media: Vec::new(),
             reply_to_message_id: None,
             reply_to_text: None,
+            reply_to_is_own_message: false,
             timestamp: Some(now_seconds()),
+            admission_seq: None,
         })
     }
 

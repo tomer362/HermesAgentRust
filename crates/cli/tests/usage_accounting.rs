@@ -166,3 +166,56 @@ fn anthropic_call_persists_cache_counters() {
         )]
     );
 }
+
+#[test]
+fn provider_reported_actual_cost_is_persisted_on_session_and_breakdown() {
+    let home = tempfile::tempdir().unwrap();
+    chat(
+        home.path(),
+        &[],
+        "chat_completions",
+        "HERMES_CHAT_COMPLETIONS_API_KEY",
+        json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello"},
+                         "finish_reason": "stop"}],
+            "service_tier": "ultrafast",
+            "usage": {
+                "prompt_tokens": 120, "completion_tokens": 30,
+                "prompt_tokens_details": {"cached_tokens": 20},
+                "cost": 0.1234
+            }
+        }),
+    );
+    let database = rusqlite::Connection::open(home.path().join("sessions.sqlite3")).unwrap();
+    let totals: (f64, f64, String, String) = database
+        .query_row(
+            "SELECT COALESCE(estimated_cost_usd, 0), COALESCE(actual_cost_usd, 0), \
+             cost_status, cost_source FROM session_metadata",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert!((totals.1 - 0.1234).abs() < 1e-12, "{totals:?}");
+    assert_eq!(totals.2, "actual");
+    assert_eq!(totals.3, "provider_generation_api");
+    let breakdown: (i64, i64, f64, String, String) = database
+        .query_row(
+            "SELECT input_tokens, output_tokens, actual_cost_usd, cost_status, cost_source \
+             FROM session_model_usage",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!((breakdown.0, breakdown.1), (100, 30));
+    assert!((breakdown.2 - 0.1234).abs() < 1e-12, "{breakdown:?}");
+    assert_eq!(breakdown.3, "actual");
+    assert_eq!(breakdown.4, "provider_generation_api");
+}
