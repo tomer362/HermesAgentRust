@@ -97,6 +97,11 @@ fn commit_all(repo: &Path, message: &str) -> String {
     git(repo, &["rev-parse", "HEAD"], &[])
 }
 
+type TestHandler = Arc<dyn Fn(&str) -> (u16, String) + Send + Sync>;
+type TestBody = Arc<std::sync::Mutex<(u16, String)>>;
+type RoutedState = (Arc<AtomicUsize>, TestBody, TestHandler);
+type MutableState = (Arc<AtomicUsize>, TestBody);
+
 struct TestServer {
     base: String,
     hits: Arc<AtomicUsize>,
@@ -122,11 +127,9 @@ fn serve_routed(handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static)
                 .unwrap();
             let app = axum::Router::new()
                 .fallback(
-                    move |axum::extract::State((hits, body, handler)): axum::extract::State<(
-                        Arc<AtomicUsize>,
-                        Arc<std::sync::Mutex<(u16, String)>>,
-                        Arc<dyn Fn(&str) -> (u16, String) + Send + Sync>,
-                    )>,
+                    move |axum::extract::State((hits, body, handler)): axum::extract::State<
+                        RoutedState,
+                    >,
                           uri: axum::http::Uri| async move {
                         let _ = &body;
                         hits.fetch_add(1, Ordering::SeqCst);
@@ -169,10 +172,9 @@ fn serve_mutable(initial: (u16, String)) -> TestServer {
                 .unwrap();
             let app = axum::Router::new()
                 .fallback(
-                    move |axum::extract::State((hits, body)): axum::extract::State<(
-                        Arc<AtomicUsize>,
-                        Arc<std::sync::Mutex<(u16, String)>>,
-                    )>| async move {
+                    move |axum::extract::State((hits, body)): axum::extract::State<
+                        MutableState,
+                    >| async move {
                         hits.fetch_add(1, Ordering::SeqCst);
                         let (status, text) = body.lock().unwrap().clone();
                         let status = axum::http::StatusCode::from_u16(status)
@@ -731,7 +733,7 @@ fn plugin_catalog_merges_newer_in_tree_pin_with_live_cache() {
     let live_sha = "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b";
     write_file(
         &profile.join("plugin-catalog/shared.yaml"),
-        &catalog_entry("shared", &tree_sha),
+        &catalog_entry("shared", tree_sha),
     );
     init_repo(&profile);
     git(&profile, &["add", "plugin-catalog/shared.yaml"], &[]);

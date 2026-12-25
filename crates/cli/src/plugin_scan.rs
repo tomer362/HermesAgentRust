@@ -509,6 +509,7 @@ fn is_env_var_name(value: &str) -> bool {
             .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rule_finding(
     rule: &Rule,
     relative: &str,

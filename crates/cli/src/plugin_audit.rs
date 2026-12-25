@@ -511,11 +511,11 @@ fn split_import_names(raw: &str) -> Vec<(String, Option<String>)> {
     raw.split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .filter_map(|part| {
+        .map(|part| {
             if let Some((name, alias)) = part.split_once(" as ") {
-                Some((name.trim().to_owned(), Some(alias.trim().to_owned())))
+                (name.trim().to_owned(), Some(alias.trim().to_owned()))
             } else {
-                Some((part.to_owned(), None))
+                (part.to_owned(), None)
             }
         })
         .collect()
@@ -692,6 +692,7 @@ fn own_defined_names(files: &[(PathBuf, String)]) -> BTreeSet<String> {
 fn private_attribute_findings_with_files(files: &[(PathBuf, String)]) -> Vec<String> {
     let own = own_defined_names(files);
     let mut found = BTreeSet::new();
+    let regex = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\.(_[A-Za-z0-9_]+)\b").expect("attr regex");
     for (path, relative) in files {
         if relative.split('/').any(|part| part.starts_with('.')) {
             continue;
@@ -699,8 +700,6 @@ fn private_attribute_findings_with_files(files: &[(PathBuf, String)]) -> Vec<Str
         let Ok(text) = fs::read_to_string(path) else {
             continue;
         };
-        let regex =
-            Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\.(_[A-Za-z0-9_]+)\b").expect("attr regex");
         for (index, raw) in text.lines().enumerate() {
             let line = strip_comment(raw);
             let trimmed = line.trim();
@@ -847,24 +846,24 @@ fn expr_is_core(
         return false;
     }
     let root = dotted.split('.').next().unwrap_or_default();
-    if tainted.contains(root) || tainted.contains(&dotted) {
-        if dotted.contains('.') || expr.contains('[') || expr.contains('(') || expr == dotted {
-            if expr.contains('(') && !include_calls {
-                // A call on a tainted core function is core only when derived taint is requested
-                // or when the call targets a known plugin helper returning core (handled below).
-                let before = expr.split('(').next().unwrap_or(expr).trim();
-                let name = before.rsplit('.').next().unwrap_or(before);
-                if core_returners.contains(name) || core_returners.contains(before) {
-                    return true;
-                }
-                // Attribute access on a core object is still core even if followed by indexing.
-                if !before.contains('.') {
-                    return false;
-                }
+    if (tainted.contains(root) || tainted.contains(&dotted))
+        && (dotted.contains('.') || expr.contains('[') || expr.contains('(') || expr == dotted)
+    {
+        if expr.contains('(') && !include_calls {
+            // A call on a tainted core function is core only when derived taint is requested
+            // or when the call targets a known plugin helper returning core (handled below).
+            let before = expr.split('(').next().unwrap_or(expr).trim();
+            let name = before.rsplit('.').next().unwrap_or(before);
+            if core_returners.contains(name) || core_returners.contains(before) {
                 return true;
+            }
+            // Attribute access on a core object is still core even if followed by indexing.
+            if !before.contains('.') {
+                return false;
             }
             return true;
         }
+        return true;
     }
     if expr.contains('(') {
         let before = expr.split('(').next().unwrap_or(expr).trim();
@@ -1182,6 +1181,12 @@ fn core_override_findings_inner(plugin_dir: &Path) -> Vec<String> {
     let local = local_module_names(&files);
     let helpers = analyse_helpers(&files);
     let mut findings: BTreeSet<(String, usize, String)> = BTreeSet::new();
+    let def_re =
+        Regex::new(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").expect("def regex");
+    let class_re = Regex::new(r"^class\s+[A-Za-z_][A-Za-z0-9_]*").expect("class regex");
+    let assign_re =
+        Regex::new(r"^(.+?)\s*(?::\s*[^=]+)?\s*(?<op>\+=|-=|\*=|/=|//=|%=|\|=|&=|\^=|=)\s*(.+)$")
+            .expect("assign regex");
     for (path, relative) in &files {
         let Ok(text) = fs::read_to_string(path) else {
             continue;
@@ -1198,10 +1203,6 @@ fn core_override_findings_inner(plugin_dir: &Path) -> Vec<String> {
         let mut module_plain = BTreeSet::new();
         let mut module_derived = BTreeSet::new();
         let mut scopes: Vec<Scope> = Vec::new();
-        let def_re =
-            Regex::new(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").expect("def regex");
-        let class_re = Regex::new(r"^class\s+[A-Za-z_][A-Za-z0-9_]*").expect("class regex");
-
         let handle_imports = |line: &str,
                               indented: bool,
                               module_plain: &mut BTreeSet<String>,
@@ -1340,10 +1341,6 @@ fn core_override_findings_inner(plugin_dir: &Path) -> Vec<String> {
             }
 
             // Assignment / deletion / annotation targets.
-            let assign_re = Regex::new(
-                r"^(.+?)\s*(?::\s*[^=]+)?\s*(?<op>\+=|-=|\*=|/=|//=|%=|\|=|&=|\^=|=)\s*(.+)$",
-            )
-            .expect("assign regex");
             let mut taint_target: Option<(String, String)> = None;
             if let Some(capture) = assign_re.captures(clean) {
                 let target = capture
@@ -1600,9 +1597,6 @@ fn core_override_findings_inner(plugin_dir: &Path) -> Vec<String> {
         }
     }
     findings
-        .into_iter()
-        .map(|(rel, line, target)| (rel, line, target))
-        .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|(rel, line, target)| format!("{target} ({rel}:{line})"))
         .collect()

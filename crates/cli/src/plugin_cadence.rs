@@ -377,10 +377,12 @@ impl Drop for InFlightGuard {
 /// One cadence tick: gate -> snapshot -> check -> results/receipt -> opt-in unattended apply ->
 /// stamp the last-run marker after a completed run. Never panics; returns `None` when not due,
 /// disabled or another tick is already in flight.
+type ApplyUpdatesFn<'a> = Option<&'a dyn Fn(&Path, &str) -> Result<()>>;
+
 pub(crate) fn run_scheduled_check(
     root: &Path,
     run_checks_fn: &dyn Fn(&Path) -> Result<Vec<CheckResult>>,
-    apply_updates_fn: Option<&dyn Fn(&Path, &str) -> Result<()>>,
+    apply_updates_fn: ApplyUpdatesFn<'_>,
     now: Option<f64>,
 ) -> Option<Vec<CheckResult>> {
     let now = now.unwrap_or_else(now_epoch);
@@ -466,12 +468,10 @@ pub(crate) fn run_scheduled_check(
             }
             if let Err(error) = apply(root, &row.name) {
                 let detail = format!("{error:#}");
-                if detail.contains("adds ") || detail.contains("Confirm to continue") {
-                    eprintln!(
-                        "plugin {} has an update that needs your review: run `hermes plugins update {}`",
-                        row.name, row.name
-                    );
-                } else if detail.contains("Requires confirmation") {
+                if detail.contains("adds ")
+                    || detail.contains("Confirm to continue")
+                    || detail.contains("Requires confirmation")
+                {
                     eprintln!(
                         "plugin {} has an update that needs your review: run `hermes plugins update {}`",
                         row.name, row.name
