@@ -54,12 +54,15 @@ mod model_setup;
 mod monitoring_cmd;
 mod pairing_cmd;
 mod peer_cmd;
+mod plugin_audit;
+mod plugin_cadence;
 mod plugin_catalog;
 mod plugin_doctor;
 mod plugin_download;
 mod plugin_git;
 mod plugin_install;
 mod plugin_packs;
+mod plugin_probe;
 mod plugin_scan;
 mod plugin_store;
 mod plugin_updates;
@@ -3147,9 +3150,16 @@ async fn run() -> Result<()> {
                             root.clone(),
                         )),
                     );
+                    // Gateway boot plugin update-check cadence (clock-gated; a failed or
+                    // in-flight check never blocks startup or applies anything by default).
+                    let cadence_root = root.clone();
+                    let cadence = tokio::task::spawn_blocking(move || {
+                        let _ = crate::plugin_cadence::maybe_run_gateway_check(&cadence_root);
+                    });
                     let result = hermes_gateway::serve::run(profile_name.as_deref(), root).await;
                     ticker_shutdown.cancel();
                     ticker.abort();
+                    let _ = cadence.await;
                     result?;
                 }
             }
