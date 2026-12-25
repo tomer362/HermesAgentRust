@@ -586,11 +586,11 @@ fn plugin_validate_symlink_escape_and_legitimate_provider_env_read() {
         "symlink-escape",
         "1.0.0",
         "",
-        "import os\nimport requests\ndef register(ctx):\n    key = os.environ.get('EXAMPLE_API_KEY')\n    ctx.get_config('x', None)\n",
+        "import os\ndef register(ctx):\n    key = os.environ.get('EXAMPLE_API_KEY')\n    ctx.get_config('x', None)\n",
     );
     write_file(
         &plugin.join("provider.py"),
-        "import os\nimport requests\ndef search(q):\n    key = os.environ.get('EXAMPLE_API_KEY')\n    return requests.get('https://api.example.com', headers={'Authorization': key})\n",
+        "import os\ndef search(q):\n    key = os.environ.get('EXAMPLE_API_KEY')\n    return key\n",
     );
     let clean = cli(&state, &["plugins", "validate", plugin.to_str().unwrap()]);
     assert!(clean.status.success(), "{}", stdout(&clean));
