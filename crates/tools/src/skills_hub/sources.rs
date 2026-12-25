@@ -1110,10 +1110,10 @@ impl SkillsShSource {
             if let Some(cmd) = matched {
                 install_command = Some(cmd);
             }
-            if let Some(skill) = caps.name("skill").map(|m| m.as_str().trim().to_owned()) {
-                if !skill.is_empty() {
-                    install_skill = skill;
-                }
+            if let Some(skill) = caps.name("skill").map(|m| m.as_str().trim().to_owned())
+                && !skill.is_empty()
+            {
+                install_skill = skill;
             }
             if let Some(found) = caps
                 .name("repo")

@@ -355,9 +355,9 @@ fn start_fixture() -> Fixture {
                         (404, Vec::new(), Vec::new())
                     }
                 }
-                "/skills-sh/acme/skills/skills/demo" => text_response(&format!(
-                    "<html><body><h1>Demo Skill Spec</h1><pre>npx skills add https://github.com/acme/skills --skill demo</pre><p>Weekly Installs ... children\\\":\\\"1.2K\\\"</p><a href=\"/security/agent-trust-hub\">Pass</a><a href=\"/security/snyk\">Warn</a></body></html>"
-                )),
+                "/skills-sh/acme/skills/skills/demo" => text_response(
+                    "<html><body><h1>Demo Skill Spec</h1><pre>npx skills add https://github.com/acme/skills --skill demo</pre><p>Weekly Installs ... children\\\":\\\"1.2K\\\"</p><a href=\"/security/agent-trust-hub\">Pass</a><a href=\"/security/snyk\">Warn</a></body></html>",
+                ),
                 "/hermes-index/skills-index.json" => json_response(json!({
                     "skills": [
                         {

@@ -187,7 +187,7 @@ pub fn is_secret_finding(finding: &Finding) -> bool {
         || finding.pattern_id == "private_key"
 }
 
-pub fn secrets_findings<'a>(result: &'a ScanResult) -> Vec<&'a Finding> {
+pub fn secrets_findings(result: &ScanResult) -> Vec<&Finding> {
     result
         .findings
         .iter()

@@ -357,7 +357,7 @@ fn extract_tar_gz(archive: &[u8]) -> Result<Vec<TarEntry>, String> {
             .checked_add(size)
             .filter(|end| *end <= tar.len())
             .ok_or_else(|| format!("truncated tar member {raw_path:?}"))?;
-        let padded = (size + TAR_BLOCK - 1) / TAR_BLOCK * TAR_BLOCK;
+        let padded = size.div_ceil(TAR_BLOCK) * TAR_BLOCK;
         offset = data_start
             .checked_add(padded)
             .filter(|next| *next <= tar.len())
@@ -760,17 +760,14 @@ fn restore_cron_skill_links(profile: &Path, snapshot_dir: &Path) -> Value {
             let rendered = serde_json::to_string_pretty(&document)
                 .map(|text| format!("{text}\n"))
                 .unwrap_or_default();
-            if !rendered.is_empty() {
-                if let Ok(mut temp) = tempfile::NamedTempFile::new_in(
+            if !rendered.is_empty()
+                && let Ok(mut temp) = tempfile::NamedTempFile::new_in(
                     live_path.parent().unwrap_or_else(|| Path::new(".")),
-                ) {
-                    if temp.write_all(rendered.as_bytes()).is_ok() {
-                        if let Err(write_error) = temp.persist(&live_path) {
-                            error =
-                                Some(format!("restore failed mid-flight: {}", write_error.error));
-                        }
-                    }
-                }
+                )
+                && temp.write_all(rendered.as_bytes()).is_ok()
+                && let Err(write_error) = temp.persist(&live_path)
+            {
+                error = Some(format!("restore failed mid-flight: {}", write_error.error));
             }
         }
     } else {
@@ -966,7 +963,7 @@ pub fn rollback(profile: &Path, backup_id: Option<&str>) -> (bool, String, Optio
         profile,
         &format!("pre-rollback to {target_id}"),
         Utc::now(),
-        &[target_id.clone()],
+        std::slice::from_ref(&target_id),
     );
     if safety.is_none() {
         return (

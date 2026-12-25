@@ -217,10 +217,12 @@ pub fn referenced_skill_names(profile: &Path) -> BTreeSet<String> {
         let Some(object) = job.as_object() else {
             continue;
         };
-        if let Some(skill) = object.get("skill").and_then(Value::as_str) {
-            if !skill.is_empty() {
-                names.insert(skill.to_owned());
-            }
+        if let Some(skill) = object
+            .get("skill")
+            .and_then(Value::as_str)
+            .filter(|skill| !skill.is_empty())
+        {
+            names.insert(skill.to_owned());
         }
         if let Some(skills) = object.get("skills").and_then(Value::as_array) {
             for skill in skills {
@@ -1041,10 +1043,12 @@ fn render_report_markdown(payload: &Value) -> String {
             counts.get("delta").and_then(Value::as_i64).unwrap_or(0),
         ),
     ];
-    if let Some(error) = payload.get("llm_error").and_then(Value::as_str) {
-        if !error.is_empty() {
-            lines.push(format!("> ⚠ LLM pass error: `{error}`\n"));
-        }
+    if let Some(error) = payload
+        .get("llm_error")
+        .and_then(Value::as_str)
+        .filter(|error| !error.is_empty())
+    {
+        lines.push(format!("> ⚠ LLM pass error: `{error}`\n"));
     }
     lines.extend([
         "## Auto-transitions (pure, no LLM)\n".to_owned(),
@@ -1401,13 +1405,13 @@ pub fn write_run_report(
         let _ = fs::remove_dir_all(&run_dir);
         return None;
     }
-    if jobs_updated > 0 {
-        if let Ok(rendered) = serde_json::to_string_pretty(&cron_rewrites) {
-            let _ = write_file_best_effort(
-                &run_dir.join("cron_rewrites.json"),
-                &format!("{rendered}\n"),
-            );
-        }
+    if jobs_updated > 0
+        && let Ok(rendered) = serde_json::to_string_pretty(&cron_rewrites)
+    {
+        let _ = write_file_best_effort(
+            &run_dir.join("cron_rewrites.json"),
+            &format!("{rendered}\n"),
+        );
     }
     Some(run_dir)
 }

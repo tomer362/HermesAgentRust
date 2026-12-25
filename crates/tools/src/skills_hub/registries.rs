@@ -387,13 +387,13 @@ impl LobeHubSource {
             name,
             description,
             source: Self::SOURCE_ID.into(),
-            identifier: format!("lobehub/{}", {
-                let identifier = string_field(agent, "identifier")
+            identifier: format!(
+                "lobehub/{}",
+                string_field(agent, "identifier")
                     .filter(|value| !value.is_empty())
                     .or_else(|| string_field(meta, "title").filter(|value| !value.is_empty()))
-                    .unwrap_or_else(|| "lobehub-agent".to_owned());
-                identifier
-            }),
+                    .unwrap_or_else(|| "lobehub-agent".to_owned())
+            ),
             trust_level: "community".into(),
             repo: None,
             path: None,
