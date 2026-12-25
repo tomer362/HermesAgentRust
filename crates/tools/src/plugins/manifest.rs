@@ -632,8 +632,8 @@ pub fn discover_entrypoint_manifests(
             let Some(entries) = groups.get(GROUP) else {
                 continue;
             };
-            let (version, summary) = read_distribution_metadata(&dist);
-            let dist_name = dist
+            let (metadata_name, version, summary) = read_distribution_metadata(&dist);
+            let dist_stem = dist
                 .file_name()
                 .and_then(|name| name.to_str())
                 .map(|name| {
@@ -642,6 +642,18 @@ pub fn discover_entrypoint_manifests(
                         .to_owned()
                 })
                 .unwrap_or_default();
+            let dist_name = if metadata_name.is_empty() {
+                if !version.is_empty()
+                    && let Some((prefix, _)) = dist_stem.rsplit_once('-')
+                    && !prefix.is_empty()
+                {
+                    prefix.to_owned()
+                } else {
+                    dist_stem.clone()
+                }
+            } else {
+                metadata_name
+            };
             for (ep_name, ep_value) in entries {
                 let ep_name = ep_name.trim();
                 let ep_value = ep_value.trim();
@@ -706,7 +718,7 @@ pub fn discover_entrypoint_manifests(
                     listens: Vec::new(),
                     portable: false,
                     entrypoint: Some(ep_value.to_owned()),
-                    distribution: Some(dist_name.clone()),
+                    distribution: (!dist_name.is_empty()).then_some(dist_name.clone()),
                     raw: serde_json::json!({"entrypoint": ep_value}),
                 });
             }
@@ -754,16 +766,19 @@ fn parse_entry_points(text: &str) -> BTreeMap<String, Vec<(String, String)>> {
     groups
 }
 
-fn read_distribution_metadata(dist: &Path) -> (String, String) {
+fn read_distribution_metadata(dist: &Path) -> (String, String, String) {
     let metadata_path = dist.join("METADATA");
     let text = fs::read_to_string(metadata_path).unwrap_or_default();
+    let mut name = String::new();
     let mut version = String::new();
     let mut summary = String::new();
     for line in text.lines() {
         if line.trim().is_empty() {
             break;
         }
-        if let Some(value) = line.strip_prefix("Version:") {
+        if let Some(value) = line.strip_prefix("Name:") {
+            name = value.trim().to_owned();
+        } else if let Some(value) = line.strip_prefix("Version:") {
             version = value.trim().to_owned();
         } else if let Some(value) = line.strip_prefix("Summary:") {
             summary = value.trim().to_owned();
@@ -782,7 +797,7 @@ fn read_distribution_metadata(dist: &Path) -> (String, String) {
             version = tail.to_owned();
         }
     }
-    (version, summary)
+    (name, version, summary)
 }
 
 /// Discover plugin manifests under `<profile>/plugins`, matching the CLI listing scan:

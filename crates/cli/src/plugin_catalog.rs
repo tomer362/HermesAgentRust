@@ -7,15 +7,20 @@
 //! with `HERMES_PLUGIN_CATALOG_URL` (https, loopback HTTP under the explicit test seam, or a
 //! local path). Live entries and removals are unioned with the local kill list.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use hermes_config::document as doc;
 use serde_json::Value;
 
 use crate::plugin_download::{MAX_CATALOG_BYTES, fetch_text};
+
+const LIVE_CATALOG_TTL_SECONDS: f64 = 6.0 * 60.0 * 60.0;
+const LIVE_CATALOG_MAX_STALE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
+const LIVE_CATALOG_FAILURE_TTL_SECONDS: f64 = 60.0;
 
 const TIERS: [&str; 3] = ["official", "verified", "community"];
 const CATEGORIES: [&str; 9] = [
@@ -388,6 +393,325 @@ fn live_catalog_source() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(default)
+}
+
+fn catalog_now() -> f64 {
+    if let Some(value) = std::env::var("HERMES_PLUGIN_CATALOG_NOW")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+    {
+        return value;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+fn catalog_ttl_seconds() -> f64 {
+    env_f64(
+        "HERMES_PLUGIN_CATALOG_TTL_SECONDS",
+        LIVE_CATALOG_TTL_SECONDS,
+    )
+}
+
+fn catalog_max_stale_seconds() -> f64 {
+    env_f64(
+        "HERMES_PLUGIN_CATALOG_MAX_STALE_SECONDS",
+        LIVE_CATALOG_MAX_STALE_SECONDS,
+    )
+}
+
+fn catalog_failure_ttl_seconds() -> f64 {
+    env_f64(
+        "HERMES_PLUGIN_CATALOG_FAILURE_TTL_SECONDS",
+        LIVE_CATALOG_FAILURE_TTL_SECONDS,
+    )
+}
+
+fn live_cache_path(profile: &Path) -> PathBuf {
+    profile.join("cache").join("plugin-catalog.json")
+}
+
+fn live_failure_path(profile: &Path) -> PathBuf {
+    profile.join("cache").join("plugin-catalog.failure")
+}
+
+fn live_source_path(profile: &Path) -> PathBuf {
+    profile.join("cache").join("plugin-catalog.source")
+}
+
+/// A pre-existing cache without the source sidecar (manual seed/older layout) is accepted; a
+/// cache written for another `HERMES_PLUGIN_CATALOG_URL` is not.
+fn cache_source_matches(profile: &Path, source: &str) -> bool {
+    match fs::read_to_string(live_source_path(profile)) {
+        Ok(recorded) => recorded.trim() == source.trim(),
+        Err(_) => true,
+    }
+}
+
+fn write_cache_source(profile: &Path, source: &str) {
+    let path = live_source_path(profile);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, format!("{source}\n"));
+}
+
+fn file_mtime_epoch(path: &Path) -> Option<f64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    Some(
+        modified
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
+    )
+}
+
+fn valid_live_payload(data: &Value) -> bool {
+    data.as_object()
+        .is_some_and(|map| map.get("entries").is_some_and(Value::is_array))
+}
+
+fn read_cache_object(path: &Path) -> Option<Value> {
+    let text = fs::read_to_string(path).ok()?;
+    let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    valid_live_payload(&data).then_some(data)
+}
+
+fn atomic_write_cache(path: &Path, data: &Value) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let temporary = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("plugin-catalog.json"),
+        std::process::id(),
+        stamp
+    ));
+    let Ok(bytes) = serde_json::to_vec(data) else {
+        return;
+    };
+    if fs::write(&temporary, bytes).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return;
+    }
+    if fs::rename(&temporary, path).is_err() {
+        let _ = fs::remove_file(path);
+        if fs::rename(&temporary, path).is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+    }
+}
+
+fn clear_failure_window(profile: &Path) {
+    let _ = fs::remove_file(live_failure_path(profile));
+}
+
+fn mark_failure_window(profile: &Path, until: f64) {
+    let path = live_failure_path(profile);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, format!("{until}\n"));
+}
+
+fn failure_window_active(profile: &Path, now: f64) -> bool {
+    let Ok(text) = fs::read_to_string(live_failure_path(profile)) else {
+        return false;
+    };
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .is_some_and(|until| now < until)
+}
+
+fn stale_live_cache(profile: &Path, cache: &Path, now: f64, source: &str) -> Option<Value> {
+    if !cache_source_matches(profile, source) {
+        return None;
+    }
+    let data = read_cache_object(cache)?;
+    let stale_limit = catalog_max_stale_seconds();
+    if let Some(modified) = file_mtime_epoch(cache)
+        && now - modified > stale_limit
+    {
+        let mut object = data.as_object().cloned().unwrap_or_default();
+        object.insert("entries".to_owned(), Value::Array(Vec::new()));
+        return Some(Value::Object(object));
+    }
+    Some(data)
+}
+
+/// Fetch the live catalog JSON with a disk cache (`<profile>/cache/plugin-catalog.json`), a
+/// success TTL, a bounded stale window and a failed-fetch backoff window. `force` bypasses both
+/// cache windows. Returns `None` on any failure so callers fall back to the in-tree catalog.
+pub fn fetch_live_catalog(profile: &Path, force: bool) -> Option<Value> {
+    let now = catalog_now();
+    let cache = live_cache_path(profile);
+    let source = live_catalog_source()?;
+    if !force
+        && cache_source_matches(profile, &source)
+        && let Some(modified) = file_mtime_epoch(&cache)
+        && now - modified < catalog_ttl_seconds()
+        && let Some(data) = read_cache_object(&cache)
+    {
+        clear_failure_window(profile);
+        return Some(data);
+    }
+    if !force && failure_window_active(profile, now) {
+        return stale_live_cache(profile, &cache, now, &source);
+    }
+    let fetched = fetch_text(&source, "plugin catalog", MAX_CATALOG_BYTES)
+        .and_then(|text| {
+            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+                .map_err(|error| anyhow::anyhow!("invalid live catalog JSON: {error}"))
+        })
+        .ok()
+        .filter(valid_live_payload);
+    match fetched {
+        Some(data) => {
+            atomic_write_cache(&cache, &data);
+            write_cache_source(profile, &source);
+            clear_failure_window(profile);
+            Some(data)
+        }
+        None => {
+            mark_failure_window(profile, now + catalog_failure_ttl_seconds());
+            stale_live_cache(profile, &cache, now, &source)
+        }
+    }
+}
+
+fn parse_epoch_iso(value: &str) -> Option<f64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(parsed.timestamp() as f64 + f64::from(parsed.timestamp_subsec_nanos()) / 1e9);
+    }
+    if let Ok(parsed) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
+        return Some(parsed.and_utc().timestamp() as f64);
+    }
+    None
+}
+
+fn live_generated_time(data: &Value) -> Option<f64> {
+    data.get("generated_at")
+        .and_then(Value::as_str)
+        .and_then(parse_epoch_iso)
+}
+
+fn catalog_worktree_mtime(dir: &Path) -> Option<f64> {
+    fn walk(dir: &Path, count: &mut usize, newest: &mut Option<f64>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *count >= 2_000 {
+                return;
+            }
+            let path = entry.path();
+            if path.is_symlink() {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, count, newest);
+            } else if path.is_file() {
+                *count += 1;
+                if let Some(modified) = file_mtime_epoch(&path)
+                    && newest.is_none_or(|current| modified > current)
+                {
+                    *newest = Some(modified);
+                }
+            }
+        }
+    }
+    let mut count = 0;
+    let mut newest = None;
+    walk(dir, &mut count, &mut newest);
+    newest
+}
+
+/// Commit time (epoch) of the last change to this checkout's `plugin-catalog/`, falling back to
+/// the newest checked-out catalog file mtime on treeless/offline clones; `None` outside a git
+/// checkout (a release install's in-tree copy defers to the live doc).
+pub(crate) fn in_tree_catalog_time(profile: &Path) -> Option<f64> {
+    let dir = catalog_dir(profile)?;
+    let root = dir.parent()?;
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let relative = dir
+        .strip_prefix(root)
+        .unwrap_or(Path::new("plugin-catalog"))
+        .to_string_lossy()
+        .into_owned();
+    let args = vec![
+        std::ffi::OsString::from("-C"),
+        root.as_os_str().to_owned(),
+        std::ffi::OsString::from("log"),
+        std::ffi::OsString::from("-1"),
+        std::ffi::OsString::from("--format=%ct"),
+        std::ffi::OsString::from("--"),
+        std::ffi::OsString::from(relative),
+    ];
+    if let Ok(output) = crate::plugin_git::run_git_os(None, &args, Duration::from_secs(5))
+        && output.success
+        && let Ok(epoch) = output.stdout.trim().parse::<f64>()
+    {
+        return Some(epoch);
+    }
+    catalog_worktree_mtime(&dir)
+}
+
+fn prefer_in_tree_entry(
+    tree: &CatalogEntry,
+    live: &CatalogEntry,
+    tree_is_newer: Option<bool>,
+) -> bool {
+    if tree.sha.eq_ignore_ascii_case(&live.sha) {
+        return false;
+    }
+    if let Some(newer) = tree_is_newer {
+        return newer;
+    }
+    if !tree.version.is_empty() && !live.version.is_empty() {
+        if let (Some(tree_version), Some(live_version)) =
+            (version_tuple(&tree.version), version_tuple(&live.version))
+        {
+            return tree_version > live_version;
+        }
+        return tree.version > live.version;
+    }
+    false
+}
+
+fn merge_curated_fields(live: &CatalogEntry, tree: &CatalogEntry, raw: &Value) -> CatalogEntry {
+    if !tree.sha.eq_ignore_ascii_case(&live.sha) {
+        return live.clone();
+    }
+    let mut merged = live.clone();
+    let carries_title = raw.as_object().is_some_and(|map| map.contains_key("title"));
+    if !carries_title && merged.title.is_empty() && !tree.title.is_empty() {
+        merged.title = tree.title.clone();
+    }
+    merged
+}
+
 fn removed_items(raw: Option<&Value>) -> Vec<RemovedEntry> {
     raw.and_then(Value::as_array)
         .map(|items| {
@@ -424,8 +748,10 @@ fn removed_items(raw: Option<&Value>) -> Vec<RemovedEntry> {
 }
 
 fn parse_live_payload(
+    profile: &Path,
     data: &Value,
     label: &str,
+    local_override: Option<&[CatalogEntry]>,
 ) -> Option<(Vec<CatalogEntry>, Vec<RemovedEntry>, Vec<String>)> {
     let map = data.as_object()?;
     let raw_entries = map.get("entries")?.as_array()?;
@@ -442,54 +768,101 @@ fn parse_live_payload(
     if entries.is_empty() {
         return None;
     }
+    let local_owned;
+    let local: &[CatalogEntry] = match local_override {
+        Some(entries) => entries,
+        None => {
+            local_owned = catalog_dir(profile)
+                .map(|dir| load_catalog(&dir).0)
+                .unwrap_or_default();
+            &local_owned
+        }
+    };
+    let local_by_name: BTreeMap<&str, &CatalogEntry> = local
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry))
+        .collect();
+    let live_time = live_generated_time(data);
+    let tree_time = in_tree_catalog_time(profile);
+    let tree_is_newer = match (tree_time, live_time) {
+        (Some(tree), Some(live)) => Some(tree > live),
+        _ => None,
+    };
+    let raw_by_name: BTreeMap<&str, &Value> = raw_entries
+        .iter()
+        .filter_map(|raw| {
+            let name = raw.get("name").and_then(Value::as_str)?;
+            Some((name, raw))
+        })
+        .collect();
+    let merged = entries
+        .into_iter()
+        .map(|live| {
+            let Some(tree) = local_by_name.get(live.name.as_str()) else {
+                return live;
+            };
+            if prefer_in_tree_entry(tree, &live, tree_is_newer) {
+                (*tree).clone()
+            } else {
+                let raw = raw_by_name
+                    .get(live.name.as_str())
+                    .copied()
+                    .unwrap_or(&Value::Null);
+                merge_curated_fields(&live, tree, raw)
+            }
+        })
+        .collect();
     let removed = map
         .get("removed")
         .map(|raw| removed_items(Some(raw)))
         .unwrap_or_default();
-    Some((entries, removed, warnings))
+    Some((merged, removed, warnings))
 }
 
-/// Load the effective curated catalog: the live JSON document when configured and valid, else the
+/// Load the effective curated catalog: the live JSON document (disk cache + TTL + failure
+/// backoff, newer-pin merge against the in-tree catalog) when configured and valid, else the
 /// local `plugin-catalog/` directory. Live validation warnings are returned for presentation.
 pub fn load_catalog_live(profile: &Path) -> (Vec<CatalogEntry>, Vec<String>) {
     let mut warnings = Vec::new();
-    let local = catalog_dir(profile).map(|dir| load_catalog(&dir));
-    if let Some(source) = live_catalog_source() {
-        match fetch_text(&source, "plugin catalog", MAX_CATALOG_BYTES).and_then(|text| {
-            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
-                .map_err(|error| anyhow::anyhow!("invalid live catalog JSON: {error}"))
-        }) {
-            Ok(data) => match parse_live_payload(&data, &source) {
-                Some((entries, _removed, live_warnings)) => {
-                    warnings.extend(live_warnings);
-                    return (entries, warnings);
-                }
-                None => warnings.push(format!(
-                    "Plugin catalog: live payload from {source} is not a valid non-empty catalog"
-                )),
-            },
-            Err(error) => warnings.push(format!("Plugin catalog: live fetch failed: {error:#}")),
+    let local_owned = catalog_dir(profile).map(|dir| load_catalog(&dir));
+    let local_entries = local_owned
+        .as_ref()
+        .map(|(entries, _)| entries.as_slice())
+        .unwrap_or(&[]);
+    if live_catalog_source().is_some() {
+        if let Some(data) = fetch_live_catalog(profile, false) {
+            if let Some((entries, _removed, live_warnings)) =
+                parse_live_payload(profile, &data, "live", Some(local_entries))
+            {
+                warnings.extend(live_warnings);
+                return (entries, warnings);
+            }
+            warnings.push(
+                "Plugin catalog: live payload is not a valid non-empty catalog; using in-tree catalog"
+                    .to_owned(),
+            );
+        } else {
+            warnings.push(
+                "Plugin catalog: live fetch failed; using in-tree catalog if available".to_owned(),
+            );
         }
     }
-    if let Some((entries, mut local_warnings)) = local {
+    if let Some((entries, mut local_warnings)) = local_owned {
         warnings.append(&mut local_warnings);
         return (entries, warnings);
     }
     (Vec::new(), warnings)
 }
 
-fn live_payload() -> Option<(Vec<CatalogEntry>, Vec<RemovedEntry>, Vec<String>)> {
-    let source = live_catalog_source()?;
-    let text = fetch_text(&source, "plugin catalog", MAX_CATALOG_BYTES).ok()?;
-    let data = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()?;
-    parse_live_payload(&data, &source)
-}
-
-/// Every removal entry from both the live catalog and the local `removed.yaml` kill list.
+/// Every removal entry from both the live catalog (cached/fetched) and the local `removed.yaml`
+/// kill list.
 pub fn load_removed_entries(profile: &Path) -> Vec<RemovedEntry> {
     let mut removed = Vec::new();
-    if let Some((_, live_removed, _)) = live_payload() {
-        removed.extend(live_removed);
+    if live_catalog_source().is_some()
+        && let Some(data) = fetch_live_catalog(profile, false)
+        && let Some(raw) = data.get("removed")
+    {
+        removed.extend(removed_items(Some(raw)));
     }
     if let Some(dir) = catalog_dir(profile) {
         for entry in load_removed(&dir) {

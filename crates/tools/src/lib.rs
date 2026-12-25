@@ -14,6 +14,8 @@ pub mod command_runner;
 pub mod computer_use;
 pub mod connections;
 pub mod cronjob_manage;
+pub mod curator;
+pub mod curator_backup;
 pub mod deferral;
 pub mod delegate_task;
 pub mod delegation;

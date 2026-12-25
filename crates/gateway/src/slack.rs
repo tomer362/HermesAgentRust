@@ -20,10 +20,12 @@
 //! CDN allowlist/SSRF/redirect/size checks and cache-policy writes, external multipart uploads,
 //! forwarded-message projection and reaction-trigger events.
 //!
-//! Remaining gaps: model-picker/vault-code actions, thread history hydration/rehydration and
-//! thread-root media, assistant lifecycle/title APIs, multiple workspaces per adapter, proxy
-//! controls, stream reconnect word-boundary nuance (`stream_finalize_rejected`), media magic-byte
-//! validation/transcoding and voice clips, and the cross-process app-token lock.
+//! Further extensions: Block Kit model-picker drill-down and vault-code modal actions, thread
+//! history hydration/rehydration with persisted watermarks and thread-root image recovery,
+//! bounded multi-workspace token loading/selection, and the cross-process app-token lock.
+//!
+//! Remaining gaps: stream reconnect word-boundary nuance (`stream_finalize_rejected`), voice
+//! clips and full workspace-scoped caches for every Slack Web API surface.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,6 +52,10 @@ use crate::registry::{PlatformEntry, PlatformSource};
 
 mod block_kit;
 mod interactions;
+mod model_picker;
+mod thread_context;
+mod vault_code;
+mod workspaces;
 
 pub use block_kit::{
     MAX_BLOCKS, MAX_HEADER_TEXT, MAX_MARKDOWN_BLOCK, MAX_SECTION_TEXT, MAX_TABLE_CHARS,
@@ -62,6 +68,15 @@ pub use interactions::{
     shared_message_sections, slack_file_marker, slack_reactions_marker, slash_command_text,
     slash_thread_id,
 };
+pub use model_picker::{
+    MODEL_PICKER_ACTION_IDS, MODEL_PICKER_BACK_ACTION, MODEL_PICKER_CANCEL_ACTION,
+    MODEL_PICKER_MODEL_ACTION, MODEL_PICKER_PROVIDER_ACTION, ModelSelectedCallback,
+};
+pub use vault_code::{
+    VAULT_CODE_BLOCK_ID, VAULT_CODE_INPUT_ACTION, VAULT_CODE_OPEN_ACTION, VAULT_CODE_VIEW_CALLBACK,
+    VaultCodeSubmit,
+};
+pub use workspaces::{WorkspaceIdentity, configured_bot_tokens, saved_profile_tokens};
 
 const STREAM_CURSOR_GLYPHS: [&str; 4] = ["\u{2589}", "▍", "▌", "…"];
 const STREAM_MAX_AGE: Duration = Duration::from_secs(15 * 60);
@@ -559,6 +574,15 @@ pub struct SlackPlatform {
     reacting_messages: Mutex<HashSet<String>>,
     assistant_threads: Mutex<HashMap<String, Value>>,
     assistant_titled: Mutex<HashSet<String>>,
+    thread_contexts: Mutex<HashMap<String, thread_context::CachedThreadContext>>,
+    thread_watermarks: Mutex<HashMap<String, String>>,
+    thread_rehydration_checked: Mutex<HashSet<String>>,
+    model_picker_state: Mutex<HashMap<String, model_picker::ModelPickerState>>,
+    vault_code_requests: Mutex<HashMap<String, vault_code::VaultCodeCard>>,
+    workspaces: Mutex<HashMap<String, WorkspaceIdentity>>,
+    channel_teams: Mutex<HashMap<String, String>>,
+    app_lock: Mutex<Option<crate::platform_lock::ScopedLockGuard>>,
+    lock_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -634,6 +658,15 @@ impl SlackPlatform {
             reacting_messages: Mutex::default(),
             assistant_threads: Mutex::default(),
             assistant_titled: Mutex::default(),
+            thread_contexts: Mutex::default(),
+            thread_watermarks: Mutex::default(),
+            thread_rehydration_checked: Mutex::default(),
+            model_picker_state: Mutex::default(),
+            vault_code_requests: Mutex::default(),
+            workspaces: Mutex::default(),
+            channel_teams: Mutex::default(),
+            app_lock: Mutex::default(),
+            lock_dir: None,
         })
     }
 
@@ -686,6 +719,13 @@ impl SlackPlatform {
         env: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.env = Arc::new(env);
+        self
+    }
+
+    /// Override the scoped lock directory (tests and explicit deployments).
+    #[must_use]
+    pub fn with_lock_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.lock_dir = Some(dir.into());
         self
     }
 
@@ -814,6 +854,116 @@ impl SlackPlatform {
         self.bot()
             .and_then(|bot| bot.team_id)
             .filter(|id| !id.is_empty())
+    }
+
+    pub(super) fn bot_user_id_for(&self, team_id: &str) -> Option<String> {
+        if !team_id.is_empty()
+            && let Some(workspace) = self
+                .workspaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(team_id)
+            && !workspace.bot_user_id.is_empty()
+        {
+            return Some(workspace.bot_user_id.clone());
+        }
+        self.bot_user_id()
+    }
+
+    pub(super) fn own_bot_user_ids(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        if let Some(id) = self.bot_user_id() {
+            ids.insert(id);
+        }
+        for workspace in self
+            .workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
+            if !workspace.bot_user_id.is_empty() {
+                ids.insert(workspace.bot_user_id.clone());
+            }
+        }
+        ids
+    }
+
+    pub(super) fn token_for_team(&self, team_id: Option<&str>) -> String {
+        let workspaces = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(team_id) = team_id.filter(|team| !team.is_empty())
+            && let Some(workspace) = workspaces.get(team_id)
+        {
+            return workspace.token.clone();
+        }
+        if let Some(primary_team) = self.bot_team_id()
+            && let Some(workspace) = workspaces.get(&primary_team)
+        {
+            return workspace.token.clone();
+        }
+        if workspaces.len() == 1
+            && let Some(workspace) = workspaces.values().next()
+        {
+            return workspace.token.clone();
+        }
+        self.bot_token.clone()
+    }
+
+    pub(super) fn token_for_channel(&self, channel_id: &str) -> String {
+        let team_id = self
+            .channel_teams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(channel_id)
+            .cloned();
+        self.token_for_team(team_id.as_deref())
+    }
+
+    pub(super) fn remember_channel_team(&self, channel_id: &str, team_id: &str) {
+        if channel_id.is_empty() || team_id.is_empty() {
+            return;
+        }
+        let mut map = self
+            .channel_teams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= CACHE_MAX && !map.contains_key(channel_id) {
+            map.clear();
+        }
+        map.insert(channel_id.to_owned(), team_id.to_owned());
+    }
+
+    fn workspace_team_ids(&self) -> HashSet<String> {
+        self.workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn metadata_team_id_for_chat(&self, metadata: Option<&Value>, chat_id: &str) -> String {
+        if let Some(metadata) = metadata
+            && let Some(team) = metadata
+                .get("team_id")
+                .or_else(|| metadata.get("scope_id"))
+                .and_then(Value::as_str)
+                .filter(|team| !team.is_empty())
+        {
+            return team.to_owned();
+        }
+        if let Some(team) = self
+            .channel_teams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(chat_id)
+            .cloned()
+        {
+            return team;
+        }
+        self.metadata_team_id(metadata)
     }
 
     fn remember_lru(map: &mut HashMap<String, Instant>, key: String, max: usize) {
@@ -1037,11 +1187,23 @@ impl SlackPlatform {
         body: &Value,
         timeout: Duration,
     ) -> Result<Value, ApiError> {
+        let effective_token = if token == self.bot_token.as_str() {
+            let channel = body
+                .get("channel")
+                .and_then(Value::as_str)
+                .or_else(|| body.get("channel_id").and_then(Value::as_str));
+            match channel {
+                Some(channel) => self.token_for_channel(channel),
+                None => self.token_for_team(None),
+            }
+        } else {
+            token.to_owned()
+        };
         let url = format!("{}/{method}", self.api_base);
         let response = self
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
+            .header("Authorization", format!("Bearer {effective_token}"))
             .json(body)
             .timeout(timeout)
             .send()
@@ -1090,14 +1252,9 @@ impl SlackPlatform {
         })
     }
 
-    async fn authenticate(&self) -> Result<BotInfo, ApiError> {
+    async fn authenticate_token(&self, token: &str) -> Result<BotInfo, ApiError> {
         let payload = self
-            .call_api(
-                "auth.test",
-                &self.bot_token,
-                &json!({}),
-                Duration::from_secs(30),
-            )
+            .call_api("auth.test", token, &json!({}), Duration::from_secs(30))
             .await?;
         Ok(BotInfo {
             user_id: id_text(payload.get("user_id")),
@@ -1146,10 +1303,11 @@ impl SlackPlatform {
         }
         let mut name = user_id.to_owned();
         let mut is_bot = false;
+        let token = self.token_for_team(Some(team_id));
         match self
             .call_api(
                 "users.info",
-                &self.bot_token,
+                &token,
                 &json!({"user": user_id}),
                 Duration::from_secs(15),
             )
@@ -1213,10 +1371,11 @@ impl SlackPlatform {
             return hit;
         }
         let mut name = channel_id.to_owned();
+        let token = self.token_for_team(Some(team_id));
         match self
             .call_api(
                 "conversations.info",
-                &self.bot_token,
+                &token,
                 &json!({"channel": channel_id}),
                 Duration::from_secs(15),
             )
@@ -1258,23 +1417,37 @@ impl SlackPlatform {
         name
     }
 
-    async fn dm_target(&self, chat_id: &str) -> String {
+    async fn dm_target(&self, chat_id: &str, team_setting: Option<&str>) -> String {
         if !chat_id.starts_with('U') && !chat_id.starts_with('W') {
             return chat_id.to_owned();
         }
+        let team_id = team_setting
+            .filter(|team| !team.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.channel_teams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(chat_id)
+                    .cloned()
+            })
+            .or_else(|| self.bot_team_id())
+            .unwrap_or_default();
+        let cache_key = format!("{team_id}:{chat_id}");
         if let Some(hit) = self
             .dm_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(chat_id)
+            .get(&cache_key)
             .cloned()
         {
             return hit;
         }
+        let token = self.token_for_team(Some(&team_id));
         match self
             .call_api(
                 "conversations.open",
-                &self.bot_token,
+                &token,
                 &json!({"users": chat_id}),
                 Duration::from_secs(15),
             )
@@ -1292,10 +1465,10 @@ impl SlackPlatform {
                             .dm_cache
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if cache.len() >= CACHE_MAX && !cache.contains_key(chat_id) {
+                        if cache.len() >= CACHE_MAX && !cache.contains_key(&cache_key) {
                             cache.clear();
                         }
-                        cache.insert(chat_id.to_owned(), dm_id.to_owned());
+                        cache.insert(cache_key, dm_id.to_owned());
                     }
                     return dm_id.to_owned();
                 }
@@ -1314,8 +1487,18 @@ impl SlackPlatform {
         &self,
         channel_id: &str,
         thread_ts: &str,
+        team_id: &str,
     ) -> Option<(String, String)> {
-        let key = format!("{channel_id}:{thread_ts}");
+        let key = format!("{team_id}:{channel_id}:{thread_ts}");
+        if let Some(cached) = self
+            .thread_contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&Self::thread_cache_key(team_id, channel_id, thread_ts))
+            .cloned()
+        {
+            return Some((cached.parent_user_id, cached.parent_text));
+        }
         if let Some(hit) = self
             .parent_cache
             .lock()
@@ -1325,10 +1508,11 @@ impl SlackPlatform {
         {
             return Some(hit);
         }
+        let token = self.token_for_team(Some(team_id));
         let payload = match self
             .call_api(
                 "conversations.replies",
-                &self.bot_token,
+                &token,
                 &json!({"channel": channel_id, "ts": thread_ts, "limit": 1}),
                 Duration::from_secs(15),
             )
@@ -1369,9 +1553,12 @@ impl SlackPlatform {
     }
 
     fn resolve_team_id(&self, event: &Value, payload: &Value) -> String {
+        let workspace_teams = self.workspace_team_ids();
         // Single authenticated workspace: the install workspace wins, as upstream's single-install
         // resolver does (foreign Slack Connect fields must not scope sessions).
-        if let Some(team_id) = self.bot_team_id() {
+        if workspace_teams.len() <= 1
+            && let Some(team_id) = self.bot_team_id()
+        {
             return team_id;
         }
         let mut candidates = Vec::new();
@@ -1401,6 +1588,19 @@ impl SlackPlatform {
                 }
             }
         }
+        if !workspace_teams.is_empty() {
+            for candidate in &candidates {
+                if workspace_teams.contains(candidate) {
+                    return candidate.clone();
+                }
+            }
+            if workspace_teams.len() == 1 {
+                return workspace_teams.into_iter().next().unwrap_or_default();
+            }
+            // Authenticated multi-workspace install with no matching field: never adopt a
+            // foreign workspace id into a session key.
+            return String::new();
+        }
         candidates.into_iter().next().unwrap_or_default()
     }
 
@@ -1425,15 +1625,18 @@ impl SlackPlatform {
             return true;
         }
         if is_thread_reply {
-            if let Some((parent_user, _)) = self.fetch_thread_parent(channel_id, thread_ts).await
+            if let Some((parent_user, _)) = self
+                .fetch_thread_parent(channel_id, thread_ts, team_id)
+                .await
                 && let Some(bot_uid) = bot_uid
                 && parent_user == bot_uid
             {
                 return true;
             }
             if let Some(bot_uid) = bot_uid
-                && let Some((_, parent_text)) =
-                    self.fetch_thread_parent(channel_id, thread_ts).await
+                && let Some((_, parent_text)) = self
+                    .fetch_thread_parent(channel_id, thread_ts, team_id)
+                    .await
                 && parent_text.contains(&format!("<@{bot_uid}>"))
             {
                 if !self.flag("strict_mention", "SLACK_STRICT_MENTION", false)
@@ -1907,6 +2110,9 @@ impl SlackPlatform {
             event = normalized;
         }
         let team_id = self.resolve_team_id(&event, payload);
+        if let Some(channel_id) = event.get("channel").and_then(Value::as_str) {
+            self.remember_channel_team(channel_id, &team_id);
+        }
         let event_ts = changed_event_ts
             .or_else(|| event.get("ts").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_default();
@@ -1965,13 +2171,14 @@ impl SlackPlatform {
             let (_, is_bot) = self.resolve_user(&user_id, &team_id).await;
             sender_is_bot = is_bot;
         }
+        let workspace_bot_uid = self.bot_user_id_for(&team_id);
         if sender_is_bot {
             let allow = self.allow_bots();
             match allow.as_str() {
                 "none" => return true,
                 "mentions" => {
                     let routing = mention_detection_text(&event);
-                    if let Some(bot_uid) = self.bot_user_id()
+                    if let Some(bot_uid) = workspace_bot_uid.as_deref()
                         && !routing.contains(&format!("<@{bot_uid}>"))
                     {
                         return true;
@@ -1979,7 +2186,7 @@ impl SlackPlatform {
                 }
                 _ => {}
             }
-            if let Some(bot_uid) = self.bot_user_id()
+            if let Some(bot_uid) = workspace_bot_uid.as_deref()
                 && user_id == bot_uid
             {
                 return true;
@@ -2007,7 +2214,7 @@ impl SlackPlatform {
         if raw_text.is_empty() {
             raw_text = extract_blocks_text(&event);
         }
-        let bot_uid = self.bot_user_id();
+        let bot_uid = workspace_bot_uid;
         let routing_text = mention_detection_text(&event);
         let force_process = event
             .get("_hermes_force_process")
@@ -2095,10 +2302,33 @@ impl SlackPlatform {
         let mut final_text = if is_command_text { command_probe } else { text };
         final_text = self.humanize_user_mentions(&final_text, &team_id).await;
         if event.get("attachments").is_some() {
-            let own_ids: HashSet<String> = self.bot_user_id().into_iter().collect();
+            let own_ids = self.own_bot_user_ids();
             final_text = append_forwards(&final_text, event.get("attachments"), &own_ids);
         }
-        let media_items = self.collect_inbound_media(&event, &mut final_text).await;
+        let chat_type_label = if is_dm { "dm" } else { "group" };
+        let (thread_context, root_media) = if let Some(thread_ts) = event_thread_ts.as_deref() {
+            self.hydrate_thread_context(
+                &channel_id,
+                thread_ts,
+                &ts,
+                &user_id,
+                &team_id,
+                is_thread_reply,
+                is_mentioned,
+                is_dm,
+                chat_type_label,
+            )
+            .await
+        } else {
+            (None, Vec::new())
+        };
+        if let Some(context) = thread_context
+            && !is_command_text
+        {
+            final_text = format!("{context}{final_text}");
+        }
+        let mut media_items = self.collect_inbound_media(&event, &mut final_text).await;
+        media_items.extend(root_media);
         let (user_name, resolved_bot) = self.resolve_user(&user_id, &team_id).await;
         if resolved_bot {
             sender_is_bot = true;
@@ -2211,7 +2441,8 @@ impl SlackPlatform {
         let Some(reaction) = event.get("reaction").and_then(Value::as_str) else {
             return true;
         };
-        if self.bot_user_id().as_deref() == Some(user_id) {
+        let reaction_team_id = self.resolve_team_id(event, &Value::Null);
+        if self.bot_user_id_for(&reaction_team_id).as_deref() == Some(user_id) {
             return true;
         }
         if !triggers.is_empty() && !triggers.contains(reaction.trim_matches(':')) {
@@ -2224,15 +2455,16 @@ impl SlackPlatform {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             if item_user.is_none() || item_user.as_deref() == Some("") {
-                let team_id = self.bot_team_id().unwrap_or_default();
-                if let Some((parent_user, _)) =
-                    self.fetch_thread_parent(channel_id, message_ts).await
+                let team_id = self.resolve_team_id(event, &Value::Null);
+                if let Some((parent_user, _)) = self
+                    .fetch_thread_parent(channel_id, message_ts, &team_id)
+                    .await
                 {
                     let _ = team_id;
                     item_user = Some(parent_user);
                 }
             }
-            let bot = self.bot_user_id();
+            let bot = self.bot_user_id_for(&reaction_team_id);
             if let Some(item_user) = item_user
                 && !item_user.is_empty()
                 && Some(item_user.as_str()) != bot.as_deref()
@@ -3190,7 +3422,9 @@ impl SlackPlatform {
         let filename = file_name
             .filter(|name| !name.trim().is_empty())
             .unwrap_or(default_name);
-        let chat = self.dm_target(chat_id).await;
+        let team_id = self.metadata_team_id_for_chat(metadata, chat_id);
+        self.remember_channel_team(chat_id, &team_id);
+        let chat = self.dm_target(chat_id, Some(&team_id)).await;
         let thread_ts = Self::resolve_thread_ts(None, metadata);
         let upload = self
             .call_api(
@@ -3580,7 +3814,9 @@ impl SlackPlatform {
         blocks: Vec<Value>,
         metadata: Option<&Value>,
     ) -> Result<Value, ApiError> {
-        let chat = self.dm_target(chat_id).await;
+        let team_id = self.metadata_team_id(metadata);
+        let chat = self.dm_target(chat_id, Some(&team_id)).await;
+        self.remember_channel_team(&chat, &team_id);
         let mut body = json!({
             "channel": chat,
             "text": text,
@@ -3692,7 +3928,9 @@ impl SlackPlatform {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(ts.to_owned(), false);
                     if let Some(request_id) = request_id.filter(|id| !id.is_empty()) {
-                        let channel_id = self.dm_target(chat_id).await;
+                        let team_id = self.metadata_team_id(metadata);
+                        let channel_id = self.dm_target(chat_id, Some(&team_id)).await;
+                        self.remember_channel_team(&channel_id, &team_id);
                         self.approval_requests
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3889,7 +4127,9 @@ impl SlackPlatform {
             Ok(payload) => {
                 let ts = id_text(payload.get("ts"));
                 if let Some(ts) = ts.as_deref() {
-                    let resolved_chat = self.dm_target(chat_id).await;
+                    let team_id = self.metadata_team_id(metadata);
+                    let resolved_chat = self.dm_target(chat_id, Some(&team_id)).await;
+                    self.remember_channel_team(&resolved_chat, &team_id);
                     self.clarify_resolved
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4004,9 +4244,18 @@ impl SlackPlatform {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let team_id = self.resolve_team_id(&Value::Null, body);
+        self.remember_channel_team(channel_id, &team_id);
         if !self.interactive_user_authorized(user_id, channel_id) {
             eprintln!("[slack] Unauthorized interactive click by {user_id}");
             return None;
+        }
+        if action_id == VAULT_CODE_OPEN_ACTION {
+            self.handle_vault_code_open(body, &action).await;
+            return None;
+        }
+        if MODEL_PICKER_ACTION_IDS.contains(&action_id) {
+            return self.handle_model_picker_action(&action, body).await;
         }
         if action_id == "hermes_feedback" {
             let decision = json!({
@@ -4404,6 +4653,7 @@ impl SlackPlatform {
         if channel_id.is_empty() {
             return true;
         }
+        self.remember_channel_team(channel_id, &team_id);
         if self.slash_channel_gated(channel_id) {
             return true;
         }
@@ -4932,6 +5182,12 @@ impl SlackPlatform {
         let Some(payload) = value.get("payload") else {
             return true;
         };
+        if payload.get("type").and_then(Value::as_str) == Some("view_submission")
+            || value.get("type").and_then(Value::as_str) == Some("view_submission")
+        {
+            let _ = self.handle_view_submission(payload).await;
+            return true;
+        }
         match value.get("type").and_then(Value::as_str) {
             Some("events_api") => self.handle_event_payload(payload, inbound).await,
             Some("interactive") | Some("block_actions") => {
@@ -5207,14 +5463,87 @@ impl Platform for SlackPlatform {
     }
 
     async fn connect(&self) -> Result<bool> {
-        let info = self.authenticate().await.map_err(|error| {
-            let message = redact(&error.to_string(), &self.secrets());
-            if error.is_auth_failure() {
-                anyhow::anyhow!("Slack rejected the bot token: {message}")
-            } else {
-                anyhow::anyhow!("Slack auth.test failed: {message}")
+        let lock_dir = self
+            .lock_dir
+            .clone()
+            .unwrap_or_else(crate::platform_lock::default_lock_dir);
+        let already_locked = self
+            .app_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        let mut acquired_new_lock = false;
+        if !already_locked {
+            match crate::platform_lock::acquire_scoped_lock(
+                &lock_dir,
+                crate::platform_lock::SLACK_APP_TOKEN_SCOPE,
+                &self.app_token,
+                self.profile.as_deref(),
+            )? {
+                crate::platform_lock::LockOutcome::Acquired(guard) => {
+                    *self
+                        .app_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
+                    acquired_new_lock = true;
+                }
+                crate::platform_lock::LockOutcome::Conflict { message, .. } => {
+                    anyhow::bail!("Slack app token is already in use: {message}");
+                }
             }
-        })?;
+        }
+        let tokens = configured_bot_tokens(&self.bot_token, &self.extra, self.profile.as_deref());
+        let mut workspaces: HashMap<String, WorkspaceIdentity> = HashMap::new();
+        let mut primary: Option<BotInfo> = None;
+        for (index, token) in tokens.iter().enumerate() {
+            let info = match self.authenticate_token(token).await {
+                Ok(info) => info,
+                Err(error) => {
+                    if acquired_new_lock {
+                        self.app_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                    }
+                    let message = redact(&error.to_string(), &self.secrets());
+                    if error.is_auth_failure() {
+                        anyhow::bail!("Slack rejected the bot token: {message}");
+                    }
+                    anyhow::bail!("Slack auth.test failed: {message}");
+                }
+            };
+            let team_key = info
+                .team_id
+                .clone()
+                .filter(|team| !team.is_empty())
+                .unwrap_or_else(|| format!("workspace-{index}"));
+            workspaces.insert(
+                team_key.clone(),
+                WorkspaceIdentity {
+                    team_id: team_key,
+                    token: token.clone(),
+                    bot_user_id: info.user_id.clone().unwrap_or_default(),
+                    bot_name: info.user.clone(),
+                    team_name: info.team.clone(),
+                },
+            );
+            if primary.is_none() {
+                primary = Some(info);
+            }
+        }
+        let Some(info) = primary else {
+            if acquired_new_lock {
+                self.app_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+            }
+            anyhow::bail!("Slack auth.test failed: no bot tokens configured");
+        };
+        *self
+            .workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = workspaces;
         *self
             .bot
             .lock()
@@ -5241,6 +5570,14 @@ impl Platform for SlackPlatform {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
         self.seal_all_streams().await;
         self.bot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.app_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -5271,7 +5608,10 @@ impl Platform for SlackPlatform {
         if let Some(blocked) = self.outbound_blocked(chat_id) {
             return blocked;
         }
-        let chat_id = self.dm_target(chat_id).await;
+        let team_id = self.metadata_team_id_for_chat(metadata, chat_id);
+        self.remember_channel_team(chat_id, &team_id);
+        let chat_id = self.dm_target(chat_id, Some(&team_id)).await;
+        self.remember_channel_team(&chat_id, &team_id);
         let thread_ts = Self::resolve_thread_ts(reply_to, metadata);
         if content.trim().is_empty() {
             if let Some(thread_ts) = thread_ts.as_deref() {
@@ -5290,7 +5630,6 @@ impl Platform for SlackPlatform {
         }
         match result {
             Ok((ids, _payload)) => {
-                let team_id = self.bot_team_id().unwrap_or_default();
                 let message_id = ids.last().cloned();
                 for ts in &ids {
                     self.register_bot_message_ts(&team_id, ts);

@@ -1,9 +1,10 @@
-//! `hermes plugins doctor` — bounded static runtime-backed plugin diagnostics.
+//! `hermes plugins doctor` — runtime-backed plugin diagnostics.
 //!
-//! Resolves an explicit plugin directory, category directory or installed plugin id, runs the
-//! admission validation checks plus v2 manifest/hook/dependency warnings, and reports a
-//! `Plugin Doctor:` summary. Python import/registration probing (upstream's subprocess-isolated
-//! harness) is not executed by this native port; that limitation is stated in the report.
+//! Resolves an explicit plugin directory, category directory or installed plugin id, stages a
+//! copy under a throwaway `HERMES_HOME`, runs the admission validation checks plus v2
+//! manifest/hook/dependency warnings, and executes the plugin's import + `register(ctx)` (or
+//! model-provider import-time registration) in the subprocess capability probe with sockets
+//! blocked. Reports the `Plugin Doctor:` summary and the actually registered tools/hooks/providers.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,12 +12,35 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::Value;
 
+use crate::plugin_probe::{ProbeRecord, run_capability_probe_in_home, stage_plugin};
 use crate::plugin_scan::scan_plugin;
 use crate::plugin_store::{manifest_file, parse_manifest_file};
-use crate::plugin_validate::validate_dir;
+use crate::plugin_validate::{HOOKS, validate_dir_static};
 
 const MANIFEST_NAMES: [&str; 3] = ["plugin.yaml", "plugin.yml", "plugin.json"];
 const STAGING_SKIPPED_DIRS: [&str; 3] = [".git", "__pycache__", ".pytest_cache"];
+const CORE_PLATFORMS: [&str; 20] = [
+    "bluebubbles",
+    "buzz",
+    "discord",
+    "email",
+    "google_chat",
+    "irc",
+    "line",
+    "matrix",
+    "mattermost",
+    "ntfy",
+    "photon",
+    "raft",
+    "signal",
+    "simplex",
+    "slack",
+    "sms",
+    "teams",
+    "telegram",
+    "whatsapp",
+    "whatsapp_cloud",
+];
 
 fn has_manifest(path: &Path) -> bool {
     MANIFEST_NAMES
@@ -264,6 +288,101 @@ fn check_desktop_stale_copy(root: &Path, dir: &Path, warnings: &mut Vec<String>)
     }
 }
 
+fn manifest_string_list(manifest: &Value, key: &str) -> Vec<String> {
+    manifest
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn report_probe(
+    manifest: &Value,
+    recorded: &ProbeRecord,
+    warnings: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    for callback in &recorded.hook_callbacks {
+        if !HOOKS.contains(&callback.hook.as_str()) {
+            let message = format!("registered unknown hook '{}'", callback.hook);
+            if !errors.contains(&message) {
+                errors.push(message);
+            }
+        }
+        if !callback.accepts_kwargs {
+            errors.push(format!(
+                "hook callback '{}' for '{}' must accept **kwargs for forward compatibility",
+                callback.name, callback.hook
+            ));
+        }
+    }
+    for hook in &recorded.hooks {
+        if !HOOKS.contains(&hook.as_str()) {
+            let message = format!("registered unknown hook '{hook}'");
+            if !errors.contains(&message) {
+                errors.push(message);
+            }
+        }
+    }
+    let declared_hooks = manifest_string_list(manifest, "provides_hooks");
+    let declared_tools = manifest_string_list(manifest, "provides_tools");
+    for kind in [
+        ("hook", declared_hooks.as_slice(), recorded.hooks.as_slice()),
+        ("tool", declared_tools.as_slice(), recorded.tools.as_slice()),
+        (
+            "middleware",
+            manifest_string_list(manifest, "provides_middleware").as_slice(),
+            recorded.middleware.as_slice(),
+        ),
+    ] {
+        let (label, declared, registered) = kind;
+        for name in declared {
+            if !registered.iter().any(|item| item == name) {
+                warnings.push(format!(
+                    "manifest declares {label} {name:?} but registration did not add it"
+                ));
+            }
+        }
+        for name in registered {
+            if !declared.iter().any(|item| item == name) {
+                warnings.push(format!(
+                    "registration adds {label} {name:?} not listed in provides_{label}s"
+                ));
+            }
+        }
+    }
+    for name in &recorded.trusted_inbound {
+        if CORE_PLATFORMS.contains(&name.as_str()) {
+            errors.push(format!(
+                "platform '{name}' ships with core; trusted_inbound is refused for it"
+            ));
+        } else {
+            warnings.push(format!(
+                "platform '{name}' is trusted_inbound: its events skip user allowlists and pairing"
+            ));
+        }
+    }
+    for name in &recorded.tools {
+        if hermes_tools::plugins::is_builtin_tool_name(name) {
+            let message = format!("tool name(s) collide with built-in tools: {name}");
+            if !errors
+                .iter()
+                .any(|error| error.contains(&format!("built-in tools: {name}")))
+            {
+                errors.push(message);
+            }
+        }
+    }
+}
+
 /// Print the doctor report for `target` and return whether it passed.
 pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
     let path = match resolve_plugin_path(root, target) {
@@ -278,7 +397,8 @@ pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
     println!("Plugin Doctor: {}", path.display());
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
-    let check_dir = if manifest_file(&path).is_none() {
+    let category = manifest_file(&path).is_none();
+    let check_dir = if category {
         let members = category_plugins(&path);
         if members.len() > 1 {
             let names = members
@@ -317,7 +437,7 @@ pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
             .unwrap_or("(no version)");
         println!("  manifest: {name} {version} ({})", manifest_kind(manifest));
     }
-    let report = validate_dir(&check_dir);
+    let report = validate_dir_static(&check_dir);
     for (name, ok, detail) in &report.checks {
         if !ok {
             if name == "manifest fields" {
@@ -345,22 +465,6 @@ pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
                 errors.push(format!("{key} must be a list"));
             }
         }
-        if let Some(tools) = manifest.get("provides_tools").and_then(Value::as_array)
-            && !tools.is_empty()
-        {
-            warnings.push(format!(
-                "manifest declares {} tool(s); static doctor does not execute plugin code to verify runtime registration",
-                tools.len()
-            ));
-        }
-        if let Some(hooks) = manifest.get("provides_hooks").and_then(Value::as_array)
-            && !hooks.is_empty()
-        {
-            warnings.push(format!(
-                "manifest declares {} hook(s); static doctor does not execute plugin code to verify runtime registration",
-                hooks.len()
-            ));
-        }
     }
     let scan = scan_plugin(&check_dir);
     if scan.is_dangerous() {
@@ -375,6 +479,53 @@ pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
         ));
     }
     check_desktop_stale_copy(root, &check_dir, &mut warnings);
+
+    let mut registered_tools = 0usize;
+    let mut registered_hooks = 0usize;
+    let mut registered_providers: Vec<String> = Vec::new();
+    let init_file = check_dir.join("__init__.py");
+    let init_empty = fs::read_to_string(&init_file)
+        .map(|text| text.trim().is_empty())
+        .unwrap_or(false);
+    if init_file.is_file() && !init_empty {
+        let staged = if category {
+            let category_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
+            stage_plugin(&check_dir, category_name.as_deref())
+        } else {
+            stage_plugin(&check_dir, None)
+        };
+        match staged {
+            Err(error) => errors.push(error),
+            Ok(staged) => {
+                let kind = manifest.as_ref().map(manifest_kind).unwrap_or_default();
+                let manifest_value = manifest.clone().unwrap_or_else(|| serde_json::json!({}));
+                match run_capability_probe_in_home(
+                    &staged.path,
+                    &kind,
+                    &manifest_value,
+                    Some(&staged.home),
+                ) {
+                    Err(error) => errors.push(error),
+                    Ok(recorded) => {
+                        registered_tools = recorded.tools.len();
+                        registered_hooks = recorded.hooks.len();
+                        registered_providers = recorded.providers.clone();
+                        if let Some(manifest) = &manifest {
+                            report_probe(manifest, &recorded, &mut warnings, &mut errors);
+                        }
+                    }
+                }
+            }
+        }
+    } else if !init_file.is_file() {
+        warnings.push(
+            "no __init__.py — runtime import/registration probe skipped (manifest-only plugin)"
+                .to_owned(),
+        );
+    }
     for warning in &warnings {
         println!("  WARN: {warning}");
     }
@@ -383,9 +534,17 @@ pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
     }
     let ok = errors.is_empty();
     if ok {
-        println!("  OK: static runtime discovery, manifest parsing and validation passed");
+        println!(
+            "  OK: static runtime discovery, manifest parsing, import and registration passed"
+        );
     }
-    println!("  registrations: 0 tool(s), 0 hook(s)");
-    println!("  note: Python import/registration probe is not ported; validated statically");
+    let provider_suffix = if registered_providers.is_empty() {
+        String::new()
+    } else {
+        format!(", provider(s): {}", registered_providers.join(", "))
+    };
+    println!(
+        "  registrations: {registered_tools} tool(s), {registered_hooks} hook(s){provider_suffix}"
+    );
     Ok(ok || !ci)
 }
