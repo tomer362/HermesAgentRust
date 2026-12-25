@@ -1094,13 +1094,40 @@ fn collect_and_carry(
     Ok((carried, backup, warnings))
 }
 
-/// Update one installed plugin. Returns `true` when the installed tree moved.
+/// Update one installed plugin under the per-plugin updater lock. Returns `true` when the
+/// installed tree moved.
 pub(crate) fn update_named(
     root: &Path,
     name: &str,
     force: bool,
     interactive: bool,
 ) -> Result<bool> {
+    let Some((dir_name, _dir, _manifest)) =
+        crate::plugins_cmd::installed_plugin_for_command(root, name)
+    else {
+        crate::plugins_cmd::plugin_not_found(name);
+    };
+    let _lock = crate::plugin_cadence::PluginUpdateLock::acquire(root, &dir_name)?;
+    update_named_inner(root, name, force, interactive)
+}
+
+/// Unattended update path (update-all / gateway auto-apply): under the per-plugin lock, refuse a
+/// `--ref` hold recorded after the check and never accept a widened surface on the user's behalf.
+pub(crate) fn update_named_unattended(root: &Path, name: &str) -> Result<bool> {
+    let Some((dir_name, _dir, _manifest)) =
+        crate::plugins_cmd::installed_plugin_for_command(root, name)
+    else {
+        bail!("Plugin '{name}' is no longer installed.");
+    };
+    let _lock = crate::plugin_cadence::PluginUpdateLock::acquire(root, &dir_name)?;
+    let record_value = read_record(root, &dir_name).map(Value::Object);
+    if crate::plugin_cadence::held_with_ref(record_value.as_ref()) {
+        bail!("{}", crate::plugin_cadence::held_with_ref_message(name));
+    }
+    update_named_inner(root, name, false, false)
+}
+
+fn update_named_inner(root: &Path, name: &str, force: bool, interactive: bool) -> Result<bool> {
     let Some((dir_name, dir, manifest)) =
         crate::plugins_cmd::installed_plugin_for_command(root, name)
     else {

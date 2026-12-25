@@ -58,12 +58,16 @@ mod model_setup;
 mod monitoring_cmd;
 mod pairing_cmd;
 mod peer_cmd;
+mod plugin_audit;
+mod plugin_cadence;
 mod plugin_catalog;
 mod plugin_doctor;
 mod plugin_download;
 mod plugin_git;
 mod plugin_install;
+mod plugin_lifecycle;
 mod plugin_packs;
+mod plugin_probe;
 mod plugin_scan;
 mod plugin_store;
 mod plugin_updates;
@@ -1539,6 +1543,13 @@ enum SkillsAction {
     },
     /// Check installed hub skills for upstream updates.
     Check { name: Option<String> },
+    /// Update installed hub skills from their recorded source registry.
+    Update {
+        name: Option<String>,
+        /// Overwrite skills that have local edits (skipped by default).
+        #[arg(long)]
+        force: bool,
+    },
     /// Re-scan installed hub skills; --deep adds the Python AST diagnostic.
     Audit {
         name: Option<String>,
@@ -2402,6 +2413,9 @@ async fn run() -> Result<()> {
             };
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
+            let _skill_lifecycle_observer = plugin_host
+                .as_ref()
+                .map(|host| crate::plugin_lifecycle::subscribe_skill_lifecycle(Arc::clone(host)));
             let plugin_turn_hooks = plugin_host
                 .clone()
                 .map(|host| host as Arc<dyn hermes_runtime::TurnHooks>);
@@ -3152,9 +3166,16 @@ async fn run() -> Result<()> {
                             root.clone(),
                         )),
                     );
+                    // Gateway boot plugin update-check cadence (clock-gated; a failed or
+                    // in-flight check never blocks startup or applies anything by default).
+                    let cadence_root = root.clone();
+                    let cadence = tokio::task::spawn_blocking(move || {
+                        let _ = crate::plugin_cadence::maybe_run_gateway_check(&cadence_root);
+                    });
                     let result = hermes_gateway::serve::run(profile_name.as_deref(), root).await;
                     ticker_shutdown.cancel();
                     ticker.abort();
+                    let _ = cadence.await;
                     result?;
                 }
             }
@@ -3940,7 +3961,7 @@ async fn run() -> Result<()> {
             }
             SkillsAction::Inspect { identifier, json } => {
                 let root = profiles.select(cli.profile.as_deref())?;
-                skills_list::inspect(&root, &identifier, json)?;
+                skills_hub_cmd::inspect(&root, &identifier, json)?;
             }
             SkillsAction::Search {
                 query,
@@ -3982,6 +4003,10 @@ async fn run() -> Result<()> {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_hub_cmd::check(&root, name.as_deref())?;
             }
+            SkillsAction::Update { name, force } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::update(&root, name.as_deref(), force)?;
+            }
             SkillsAction::Audit { name, deep } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_hub_cmd::audit(&root, name.as_deref(), deep)?;
@@ -4011,8 +4036,13 @@ async fn run() -> Result<()> {
                     sort,
                     provenance,
                     json,
-                } => curator_cmd::usage(&root, &sort, provenance.as_deref(), json),
-                CuratorAction::Run { .. } => curator_cmd::run(),
+                } => curator_cmd::usage(&root, &sort, provenance.as_deref(), json).await,
+                CuratorAction::Run {
+                    dry_run,
+                    synchronous,
+                    background,
+                    consolidate,
+                } => curator_cmd::run(&root, dry_run, synchronous, background, consolidate).await,
                 CuratorAction::Pause => curator_cmd::set_paused(&root, true),
                 CuratorAction::Resume => curator_cmd::set_paused(&root, false),
                 CuratorAction::Pin { skill } => curator_cmd::pin(&root, &skill),
@@ -4032,7 +4062,7 @@ async fn run() -> Result<()> {
                 CuratorAction::Prune { days, dry_run, yes } => {
                     curator_cmd::prune(&root, days, dry_run, yes)
                 }
-                CuratorAction::Backup { .. } => curator_cmd::backup(),
+                CuratorAction::Backup { reason } => curator_cmd::backup(&root, reason.as_deref()),
                 CuratorAction::Ledger {
                     skill,
                     limit,
@@ -4049,13 +4079,12 @@ async fn run() -> Result<()> {
                     id,
                     yes,
                 } => {
-                    if list || id.is_some() || entry_id.is_none() {
-                        println!(
-                            "curator: whole-tree snapshot rollback is not ported; pass a ledger entry id (`hermes curator ledger`)."
-                        );
-                        1
+                    if list {
+                        curator_cmd::list_backups(&root)
+                    } else if let Some(entry_id) = entry_id.as_deref() {
+                        curator_cmd::rollback_entry(&root, entry_id, yes)
                     } else {
-                        curator_cmd::rollback_entry(&root, entry_id.as_deref().unwrap_or(""), yes)
+                        curator_cmd::rollback_snapshot(&root, id.as_deref(), yes)
                     }
                 }
             };
