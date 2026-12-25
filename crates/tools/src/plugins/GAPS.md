@@ -162,12 +162,13 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   kanban, cron and auxiliary-call hooks are not wired (host dispatch can be called directly).
 - **Python dependency installation/admission and package manager** (`pm/*`), full upstream
   security scanner patterns, capability consent UI, auto-update gateway cadence/auto-apply
-  ticks, updater locks, live catalog disk cache/TTL, in-process Python plugins and subprocess
-  capability/registration probing remain gaps (details in `docs/parity/PLUGINS_CLI_PARITY.md`).
-  `plugins install --yes-deps` is still refused; `plugins doctor` and `plugins validate` are
-  static and do not execute plugin code. Catalog live fetch is injectable via
-  `HERMES_PLUGIN_CATALOG_URL` but has no default remote URL/cache; pip entry-point PyPI checks
-  report unknown.
+  ticks beyond the boot pass, full upstream scanner context heuristics, a default remote catalog
+  URL, in-process Python plugins and Python dependency satisfaction checks remain gaps (details in
+  `docs/parity/PLUGINS_CLI_PARITY.md`). `plugins install --yes-deps` is still refused. The
+  catalog live cache/TTL/backoff and newer-pin merge are implemented via
+  `HERMES_PLUGIN_CATALOG_URL`; the core-override/private-import audits are bounded static
+  analyzers rather than a Python AST. Project plugins (`HERMES_ENABLE_PROJECT_PLUGINS=1`) are
+  now listed and override user plugins by key.
 - **Manifest gates not enforced at runtime**: `requires_hermes` syntax is validated but not
   version-gated (the port's version axis differs); `python_dependencies` are surfaced only and
   never installed; `kind` special discovery (`model-provider`, `exclusive`, `platform`) is not

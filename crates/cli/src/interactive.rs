@@ -660,6 +660,19 @@ impl Repl {
             .split_once(char::is_whitespace)
             .map_or("", |(_, rest)| rest.trim());
         match def.name {
+            "plugins" => {
+                let parts: Vec<&str> = args.split_whitespace().collect();
+                if matches!(parts.first(), Some(&"update") | Some(&"auto-update")) {
+                    for line in crate::plugin_cadence::plugins_slash_action(&self.root, &parts) {
+                        say(self.json, &line);
+                    }
+                } else {
+                    for line in crate::plugins_cmd::slash_lines(&self.root) {
+                        say(self.json, &line);
+                    }
+                }
+                Ok(Flow::Continue)
+            }
             "browser" => {
                 let (word, rest) = args
                     .split_once(char::is_whitespace)
