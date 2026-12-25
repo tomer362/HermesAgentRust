@@ -298,7 +298,8 @@ mod tests {
             "ExecStart=/opt/hermes/bin/hermes --state-dir /srv/hermes --profile ops gateway run"
         ));
         assert!(unit.contains(&format!("WorkingDirectory={profile_home}")));
-        assert!(unit.contains(&format!("Environment=\"HERMES_HOME={profile_home}\"")));
+        let escaped_home = systemd_escape(&profile_home);
+        assert!(unit.contains(&format!("Environment=\"HERMES_HOME={escaped_home}\"")));
         assert!(unit.contains("Environment=\"HERMES_MANAGED=nixos\""));
         assert!(unit.contains("Environment=\"HERMES_BUNDLED_PLUGINS=/opt/share/hermes/plugins\""));
         assert!(unit.contains("RestartPreventExitStatus=78"));
