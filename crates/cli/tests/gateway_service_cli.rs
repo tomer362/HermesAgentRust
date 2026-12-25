@@ -149,8 +149,9 @@ fn install_uninstall_dry_run_print_human_plans_and_commands() {
 #[test]
 fn windows_dry_run_plan_uses_task_and_launcher_paths() {
     let temporary = TempDir::new().unwrap();
-    let state = temporary.path().join("home");
-    let account_home = temporary.path().join("account");
+    let base = temporary.path().canonicalize().unwrap();
+    let state = base.join("home");
+    let account_home = base.join("account");
     let profile = seed(&state);
     let output = cli(
         &state,
@@ -181,8 +182,9 @@ fn windows_dry_run_plan_uses_task_and_launcher_paths() {
 #[test]
 fn s6_dry_run_plan_registers_slot_in_dynamic_scandir() {
     let temporary = TempDir::new().unwrap();
-    let state = temporary.path().join("home");
-    let account_home = temporary.path().join("account");
+    let base = temporary.path().canonicalize().unwrap();
+    let state = base.join("home");
+    let account_home = base.join("account");
     let _profile = seed(&state);
     let output = cli(
         &state,
