@@ -101,6 +101,7 @@ fn usage(input: u64, output: u64, read: u64, write: u64, reasoning: u64) -> Toke
         cache_write_tokens: write,
         reasoning_tokens: reasoning,
         cache_write_1h_tokens: 0,
+        ..TokenUsage::default()
     }
 }
 

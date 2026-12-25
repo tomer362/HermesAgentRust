@@ -517,7 +517,10 @@ async fn dashboard_insights_and_analytics_routes() {
     let connection = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();
     connection
         .execute(
-            "UPDATE session_metadata SET source = 'cli', started_at = ?1, ended_at = ?1 + 600 WHERE session_id = 'session-a'",
+            "UPDATE session_metadata SET source = 'cli', started_at = ?1, ended_at = ?1 + 600, \
+             input_tokens = 700, output_tokens = 300, api_call_count = 2, \
+             estimated_cost_usd = 0.5, cost_status = 'estimated', \
+             cost_source = 'official_docs_snapshot' WHERE session_id = 'session-a'",
             params![now - 100.0],
         )
         .unwrap();
@@ -586,7 +589,14 @@ async fn dashboard_insights_and_analytics_routes() {
     assert_eq!(usage["totals"]["total_sessions"], json!(1));
     assert_eq!(usage["totals"]["total_tokens"], json!(1000));
     assert_eq!(usage["by_model"][0]["model"], json!("deepseek-chat"));
-    assert_eq!(usage["daily"], json!([]));
+    assert_eq!(usage["by_model"][0]["provider"], json!(""));
+    let daily = usage["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 1, "{usage}");
+    assert_eq!(daily[0]["input_tokens"], json!(700));
+    assert_eq!(daily[0]["output_tokens"], json!(300));
+    assert_eq!(daily[0]["sessions"], json!(1));
+    assert_eq!(daily[0]["api_calls"], json!(2));
+    assert_eq!(usage["by_task"], json!([]));
 
     let models: Value = client
         .get(format!("{base}/api/analytics/models?days=30"))
@@ -598,6 +608,8 @@ async fn dashboard_insights_and_analytics_routes() {
         .unwrap();
     assert_eq!(models["period_days"], json!(30));
     assert_eq!(models["models"][0]["model"], json!("deepseek-chat"));
+    assert_eq!(models["models"][0]["provider"], json!(""));
+    assert_eq!(models["models"][0]["actual_cost"], json!(0.0));
     assert_eq!(models["totals"]["distinct_models"], json!(1));
 
     let long_source = format!("source={}", "x".repeat(100));

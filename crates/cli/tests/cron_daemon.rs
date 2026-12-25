@@ -961,3 +961,65 @@ fn pinned_model_fields_and_inbox_delivery_run_and_file_the_session() {
     let bot_exec = executions.latest("botchat").unwrap().unwrap();
     assert_eq!(bot_exec.delivery_outcome.as_deref(), Some("failed"));
 }
+
+#[test]
+fn daemon_logs_scheduler_monitor_and_redacted_failures_to_agent_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(root.join("scripts/good.sh"), "echo good\n").unwrap();
+    fs::write(
+        root.join("scripts/bad.sh"),
+        "echo ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij; echo err >&2; exit 3\n",
+    )
+    .unwrap();
+    fs::write(root.join("scripts/mon.sh"), "echo stable\n").unwrap();
+    let mut good = interval("good", 1, "2030-01-01T10:00:00+00:00");
+    good["name"] = json!("Good Job");
+    good["no_agent"] = json!(true);
+    good["script"] = json!("good.sh");
+    good["prompt"] = json!("");
+    let mut bad = interval("bad", 1, "2030-01-01T10:00:00+00:00");
+    bad["name"] = json!("Bad Job");
+    bad["no_agent"] = json!(true);
+    bad["script"] = json!("bad.sh");
+    bad["prompt"] = json!("");
+    let mut mon = interval("mon", 1, "2030-01-01T10:00:00+00:00");
+    mon["name"] = json!("Mon");
+    mon["monitor_script"] = json!("mon.sh");
+    let fixture = prepare(root, vec![good, bad, mon]);
+    fs::write(&fixture, r#"[{"reply":{"type":"text","chunks":["done"]}}]"#).unwrap();
+    let out = assert_ok(&daemon(
+        root,
+        Some(&fixture),
+        "2030-01-01T10:00:00Z",
+        &["--max-iterations", "2"],
+    ));
+    assert!(
+        out.contains("good: ran") && out.contains("mon: ran"),
+        "{out}"
+    );
+
+    let log = fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+    assert!(
+        log.contains("INFO cron.scheduler: Running job 'Good Job' (ID: good)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("INFO cron.scheduler: Job 'Good Job' completed successfully"),
+        "{log}"
+    );
+    assert!(log.contains("Output saved to:"), "{log}");
+    assert!(
+        log.contains("ERROR cron.scheduler: Job 'bad': Script exited with code 3"),
+        "{log}"
+    );
+    assert!(
+        log.contains("INFO cron.monitor: Job 'mon': monitor output unchanged"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"),
+        "agent.log must redact script output secrets: {log}"
+    );
+}

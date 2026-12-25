@@ -357,6 +357,9 @@ impl TerminalConfig {
             }
         }
 
+        // Upstream derives SSH env carry-over from `terminal.persistent_shell` unless
+        // `ssh_persistent` / TERMINAL_SSH_PERSISTENT explicitly overrides it.
+        let mut ssh_persistent_explicit = declared("ssh_persistent");
         if let Some(env) = env {
             let get = |name: &str| env(name).filter(|value| !value.is_empty());
             if !declared("backend")
@@ -591,8 +594,12 @@ impl TerminalConfig {
             if !declared("ssh_persistent")
                 && let Some(value) = get("TERMINAL_SSH_PERSISTENT")
             {
+                ssh_persistent_explicit = true;
                 config.ssh_persistent = env_bool(&value, config.ssh_persistent);
             }
+        }
+        if !ssh_persistent_explicit {
+            config.ssh_persistent = config.persistent_shell;
         }
         Ok(config)
     }
@@ -1171,6 +1178,27 @@ mod tests {
         assert_eq!(from_env.modal_mode, "managed");
         assert_eq!(from_env.vercel_runtime, "node24");
         assert_eq!(from_env.ssh_user, "");
+
+        // Without an explicit ssh_persistent/TERMINAL_SSH_PERSISTENT, SSH env persistence
+        // follows terminal.persistent_shell; an explicit value still wins.
+        let derived = TerminalConfig::parse("terminal:\n  persistent_shell: false\n").unwrap();
+        assert!(!derived.persistent_shell);
+        assert!(!derived.ssh_persistent);
+        let explicit =
+            TerminalConfig::parse("terminal:\n  persistent_shell: false\n  ssh_persistent: true\n")
+                .unwrap();
+        assert!(explicit.ssh_persistent);
+        let env_derived =
+            TerminalConfig::parse_with_env("terminal:\n  persistent_shell: false\n", |name| {
+                (name == "TERMINAL_SSH_PERSISTENT").then(|| "true".to_owned())
+            })
+            .unwrap();
+        assert!(env_derived.ssh_persistent);
+        let env_shell = TerminalConfig::parse_with_env("terminal:\n  backend: ssh\n", |name| {
+            (name == "TERMINAL_PERSISTENT_SHELL").then(|| "false".to_owned())
+        })
+        .unwrap();
+        assert!(!env_shell.ssh_persistent);
     }
 
     #[test]

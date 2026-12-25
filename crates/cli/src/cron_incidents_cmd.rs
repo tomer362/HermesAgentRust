@@ -55,39 +55,98 @@ fn mask_url_password(line: &str) -> String {
 }
 
 /// Upstream `_repeat_alert_withheld` cooldown, `cron.failure_repeat_alert_hours` default 6.
-const DEFAULT_FAILURE_REPEAT_ALERT_HOURS: f64 = 6.0;
+pub(crate) const DEFAULT_FAILURE_REPEAT_ALERT_HOURS: f64 = 6.0;
 
-fn repeat_alert_withheld(incident: &hermes_sqlite::Incident) -> bool {
+fn stamp(now: chrono::DateTime<chrono::Utc>) -> String {
+    now.to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
+}
+
+fn repeat_alert_withheld(
+    incident: &hermes_sqlite::Incident,
+    now: chrono::DateTime<chrono::Utc>,
+    repeat_alert_hours: f64,
+) -> bool {
+    if repeat_alert_hours <= 0.0 {
+        return false;
+    }
     let Some(alerted) = incident.alerted_at.as_deref() else {
+        // A pre-migration row (state alerted, no alerted_at) delivers rather than swallowing
+        // the alert; the next alert re-stamps the window.
         return false;
     };
     let Ok(alerted) = chrono::DateTime::parse_from_rfc3339(alerted) else {
         return false;
     };
-    let elapsed = (chrono::Utc::now() - alerted.with_timezone(&chrono::Utc)).num_seconds() as f64;
-    elapsed < DEFAULT_FAILURE_REPEAT_ALERT_HOURS * 3600.0
+    let elapsed = (now - alerted.with_timezone(&chrono::Utc)).num_seconds() as f64;
+    elapsed < repeat_alert_hours * 3600.0
 }
 
 /// Upstream `_upsert_incident_for_failure`: record the failure; returns `(withheld, incident_id)`.
 /// Store errors never fail the run (upstream logs at debug and delivers as if none existed).
 pub fn record_failure(root: &Path, job_id: &str, error: &str) -> (bool, Option<String>) {
+    record_failure_at(
+        root,
+        job_id,
+        error,
+        chrono::Utc::now(),
+        DEFAULT_FAILURE_REPEAT_ALERT_HOURS,
+    )
+}
+
+/// Deterministic-clock variant honoring `cron.failure_repeat_alert_hours` (`<= 0` re-alerts on
+/// every failing run, a missing/unparseable `alerted_at` delivers, and `closed` always wins).
+pub fn record_failure_at(
+    root: &Path,
+    job_id: &str,
+    error: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    repeat_alert_hours: f64,
+) -> (bool, Option<String>) {
     let dir = cron_dir(root);
     let stored = redact(error);
-    let Ok((id, _new)) = hermes_sqlite::upsert_incident(&dir, job_id, error, &stored, None, None)
+    let Ok((id, _new)) =
+        hermes_sqlite::upsert_incident_at(&dir, job_id, error, &stored, None, None, &stamp(now))
     else {
         return (false, None);
     };
     let incident = hermes_sqlite::get_incident(&dir, &id).ok().flatten();
     let withheld = incident.is_some_and(|incident| {
         incident.state == "closed"
-            || (incident.state == "alerted" && repeat_alert_withheld(&incident))
+            || (incident.state == "alerted"
+                && repeat_alert_withheld(&incident, now, repeat_alert_hours))
     });
     (withheld, Some(id))
 }
 
 /// Upstream `_resolve_incidents_for_recovered_job` (never touches an operator `closed` ack).
 pub fn record_recovery(root: &Path, job_id: &str) {
-    let _ = hermes_sqlite::close_incidents_for_recovered_job(&cron_dir(root), job_id);
+    record_recovery_at(root, job_id, chrono::Utc::now());
+}
+
+/// Deterministic-clock recovery hook (`close_incidents_for_recovered_job` at `now`).
+pub fn record_recovery_at(root: &Path, job_id: &str, now: chrono::DateTime<chrono::Utc>) {
+    let _ =
+        hermes_sqlite::close_incidents_for_recovered_job_at(&cron_dir(root), job_id, &stamp(now));
+}
+
+/// Upstream `_mark_incident_alerted`: a failure notice actually left the process. No-op for a
+/// missing/closed incident (never resurrects an operator ack); best-effort like upstream.
+#[allow(dead_code)]
+pub fn mark_incident_alerted(root: &Path, incident_id: Option<&str>) {
+    mark_incident_alerted_at(root, incident_id, chrono::Utc::now());
+}
+
+/// Deterministic-clock [`mark_incident_alerted`].
+pub fn mark_incident_alerted_at(
+    root: &Path,
+    incident_id: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let Some(incident_id) = incident_id.filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let _ =
+        hermes_sqlite::set_incident_state_at(&cron_dir(root), incident_id, "alerted", &stamp(now));
 }
 
 fn banner(title: &str) {
@@ -173,6 +232,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Duration, Utc};
 
     #[test]
     fn masks_url_passwords() {
@@ -180,5 +240,80 @@ mod tests {
             mask_url_password("fetch https://bob:hunter2@host/x failed"),
             "fetch https://bob:***@host/x failed"
         );
+    }
+
+    #[test]
+    fn failure_alert_cooldown_respects_config_opt_out_legacy_rows_and_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let (withheld, incident) = record_failure_at(root, "job1", "boom", t0, 6.0);
+        assert!(!withheld);
+        let incident = incident.unwrap();
+        mark_incident_alerted_at(root, Some(&incident), t0);
+        let stored = hermes_sqlite::get_incident(&root.join("cron"), &incident)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, "alerted");
+        assert!(
+            stored
+                .alerted_at
+                .as_deref()
+                .unwrap()
+                .starts_with("2030-01-01T10:00:00")
+        );
+
+        // Inside the cooldown: withheld. At/past six hours: a reminder is due.
+        assert!(record_failure_at(root, "job1", "boom", t0 + Duration::hours(5), 6.0).0);
+        assert!(!record_failure_at(root, "job1", "boom", t0 + Duration::hours(6), 6.0).0);
+        let at_boundary = t0 + Duration::hours(6);
+        mark_incident_alerted_at(root, Some(&incident), at_boundary);
+        assert!(record_failure_at(root, "job1", "boom", t0 + Duration::hours(7), 6.0).0);
+
+        // `0` restores per-run alerts.
+        assert!(!record_failure_at(root, "job1", "boom", t0 + Duration::hours(7), 0.0).0);
+
+        // A pre-migration `alerted` row with no `alerted_at` delivers.
+        let connection = rusqlite::Connection::open(root.join("cron/executions.db")).unwrap();
+        connection
+            .execute(
+                "UPDATE cron_incidents SET alerted_at=NULL WHERE id=?1",
+                [&incident],
+            )
+            .unwrap();
+        assert!(!record_failure_at(root, "job1", "boom", t0 + Duration::hours(8), 6.0).0);
+
+        // A success resolves an alerted incident; the same error re-opens as detected.
+        record_recovery_at(root, "job1", t0 + Duration::hours(9));
+        let resolved = hermes_sqlite::get_incident(&root.join("cron"), &incident)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.state, "resolved");
+        let (withheld, reopened) =
+            record_failure_at(root, "job1", "boom", t0 + Duration::hours(10), 6.0);
+        assert!(!withheld);
+        assert_eq!(reopened.as_deref(), Some(incident.as_str()));
+        let reopened = hermes_sqlite::get_incident(&root.join("cron"), &incident)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.state, "detected");
+        assert!(reopened.alerted_at.is_none());
+
+        // Operator ack always wins and marking alerted never resurrects it.
+        assert!(hermes_sqlite::ack_incident(&root.join("cron"), &incident).unwrap());
+        assert!(record_failure_at(root, "job1", "boom", t0 + Duration::hours(11), 0.0).0);
+        mark_incident_alerted_at(root, Some(&incident), t0 + Duration::hours(12));
+        assert_eq!(
+            hermes_sqlite::get_incident(&root.join("cron"), &incident)
+                .unwrap()
+                .unwrap()
+                .state,
+            "closed"
+        );
+        mark_incident_alerted_at(root, None, t0);
+        mark_incident_alerted_at(root, Some("nonexistent"), t0);
     }
 }

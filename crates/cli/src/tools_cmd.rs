@@ -528,9 +528,22 @@ fn terminal_summary(root: &Path) -> Result<String> {
             lines.push(format!("  Runtime: {}", config.vercel_runtime));
         }
     }
-    match hermes_exec::check_requirements_configured(backend, &config) {
-        Ok(()) => lines.push("  Requirements: satisfied".to_owned()),
-        Err(error) => lines.push(format!("  Requirements: {error}")),
+    let report = hermes_exec::check_requirement_report_configured(backend, &config);
+    for line in report.detail_lines() {
+        lines.push(format!("  {line}"));
+    }
+    if report.available {
+        lines.push("  Requirements: satisfied".to_owned());
+    } else {
+        lines.push(format!(
+            "  Requirements: {}",
+            report.reason.unwrap_or_default()
+        ));
+        if let Some(hint) = report.hint.as_deref()
+            && !hint.trim().is_empty()
+        {
+            lines.push(format!("  Hint: {hint}"));
+        }
     }
     Ok(lines.join("\n"))
 }
@@ -672,6 +685,7 @@ mod tests {
         assert!(text.contains("Backend: ssh"), "{text}");
         assert!(text.contains("Timeout: 45s"), "{text}");
         assert!(text.contains("SSH host: (not set)"), "{text}");
+        assert!(text.contains("SSH target: (not configured)"), "{text}");
         assert!(
             text.contains("SSH host and user are not configured"),
             "{text}"
