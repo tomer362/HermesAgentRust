@@ -66,7 +66,12 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   - `register_skill(name, path, description, frontmatter)` produces a read-only
     `<plugin-name>:<name>` skill. The host canonicalizes the path, requires `SKILL.md`, requires
     it to stay inside the plugin directory (symlink escapes are rejected) and bounds size; the
-    CLI attaches plugin skills to `skills_list`/`skill_view` and the skills index.
+    CLI attaches plugin skills to `skills_list`/`skill_view` and the skills index. Follow-up:
+    `plugin:<namespace>:<skill>` prefix normalization, namespace validation, bundle-context
+    sibling banner, stale-entry self-heal errors, known-plugin missing-skill `available_skills`,
+    `provenance: "plugin"` usage rows, and the `on_skill_lifecycle` observer/plugin forwarding plus
+    `post_curator_run` hook notification are wired through `skills_tool.rs`, `skill_usage.rs` and
+    `crates/cli/src/plugin_lifecycle.rs`.
   - `register_provider(name, base_url, key_env, aliases, api_mode, display_name, model)` (and the
     `register_model_provider` alias) registers a data-only provider profile. Profiles are
     validated (http(s) URL, safe name/key env/api mode, unique across owners) and never shadow

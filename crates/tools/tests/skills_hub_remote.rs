@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use hermes_tools::skills_hub::hermes_index::HermesIndexSource;
 use hermes_tools::skills_hub::http::{
     HttpClient, HttpRequest, HttpResponse, HubClient, ReqwestHttp, encode_path,
 };
+use hermes_tools::skills_hub::registries::{BrowseShSource, LobeHubSource, WellKnownSource};
 use hermes_tools::skills_hub::remote::{HubRouter, HubSettings, loopback_settings};
 use hermes_tools::skills_hub::sources::{
     ClawHubSource, GitHubSource, GitHubTap, OfficialSource, SkillBundle, SkillSource,
@@ -353,6 +355,81 @@ fn start_fixture() -> Fixture {
                         (404, Vec::new(), Vec::new())
                     }
                 }
+                "/skills-sh/acme/skills/skills/demo" => text_response(
+                    "<html><body><h1>Demo Skill Spec</h1><pre>npx skills add https://github.com/acme/skills --skill demo</pre><p>Weekly Installs ... children\\\":\\\"1.2K\\\"</p><a href=\"/security/agent-trust-hub\">Pass</a><a href=\"/security/snyk\">Warn</a></body></html>",
+                ),
+                "/hermes-index/skills-index.json" => json_response(json!({
+                    "skills": [
+                        {
+                            "name": "demo",
+                            "description": "Indexed demo skill.",
+                            "source": "github",
+                            "identifier": "github/acme/skills/skills/demo",
+                            "trust_level": "community",
+                            "repo": "acme/skills",
+                            "path": "skills/demo",
+                            "tags": ["demo"],
+                            "resolved_github_id": "acme/skills/skills/demo",
+                            "extra": {"provider": "NVIDIA"}
+                        },
+                        {
+                            "name": "demo-vendor",
+                            "description": "Provider specific.",
+                            "source": "github",
+                            "identifier": "acme/skills/skills/demo-vendor",
+                            "trust_level": "community",
+                            "repo": "acme/skills",
+                            "path": "skills/demo-vendor",
+                            "tags": ["demo"],
+                            "extra": {"provider": "NVIDIA"}
+                        }
+                    ]
+                })),
+                "/.well-known/skills/index.json" => json_response(json!({
+                    "skills": [
+                        {"name": "wk-demo", "description": "Well-known demo", "files": ["SKILL.md", "references/notes.md"]},
+                        {"name": "wk-unsafe", "description": "Unsafe paths", "files": ["SKILL.md", "../escape.txt"]}
+                    ]
+                })),
+                "/.well-known/skills/wk-demo/SKILL.md" => text_response(
+                    "---\nname: wk-demo\ndescription: Well-known endpoint skill.\n---\n# WK\n",
+                ),
+                "/.well-known/skills/wk-demo/references/notes.md" => text_response("wk notes\n"),
+                "/.well-known/skills/wk-unsafe/SKILL.md" => {
+                    text_response("---\nname: wk-unsafe\ndescription: Unsafe.\n---\n# Unsafe\n")
+                }
+                "/lobehub/index.json" => json_response(json!({
+                    "agents": [{
+                        "identifier": "agent-one",
+                        "meta": {"title": "Agent One", "description": "Lobe agent helper", "tags": ["lobe", "demo"]}
+                    }]
+                })),
+                "/lobehub/agent-one.json" => json_response(json!({
+                    "identifier": "agent-one",
+                    "meta": {"title": "Agent One", "description": "Lobe agent helper", "tags": ["lobe", "demo"]},
+                    "config": {"systemRole": "You help test LobeHub conversion."}
+                })),
+                "/browse-sh/api/skills" => json_response(json!({
+                    "skills": [{
+                        "slug": "airbnb.com/search-listings",
+                        "name": "search-listings",
+                        "title": "Airbnb Search Listings",
+                        "description": "Search Airbnb listings.",
+                        "hostname": "airbnb.com",
+                        "category": "travel",
+                        "tags": ["travel", "accommodation"],
+                        "sourceUrl": "https://github.com/browserbase/browse.sh/blob/main/skills/airbnb.com/search-listings/SKILL.md",
+                        "recommendedMethod": "stagehand",
+                        "proxies": false,
+                        "installCount": 42
+                    }]
+                })),
+                "/browse-sh/api/skills/airbnb.com/search-listings" => json_response(json!({
+                    "skillMdUrl": format!("{base}/browse-sh/skill.md")
+                })),
+                "/browse-sh/skill.md" => text_response(
+                    "---\nname: search-listings\ndescription: Airbnb via browse.sh.\n---\n# Airbnb\n",
+                ),
                 "/skills-sh/api/search" => json_response(json!({
                     "skills": [{
                         "id": "acme/skills/skills/demo",
@@ -457,14 +534,22 @@ fn build_router(fixture: &Fixture) -> (HubRouter, String) {
             fixture.optional_dir.clone(),
             Some(github.clone()),
         )),
+        Box::new(HermesIndexSource::new(
+            client.clone(),
+            github.clone(),
+            &settings.hermes_index_url,
+        )),
         Box::new(SkillsShSource::new(
             client.clone(),
             &settings.skills_sh_base,
             github.clone(),
         )),
+        Box::new(WellKnownSource::new(client.clone())),
         Box::new(UrlSource::new(client.clone())),
         Box::new(github),
-        Box::new(ClawHubSource::new(client, &settings.clawhub_base)),
+        Box::new(ClawHubSource::new(client.clone(), &settings.clawhub_base)),
+        Box::new(LobeHubSource::new(client.clone(), &settings.lobehub_base)),
+        Box::new(BrowseShSource::new(client, &settings.browse_sh_base)),
     ];
     (HubRouter::new(sources), base)
 }
@@ -769,6 +854,228 @@ fn install_bundle_applies_trust_policy_and_update_checks_use_revision_seam() {
     .unwrap();
     let rows = router.check_for_updates(profile, Some("missing-dir"));
     assert_eq!(rows[0]["status"], "orphaned");
+}
+
+#[test]
+fn extended_adapters_metadata_enrichment_and_scan_provenance() {
+    let fixture = start_fixture();
+    let (router, base) = build_router(&fixture);
+
+    // Centralized Hermes index: zero-GitHub-call search/inspect, provider filter and fetch via
+    // the resolved GitHub path.
+    let index_hits = router.search("demo", "hermes-index", 10);
+    assert!(
+        index_hits
+            .iter()
+            .any(|meta| meta.identifier == "github/acme/skills/skills/demo")
+    );
+    let index_meta = router
+        .inspect("acme/skills/skills/demo", Some("hermes-index"))
+        .unwrap();
+    assert_eq!(index_meta.name, "demo");
+    assert_eq!(index_meta.source, "github");
+    assert_eq!(index_meta.extra["provider"], "NVIDIA");
+    let index_bundle = router
+        .fetch("acme/skills/skills/demo", Some("hermes-index"))
+        .unwrap();
+    assert_eq!(index_bundle.source, "github");
+    assert_eq!(index_bundle.identifier, "acme/skills/skills/demo");
+    assert!(index_bundle.files.contains_key("SKILL.md"));
+    let provider_hits = router.search("demo", "nvidia", 10);
+    assert!(!provider_hits.is_empty());
+    assert!(
+        provider_hits
+            .iter()
+            .all(|meta| meta.extra.get("provider").and_then(Value::as_str) == Some("NVIDIA"))
+    );
+    assert!(
+        provider_hits
+            .iter()
+            .any(|meta| meta.identifier == "github/acme/skills/skills/demo")
+    );
+
+    // Well-known endpoint: search from an index URL, inspect/fetch files, reject unsafe paths.
+    let wk_index = format!("{base}/.well-known/skills/index.json");
+    let wk_hits = router.search(&wk_index, "well-known", 10);
+    assert_eq!(wk_hits.len(), 2);
+    assert_eq!(wk_hits[0].source, "well-known");
+    assert_eq!(
+        wk_hits[0].identifier,
+        format!("well-known:{base}/.well-known/skills/wk-demo")
+    );
+    let wk_meta = router
+        .inspect(&wk_hits[0].identifier, Some("well-known"))
+        .unwrap();
+    assert_eq!(wk_meta.name, "wk-demo");
+    assert_eq!(
+        wk_meta.extra["endpoint"],
+        format!("{base}/.well-known/skills/wk-demo")
+    );
+    let wk_bundle = router
+        .fetch(&wk_hits[0].identifier, Some("well-known"))
+        .unwrap();
+    assert_eq!(
+        wk_bundle.files.get("references/notes.md").unwrap(),
+        b"wk notes\n"
+    );
+    assert!(
+        router
+            .fetch(&wk_hits[1].identifier, Some("well-known"))
+            .is_none()
+    );
+    // Bare URL outside the well-known base path is not claimed; explicit `well-known:` with an
+    // alternate index path round-trips.
+    assert!(
+        router
+            .inspect(
+                &format!("{base}/.well-known/agent-skills/demo/SKILL.md"),
+                None
+            )
+            .is_none()
+    );
+
+    // LobeHub: listing search/inspect and agent JSON -> SKILL.md conversion.
+    let lobe_hits = router.search("lobe", "lobehub", 10);
+    assert_eq!(lobe_hits.len(), 1);
+    assert_eq!(lobe_hits[0].identifier, "lobehub/agent-one");
+    assert_eq!(lobe_hits[0].tags, vec!["lobe", "demo"]);
+    let lobe_meta = router
+        .inspect("lobehub/agent-one", Some("lobehub"))
+        .unwrap();
+    assert_eq!(lobe_meta.name, "agent-one");
+    let lobe_bundle = router.fetch("lobehub/agent-one", Some("lobehub")).unwrap();
+    let lobe_md = String::from_utf8(lobe_bundle.files["SKILL.md"].clone()).unwrap();
+    assert!(lobe_md.contains("# Agent One"), "{lobe_md}");
+    assert!(
+        lobe_md.contains("You help test LobeHub conversion."),
+        "{lobe_md}"
+    );
+    assert!(lobe_md.contains("source: lobehub"), "{lobe_md}");
+
+    // browse.sh: catalog search, inspect metadata extras and detail-resolved SKILL.md URL.
+    let browse_hits = router.search("airbnb", "browse-sh", 10);
+    assert_eq!(browse_hits.len(), 1);
+    assert_eq!(
+        browse_hits[0].identifier,
+        "browse-sh/airbnb.com/search-listings"
+    );
+    assert_eq!(browse_hits[0].extra["hostname"], "airbnb.com");
+    assert_eq!(browse_hits[0].extra["category"], "travel");
+    assert_eq!(browse_hits[0].extra["install_count"], 42);
+    let browse_bundle = router
+        .fetch("browse-sh/airbnb.com/search-listings", Some("browse-sh"))
+        .unwrap();
+    assert_eq!(browse_bundle.name, "search-listings");
+    assert!(
+        String::from_utf8(browse_bundle.files["SKILL.md"].clone())
+            .unwrap()
+            .contains("# Airbnb")
+    );
+    assert_eq!(
+        browse_bundle.metadata["skill_md_url"],
+        format!("{base}/browse-sh/skill.md")
+    );
+
+    // skills.sh detail page scraping: weekly installs, install command and security audits.
+    let sh_meta = router
+        .inspect("skills-sh/acme/skills/skills/demo", Some("skills-sh"))
+        .unwrap();
+    assert_eq!(sh_meta.extra["weekly_installs"], "1.2K");
+    assert!(
+        sh_meta.extra["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("npx skills add")
+    );
+    assert_eq!(sh_meta.extra["security_audits"]["agent-trust-hub"], "Pass");
+    assert_eq!(sh_meta.extra["security_audits"]["snyk"], "Warn");
+    let (_, sh_bundle) = parse_router_result(
+        &router,
+        "skills-sh/acme/skills/skills/demo",
+        Some("skills-sh"),
+    );
+    assert_eq!(sh_bundle.metadata["weekly_installs"], "1.2K");
+    assert_eq!(
+        sh_bundle.metadata["security_audits"]["agent-trust-hub"],
+        "Pass"
+    );
+
+    // ClawHub owner enrichment fetches detail handles for listing rows missing `extra.owner`.
+    let mut claw_rows = router.search("calendar", "clawhub", 5);
+    assert!(claw_rows[0].extra.get("owner").is_none());
+    assert_eq!(router.enrich_owners(&mut claw_rows, None), 1);
+    assert_eq!(claw_rows[0].extra["owner"], "alice");
+
+    // Scan provenance is persisted in the lock, cached on reinstall, and carries secrets metadata.
+    let profile_dir = tempfile::tempdir().unwrap();
+    let profile = profile_dir.path();
+    let (_, github_bundle) =
+        parse_router_result(&router, "acme/skills/skills/demo", Some("github"));
+    let first = skills_hub::install_bundle(profile, &github_bundle, "", None, false).unwrap();
+    assert_eq!(first.scan_provenance["fresh"], true);
+    assert_eq!(
+        first.scan_provenance["scanner_version"],
+        hermes_tools::skills_guard::SCANNER_VERSION
+    );
+    assert!(
+        first.scan_provenance["source_url"]
+            .as_str()
+            .unwrap()
+            .contains("github.com/acme/skills")
+    );
+    assert!(
+        first.scan_provenance["bundle_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+    let entry = skills_hub::get_installed(profile, "demo").unwrap();
+    assert_eq!(entry["scan_provenance"]["fresh"], true);
+    let second = skills_hub::install_bundle(profile, &github_bundle, "", None, true).unwrap();
+    assert_eq!(second.scan_provenance["fresh"], false);
+    assert!(profile.join("skills/.hub/scan-cache").is_dir());
+    let entry = skills_hub::get_installed(profile, "demo").unwrap();
+    assert_eq!(entry["scan_provenance"]["fresh"], false);
+
+    // Hermes index disk cache: fresh cache avoids HTTP, stale cache is served when fetch fails.
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache_file = cache_dir.path().join("hermes-index.json");
+    std::fs::write(
+        &cache_file,
+        json!({"skills": [{
+            "name": "cached-demo",
+            "description": "From cache",
+            "source": "github",
+            "identifier": "acme/skills/cached-demo",
+            "trust_level": "community"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let fake = FakeHttp::new(&[]);
+    let client = HubClient::new(Arc::clone(&fake) as Arc<dyn HttpClient>).with_allow_private(true);
+    let github = GitHubSource::new(client.clone());
+    let source = HermesIndexSource::new(client, github, "https://93.184.216.34/hermes-index.json")
+        .with_cache_file(Some(cache_file.clone()));
+    let cached = source.search("cached", 5);
+    assert_eq!(cached.len(), 1);
+    assert!(fake.requests.lock().unwrap().is_empty());
+    let fresh_source = HermesIndexSource::new(
+        HubClient::new(Arc::clone(&fake) as Arc<dyn HttpClient>).with_allow_private(true),
+        GitHubSource::new(HubClient::new(Arc::clone(&fake) as Arc<dyn HttpClient>)),
+        "https://93.184.216.34/hermes-index.json",
+    )
+    .with_cache_file(Some(cache_file.clone()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cache_file)
+        .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    drop(file);
+    // Fresh source instance still falls back to the stale cache after the 404 fetch.
+    let stale = fresh_source.search("cached", 5);
+    assert_eq!(stale.len(), 1);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
 
 // ── Fake-fetch HTTP guard tests ──────────────────────────────────────────────────────────────

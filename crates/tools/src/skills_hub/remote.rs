@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::hermes_index::{DEFAULT_HERMES_INDEX_URL, HermesIndexSource};
 use super::http::HubClient;
+use super::registries::{BrowseShSource, LobeHubSource, WellKnownSource};
 use super::sources::{
     ClawHubSource, GitHubSource, GitHubTap, OfficialSource, SkillBundle, SkillMeta, SkillSource,
     SkillsShSource, UrlSource, dedupe_by_trust, default_github_taps,
@@ -20,6 +22,9 @@ pub const GITHUB_API_ENV: &str = "HERMES_SKILLS_HUB_GITHUB_API_URL";
 pub const GITHUB_RAW_ENV: &str = "HERMES_SKILLS_HUB_GITHUB_RAW_URL";
 pub const CLAWHUB_ENV: &str = "HERMES_SKILLS_HUB_CLAWHUB_URL";
 pub const SKILLS_SH_ENV: &str = "HERMES_SKILLS_HUB_SKILLS_SH_URL";
+pub const HERMES_INDEX_ENV: &str = "HERMES_SKILLS_HUB_HERMES_INDEX_URL";
+pub const LOBEHUB_ENV: &str = "HERMES_SKILLS_HUB_LOBEHUB_URL";
+pub const BROWSE_SH_ENV: &str = "HERMES_SKILLS_HUB_BROWSE_SH_URL";
 pub const OPTIONAL_ENV: &str = "HERMES_SKILLS_HUB_OPTIONAL_SKILLS";
 pub const REMOTE_ENV: &str = "HERMES_SKILLS_HUB_REMOTE";
 
@@ -50,6 +55,10 @@ pub struct HubSettings {
     pub raw_base: String,
     pub clawhub_base: String,
     pub skills_sh_base: String,
+    pub hermes_index_url: String,
+    pub lobehub_base: String,
+    pub browse_sh_base: String,
+    pub index_cache_dir: Option<PathBuf>,
     pub optional_dir: Option<PathBuf>,
     pub github_token: Option<String>,
     pub allow_private: bool,
@@ -63,6 +72,10 @@ impl Default for HubSettings {
             raw_base: "https://raw.githubusercontent.com".into(),
             clawhub_base: "https://clawhub.ai/api/v1".into(),
             skills_sh_base: "https://skills.sh".into(),
+            hermes_index_url: DEFAULT_HERMES_INDEX_URL.into(),
+            lobehub_base: LobeHubSource::DEFAULT_BASE_URL.into(),
+            browse_sh_base: BrowseShSource::DEFAULT_BASE_URL.into(),
+            index_cache_dir: None,
             optional_dir: None,
             github_token: None,
             allow_private: false,
@@ -80,12 +93,16 @@ impl HubSettings {
             (GITHUB_RAW_ENV, &mut settings.raw_base),
             (CLAWHUB_ENV, &mut settings.clawhub_base),
             (SKILLS_SH_ENV, &mut settings.skills_sh_base),
+            (HERMES_INDEX_ENV, &mut settings.hermes_index_url),
+            (LOBEHUB_ENV, &mut settings.lobehub_base),
+            (BROWSE_SH_ENV, &mut settings.browse_sh_base),
         ] {
             if let Some(value) = env_value(env_name) {
                 *target = value.trim_end_matches('/').to_owned();
                 overridden = true;
             }
         }
+        settings.index_cache_dir = Some(profile.join("skills").join(".hub").join("index-cache"));
         if let Some(dir) = env_value(OPTIONAL_ENV).or_else(|| env_value("HERMES_OPTIONAL_SKILLS")) {
             let path = PathBuf::from(dir);
             if path.is_dir() {
@@ -142,14 +159,35 @@ impl HubRouter {
             )));
         }
         if settings.remote_enabled {
+            let index =
+                HermesIndexSource::new(client.clone(), github.clone(), &settings.hermes_index_url)
+                    .with_cache_file(
+                        settings
+                            .index_cache_dir
+                            .as_ref()
+                            .map(|dir| dir.join("hermes-index.json")),
+                    );
+            sources.push(Box::new(index));
             sources.push(Box::new(SkillsShSource::new(
                 client.clone(),
                 &settings.skills_sh_base,
                 github.clone(),
             )));
+            sources.push(Box::new(WellKnownSource::new(client.clone())));
             sources.push(Box::new(UrlSource::new(client.clone())));
             sources.push(Box::new(github));
-            sources.push(Box::new(ClawHubSource::new(client, &settings.clawhub_base)));
+            sources.push(Box::new(ClawHubSource::new(
+                client.clone(),
+                &settings.clawhub_base,
+            )));
+            sources.push(Box::new(LobeHubSource::new(
+                client.clone(),
+                &settings.lobehub_base,
+            )));
+            sources.push(Box::new(BrowseShSource::new(
+                client,
+                &settings.browse_sh_base,
+            )));
         }
         Self { sources }
     }
@@ -165,26 +203,81 @@ impl HubRouter {
         filter == "all"
             || filter == source_id
             || (filter == "skills.sh" && source_id == "skills-sh")
+            || (filter == "browse.sh" && source_id == "browse-sh")
             || (filter == "official" && source_id == "official")
             || (filter != "all" && source_id == "official")
-            || (filter == "hub" && matches!(source_id, "github" | "clawhub" | "skills-sh" | "url"))
+            || (filter == "hub"
+                && matches!(
+                    source_id,
+                    "github"
+                        | "clawhub"
+                        | "skills-sh"
+                        | "url"
+                        | "hermes-index"
+                        | "well-known"
+                        | "lobehub"
+                        | "browse-sh"
+                ))
+    }
+
+    /// Provider filters accepted like upstream `--source nvidia` / `openai` / `anthropic` ...
+    pub fn provider_filter_of(filter: &str) -> Option<String> {
+        let value = filter.trim().to_ascii_lowercase();
+        let known = [
+            "nvidia",
+            "openai",
+            "anthropic",
+            "huggingface",
+            "voltagent",
+            "gstack",
+            "minimax",
+            "wandb",
+            "qdrant",
+            "pinecone",
+            "notion",
+            "airtable",
+            "shopify",
+        ];
+        known.contains(&value.as_str()).then_some(value)
     }
 
     /// Search every selected source, dedupe by identifier keeping higher trust, and sort with
     /// higher-trust entries first (stable within rank).
     pub fn search(&self, query: &str, source_filter: &str, limit: usize) -> Vec<SkillMeta> {
         let query_lower = query.trim().to_lowercase();
+        let provider = Self::provider_filter_of(source_filter);
+        let effective = provider.as_deref().unwrap_or(source_filter);
         let mut all = Vec::new();
         for source in &self.sources {
             let id = source.source_id();
-            if !Self::source_matches_filter(source_filter, id) {
+            let selected = if provider.is_some() {
+                // Provider filter narrows mixed-provider sources; every adapter is consulted and
+                // results are narrowed to the exact `extra.provider` label below (official is not
+                // injected unless it carries the provider label).
+                true
+            } else {
+                Self::source_matches_filter(effective, id)
+            };
+            if !selected {
                 continue;
             }
             let results = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                source.search(&query_lower, limit.max(1))
+                source.search_with_provider(
+                    &query_lower,
+                    limit.max(1),
+                    provider.as_deref().unwrap_or(""),
+                )
             }))
             .unwrap_or_default();
             all.extend(results);
+        }
+        if let Some(want) = provider.as_deref() {
+            all.retain(|meta| {
+                meta.extra
+                    .get("provider")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case(want))
+            });
         }
         let mut deduped = dedupe_by_trust(all.iter());
         deduped.sort_by_key(|meta| match meta.trust_level.as_str() {
@@ -194,6 +287,23 @@ impl HubRouter {
         });
         deduped.truncate(limit.max(1));
         deduped
+    }
+
+    /// Batch owner enrichment across adapters that support it (ClawHub detail API).
+    pub fn enrich_owners(
+        &self,
+        skills: &mut [SkillMeta],
+        budget: Option<std::time::Duration>,
+    ) -> usize {
+        let mut enriched = 0;
+        for source in &self.sources {
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                source.enrich_owners(skills, budget)
+            }))
+            .unwrap_or(0);
+            enriched += handled;
+        }
+        enriched
     }
 
     fn candidate_sources<'a>(&'a self, source_id: Option<&str>) -> Vec<&'a dyn SkillSource> {
@@ -514,6 +624,10 @@ pub fn loopback_settings(base_url: &str, optional_dir: Option<PathBuf>) -> HubSe
         raw_base: format!("{base}/raw"),
         clawhub_base: format!("{base}/clawhub"),
         skills_sh_base: format!("{base}/skills-sh"),
+        hermes_index_url: format!("{base}/hermes-index/skills-index.json"),
+        lobehub_base: format!("{base}/lobehub"),
+        browse_sh_base: format!("{base}/browse-sh"),
+        index_cache_dir: None,
         optional_dir,
         github_token: None,
         allow_private: true,
