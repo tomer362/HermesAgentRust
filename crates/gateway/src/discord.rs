@@ -18,11 +18,12 @@
 //! component interaction envelopes with user/role/channel authorization helpers, and thread
 //! participation mention gating.
 //!
-//! Remaining gaps: auto-threading and thread naming/participation persistence, history backfill
-//! and missed-message recovery, forum channel posting, voice/Opus, username allowlist resolution,
-//! `DISCORD_ALLOW_BOTS` and the bot loop guard, live interaction authorization callback (snapshot
-//! and env reload only), gateway command registry sync, proxies, the Gateway liveness watchdog,
-//! reaction cleanup on errors, and the Discord recovery ledger.
+//! Further extensions: history backfill and missed-message recovery backed by a durable SQLite
+//! ledger, forum-channel posting (text and file starters), username-to-ID allowlist resolution,
+//! bot-tag debounce continuations, and the Gateway WebSocket liveness watchdog.
+//!
+//! Remaining gaps: voice/Opus, live interaction authorization callback (snapshot and env reload
+//! only), reaction cleanup on errors, and the cross-process bot-token lock.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -46,18 +47,31 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+mod allowlist;
 mod commands;
+mod debounce;
+mod forum;
 mod interactions;
+mod liveness;
+mod recovery;
 
+pub use allowlist::clean_discord_id;
 pub use commands::{
     CommandMutation, CommandSyncPlan, CommandSyncSummary, canonical_command_payload,
     patchable_command_payload, plan_command_sync,
 };
+pub use debounce::{BotTagDebounce, default_text_batch_delays, parse_delay_seconds};
+pub use forum::{DEFAULT_FORUM_TITLE, FORUM_CHANNEL_TYPE, derive_forum_thread_name};
 pub use interactions::{
     approval_card, channel_keys_from_interaction, clarify_card, component_chat_context,
     component_check_auth, interaction_channel_id, interaction_role_ids, interaction_user_id,
     interaction_user_name, slash_authorization, slash_confirm_card,
 };
+pub use liveness::{
+    ConnectionHealth, LivenessConfig, WatchdogState, parse_liveness_f64, parse_liveness_u32,
+    read_websocket_health,
+};
+pub use recovery::MissedBackfillConfig;
 
 const DISCORD_DEFAULT_UPLOAD_LIMIT_BYTES: u64 = 20 * 1024 * 1024;
 const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
@@ -184,6 +198,12 @@ pub struct DiscordConfig {
     pub max_attachment_bytes: u64,
     pub allow_bots: AllowBots,
     pub auto_thread: bool,
+    pub history_backfill: bool,
+    pub history_backfill_limit: usize,
+    pub missed_backfill: MissedBackfillConfig,
+    pub liveness: LivenessConfig,
+    pub text_batch_delay_seconds: f64,
+    pub text_batch_split_delay_seconds: f64,
 }
 
 impl Default for DiscordConfig {
@@ -200,6 +220,12 @@ impl Default for DiscordConfig {
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
             allow_bots: AllowBots::None,
             auto_thread: false,
+            history_backfill: true,
+            history_backfill_limit: 50,
+            missed_backfill: MissedBackfillConfig::default(),
+            liveness: LivenessConfig::default(),
+            text_batch_delay_seconds: default_text_batch_delays().0,
+            text_batch_split_delay_seconds: default_text_batch_delays().1,
         }
     }
 }
@@ -341,6 +367,78 @@ impl DiscordConfig {
             configured_value(env, "DISCORD_AUTO_THREAD", extra, "auto_thread").as_ref(),
             defaults.auto_thread,
         );
+        let history_backfill = bool_value(
+            configured_value(env, "DISCORD_HISTORY_BACKFILL", extra, "history_backfill").as_ref(),
+            defaults.history_backfill,
+        );
+        let history_backfill_limit = extra
+            .get("history_backfill_limit")
+            .cloned()
+            .or_else(|| env_setting(env, "DISCORD_HISTORY_BACKFILL_LIMIT"))
+            .and_then(|value| match value {
+                Value::Number(number) => number.as_u64().map(|value| value as usize),
+                Value::String(text) => text.trim().parse::<usize>().ok(),
+                _ => None,
+            })
+            .unwrap_or(defaults.history_backfill_limit);
+        let missed_backfill = MissedBackfillConfig::from_extra(extra, env);
+        let liveness_value = |key: &str, env_key: &str| -> Option<Value> {
+            extra
+                .get(key)
+                .filter(|value| !value.is_null() && value.as_str() != Some(""))
+                .cloned()
+                .or_else(|| env_setting(env, env_key))
+        };
+        let liveness = LivenessConfig {
+            interval_seconds: parse_liveness_f64(
+                liveness_value(
+                    "websocket_liveness_interval_seconds",
+                    "HERMES_DISCORD_LIVENESS_INTERVAL_SECONDS",
+                )
+                .as_ref(),
+                defaults.liveness.interval_seconds,
+            ),
+            failure_threshold: parse_liveness_u32(
+                liveness_value(
+                    "websocket_liveness_failure_threshold",
+                    "HERMES_DISCORD_LIVENESS_FAILURE_THRESHOLD",
+                )
+                .as_ref(),
+                defaults.liveness.failure_threshold,
+            ),
+            heartbeat_ack_max_age_seconds: parse_liveness_f64(
+                liveness_value("websocket_heartbeat_ack_max_age_seconds", "").as_ref(),
+                defaults.liveness.heartbeat_ack_max_age_seconds,
+            ),
+            max_latency_seconds: parse_liveness_f64(
+                liveness_value("websocket_max_latency_seconds", "").as_ref(),
+                defaults.liveness.max_latency_seconds,
+            ),
+            event_max_silence_seconds: parse_liveness_f64(
+                liveness_value("websocket_event_max_silence_seconds", "").as_ref(),
+                defaults.liveness.event_max_silence_seconds,
+            ),
+        };
+        let text_batch_delay_seconds = parse_delay_seconds(
+            configured_value(
+                env,
+                "HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS",
+                extra,
+                "text_batch_delay_seconds",
+            )
+            .as_ref(),
+            defaults.text_batch_delay_seconds,
+        );
+        let text_batch_split_delay_seconds = parse_delay_seconds(
+            configured_value(
+                env,
+                "HERMES_DISCORD_TEXT_BATCH_SPLIT_DELAY_SECONDS",
+                extra,
+                "text_batch_split_delay_seconds",
+            )
+            .as_ref(),
+            defaults.text_batch_split_delay_seconds,
+        );
         Self {
             require_mention,
             free_response_channels,
@@ -353,6 +451,12 @@ impl DiscordConfig {
             max_attachment_bytes,
             allow_bots,
             auto_thread,
+            history_backfill,
+            history_backfill_limit,
+            missed_backfill,
+            liveness,
+            text_batch_delay_seconds,
+            text_batch_split_delay_seconds,
         }
     }
 }
@@ -406,8 +510,12 @@ pub struct DiscordPlatform {
     profile: Option<PathBuf>,
     media_policy: Option<MediaPolicy>,
     allow_private_urls: bool,
-    allowed_users: HashSet<String>,
-    allowed_roles: HashSet<String>,
+    allowed_users: Mutex<HashSet<String>>,
+    allowed_roles: Mutex<HashSet<String>>,
+    configured_allowed_users: HashSet<String>,
+    username_to_id: Mutex<HashMap<String, String>>,
+    guilds: Mutex<HashSet<String>>,
+    bot_tag_debounce: Mutex<BotTagDebounce>,
     bot_threads: Mutex<HashSet<String>>,
     saturated_previews: Mutex<HashMap<(String, String), String>>,
     drafts: Mutex<HashMap<(String, i64), DraftState>>,
@@ -929,8 +1037,12 @@ impl DiscordPlatform {
             profile: None,
             media_policy: None,
             allow_private_urls: false,
-            allowed_users: HashSet::new(),
-            allowed_roles: HashSet::new(),
+            allowed_users: Mutex::new(HashSet::new()),
+            allowed_roles: Mutex::new(HashSet::new()),
+            configured_allowed_users: HashSet::new(),
+            username_to_id: Mutex::default(),
+            guilds: Mutex::default(),
+            bot_tag_debounce: Mutex::new(BotTagDebounce::default()),
             bot_threads: Mutex::default(),
             saturated_previews: Mutex::default(),
             drafts: Mutex::default(),
@@ -971,13 +1083,15 @@ impl DiscordPlatform {
     /// Connect-time allowlist snapshot used by component/slash authorization helpers.
     #[must_use]
     pub fn with_allowed_users(mut self, users: impl IntoIterator<Item = String>) -> Self {
-        self.allowed_users = users.into_iter().collect();
+        let users: HashSet<String> = users.into_iter().collect();
+        self.configured_allowed_users = users.clone();
+        self.allowed_users = Mutex::new(users);
         self
     }
 
     #[must_use]
     pub fn with_allowed_roles(mut self, roles: impl IntoIterator<Item = String>) -> Self {
-        self.allowed_roles = roles.into_iter().collect();
+        self.allowed_roles = Mutex::new(roles.into_iter().collect());
         self
     }
 
@@ -1013,6 +1127,10 @@ impl DiscordPlatform {
 
     #[must_use]
     pub fn with_config(mut self, config: DiscordConfig) -> Self {
+        self.bot_tag_debounce = Mutex::new(BotTagDebounce::new(
+            config.text_batch_delay_seconds,
+            config.text_batch_split_delay_seconds,
+        ));
         self.config = config;
         self
     }
@@ -1187,10 +1305,22 @@ impl DiscordPlatform {
                 Self::cache_channel_into(&mut cache, channel, None, None);
             }
         }
+        let mut guild_ids = Vec::new();
         if let Some(guilds) = data.get("guilds").and_then(Value::as_array) {
             for guild in guilds {
+                if let Some(id) = id_text(guild.get("id")) {
+                    guild_ids.push(id);
+                }
                 Self::cache_guild_into(&mut cache, guild);
             }
+        }
+        drop(cache);
+        if !guild_ids.is_empty() {
+            let mut cached = self
+                .guilds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cached.extend(guild_ids);
         }
     }
 
@@ -1207,6 +1337,12 @@ impl DiscordPlatform {
     }
 
     fn cache_guild(&self, guild: &Value) {
+        if let Some(id) = id_text(guild.get("id")) {
+            self.guilds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id);
+        }
         let mut cache = self
             .channels
             .lock()
@@ -1402,6 +1538,24 @@ impl DiscordPlatform {
 
     /// Admission and normalization for one live MESSAGE_CREATE dispatch.
     pub fn event_from_payload(&self, message: &Value) -> Option<MessageEvent> {
+        self.event_from_payload_inner(message, std::time::Instant::now(), true)
+    }
+
+    /// Admission for a recovered message: live gates apply, but ingress owns the dedup write.
+    pub(super) fn event_from_payload_recovered(
+        &self,
+        message: &Value,
+        now: std::time::Instant,
+    ) -> Option<MessageEvent> {
+        self.event_from_payload_inner(message, now, false)
+    }
+
+    fn event_from_payload_inner(
+        &self,
+        message: &Value,
+        now: std::time::Instant,
+        claim_dedup: bool,
+    ) -> Option<MessageEvent> {
         let bot_id = self.bot().map(|bot| bot.id).unwrap_or_default();
         let author_id = message
             .get("author")
@@ -1409,11 +1563,19 @@ impl DiscordPlatform {
         if !bot_id.is_empty() && author_id.as_deref() == Some(bot_id.as_str()) {
             return None;
         }
-        if is_automated(message) {
+        let automated = is_automated(message);
+        let mut debounce_continuation = false;
+        if automated {
+            let tagged = self_mentioned(message, &bot_id);
+            debounce_continuation = self
+                .bot_tag_debounce
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_continuation(message, now);
             match self.config.allow_bots {
                 AllowBots::None => return None,
                 AllowBots::Mentions => {
-                    if !self_mentioned(message, &bot_id) {
+                    if !tagged && !debounce_continuation {
                         return None;
                     }
                 }
@@ -1426,7 +1588,11 @@ impl DiscordPlatform {
                 .dedup
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if dedup.duplicate(&message_id) {
+            if claim_dedup {
+                if dedup.duplicate(&message_id) {
+                    return None;
+                }
+            } else if dedup.seen.contains(&message_id) {
                 return None;
             }
         }
@@ -1454,7 +1620,11 @@ impl DiscordPlatform {
             let free = &self.config.free_response_channels;
             let is_free = free.iter().any(|key| key == "*")
                 || parsed.channel_keys.iter().any(|key| free.contains(key));
-            if self.config.require_mention && !is_free && !parsed.mention_prefix {
+            if self.config.require_mention
+                && !is_free
+                && !parsed.mention_prefix
+                && !debounce_continuation
+            {
                 let participated_thread = parsed.event.source.chat_type == ChatType::Thread
                     && !self.config.thread_require_mention
                     && self
@@ -1466,6 +1636,12 @@ impl DiscordPlatform {
                     return None;
                 }
             }
+        }
+        if automated && !bot_id.is_empty() && self_mentioned(message, &bot_id) {
+            self.bot_tag_debounce
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(message, &bot_id, now);
         }
         let mut event = parsed.event;
         if event.text.trim().is_empty() {
@@ -2049,6 +2225,24 @@ impl DiscordPlatform {
             .and_then(|metadata| metadata.get("thread_id"))
             .and_then(|value| id_text(Some(value)))
             .unwrap_or_else(|| chat_id.to_owned());
+        if metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .is_none()
+            && self.is_forum_channel(&target)
+        {
+            let result = self
+                .forum_post_file(
+                    &target,
+                    caption,
+                    bytes,
+                    &default_name,
+                    mime.as_deref(),
+                    None,
+                )
+                .await;
+            self.record_send_outcome(reply_to, metadata, &result);
+            return result;
+        }
         let mut payload = json!({
             "content": caption.unwrap_or(""),
             "allowed_mentions": self.config.allowed_mentions.payload(),
@@ -2072,7 +2266,7 @@ impl DiscordPlatform {
             .text("payload_json", payload.to_string())
             .part("files[0]", part);
         let path = format!("channels/{target}/messages");
-        match self
+        let result = match self
             .request_multipart(&path, form, Duration::from_secs(60))
             .await
         {
@@ -2091,6 +2285,7 @@ impl DiscordPlatform {
                         SendErrorKind::Unknown,
                     );
                     failed.message_id = message_id;
+                    self.record_send_outcome(reply_to, metadata, &failed);
                     return failed;
                 }
                 self.record_bot_thread(&target);
@@ -2105,7 +2300,9 @@ impl DiscordPlatform {
                 failed.retry_after_secs = error.retry_after;
                 failed
             }
-        }
+        };
+        self.record_send_outcome(reply_to, metadata, &result);
+        result
     }
 
     async fn interaction_callback(
@@ -2237,6 +2434,16 @@ impl DiscordPlatform {
         let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
         let token = payload.get("token").and_then(Value::as_str).unwrap_or("");
         let kind = payload.get("type").and_then(Value::as_i64).unwrap_or(0);
+        let allowed_users = self
+            .allowed_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let allowed_roles = self
+            .allowed_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if kind == 2 {
             let env = |name: &str| self.env_value(name);
             let allowed_channels: HashSet<String> =
@@ -2245,8 +2452,8 @@ impl DiscordPlatform {
                 self.config.ignored_channels.iter().cloned().collect();
             if let Err(reason) = slash_authorization(
                 payload,
-                &self.allowed_users,
-                &self.allowed_roles,
+                &allowed_users,
+                &allowed_roles,
                 &allowed_channels,
                 &ignored_channels,
                 false,
@@ -2285,14 +2492,7 @@ impl DiscordPlatform {
             return true;
         }
         let env = |name: &str| self.env_value(name);
-        if !component_check_auth(
-            payload,
-            &self.allowed_users,
-            &self.allowed_roles,
-            false,
-            &env,
-            None,
-        ) {
+        if !component_check_auth(payload, &allowed_users, &allowed_roles, false, &env, None) {
             let _ = self
                 .interaction_callback(
                     id,
@@ -3049,17 +3249,53 @@ impl DiscordPlatform {
         let start = tokio::time::Instant::now() + heartbeat_interval;
         let mut heartbeat = tokio::time::interval_at(start, heartbeat_interval);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let liveness_config = self.config.liveness;
+        let mut health = ConnectionHealth {
+            socket_open: true,
+            ..ConnectionHealth::default()
+        };
+        let mut watchdog = WatchdogState::default();
+        let liveness_probe_enabled = liveness_config.enabled();
+        let liveness_period = if liveness_probe_enabled {
+            liveness_config.interval()
+        } else {
+            Duration::from_secs(365 * 24 * 60 * 60)
+        };
+        let mut liveness_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + liveness_period,
+            liveness_period,
+        );
+        liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut heartbeat_sent: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => {
                     let _ = sink.close().await;
                     return ConnectionOutcome::Shutdown;
                 }
+                _ = liveness_tick.tick(), if liveness_probe_enabled => {
+                    let (healthy, reason) = read_websocket_health(
+                        &health,
+                        &liveness_config,
+                        std::time::Instant::now(),
+                    );
+                    if let Some(reason) =
+                        watchdog.observe(healthy, reason, liveness_config.failure_threshold)
+                    {
+                        eprintln!(
+                            "[discord] Gateway WebSocket liveness probe failed ({reason}); forcing reconnect"
+                        );
+                        return ConnectionOutcome::Reconnect(format!(
+                            "gateway websocket health check failed: {reason}"
+                        ));
+                    }
+                }
                 _ = heartbeat.tick() => {
                     let beat = json!({"op": 1, "d": session.sequence});
                     if let Err(error) = send_frame(&mut sink, &beat, self.token()).await {
                         return ConnectionOutcome::Reconnect(error);
                     }
+                    heartbeat_sent = Some(std::time::Instant::now());
                 }
                 frame = stream.next() => {
                     let frame = match frame {
@@ -3108,10 +3344,15 @@ impl DiscordPlatform {
                             }
                             match payload.get("op").and_then(Value::as_u64).unwrap_or(0) {
                                 0 => {
+                                    if payload.get("t").and_then(Value::as_str).is_some() {
+                                        health.last_dispatch = Some(std::time::Instant::now());
+                                    }
                                     let event = payload.get("t").and_then(Value::as_str).unwrap_or_default();
                                     let data = payload.get("d").unwrap_or(&Value::Null);
                                     match event {
                                         "READY" => {
+                                            health.ready = true;
+                                            health.last_dispatch = Some(std::time::Instant::now());
                                             if let Some(id) = data.get("session_id").and_then(Value::as_str) {
                                                 session.session_id = Some(id.to_owned());
                                             }
@@ -3123,13 +3364,21 @@ impl DiscordPlatform {
                                             session.ready_this_connection = true;
                                             self.register_bot_from_ready(data);
                                             self.cache_ready(data);
+                                            let _ = self.resolve_allowed_usernames().await;
+                                            if self.config.missed_backfill.enabled {
+                                                let _ = self.run_missed_message_backfill(inbound).await;
+                                            }
                                         }
                                         "RESUMED" => {
+                                            health.ready = true;
+                                            health.last_dispatch = Some(std::time::Instant::now());
                                             session.ready = true;
                                             session.ready_this_connection = true;
                                         }
                                         "MESSAGE_CREATE" => {
+                                            health.last_dispatch = Some(std::time::Instant::now());
                                             if let Some(mut event) = self.event_from_payload(data) {
+                                                self.maybe_live_history_backfill(data, &mut event).await;
                                                 self.maybe_auto_thread(data, &mut event).await;
                                                 self.cache_event_media(&mut event).await;
                                                 if inbound.send(event).await.is_err() {
@@ -3157,6 +3406,17 @@ impl DiscordPlatform {
                                     if let Err(error) = send_frame(&mut sink, &beat, self.token()).await {
                                         return ConnectionOutcome::Reconnect(error);
                                     }
+                                    heartbeat_sent = Some(std::time::Instant::now());
+                                }
+                                11 => {
+                                    let now = std::time::Instant::now();
+                                    health.last_ack = Some(now);
+                                    health.latency = Some(
+                                        heartbeat_sent
+                                            .map(|sent| now.saturating_duration_since(sent).as_secs_f64())
+                                            .unwrap_or(0.0),
+                                    );
+                                    heartbeat_sent = None;
                                 }
                                 7 => {
                                     return ConnectionOutcome::Reconnect("gateway requested reconnect".to_owned());
@@ -3316,6 +3576,7 @@ impl Platform for DiscordPlatform {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url.to_owned());
         }
+        let _ = self.resolve_allowed_usernames().await;
         Ok(true)
     }
 
@@ -3367,15 +3628,24 @@ impl Platform for DiscordPlatform {
             .and_then(|value| id_text(Some(value)))
             .unwrap_or_else(|| chat_id.to_owned());
         if content.trim().is_empty() {
-            return SendResult::failed(
+            let result = SendResult::failed(
                 "Refusing to send an empty message",
                 SendErrorKind::BadFormat,
             );
+            self.record_send_outcome(reply_to, metadata, &result);
+            return result;
+        }
+        // Forum channels reject channel.send(): create a thread post with the starter instead.
+        if self.is_forum_channel(&target) {
+            let result = self.send_to_forum(&target, content).await;
+            self.record_send_outcome(reply_to, metadata, &result);
+            return result;
         }
         if let Some(committed) = self
             .try_finalize_draft(chat_id, &target, content, metadata)
             .await
         {
+            self.record_send_outcome(reply_to, metadata, &committed);
             return committed;
         }
         self.record_bot_thread(&target);
@@ -3386,6 +3656,7 @@ impl Platform for DiscordPlatform {
             vec![formatted]
         };
         let mut ids = Vec::new();
+        let mut failure: Option<SendResult> = None;
         for (index, chunk) in chunks.iter().enumerate() {
             let use_reply = self.config.reply_to_mode != ReplyToMode::Off
                 && (index == 0 || self.config.reply_to_mode == ReplyToMode::All);
@@ -3395,12 +3666,19 @@ impl Platform for DiscordPlatform {
                 Err(error) => {
                     let mut failed = SendResult::failed(error.to_string(), error.kind());
                     failed.retry_after_secs = error.retry_after;
-                    return failed;
+                    failure = Some(failed);
+                    break;
                 }
             }
         }
-        let mut result = SendResult::ok(ids.first().cloned());
-        result.continuation_message_ids = ids.iter().skip(1).cloned().collect();
+        let result = if let Some(failed) = failure {
+            failed
+        } else {
+            let mut result = SendResult::ok(ids.first().cloned());
+            result.continuation_message_ids = ids.iter().skip(1).cloned().collect();
+            result
+        };
+        self.record_send_outcome(reply_to, metadata, &result);
         result
     }
 
@@ -3519,9 +3797,10 @@ impl Platform for DiscordPlatform {
         let Some(message_id) = event.message_id.as_deref() else {
             return;
         };
-        let _ = self
+        let acknowledged = self
             .processing_started(&event.source.chat_id, message_id)
             .await;
+        self.record_processing_start(event, acknowledged);
     }
 
     async fn on_processing_complete(&self, event: &MessageEvent, success: bool) {
@@ -3531,6 +3810,7 @@ impl Platform for DiscordPlatform {
         let _ = self
             .processing_completed(&event.source.chat_id, message_id, success)
             .await;
+        self.record_processing_complete(event, success);
     }
 }
 

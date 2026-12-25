@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ struct FakeApi {
     gateway_url: Mutex<Option<String>>,
     commands: Mutex<Vec<Value>>,
     next_command: AtomicUsize,
+    guild_members: Mutex<Vec<Value>>,
+    history: Mutex<HashMap<String, Vec<Value>>>,
 }
 
 impl FakeApi {
@@ -110,6 +112,61 @@ async fn api(
             return (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response();
         }
     }
+    if method_text == "GET" && path == "users/@me/guilds" {
+        return axum::Json(json!([{"id": "1200", "name": "Team"}])).into_response();
+    }
+    if method_text == "GET" && path.starts_with("guilds/") && path.ends_with("/members") {
+        let members = fake.guild_members.lock().unwrap().clone();
+        return axum::Json(Value::Array(members)).into_response();
+    }
+    if method_text == "GET" && path.starts_with("channels/") && path.contains("/messages") {
+        let channel = path
+            .strip_prefix("channels/")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("0");
+        let query = uri.query().unwrap_or("");
+        let params: HashMap<&str, &str> = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .collect();
+        let id_num = |message: &Value| -> u64 {
+            message
+                .get("id")
+                .and_then(|id| match id {
+                    Value::String(text) => text.parse().ok(),
+                    Value::Number(number) => number.as_u64(),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+        let mut messages = fake
+            .history
+            .lock()
+            .unwrap()
+            .get(channel)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(after) = params
+            .get("after")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            messages.retain(|message| id_num(message) > after);
+        }
+        if let Some(before) = params
+            .get("before")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            messages.retain(|message| id_num(message) < before);
+        }
+        messages.sort_by_key(|message| std::cmp::Reverse(id_num(message)));
+        if let Some(limit) = params
+            .get("limit")
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            messages.truncate(limit);
+        }
+        return axum::Json(Value::Array(messages)).into_response();
+    }
     if method_text == "GET" && path == "users/@me" {
         return axum::Json(json!({
             "id": "1100", "username": "hermes_bot", "bot": true,
@@ -171,11 +228,34 @@ async fn api(
         }
     }
     if method_text == "POST" && path.starts_with("channels/") && path.ends_with("/threads") {
-        let channel = path
-            .strip_prefix("channels/")
-            .and_then(|rest| rest.split('/').next())
-            .unwrap_or("0");
-        let message = path.split('/').nth(3).unwrap_or("0");
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() == 3 {
+            let forum = parts[1];
+            if multipart {
+                return axum::Json(json!({
+                    "id": "forum-thread-1",
+                    "parent_id": forum,
+                    "message": {
+                        "id": "starter-1",
+                        "channel_id": forum,
+                        "attachments": [{"id": "att1", "filename": "file.png"}],
+                    },
+                }))
+                .into_response();
+            }
+            return axum::Json(json!({
+                "id": "forum-thread-1",
+                "parent_id": forum,
+                "message": {
+                    "id": "starter-1",
+                    "channel_id": forum,
+                    "content": parsed.pointer("/message/content").cloned().unwrap_or(Value::Null),
+                },
+            }))
+            .into_response();
+        }
+        let channel = parts.get(1).copied().unwrap_or("0");
+        let message = parts.get(3).copied().unwrap_or("0");
         return axum::Json(json!({
             "id": "thread-900",
             "parent_id": channel,
@@ -275,6 +355,7 @@ struct FakeWs {
     calls: Mutex<Vec<Value>>,
     commands: broadcast::Sender<WsCommand>,
     connections: AtomicUsize,
+    ignore_heartbeats: AtomicBool,
 }
 
 impl FakeWs {
@@ -330,7 +411,7 @@ async fn handle_gateway(stream: tokio::net::TcpStream, fake: Arc<FakeWs>, url: S
                                 break;
                             }
                         }
-                        1 => {
+                        1 if !fake.ignore_heartbeats.load(Ordering::SeqCst) => {
                             let ack = json!({"op": 11, "d": null, "s": null, "t": null});
                             if sink.send(Message::text(ack.to_string())).await.is_err() {
                                 break;
@@ -382,6 +463,7 @@ async fn ws_server() -> (Arc<FakeWs>, String) {
         calls: Mutex::new(Vec::new()),
         commands,
         connections: AtomicUsize::new(0),
+        ignore_heartbeats: AtomicBool::new(false),
     });
     let server_fake = fake.clone();
     let server_url = url.clone();
@@ -921,6 +1003,7 @@ async fn a_bad_token_ws_close_is_fatal() {
         calls: Mutex::new(Vec::new()),
         commands: broadcast::channel(8).0,
         connections: AtomicUsize::new(0),
+        ignore_heartbeats: AtomicBool::new(false),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1815,4 +1898,473 @@ async fn command_registry_sync_mutates_only_changed_commands() {
             .iter()
             .all(|command| command["name"] != json!("obsolete"))
     );
+}
+
+// ----- Extension depth: recovery ledger, forum posting, liveness, debounce, usernames -----
+
+fn current_snowflake(offset_ms: i64) -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + offset_ms;
+    let delta = (ms - 1_420_070_400_000).max(0) as u64;
+    (delta << 22).to_string()
+}
+
+fn recent_timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+}
+
+#[test]
+fn config_parses_liveness_backfill_history_and_debounce_knobs() {
+    let extra = BTreeMap::from([
+        (
+            "missed_message_backfill".to_owned(),
+            json!({
+                "enabled": true,
+                "channels": ["111"],
+                "window_seconds": 60,
+                "limit": 5,
+                "max_dispatches": 2,
+                "max_attempts": 4,
+            }),
+        ),
+        ("history_backfill".to_owned(), json!(false)),
+        ("history_backfill_limit".to_owned(), json!(7)),
+        (
+            "websocket_liveness_interval_seconds".to_owned(),
+            json!("15s"),
+        ),
+        (
+            "websocket_liveness_failure_threshold".to_owned(),
+            json!(2.5),
+        ),
+        ("websocket_max_latency_seconds".to_owned(), json!(0)),
+        ("text_batch_delay_seconds".to_owned(), json!(0)),
+        ("text_batch_split_delay_seconds".to_owned(), json!("1.5")),
+    ]);
+    let parsed = DiscordConfig::from_extra(&extra, &|_| None);
+    assert!(parsed.missed_backfill.enabled);
+    assert_eq!(
+        parsed.missed_backfill.channels,
+        Some(vec!["111".to_owned()])
+    );
+    assert_eq!(parsed.missed_backfill.window_seconds, 60.0);
+    assert_eq!(parsed.missed_backfill.limit, 5);
+    assert_eq!(parsed.missed_backfill.max_dispatches, 2);
+    assert_eq!(parsed.missed_backfill.max_attempts, 4);
+    assert!(!parsed.history_backfill);
+    assert_eq!(parsed.history_backfill_limit, 7);
+    // Unusable liveness values disable that knob instead of silently keeping a default.
+    assert_eq!(parsed.liveness.interval_seconds, 0.0);
+    assert_eq!(parsed.liveness.failure_threshold, 0);
+    assert_eq!(parsed.liveness.max_latency_seconds, 0.0);
+    assert_eq!(parsed.liveness.heartbeat_ack_max_age_seconds, 60.0);
+    assert_eq!(parsed.text_batch_delay_seconds, 0.0);
+    assert_eq!(parsed.text_batch_split_delay_seconds, 1.5);
+
+    // Explicit empty nested channels list disables scanning; a blank string falls back to env.
+    let explicit = BTreeMap::from([(
+        "missed_message_backfill".to_owned(),
+        json!({"enabled": true, "channels": []}),
+    )]);
+    assert_eq!(
+        MissedBackfillConfig::from_extra(&explicit, &|_| None).channels,
+        Some(Vec::new())
+    );
+    let blank = BTreeMap::from([(
+        "missed_message_backfill".to_owned(),
+        json!({"enabled": true, "channels": ""}),
+    )]);
+    let env =
+        |name: &str| (name == "DISCORD_MISSED_MESSAGE_BACKFILL_CHANNELS").then(|| "555".to_owned());
+    assert_eq!(
+        MissedBackfillConfig::from_extra(&blank, &env).channels,
+        Some(vec!["555".to_owned()])
+    );
+    // Liveness env fallbacks and config precedence (config extra wins over env).
+    let env = |name: &str| match name {
+        "HERMES_DISCORD_LIVENESS_INTERVAL_SECONDS" => Some("9".to_owned()),
+        "DISCORD_HISTORY_BACKFILL" => Some("false".to_owned()),
+        _ => None,
+    };
+    let env_parsed = DiscordConfig::from_extra(&BTreeMap::new(), &env);
+    assert_eq!(env_parsed.liveness.interval_seconds, 9.0);
+    assert!(!env_parsed.history_backfill);
+    let extra_override =
+        BTreeMap::from([("websocket_liveness_interval_seconds".to_owned(), json!(3))]);
+    assert_eq!(
+        DiscordConfig::from_extra(&extra_override, &env)
+            .liveness
+            .interval_seconds,
+        3.0
+    );
+}
+
+#[test]
+fn bot_tag_debounce_admits_unmentioned_continuations_with_injected_clock() {
+    let extra = BTreeMap::from([
+        ("allow_bots".to_owned(), json!("mentions")),
+        ("require_mention".to_owned(), json!(true)),
+    ]);
+    let platform = platform_with_bot("http://127.0.0.1:1")
+        .with_config(DiscordConfig::from_extra(&extra, &|_| None));
+    let now = std::time::Instant::now();
+    let bot_message = |id: &str, content: &str| {
+        json!({
+            "id": id, "channel_id": "500", "guild_id": "700", "content": content,
+            "type": 0, "author": {"id": "300", "username": "peer", "bot": true},
+            "timestamp": "2024-01-01T00:00:00+00:00",
+        })
+    };
+    let tagged = platform
+        .event_from_payload_inner(&bot_message("1", "<@1100> handoff"), now, true)
+        .unwrap();
+    assert_eq!(tagged.text, "handoff");
+    let continuation = platform
+        .event_from_payload_inner(
+            &bot_message("2", "first continuation chunk"),
+            now + Duration::from_millis(1500),
+            true,
+        )
+        .expect("unmentioned continuation inside the tag window is admitted");
+    assert_eq!(continuation.text, "first continuation chunk");
+    // A chunk after the re-armed window (2s after the continuation at +1.5s) is dropped.
+    assert!(
+        platform
+            .event_from_payload_inner(
+                &bot_message("3", "too late"),
+                now + Duration::from_millis(1500) + Duration::from_secs(3),
+                true,
+            )
+            .is_none()
+    );
+    // Human messages and non-mention bot messages still obey the normal mention gate.
+    let human = json!({
+        "id": "4", "channel_id": "500", "guild_id": "700", "content": "hello",
+        "type": 0, "author": {"id": "200", "username": "ann", "bot": false},
+    });
+    assert!(
+        platform
+            .event_from_payload_inner(&human, now, true)
+            .is_none()
+    );
+    assert!(
+        platform
+            .event_from_payload_inner(
+                &bot_message("5", "unrelated bot post"),
+                now + Duration::from_millis(10),
+                true,
+            )
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn username_allowlist_resolves_only_account_usernames() {
+    let (fake, base) = api_server().await;
+    fake.guild_members.lock().unwrap().extend([
+        json!({"user": {"id": "111", "username": "Alice", "global_name": "Mallory", "bot": false}, "nick": "Mallory"}),
+        json!({"user": {"id": "222", "username": "mallory", "global_name": "alice", "bot": false}, "nick": "alice"}),
+    ]);
+    let platform = platform_with_bot(&base).with_allowed_users([
+        "alice".to_owned(),
+        "*".to_owned(),
+        "999".to_owned(),
+    ]);
+    let resolved = platform.resolve_allowed_usernames().await;
+    assert_eq!(resolved.len(), 2);
+    let snapshot = platform.allowed_users_snapshot();
+    assert!(snapshot.contains("111"));
+    assert!(snapshot.contains("*"));
+    assert!(snapshot.contains("999"));
+    assert!(!snapshot.contains("222"));
+    assert!(!snapshot.contains("alice"));
+    assert_eq!(
+        platform
+            .username_to_id_snapshot()
+            .get("alice")
+            .map(String::as_str),
+        Some("111")
+    );
+    let members = fake.calls("GET", "/members");
+    assert_eq!(members.len(), 1);
+    assert!(members[0].path.contains("guilds/1200/members"));
+
+    // A member who copies the allowlisted name into a nickname/global name is not resolved.
+    let impostor_only = platform_with_bot(&base).with_allowed_users(["alice".to_owned()]);
+    fake.guild_members.lock().unwrap().clear();
+    fake.guild_members.lock().unwrap().push(json!({
+        "user": {"id": "333", "username": "mallory", "global_name": "alice"},
+        "nick": "alice",
+    }));
+    assert!(impostor_only.resolve_allowed_usernames().await.is_empty());
+    assert!(impostor_only.allowed_users_snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn forum_channels_create_thread_posts_with_followups_and_files() {
+    let (fake, base) = api_server().await;
+    let platform = platform_with_bot(&base);
+    platform.cache_channel(
+        &json!({"id": "900", "type": 15, "name": "reports", "guild_id": "1200"}),
+        Some("1200"),
+        Some("Team"),
+    );
+    assert!(platform.is_forum_channel("900"));
+
+    let long = format!("Nightly report\n{}", "chunk ".repeat(500));
+    let sent = platform.send("900", &long, None, None).await;
+    assert!(sent.success, "{:?}", sent.error);
+    assert_eq!(sent.message_id.as_deref(), Some("starter-1"));
+    assert!(!sent.continuation_message_ids.is_empty());
+    let thread_posts = fake.calls("POST", "/threads");
+    assert_eq!(thread_posts.len(), 1);
+    assert_eq!(thread_posts[0].path, "channels/900/threads");
+    assert_eq!(thread_posts[0].body["name"], json!("Nightly report"));
+    assert_eq!(thread_posts[0].body["type"], json!(11));
+    let starter = thread_posts[0].body["message"]["content"].as_str().unwrap();
+    assert!(starter.starts_with("Nightly report"));
+    let followups = fake.calls("POST", "/messages");
+    assert!(!followups.is_empty());
+    assert!(
+        followups
+            .iter()
+            .all(|call| call.path == "channels/forum-thread-1/messages")
+    );
+
+    // A file-bearing media send creates a multipart forum thread whose starter carries the file.
+    let temp = tempfile::tempdir().unwrap();
+    let image = temp.path().join("chart.png");
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\nfilebytes").unwrap();
+    let uploaded = platform
+        .send_media_with(
+            "900",
+            &MediaAttachment {
+                kind: MessageType::Photo,
+                location: image.to_string_lossy().into_owned(),
+                mime_type: Some("image/png".into()),
+                file_name: Some("chart.png".into()),
+            },
+            Some("Chart"),
+            None,
+            None,
+        )
+        .await;
+    assert!(uploaded.success, "{:?}", uploaded.error);
+    assert_eq!(uploaded.message_id.as_deref(), Some("starter-1"));
+    let thread_posts = fake.calls("POST", "/threads");
+    assert_eq!(thread_posts.len(), 2);
+    assert!(
+        thread_posts[1]
+            .raw
+            .windows(b"payload_json".len())
+            .any(|window| window == b"payload_json")
+    );
+    assert!(
+        thread_posts[1]
+            .raw
+            .windows(b"chart.png".len())
+            .any(|window| window == b"chart.png")
+    );
+}
+
+#[tokio::test]
+async fn missed_message_backfill_dispatches_through_ledger_once_and_skips_answered() {
+    let (fake, base) = api_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let extra = BTreeMap::from([
+        (
+            "missed_message_backfill".to_owned(),
+            json!({
+                "enabled": true,
+                "channels": ["123"],
+                "window_seconds": 3600,
+                "limit": 10,
+                "max_dispatches": 10,
+                "max_attempts": 3,
+            }),
+        ),
+        ("require_mention".to_owned(), json!(true)),
+    ]);
+    let config = DiscordConfig::from_extra(&extra, &|_| None);
+    let platform = platform_with_bot(&base)
+        .with_profile(profile.path())
+        .with_config(config);
+
+    let first_id = current_snowflake(0);
+    let second_id = current_snowflake(1);
+    let bot_reply_id = current_snowflake(2);
+    let candidate = json!({
+        "id": first_id, "channel_id": "123", "guild_id": "700",
+        "content": "<@1100> recover me", "type": 0,
+        "author": {"id": "200", "username": "ann", "bot": false},
+        "timestamp": recent_timestamp(),
+    });
+    let answered = json!({
+        "id": second_id, "channel_id": "123", "guild_id": "700",
+        "content": "<@1100> already answered", "type": 0,
+        "author": {"id": "201", "username": "bob", "bot": false},
+        "timestamp": recent_timestamp(),
+    });
+    let bot_reply = json!({
+        "id": bot_reply_id, "channel_id": "123", "guild_id": "700",
+        "content": "Done — handled it.", "type": 19,
+        "author": {"id": "1100", "username": "hermes_bot", "bot": true},
+        "message_reference": {"message_id": second_id},
+        "timestamp": recent_timestamp(),
+    });
+    fake.history
+        .lock()
+        .unwrap()
+        .insert("123".to_owned(), vec![candidate, answered, bot_reply]);
+
+    let (sender, mut receiver) = mpsc::channel(8);
+    assert_eq!(platform.run_missed_message_backfill(&sender).await, 1);
+    let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .expect("recovered event");
+    assert_eq!(event.text, "recover me");
+    assert_eq!(event.message_id.as_deref(), Some(first_id.as_str()));
+    assert!(receiver.try_recv().is_err());
+
+    let store = hermes_sqlite::SqliteDiscordRecovery::open(profile.path());
+    assert!(platform.recovery_path().unwrap().is_file());
+    platform.on_processing_start(&event).await;
+    platform.on_processing_complete(&event, true).await;
+    assert!(store.is_complete(&first_id).unwrap());
+    // A successful anchored send also completes and advances the channel cursor.
+    platform
+        .send("123", "done", Some(first_id.as_str()), None)
+        .await;
+    assert!(store.is_complete(&first_id).unwrap());
+
+    // Re-scanning dispatches nothing: the answered/complete rows are skipped.
+    assert_eq!(platform.run_missed_message_backfill(&sender).await, 0);
+    assert!(receiver.try_recv().is_err());
+    let connection = rusqlite::Connection::open(platform.recovery_path().unwrap()).unwrap();
+    let scans: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM discord_recovery_scans WHERE status = 'success'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(scans, 2);
+    let scanned: i64 = connection
+        .query_row(
+            "SELECT scanned FROM discord_recovery_scans ORDER BY started_at DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(scanned >= 1);
+}
+
+#[tokio::test]
+async fn explicit_empty_backfill_channels_skips_scan_without_history_calls() {
+    let (fake, base) = api_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let extra = BTreeMap::from([(
+        "missed_message_backfill".to_owned(),
+        json!({"enabled": true, "channels": []}),
+    )]);
+    let platform = platform_with_bot(&base)
+        .with_profile(profile.path())
+        .with_config(DiscordConfig::from_extra(&extra, &|_| None));
+    let (sender, _receiver) = mpsc::channel(4);
+    assert_eq!(platform.run_missed_message_backfill(&sender).await, 0);
+    assert!(fake.calls("GET", "/messages").is_empty());
+    let store = hermes_sqlite::SqliteDiscordRecovery::open(profile.path());
+    let connection = rusqlite::Connection::open(store.path()).unwrap();
+    let status: String = connection
+        .query_row("SELECT status FROM discord_recovery_scans", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(status, "skipped");
+}
+
+#[tokio::test]
+async fn live_history_backfill_prepends_context_and_tags_unverified_senders() {
+    let (fake, base) = api_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let extra = BTreeMap::from([("require_mention".to_owned(), json!(true))]);
+    let platform = platform_with_bot(&base)
+        .with_profile(profile.path())
+        .with_config(DiscordConfig::from_extra(&extra, &|_| None))
+        .with_allowed_users(["200".to_owned()]);
+    fake.history.lock().unwrap().insert(
+        "123".to_owned(),
+        vec![json!({
+            "id": "60", "channel_id": "123", "guild_id": "700",
+            "content": "earlier chatter", "type": 0,
+            "author": {"id": "201", "username": "alice", "bot": false},
+        })],
+    );
+    let raw = json!({
+        "id": "200", "channel_id": "123", "guild_id": "700",
+        "content": "<@1100> what did they say", "type": 0,
+        "author": {"id": "200", "username": "ann", "bot": false},
+        "timestamp": recent_timestamp(),
+    });
+    let mut event = platform.event_from_payload(&raw).unwrap();
+    platform.maybe_live_history_backfill(&raw, &mut event).await;
+    assert!(
+        event
+            .text
+            .starts_with("[Messages prefixed with [unverified]"),
+        "{}",
+        event.text
+    );
+    assert!(
+        event
+            .text
+            .contains("[Recent channel messages]\n[unverified] [alice] earlier chatter"),
+        "{}",
+        event.text
+    );
+    assert!(event.text.ends_with("what did they say"));
+    // The history request narrowed before the triggering message id.
+    let history_calls = fake.calls("GET", "/messages");
+    assert_eq!(history_calls.len(), 1);
+    assert!(history_calls[0].path.starts_with("channels/123/messages"));
+}
+
+#[tokio::test]
+async fn liveness_watchdog_forces_reconnect_when_heartbeat_acks_stop() {
+    let (fake_ws, ws_url) = ws_server().await;
+    fake_ws.ignore_heartbeats.store(true, Ordering::SeqCst);
+    let extra = BTreeMap::from([
+        (
+            "websocket_liveness_interval_seconds".to_owned(),
+            json!(0.05),
+        ),
+        ("websocket_liveness_failure_threshold".to_owned(), json!(1)),
+        (
+            "websocket_heartbeat_ack_max_age_seconds".to_owned(),
+            json!(60),
+        ),
+        ("websocket_max_latency_seconds".to_owned(), json!(60)),
+        ("websocket_event_max_silence_seconds".to_owned(), json!(0)),
+    ]);
+    let platform = Arc::new(
+        platform("http://127.0.0.1:1")
+            .with_gateway_url(&ws_url)
+            .with_reconnect_backoff(Duration::from_millis(10), Duration::from_millis(50))
+            .with_config(DiscordConfig::from_extra(&extra, &|_| None)),
+    );
+    let (sender, _receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let platform = platform.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { platform.listen(sender, shutdown).await })
+    };
+    wait_for(|| fake_ws.connections.load(Ordering::SeqCst) >= 2).await;
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), listener).await;
+    assert!(fake_ws.connections.load(Ordering::SeqCst) >= 2);
 }

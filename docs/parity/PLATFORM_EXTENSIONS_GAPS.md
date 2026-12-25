@@ -26,19 +26,127 @@ preserving existing text transport behavior.
 - Loopback/fake-API tests covering policy denials, streaming edits/drafts, media upload/download,
   interactions/authz, Block Kit, forwarded messages and reaction triggers.
 
+## Depth extension implemented on this branch
+
+### Discord (`crates/gateway/src/discord.rs`, `discord/{recovery,liveness,debounce,forum,allowlist}.rs`, `crates/sqlite/src/discord_recovery.rs`)
+
+- **Missed-message recovery + SQLite ledger**: profile-scoped
+  `<profile>/gateway/discord_message_recovery.db` (`discord_messages`, `discord_recovery_scans`,
+  `discord_recovery_cursors`, 30-day retention prune) exposed through
+  `hermes_sqlite::SqliteDiscordRecovery`. On READY the adapter scans configured/allowed/free-response
+  channels (or `*` cached text channels plus cached child threads), respects per-channel cursors
+  (a stored cursor narrows but never widens the scan window and is not inherited by threads),
+  fetches recent history after the window floor, skips own messages, completed rows, active
+  queued/processing claims (10-minute expiry), attempts exhausted at `max_attempts`, and messages
+  already answered by a non-down bot reply reference; admitted messages are re-dispatched through
+  the live admission gates and capped by `max_dispatches`. Processing start/complete hooks and
+  anchored send outcomes mark rows `processing`/`responded` (successful unanchored finals also
+  complete rows), advance cursors and persist scan audit counters. Config parsing supports nested
+  `missed_message_backfill.*` with env fallbacks, explicit empty `channels: []` disabling scans,
+  and clamping (`window_seconds >= 60`, `limit 1..500`, `max_dispatches 1..100`,
+  `max_attempts 1..100`).
+- **Live history backfill**: `history_backfill` / `history_backfill_limit` fetch recent channel
+  history before a mention-gated/thread/reply message (plus reply-anchored context), stop at the
+  bot's own message, skip non-conversational status lines, sanitize `[name]` tags, tag
+  non-allowlisted senders `[unverified]`, and prepend the `[Recent channel messages]` /
+  `[Context around the replied-to message]` block (non-command messages only).
+- **Forum posting**: cached forum parent channels (`type == 15`) turn text sends into
+  `POST channels/{id}/threads` starter posts with derived `name` (first line, `#` stripped,
+  100-char cap) and follow-up chunks posted in the new thread; file media uploads use the
+  multipart forum starter with `message.attachments`, returning the starter message id and failing
+  when Discord attaches no files.
+- **Liveness watchdog**: `websocket_liveness_interval_seconds`,
+  `websocket_liveness_failure_threshold`, `websocket_heartbeat_ack_max_age_seconds`,
+  `websocket_max_latency_seconds` and `websocket_event_max_silence_seconds` parse strictly
+  (non-finite/negative/inexact/bool values disable the knob with 0). The connection tracks
+  heartbeat ACKs/latency and DISPATCH stamps; pure `read_websocket_health` / `WatchdogState`
+  implement the upstream reason ordering, terminal first-strike reasons and failure threshold,
+  forcing a reconnect when unhealthy.
+- **Debounce continuations**: bot-authored @mentions open/re-arm a sender-scoped window
+  (`text_batch_delay_seconds`/`text_batch_split_delay_seconds`, max window) so unmentioned
+  follow-up chunks from the same bot are admitted under `allow_bots: mentions` and mention-gated
+  channels; deterministic tests inject the clock.
+- **Username-to-ID allowlist resolution**: configured non-numeric allowlist entries resolve
+  against guild member account usernames only (`member.user.username`, never nicknames or global
+  names), preserving numeric IDs and `*`; resolved IDs replace usernames in the effective
+  interaction allowlist snapshot used by slash/component authorization, with prior mappings kept
+  across reconnect fetches. Loopback fake-API tests cover `users/@me/guilds` and
+  `guilds/{id}/members` pagination fields, wildcard preservation and display-name impostors.
+
+### Slack (`crates/gateway/src/slack.rs`, `slack/{thread_context,model_picker,vault_code,workspaces}.rs`, `platform_lock.rs`)
+
+- **Model picker**: `send_model_picker` renders the provider-stage Block Kit card and stores bounded
+  per-workspace picker state; `handle_model_picker_action` authorizes the clicker, enforces the
+  optional requester id, drills provider -> model with Back/Cancel, resolves option indexes to
+  model/provider IDs, runs the async `ModelSelectedCallback`, updates the message through
+  switching/switched/failed states, visibly expires stale controls, and records a `model_picker`
+  decision.
+- **Vault-code actions**: `send_vault_code_prompt` posts the one-time-code card with an opaque
+  token and author/workspace binding; `hermes_vault_code_open` posts an ephemeral refusal to
+  non-authors and opens a private modal only for the author; `view_submission` handling validates
+  author/workspace/expiry, passes the trimmed code only to the submit callback, retires the card
+  without actions and never posts, records or logs the code. Lazy expiry avoids background timers.
+- **Thread history hydration/rehydration + root media**: cached `conversations.replies` fetch
+  formats `[Thread context — prior messages in this thread ...]` lines with `[thread parent]`,
+  `[assistant]` self-bot replies and `[unverified]` non-allowlisted human senders, neutralizes
+  untrusted newlines/tag delimiters, applies delta-after-watermark refreshes on active-thread
+  mentions, and persists per-thread watermarks in profile `state_meta`
+  (`slack_thread_watermark:{team}:{channel}:{thread}`) with a once-per-thread-per-process restart
+  rehydration check. Cold-start hydrates recover thread-root image files (including forwarded
+  files and `check_file_info` stubs) into the profile media cache and attach them to the event;
+  context is prepended only for non-command turns.
+- **Multi-workspace config (bounded)**: bot tokens load from comma-separated primary token,
+  explicit `bot_tokens`/`tokens` config and `<profile>/slack_tokens.json`; `connect` authenticates
+  every token via `auth.test`, stores per-workspace bot identity/token, resolves event team ids
+  against authenticated installs (never adopting foreign teams into session scope), uses the
+  workspace bot identity for own-message/mention handling, and routes user/channel/thread/outbound
+  API calls to the owning workspace token through a bounded channel-team map.
+- **App-token lock**: `crates/gateway/src/platform_lock.rs` implements the machine-local scoped
+  lock (`HERMES_GATEWAY_LOCK_DIR` or XDG/home state locks) keyed by SHA-256(app token), with
+  PID+start-time liveness, live foreign-holder conflict refusal, correction of corrupt records,
+  dead-holder reclamation, same-process reacquire and release on disconnect/auth failure. Slack
+  acquires `slack-app-token` in `connect`.
+- Fake Slack API/Socket Mode tests cover model picker drill-down/cancel/expiry/requester refusal,
+  vault-code author checks/modal/submission/retirement/expiry and code non-disclosure, cold-start
+  hydration/root image caching, persisted-watermark delta rehydration and no-repeat fetch, app-lock
+  release/conflict, and multi-workspace authentication/event routing/outbound token selection.
+
+### Shared media (`crates/gateway/src/media.rs`)
+
+- **Magic-byte validation/transcoding**: image magic sniffing (`sniff_image_mime`), cache gate
+  (`looks_like_image`, rejecting HTML/arbitrary bytes and truncated/oversized-box ftyp spoofs),
+  audio/AV container sniffing (`sniff_audio_container`, `sniff_audio_extension` correcting cache
+  extensions for Ogg/FLAC/MP3/WAV/M4A/AAC/WebM) and bounded BMP/ICO -> PNG transcoding via the
+  `image` crate with byte/dimension limits. Image cache writes normalize extensions from magic
+  bytes and reject unsupported HEIC/AVIF/TIFF/SVG with an explicit error rather than mislabeling.
+- **Connector download roots**: `MediaPolicy::cache_roots` now trusts
+  `<home>/downloads/connectors` for the active profile, shared root and every profile directory
+  (upstream `CONNECTOR_DOWNLOADS_SUBDIR`), including under strict recency policy.
+
+### Tests
+
+- `crates/sqlite/tests/discord_recovery.rs`: ledger lifecycle, upsert preservation of in-flight and
+  completed rows, attempts cap, response cursor advancement, scans and 30-day retention prune.
+- Discord unit/loopback tests: config parsing/clamping, injected-clock bot-tag debounce,
+  username-only resolution with impostor rejection, forum text/file thread posting and follow-up
+  chunks, missed-backfill ledger dispatch/re-scan skip/explicit-empty scan, live history context
+  tagging, and liveness watchdog reconnect against a non-ACKing loopback Gateway.
+- Slack unit/loopback/fake-API tests: thread hydration/root media, persisted-watermark
+  rehydration/delta/no-repeat, model picker, vault code, app-token lock and multi-workspace.
+- Media unit tests: magic sniffing, HTML/HEIC cache rejection, BMP transcode, audio extension
+  sniffing and connector-root policy trust.
+
 ## Remaining gaps
 
-- Discord: history backfill and missed-message recovery, forum posting, voice/Opus,
-  username-to-ID allowlist resolution, bot-loop guard/debounce continuations, gateway liveness
-  watchdog, Discord recovery SQLite ledger, and full approval requester-binding/retirement
-  lifecycle beyond the shared gateway approval registry binding
-  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`). Implemented since: allow-bots modes, opt-in
-  auto-threading/rename, slash-command registry sync and proxy controls.
-- Slack: model-picker and vault-code actions, thread history hydration/rehydration and
-  thread-root media, multiple workspaces per adapter, app-token lock, and the stream-finalize
-  word-boundary edge case. Implemented since: assistant lifecycle metadata, suggested prompts and
-  thread titles, plus proxy controls.
-- Shared media: DNS-pinning against rebinding at connect time, magic-byte validation/transcoding,
-  voice clips, Docker path translation, remote sandbox fetches and connector download roots.
+- Discord: voice/Opus, bot-loop guard outer bound beyond the tag window, live interaction
+  authorization callback (snapshot/env reload only), reaction cleanup on errors, cross-process
+  Discord bot-token lock, archived-thread discovery during missed-message scan (cached active
+  threads are scanned), and full approval requester-binding/retirement lifecycle beyond the shared
+  gateway approval registry binding (`docs/parity/GATEWAY_APPROVAL_PARITY.md`).
+- Slack: stream-finalize word-boundary edge case, voice clips, full workspace-scoped caches for
+  every minor Web API surface (channel-team mapping covers key resolve/thread/send/edit/reaction/
+  upload/actions paths), and full `slack_tokens.json` metadata beyond token/team identity.
+- Shared media: DNS-pinning against rebinding at connect time, HEIC/AVIF/TIFF/SVG transcoding,
+  ffmpeg audio/voice transcoding, Docker path translation and remote sandbox fetches.
 - Approval and clarify interactions are bound to live gateway waiters
   (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); slash-confirm decisions remain local-only.
