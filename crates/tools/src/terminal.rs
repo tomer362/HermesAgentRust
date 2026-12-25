@@ -19,7 +19,8 @@ use hermes_config::terminal::TerminalConfig;
 use hermes_config::terminal_scope::{self, TerminalScope};
 use hermes_exec::{
     CommandSpec, DockerBackend, DockerConfig, ExecBackend, ExecError, RawOutcome, SandboxRunner,
-    ShellState, SpawnOptions, build_configured_backend, prune_spills, strip_ansi,
+    ShellState, SpawnOptions, build_configured_backend, prune_spills, resolve_shell_init_files,
+    resolve_terminal_temp_dir, strip_ansi,
 };
 use hermes_runtime::ApprovalDecision;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
@@ -1101,21 +1102,29 @@ impl Terminal {
                 return Arc::clone(shell);
             }
             let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
-            let snapshot_path = if backend_name == "local" {
-                std::env::temp_dir().join(format!("hermes-snap-{id}.sh"))
-            } else {
-                PathBuf::from(format!("/tmp/hermes-snap-{id}.sh"))
+            let temp_dir = resolve_terminal_temp_dir(&config.temp_dir, backend_name, &self.profile);
+            let snapshot_path = temp_dir.join(format!("hermes-snap-{id}.sh"));
+            let persist_env = match backend_name {
+                "local" => config.local_persistent && config.persistent_shell,
+                "ssh" => config.ssh_persistent,
+                _ => config.persistent_shell,
             };
-            let persist_env = if backend_name == "local" {
-                config.local_persistent && config.persistent_shell
-            } else {
-                config.persistent_shell
-            };
-            let shell = Arc::new(ShellState::new(
-                id,
-                snapshot_path.display().to_string(),
-                persist_env,
-            ));
+            let mut shell = ShellState::new(id, snapshot_path.display().to_string(), persist_env);
+            if backend_name == "local" {
+                let home = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let init_files = resolve_shell_init_files(
+                    &config.shell_init_files,
+                    config.auto_source_bashrc,
+                    &home,
+                    |name| std::env::var(name).ok(),
+                    cfg!(windows),
+                );
+                shell = shell.with_init_files(init_files);
+            }
+            let shell = Arc::new(shell);
             *guard = Some((key.to_owned(), Arc::clone(&shell)));
             return shell;
         }
@@ -1512,7 +1521,6 @@ fn finalize(
     } else {
         None
     };
-    let _ = pipeline_status;
     let mut result = json!({
         "output": output,
         "exit_code": outcome.exit_code,
@@ -1520,6 +1528,11 @@ fn finalize(
     });
     if let Some(cwd) = changed_cwd {
         result["cwd"] = json!(cwd);
+    }
+    if let Some(statuses) = pipeline_status
+        && statuses.len() > 1
+    {
+        result["pipeline_status"] = json!(statuses);
     }
     let mut spill_meta = None;
     if let Some(path) = outcome.full_output_path.clone() {

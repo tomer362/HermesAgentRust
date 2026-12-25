@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::remote::snapshots::SnapshotStore;
-use crate::remote::{SandboxBackend, SandboxRunner, SnapshotStyle};
+use crate::remote::{SandboxBackend, SandboxPrepare, SandboxRunner, SnapshotStyle};
 
 pub const DEFAULT_IMAGE: &str = "nousresearch/hermes-sandbox:desktop";
 
@@ -46,6 +46,18 @@ pub fn backend(config: ModalConfig, runner: Arc<dyn SandboxRunner>) -> SandboxBa
         .snapshot_store
         .as_ref()
         .map(|path| SnapshotStore::new(path.clone()));
+    let spec = SandboxPrepare {
+        backend: "modal",
+        task_id: config.task_id.clone(),
+        cwd: config.cwd.clone(),
+        image: config.image.clone(),
+        runtime: None,
+        cpu: config.cpu,
+        memory_mb: config.memory_mb,
+        disk_mb: config.disk_mb,
+        persistent: config.persistent_filesystem,
+        restore_snapshot: None,
+    };
     SandboxBackend::new(
         "modal",
         config.cwd.clone(),
@@ -55,6 +67,7 @@ pub fn backend(config: ModalConfig, runner: Arc<dyn SandboxRunner>) -> SandboxBa
         snapshots,
         SnapshotStyle::Modal,
     )
+    .with_spec(spec)
 }
 
 #[cfg(test)]

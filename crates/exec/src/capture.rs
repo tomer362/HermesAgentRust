@@ -308,4 +308,26 @@ mod tests {
         assert!(fresh.exists());
         assert!(other.exists());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_refuses_planted_symlink_and_creates_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "safe").unwrap();
+        let path = dir.path().join("out-symlink.log");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let mut collector = Collector::with_spill(Some(path.clone()));
+        collector.push("x".repeat(300_000).as_bytes());
+        assert_eq!(collector.take_spill(), None, "existing path is not reused");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "safe");
+
+        let created = dir.path().join("out-private.log");
+        let mut collector = Collector::with_spill(Some(created.clone()));
+        collector.push("y".repeat(300_000).as_bytes());
+        let spill = collector.take_spill().expect("spill created");
+        let mode = std::fs::metadata(&spill).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }

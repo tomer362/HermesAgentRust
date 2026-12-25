@@ -5,6 +5,7 @@
 //! file; each command sources that snapshot, runs in the session cwd, re-dumps env (unless
 //! `persistent_shell` is off) and emits control lines for the final cwd and `PIPESTATUS`.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// POSIX single-quote escaping (`shlex.quote`).
@@ -42,7 +43,140 @@ pub struct ShellState {
     session_id: String,
     snapshot_path: String,
     persist_env: bool,
+    init_files: Vec<String>,
     ready: AtomicBool,
+}
+
+/// Resolve the shell init files sourced before the local login-shell bootstrap
+/// (`_resolve_shell_init_files`): `~`/`$VAR` expansions are applied and missing files
+/// dropped. An explicit list always overrides `auto_source_bashrc`.
+pub fn resolve_shell_init_files(
+    explicit: &[String],
+    auto_source_bashrc: bool,
+    home: &Path,
+    env_lookup: impl Fn(&str) -> Option<String>,
+    windows: bool,
+) -> Vec<String> {
+    let candidates: Vec<String> = if !explicit.is_empty() {
+        explicit.to_vec()
+    } else if auto_source_bashrc && !windows {
+        vec![
+            "~/.profile".to_owned(),
+            "~/.bash_profile".to_owned(),
+            "~/.bashrc".to_owned(),
+        ]
+    } else {
+        Vec::new()
+    };
+    let mut resolved = Vec::new();
+    for raw in candidates {
+        let expanded = expand_shell_init_path(raw.trim(), home, &env_lookup);
+        if !expanded.as_os_str().is_empty() && expanded.is_file() {
+            let text = expanded.to_string_lossy().into_owned();
+            if !resolved.contains(&text) {
+                resolved.push(text);
+            }
+        }
+    }
+    resolved
+}
+
+fn expand_shell_init_path(
+    raw: &str,
+    home: &Path,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> PathBuf {
+    if raw.is_empty() {
+        return PathBuf::new();
+    }
+    let expanded_home = if raw == "~" {
+        home.display().to_string()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest).display().to_string()
+    } else {
+        raw.to_owned()
+    };
+    let mut out = String::new();
+    let chars: Vec<char> = expanded_home.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '$' {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        if index + 1 < chars.len()
+            && chars[index + 1] == '{'
+            && let Some(close) = chars[index + 2..].iter().position(|ch| *ch == '}')
+        {
+            let name: String = chars[index + 2..index + 2 + close].iter().collect();
+            match env_lookup(&name) {
+                Some(value) => out.push_str(&value),
+                None => out.extend(&chars[index..index + 3 + close]),
+            }
+            index = index + 3 + close;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+            end += 1;
+        }
+        if end > start {
+            let name: String = chars[start..end].iter().collect();
+            match env_lookup(&name) {
+                Some(value) => out.push_str(&value),
+                None => out.extend(&chars[index..end]),
+            }
+            index = end;
+            continue;
+        }
+        out.push('$');
+        index += 1;
+    }
+    PathBuf::from(out)
+}
+
+/// Guarded `source` prelude (`_prepend_shell_init`) for the configured init files.
+pub fn prepend_shell_init(command: &str, files: &[String]) -> String {
+    if files.is_empty() {
+        return command.to_owned();
+    }
+    let mut lines = vec!["set +e".to_owned()];
+    for path in files {
+        lines.push(format!(
+            "[ -r {} ] && . {} 2>/dev/null || true",
+            shell_quote(path),
+            shell_quote(path)
+        ));
+    }
+    format!("{}\n{command}", lines.join("\n"))
+}
+
+/// Local session scratch directory (`LocalEnvironment.get_temp_dir`): a configured existing
+/// absolute `terminal.temp_dir` wins, else the profile's real `cache/terminal` storage, then
+/// the OS temp directory. Remote backends stay on `/tmp` inside the sandbox.
+pub fn resolve_terminal_temp_dir(configured: &str, backend: &str, profile: &Path) -> PathBuf {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let path = Path::new(configured);
+        if path.is_absolute() && path.is_dir() {
+            return path.to_path_buf();
+        }
+    }
+    if backend.trim().eq_ignore_ascii_case("local") {
+        let cache = profile.join("cache").join("terminal");
+        if std::fs::create_dir_all(&cache).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700));
+            }
+            return cache;
+        }
+        return std::env::temp_dir();
+    }
+    PathBuf::from("/tmp")
 }
 
 /// Marker lines stripped from command output.
@@ -63,8 +197,19 @@ impl ShellState {
             session_id: session_id.into(),
             snapshot_path: snapshot_path.into(),
             persist_env,
+            init_files: Vec::new(),
             ready: AtomicBool::new(false),
         }
+    }
+
+    /// Login-shell init files sourced before the snapshot bootstrap (local sessions).
+    pub fn with_init_files(mut self, init_files: Vec<String>) -> Self {
+        self.init_files = init_files;
+        self
+    }
+
+    pub fn init_files(&self) -> &[String] {
+        &self.init_files
     }
 
     pub fn session_id(&self) -> &str {
@@ -113,7 +258,7 @@ impl ShellState {
         let tmp = shell_quote(&format!("{}{}", self.snapshot_path, SNAP_TMP_SUFFIX));
         let cwd_q = quote_cwd_for_cd(cwd);
         let marker = self.cwd_marker();
-        format!(
+        let script = format!(
             "umask 077\n\
              __hermes_snap_tmp=$(mktemp {tmp}) || exit 1\n\
              {{ ( unset ${{!HERMES_SESSION_*}} ${{!HERMES_CRON_AUTO_DELIVER_*}} AI_AGENT HERMES_AGENT \
@@ -129,7 +274,8 @@ impl ShellState {
              mv -f \"$__hermes_snap_tmp\" {snap} || rm -f \"$__hermes_snap_tmp\"\n\
              builtin cd -- {cwd_q} 2>/dev/null || true\n\
              printf '\\n{marker}%s{marker}\\n' \"$(pwd -P)\"\n"
-        )
+        );
+        prepend_shell_init(&script, &self.init_files)
     }
 
     /// Per-command bash script: source snapshot, cd, run, re-dump env, emit control lines.
@@ -382,5 +528,107 @@ mod tests {
         assert!(!snapshot.contains("foreign-session"));
         assert!(!snapshot.contains("secret-rpc"));
         assert!(snapshot.contains("KEEP_ME"));
+    }
+
+    #[test]
+    fn shell_init_resolution_expands_and_orders_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let profile = home.join(".profile");
+        let bash_profile = home.join(".bash_profile");
+        let bashrc = home.join(".bashrc");
+        std::fs::write(&profile, "export FROM_PROFILE=1\n").unwrap();
+        std::fs::write(&bash_profile, "export FROM_BASH_PROFILE=1\n").unwrap();
+        std::fs::write(&bashrc, "export FROM_BASHRC=1\n").unwrap();
+        let resolved = resolve_shell_init_files(&[], true, &home, |_| None, false);
+        assert_eq!(
+            resolved,
+            vec![
+                profile.to_string_lossy().into_owned(),
+                bash_profile.to_string_lossy().into_owned(),
+                bashrc.to_string_lossy().into_owned(),
+            ]
+        );
+        assert!(resolve_shell_init_files(&[], false, &home, |_| None, false).is_empty());
+        assert!(resolve_shell_init_files(&[], true, &home, |_| None, true).is_empty());
+
+        // Explicit entries override auto-sourcing; missing files are dropped and `$VAR` expands.
+        let missing = home.join("missing.sh");
+        let explicit = vec![
+            missing.to_string_lossy().into_owned(),
+            "$INIT_DIR/custom.sh".to_owned(),
+            "~/with'quote.sh".to_owned(),
+        ];
+        let custom_dir = home.join("init");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(custom_dir.join("custom.sh"), "export CUSTOM=1\n").unwrap();
+        std::fs::write(home.join("with'quote.sh"), "export QUOTED=1\n").unwrap();
+        let resolved = resolve_shell_init_files(
+            &explicit,
+            true,
+            &home,
+            |name| (name == "INIT_DIR").then(|| custom_dir.to_string_lossy().into_owned()),
+            false,
+        );
+        assert_eq!(
+            resolved,
+            vec![
+                custom_dir.join("custom.sh").to_string_lossy().into_owned(),
+                home.join("with'quote.sh").to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn bootstrap_sources_init_files_before_capturing_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("snap.sh");
+        let init = dir.path().join("init' file.sh");
+        std::fs::write(
+            &init,
+            "export FROM_SHELL_INIT=init-ok\nexport PATH=\"/opt/hermes-init/bin:$PATH\"\n",
+        )
+        .unwrap();
+        let state = ShellState::new("init", snap.to_string_lossy(), true)
+            .with_init_files(vec![init.to_string_lossy().into_owned()]);
+        let script = state.bootstrap_script(dir.path().to_string_lossy().as_ref());
+        let out = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let snapshot = std::fs::read_to_string(&snap).unwrap();
+        assert!(snapshot.contains("FROM_SHELL_INIT"), "{snapshot}");
+        assert!(snapshot.contains("init-ok"), "{snapshot}");
+        // Single quotes in the path are sh-quoted instead of breaking the prelude.
+        assert!(script.contains("init'\\'' file.sh"), "{script}");
+    }
+
+    #[test]
+    fn terminal_temp_dir_prefers_configured_then_profile_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let configured = dir.path().join("scratch");
+        std::fs::create_dir_all(&configured).unwrap();
+        let profile = dir.path().join("profile");
+        let resolved = resolve_terminal_temp_dir(&configured.to_string_lossy(), "local", &profile);
+        assert_eq!(resolved, configured);
+
+        // Missing/relative configured dirs fall through to the profile cache.
+        let resolved = resolve_terminal_temp_dir(
+            &dir.path().join("missing").to_string_lossy(),
+            "local",
+            &profile,
+        );
+        assert_eq!(resolved, profile.join("cache").join("terminal"));
+        assert!(resolved.is_dir());
+
+        // Remote backends keep `/tmp` inside the sandbox; relative config is ignored.
+        let resolved = resolve_terminal_temp_dir("relative/path", "ssh", &profile);
+        assert_eq!(resolved, PathBuf::from("/tmp"));
     }
 }
