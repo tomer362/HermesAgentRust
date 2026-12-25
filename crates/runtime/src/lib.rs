@@ -157,24 +157,7 @@ impl TextOutput<'_> {
                 .saturating_add(usage.cache_read_tokens)
                 .saturating_add(usage.cache_write_tokens),
         );
-        self.usage = Some(self.usage.map_or(usage, |total| {
-            TokenUsage {
-                input_tokens: total.input_tokens.saturating_add(usage.input_tokens),
-                output_tokens: total.output_tokens.saturating_add(usage.output_tokens),
-                cache_read_tokens: total
-                    .cache_read_tokens
-                    .saturating_add(usage.cache_read_tokens),
-                cache_write_tokens: total
-                    .cache_write_tokens
-                    .saturating_add(usage.cache_write_tokens),
-                reasoning_tokens: total
-                    .reasoning_tokens
-                    .saturating_add(usage.reasoning_tokens),
-                cache_write_1h_tokens: total
-                    .cache_write_1h_tokens
-                    .saturating_add(usage.cache_write_1h_tokens),
-            }
-        }));
+        self.usage = Some(self.usage.map_or(usage, |total| total.merge(usage)));
         emit(self.events, TurnEvent::Usage { counts: usage }).await
     }
 }

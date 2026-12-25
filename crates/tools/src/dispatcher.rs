@@ -1038,6 +1038,10 @@ impl Tools {
                             .with_session_id(session_id.clone()),
                     );
                 }
+                Tool::VisionAnalyze(current) | Tool::VideoAnalyze(current) => {
+                    *current =
+                        Arc::new(current.as_ref().clone().with_session_id(session_id.clone()));
+                }
                 _ => {}
             }
         }

@@ -2355,22 +2355,7 @@ impl crate::router::TurnRunner for AgentTurnRunner {
 }
 
 fn merge_usage(current: TokenUsage, next: TokenUsage) -> TokenUsage {
-    TokenUsage {
-        input_tokens: current.input_tokens.saturating_add(next.input_tokens),
-        output_tokens: current.output_tokens.saturating_add(next.output_tokens),
-        cache_read_tokens: current
-            .cache_read_tokens
-            .saturating_add(next.cache_read_tokens),
-        cache_write_tokens: current
-            .cache_write_tokens
-            .saturating_add(next.cache_write_tokens),
-        reasoning_tokens: current
-            .reasoning_tokens
-            .saturating_add(next.reasoning_tokens),
-        cache_write_1h_tokens: current
-            .cache_write_1h_tokens
-            .saturating_add(next.cache_write_1h_tokens),
-    }
+    current.merge(next)
 }
 
 fn chat_usage_payload(usage: TokenUsage) -> Value {

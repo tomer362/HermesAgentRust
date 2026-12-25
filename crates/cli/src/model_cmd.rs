@@ -358,6 +358,10 @@ fn decorate_options_payload(
     registry: &Value,
     config: &Value,
     now: f64,
+    live_pricing: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, hermes_providers::pricing::PricingEntry>,
+    >,
 ) {
     let usage_cache = usage_windows::load_usage_cache(root);
     let Some(providers) = payload.get_mut("providers").and_then(Value::as_array_mut) else {
@@ -422,7 +426,13 @@ fn decorate_options_payload(
         if metadata.as_object().is_some_and(|map| !map.is_empty()) {
             object.insert("model_metadata".to_owned(), metadata);
         }
-        let pricing = catalog_metadata::pricing_map(registry, &slug, &models, Some(config));
+        let pricing = catalog_metadata::pricing_map_with_live(
+            registry,
+            &slug,
+            &models,
+            Some(config),
+            live_pricing.get(&slug),
+        );
         if pricing.as_object().is_some_and(|map| !map.is_empty()) {
             object.insert("pricing".to_owned(), pricing);
         }
@@ -440,6 +450,44 @@ fn decorate_options_payload(
             }
         }
     }
+}
+
+/// Live pricing rows for providers that have a pricing fetcher and a configured credential
+/// (or a loopback endpoint used by tests); explicit `--refresh` forces a re-fetch.
+pub(crate) async fn collect_live_pricing(
+    root: &Path,
+    config: &Value,
+    refresh: bool,
+) -> std::collections::BTreeMap<
+    String,
+    std::collections::BTreeMap<String, hermes_providers::pricing::PricingEntry>,
+> {
+    let _ = config;
+    let mut out = std::collections::BTreeMap::new();
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    for entry in hermes_providers::catalog::canonical_providers() {
+        let slug = entry.slug;
+        if !hermes_providers::live_pricing::supports_live_pricing(slug) {
+            continue;
+        }
+        let (base_url, key, canonical) = live_catalog::catalog_credentials(root, slug);
+        let loopback = base_url.contains("127.0.0.1") || base_url.contains("localhost");
+        let authenticated = provider_authenticated(root, slug);
+        if !authenticated && !loopback {
+            continue;
+        }
+        if !(refresh || loopback) {
+            continue;
+        }
+        let rows = hermes_providers::live_pricing::provider_pricing(
+            &canonical, &base_url, &key, refresh, now,
+        )
+        .await;
+        if !rows.is_empty() {
+            out.insert(slug.to_owned(), rows);
+        }
+    }
+    out
 }
 
 /// Prompt for a provider and model without persisting the primary `model:` section. Credentials
@@ -636,7 +684,15 @@ pub async fn run_with_console(
         )
         .await?;
         let mut payload = picker::options_payload(rows, &model, &provider);
-        decorate_options_payload(root, &mut payload, &registry, &config_value, now);
+        let live_pricing = collect_live_pricing(root, &config_value, refresh).await;
+        decorate_options_payload(
+            root,
+            &mut payload,
+            &registry,
+            &config_value,
+            now,
+            &live_pricing,
+        );
         console.line(serde_json::to_string_pretty(&payload).context("serialize model options")?);
         return Ok(());
     }

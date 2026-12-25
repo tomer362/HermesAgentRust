@@ -36,6 +36,7 @@ pub struct Messages {
     pub(super) system_prompt: Option<String>,
     thinking: ThinkingReplay,
     pub(super) reasoning: Option<ReasoningConfig>,
+    pub(super) service_tier: Option<String>,
     pub(super) summary_model: Option<String>,
     headers: Vec<(String, String)>,
     tls: TlsConfig,
@@ -51,7 +52,7 @@ pub struct Messages {
 impl Messages {
     pub(super) fn billing_route(&self) -> hermes_runtime::pricing::BillingRoute {
         hermes_runtime::pricing::BillingRoute {
-            provider: String::new(),
+            provider: self.provider.clone().unwrap_or_default(),
             model: self.model.clone(),
             base_url: self.endpoint.as_str().to_owned(),
         }
@@ -130,6 +131,7 @@ impl Messages {
             cache,
             thinking,
             reasoning: None,
+            service_tier: None,
             client,
             endpoint,
             base_url: base_url.to_owned(),
@@ -150,6 +152,12 @@ impl Messages {
             request_trace: None,
             native: hermes_config::model::NativeConfig::default(),
         })
+    }
+
+    /// Request Anthropic fast mode (`speed: "fast"`) for fast-capable models (`service_tier`
+    /// priority/fast). Other tiers are not part of the Messages wire.
+    pub fn set_service_tier(&mut self, service_tier: Option<String>) {
+        self.service_tier = service_tier;
     }
 
     /// Store the configured provider name for request-time policy/headers.
@@ -442,6 +450,15 @@ impl Messages {
             crate::api_mode::ApiMode::AnthropicMessages,
         ) {
             plan.decorate(&mut body, history, &carriers);
+        }
+        if let Some(tier) = self.service_tier.as_deref()
+            && matches!(
+                tier.trim().to_ascii_lowercase().as_str(),
+                "priority" | "fast"
+            )
+            && crate::capabilities::is_anthropic_fast_mode_model(&self.model)
+        {
+            body["speed"] = json!("fast");
         }
         if self.stream {
             body["stream"] = json!(true);
@@ -1592,5 +1609,39 @@ mod tests {
                 "{url}"
             );
         }
+    }
+    #[test]
+    fn service_tier_priority_sends_anthropic_fast_speed_only_for_fast_models() {
+        let build = |model_name: &str, tier: Option<&str>| {
+            let mut model = Messages::with_system_prompt(
+                "https://api.anthropic.com",
+                model_name.into(),
+                false,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+            model.set_service_tier(tier.map(str::to_owned));
+            model.request_body(&[user("hi")]).unwrap()
+        };
+        assert_eq!(
+            build("claude-opus-5", Some("priority"))["speed"],
+            json!("fast")
+        );
+        assert_eq!(
+            build("claude-opus-5.5", Some("fast"))["speed"],
+            json!("fast")
+        );
+        assert!(build("claude-opus-5", None).get("speed").is_none());
+        assert!(
+            build("claude-haiku-4-5", Some("priority"))
+                .get("speed")
+                .is_none()
+        );
+        assert!(
+            build("claude-opus-5", Some("ultrafast"))
+                .get("speed")
+                .is_none()
+        );
     }
 }

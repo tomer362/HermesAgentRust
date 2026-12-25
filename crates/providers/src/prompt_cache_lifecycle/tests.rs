@@ -106,6 +106,7 @@ fn write_response() -> WarmResponse {
             cache_write_tokens: 119_950,
             cache_write_1h_tokens: 0,
             reasoning_tokens: 0,
+            ..TokenUsage::default()
         }),
         upstream: None,
     }
@@ -390,6 +391,7 @@ fn clock_proves_tiers_and_renews_on_reads() {
         cache_write_tokens: 4096,
         cache_write_1h_tokens: 4096,
         reasoning_tokens: 0,
+        ..TokenUsage::default()
     };
     let event = record_cache_response(
         None,

@@ -571,22 +571,7 @@ async fn run_child_turn(
         while let Some(event) = receiver.recv().await {
             match event {
                 TurnEvent::Usage { counts } => {
-                    usage = TokenUsage {
-                        input_tokens: usage.input_tokens.saturating_add(counts.input_tokens),
-                        output_tokens: usage.output_tokens.saturating_add(counts.output_tokens),
-                        cache_read_tokens: usage
-                            .cache_read_tokens
-                            .saturating_add(counts.cache_read_tokens),
-                        cache_write_tokens: usage
-                            .cache_write_tokens
-                            .saturating_add(counts.cache_write_tokens),
-                        reasoning_tokens: usage
-                            .reasoning_tokens
-                            .saturating_add(counts.reasoning_tokens),
-                        cache_write_1h_tokens: usage
-                            .cache_write_1h_tokens
-                            .saturating_add(counts.cache_write_1h_tokens),
-                    };
+                    usage = usage.merge(counts);
                 }
                 TurnEvent::ToolStarted { name, .. } => {
                     if let Some(activity) = activity {
@@ -629,24 +614,7 @@ async fn run_child_turn(
     if let Some(transcript) = transcript {
         transcript.flush_stream();
     }
-    *total_usage = TokenUsage {
-        input_tokens: total_usage.input_tokens.saturating_add(usage.input_tokens),
-        output_tokens: total_usage
-            .output_tokens
-            .saturating_add(usage.output_tokens),
-        cache_read_tokens: total_usage
-            .cache_read_tokens
-            .saturating_add(usage.cache_read_tokens),
-        cache_write_tokens: total_usage
-            .cache_write_tokens
-            .saturating_add(usage.cache_write_tokens),
-        reasoning_tokens: total_usage
-            .reasoning_tokens
-            .saturating_add(usage.reasoning_tokens),
-        cache_write_1h_tokens: total_usage
-            .cache_write_1h_tokens
-            .saturating_add(usage.cache_write_1h_tokens),
-    };
+    *total_usage = total_usage.merge(usage);
     result.map(|committed| committed.response)
 }
 

@@ -14,7 +14,8 @@ use hermes_config::credentials;
 use hermes_config::model::{AuxiliaryRoute, ModelConfig};
 use hermes_config::profile_config::read_config;
 use hermes_config::secret_refs::aux_api_key_env;
-use hermes_contracts::Message;
+use hermes_contracts::{Message, SessionId};
+use hermes_runtime::Model as _;
 use hermes_runtime::goal::{AsyncGoalJudge, JudgeError};
 
 use crate::auxiliary;
@@ -71,7 +72,8 @@ impl AuxiliaryTaskClient {
                 .unwrap_or(DEFAULT_AUX_TIMEOUT_SECONDS)
                 .max(0.001),
         );
-        let mut model = self.build_model(&config, &settings, system_prompt.map(str::to_owned))?;
+        let (mut model, provider_label) =
+            self.build_model(&config, &settings, system_prompt.map(str::to_owned))?;
         if let Some(extra_body) = settings.extra_body.clone() {
             model = model.with_extra_body(Some(extra_body));
         }
@@ -93,8 +95,46 @@ impl AuxiliaryTaskClient {
                 timeout.as_secs_f64()
             )),
             Ok(Err(error)) => Err(error.to_string()),
-            Ok(Ok((text, _usage))) => Ok(text),
+            Ok(Ok((text, usage))) => {
+                if let Some(usage) = usage {
+                    self.record_usage(&model, &provider_label, usage).await;
+                }
+                Ok(text)
+            }
         }
+    }
+
+    /// Best-effort accounting for one auxiliary task call: a `session_model_usage` delta under
+    /// this client's task (the session counters and route stay untouched).
+    async fn record_usage(
+        &self,
+        model: &ChatModel,
+        provider_label: &str,
+        usage: hermes_contracts::TokenUsage,
+    ) {
+        let Some(session_id) = self
+            .session_id
+            .as_deref()
+            .and_then(|id| id.parse::<SessionId>().ok())
+        else {
+            return;
+        };
+        let mut route = model.billing_route().unwrap_or_default();
+        route.provider = provider_label.to_owned();
+        if route.model.is_empty()
+            && let Some(name) = model.name()
+        {
+            route.model = name.to_owned();
+        }
+        let mut record = hermes_runtime::pricing::usage_record(Some(&route), usage);
+        record.billing_mode = None;
+        let _ = hermes_sqlite::record_auxiliary_usage(
+            self.profile_root.clone(),
+            session_id,
+            self.task.clone(),
+            record,
+        )
+        .await;
     }
 
     fn build_model(
@@ -102,7 +142,7 @@ impl AuxiliaryTaskClient {
         config: &ModelConfig,
         settings: &hermes_config::auxiliary_config::AuxiliaryTaskSettings,
         system_prompt: Option<String>,
-    ) -> Result<ChatModel, String> {
+    ) -> Result<(ChatModel, String), String> {
         let main_model = config.model.clone().unwrap_or_default();
         let main_reasoning = config.reasoning_for_model(&main_model);
         let task_key = credentials::secret(&aux_api_key_env(&self.task));
@@ -114,7 +154,7 @@ impl AuxiliaryTaskClient {
             if route.api_key.is_none() {
                 route.api_key = task_key;
             }
-            if let Some((mut model, _label)) = auxiliary::resolve_for_native(
+            if let Some((mut model, label)) = auxiliary::resolve_for_native(
                 &self.profile_root,
                 self.session_id.as_deref(),
                 &route,
@@ -127,7 +167,7 @@ impl AuxiliaryTaskClient {
                 if settings.reasoning_effort.is_none() {
                     model.set_reasoning(main_reasoning);
                 }
-                return Ok(model);
+                return Ok((model, label));
             }
             return Err(format!(
                 "auxiliary {} route provider={:?} model={:?} could not be resolved (check config.yaml)",
@@ -160,7 +200,7 @@ impl AuxiliaryTaskClient {
             project_id: config.native.project_id.clone(),
             entra_scope: config.native.entra_scope.clone(),
         };
-        let Some((mut model, _label)) = auxiliary::resolve_for_native(
+        let Some((mut model, label)) = auxiliary::resolve_for_native(
             &self.profile_root,
             self.session_id.as_deref(),
             &route,
@@ -178,7 +218,7 @@ impl AuxiliaryTaskClient {
         if settings.reasoning_effort.is_none() {
             model.set_reasoning(main_reasoning);
         }
-        Ok(model)
+        Ok((model, label))
     }
 }
 
@@ -244,7 +284,9 @@ mod tests {
             "choices": [{
                 "finish_reason": "stop",
                 "message": {"role": "assistant", "content": "done"}
-            }]
+            }],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 30,
+                      "prompt_tokens_details": {"cached_tokens": 20}}
         }))
     }
 
@@ -339,5 +381,56 @@ mod tests {
         let requests = capture.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].1["model"], "cheap-judge");
+    }
+    #[tokio::test]
+    async fn complete_records_goal_judge_usage_under_task() {
+        let (base_url, _capture) = serve().await;
+        let dir = tempfile::tempdir().unwrap();
+        // Initialize the session store/schema, like an open CLI/RPC session would.
+        let session_id = hermes_contracts::SessionId::try_from("sess-aux-1".to_owned()).unwrap();
+        let session =
+            hermes_sqlite::SqliteSession::open(dir.path().to_path_buf(), session_id.clone(), false)
+                .await
+                .unwrap();
+        drop(session);
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "model:\n  provider: custom\n  base_url: {base_url}\n  default: main-model\nauxiliary:\n  goal_judge:\n    provider: auto\n    model: judge-model\n    timeout: 10\n"
+            ),
+        )
+        .unwrap();
+        let client = AuxiliaryTaskClient::new(
+            dir.path().to_path_buf(),
+            Some(session_id.as_str().to_owned()),
+            "goal_judge",
+        );
+        let reply = client
+            .complete(Some("system"), "judge prompt")
+            .await
+            .unwrap();
+        assert_eq!(reply, "done");
+        let session =
+            hermes_sqlite::SqliteSession::open(dir.path().to_path_buf(), session_id.clone(), true)
+                .await
+                .unwrap();
+        let rows = session.model_usage().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.task, "goal_judge");
+        assert_eq!(row.model, "judge-model");
+        assert!(!row.billing_provider.is_empty(), "provider recorded");
+        assert_eq!(
+            (
+                row.api_call_count,
+                row.input_tokens,
+                row.output_tokens,
+                row.cache_read_tokens
+            ),
+            (1, 100, 30, 20)
+        );
+        // Auxiliary accounting never touches the session's own counters.
+        let totals = session.usage_totals().await.unwrap();
+        assert_eq!((totals.api_call_count, totals.input_tokens), (0, 0));
     }
 }

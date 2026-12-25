@@ -169,8 +169,10 @@ changed.
 - No full upstream models.dev background SWR refresh/ETag conditional GET; cache refresh is
   explicit or config-URL driven.
 - Live pricing `/v1/models` fetchers (OpenRouter/Nous Portal/AI Gateway/Novita/Kilocode/
-  DeepInfra) are not wired to network; pricing in dashboard rows comes from models.dev
-  cache/config and the `PricingCache`/parser seam is available for future fetchers.
+  DeepInfra) are wired on explicit refresh/loopback through
+  `crates/providers/src/live_pricing.rs` and layered over models.dev rows; background
+  prewarm/daily cache warming remains unported. See
+  [`MODEL_PRICING_USAGE_DEPTH_PARITY.md`](MODEL_PRICING_USAGE_DEPTH_PARITY.md).
 - Account usage windows are read from the profile cache file; the background per-provider
   fetchers and cache-warming threads are not ported (`hermes usage` remains the fetch path).
 - Plugin auxiliary task discovery is not dynamic in the dashboard; only the built-in slot

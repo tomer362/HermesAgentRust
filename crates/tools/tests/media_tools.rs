@@ -579,6 +579,76 @@ async fn vision_and_video_analyze_loopback_request_shape_and_media_policy() {
 }
 
 #[tokio::test]
+async fn vision_call_records_auxiliary_usage_under_vision_task() {
+    let (base, _calls) = serve(|_| {
+        (
+            200,
+            json!({
+                "choices": [{"message": {"content": "a red pixel"}}],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 15,
+                    "prompt_tokens_details": {"cached_tokens": 20},
+                    "completion_tokens_details": {"reasoning_tokens": 3},
+                    "cost": 0.0042
+                }
+            })
+            .to_string(),
+            "application/json",
+        )
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "auxiliary:\n  vision:\n    provider: openai\n    model: vision-model\n    base_url: {base}\n    api_key: vision-key\n"
+    ));
+    let image = fixture.write_file("pixel.png", PNG);
+    let session_id = hermes_contracts::SessionId::try_from("vision-session".to_owned()).unwrap();
+    let session =
+        hermes_sqlite::SqliteSession::open(fixture.profile.clone(), session_id.clone(), false)
+            .await
+            .unwrap();
+    drop(session);
+    let vision = VisionAnalyze::new(&fixture.profile).with_session_id(Some(session_id.to_string()));
+    let value = parse(
+        &vision
+            .invoke_vision(
+                &json!({"image_url": image.display().to_string(), "question": "what is this?"}),
+            )
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    let session =
+        hermes_sqlite::SqliteSession::open(fixture.profile.clone(), session_id.clone(), true)
+            .await
+            .unwrap();
+    let rows = session.model_usage().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.task, "vision");
+    assert_eq!(row.model, "vision-model");
+    assert_eq!(row.billing_provider, "openai");
+    assert_eq!(
+        (
+            row.api_call_count,
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_tokens,
+            row.reasoning_tokens
+        ),
+        (1, 100, 15, 20, 3)
+    );
+    assert!(
+        (row.actual_cost_usd - 0.0042).abs() < 1e-12,
+        "{}",
+        row.actual_cost_usd
+    );
+    assert_eq!(row.cost_status.as_deref(), Some("actual"));
+    assert_eq!(row.cost_source.as_deref(), Some("provider_generation_api"));
+    let totals = session.usage_totals().await.unwrap();
+    assert_eq!(totals.input_tokens, 0);
+}
+
+#[tokio::test]
 async fn text_to_speech_loopback_audio_policy_and_failure_preserves_file() {
     let (base, calls) = serve(|call| {
         assert_eq!(header(call, "authorization"), "Bearer tts-key");

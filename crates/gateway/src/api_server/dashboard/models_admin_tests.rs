@@ -589,3 +589,94 @@ async fn model_admin_routes_require_auth_while_model_info_stays_public() {
         .unwrap();
     assert_eq!(unauthorized_moa.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn model_options_refresh_merges_live_catalog_pricing_and_peeks_cache() {
+    use axum::Router;
+    use axum::routing::get;
+
+    async fn catalog() -> axum::Json<Value> {
+        axum::Json(json!({
+            "data": [
+                {"id": "paid-model", "pricing": {
+                    "prompt": "0.000001", "completion": "0.000004",
+                    "input_cache_read": "0.0000001"
+                }},
+                {"id": "kilo-auto/free", "isFree": true,
+                    "pricing": {"prompt": "0.000002", "completion": "0.000004"}},
+                {"id": "varies", "pricing": {"prompt": "-1", "completion": "-1"}}
+            ]
+        }))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, Router::new().fallback(get(catalog))).await;
+    });
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: paid-model\n  provider: kilocode\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".env"),
+        format!("KILOCODE_API_KEY=kilo-live-key\nKILOCODE_BASE_URL=http://{address}/api/gateway\n"),
+    )
+    .unwrap();
+    // The provider row's model list comes from the cached models.dev registry; its stale cost
+    // is overridden by the live catalog fetch.
+    std::fs::write(
+        root.join("models_dev_cache.json"),
+        json!({"kilo": {"id": "kilo", "name": "Kilo", "models": {
+            "paid-model": {"id": "paid-model", "tool_call": true,
+                "cost": {"input": 9.0, "output": 9.0}},
+            "kilo-auto/free": {"id": "kilo-auto/free", "tool_call": true},
+            "varies": {"id": "varies", "tool_call": true}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+    let options: Value = client
+        .get(format!(
+            "{base}/api/model/options?refresh=1&include_unconfigured=1"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = options["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "kilocode")
+        .unwrap();
+    assert_eq!(row["pricing"]["paid-model"]["input"], "$1.00");
+    assert_eq!(row["pricing"]["paid-model"]["output"], "$4.00");
+    assert_eq!(row["pricing"]["paid-model"]["cache"], "$0.10");
+    assert_eq!(row["pricing"]["kilo-auto/free"]["input"], "free");
+    assert!(row["pricing"].get("varies").is_none());
+
+    // A non-refresh read peeks the process cache only; no live server needed.
+    server.abort();
+    let cached: Value = client
+        .get(format!("{base}/api/model/options?include_unconfigured=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = cached["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "kilocode")
+        .unwrap();
+    assert_eq!(row["pricing"]["paid-model"]["input"], "$1.00");
+}
