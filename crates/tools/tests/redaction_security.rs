@@ -1233,7 +1233,7 @@ fn debug_support_redaction_scrubs_emails_headers_urls_and_argv() {
     assert!(out.contains("[REDACTED_EMAIL]"), "{out}");
     assert!(out.contains("user@1000.service"), "{out}");
     assert_eq!(
-        redact_debug_support_text(&format!("{}", "x".repeat(50)), Some(10)),
+        redact_debug_support_text(&"x".repeat(50), Some(10)),
         "x".repeat(10)
     );
     // Idempotent and fixed-point on already-masked prose/auth challenges.
