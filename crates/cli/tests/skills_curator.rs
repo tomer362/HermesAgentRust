@@ -351,15 +351,16 @@ fn curator_run_snapshots_and_rollback_restores_tree() {
     assert!(backup.status.success());
     let backup_text = stdout(&backup);
     assert!(backup_text.contains("snapshot created at"), "{backup_text}");
-    let backup_id = backup_text
+    let backup_path = backup_text
         .split("snapshot created at ")
         .nth(1)
         .unwrap()
-        .trim()
-        .rsplit('/')
-        .next()
+        .trim();
+    let backup_id = std::path::Path::new(backup_path)
+        .file_name()
         .unwrap()
-        .to_owned();
+        .to_string_lossy()
+        .into_owned();
 
     // Mutate the live tree, then roll back to the manual snapshot.
     std::fs::write(profile.join("skills/keep/SKILL.md"), "changed\n").unwrap();
