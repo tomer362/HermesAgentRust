@@ -15,6 +15,51 @@ vendor SDK is bundled, no `unsafe` is used, and no `PORT_SPEC` was edited.
 
 ## Implemented
 
+### Extension: SSH control-dir hardening, sandbox lifecycle seams, shell init and diagnostics
+
+- **SSH control directory and cleanup** (`crates/exec/src/remote/ssh.rs`): per-user
+  ControlMaster directory resolution mirroring `_open_control_dir` — private owned
+  `$XDG_RUNTIME_DIR/hermes-ssh` first, then per-uid `hermes-ssh-<uid>` dirs in short temp roots
+  (skipping squatted/non-private names and paths that would exceed the macOS 103-byte
+  `sun_path` budget including OpenSSH's 17-byte suffix), with an instance-owned private fallback
+  directory; directory is created lazily and 0700. Cleanup closes the plain socket and every
+  `SendEnv` sibling via `ssh -o ControlPath=<sock> -O exit user@host` (bounded 5s, errors
+  ignored), removes the socket files, and drops an owned fallback dir. `probe_connection` emits
+  the dedicated timeout reason/retry hint; requirement checks now also verify `ssh` and `scp`
+  binaries through the injectable probe. `ssh_persistent` is derived from
+  `terminal.persistent_shell` unless explicitly configured (`terminal.ssh_persistent` /
+  `TERMINAL_SSH_PERSISTENT`), and the SSH shell wrapper honors it.
+- **Cloud sandbox lifecycle seams** (`crates/exec/src/remote/{mod,modal,daytona,vercel}.rs`):
+  `SandboxRunner::prepare(SandboxPrepare)` is an injectable one-time create/resume/restore seam;
+  `SandboxBackend` sends backend/task/cwd/image/runtime/resources/persistence and an optional
+  snapshot id before the first run/spawn, retries a failed persistent snapshot restore once with
+  a fresh sandbox while deleting only that stale snapshot id, migrates a successful legacy Modal
+  key to `direct:<task>`, and skips restore/snapshot storage for non-persistent and self-managed
+  (Daytona) sandboxes. Daytona no longer writes Vercel snapshot files and gains
+  resource-cap/label/home-cwd helpers matching upstream (`shaped_resources`, `sandbox_name`,
+  `resolve_remote_home_cwd`). Vercel gains deterministic transient-error classification
+  (`408/425/429/500/502/503/504`, transport, RateLimit/ServerError names) and an injected-backoff
+  retry helper (`retry_transient`, attempts=3) with no built-in sleeps.
+- **Requirement reports and doctor/tools surfacing**
+  (`crates/exec/src/requirements.rs`, `crates/exec/src/backend.rs`,
+  `crates/cli/src/{doctor_cmd,tools_cmd}.rs`): `RequirementReport` combines the availability
+  verdict with plain-language reason/hint and non-secret selection details (SSH target/key/client,
+  Modal direct/managed selected mode + credential/SDK state, Daytona key/SDK state, Vercel
+  auth/runtime/SDK state, Docker CLI/image). `hermes doctor` prints the hint and detail lines
+  without changing its issue count, and `hermes tools terminal` prints details plus `Hint:` on
+  failure.
+- **Local shell init, temp dir and pipeline evidence**
+  (`crates/exec/src/shell_state.rs`, `crates/tools/src/terminal.rs`): `resolve_shell_init_files`
+  expands `~`/`$VAR`, drops missing files, respects explicit `terminal.shell_init_files` over
+  `auto_source_bashrc`, and auto-sources `~/.profile`, `~/.bash_profile`, `~/.bashrc` in order on
+  Unix; the (single-quote-safe, guarded) prelude runs before the snapshot bootstrap so init
+  exports/PATH are captured. `resolve_terminal_temp_dir` honors an existing absolute
+  `terminal.temp_dir`, otherwise uses the profile's private `cache/terminal` storage for local
+  sessions and `/tmp` for remote backends (snapshot cleanup on drop unchanged).
+  Multi-segment wrapped pipelines surface `pipeline_status` in the result JSON; single commands
+  omit it. Spill collection remains symlink-refusing, 0600 and 5,000,000-char capped across
+  local, SSH and sandbox runners.
+
 ### Terminal scope and backend configuration
 
 - **Per-profile policy scope** (`crates/config/src/terminal_scope.rs`): `TerminalScope`
@@ -186,6 +231,14 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
   merge and routing/handoff checkpoint recovery.
 - `crates/tools/src/terminal/hints.rs`: hint precedence/patterns/scan window/wrapper cd/masked
   success shapes.
+- Extension tests (same modules): SSH control-dir squatter/XDG/length resolution, fake-CLI
+  `-O exit` cleanup of plain+sibling sockets, fake-CLI timeout probe; sandbox prepare
+  restore-failure fallback/single prepare/legacy migration/Vercel matching delete/non-persistent
+  skip/Daytona lifecycle; Vercel transient classification + deterministic retry helper; Daytona
+  resource/label/home helpers; requirement report selection/auth details + missing ssh/scp;
+  shell init expansion/order/bootstrap capture and temp-dir fallback; pipeline-status surfacing;
+  sandbox spill redaction; spill symlink refusal + 0600 mode on Unix; doctor/tools-terminal
+  detail assertions.
 - `crates/tools/tests/terminal.rs`: persistent shell cwd/exports/cwd echo/workdir isolation,
   `local_persistent=false`, foreground spill metadata/redaction/small-output omission, refusal
   scope, injected cloud runner + request routing, unconfigured SSH degraded requirement result,
@@ -249,6 +302,12 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
 - **Cross-platform**: POSIX shell/SSH/fake-CLI tests are gated `cfg(unix)`; local PTY/shell
   execution remains Unix-only as before. Registry fakes, requirement probes, config scope,
   snapshots and hint logic are platform-neutral.
+- **Extension gaps**: real Cloud SDK/CLI adapters remain injectable seams only (the new
+  `prepare` lifecycle/retry/classification helpers are host-side contracts, not bundled vendor
+  clients); SSH sync-back/scp execution and remote-home detection remain absent; shell-secret
+  in-memory handoff and disk-durable shell snapshots across process restarts are not ported;
+  `pipeline_status` is surfaced in JSON but the separate verification-evidence SQLite ledger is
+  not ported; background process output-log file adoption remains absent.
 
 ## Added / moved / deleted files
 
@@ -277,3 +336,9 @@ Modified (central edits kept narrow): `crates/config/src/{lib,terminal}.rs`,
 `docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md`.
 
 Moved/deleted: none.
+
+Extension pass added no new files, moved or deleted none; modified
+`crates/config/src/terminal.rs`, `crates/exec/src/{backend,capture,lib,requirements,shell_state}.rs`,
+`crates/exec/src/remote/{mod,daytona,ssh,vercel}.rs`,
+`crates/tools/src/terminal.rs`, `crates/tools/tests/terminal.rs`,
+`crates/cli/src/{doctor_cmd,tools_cmd}.rs`, `crates/cli/tests/doctor_cli.rs`, and this document.

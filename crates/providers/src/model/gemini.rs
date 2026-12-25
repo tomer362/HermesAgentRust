@@ -62,7 +62,7 @@ pub struct Gemini {
 impl Gemini {
     pub(super) fn billing_route(&self) -> hermes_runtime::pricing::BillingRoute {
         hermes_runtime::pricing::BillingRoute {
-            provider: String::new(),
+            provider: self.provider.clone().unwrap_or_default(),
             model: self.model.clone(),
             base_url: self.base_url.clone(),
         }
@@ -500,6 +500,7 @@ fn parse_gemini_usage(usage: Option<&Value>) -> TokenUsage {
         cache_write_tokens: 0,
         reasoning_tokens: thoughts,
         cache_write_1h_tokens: 0,
+        ..TokenUsage::default()
     }
 }
 

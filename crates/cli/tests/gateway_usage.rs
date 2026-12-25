@@ -119,9 +119,11 @@ fn start_gateway(
 async fn buffered_gateway_turn_persists_durable_usage_and_model_breakdown() {
     let body = json!({
         "choices": [{"message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+        "service_tier": "ultrafast",
         "usage": {"prompt_tokens": 100, "completion_tokens": 9,
                   "prompt_tokens_details": {"cached_tokens": 20},
-                  "completion_tokens_details": {"reasoning_tokens": 4}}
+                  "completion_tokens_details": {"reasoning_tokens": 4},
+                  "cost": 0.0123}
     })
     .to_string();
     let (address, task) = provider(vec![
@@ -179,11 +181,47 @@ async fn buffered_gateway_turn_persists_durable_usage_and_model_breakdown() {
 
     let database =
         rusqlite::Connection::open(state.path().join("profiles/coder/sessions.sqlite3")).unwrap();
-    let totals: (i64, i64, i64, i64, i64, i64, String, String) = database
+    let totals: (i64, i64, i64, i64, i64, i64, String, String, f64, String) = database
         .query_row(
             "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, \
-             reasoning_tokens, api_call_count, cost_status, model FROM session_metadata \
-             WHERE session_id = ?1",
+             reasoning_tokens, api_call_count, cost_status, model, actual_cost_usd, \
+             cost_source FROM session_metadata WHERE session_id = ?1",
+            [&session],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        totals,
+        (
+            160,
+            18,
+            40,
+            0,
+            8,
+            2,
+            "actual".into(),
+            "profile-model".into(),
+            0.0246,
+            "provider_generation_api".into()
+        )
+    );
+    let breakdown: (String, String, i64, i64, i64, i64, f64, String) = database
+        .query_row(
+            "SELECT model, task, api_call_count, input_tokens, output_tokens, cache_read_tokens, \
+             actual_cost_usd, cost_source FROM session_model_usage WHERE session_id = ?1",
             [&session],
             |row| {
                 Ok((
@@ -200,37 +238,16 @@ async fn buffered_gateway_turn_persists_durable_usage_and_model_breakdown() {
         )
         .unwrap();
     assert_eq!(
-        totals,
+        breakdown,
         (
+            "profile-model".into(),
+            String::new(),
+            2,
             160,
             18,
             40,
-            0,
-            8,
-            2,
-            "unknown".into(),
-            "profile-model".into()
+            0.0246,
+            "provider_generation_api".into()
         )
-    );
-    let breakdown: (String, String, i64, i64, i64, i64) = database
-        .query_row(
-            "SELECT model, task, api_call_count, input_tokens, output_tokens, cache_read_tokens \
-             FROM session_model_usage WHERE session_id = ?1",
-            [&session],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        breakdown,
-        ("profile-model".into(), String::new(), 2, 160, 18, 40)
     );
 }

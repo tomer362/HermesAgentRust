@@ -1547,7 +1547,7 @@ impl ToolDispatcher for GatewayTools {
 /// control surface (`/api/sessions/{id}/chat`, model lock). Absent fields fall back to the
 /// profile's configured route.
 #[derive(Clone, Debug, Default)]
-pub(super) struct TurnRoute {
+pub(crate) struct TurnRoute {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub base_url: Option<String>,
@@ -2334,6 +2334,12 @@ impl AgentTurnRunner {
             bot_mode: Some(Arc::clone(&self.bot_mode)),
             process_session_key: Some(process_session_key),
         };
+        let turn_route = request.model_override.as_ref().map(|override_| TurnRoute {
+            model: override_.model.clone(),
+            provider: override_.provider.clone(),
+            base_url: override_.base_url.clone(),
+            ..TurnRoute::default()
+        });
         let mut prepared = prepare_gateway_turn_with_surfaces(
             &self.profile_root,
             &self.processes,
@@ -2342,7 +2348,7 @@ impl AgentTurnRunner {
             None,
             &turn,
             request.platform.as_str(),
-            None,
+            turn_route.as_ref(),
             surfaces,
         )
         .await?;
@@ -2403,22 +2409,7 @@ impl crate::router::TurnRunner for AgentTurnRunner {
 }
 
 fn merge_usage(current: TokenUsage, next: TokenUsage) -> TokenUsage {
-    TokenUsage {
-        input_tokens: current.input_tokens.saturating_add(next.input_tokens),
-        output_tokens: current.output_tokens.saturating_add(next.output_tokens),
-        cache_read_tokens: current
-            .cache_read_tokens
-            .saturating_add(next.cache_read_tokens),
-        cache_write_tokens: current
-            .cache_write_tokens
-            .saturating_add(next.cache_write_tokens),
-        reasoning_tokens: current
-            .reasoning_tokens
-            .saturating_add(next.reasoning_tokens),
-        cache_write_1h_tokens: current
-            .cache_write_1h_tokens
-            .saturating_add(next.cache_write_1h_tokens),
-    }
+    current.merge(next)
 }
 
 fn chat_usage_payload(usage: TokenUsage) -> Value {

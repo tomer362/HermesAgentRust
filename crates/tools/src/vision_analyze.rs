@@ -47,9 +47,11 @@ struct VisionPayload {
     video_url_part: bool,
 }
 
+#[derive(Clone)]
 pub struct VisionAnalyze {
     profile: PathBuf,
     command_runner: Arc<dyn CommandRunner>,
+    session_id: Option<String>,
 }
 
 impl VisionAnalyze {
@@ -57,6 +59,7 @@ impl VisionAnalyze {
         Self {
             profile: profile.to_owned(),
             command_runner: Arc::new(ProcessCommandRunner),
+            session_id: None,
         }
     }
 
@@ -64,7 +67,14 @@ impl VisionAnalyze {
         Self {
             profile: self.profile.clone(),
             command_runner: runner,
+            session_id: self.session_id.clone(),
         }
+    }
+
+    /// Bind the asking session so vision calls record auxiliary usage under `vision`.
+    pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
+        self.session_id = session_id;
+        self
     }
 
     pub fn available(profile: &Path) -> bool {
@@ -756,6 +766,7 @@ impl VisionAnalyze {
             }
             let parsed: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| "vision response was not valid JSON".to_owned())?;
+            self.record_usage(provider, base_url, model, &parsed).await;
             let text = match provider {
                 "anthropic" => extract_anthropic_content(&parsed),
                 "gemini" | "google" => extract_gemini_content(&parsed),
@@ -767,6 +778,168 @@ impl VisionAnalyze {
         }
         Ok(String::new())
     }
+
+    /// Best-effort auxiliary usage accounting for one vision/video call (`task='vision'`).
+    async fn record_usage(&self, provider: &str, base_url: &str, model: &str, response: &Value) {
+        let Some(session_id) = self
+            .session_id
+            .as_deref()
+            .and_then(|id| id.parse::<hermes_contracts::SessionId>().ok())
+        else {
+            return;
+        };
+        let Some(usage) = vision_response_usage(provider, response) else {
+            return;
+        };
+        let route = hermes_runtime::pricing::BillingRoute {
+            provider: provider.trim().to_ascii_lowercase(),
+            model: model.to_owned(),
+            base_url: base_url.to_owned(),
+        };
+        let record = hermes_runtime::pricing::usage_record(Some(&route), usage);
+        let _ = hermes_sqlite::record_auxiliary_usage(
+            self.profile.clone(),
+            session_id,
+            "vision".to_owned(),
+            record,
+        )
+        .await;
+    }
+}
+
+fn uint(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .or_else(|| number.as_f64().filter(|v| *v > 0.0).map(|v| v as u64))
+            .unwrap_or(0),
+        Some(Value::String(text)) => text.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn nested_uint(value: &Value, path: &[&str]) -> u64 {
+    let mut current = value;
+    for key in path {
+        let Some(next) = current.get(*key) else {
+            return 0;
+        };
+        current = next;
+    }
+    uint(Some(current))
+}
+
+fn vision_cost(value: &Value) -> Option<f64> {
+    let raw = value.get("usage").and_then(|usage| usage.get("cost"))?;
+    let cost = match raw {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (cost.is_finite() && cost >= 0.0).then_some(cost)
+}
+
+fn vision_response_usage(provider: &str, response: &Value) -> Option<hermes_contracts::TokenUsage> {
+    let provider = provider.trim().to_ascii_lowercase();
+    if matches!(provider.as_str(), "gemini" | "google") {
+        let usage = response.get("usageMetadata")?;
+        let cached = uint(usage.get("cachedContentTokenCount"));
+        let thoughts = uint(usage.get("thoughtsTokenCount"));
+        let prompt = uint(usage.get("promptTokenCount"));
+        let input = prompt.saturating_sub(cached);
+        let output = uint(usage.get("candidatesTokenCount")).saturating_add(thoughts);
+        if input == 0 && output == 0 && cached == 0 && thoughts == 0 {
+            return None;
+        }
+        return Some(hermes_contracts::TokenUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cached,
+            reasoning_tokens: thoughts,
+            ..hermes_contracts::TokenUsage::default()
+        });
+    }
+    let usage = response.get("usage")?;
+    if !usage.is_object() {
+        return None;
+    }
+    let anthropic = provider == "anthropic";
+    let (raw_input, output) = if anthropic {
+        (
+            uint(usage.get("input_tokens")),
+            uint(usage.get("output_tokens")),
+        )
+    } else {
+        (
+            uint(
+                usage
+                    .get("prompt_tokens")
+                    .or_else(|| usage.get("input_tokens")),
+            ),
+            uint(
+                usage
+                    .get("completion_tokens")
+                    .or_else(|| usage.get("output_tokens")),
+            ),
+        )
+    };
+    let cache_read = if anthropic {
+        uint(usage.get("cache_read_input_tokens"))
+    } else {
+        nested_uint(usage, &["prompt_tokens_details", "cached_tokens"])
+            .max(uint(usage.get("cache_read_input_tokens")))
+            .max(uint(usage.get("prompt_cache_hit_tokens")))
+            .max(uint(usage.get("cached_tokens")))
+    };
+    let cache_write = if anthropic {
+        uint(usage.get("cache_creation_input_tokens"))
+    } else {
+        nested_uint(usage, &["prompt_tokens_details", "cache_write_tokens"])
+            .max(nested_uint(
+                usage,
+                &["prompt_tokens_details", "cache_creation_input_tokens"],
+            ))
+            .max(uint(usage.get("cache_creation_input_tokens")))
+            .max(uint(usage.get("cache_write_tokens")))
+    };
+    let input = if anthropic {
+        raw_input
+    } else {
+        raw_input.saturating_sub(cache_read.saturating_add(cache_write))
+    };
+    let reasoning = nested_uint(usage, &["output_tokens_details", "reasoning_tokens"])
+        .max(nested_uint(
+            usage,
+            &["completion_tokens_details", "reasoning_tokens"],
+        ))
+        .max(nested_uint(
+            usage,
+            &["output_tokens_details", "thinking_tokens"],
+        ));
+    let cache_write_1h =
+        nested_uint(usage, &["cache_creation", "ephemeral_1h_input_tokens"]).min(cache_write);
+    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 && reasoning == 0 {
+        return None;
+    }
+    let fast_mode = usage
+        .get("speed")
+        .and_then(Value::as_str)
+        .is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast"));
+    Some(hermes_contracts::TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+        cache_write_1h_tokens: cache_write_1h,
+        service_tier: usage
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(hermes_contracts::ServiceTier::from_wire)
+            .unwrap_or_default(),
+        fast_mode,
+        actual_cost_usd: vision_cost(response),
+    })
 }
 
 /// Mirror upstream `normalize_gemini_base_url`: ensure the native base carries a version segment

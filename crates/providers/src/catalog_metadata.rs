@@ -368,7 +368,7 @@ pub fn provider_metadata_json(
     }))
 }
 
-/// Pricing map for a row: models.dev costs when present, else empty.
+/// Pricing map for a row: live catalog rows when supplied, else models.dev costs, else empty.
 pub fn pricing_map(
     registry: &Value,
     provider: &str,
@@ -376,6 +376,17 @@ pub fn pricing_map(
     config: Option<&Value>,
 ) -> Value {
     pricing::formatted_pricing_map(registry, provider, models, config)
+}
+
+/// [`pricing_map`] with live pricing rows layered over models.dev.
+pub fn pricing_map_with_live(
+    registry: &Value,
+    provider: &str,
+    models: &[String],
+    config: Option<&Value>,
+    live: Option<&BTreeMap<String, crate::pricing::PricingEntry>>,
+) -> Value {
+    pricing::formatted_pricing_map_with_live(registry, provider, models, config, live)
 }
 
 /// Shared `model_overrides` + models.dev capability lookup for `/api/model/info`.

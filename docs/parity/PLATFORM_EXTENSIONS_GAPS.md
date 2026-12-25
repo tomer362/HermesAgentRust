@@ -29,11 +29,11 @@ preserving existing text transport behavior.
 ## Remaining gaps
 
 - Discord: history backfill and missed-message recovery, forum posting, voice/Opus,
-  username-to-ID allowlist resolution, bot-loop guard/debounce continuations, gateway liveness
-  watchdog, Discord recovery SQLite ledger, and full approval requester-binding/retirement
-  lifecycle beyond the shared gateway approval registry binding
-  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`). Implemented since: allow-bots modes, opt-in
-  auto-threading/rename, slash-command registry sync and proxy controls.
+  username-to-ID allowlist resolution, debounce continuations, gateway liveness watchdog,
+  Discord recovery SQLite ledger, and full approval requester-binding/retirement lifecycle beyond
+  the shared gateway approval registry binding (`docs/parity/GATEWAY_APPROVAL_PARITY.md`).
+  Implemented since: allow-bots modes, opt-in auto-threading/rename, slash-command registry sync
+  and proxy controls; the shared router now applies the bot loop guard/chain rules.
 - Slack: model-picker and vault-code actions, thread history hydration/rehydration and
   thread-root media, multiple workspaces per adapter, app-token lock, and the stream-finalize
   word-boundary edge case. Implemented since: assistant lifecycle metadata, suggested prompts and

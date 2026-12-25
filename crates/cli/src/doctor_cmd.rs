@@ -424,12 +424,23 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
             if backend == "local" {
                 findings.ok("backend: local");
             } else {
-                match hermes_exec::check_requirements_configured(backend, &config) {
-                    Ok(()) => findings.ok(&format!("backend: {backend} (requirements satisfied)")),
-                    Err(error) => findings.fail(
+                let report = hermes_exec::check_requirement_report_configured(backend, &config);
+                if report.available {
+                    findings.ok(&format!("backend: {backend} (requirements satisfied)"));
+                } else {
+                    let reason = report.reason.clone().unwrap_or_default();
+                    findings.fail(
                         &format!("backend: {backend}"),
-                        &format!("terminal backend '{backend}' is not available: {error}"),
-                    ),
+                        &format!("terminal backend '{backend}' is not available: {reason}"),
+                    );
+                    if let Some(hint) = report.hint.as_deref()
+                        && !hint.trim().is_empty()
+                    {
+                        findings.info(&format!("hint: {hint}"));
+                    }
+                }
+                for line in report.detail_lines() {
+                    findings.info(&line);
                 }
             }
         }

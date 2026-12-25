@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use crate::cron_log;
 use crate::cron_script;
 
 pub const MAX_DIFF_CHARS: usize = 4000;
@@ -216,9 +217,19 @@ fn read_last_output(root: &Path, job_id: &str) -> String {
     let Ok(path) = safe_job_component(job_id).map(|()| snapshot_path(root, job_id)) else {
         return String::new();
     };
-    std::fs::read_to_string(path)
-        .map(|text| text.trim_start_matches('\u{feff}').to_owned())
-        .unwrap_or_default()
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text.trim_start_matches('\u{feff}').to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            cron_log::log(
+                root,
+                "WARNING",
+                "cron.monitor",
+                &format!("Monitor: failed to read last output for {job_id:?}: {error}"),
+            );
+            String::new()
+        }
+    }
 }
 
 fn write_last_output(root: &Path, job_id: &str, output: &str) -> Result<(), String> {
@@ -364,6 +375,12 @@ pub async fn check_monitor(
 ) -> MonitorOutcome {
     let (ok, output) = run_monitor_source(root, job, timeout, cancel).await;
     if !ok {
+        cron_log::log(
+            root,
+            "ERROR",
+            "cron.monitor",
+            &format!("Job '{job_id}': monitor source failed: {output}"),
+        );
         return MonitorOutcome {
             ok: false,
             changed: false,
@@ -381,6 +398,12 @@ pub async fn check_monitor(
         .and_then(Value::as_str)
         .map(str::to_owned);
     if last_hash.as_deref() == Some(new_hash.as_str()) {
+        cron_log::log(
+            root,
+            "INFO",
+            "cron.monitor",
+            &format!("Job '{job_id}': monitor output unchanged — suppressing agent run"),
+        );
         return MonitorOutcome {
             ok: true,
             changed: false,
@@ -413,6 +436,12 @@ pub async fn check_monitor(
         )
     };
     if let Err(error) = write_last_output(root, job_id, &output) {
+        cron_log::log(
+            root,
+            "WARNING",
+            "cron.monitor",
+            &format!("Monitor: failed to persist last output for {job_id:?}: {error}"),
+        );
         return MonitorOutcome {
             ok: false,
             changed: false,
@@ -489,6 +518,11 @@ mod tests {
         .await;
         assert!(unchanged.ok && !unchanged.changed, "{unchanged:?}");
         assert!(unchanged.new_state.is_none());
+        let log = std::fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+        assert!(
+            log.contains("INFO cron.monitor: Job 'mon': monitor output unchanged"),
+            "{log}"
+        );
 
         std::fs::write(root.join("scripts/mon.sh"), "echo stable; echo changed\n").unwrap();
         let changed = check_monitor(
@@ -552,7 +586,62 @@ mod tests {
         assert!(!outcome.ok && !outcome.changed);
         assert!(outcome.new_state.is_none());
         assert!(outcome.error.unwrap().contains("code 4"));
+        let log = std::fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+        assert!(
+            log.contains("ERROR cron.monitor: Job 'mon': monitor source failed"),
+            "{log}"
+        );
         let (ok, error) = fetch_monitor_url(root, "file:///etc/passwd").await;
         assert!(!ok && error.contains("http(s)"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn loopback_monitor_url_fetches_and_hashes_body_when_private_urls_allowed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("config.yaml"),
+            "security:\n  allow_private_urls: true\n",
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let body = "loopback monitor body";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        let job = json!({"id": "mon", "monitor_url": format!("http://{address}/")})
+            .as_object()
+            .unwrap()
+            .clone();
+        let outcome = check_monitor(
+            root,
+            "mon",
+            &job,
+            "2030-01-01T10:00:00Z",
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(
+            outcome.ok && outcome.changed && outcome.first_run,
+            "{outcome:?}"
+        );
+        assert!(
+            outcome
+                .context_block
+                .as_deref()
+                .unwrap()
+                .contains("loopback monitor body")
+        );
     }
 }

@@ -22,6 +22,7 @@ use hermes_sqlite::{CronOutcome, SqliteCronClaims};
 use serde_json::{Map, Value, json};
 
 use crate::cron_incidents_cmd;
+use crate::cron_log;
 use crate::cron_run::{Cancelled, adapter, build_model, execute_claimed, require_prompt_only};
 use crate::{Tools, cron_list, profiles};
 
@@ -548,6 +549,13 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
         }
     }
 
+    let job_name = object.get("name").and_then(Value::as_str).unwrap_or(id);
+    cron_log::log(
+        &ctx.root,
+        "INFO",
+        "cron.scheduler",
+        &format!("Running job '{job_name}' (ID: {id})"),
+    );
     let executed = execute_claimed(
         ctx.root.clone(),
         &ctx.claims,
@@ -561,11 +569,37 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
     let outcome = match executed {
         Ok(outcome) => outcome,
         Err(error) => {
+            cron_log::log(
+                &ctx.root,
+                "ERROR",
+                "cron.scheduler",
+                &format!("Job '{id}': dispatch failed: {error:#}"),
+            );
             out.push(format!("{id}: dispatch failed: {error:#}"));
             return Ok(out);
         }
     };
     let verdict = Verdict::of(&outcome);
+    match &verdict {
+        Verdict::Ok => cron_log::log(
+            &ctx.root,
+            "INFO",
+            "cron.scheduler",
+            &format!("Job '{job_name}' completed successfully"),
+        ),
+        Verdict::Failed(detail) => cron_log::log(
+            &ctx.root,
+            "ERROR",
+            "cron.scheduler",
+            &format!("Job '{id}': {detail}"),
+        ),
+        Verdict::Cancelled => cron_log::log(
+            &ctx.root,
+            "INFO",
+            "cron.scheduler",
+            &format!("Job '{id}': cancelled"),
+        ),
+    }
     record_run(ctx, id, &spec, &verdict, false)?;
     out.push(format!("{id}: ran {occurrence}: {}", verdict.label()));
     if let Ok(response) = outcome {
@@ -829,6 +863,13 @@ pub async fn run_manual(
             }
         }
     }
+    let job_name = object.get("name").and_then(Value::as_str).unwrap_or(&id);
+    cron_log::log(
+        &root,
+        "INFO",
+        "cron.scheduler",
+        &format!("Running job '{job_name}' (ID: {id})"),
+    );
     let executed = execute_claimed(
         root.clone(),
         &ctx.claims,
@@ -842,6 +883,12 @@ pub async fn run_manual(
     let outcome = match executed {
         Ok(outcome) => outcome,
         Err(error) => {
+            cron_log::log(
+                &root,
+                "ERROR",
+                "cron.scheduler",
+                &format!("Job '{id}': dispatch failed: {error:#}"),
+            );
             lines.push(format!("  Job could not be dispatched: {error:#}"));
             return Ok(ManualRun {
                 lines,
@@ -851,6 +898,26 @@ pub async fn run_manual(
         }
     };
     let verdict = Verdict::of(&outcome);
+    match &verdict {
+        Verdict::Ok => cron_log::log(
+            &root,
+            "INFO",
+            "cron.scheduler",
+            &format!("Job '{job_name}' completed successfully"),
+        ),
+        Verdict::Failed(detail) => cron_log::log(
+            &root,
+            "ERROR",
+            "cron.scheduler",
+            &format!("Job '{id}': {detail}"),
+        ),
+        Verdict::Cancelled => cron_log::log(
+            &root,
+            "INFO",
+            "cron.scheduler",
+            &format!("Job '{id}': cancelled"),
+        ),
+    }
     record_run(&ctx, &id, &spec, &verdict, extra)?;
     let next = cron_list::resolve_job(&root, &id)?.and_then(|job| {
         job.get("next_run_at")

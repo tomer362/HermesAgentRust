@@ -93,7 +93,52 @@ pub enum Message {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+/// Served service tier reported by a provider on a response. Only the tier the provider says it
+/// actually served is priced; a requested tier that was downgraded stays `Standard`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceTier {
+    #[default]
+    Standard,
+    Priority,
+    Ultrafast,
+    Flex,
+}
+
+impl ServiceTier {
+    /// Parse a provider wire word (`default`/`standard`/empty → `Standard`).
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "priority" | "fast" => Self::Priority,
+            "ultrafast" | "ultra" => Self::Ultrafast,
+            "flex" => Self::Flex,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Priority => "priority",
+            Self::Ultrafast => "ultrafast",
+            Self::Flex => "flex",
+        }
+    }
+
+    pub fn is_standard(self) -> bool {
+        self == Self::Standard
+    }
+}
+
+fn service_tier_is_standard(value: &ServiceTier) -> bool {
+    value.is_standard()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -105,6 +150,47 @@ pub struct TokenUsage {
     /// Part of `cache_write_tokens` the provider says was written at the 1-hour tier.
     #[serde(skip_serializing_if = "is_zero")]
     pub cache_write_1h_tokens: u64,
+    /// Service tier the provider reports it actually served (OpenAI `service_tier`).
+    #[serde(skip_serializing_if = "service_tier_is_standard")]
+    pub service_tier: ServiceTier,
+    /// Anthropic Messages fast mode (`usage.speed == "fast"`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub fast_mode: bool,
+    /// Provider-reported actual cost in USD (OpenRouter `usage.cost`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_cost_usd: Option<f64>,
+}
+
+impl TokenUsage {
+    /// Sum two usage buckets (continuation attempts in one model call). Per-response metadata is
+    /// folded: a non-standard served tier is kept, fast mode is sticky, actual costs add.
+    pub fn merge(self, other: Self) -> Self {
+        let actual_cost_usd = match (self.actual_cost_usd, other.actual_cost_usd) {
+            (Some(left), Some(right)) => Some(left + right),
+            (left, right) => left.or(right),
+        };
+        Self {
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+            cache_read_tokens: self
+                .cache_read_tokens
+                .saturating_add(other.cache_read_tokens),
+            cache_write_tokens: self
+                .cache_write_tokens
+                .saturating_add(other.cache_write_tokens),
+            reasoning_tokens: self.reasoning_tokens.saturating_add(other.reasoning_tokens),
+            cache_write_1h_tokens: self
+                .cache_write_1h_tokens
+                .saturating_add(other.cache_write_1h_tokens),
+            service_tier: if other.service_tier.is_standard() {
+                self.service_tier
+            } else {
+                other.service_tier
+            },
+            fast_mode: self.fast_mode || other.fast_mode,
+            actual_cost_usd,
+        }
+    }
 }
 
 fn is_zero(value: &u64) -> bool {
