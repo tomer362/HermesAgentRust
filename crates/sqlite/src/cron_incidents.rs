@@ -191,11 +191,33 @@ pub fn upsert_incident(
     failure_type: Option<&str>,
     output_file: Option<&str>,
 ) -> Result<(String, bool), AdapterError> {
+    upsert_incident_at(
+        cron_dir,
+        job_id,
+        error,
+        stored_error,
+        failure_type,
+        output_file,
+        &now(),
+    )
+}
+
+/// [`upsert_incident`] with an explicit timestamp so fake-clock scheduler tests share one clock
+/// across incident creation, the reminder cooldown and recovery.
+pub fn upsert_incident_at(
+    cron_dir: &Path,
+    job_id: &str,
+    error: &str,
+    stored_error: &str,
+    failure_type: Option<&str>,
+    output_file: Option<&str>,
+    timestamp: &str,
+) -> Result<(String, bool), AdapterError> {
     let sig = error_signature(job_id, error);
     let id = incident_id(job_id, &sig);
     let stored: String = stored_error.chars().take(MAX_ERROR_CHARS).collect();
     let failure_type = failure_type.unwrap_or_else(|| classify_failure_type(error));
-    let stamp = now();
+    let stamp = timestamp.to_owned();
     let mut connection = open(cron_dir)?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let existing: Option<String> = tx
@@ -229,10 +251,20 @@ pub fn upsert_incident(
 
 /// Upstream `set_incident_state`; returns whether anything changed.
 pub fn set_incident_state(cron_dir: &Path, id: &str, state: &str) -> Result<bool, AdapterError> {
+    set_incident_state_at(cron_dir, id, state, &now())
+}
+
+/// [`set_incident_state`] with an explicit timestamp (fake-clock deterministic callers).
+pub fn set_incident_state_at(
+    cron_dir: &Path,
+    id: &str,
+    state: &str,
+    timestamp: &str,
+) -> Result<bool, AdapterError> {
     if !INCIDENT_STATES.contains(&state) {
         return Ok(false);
     }
-    let stamp = now();
+    let stamp = timestamp.to_owned();
     let mut connection = open(cron_dir)?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let current: Option<String> = tx
@@ -281,11 +313,20 @@ pub fn close_incidents_for_recovered_job(
     cron_dir: &Path,
     job_id: &str,
 ) -> Result<usize, AdapterError> {
+    close_incidents_for_recovered_job_at(cron_dir, job_id, &now())
+}
+
+/// [`close_incidents_for_recovered_job`] with an explicit timestamp.
+pub fn close_incidents_for_recovered_job_at(
+    cron_dir: &Path,
+    job_id: &str,
+    timestamp: &str,
+) -> Result<usize, AdapterError> {
     let connection = open(cron_dir)?;
     Ok(connection.execute(
         "UPDATE cron_incidents SET state='resolved', closed_at=?1
          WHERE job_id=?2 AND state IN ('detected', 'alerted')",
-        params![now(), job_id],
+        params![timestamp, job_id],
     )?)
 }
 

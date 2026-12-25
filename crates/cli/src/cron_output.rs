@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::cron_log;
+
 pub const MAX_CONTEXT_CHARS: usize = 8000;
 const OUTPUT_RETENTION: usize = 50;
 const PROMPT_FRAME: &str = "**Prompt Characters:** ";
@@ -285,8 +287,19 @@ fn output_files_newest_first(dir: &Path) -> Vec<PathBuf> {
 fn latest_usable_archive(root: &Path, source_job_id: &str) -> Option<String> {
     let dir = output_dir(root, source_job_id)?;
     for file in output_files_newest_first(&dir) {
-        let Ok(document) = std::fs::read_to_string(&file) else {
-            continue;
+        let document = match std::fs::read_to_string(&file) {
+            Ok(document) => document,
+            Err(error) => {
+                cron_log::log(
+                    root,
+                    "WARNING",
+                    "cron.scheduler",
+                    &format!(
+                        "context_from: failed to read output for job {source_job_id:?}: {error}"
+                    ),
+                );
+                continue;
+            }
         };
         let document = document.trim_start_matches('\u{feff}');
         if document.trim().is_empty() || silent_audit_header(document) {
@@ -299,7 +312,7 @@ fn latest_usable_archive(root: &Path, source_job_id: &str) -> Option<String> {
     None
 }
 
-fn context_from_ids(job: &Map<String, Value>, job_id: &str) -> Vec<String> {
+fn context_from_ids(job: &Map<String, Value>, job_id: &str) -> (Vec<String>, Vec<String>) {
     let raw = job.get("context_from");
     let list: Vec<String> = match raw {
         Some(Value::String(value)) => vec![value.trim().to_owned()],
@@ -310,16 +323,21 @@ fn context_from_ids(job: &Map<String, Value>, job_id: &str) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     };
-    list.into_iter()
-        .map(|value| {
-            if value.eq_ignore_ascii_case("self") {
-                job_id.to_owned()
-            } else {
-                value
-            }
-        })
-        .filter(|value| safe_job_id(value))
-        .collect()
+    let mut valid = Vec::new();
+    let mut invalid = Vec::new();
+    for value in list {
+        let resolved = if value.eq_ignore_ascii_case("self") {
+            job_id.to_owned()
+        } else {
+            value
+        };
+        if safe_job_id(&resolved) {
+            valid.push(resolved);
+        } else {
+            invalid.push(resolved);
+        }
+    }
+    (valid, invalid)
 }
 
 /// Prepend the latest usable output of each `context_from` job (or `"self"` continuity).
@@ -331,7 +349,16 @@ pub fn inject_context_from(
 ) -> (String, bool) {
     let mut prompt = prompt;
     let mut injected = false;
-    for source_id in context_from_ids(job, job_id) {
+    let (source_ids, invalid) = context_from_ids(job, job_id);
+    for bad in invalid {
+        cron_log::log(
+            root,
+            "WARNING",
+            "cron.scheduler",
+            &format!("context_from: skipping invalid job_id {bad:?} for job_id={job_id:?}"),
+        );
+    }
+    for source_id in source_ids {
         let Some(answer) = latest_usable_archive(root, &source_id) else {
             continue;
         };
@@ -451,6 +478,11 @@ mod tests {
         assert!(prompt.contains("chars omitted"));
         assert!(!prompt.contains(&"x".repeat(9000)));
         assert!(!prompt.contains("etc/passwd"));
+        let log = std::fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+        assert!(
+            log.contains("WARNING cron.scheduler: context_from: skipping invalid job_id"),
+            "{log}"
+        );
     }
 
     #[test]

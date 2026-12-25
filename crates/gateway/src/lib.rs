@@ -46,5 +46,6 @@ pub mod sms;
 pub mod teams;
 pub mod telegram;
 pub mod unauthorized;
+pub mod warning_notifications;
 pub mod webhook;
 pub mod whatsapp_cloud;

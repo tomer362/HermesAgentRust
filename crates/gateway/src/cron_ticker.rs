@@ -9,12 +9,13 @@
 //! isolates tick failures/panics without killing the loop, and records liveness markers for
 //! `hermes cron status`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -225,6 +226,52 @@ impl DeliveryQueueWatch {
     }
 }
 
+fn log_agent(profile_root: &Path, level: &str, message: &str) {
+    let _ = crate::logging::append(
+        profile_root,
+        "agent.log",
+        level,
+        "cron.scheduler",
+        "",
+        message,
+    );
+}
+
+/// In-process ticker ownership: two callers spawning a ticker for the same profile must not both
+/// run the loop (the OS profile lock still serializes passes across processes). Released when the
+/// spawned task exits or its join handle is dropped/aborted.
+static ACTIVE_TICKERS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct TickerRegistration(PathBuf);
+
+impl TickerRegistration {
+    fn acquire(profile_root: &Path) -> Option<Self> {
+        let key = profile_root
+            .canonicalize()
+            .unwrap_or_else(|_| profile_root.to_path_buf());
+        let mut active = ACTIVE_TICKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Do not build the guard eagerly with `then_some`: its Drop would re-lock the mutex
+        // while `active` is still held (self-deadlock on the duplicate-spawn path).
+        if active.insert(key.clone()) {
+            Some(Self(key))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for TickerRegistration {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_TICKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.remove(&self.0);
+    }
+}
+
 async fn run_pass(
     profile_root: &Path,
     shutdown: &CancellationToken,
@@ -235,6 +282,11 @@ async fn run_pass(
         return false;
     }
     let Some(lock) = try_acquire_tick_lock(profile_root) else {
+        log_agent(
+            profile_root,
+            "INFO",
+            "Tick skipped — another instance holds the lock",
+        );
         record_ticker_heartbeat(profile_root, false);
         return false;
     };
@@ -257,6 +309,7 @@ async fn run_pass(
         Err(error) => {
             record_ticker_error(profile_root, &error);
             record_ticker_heartbeat(profile_root, false);
+            log_agent(profile_root, "ERROR", &format!("Cron tick failed: {error}"));
             false
         }
     };
@@ -273,7 +326,21 @@ pub fn spawn(
     shutdown: CancellationToken,
     tick: Arc<dyn CronTick>,
 ) -> JoinHandle<()> {
+    let Some(registration) = TickerRegistration::acquire(&profile_root) else {
+        log_agent(
+            &profile_root,
+            "INFO",
+            &format!(
+                "Cron ticker already running for profile {}; duplicate spawn skipped",
+                profile_root.display()
+            ),
+        );
+        return tokio::spawn(async move {
+            shutdown.cancelled().await;
+        });
+    };
     tokio::spawn(async move {
+        let _registration = registration;
         let interval_secs = interval.as_secs_f64().max(1.0);
         let mut deadline = now_epoch();
         let mut queue_watch = DeliveryQueueWatch::new(&profile_root);
@@ -415,8 +482,84 @@ mod tests {
         assert_eq!(ticker_last_error(&root).as_deref(), Some("boom"));
         assert!(ticker_heartbeat_age(&root, now_epoch()).is_some());
         assert_eq!(ticker_success_age(&root, now_epoch()), None);
+        let log = fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+        assert!(
+            log.contains("ERROR cron.scheduler: Cron tick failed: boom"),
+            "{log}"
+        );
         shutdown.cancel();
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_spawn_same_profile_is_skipped_until_the_first_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let first = Arc::new(FakeTick {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Ok(vec!["first".to_owned()])),
+        });
+        let second = Arc::new(FakeTick {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Ok(vec!["second".to_owned()])),
+        });
+        let shutdown_first = CancellationToken::new();
+        let first_handle = spawn(
+            root.clone(),
+            Duration::from_secs(3600),
+            shutdown_first.clone(),
+            first.clone(),
+        );
+        for _ in 0..1000 {
+            if first.calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(first.calls.load(Ordering::SeqCst), 1);
+
+        let shutdown_second = CancellationToken::new();
+        let second_handle = spawn(
+            root.clone(),
+            Duration::from_secs(3600),
+            shutdown_second.clone(),
+            second.clone(),
+        );
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            second.calls.load(Ordering::SeqCst),
+            0,
+            "duplicate spawn must not tick the same profile"
+        );
+        let log = fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+        assert!(
+            log.contains("duplicate spawn skipped"),
+            "dedup should be recorded in agent.log: {log}"
+        );
+        shutdown_second.cancel();
+        second_handle.await.unwrap();
+        shutdown_first.cancel();
+        first_handle.await.unwrap();
+
+        // Once the first loop exits, a new spawn owns the profile again.
+        let shutdown_third = CancellationToken::new();
+        let third_handle = spawn(
+            root.clone(),
+            Duration::from_secs(3600),
+            shutdown_third.clone(),
+            second.clone(),
+        );
+        for _ in 0..1000 {
+            if second.calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(second.calls.load(Ordering::SeqCst), 1);
+        shutdown_third.cancel();
+        third_handle.await.unwrap();
     }
 
     #[tokio::test]
