@@ -33,6 +33,7 @@ pub mod profile_remove;
 pub mod profile_transfer;
 pub mod profiles;
 pub mod providers;
+pub mod redaction;
 pub mod review;
 pub mod schema;
 mod schema_sections;

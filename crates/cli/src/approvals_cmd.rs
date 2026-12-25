@@ -95,6 +95,12 @@ pub fn test(root: &Path, command: &str, env_type: &str, json_output: bool) -> Re
     let source = read_config(root)?;
     let policy = ApprovalPolicy::parse(&source).context("parse approval policy")?;
     let rules = parse_command_allowlist(&source).context("parse command allowlist")?;
+    let stored_rules: Vec<String> = hermes_sqlite::read_permanent_approvals(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(tool, _)| tool == "command_allowlist" || tool == "terminal")
+        .map(|(_, rule)| rule)
+        .collect();
     let variants = guard::detection_variants(command);
     // (verdict label, rule, detail)
     let deny = user_deny_rule(&source, command, &variants);
@@ -156,6 +162,12 @@ pub fn test(root: &Path, command: &str, env_type: &str, json_output: bool) -> Re
             "allow",
             None,
             "matches command_allowlist in config.yaml (permanently approved)".to_owned(),
+        )
+    } else if !unread && allowlist::allowlist_entry(command, &stored_rules).is_some() {
+        (
+            "allow",
+            None,
+            "matches command_allowlist or a saved approval grant in the profile approval store (permanently approved)".to_owned(),
         )
     } else {
         let flagged = guard::dangerous(command);

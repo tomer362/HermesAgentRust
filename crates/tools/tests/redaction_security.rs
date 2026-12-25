@@ -5,9 +5,9 @@ use std::sync::Arc;
 use hermes_tools::read_file as read_file_tool;
 use hermes_tools::redact::{
     REDACTION_UNAVAILABLE, RedactOptions, is_env_dump_command, is_secret_file_path,
-    redact_derived_text, redact_file_text, redact_for_egress, redact_log_urls,
-    redact_sensitive_text, redact_sensitive_text_full, redact_sensitive_text_options,
-    redact_terminal_output,
+    redact_debug_support_text, redact_derived_text, redact_file_text, redact_for_egress,
+    redact_log_urls, redact_sensitive_text, redact_sensitive_text_full,
+    redact_sensitive_text_options, redact_terminal_output,
 };
 use hermes_tools::workspace::Workspace;
 use serde_json::{Value, json};
@@ -1086,4 +1086,163 @@ fn terminal_output_uses_command_aware_secret_file_modes() {
     let red = redact_terminal_output(diagnostic, Some("uv run pytest"), true);
     assert!(!red.contains("opaque-brave-value"), "{red}");
     assert!(red.contains("'BRAVE_API_KEY': '***'"), "{red}");
+}
+
+#[test]
+fn sendgrid_keys_mask_both_segments_and_keep_code_aliases() {
+    let key_id = "q7Zr4Lm9Xc2Vb5Nw8Kd3Hf";
+    let secret = "Ab3dE5gH7jK9mN1pQ3sT5vX7zB9dF1hJ3kL5nP7rT9v";
+    for template in ["key: {}", "curl -H 'Authorization: x {}' api", "{}"] {
+        let text = template.replace("{}", &format!("SG.{key_id}.{secret}"));
+        for out in [
+            redact(&text),
+            redact_sensitive_text_options(&text, true, false, true, true, false),
+        ] {
+            assert!(!out.contains(key_id), "{out}");
+            assert!(!out.contains(secret), "{out}");
+        }
+    }
+    for out in [
+        redact(&format!("key: SG.{key_id}")),
+        redact_sensitive_text_options(&format!("key: SG.{key_id}"), true, false, true, true, false),
+    ] {
+        assert!(!out.contains(key_id), "{out}");
+    }
+    assert_eq!(redact("SG.short"), "SG.short");
+    for line in [
+        "        rebound = SG.rebound_binding_fields(",
+        "value = SG.rebound_binding_fields",
+        "x = SG.selector_unchanged(a)",
+        "value = SG.REBOUND_BINDING_FIELDS",
+        "SG.reboundBindingFieldsXX(a)",
+    ] {
+        assert_eq!(redact(line), line, "{line}");
+    }
+    for key_id in ["rebound_binding_fields", "q7Zr4Lm9Xc2Vb5Nw8Kd3Hf"] {
+        for secret in [
+            "Ab3dE5gH7jK9mN1pQ3sT5vX7zB9dF1hJ3kL5nP7rT9v",
+            "Ab3dE5gH7jK9mN1pQ3sT5vX7zB9dF1hJ3kL5nP7",
+        ] {
+            let text = format!("key: SG.{key_id}.{secret}");
+            assert!(
+                !redact(&text).contains(&secret[secret.len() - 12..]),
+                "{}",
+                redact(&text)
+            );
+            let file = redact_sensitive_text_options(&text, true, false, true, true, false);
+            assert!(!file.contains(&secret[secret.len() - 12..]), "{file}");
+        }
+    }
+}
+
+#[test]
+fn cli_flag_contexts_match_upstream_source_and_prose_guards() {
+    for text in [
+        "X}-token context.\", +",
+        "print(\"a)-token bcd\")",
+        "{\"msg\": \"done)-token abc\"}",
+        r"const re = /^x within the (\\d+)-token context/u;",
+        "template `${n}-token budget`",
+        "arg(\"--token\", \"Service-account token to store in .env\")",
+        "(\"python\", [\"--token\", \"-c\", \"print(1)\"])",
+        "@click.option(\"--token\", \"token\")",
+        "SENSITIVE_FLAGS = [\"--password\", \"passwd\", \"--token\", \"secret\"]",
+        "_FLAG_FOR = {\"api\": \"--api-key\", \"base_url\": \"--base-url\", \"reasoning\": \"--reasoning\"}",
+    ] {
+        assert_eq!(redact(text), text, "{text}");
+        assert_eq!(
+            redact_sensitive_text_options(text, true, false, true, false, false),
+            text
+        );
+        assert_eq!(redact_terminal_output(text, Some("cat src.ts"), true), text);
+        assert_eq!(redact_for_egress(text, false, false), text);
+    }
+    for (text, secret) in [
+        ("--token abc123", "abc123"),
+        ("docker run --token abc123", "abc123"),
+        ("tool --password \"S3cretPassw0rd!x\"", "S3cretPassw0rd!x"),
+        ("\" -token abc123\"", "abc123"),
+        ("EXTRA_ARGS=--password=hunter2Secret9", "hunter2Secret9"),
+        ("args=(--password hunter2Secret9)", "hunter2Secret9"),
+        ("2|--password hunter2Secret9", "hunter2Secret9"),
+        ("run.sh:3:--password hunter2Secret9", "hunter2Secret9"),
+        ("tool \\--password hunter2Secret9", "hunter2Secret9"),
+        ("tool\n--api-key abc123def456", "abc123def456"),
+        (
+            "gcloud x --args=a,--password hunter2Secret9",
+            "hunter2Secret9",
+        ),
+        ("run(a)--token=hunter2Secret9", "hunter2Secret9"),
+        ("args=a,-token hunter2Secret9", "hunter2Secret9"),
+        ("x;-password=hunter2Secret9", "hunter2Secret9"),
+        ("./bin/-token hunter2Secret9", "hunter2Secret9"),
+        (
+            "subprocess.run(['cmd','-token','hunter2Secret9'])",
+            "hunter2Secret9",
+        ),
+        ("[\"--password\", \"hunter2Secret9\"]", "hunter2Secret9"),
+        (
+            "[\"docker\", \"login\", \"-u\", \"me\", \"-p\", \"hunter2Secret9\"]",
+            "hunter2Secret9",
+        ),
+    ] {
+        for out in [
+            redact(text),
+            redact_sensitive_text_options(text, true, false, true, false, false),
+            redact_terminal_output(text, Some("ps aux"), true),
+            redact_for_egress(text, false, false),
+        ] {
+            assert!(!out.contains(secret), "{text} -> {out}");
+            assert!(
+                out.contains("-token")
+                    || out.contains("-password")
+                    || out.contains("--api-key")
+                    || out.contains("\"-p\""),
+                "{text} -> {out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn debug_support_redaction_scrubs_emails_headers_urls_and_argv() {
+    let text = format!(
+        "user alice@example.com\n\
+         headers={{'Proxy-Authorization': 'Basic {}'}}\n\
+         Command ['provider', '--api-key', '{}']\n\
+         Bearer {}\n\
+         https://a.invalid/?next=%2Fx%3Ffoo%26token%3D{}\n\
+         --header X-API-Key {}\n\
+         systemd user@1000.service stays\n",
+        "headerCanary0123456789",
+        "argvCanary0123456789",
+        "bearerCanary0123456789",
+        "urlCanary0123456789",
+        "headerCanary0123456789",
+    );
+    let out = redact_debug_support_text(&text, None);
+    for secret in [
+        "alice@example.com",
+        "headerCanary0123456789",
+        "argvCanary0123456789",
+        "bearerCanary0123456789",
+        "urlCanary0123456789",
+    ] {
+        assert!(!out.contains(secret), "{out}");
+    }
+    assert!(out.contains("[REDACTED_EMAIL]"), "{out}");
+    assert!(out.contains("user@1000.service"), "{out}");
+    assert_eq!(
+        redact_debug_support_text(&format!("{}", "x".repeat(50)), Some(10)),
+        "x".repeat(10)
+    );
+    // Idempotent and fixed-point on already-masked prose/auth challenges.
+    assert_eq!(
+        redact_debug_support_text("--header X-API-Key Basic [REDACTED]", None),
+        "--header X-API-Key Basic [REDACTED]"
+    );
+    assert_eq!(
+        redact_debug_support_text("Bearer realm=\"api\"", None),
+        "Bearer realm=\"api\""
+    );
 }

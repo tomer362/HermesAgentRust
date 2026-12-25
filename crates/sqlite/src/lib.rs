@@ -36,7 +36,7 @@ mod tool_pin;
 mod usage_analytics;
 mod webhook_ledger;
 
-pub use approval::SqliteApprovalGrants;
+pub use approval::{SqliteApprovalGrants, read_permanent_approvals};
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
 pub use cron_executions::{
     CronExecution, CronExecutions, HANDOFF_ADOPTION_GRACE_SECONDS,

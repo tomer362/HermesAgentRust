@@ -821,3 +821,23 @@ fn doctor_reports_advisories_and_oauth_logins() {
     );
     assert!(text.contains("⚠ xAI OAuth (not logged in)"), "{text}");
 }
+
+#[test]
+fn doctor_reports_startup_security_posture_warnings_as_advisories() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(
+        &state,
+        "model:\n  default: safe-model\nplatforms:\n  api_server:\n    enabled: true\n    extra:\n      host: 0.0.0.0\n",
+    );
+    let output = cli(&state, &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("Security Posture"), "{text}");
+    assert!(text.contains("NO API_SERVER_KEY"), "{text}");
+    assert!(text.contains("All checks passed!"), "{text}");
+}

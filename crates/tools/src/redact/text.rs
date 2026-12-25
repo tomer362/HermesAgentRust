@@ -47,10 +47,32 @@ static ENV_LOWER: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 const FLAG_NAMES: &str = r"(?:password|passwd|passphrase|pass|token|api[-_]?key|apikey|client[-_]?secret|access[-_]?key|account[-_]?key|auth[-_]?token|session[-_]?token|secret|bearer|credential)s?";
+/// Upstream `_CLI_SECRET_FLAG_RE` prefix guard: a single dash right after a closer is code
+/// (`(\\d+)-token`), while `--` stays a flag after `)`/`]`/`}` (`run(a)--token=x`).
 static CLI_FLAG: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r#"(?i)(^|[^\w\-)}}\]])((?:--|-){FLAG_NAMES})(\s*=|\s+)("(?:\\.|[^"\\]){{1,512}}"|'[^']{{1,512}}'|\S+)"#
+        r#"(?i)(^|[^\w\-])((?:--|-){FLAG_NAMES})(\s*=|\s+)("(?:\\.|[^"\\]){{1,512}}"|'[^']{{1,512}}'|\S+)"#
     ))
+});
+static QUOTED_ARGV_DOUBLE: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)"(?P<flag>--?{FLAG_NAMES})"\s*,\s*"(?P<value>[^"\s\\-][^"\s\\]{{0,511}})""#
+    ))
+});
+static QUOTED_ARGV_SINGLE: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)'(?P<flag>--?{FLAG_NAMES})'\s*,\s*'(?P<value>[^'\s\\-][^'\s\\]{{0,511}})'"#
+    ))
+});
+static DOCKER_ARGV_DOUBLE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"(?i)"(?:docker|podman|nerdctl)"\s*,\s*"login"[^\n\])]*?"-p"\s*,\s*"(?P<value>[^"\s\\-][^"\s\\]{0,511})""#,
+    )
+});
+static DOCKER_ARGV_SINGLE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"(?i)'(?:docker|podman|nerdctl)'\s*,\s*'login'[^\n\])]*?'-p'\s*,\s*'(?P<value>[^'\s\\-][^'\s\\]{0,511})'"#,
+    )
 });
 static DOCKER_LOGIN_P: LazyLock<Regex> = LazyLock::new(|| {
     re(
@@ -2513,7 +2535,7 @@ fn find_spaced_key(trimmed: &str) -> Option<(String, String, bool)> {
 
 // ---- strict URL credentials and form bodies ----
 
-const SENSITIVE_QUERY_PARAMS: &[&str] = &[
+pub(crate) const SENSITIVE_QUERY_PARAMS: &[&str] = &[
     "access_token",
     "refresh_token",
     "id_token",
@@ -2542,7 +2564,7 @@ static FORM_BODY: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*(?:&[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*)+$")
 });
 
-fn percent_decode_once(value: &str) -> String {
+pub(crate) fn percent_decode_once(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
@@ -2624,7 +2646,7 @@ fn redact_form_body(text: &str) -> String {
 }
 
 /// Full redaction option surface (upstream `redact_sensitive_text` keyword arguments).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct RedactOptions {
     pub force: bool,
     pub code_file: bool,
@@ -2632,12 +2654,29 @@ pub struct RedactOptions {
     pub secret_file: bool,
     pub redact_url_credentials: bool,
     pub keep_phone_numbers: bool,
+    /// Profile redaction preference (`security.redact_secrets` / `HERMES_REDACT_SECRETS`).
+    /// `force` bypasses this gate; registered vault/secret-source values are always scrubbed.
+    pub redact_enabled: bool,
+}
+
+impl Default for RedactOptions {
+    fn default() -> Self {
+        Self {
+            force: false,
+            code_file: false,
+            file_read: false,
+            secret_file: false,
+            redact_url_credentials: false,
+            keep_phone_numbers: false,
+            redact_enabled: true,
+        }
+    }
 }
 
 /// Redact credential-shaped text. `force` mirrors upstream's `force=True` (the safety-boundary
 /// mode): it additionally masks scheme-less `//user:password@host` network paths.
 pub fn redact_sensitive_text(text: &str, force: bool) -> String {
-    redact_impl(text, force, false, false, false, false, false)
+    redact_impl(text, force, false, false, false, false, false, true)
 }
 
 /// Redact with upstream's full option surface: `code_file` preserves source fixtures,
@@ -2660,10 +2699,12 @@ pub fn redact_sensitive_text_options(
         secret_file,
         strict_url_credentials,
         false,
+        true,
     )
 }
 
-/// Redact with every upstream option, including the phone-number opt-out.
+/// Redact with every upstream option, including the phone-number opt-out and the profile
+/// `security.redact_secrets` preference gate (`force` still bypasses the gate).
 pub fn redact_sensitive_text_full(text: &str, options: RedactOptions) -> String {
     redact_impl(
         text,
@@ -2673,6 +2714,7 @@ pub fn redact_sensitive_text_full(text: &str, options: RedactOptions) -> String 
         options.secret_file,
         options.redact_url_credentials,
         options.keep_phone_numbers,
+        options.redact_enabled,
     )
 }
 
@@ -2680,7 +2722,7 @@ pub fn redact_sensitive_text_full(text: &str, options: RedactOptions) -> String 
 /// credentials become a non-reusable sentinel and source/config assignments are
 /// left alone unless the source is classified as secret-bearing.
 pub fn redact_file_text(text: &str, secret_file: bool) -> String {
-    redact_impl(text, false, false, true, secret_file, false, false)
+    redact_impl(text, false, false, true, secret_file, false, false, true)
 }
 
 pub(crate) fn redact_strict_urls(text: &str) -> String {
@@ -2694,7 +2736,7 @@ static ENV_DUMP_LINE: LazyLock<Regex> =
 /// lines shaped like an env dump so opaque prefix-less credentials are masked while printed
 /// source assignments keep their code-file behaviour (upstream `redact_code_output`).
 pub fn redact_code_output(output: &str) -> String {
-    let redacted = redact_impl(output, false, true, false, false, false, false);
+    let redacted = redact_impl(output, false, true, false, false, false, false, true);
     if redacted.is_empty() || !redacted.contains('=') {
         return redacted;
     }
@@ -2819,6 +2861,16 @@ fn redact_cli_flags(text: &str, masker: &Masker) -> String {
         let trimmed = raw_value.trim_matches(['"', '\'']);
         let flagged = &c[2];
         let separator = &c[3];
+        let prefix = &c[1];
+        // A single dash directly after a closer is source code (`(n)-token`), not a CLI flag.
+        if !flagged.starts_with("--")
+            && prefix
+                .chars()
+                .next_back()
+                .is_some_and(|ch| matches!(ch, ')' | ']' | '}'))
+        {
+            return c[0].to_owned();
+        }
         let has_equals = separator.contains('=');
         let quoted = raw_value.starts_with(['"', '\'']);
         if trimmed.is_empty()
@@ -2872,6 +2924,71 @@ fn redact_cli_flags(text: &str, masker: &Masker) -> String {
             }
         })
         .into_owned();
+    // Quoted argument-list items: `['cmd', '-token', 'x']` and
+    // `["docker", "login", "-u", "me", "-p", "x"]` have no whitespace separator for the flag
+    // matches above. Preserve the list syntax and mask only the value word.
+    let mask_quoted = |c: &Captures<'_>| -> String {
+        let Some(whole) = c.get(0) else {
+            return String::new();
+        };
+        let Some(value_match) = c.name("value") else {
+            return whole.as_str().to_owned();
+        };
+        let value = value_match.as_str();
+        let flag = c.name("flag").map_or("", |matched| matched.as_str());
+        if value.is_empty()
+            || value.chars().all(|ch| ch.is_ascii_digit())
+            || value.starts_with(['$', '<', '{', '%'])
+            || is_marker(value)
+            || is_flag_placeholder(value, false, false)
+            || is_flag_path_reference(flag, value)
+        {
+            return whole.as_str().to_owned();
+        }
+        // A dict key (`{"api_key": "--api-key", ...}`) value mentioning a flag is not a value.
+        if source[whole.end()..].trim_start().starts_with(':') {
+            return whole.as_str().to_owned();
+        }
+        let start = value_match.start() - whole.start();
+        let end = value_match.end() - whole.start();
+        let whole_text = whole.as_str();
+        format!(
+            "{}{}{}",
+            &whole_text[..start],
+            masker(value),
+            &whole_text[end..]
+        )
+    };
+    for regex in [&*QUOTED_ARGV_DOUBLE, &*QUOTED_ARGV_SINGLE] {
+        text = regex
+            .replace_all(&text, |c: &Captures<'_>| mask_quoted(c))
+            .into_owned();
+    }
+    for regex in [&*DOCKER_ARGV_DOUBLE, &*DOCKER_ARGV_SINGLE] {
+        text = regex
+            .replace_all(&text, |c: &Captures<'_>| {
+                let Some(whole) = c.get(0) else {
+                    return String::new();
+                };
+                let Some(value_match) = c.name("value") else {
+                    return whole.as_str().to_owned();
+                };
+                let value = value_match.as_str();
+                if value.is_empty() || is_marker(value) {
+                    return whole.as_str().to_owned();
+                }
+                let start = value_match.start() - whole.start();
+                let end = value_match.end() - whole.start();
+                let whole_text = whole.as_str();
+                format!(
+                    "{}{}{}",
+                    &whole_text[..start],
+                    masker(value),
+                    &whole_text[end..]
+                )
+            })
+            .into_owned();
+    }
     text
 }
 
@@ -2883,6 +3000,7 @@ fn redact_impl(
     secret_file: bool,
     strict_url_credentials: bool,
     keep_phone_numbers: bool,
+    redact_enabled: bool,
 ) -> String {
     if text.is_empty() {
         return String::new();
@@ -2890,12 +3008,20 @@ fn redact_impl(
     // Vault/secret-source exact values are a hard model-egress boundary; scrub them first so
     // shape passes cannot partially transform a registered opaque value before the exact match.
     let text = hermes_config::vault::redact_registered_values_for_active(text);
+    if !force && !redact_enabled {
+        return text;
+    }
     let code_file = (code_file || file_read) && !secret_file;
     let file_mask = file_mask();
     let reusable: Masker = Box::new(reusable_mask);
     let masker: &Masker = if file_read { &file_mask } else { &reusable };
     let mut text = redact_private_keys(&text);
     text = provider_tokens::mask(&text).into_owned();
+    if super::plugin_patterns::has_patterns()
+        && let Some(redacted) = super::plugin_patterns::mask(&text, file_read)
+    {
+        text = redacted;
+    }
     if text.contains('.') {
         text = redact_zhipu(&text, masker);
         text = redact_discord(&text, masker);

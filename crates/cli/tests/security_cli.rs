@@ -222,3 +222,49 @@ fn audit_reports_network_failure_as_exit_two() {
         stderr(&failed)
     );
 }
+
+#[test]
+fn security_audit_surfaces_startup_posture_warnings_in_json_and_text() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = state.join("profiles/coder");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "platforms:\n  api_server:\n    enabled: true\n    extra:\n      host: 0.0.0.0\n",
+    )
+    .unwrap();
+    let env = [("API_SERVER_KEY", String::new())];
+    let json = cli(
+        &state,
+        &[
+            "security",
+            "audit",
+            "--json",
+            "--skip-plugins",
+            "--skip-mcp",
+        ],
+        &env,
+    );
+    assert!(json.status.success(), "{}", stderr(&json));
+    let payload: serde_json::Value = serde_json::from_str(stdout(&json).trim()).unwrap();
+    assert_eq!(payload["total_components_scanned"], 0);
+    assert_eq!(payload["finding_count"], 0);
+    let warnings = payload["posture_warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .is_some_and(|text| text.contains("NO API_SERVER_KEY"))),
+        "{payload}"
+    );
+    let human = cli(
+        &state,
+        &["security", "audit", "--skip-plugins", "--skip-mcp"],
+        &env,
+    );
+    assert!(human.status.success(), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(text.contains("No components discovered"), "{text}");
+    assert!(text.contains("Security posture warnings:"), "{text}");
+    assert!(text.contains("NO API_SERVER_KEY"), "{text}");
+}
