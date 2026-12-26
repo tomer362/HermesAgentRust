@@ -457,6 +457,36 @@ class RemotePluginContext:
             {"plugin": self._state.plugin_key, "key": key.strip(), "default": _json_safe(default)},
         )
 
+    def register_redaction_patterns(self, patterns: Any) -> int:
+        """Additively register credential-token regexes with the host redactor."""
+        if not isinstance(patterns, (list, tuple)):
+            return 0
+        clean = [str(pattern) for pattern in patterns if isinstance(pattern, str) and pattern.strip()]
+        if not clean:
+            return 0
+        try:
+            result = self._host_call(
+                "register_redaction_patterns",
+                {"plugin": self._state.plugin_key, "patterns": clean},
+            )
+            return int(result) if isinstance(result, int) and not isinstance(result, bool) else 0
+        except Exception:
+            return 0
+
+    def redact_text(self, text: Any, *, force: bool = False) -> str:
+        """Scrub text through the host redactor (plugin pattern-registered secrets included)."""
+        value = "" if text is None else str(text)
+        if not value:
+            return value
+        try:
+            result = self._host_call(
+                "redact_text",
+                {"plugin": self._state.plugin_key, "text": value, "force": bool(force)},
+            )
+            return result if isinstance(result, str) else value
+        except Exception:
+            return value
+
     def has_plugin(self, plugin_id: str) -> bool:
         return self._runtime.has_plugin(plugin_id)
 

@@ -106,7 +106,7 @@ pub struct ShareOptions {
 }
 
 fn redact_text(text: &str) -> String {
-    hermes_tools::redact::redact_log_urls(&hermes_tools::redact::redact_sensitive_text(text, true))
+    hermes_tools::redact::redact_debug_support_text(text, None)
 }
 
 fn tail_budget(name: &str, lines: usize) -> usize {

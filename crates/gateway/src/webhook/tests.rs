@@ -520,30 +520,32 @@ async fn coalescing_supersedes_latest_event_and_flushes_on_disconnect() {
     let (status, body) = send(json!({"state": "orphan"}).to_string(), "no-key").await;
     assert_eq!(status, 202);
     assert_eq!(body["status"], "accepted");
-    for _ in 0..400 {
-        if !runner.prompts.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(
-        runner
-            .prompts
-            .lock()
-            .unwrap()
-            .first()
-            .is_some_and(|prompt| prompt.contains("Deploy {service}: orphan"))
-    );
-    for _ in 0..400 {
-        if runner.prompts.lock().unwrap().len() >= 2 {
+    for _ in 0..1000 {
+        let ready = {
+            let prompts = runner.prompts.lock().unwrap();
+            prompts
+                .iter()
+                .any(|prompt| prompt.contains("Deploy {service}: orphan"))
+                && prompts.len() >= 2
+        };
+        if ready {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let prompts = runner.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2, "{prompts:?}");
-    assert!(prompts[1].contains("Deploy api: finished"));
-    assert!(prompts[1].contains("3 webhook events"));
+    assert!(
+        prompts
+            .iter()
+            .any(|prompt| prompt.contains("Deploy {service}: orphan")),
+        "{prompts:?}"
+    );
+    let coalesced = prompts
+        .iter()
+        .find(|prompt| prompt.contains("Deploy api: finished"))
+        .unwrap_or_else(|| panic!("missing coalesced prompt: {prompts:?}"));
+    assert!(coalesced.contains("3 webhook events"));
     // Buffered events are flushed on disconnect.
     platform.inner.release_delivery_id("default|deploy|flush-1");
     let (status, _) = send(

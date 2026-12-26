@@ -5,14 +5,20 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 mod control_split;
+mod debug;
 mod egress;
+mod plugin_patterns;
 mod provider_tokens;
 mod references;
 mod text;
 
+pub use debug::redact_debug_support_text;
 pub use egress::{
     REDACTION_UNAVAILABLE, command_reads_secret_file, is_env_dump_command, redact_derived_text,
     redact_for_egress, redact_log_urls, redact_terminal_output,
+};
+pub use plugin_patterns::{
+    register_redaction_patterns, reset_plugin_redaction_patterns, unregister_redaction_patterns,
 };
 pub use text::{
     RedactOptions, is_secret_field_name, redact_code_output, redact_file_text,

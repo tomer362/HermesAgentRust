@@ -367,3 +367,65 @@ fn the_pattern_key_is_printed_as_a_python_repr() {
         "{text}"
     );
 }
+
+#[test]
+fn permanent_sqlite_grants_are_consulted_without_config_allowlist() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state, "model:\n  default: test\n");
+    // A clean profile without a sessions store starts read-only and does not create one.
+    let before = cli(&state, &["approvals", "test", "sudo", "-s"]);
+    assert_eq!(before.status.code(), Some(2), "{}", stdout(&before));
+    assert!(!profile.join("sessions.sqlite3").exists());
+
+    // Import the upstream allowlist into the profile approval store.
+    let source = temporary.path().join("upstream-config.yaml");
+    std::fs::write(&source, "command_allowlist:\n  - sudo -s\n").unwrap();
+    let imported = cli(
+        &state,
+        &[
+            "approvals",
+            "import-allowlist",
+            "--source",
+            source.to_str().unwrap(),
+        ],
+    );
+    assert!(imported.status.success(), "{}", stdout(&imported));
+    let connection = rusqlite::Connection::open(profile.join("sessions.sqlite3")).unwrap();
+    connection
+        .execute(
+            "INSERT INTO permanent_approvals(tool, rule) VALUES('terminal', 'rm -rf ~/project/build')",
+            [],
+        )
+        .unwrap();
+    // Config carries no command_allowlist; the imported permanent row still allows the command.
+    std::fs::write(profile.join("config.yaml"), "model:\n  default: test\n").unwrap();
+    let allowed = cli(&state, &["approvals", "test", "sudo", "-s"]);
+    assert!(allowed.status.success(), "{}", stdout(&allowed));
+    let text = stdout(&allowed);
+    assert!(text.contains("verdict : allow"), "{text}");
+    assert!(text.contains("permanently approved"), "{text}");
+    assert!(text.contains("approval store"), "{text}");
+
+    // A `terminal` permanent grant saved by an `always` answer is consulted the same way.
+    let saved = cli(
+        &state,
+        &["approvals", "test", "rm", "-rf", "~/project/build"],
+    );
+    assert!(saved.status.success(), "{}", stdout(&saved));
+    assert!(
+        stdout(&saved).contains("approval store"),
+        "{}",
+        stdout(&saved)
+    );
+
+    // Hardline commands remain blocked even with a store grant.
+    connection
+        .execute(
+            "INSERT INTO permanent_approvals(tool, rule) VALUES('command_allowlist', 'rm -rf /')",
+            [],
+        )
+        .unwrap();
+    let hardline = cli(&state, &["approvals", "test", "--", "rm", "-rf", "/"]);
+    assert_eq!(hardline.status.code(), Some(3), "{}", stdout(&hardline));
+}

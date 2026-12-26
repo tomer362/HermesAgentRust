@@ -207,9 +207,17 @@ pub(crate) fn append(
     } else {
         format!(" [{session}]")
     };
-    let message = hermes_tools::redact::redact_log_urls(
-        &hermes_tools::redact::redact_sensitive_text(message, true),
-    );
+    let policy = hermes_config::redaction::RedactionPolicy::for_profile(root);
+    let message =
+        hermes_tools::redact::redact_log_urls(&hermes_tools::redact::redact_sensitive_text_full(
+            message,
+            hermes_tools::redact::RedactOptions {
+                force: false,
+                redact_enabled: policy.redact_secrets,
+                keep_phone_numbers: !policy.redact_phone_numbers,
+                ..hermes_tools::redact::RedactOptions::default()
+            },
+        ));
     let line = format!("{timestamp} {level}{tag} {component}: {message}\n");
     let (max_bytes, backups) = rotation_limits(root);
     let current = fs::metadata(&path)
@@ -705,6 +713,61 @@ mod tests {
         fs::write(&path, b"first\nbad \xff byte\nlast\n").unwrap();
         let lines = read_last_n_lines(&path, 2).unwrap();
         assert_eq!(lines, ["bad \u{fffd} byte\n", "last\n"]);
+    }
+
+    #[test]
+    fn per_profile_redaction_policy_gates_log_shapes_while_urls_stay_strict() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        fs::write(
+            root.join("config.yaml"),
+            "security:\n  redact_secrets: false\n",
+        )
+        .unwrap();
+        append(
+            root,
+            "INFO",
+            "agent",
+            "off",
+            "token sk-De2fDe2fDe2fDe2fDe2fDe2f here",
+        )
+        .unwrap();
+        let opted_out = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+        assert!(opted_out.contains("sk-De2f"), "{opted_out}");
+        assert!(opted_out.contains("token sk-De2f"), "{opted_out}");
+
+        // Profile `.env` overrides config, re-enabling shape redaction.
+        fs::write(root.join(".env"), "HERMES_REDACT_SECRETS=true\n").unwrap();
+        append(
+            root,
+            "INFO",
+            "agent",
+            "on",
+            "token sk-Ef3aEf3aEf3aEf3aEf3aEf3a here",
+        )
+        .unwrap();
+        let enabled = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+        assert!(!enabled.contains("sk-Ef3a"), "{enabled}");
+        // Log URLs remain strict even when shape passes are opted out.
+        let other = temporary.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            other.join("config.yaml"),
+            "security:\n  redact_secrets: false\n",
+        )
+        .unwrap();
+        append(
+            &other,
+            "INFO",
+            "agent",
+            "url",
+            "GET https://example.test/path?token=REL_RESUME_SECRET&view=public",
+        )
+        .unwrap();
+        let url_log = fs::read_to_string(other.join("logs/agent.log")).unwrap();
+        assert!(!url_log.contains("REL_RESUME_SECRET"), "{url_log}");
+        assert!(url_log.contains("token=***"), "{url_log}");
+        assert!(url_log.contains("view=public"), "{url_log}");
     }
 
     #[test]

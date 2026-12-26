@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use hermes_runtime::AdapterError;
@@ -7,6 +7,29 @@ use hermes_runtime::approval::PermanentApprovals;
 use rusqlite::Connection;
 
 use crate::connect;
+use crate::connect_existing;
+
+/// Read permanent grants from an existing profile store without creating the database or table.
+/// Used by read-only surfaces such as `hermes approvals test`; a missing store/table is empty.
+pub fn read_permanent_approvals(root: &Path) -> Result<Vec<(String, String)>, AdapterError> {
+    let db_path = root.join("sessions.sqlite3");
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let connection = connect_existing(&db_path)?;
+    let has_table: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'permanent_approvals')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_table == 0 {
+        return Ok(Vec::new());
+    }
+    let mut statement =
+        connection.prepare("SELECT tool, rule FROM permanent_approvals ORDER BY tool, rule")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
 
 pub struct SqliteApprovalGrants {
     db_path: PathBuf,

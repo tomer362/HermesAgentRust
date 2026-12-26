@@ -438,6 +438,7 @@ impl HostRequestHandler for HostRequestAdapter {
             ));
         };
         let host = PluginHost { inner };
+        let profile_root = host.profile.clone();
         match method {
             "dispatch_tool" => {
                 let plugin_key = params
@@ -468,6 +469,45 @@ impl HostRequestHandler for HostRequestAdapter {
                     .plugin_config_lookup(plugin_key, key)
                     .await
                     .unwrap_or(default))
+            }
+            "register_redaction_patterns" => {
+                let plugin_key = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or("plugin");
+                let patterns: Vec<String> = params
+                    .get("patterns")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let accepted = crate::redact::register_redaction_patterns(plugin_key, &patterns);
+                Ok(json!(accepted))
+            }
+            "redact_text" => {
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let force = params
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let policy = hermes_config::redaction::RedactionPolicy::for_profile(&profile_root);
+                Ok(Value::String(crate::redact::redact_sensitive_text_full(
+                    text,
+                    crate::redact::RedactOptions {
+                        force,
+                        redact_enabled: policy.redact_secrets,
+                        keep_phone_numbers: !policy.redact_phone_numbers,
+                        ..crate::redact::RedactOptions::default()
+                    },
+                )))
             }
             other => Err(WorkerError::Protocol(format!(
                 "unknown host request method {other:?}"
@@ -2182,9 +2222,13 @@ impl PluginHost {
 
     /// Shut down the worker process, if any. Safe to call more than once.
     pub async fn shutdown(&self) {
+        let loaded = self.loaded_plugins().await;
         shutdown_worker(&self.worker).await;
         let mut state = self.state.lock().await;
         state.loaded_generation = None;
+        for key in loaded {
+            crate::redact::unregister_redaction_patterns(&key);
+        }
     }
 
     /// Number of tool calls routed through this host (used by tests/diagnostics).
