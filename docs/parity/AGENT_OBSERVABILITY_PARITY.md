@@ -9,8 +9,9 @@ Upstream baseline: `NousResearch/Hermes Agent` at
 `terminal_backends/process_registry.py` notification/drain paths, plus their tests and the
 existing Rust `runtime`, `gateway`, `providers`, `exec`, `sqlite`, `cli` and `config` seams.
 
-This slice is a bounded extension; existing CLI/gateway behavior is preserved, no OTel SDK is
-bundled, and no `unsafe` code is used.
+This slice is a bounded extension; existing CLI/gateway behavior is preserved, no vendor OTel SDK is
+bundled, and no `unsafe` code is used. A built-in OTLP/HTTP JSON exporter now backs configured
+monitoring export.
 
 ## Implemented
 
@@ -42,9 +43,29 @@ Modules: `crates/runtime/src/monitoring/{mod,emitter,events,redaction,otlp,healt
   projection, opaque `sha256:<24>` cron job keys, cron error classification with auth-word
   boundaries, `project_execution_event`, `MonitoringRuntime` start/export-once/shutdown fail-open
   lifecycle (`disabled` / `otlp_unavailable` reasons), and an injectable exporter factory seam.
-- **CLI config-only monitoring status** (`crates/cli/src/monitoring_cmd.rs`) remains intact; the
-  status command still reports the OTel SDK as not installed because the port bundles the seam
-  rather than an SDK.
+- **CLI config-only monitoring status** (`crates/cli/src/monitoring_cmd.rs`) remains intact and
+  deepened: it reports OTLP traces/metrics/logs signal targets, env-backed header names (never
+  values), allowlisted resource attributes with a hashed `service.instance.id`, and built-in
+  exporter availability; the OTel SDK line still reports the vendor SDK as not installed.
+
+### Built-in OTLP/HTTP JSON exporter
+
+Module: `crates/runtime/src/monitoring/otlp_http.rs` (re-exported from `runtime::monitoring`),
+wired by `crates/gateway/src/monitoring.rs`.
+
+- `OtlpHttpClient` is the injected POST-JSON transport seam; `OtlpHttpExporter` implements
+  `OtlpExporter` for spans, metrics and diagnostic logs, posting OTLP/HTTP JSON
+  (`resourceSpans`/`resourceMetrics`/`resourceLogs`) to the configured endpoint with
+  `signal_endpoint` rewriting (`/v1/traces` → `/v1/metrics`/`/v1/logs`, other paths pass through).
+  Payloads carry only the allowlisted resource attributes and already redacted signal attributes;
+  `headers_env` is resolved at export time and never placed in the payload, logged or stored.
+  Non-2xx responses return an error and callers stay fail-open.
+- Gateway host wiring: `monitoring::start` builds the live exporter when
+  `monitoring.gateway_health_export.enabled` and `monitoring.export.otlp` configure an endpoint
+  (`start_with_exporter` still lets hosts/tests inject an exporter). `headers_env` resolves through
+  the profile env layers then process env. The HTTP adapter runs `reqwest::blocking` on a dedicated
+  OS thread so exports triggered from the async gateway runtime never block/drop a runtime, with a
+  5 s timeout.
 
 ### Gateway monitoring host wiring
 
@@ -158,22 +179,30 @@ new test relies on wall-clock sleeps for correctness.
 - `crates/sqlite/tests/prompt_cache_clock.rs`: clock event round-trip/reopen/clear and generation
   tracking compactions.
 - `crates/gateway/src/monitoring.rs`: disabled fail-open profile, enabled profile with injected
-  exporter, baseline snapshot without runtime status, status transition helper.
+  exporter, baseline snapshot without runtime status, status transition helper, and loopback
+  OTLP/HTTP test proving configured metrics + traces POST to `/v1/metrics` and `/v1/traces` with
+  profile-resolved headers and no secret/install-id leakage to the body.
+- `crates/runtime/src/monitoring/otlp_http.rs`: fake-client tests for per-signal URLs, resolved
+  headers at export time, OTLP JSON payload shapes/attributes, non-2xx error reporting, empty
+  batches not hitting the network, and disabled/endpointless config building no exporter.
 - `crates/gateway/src/background_review.rs`: skipped hook event, panicking hook isolation, failing
   review emits Scheduled/Started/Failed and releases the slot.
 
 ## Parity notes and documented gaps
 
-- **No bundled OTel SDK / network transport**: `monitoring.status` still reports the SDK as not
-  installed. Hosts/tests inject an `OtlpExporter`; a real OTLP/HTTP exporter and the vendor SDK are
-  out of scope. `MonitoringRuntime` exports an initial metrics snapshot; periodic metric/log
-  export loops (`PeriodicExportingMetricReader`, snapshot timer) are not ported. `memory_health`
-  gauges, warning/error log handler bridge, and full gateway diagnostic event emitters are not
-  wired into the gateway lifecycle beyond status transitions/snapshot.
-- **Monitoring config/wiring**: `headers_env` resolution is exposed for an exporter implementation
-  but no HTTP client uses it yet; install-id `ensure_install_id` persistence is not ported (an
-  empty id hashes as `unknown`); health snapshot metric field ordering/values follow upstream
-  where ported, but host memory-pressure/previous-exit gauges are absent.
+- **No vendor OTel SDK / transport gaps**: `monitoring.status` still reports the vendor SDK as not
+  installed; the built-in OTLP/HTTP JSON exporter covers configured gateway export, while the OTel
+  Python SDK wire details (protobuf, gzip, retry/backoff, trace id generation algorithm) are not
+  replicated. `MonitoringRuntime` exports an initial metrics snapshot only; periodic metric/log
+  export loops (`PeriodicExportingMetricReader`, snapshot timer, warning/error log handler bridge)
+  are not ported. `memory_health` gauges and full gateway diagnostic event emitters are not wired
+  into the gateway lifecycle beyond status transitions/snapshot.
+- **Monitoring config/wiring**: `headers_env` values resolve from the profile env layers and
+  process env at export time (profile env wins); install-id `ensure_install_id` persistence is not
+  ported (an empty id hashes as `unknown`); health snapshot metric field ordering/values follow
+  upstream where ported, but host memory-pressure/previous-exit gauges are absent. Because
+  `signal_endpoint` matches upstream's pass-through behavior, a bare collector base URL without a
+  `/v1/traces` or `/v1/metrics` suffix is posted unchanged for every signal.
 - **Completion notices**: model-not-found delegation notices, auto-resume notices, live transcript
   attribution registry, durable delegation delivery claim/ack ledger and host notification park
   backoff are not ported. The process registry and renderer/lifecycle are ready, and watch

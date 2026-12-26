@@ -25,7 +25,7 @@ hermes-runtime.workspace = true
 hermes-sqlite.workspace = true
 hermes-tools.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "ico"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "blocking"] }
 regex = "1"
 ring = "0.17"
 serde.workspace = true

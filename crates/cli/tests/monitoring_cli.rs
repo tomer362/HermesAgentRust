@@ -87,3 +87,39 @@ fn enabled_without_an_endpoint_is_called_out() {
         stdout(&output)
     );
 }
+
+#[test]
+fn status_reports_signal_targets_headers_resource_and_sanitized_instance_id() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(
+        &state,
+        "monitoring:\n  install_id: private-install-identifier\n  gateway_health_export:\n    enabled: true\n    resource_attributes:\n      service.name: hermes-gateway\n      deployment.environment.name: staging\n      user.email: user@example.com\n  export:\n    otlp:\n      enabled: true\n      endpoint: http://127.0.0.1:4318/v1/traces\n      headers_env:\n        DD-API-KEY: DD_KEY_ENV\n",
+    );
+    let output = cli(&state, &["monitoring", "status"]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    assert!(
+        text.contains("traces=http://127.0.0.1:4318/v1/traces metrics=http://127.0.0.1:4318/v1/metrics logs=http://127.0.0.1:4318/v1/logs"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Headers:        1 env-backed header(s) (DD-API-KEY=DD_KEY_ENV)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Resource:") && text.contains("service.instance.id=sha256:"),
+        "{text}"
+    );
+    assert!(
+        text.contains("deployment.environment.name=staging"),
+        "{text}"
+    );
+    assert!(!text.contains("private-install-identifier"), "{text}");
+    assert!(!text.contains("user.email"), "{text}");
+    assert!(
+        text.contains("OTLP exporter:  built-in OTLP/HTTP JSON available (configured"),
+        "{text}"
+    );
+    assert!(text.contains("OTel SDK:       not installed"), "{text}");
+}

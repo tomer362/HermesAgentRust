@@ -1,13 +1,12 @@
-//! `hermes gateway status|start|restart|stop` — the pid-file gateway lifecycle.
+//! `hermes gateway status|start|stop|restart|install|uninstall|setup` — the pid-file gateway
+//! lifecycle.
 //!
-//! Upstream manages installed services and multiplexer topology; the Rust port has neither, so
-//! these commands drive the foreground `gateway run` process: `status` reports the live
-//! fingerprinted pid-file record (then probes `API_SERVER_HOST:API_SERVER_PORT/health`), `start`
-//! spawns a detached `gateway run` and waits for its pid file, `stop` signals the recorded pid
-//! (refusing a reused one), and `restart` does both. Service install/uninstall/setup are not
-//! ported.
+//! Upstream manages installed services and multiplexer topology; the Rust port keeps the
+//! foreground `gateway run` lifecycle here (`status` reports the live fingerprinted pid-file
+//! record, then probes `API_SERVER_HOST:API_SERVER_PORT/health`; `start` spawns a detached
+//! `gateway run` and waits for its pid file; `stop` signals the recorded pid (refusing a reused
+//! one); `restart` does both). Service definition management lives in `crate::gateway_service`.
 
-use std::fs::File;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -64,7 +63,7 @@ pub async fn status(root: &Path, deep: bool, _full: bool) -> Result<()> {
     if deep {
         println!();
         println!("Recent logs:");
-        for name in ["gateway.log", "gateway.stdout.log"] {
+        for name in ["gateway.log", "gateway.error.log", "gateway.stdout.log"] {
             let path = root.join("logs").join(name);
             if let Ok(bytes) = std::fs::read(&path) {
                 let text = String::from_utf8_lossy(&bytes);
@@ -151,8 +150,16 @@ pub fn start(state_root: &Path, profile_root: &Path, profile_name: Option<&str>)
     }
     let log_dir = profile_root.join("logs");
     std::fs::create_dir_all(&log_dir)?;
-    let log_path = log_dir.join("gateway.stdout.log");
-    let log = File::create(&log_path)?;
+    let log_path = log_dir.join("gateway.log");
+    let error_path = log_dir.join("gateway.error.log");
+    let stdout_log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    let stderr_log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&error_path)?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("--state-dir")
@@ -160,8 +167,8 @@ pub fn start(state_root: &Path, profile_root: &Path, profile_name: Option<&str>)
         .arg("gateway")
         .arg("run")
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+        .stdout(stdout_log)
+        .stderr(stderr_log);
     if let Some(name) = profile_name {
         command.arg("--profile").arg(name);
     }
