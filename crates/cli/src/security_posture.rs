@@ -149,7 +149,9 @@ pub fn path_is_mounted_from(target: &Path, mounts: Option<&str>) -> bool {
             continue;
         }
         let mountpoint = PathBuf::from(parts[1]);
-        let covers = resolved == mountpoint || resolved.starts_with(&mountpoint);
+        let covers = (parts[1] == "/" && resolved.is_absolute())
+            || resolved == mountpoint
+            || resolved.starts_with(&mountpoint);
         if !covers {
             continue;
         }
