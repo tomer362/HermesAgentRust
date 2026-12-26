@@ -521,15 +521,16 @@ async fn coalescing_supersedes_latest_event_and_flushes_on_disconnect() {
     assert_eq!(status, 202);
     assert_eq!(body["status"], "accepted");
     for _ in 0..1000 {
-        let prompts = runner.prompts.lock().unwrap();
-        if prompts
-            .iter()
-            .any(|prompt| prompt.contains("Deploy {service}: orphan"))
-            && prompts.len() >= 2
-        {
+        let ready = {
+            let prompts = runner.prompts.lock().unwrap();
+            prompts
+                .iter()
+                .any(|prompt| prompt.contains("Deploy {service}: orphan"))
+                && prompts.len() >= 2
+        };
+        if ready {
             break;
         }
-        drop(prompts);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let prompts = runner.prompts.lock().unwrap().clone();
