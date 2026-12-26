@@ -1186,20 +1186,25 @@ async fn a_settled_keyed_run_replays_with_its_record_after_a_restart() {
         ._state
         .path()
         .join("profiles/coder/sessions.sqlite3");
-    for _ in 0..100 {
-        let connection = rusqlite::Connection::open(&database).unwrap();
-        let stored: String = connection
-            .query_row(
+    let mut persisted = false;
+    for _ in 0..600 {
+        if let Ok(connection) = rusqlite::Connection::open(&database)
+            && let Ok(stored) = connection.query_row(
                 "SELECT status_json FROM run_idempotency WHERE run_id = ?1",
                 [&run_id],
-                |row| row.get(0),
+                |row| row.get::<_, String>(0),
             )
-            .unwrap();
-        if stored.contains("\"completed\"") {
+            && stored.contains("\"completed\"")
+        {
+            persisted = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(
+        persisted,
+        "completed run status was not persisted before restart"
+    );
     let Gateway {
         workspace,
         _state,

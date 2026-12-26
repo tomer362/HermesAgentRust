@@ -6,6 +6,8 @@ mod approvals_suggest;
 mod auth_cmd;
 mod backup_archive;
 mod backup_cmd;
+mod backup_external;
+mod backup_restore;
 mod browser_cmd;
 mod bundles_cmd;
 mod checkpoints_cmd;
@@ -100,6 +102,7 @@ mod status_cmd;
 mod tools_cmd;
 mod tools_ui;
 mod trace_export;
+mod uninstall_cleanup;
 mod uninstall_cmd;
 mod update_cmd;
 mod usage_cmd;
@@ -4639,6 +4642,7 @@ async fn run() -> Result<()> {
             json,
         } => {
             let code = update_cmd::run(update_cmd::UpdateArgs {
+                state_root: cli.state_dir.clone().unwrap_or_default(),
                 check,
                 plan,
                 yes,

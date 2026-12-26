@@ -5,24 +5,63 @@ use std::process::{Command, Output, Stdio};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
+fn user_home(state: &Path) -> PathBuf {
+    let home = state
+        .parent()
+        .map(|parent| parent.join("user-home"))
+        .unwrap_or_else(|| state.join("user-home"));
+    let _ = std::fs::create_dir_all(&home);
+    home
+}
+
+fn cli_plain_home(state: &Path, home: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(state)
+        .args(arguments)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .output()
+        .unwrap()
+}
+
 fn cli(state: &Path, arguments: &[&str]) -> Output {
+    let home = user_home(state);
     Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
         .arg(state)
         .arg("--profile")
         .arg("coder")
         .args(arguments)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap()
+}
+
+fn cli_with_home(state: &Path, home: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--profile")
+        .arg("coder")
+        .args(arguments)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .output()
         .unwrap()
 }
 
 fn cli_with_stdin(state: &Path, arguments: &[&str], input: &str) -> Output {
+    let home = user_home(state);
     let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
         .arg(state)
         .arg("--profile")
         .arg("coder")
         .args(arguments)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -563,4 +602,401 @@ fn full_backup_prunes_only_default_named_zips() {
             .count(),
         2
     );
+}
+
+#[test]
+fn manifestless_prefixed_zip_restores_and_recreates_profile_wrappers() {
+    for (index, prefix) in [".hermes/", "hermes/"].iter().enumerate() {
+        let temporary = TempDir::new().unwrap();
+        let state = temporary.path().join(format!("state-{index}"));
+        let home = temporary.path().join(format!("home-{index}"));
+        std::fs::create_dir_all(&home).unwrap();
+        let archive = temporary.path().join(format!("upstream-{index}.zip"));
+        let config_name = format!("{prefix}config.yaml");
+        let env_name = format!("{prefix}.env");
+        let valid_name = format!("{prefix}profiles/valid/config.yaml");
+        let empty_name = format!("{prefix}profiles/empty/readme.txt");
+        let skill_name = format!("{prefix}skills/demo/SKILL.md");
+        let raw = stored_zip(&[
+            (config_name.as_str(), b"model:\n  default: upstream\n"),
+            (env_name.as_str(), b"KEY=value\n"),
+            (valid_name.as_str(), b"model:\n  default: valid\n"),
+            (empty_name.as_str(), b"nothing here\n"),
+            (skill_name.as_str(), b"# Demo\n"),
+        ]);
+        std::fs::write(&archive, raw).unwrap();
+
+        let restored = cli_plain_home(
+            &state,
+            &home,
+            &["import", archive.to_str().unwrap(), "--force"],
+        );
+        assert!(restored.status.success(), "{}", stderr(&restored));
+        let text = stdout(&restored);
+        assert!(text.contains("Detected archive prefix:"), "{text}");
+        assert!(
+            std::fs::read_to_string(state.join("config.yaml"))
+                .unwrap()
+                .contains("upstream")
+        );
+        assert_eq!(
+            std::fs::read_to_string(state.join("skills/demo/SKILL.md")).unwrap(),
+            "# Demo\n"
+        );
+        assert!(state.join("profiles/valid/config.yaml").is_file());
+        let wrapper_name = |alias: &str| {
+            if cfg!(windows) {
+                format!("{alias}.bat")
+            } else {
+                alias.to_owned()
+            }
+        };
+        assert!(
+            home.join(".local/bin")
+                .join(wrapper_name("valid"))
+                .is_file(),
+            "profile wrapper was not restored under {}",
+            home.display()
+        );
+        assert!(!home.join(".local/bin").join(wrapper_name("empty")).exists());
+        assert!(text.contains("Profile aliases restored: valid"), "{text}");
+    }
+}
+
+#[test]
+fn manifestless_zip_restores_external_memory_provider_state_under_home() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let archive = temporary.path().join("manifestless.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[
+            ("config.yaml", b"model: {}\n"),
+            (".env", b"KEY=value\n"),
+            ("state.db", b""),
+            ("_external/.honcho/config.json", b"{\"peer\":\"bob\"}"),
+        ]),
+    )
+    .unwrap();
+    let restored = cli_plain_home(
+        &state,
+        &home,
+        &["import", archive.to_str().unwrap(), "--force"],
+    );
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    let text = stdout(&restored);
+    assert!(
+        text.contains("Restored 1 memory-provider file(s)"),
+        "{text}"
+    );
+    let external = home.join(".honcho/config.json");
+    assert_eq!(
+        std::fs::read_to_string(&external).unwrap(),
+        "{\"peer\":\"bob\"}"
+    );
+    assert!(!state.join("_external").exists());
+    assert!(!state.join(".honcho").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&external).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn full_backup_and_restore_include_external_memory_provider_paths() {
+    let temporary = TempDir::new().unwrap();
+    let source = temporary.path().join("source");
+    let source_profile = source.join("profiles/coder");
+    std::fs::create_dir_all(&source_profile).unwrap();
+    let source_home = temporary.path().join("source-home");
+    std::fs::create_dir_all(source_home.join(".honcho")).unwrap();
+    std::fs::write(
+        source_home.join(".honcho/config.json"),
+        "{\"peer\":\"source\"}",
+    )
+    .unwrap();
+    let outside = temporary.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("leak.json"), "{\"secret\":1}").unwrap();
+    let outside_json = serde_json::to_string(&outside.display().to_string()).unwrap();
+    std::fs::write(
+        source_profile.join("config.yaml"),
+        format!(
+            "model:\n  default: external\nmemory:\n  provider: honcho\n  honcho:\n    backup_paths:\n      - \"~/.honcho\"\n      - {outside_json}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(source_profile.join(".env"), "KEY=value\n").unwrap();
+    let archive = temporary.path().join("external.zip");
+    let backup = cli_with_home(
+        &source,
+        &source_home,
+        &["backup", "--output", archive.to_str().unwrap()],
+    );
+    assert!(backup.status.success(), "{}", stderr(&backup));
+    let text = stdout(&backup);
+    assert!(
+        text.contains("Included 1 memory-provider file(s)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Skipped 1 memory-provider path(s) outside your home directory"),
+        "{text}"
+    );
+
+    let destination = temporary.path().join("destination");
+    let destination_profile = destination.join("profiles/coder");
+    std::fs::create_dir_all(&destination_profile).unwrap();
+    std::fs::write(destination_profile.join("config.yaml"), "model: {}\n").unwrap();
+    let destination_home = temporary.path().join("destination-home");
+    std::fs::create_dir_all(&destination_home).unwrap();
+    let restored = cli_with_home(
+        &destination,
+        &destination_home,
+        &["import", archive.to_str().unwrap(), "--force"],
+    );
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    assert_eq!(
+        std::fs::read_to_string(destination_home.join(".honcho/config.json")).unwrap(),
+        "{\"peer\":\"source\"}"
+    );
+    assert!(!destination_home.join("leak.json").exists());
+    assert!(
+        std::fs::read_to_string(destination_profile.join("config.yaml"))
+            .unwrap()
+            .contains("external")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn full_backup_restores_symlinks_and_file_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let profile = seed(&state);
+    std::fs::remove_file(profile.join("sessions.sqlite3")).unwrap();
+    std::fs::create_dir_all(profile.join("bin")).unwrap();
+    std::fs::create_dir_all(profile.join("skills/demo")).unwrap();
+    std::fs::write(profile.join("skills/demo/SKILL.md"), "# Demo\n").unwrap();
+    let tool = profile.join("bin/tool");
+    std::fs::write(&tool, "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("demo/SKILL.md", profile.join("skills/link.md")).unwrap();
+    let archive = temporary.path().join("metadata.zip");
+    let backup = cli(&state, &["backup", "--output", archive.to_str().unwrap()]);
+    assert!(backup.status.success(), "{}", stderr(&backup));
+
+    std::fs::remove_file(&tool).unwrap();
+    std::fs::remove_file(profile.join("skills/link.md")).unwrap();
+    std::fs::write(profile.join("config.yaml"), "model:\n  default: changed\n").unwrap();
+    let restored = cli(&state, &["import", archive.to_str().unwrap(), "--force"]);
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    assert!(
+        std::fs::symlink_metadata(profile.join("skills/link.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_link(profile.join("skills/link.md")).unwrap(),
+        std::path::PathBuf::from("demo/SKILL.md")
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile.join("skills/link.md")).unwrap(),
+        "# Demo\n"
+    );
+    assert_eq!(
+        std::fs::metadata(&tool).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+}
+
+#[test]
+fn backup_lock_and_restore_reservation_reject_concurrent_work() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("config.yaml"), "model: old\n").unwrap();
+    std::fs::write(state.join(".env"), "KEY=value\n").unwrap();
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let backup_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join(".backup.lock"))
+        .unwrap();
+    backup_lock.try_lock().unwrap();
+    let blocked = cli_plain_home(&state, &home, &["backup", "--quick"]);
+    assert!(!blocked.status.success());
+    assert!(
+        stderr(&blocked).contains("another Hermes backup is already running"),
+        "{}",
+        stderr(&blocked)
+    );
+    backup_lock.unlock().unwrap();
+    let quick = cli_plain_home(&state, &home, &["backup", "--quick"]);
+    assert!(quick.status.success(), "{}", stderr(&quick));
+
+    let archive = temporary.path().join("restore.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[("config.yaml", b"model: new\n"), (".env", b"KEY=new\n")]),
+    )
+    .unwrap();
+    let gateway_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("gateway.lock"))
+        .unwrap();
+    gateway_lock.try_lock().unwrap();
+    let refused = cli_plain_home(
+        &state,
+        &home,
+        &["import", archive.to_str().unwrap(), "--force"],
+    );
+    assert!(!refused.status.success());
+    let message = stderr(&refused);
+    assert!(
+        message.contains("Import refused; no files restored"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Gateway runtime already owns profile"),
+        "{message}"
+    );
+    assert!(
+        std::fs::read_to_string(state.join("config.yaml"))
+            .unwrap()
+            .contains("old")
+    );
+    gateway_lock.unlock().unwrap();
+    let restored = cli_plain_home(
+        &state,
+        &home,
+        &["import", archive.to_str().unwrap(), "--force"],
+    );
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    assert!(
+        std::fs::read_to_string(state.join("config.yaml"))
+            .unwrap()
+            .contains("new")
+    );
+}
+
+#[test]
+fn manifestless_auth_restore_merges_live_single_use_oauth_grants() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let live = serde_json::json!({
+        "version": 1,
+        "providers": {
+            "openai-codex": {
+                "tokens": {
+                    "access_token": "access-rotated",
+                    "refresh_token": "refresh-rotated"
+                }
+            }
+        },
+        "credential_pool": {
+            "openai-codex": [{
+                "id": "shared",
+                "auth_type": "oauth",
+                "priority": 0,
+                "source": "manual",
+                "access_token": "access-rotated",
+                "refresh_token": "refresh-rotated"
+            }],
+            "openrouter": [{
+                "id": "static",
+                "auth_type": "api_key",
+                "priority": 0,
+                "api_key": "live-static"
+            }]
+        }
+    });
+    std::fs::write(state.join("auth.json"), live.to_string()).unwrap();
+    let snapshot = serde_json::json!({
+        "version": 1,
+        "providers": {
+            "openai-codex": {
+                "tokens": {
+                    "access_token": "access-spent",
+                    "refresh_token": "refresh-spent"
+                }
+            }
+        },
+        "credential_pool": {
+            "openai-codex": [{
+                "id": "shared",
+                "auth_type": "oauth",
+                "priority": 0,
+                "source": "manual",
+                "access_token": "access-spent",
+                "refresh_token": "refresh-spent"
+            }],
+            "openrouter": [{
+                "id": "static",
+                "auth_type": "api_key",
+                "priority": 0,
+                "api_key": "snapshot-static"
+            }]
+        }
+    });
+    let auth_bytes = serde_json::to_vec(&snapshot).unwrap();
+    let archive = temporary.path().join("auth.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[
+            ("config.yaml", b"model: {}\n"),
+            ("auth.json", auth_bytes.as_slice()),
+        ]),
+    )
+    .unwrap();
+    let restored = cli_plain_home(
+        &state,
+        &home,
+        &["import", archive.to_str().unwrap(), "--force"],
+    );
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(
+        after["credential_pool"]["openai-codex"][0]["refresh_token"],
+        "refresh-rotated"
+    );
+    assert_eq!(
+        after["providers"]["openai-codex"]["tokens"]["refresh_token"],
+        "refresh-rotated"
+    );
+    assert_eq!(
+        after["credential_pool"]["openrouter"][0]["api_key"],
+        "snapshot-static"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(state.join("auth.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 }

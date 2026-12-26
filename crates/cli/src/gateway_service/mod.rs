@@ -10,7 +10,13 @@
 pub mod cli;
 pub mod definitions;
 pub mod paths;
+pub mod runtime;
 pub mod supervision;
+
+pub use runtime::{
+    ServiceRunner, default_runner, gateway_service_installed, restart_after_update,
+    uninstall_gateway_service,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
