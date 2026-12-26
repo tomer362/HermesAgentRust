@@ -362,41 +362,10 @@ fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
 
 // --- single-use OAuth grants ------------------------------------------------------------
 
-/// `SINGLE_USE_REFRESH_POOL_PROVIDERS`.
-const SINGLE_USE_POOL_PROVIDERS: [&str; 4] = ["anthropic", "openai-codex", "xai-oauth", "nous"];
-/// `_DEVICE_CODE_BLOCK_PROVIDERS`.
-const DEVICE_CODE_BLOCK_PROVIDERS: [&str; 3] = ["openai-codex", "xai-oauth", "nous"];
-/// `SINGLE_USE_OAUTH_SINGLETON_FILES`.
-const SINGLETON_FILES: [&str; 1] = [".anthropic_oauth.json"];
-
-fn non_empty(value: Option<&Value>) -> bool {
-    value
-        .and_then(Value::as_str)
-        .is_some_and(|text| !text.trim().is_empty())
-}
-
-fn is_oauth_pool_payload(entry: &Value) -> bool {
-    let Some(map) = entry.as_object() else {
-        return false;
-    };
-    map.get("auth_type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("oauth"))
-        || non_empty(map.get("refresh_token"))
-        || map
-            .get("access_token")
-            .and_then(Value::as_str)
-            .is_some_and(|token| token.starts_with("sk-ant-oat"))
-}
-
-fn is_forkable_pool_row(provider: &str, entry: &Value) -> bool {
-    is_oauth_pool_payload(entry) && (provider != "nous" || non_empty(entry.get("refresh_token")))
-}
-
-fn block_has_refresh_token(block: &Value) -> bool {
-    let tokens = block.get("tokens").filter(|tokens| tokens.is_object());
-    non_empty(tokens.unwrap_or(block).get("refresh_token"))
-}
+use crate::oauth_grants::{
+    DEVICE_CODE_BLOCK_PROVIDERS, SINGLE_USE_POOL_PROVIDERS, SINGLETON_FILES,
+    block_has_refresh_token, is_forkable_pool_row,
+};
 
 /// Result of [`strip_single_use_grants`], for the caller's log.
 #[derive(Debug, Default, PartialEq)]

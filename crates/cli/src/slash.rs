@@ -35,6 +35,7 @@ const SUBGROUPS: &[(&str, &[&str])] = &[
 
 /// Canonical names this port runs.
 const PORTED: &[&str] = &[
+    "backup",
     "help",
     "new",
     "clear",
