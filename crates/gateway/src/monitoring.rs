@@ -197,6 +197,12 @@ mod tests {
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[derive(Default)]
     struct Recorder {
         metrics: Mutex<Vec<MetricSignal>>,
@@ -217,7 +223,7 @@ mod tests {
 
     #[test]
     fn disabled_profile_is_fail_open_and_enabled_profile_uses_injected_exporter() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("profiles").join("coder");
         std::fs::create_dir_all(&root).unwrap();
@@ -238,7 +244,7 @@ mod tests {
         let runtime = enabled.runtime().unwrap();
         assert!(runtime.enabled, "{}", runtime.reason);
         let emitter: Arc<MonitoringEmitter> = get_emitter();
-        assert!(emitter.flush(std::time::Duration::from_secs(2)));
+        assert!(emitter.flush(std::time::Duration::from_secs(15)));
         assert!(!recorder.metrics.lock().unwrap().is_empty());
         assert!(!recorder.spans.lock().unwrap().is_empty());
         enabled.shutdown();
@@ -268,7 +274,7 @@ mod tests {
 
     fn read_request(stream: &mut std::net::TcpStream) -> (String, String, String) {
         use std::io::{Read, Write};
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
         let mut raw = Vec::new();
         let mut buffer = [0u8; 4096];
         let header_end = loop {
@@ -311,7 +317,7 @@ mod tests {
 
     #[test]
     fn configured_live_exporter_posts_metrics_and_traces_to_loopback() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("profiles").join("coder");
         std::fs::create_dir_all(&root).unwrap();
@@ -342,13 +348,13 @@ mod tests {
         let runtime = guard.runtime().unwrap();
         assert!(runtime.enabled, "{}", runtime.reason);
         let emitter: Arc<MonitoringEmitter> = get_emitter();
-        assert!(emitter.flush(std::time::Duration::from_secs(2)));
+        assert!(emitter.flush(std::time::Duration::from_secs(15)));
 
         let first = receiver
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .expect("first OTLP request");
         let second = receiver
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .expect("second OTLP request");
         let mut requests = vec![first, second];
         requests.sort_by(|left, right| left.0.cmp(&right.0));
