@@ -153,6 +153,47 @@ async fn empty_and_in_process_profiles_never_spawn_a_worker() {
 }
 
 #[tokio::test]
+async fn ctx_redaction_patterns_and_redact_text_round_trip_through_host() {
+    let config = host_state_config("host", &["redactor"]);
+    let temp = write_profile(&config);
+    let init = r#"
+import json
+
+def register(ctx):
+    count = ctx.register_redaction_patterns([r"zzhostpat-[A-Za-z0-9]{20,}"])
+    def scrub(args):
+        value = "token zzhostpat-" + "A" * 24
+        return json.dumps({"count": count, "redacted": ctx.redact_text(value)})
+    ctx.register_tool(
+        name="scrub",
+        toolset="redactor",
+        schema={"name": "scrub", "description": "scrub", "parameters": {"type": "object", "properties": {}}},
+        handler=scrub,
+        effect="read_only",
+    )
+"#;
+    write_plugin(
+        temp.path(),
+        "redactor",
+        "name: redactor\nversion: 1.0.0\ndescription: redactor\n",
+        init,
+    );
+    let host = load_host(temp.path(), &config, default_options(temp.path(), &config)).await;
+    assert_eq!(host.loaded_plugins().await, ["redactor"]);
+    let result = host
+        .call_tool("redactor", "scrub", &json!({}))
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(payload["count"], 1, "{payload}");
+    let redacted = payload["redacted"].as_str().unwrap();
+    assert!(!redacted.contains("zzhostpat-"), "{redacted}");
+    assert!(redacted.contains("..."), "{redacted}");
+    hermes_tools::redact::reset_plugin_redaction_patterns();
+    host.shutdown().await;
+}
+
+#[tokio::test]
 async fn disabled_plugin_wins_and_empty_selection_preserves_empty_behavior() {
     let config = json!({
         "plugins": {

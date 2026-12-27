@@ -90,38 +90,110 @@ file-write refusals are unchanged when no new option/config is used.
 - `security audit` parses every exact pin in `pyproject.toml` dependency/optional-dependency
   arrays and chunks OSV batch queries at 1000 like upstream (injectable loopback endpoints and
   existing tests preserved).
-- `hooks list|test|revoke|doctor` and `approvals suggest|test` were inspected against upstream;
-  existing coverage already matches the exposed output/consent/fail-closed behavior (including
-  `hooks doctor` never executing unallowlisted scripts and `hooks test` showing fail-closed
-  decisions), so no additional code changes were required there.
+- **Startup security posture** (`crates/cli/src/security_posture.rs`, port of
+  `hermes_cli/security_audit_startup.py`): advisory checks for effective uid 0 (safe `rustix`
+  uid lookup on Unix, always off on Windows), last-wins `PasswordAuthentication` in
+  `sshd_config` + sorted `sshd_config.d/*.conf`, container detection (`/.dockerenv`,
+  `HERMES_DESKTOP_CHILD_PID`, `/proc/1/cgroup`) with `/proc/mounts` longest-mountpoint
+  persistent-volume classification, and network-accessible `platforms.api_server` without
+  `extra.key`/`API_SERVER_KEY` (loopback literals incl. IPv4-mapped IPv6 stay local; DNS failure
+  fails closed). Pure inputs/evaluator are deterministic for tests. Wired into `hermes doctor`
+  (new `◆ Security Posture` section, warnings are advisories and never add doctor failures) and
+  `hermes security audit` (human warnings plus `posture_warnings` in every JSON report,
+  including when no supply-chain components are discovered).
+- **`approvals test` permanent grants**: a new read-only
+  `hermes_sqlite::read_permanent_approvals(root)` queries an existing `sessions.sqlite3`
+  without creating the database/table and tolerates a missing store/table. `approvals test`
+  consults both config `command_allowlist` and imported `command_allowlist` / saved `terminal`
+  rows from the profile approval store after the hardline/deny/yolo guards (matching the runtime
+  terminal grant filter), with hardline/user-deny/scan-incomplete rules unchanged.
+- **Remaining redaction surface**:
+  - SendGrid `SG.<id>.<secret>` and bare `SG.<22+ id>` keys mask (two/three segments) while
+    `SG.rebound_binding_fields(`, snake/UPPER_SNAKE aliases and calls stay byte-identical.
+  - Normal CLI flag parsing fixes single-dash closers (`run(a)-token` stays prose,
+    `run(a)--token=x` masks), keeps flag/placeholder/source guards, and adds quoted argv list
+    items (`['-token', 'x']`, `["docker", "login", "-p", "x"]`) without touching option tables
+    or dict values.
+  - `hermes_tools::redact::redact_debug_support_text` ports
+    `hermes_cli/debug_redaction.py`: forced strict redaction, raw + percent-encoded/double-encoded
+    credential URL params (bounded 4 passes), quoted/bare headers, secret flag `=`/operand forms,
+    quoted `--header` argv tuples, free-text Bearer/Basic credentials (keeping RFC challenges),
+    `[REDACTED_EMAIL]` with systemd template exclusions, optional char cap, and fail-closed
+    `[redaction-unavailable]`. `hermes debug share` uses it for its local/remote log scrub.
+  - **Plugin-registered redaction patterns** (`crates/tools/src/redact/plugin_patterns.rs`):
+    source-keyed additive registry with upstream validation (compiling regex, >=2 literal prefix
+    chars, no top-level alternation, no nested unbounded repeats, duplicate/builtin skip),
+    trailing per-pattern guard, lookahead compatibility via a post-match suffix regex, head/tail
+    mask in normal output and `«redacted:<prefix>…»` on file reads, plus an unload seam. The
+    external Python worker exposes `ctx.register_redaction_patterns` and `ctx.redact_text` via
+    host calls (`PluginHost` registers patterns keyed by plugin key).
+  - **Profile redaction policy** (`crates/config/src/redaction.rs`): resolves
+    `HERMES_REDACT_SECRETS` (profile `.env`/process env first) over `security.redact_secrets`
+    plus `security.redact_phone_numbers` per profile root; `RedactOptions::redact_enabled` gates
+    non-forced shape passes while keeping registered vault/secret-source exact-value scrubbing
+    and strict log URLs. Both `hermes logs` (agent.log) and gateway `logging::append`
+    (gateway.log) apply the active profile root's own policy (`security.redact_secrets: false`
+    opt-out, profile `.env` override), giving routed profiles independent log policies.
+  - **Dashboard auth audit depth**: UTC RFC3339 timestamps, bounded `log_with_limits` seam,
+    nested value bounding/token-key dropping, pre-append cap-crossing rotation with three
+    bounded backups, and `session_verify_failure` audit rows alongside `session_rejected` for
+    expired/unverifiable cookie sessions.
+  - **Static plugin isolation audit** (`crates/tools/src/plugins/isolation.rs`, port of
+    `hermes_cli/plugin_isolation_audit.py`): host/in_process/portable verdict without importing
+    code, manifest `kind: platform`, dashboard streaming markers vs buffered note, Hermes-module
+    import aliases, monkeypatch writes/setattr, direct registry calls (with model-provider
+    `register_provider` exemption), unsupported/skipped ctx methods and degraded hooks,
+    model-provider `create_client`, deduped reasons/notes and `ctx_methods`. Wired into
+    `hermes plugins validate` JSON (`isolation` object instead of `null`) and text output
+    (informational, never fails validation).
+  - Existing `hooks list|test|revoke|doctor` and `approvals suggest` coverage was re-inspected:
+    existing output/consent/fail-closed behavior already matches upstream, so no changes were
+    required there.
 
 ## Tests
 
-- `crates/tools/tests/redaction_security.rs` (16 deterministic tests): control-split
-  (CSI/newline/glue/env-dump), Webapp/phone opt-out, Telegram escapes/JSON/repr/identity,
-  Azure/SAS/source identifiers, header references/literals/JSON headers, mode distinctions and
-  credential stores, cookie/field-dump/leak shapes, dotted/nested JSON, weak vs strong keys,
-  egress/log/derived scrubs, read-file refusals, terminal policy, protected instruction patterns.
-- Unit tests in `crates/tools/src/redact/{references,control_split,egress}.rs`,
-  `crates/config/src/vault.rs` (scoped isolation, origin replacement, JSON-embedded PEM lines),
-  and `crates/cli/src/security_cmd.rs` (pyproject arrays).
+- `crates/tools/tests/redaction_security.rs` (19 deterministic tests): adds SendGrid masks/code
+  aliases, upstream CLI flag/prose source guards and quoted argv lists, strict debug/support
+  email/header/URL/argv scrubbing, plus the prior control-split, Webapp/phone opt-out,
+  Telegram escapes/identity, Azure/SAS, header references/JSON, modes/credential stores,
+  cookie/field-dump/leak shapes, dotted/nested JSON, weak vs strong keys, egress/log/derived
+  scrubs, read-file refusals, terminal policy and protected instruction patterns.
+- Unit tests in `crates/tools/src/redact/{references,control_split,egress,debug,plugin_patterns}.rs`
+  (debug strict cases; plugin registry validation/lookahead/reset/builtin dedupe),
+  `crates/tools/src/plugins/isolation.rs` (portable/host/in_process, unsupported ctx, registry
+  calls, monkeypatch/setattr, platform/dashboard/model-provider cases),
+  `crates/config/src/{vault,redaction}.rs` (scoped exact values, env/config precedence),
+  `crates/cli/src/{security_posture,logs_cmd}.rs` (root/sshd/mount/network evaluators and
+  per-profile log opt-out/URL strictness), `crates/gateway/src/api_server/dashboard/audit.rs`
+  (nested bounding, UTC timestamp, cap-crossing rotation, three backups).
+- CLI integration tests: `security_cli` (posture warnings in JSON/text), `doctor_cli`
+  (posture advisories keep doctor passing), `approvals_test` (imported `command_allowlist` and
+  saved `terminal` store grants, no store creation on read-only dry-run, hardline unchanged),
+  `plugins_cli_depth` (validate isolation JSON).
 - Existing suites re-run: `hermes-tools` lib + all integration tests, `hermes-config --lib`,
   CLI `approvals_test`, `hooks_cli`, `security_cli`, `secrets_vault_cli`,
-  `secret_sources_cli`, `logs_cli`, `debug_cli`, `terminal`, `config_cli`.
+  `secret_sources_cli`, `logs_cli`, `debug_cli`, `terminal`, `config_cli`, `plugins_cli_depth`.
 
 ## Remaining gaps
 
-- Upstream log formatter's per-routed-profile redaction policy and `security.redact_secrets`
-  runtime preference gate are not modeled (Rust logging always redacts with the active scope).
-- The full upstream header/flag regex surface (for example archive/attachment labelled fields
-  beyond the `field` dump shape, `-H` unquoted curl continuation lines across CRLF, argv-quoted
-  `--token` lists, SendGrid `SG.` keys, and plugin-registered redaction patterns) remains beyond
-  this bounded slice; plugin pattern registration is not ported.
-- `approvals test` remains a pure config.yaml dry-run and does not consult Rust's SQLite
-  permanent-grant rows imported by `approvals import-allowlist`; the runtime terminal path does
-  consult them.
-- Startup security posture checks (`security_audit_startup.py`: root, sshd password auth,
-  container volume mount, open API server without key) are not ported; `doctor` still reports
-  supply-chain advisories only.
-- Protected-instruction writes remain hard-denied/extra-pattern denied rather than prompting
-  per operation; ordinary workspace writes stay fail-closed as in the prior slice.
+- The full upstream header/flag regex edge surface beyond the ported cases (unterminated/multiline
+  quoted flag values and exotic curl continuation shapes), archive/attachment-specific labelled
+  field shapes beyond `field` dumps, and plugin pattern support for arbitrary Python regex
+  constructs Rust's `regex` crate rejects (non-trailing lookaround, backreferences) remain beyond
+  this bounded slice.
+- Routed-profile logging policies are resolved per root on write/append for both `agent.log` and
+  gateway logs; there is no long-lived in-memory per-profile policy cache like upstream's logging
+  router notes, and detached gateway stdio / ACP logs remain forced-redacted.
+- Dashboard auth audit does not model upstream's peer-pass/control (`peer_control`), native-app
+  PKCE flow (`native_*`), or non-interactive token-provider (`token_auth_*`) events because those
+  routes are not ported; `session_verify_failure`, refresh/logout/login/login_failure,
+  session_rejected, ws_ticket_* and ops/env reveal audit rows are present.
+- Startup security posture checks are surfaced by `doctor`/`security audit` (and pure functions
+  are ready for a startup logger), but not logged automatically at every CLI/gateway process
+  start; the Python venv scan stays not applicable to the standalone Rust binary.
+- Plugin static isolation audit is line-based (no Python AST): it is conservative for the
+  documented rules, may miss non-`ctx` aliases or unusual multiline expressions, and does not
+  flag unparseable Python files the way upstream's `SyntaxError` note does. Provider object
+  proxy/unload cleanup of redaction patterns and Python worker capability probing remain gaps.
+- Protected-instruction writes remain hard-denied/extra-pattern denied rather than prompting per
+  operation; ordinary workspace writes stay fail-closed as in the prior slice.

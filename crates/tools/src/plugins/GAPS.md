@@ -85,6 +85,16 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
     through `hermes_config::auxiliary_task::build_plugin_auxiliary_task` (reserved/duplicate keys
     become diagnostics, bad bases degrade to no inheritance) and exposes
     `PluginHost::auxiliary_task_registrations()` for the dashboard auxiliary-task routes.
+  - `register_redaction_patterns(patterns)` additively registers credential-token regexes with
+    the host redactor (validated, source-keyed by plugin, removed on host shutdown) and
+    `redact_text(text, force=False)` scrubs through the host redactor using the profile's
+    `security.redact_secrets` preference unless forced. `PluginHost` exposes both through nested
+    host requests from the external Python worker.
+  - **Static isolation audit** (`plugins::isolation`): `audit_plugin_dir` classifies
+    host/in_process/portable without importing code (manifest kind, dashboard streaming markers,
+    Hermes imports/monkeypatching/direct registry calls, unsupported/skipped ctx methods,
+    degraded hooks, model-provider `create_client`, ctx methods). `hermes plugins validate`
+    reports it as informational `isolation` JSON/text output like upstream.
 - **Tool registration policy and dispatcher bridge**: provider-safe names, built-in name/alias
   reservation with `override=True` + `tools.override` capability grant (or legacy
   `allow_tool_override: true`), optional per-plugin allowlist, duplicate/cross-plugin collision
@@ -155,11 +165,14 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   instance yet), and `tool_execution`/`llm_execution` middleware plus `llm_request` middleware
   application to provider request bodies are host APIs without a native provider call site.
 - **Other PluginContext registration surfaces**: system prompt callable session-info evaluation
-  (callables are evaluated at load with an empty mapping), session env resolvers, redaction
-  patterns, locales, event bus `emit`/`subscribe`, object-taking provider registrars
-  (image/video/web/browser/TTS/STT/memory/context engine/delegation/secret source/
+  (callables are evaluated at load with an empty mapping), session env resolvers,
+  redaction patterns, locales, event bus `emit`/`subscribe`, auxiliary tasks, object-taking
+  provider registrars (image/video/web/browser/TTS/STT/memory/context engine/delegation/secret source/
   terminal env), dashboard APIs, CLI commands (`register_cli_command`), portable package
-  skills/MCP adaptation, `register_automation_blueprint`.
+  skills/MCP adaptation, `register_automation_blueprint`. Plugin static isolation audit is
+  line-based (no Python AST) and cannot report unparseable Python files like upstream's
+  SyntaxError note; unload cleanup of redaction patterns runs at host shutdown (per-plugin
+  unload is not exposed by this bounded host API).
 - **Hook integration coverage**: the native `run_turn` loop fires the documented pre/post tool,
   pre/post LLM-turn and session hooks through `TurnHooks`, and the CLI chat path loads the host
   and attaches it to `Tools`. The gateway/RPC/desktop hosts do not yet load a plugin host into

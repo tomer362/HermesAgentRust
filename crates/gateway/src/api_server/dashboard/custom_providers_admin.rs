@@ -203,6 +203,7 @@ fn model_names_provider(
     names.contains(&current)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn endpoint_row(
     endpoint_id: &str,
     name: &str,
@@ -434,17 +435,14 @@ struct ModelDetail {
     reasoning_effort: String,
 }
 
-fn parse_body(
-    payload: &Map<String, Value>,
-) -> Result<
-    (
-        Map<String, Value>,
-        Vec<String>,
-        BTreeMap<String, ModelDetail>,
-        Option<Option<String>>,
-    ),
-    (StatusCode, String),
-> {
+type ParsedEndpointBody = (
+    Map<String, Value>,
+    Vec<String>,
+    BTreeMap<String, ModelDetail>,
+    Option<Option<String>>,
+);
+
+fn parse_body(payload: &Map<String, Value>) -> Result<ParsedEndpointBody, (StatusCode, String)> {
     let name = payload
         .get("name")
         .and_then(Value::as_str)
@@ -501,29 +499,31 @@ fn parse_body(
         Some(_) => return Err(bad_request("context_length must be a positive integer")),
     };
     let mut models = Vec::new();
-    if let Some(value) = payload.get("models") {
-        if !value.is_null() {
-            let Some(items) = value.as_array() else {
+    if let Some(value) = payload.get("models")
+        && !value.is_null()
+    {
+        let Some(items) = value.as_array() else {
+            return Err(bad_request("models must be a list of strings"));
+        };
+        if items.len() > MAX_MODELS {
+            return Err(bad_request("models list is too long"));
+        }
+        for item in items {
+            let Some(text) = item.as_str() else {
                 return Err(bad_request("models must be a list of strings"));
             };
-            if items.len() > MAX_MODELS {
-                return Err(bad_request("models list is too long"));
-            }
-            for item in items {
-                let Some(text) = item.as_str() else {
-                    return Err(bad_request("models must be a list of strings"));
-                };
-                let text = validate_text("model id", text, MAX_MODEL_CHARS, false)
-                    .map_err(|m| bad_request(&m))?;
-                if !text.is_empty() && !models.iter().any(|existing| existing == &text) {
-                    models.push(text);
-                }
+            let text = validate_text("model id", text, MAX_MODEL_CHARS, false)
+                .map_err(|m| bad_request(&m))?;
+            if !text.is_empty() && !models.iter().any(|existing| existing == &text) {
+                models.push(text);
             }
         }
     }
     let mut details = BTreeMap::new();
-    if let Some(value) = payload.get("model_details") {
-        if !value.is_null() {
+    if let Some(value) = payload.get("model_details")
+        && !value.is_null()
+    {
+        {
             let Some(items) = value.as_array() else {
                 return Err(bad_request("model_details must be a list"));
             };
@@ -560,14 +560,13 @@ fn parse_body(
                     String::new()
                 } else {
                     let lowered = effort_raw.to_ascii_lowercase();
-                    let normalized = if EFFORT_LADDER.contains(&lowered.as_str()) {
+                    if EFFORT_LADDER.contains(&lowered.as_str()) {
                         lowered
                     } else {
                         return Err(bad_request(
                             "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra",
                         ));
-                    };
-                    normalized
+                    }
                 };
                 details.insert(
                     detail_id,
@@ -748,13 +747,13 @@ fn config_references_env(config: &Value, env_name: &str, own_endpoint: &str) -> 
                     return true;
                 }
                 map.iter().any(|(key, child)| {
-                    if key == "providers" {
-                        if let Some(providers) = child.as_object() {
-                            return providers
-                                .iter()
-                                .filter(|(provider_id, _)| provider_id.trim() != own_endpoint)
-                                .any(|(_, entry)| walk(entry, env_name, ref_text, own_endpoint));
-                        }
+                    if key == "providers"
+                        && let Some(providers) = child.as_object()
+                    {
+                        return providers
+                            .iter()
+                            .filter(|(provider_id, _)| provider_id.trim() != own_endpoint)
+                            .any(|(_, entry)| walk(entry, env_name, ref_text, own_endpoint));
                     }
                     walk(child, env_name, ref_text, own_endpoint)
                 })
@@ -833,6 +832,8 @@ fn normalize_main_model_stub(
     }
 }
 
+type EndpointChangeResult = (String, Map<String, Value>, bool);
+
 fn apply_endpoint_changes(
     root: &Path,
     raw: &str,
@@ -841,7 +842,7 @@ fn apply_endpoint_changes(
     models: &[String],
     details: &BTreeMap<String, ModelDetail>,
     api_key: &Option<Option<String>>,
-) -> Result<(String, Map<String, Value>, bool), (StatusCode, String)> {
+) -> Result<EndpointChangeResult, (StatusCode, String)> {
     let internal = |message: String| (StatusCode::INTERNAL_SERVER_ERROR, message);
     let name = payload["name"].as_str().unwrap_or("").to_owned();
     let base_url = payload["base_url"].as_str().unwrap_or("").to_owned();
@@ -1021,14 +1022,14 @@ fn apply_endpoint_changes(
                 entry.remove("apiKey");
             }
         }
-    } else if let Some(plaintext) = string_field(&entry, &["api_key", "apiKey"]).into_some() {
-        if !(plaintext.starts_with("${") && plaintext.ends_with('}')) {
-            env_file::set_env_value(root, &env_var, &plaintext)
-                .map_err(|error| internal(format!("{error:#}")))?;
-            entry.insert("key_env".to_owned(), Value::String(env_var));
-            entry.remove("api_key");
-            entry.remove("apiKey");
-        }
+    } else if let Some(plaintext) = string_field(&entry, &["api_key", "apiKey"]).into_some()
+        && !(plaintext.starts_with("${") && plaintext.ends_with('}'))
+    {
+        env_file::set_env_value(root, &env_var, &plaintext)
+            .map_err(|error| internal(format!("{error:#}")))?;
+        entry.insert("key_env".to_owned(), Value::String(env_var));
+        entry.remove("api_key");
+        entry.remove("apiKey");
     }
 
     let mut providers = providers_map;
@@ -1632,12 +1633,13 @@ pub(super) async fn validate_custom_endpoint(
             _ => "",
         };
         let mut missing = String::new();
-        if !route.is_empty() && !probe_model.is_empty() {
-            if let Ok(client) = reqwest::blocking::Client::builder()
+        if !route.is_empty()
+            && !probe_model.is_empty()
+            && let Ok(client) = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(8))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
-            {
+        {
                 let payload = match mode.as_str() {
                     "anthropic_messages" => json!({
                         "model": probe_model,
@@ -1682,7 +1684,6 @@ pub(super) async fn validate_custom_endpoint(
                         );
                     }
                 }
-            }
         }
         json!({
             "ok": missing.is_empty(),

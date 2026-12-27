@@ -1010,9 +1010,7 @@ async fn custom_endpoint_crud_validation_probe_and_origin_credentials() {
     let (_dir, root) = test_root();
     std::fs::write(
         root.join("config.yaml"),
-        format!(
-            "# keep endpoint comment\nmodel:\n  default: legacy-model\n  provider: custom\n  base_url: http://127.0.0.1:9/legacy/v1\ncustom_providers:\n  - name: Legacy Box\n    base_url: http://127.0.0.1:9/legacy/v1\n    api_key: sk-legacy-secret-123\n    model: legacy-model\nproviders:\n  local-127.0.0.1:8283:\n    name: Local (127.0.0.1:8283)\n    base_url: http://127.0.0.1:8283/v1\n    model: Qwen.gguf\n    key_env: HERMES_CUSTOM_OLD_KEY\n    transport: responses\n    models:\n      Qwen.gguf: {{}}\n      extra-model: {{context_length: 4096}}\n"
-        ),
+        "# keep endpoint comment\nmodel:\n  default: legacy-model\n  provider: custom\n  base_url: http://127.0.0.1:9/legacy/v1\ncustom_providers:\n  - name: Legacy Box\n    base_url: http://127.0.0.1:9/legacy/v1\n    api_key: sk-legacy-secret-123\n    model: legacy-model\nproviders:\n  local-127.0.0.1:8283:\n    name: Local (127.0.0.1:8283)\n    base_url: http://127.0.0.1:8283/v1\n    model: Qwen.gguf\n    key_env: HERMES_CUSTOM_OLD_KEY\n    transport: responses\n    models:\n      Qwen.gguf: {}\n      extra-model: {context_length: 4096}\n",
     )
     .unwrap();
     let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));

@@ -295,6 +295,7 @@ impl DashboardState {
             .clone()
     }
 
+    #[cfg(test)]
     pub(in crate::api_server::dashboard) fn set_model_listing_probe(
         &self,
         probe: Arc<dyn hermes_providers::live_catalog::ModelListingProbe>,
@@ -328,6 +329,7 @@ impl DashboardState {
             .clone()
     }
 
+    #[cfg(test)]
     pub(in crate::api_server::dashboard) fn set_oauth_driver(
         &self,
         driver: Arc<dyn providers_admin::ProviderOAuthFlow>,
@@ -1212,7 +1214,18 @@ pub(super) async fn gate(
                         );
                         return security_headers(response, &path);
                     }
-                    RefreshOutcome::Rejected | RefreshOutcome::NotAttempted => {}
+                    RefreshOutcome::Rejected | RefreshOutcome::NotAttempted => {
+                        if reason == "invalid_or_expired_session" {
+                            audit::log(
+                                &state.profile_root,
+                                "session_verify_failure",
+                                &[
+                                    ("reason", json!("no_provider_recognises")),
+                                    ("ip", json!(client_ip)),
+                                ],
+                            );
+                        }
+                    }
                 }
             }
             audit::log(

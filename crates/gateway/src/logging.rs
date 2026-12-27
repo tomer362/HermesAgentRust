@@ -65,9 +65,19 @@ pub fn append_with_limits(
         format!(" [{session}]")
     };
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S,%3f");
-    let message = hermes_tools::redact::redact_log_urls(
-        &hermes_tools::redact::redact_sensitive_text(message, true),
-    );
+    // Upstream RedactingFormatter: non-forced shape passes follow the routed profile's
+    // `security.redact_secrets` / `HERMES_REDACT_SECRETS` policy while log URLs remain strict.
+    let policy = hermes_config::redaction::RedactionPolicy::for_profile(root);
+    let message =
+        hermes_tools::redact::redact_log_urls(&hermes_tools::redact::redact_sensitive_text_full(
+            message,
+            hermes_tools::redact::RedactOptions {
+                force: false,
+                redact_enabled: policy.redact_secrets,
+                keep_phone_numbers: !policy.redact_phone_numbers,
+                ..hermes_tools::redact::RedactOptions::default()
+            },
+        ));
     let line = format!("{timestamp} {level}{tag} {name}: {message}\n");
     let current = fs::metadata(&path).map_or(0, |metadata| metadata.len());
     if max_bytes > 0 && current > 0 && current + line.len() as u64 > max_bytes {
@@ -127,5 +137,59 @@ mod tests {
         let text = fs::read_to_string(root.join("logs/gateway.log")).unwrap();
         assert!(!text.contains("abcdefghijklmnop"), "{text}");
         assert!(text.contains(" INFO gateway.run: "));
+    }
+
+    #[test]
+    fn routed_profile_redaction_policy_is_per_root() {
+        let temporary = TempDir::new().unwrap();
+        let opted_out = temporary.path().join("profiles/opted-out");
+        let enabled = temporary.path().join("profiles/enabled");
+        fs::create_dir_all(&opted_out).unwrap();
+        fs::create_dir_all(&enabled).unwrap();
+        fs::write(
+            opted_out.join("config.yaml"),
+            "security:\n  redact_secrets: false\n",
+        )
+        .unwrap();
+        fs::write(
+            enabled.join("config.yaml"),
+            "security:\n  redact_secrets: true\n",
+        )
+        .unwrap();
+        append(
+            &opted_out,
+            "gateway.log",
+            "INFO",
+            "gateway.run",
+            "",
+            "token sk-De2fDe2fDe2fDe2fDe2fDe2f here",
+        )
+        .unwrap();
+        append(
+            &enabled,
+            "gateway.log",
+            "INFO",
+            "gateway.run",
+            "",
+            "token sk-Ef3aEf3aEf3aEf3aEf3aEf3a here",
+        )
+        .unwrap();
+        let off = fs::read_to_string(opted_out.join("logs/gateway.log")).unwrap();
+        let on = fs::read_to_string(enabled.join("logs/gateway.log")).unwrap();
+        assert!(off.contains("sk-De2f"), "{off}");
+        assert!(!on.contains("sk-Ef3a"), "{on}");
+        // Strict log URL redaction is independent of the shape-pass opt-out.
+        append(
+            &opted_out,
+            "gateway.log",
+            "INFO",
+            "gateway.run",
+            "",
+            "GET https://example.test/path?token=REL_RESUME_SECRET&view=public",
+        )
+        .unwrap();
+        let off = fs::read_to_string(opted_out.join("logs/gateway.log")).unwrap();
+        assert!(!off.contains("REL_RESUME_SECRET"), "{off}");
+        assert!(off.contains("token=***"), "{off}");
     }
 }
