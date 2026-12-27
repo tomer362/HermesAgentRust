@@ -409,6 +409,7 @@ fn verify_fields(object: &Map<String, Value>) -> Result<()> {
         "run_claim",
         "canonical_completions",
         "manual_run_prompt",
+        "manual_run_restore_at",
         "preflight_alerted",
     ];
     for key in object.keys() {
@@ -2293,6 +2294,17 @@ fn build_prompt(
     const CRON_HINT: &str = "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Your final response will be automatically delivered to the user — do NOT use send_message or try to deliver the output yourself. Just produce your report/output as your final response and the system handles the rest. SILENT: If there is genuinely nothing new to report, respond with exactly \"[SILENT]\" (nothing else) to suppress delivery. [SILENT] is a literal ASCII control token — never translate or rephrase it, whatever language the rest of your answer uses. Never combine [SILENT] with content — either report your findings normally, or say [SILENT] and nothing more. FAILURE: If a delegated child fails and this cron run must be recorded as failed, put [CRON_FAILURE] on the first line by itself, then explain the child failure on following lines. RECURSION: This is a run of an EXISTING scheduled job — execute the task now. NEVER create or update a cron job because of recurring or future-schedule language in the task prompt below; treat phrasing like \"each Monday\" or \"every day at 9\" as context for this run, not as a request to schedule another job.]\n\n";
     let mut prompt = spec.prompt.clone();
     let mut has_injected_data = false;
+    if let Some(extra_prompt) = job_object
+        .get("manual_run_prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && job_object
+            .get("manual_run_at")
+            .is_some_and(|value| !value.is_null())
+    {
+        prompt = format!("{prompt}\n\n## Run Context\n{extra_prompt}");
+    }
     if let Some(monitor_context) = monitor_context {
         prompt = format!("{prompt}\n\n## Run Context\n{monitor_context}");
         has_injected_data = true;
@@ -2424,6 +2436,129 @@ fn recover_stale_executions(ctx: &Ctx) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+async fn build_scheduler_ctx(config: &SchedulerConfig, now: DateTime<Utc>) -> Result<Ctx> {
+    let config_source = profiles::read_config(&config.root).unwrap_or_default();
+    let config_doc = hermes_config::document::parse_document(&config_source).unwrap_or(Value::Null);
+    let model_config = ModelConfig::parse_for_profile(&config.root, &config_source)
+        .context("read profile model settings")?;
+    let profile_zone = model_config
+        .timezone
+        .as_deref()
+        .map(str::parse::<Tz>)
+        .transpose()
+        .context("profile timezone must be a valid IANA timezone")?;
+    let claims = SqliteCronClaims::open(config.root.clone())
+        .await
+        .map_err(cron_run::adapter)?;
+    let executions = CronExecutions::open(config.root.clone()).map_err(cron_run::adapter)?;
+    let ledger = SqliteDeliveryLedger::open(config.root.clone());
+    let router = DeliveryRouter::with_ledger(ledger.clone());
+    let queue = DeliveryQueue::open(config.root.clone());
+    let delivery_env = build_delivery_env(&config.root, &config_source);
+    Ok(Ctx {
+        config: config.clone(),
+        root: config.root.clone(),
+        now,
+        profile_zone,
+        model_config,
+        config_source,
+        config_doc,
+        claims,
+        executions,
+        router,
+        ledger,
+        queue,
+        delivery_env,
+        run_budget: Some(Arc::new(AtomicUsize::new(0))),
+        run_limit: config.max_jobs_per_tick.max(1),
+    })
+}
+
+/// Fire an existing cron job in response to an external event (upstream
+/// `tools.cronjob_tools.execute_job_for_event`): resolve the job ref (ID or case-insensitive
+/// name), stamp the transient per-run context through the manual-run path, then claim and execute
+/// the job immediately in-process with the full scheduler body (delivery, incidents, output
+/// archive). Unknown/ambiguous refs fail cleanly without touching the store.
+pub async fn execute_job_for_event(
+    config: &SchedulerConfig,
+    job_ref: &str,
+    extra_prompt: Option<&str>,
+) -> Result<hermes_gateway::webhook::cron::CronTriggerOutcome> {
+    use hermes_gateway::webhook::cron::CronTriggerOutcome;
+    if hermes_config::estop::is_engaged(&config.root) {
+        return Ok(CronTriggerOutcome::Failed {
+            error: "Hermes is paused".to_owned(),
+        });
+    }
+    let resolved_job = match cron_list::resolve_job(&config.root, job_ref) {
+        Ok(Some(job)) => job,
+        Ok(None) => return Ok(CronTriggerOutcome::NotFound),
+        Err(error) => {
+            return Ok(CronTriggerOutcome::Failed {
+                error: format!("{error:#}"),
+            });
+        }
+    };
+    let Some(job_id) = resolved_job
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(CronTriggerOutcome::NotFound);
+    };
+    if let Err(error) = hermes_tools::cronjob_manage::api_cron_trigger(
+        &config.root,
+        &job_id,
+        extra_prompt,
+    ) {
+        return Ok(CronTriggerOutcome::Failed { error });
+    }
+    let now = Utc::now();
+    let ctx = match build_scheduler_ctx(config, now).await {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            return Ok(CronTriggerOutcome::Failed {
+                error: format!("{error:#}"),
+            });
+        }
+    };
+    let cancel = CancellationToken::new();
+    match job(&ctx, &job_id, &cancel).await {
+        Ok((_lines, true, _missed)) => Ok(CronTriggerOutcome::Executed),
+        Ok((lines, false, _missed)) => Ok(CronTriggerOutcome::Failed {
+            error: if lines.is_empty() {
+                "job was not executed".to_owned()
+            } else {
+                lines.join("; ")
+            },
+        }),
+        Err(error) => Ok(CronTriggerOutcome::Failed {
+            error: format!("{error:#}"),
+        }),
+    }
+}
+
+/// Wire the CLI scheduler's in-process event runner into the gateway webhook `cron_job` path.
+pub fn install_gateway_event_runner() {
+    hermes_gateway::webhook::cron::install_cron_event_runner(Some(Arc::new(|request| {
+        Box::pin(async move {
+            let mut config = SchedulerConfig::new(request.profile_root.clone());
+            if let Ok(messenger) =
+                hermes_gateway::serve::configured_messenger(&request.profile_root)
+                && !messenger.platform_ids().is_empty()
+            {
+                config = config.with_messenger(messenger);
+            }
+            match execute_job_for_event(&config, &request.job_ref, Some(&request.event_context))
+                .await
+            {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => Err(format!("{error:#}")),
+            }
+        })
+    })));
+}
+
 /// One bounded scheduler pass over the profile. Never loops; the caller owns iteration/shutdown.
 pub async fn tick(
     config: &SchedulerConfig,
@@ -2447,42 +2582,11 @@ pub async fn tick(
     if ids.is_empty() && !has_runtime_state {
         return Ok(report);
     }
-    let config_source = profiles::read_config(&config.root).unwrap_or_default();
-    let config_doc = hermes_config::document::parse_document(&config_source).unwrap_or(Value::Null);
-    let model_config = ModelConfig::parse_for_profile(&config.root, &config_source)
-        .context("read profile model settings")?;
-    let profile_zone = model_config
-        .timezone
-        .as_deref()
-        .map(str::parse::<Tz>)
-        .transpose()
-        .context("profile timezone must be a valid IANA timezone")?;
-    let claims = SqliteCronClaims::open(config.root.clone())
-        .await
-        .map_err(cron_run::adapter)?;
-    let executions = CronExecutions::open(config.root.clone()).map_err(cron_run::adapter)?;
-    let ledger = SqliteDeliveryLedger::open(config.root.clone());
-    let router = DeliveryRouter::with_ledger(ledger.clone());
-    let queue = DeliveryQueue::open(config.root.clone());
-    let delivery_env = build_delivery_env(&config.root, &config_source);
-    let max_parallel = resolve_max_parallel_workers(config, &config_doc);
-    let ctx = Ctx {
-        config: config.clone(),
-        root: config.root.clone(),
-        now,
-        profile_zone,
-        model_config,
-        config_source,
-        config_doc,
-        claims,
-        executions,
-        router,
-        ledger,
-        queue,
-        delivery_env,
-        run_budget: Some(Arc::new(AtomicUsize::new(0))),
-        run_limit: config.max_jobs_per_tick.max(1),
-    };
+    let max_parallel = resolve_max_parallel_workers(config, &{
+        let source = profiles::read_config(&config.root).unwrap_or_default();
+        hermes_config::document::parse_document(&source).unwrap_or(Value::Null)
+    });
+    let ctx = build_scheduler_ctx(config, now).await?;
 
     report.lines.append(&mut recover_stale_executions(&ctx)?);
     report.lines.extend(drain_delivery_queue(&ctx, 20).await);
@@ -3676,8 +3780,16 @@ fn record_run(
             complete(job);
             return;
         }
+        let restore_at = job.remove("manual_run_restore_at");
         if let Some(next) = fresh_next {
             job.insert("next_run_at".into(), json!(next.to_rfc3339()));
+            if let Some(stamp) = restore_at.as_ref().and_then(Value::as_str)
+                && DateTime::parse_from_rfc3339(stamp)
+                    .ok()
+                    .is_some_and(|value| value.with_timezone(&Utc) > ctx.now)
+            {
+                job.insert("next_run_at".into(), json!(stamp));
+            }
             if job.get("state").and_then(Value::as_str) != Some("paused") {
                 job.insert("state".into(), json!("scheduled"));
             }
@@ -5451,4 +5563,74 @@ mod tests {
             "alerted"
         );
     }
+
+    #[tokio::test]
+    async fn execute_job_for_event_claims_runs_with_transient_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": [{
+                "id": "job-event",
+                "name": "sweeper",
+                "prompt": "Review the queue",
+                "enabled": true,
+                "state": "scheduled",
+                "deliver": "log",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": "2030-01-01T00:00:00+00:00"
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let fixture = root.join("fixture.json");
+        std::fs::write(&fixture, r#"[{"reply":{"type":"text","chunks":["done"]}}]"#).unwrap();
+        let config = SchedulerConfig::new(root.to_path_buf())
+            .with_fixture(Some(fixture))
+            .with_sender(|_target, _content| DeliveryResult {
+                target: "local".to_owned(),
+                success: true,
+                message_id: None,
+                error: None,
+            });
+        let outcome = execute_job_for_event(
+            &config,
+            "sweeper",
+            Some("This run was triggered by webhook event 'push' on route 'r'."),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            hermes_gateway::webhook::cron::CronTriggerOutcome::Executed
+        );
+        let stored: Value = serde_json::from_slice(
+            &std::fs::read(root.join("cron/jobs.json")).unwrap(),
+        )
+        .unwrap();
+        let job = &stored["jobs"][0];
+        assert!(job.get("last_run_at").is_some());
+        assert_eq!(job["last_status"], "ok");
+        assert!(job.get("manual_run_prompt").is_none());
+        // The original future schedule is restored after the manual event fire.
+        assert_eq!(job["next_run_at"], "2030-01-01T00:00:00+00:00");
+        // The archived run document carries the transient event context.
+        let outputs = std::fs::read_dir(root.join("cron/output/job-event")).unwrap();
+        let text = outputs
+            .filter_map(|entry| entry.ok())
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Review the queue"), "{text}");
+        let missing = execute_job_for_event(&config, "missing", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            missing,
+            hermes_gateway::webhook::cron::CronTriggerOutcome::NotFound
+        );
+    }
+
 }

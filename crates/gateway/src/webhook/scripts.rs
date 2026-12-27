@@ -264,20 +264,200 @@ fn script_working_dir(path: &Path) -> PathBuf {
     }
 }
 
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn refused_passthrough(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    hermes_exec::is_provider_credential(name)
+        || upper.starts_with("HERMES_")
+        || matches!(
+            upper.as_str(),
+            "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+                | "BWS_ACCESS_TOKEN"
+                | "OP_SERVICE_ACCOUNT_TOKEN"
+        )
+}
+
+/// `terminal.env_passthrough` overlay from the profile config, resolved through the profile's
+/// dotenv scope. Provider/Hermes-managed credentials stay refused even when listed.
+pub fn profile_env_passthrough(root: &Path) -> Vec<(String, String)> {
+    let Ok(source) = hermes_config::profile_config::read_config(root) else {
+        return Vec::new();
+    };
+    let Ok(document) = hermes_config::document::parse_document(&source) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = match document
+        .get("terminal")
+        .and_then(|terminal| terminal.get("env_passthrough"))
+    {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|name| name.trim().to_owned())
+            .collect(),
+        Some(Value::String(text)) => text
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    let mut overlay = Vec::new();
+    for name in names {
+        if !valid_env_name(&name) || refused_passthrough(&name) {
+            continue;
+        }
+        let value = profile_env
+            .resolve(&name, |key| std::env::var(key).ok())
+            .or_else(|| std::env::var(&name).ok())
+            .filter(|value| !value.is_empty());
+        if let Some(value) = value {
+            overlay.push((name, value));
+        }
+    }
+    overlay
+}
+
+/// Upstream Windows uv-venv launcher seam: `pythonw.exe` discards captured output and uv venv
+/// shims re-exec the base interpreter. Return the real interpreter plus the venv env overlay.
+pub fn windows_python_invocation(
+    python_exe: &str,
+    existing_pythonpath: Option<&str>,
+) -> (String, Vec<(String, String)>) {
+    let mut interpreter = PathBuf::from(python_exe);
+    let venv_dir = interpreter
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut overlay = Vec::new();
+    if interpreter
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("pythonw.exe"))
+    {
+        let sibling = interpreter.with_file_name("python.exe");
+        if sibling.exists() {
+            interpreter = sibling;
+        }
+    }
+    let cfg = read_pyvenv_cfg(&venv_dir);
+    let home = cfg.get("home").map(String::as_str).unwrap_or("");
+    let site_packages = venv_dir.join("Lib").join("site-packages");
+    if cfg.contains_key("uv") && !home.is_empty() {
+        let base_python = Path::new(home).join("python.exe");
+        if base_python.exists() && site_packages.exists() {
+            interpreter = base_python;
+            overlay.push((
+                "VIRTUAL_ENV".to_owned(),
+                venv_dir.to_string_lossy().into_owned(),
+            ));
+            let mut entries = vec![site_packages.to_string_lossy().into_owned()];
+            if let Some(existing) = existing_pythonpath.filter(|value| !value.is_empty()) {
+                entries.push(existing.to_owned());
+            }
+            overlay.push((
+                "PYTHONPATH".to_owned(),
+                std::env::join_paths(entries)
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+    (interpreter.to_string_lossy().into_owned(), overlay)
+}
+
+fn read_pyvenv_cfg(venv_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(venv_dir.join("pyvenv.cfg")) else {
+        return std::collections::BTreeMap::new();
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect()
+}
+
+/// Upstream Windows bootstrap argv: process venv `.pth` files through `site.addsitedir` while
+/// preserving `python script.py`'s `sys.path[0]` and `runpy.run_path` semantics.
+pub fn windows_bootstrap_argv(
+    python_exe: &str,
+    overlay: &[(String, String)],
+    script_path: &str,
+) -> Vec<String> {
+    let site_packages = overlay
+        .iter()
+        .find(|(key, _)| key == "PYTHONPATH")
+        .and_then(|(_, value)| {
+            std::env::split_paths(value)
+                .find(|path| path.file_name().is_some_and(|name| name == "site-packages"))
+        })
+        .or_else(|| {
+            overlay
+                .iter()
+                .find(|(key, _)| key == "VIRTUAL_ENV")
+                .map(|(_, value)| Path::new(value).join("Lib").join("site-packages"))
+        });
+    let Some(site_packages) = site_packages.filter(|path| path.is_dir()) else {
+        return vec![python_exe.to_owned(), script_path.to_owned()];
+    };
+    let site = site_packages
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
+    let bootstrap = format!(
+        "import os, runpy, site, sys;site.addsitedir('{site}');script = sys.argv[1];sys.argv = [script] + sys.argv[2:];sys.path.insert(0, os.path.dirname(os.path.abspath(script)));runpy.run_path(script, run_name='__main__')"
+    );
+    vec![
+        python_exe.to_owned(),
+        "-c".to_owned(),
+        bootstrap,
+        script_path.to_owned(),
+    ]
+}
+
 fn script_command(profile_root: &Path, path: &Path) -> Result<Command, String> {
     let extension = path
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let mut python_overlay: Vec<(String, String)> = Vec::new();
     let mut command = if matches!(extension.as_str(), "sh" | "bash") {
         let mut command = Command::new(bash_executable());
         command.arg(shell_script_arg(path));
         command
     } else {
-        let mut command = Command::new(python_executable(profile_root));
-        command.arg(clean_script_path(path));
-        command
+        let python = python_executable(profile_root);
+        let clean_path = clean_script_path(path);
+        let existing_pythonpath = std::env::var("PYTHONPATH").ok();
+        let (python, overlay) = if cfg!(windows) {
+            windows_python_invocation(&python, existing_pythonpath.as_deref())
+        } else {
+            (python, Vec::new())
+        };
+        python_overlay = overlay.clone();
+        if cfg!(windows) && !overlay.is_empty() {
+            let mut argv = windows_bootstrap_argv(&python, &overlay, &clean_path);
+            let executable = argv.remove(0);
+            let mut command = Command::new(executable);
+            command.args(argv);
+            command
+        } else {
+            let mut command = Command::new(python);
+            command.arg(clean_path);
+            command
+        }
     };
     command.current_dir(script_working_dir(path));
     command
@@ -293,7 +473,15 @@ fn script_command(profile_root: &Path, path: &Path) -> Result<Command, String> {
             command.env(key, value);
         }
     }
+    for (key, value) in python_overlay {
+        command.env(key, value);
+    }
+    // Bridge the owning profile home and apply its explicit `terminal.env_passthrough`
+    // overlay resolved from the profile dotenv scope.
     command.env("HERMES_HOME", profile_root);
+    for (name, value) in profile_env_passthrough(profile_root) {
+        command.env(name, value);
+    }
     Ok(command)
 }
 
@@ -606,4 +794,75 @@ mod tests {
                 .ignored()
         );
     }
+
+    #[test]
+    fn env_passthrough_overlay_reads_profile_scope_and_refuses_provider_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(
+            root.join("config.yaml"),
+            "terminal:\n  env_passthrough: [WEBHOOK_PASSTHROUGH_TEST, OPENAI_API_KEY, HERMES_PROFILE, BAD-NAME]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "WEBHOOK_PASSTHROUGH_TEST=from-profile\nOPENAI_API_KEY=sk-never\n",
+        )
+        .unwrap();
+        let overlay = profile_env_passthrough(root);
+        assert_eq!(
+            overlay,
+            vec![(
+                "WEBHOOK_PASSTHROUGH_TEST".to_owned(),
+                "from-profile".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn windows_uv_venv_bootstrap_seam_preserves_site_packages() {
+        let directory = tempfile::tempdir().unwrap();
+        let venv = directory.path().join("venv");
+        let scripts = venv.join("Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let site_packages = venv.join("Lib").join("site-packages");
+        std::fs::create_dir_all(&site_packages).unwrap();
+        let base = directory.path().join("base").join("python.exe");
+        std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+        std::fs::write(&base, b"fake").unwrap();
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            format!("home = {}\nuv = 0.5\n", base.parent().unwrap().display()),
+        )
+        .unwrap();
+        let launcher = scripts.join("pythonw.exe");
+        std::fs::write(&launcher, b"fake").unwrap();
+        std::fs::write(scripts.join("python.exe"), b"fake").unwrap();
+        let (python, overlay) =
+            windows_python_invocation(launcher.to_str().unwrap(), Some("/existing/pythonpath"));
+        assert_eq!(python, base.to_string_lossy());
+        assert_eq!(
+            overlay
+                .iter()
+                .find(|(key, _)| key == "VIRTUAL_ENV")
+                .map(|(_, value)| value.as_str()),
+            Some(venv.to_string_lossy().as_ref())
+        );
+        let pythonpath = overlay
+            .iter()
+            .find(|(key, _)| key == "PYTHONPATH")
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        assert!(pythonpath.contains(&site_packages.to_string_lossy().to_string()));
+        assert!(pythonpath.contains("/existing/pythonpath"));
+        let argv = windows_bootstrap_argv(&python, &overlay, "C:/scripts/run.py");
+        assert_eq!(argv[0], python);
+        assert_eq!(argv[1], "-c");
+        assert!(argv[2].contains("site.addsitedir"));
+        assert_eq!(argv[3], "C:/scripts/run.py");
+        // Missing site-packages falls back to a plain invocation.
+        let plain = windows_bootstrap_argv(&python, &[], "run.py");
+        assert_eq!(plain, vec![python, "run.py".to_owned()]);
+    }
+
 }

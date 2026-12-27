@@ -16,6 +16,7 @@ pub mod delivery;
 pub mod filters;
 pub mod mirror;
 pub mod outbound;
+pub mod outbound_runtime;
 pub mod scripts;
 pub mod subscriptions;
 
@@ -45,7 +46,7 @@ use crate::platform::{
 use crate::registry::{PlatformEntry, PlatformSource};
 use hermes_tools::messaging::PlatformMessenger;
 
-use coalesce::{Coalescer, SettledEvent};
+use coalesce::{CoalesceStore, Coalescer, SettledEvent, StoredPending};
 use cron::{CronTriggerFn, CronTriggerOutcome, CronTriggerRequest};
 use delivery::{DeliveryDestination, GhCommentRequest, GhRunner};
 use filters::{
@@ -56,9 +57,10 @@ use scripts::ScriptOutcome;
 
 pub use outbound::{
     DeliveryOutcome, OutboundDelivery, OutboundWebhookDispatcher, OutboundWebhookTarget,
-    build_delivery, deliver_with_client, iter_configured_targets, safe_mode_enabled,
-    serialize_payload,
+    build_delivery, deliver_with_client, flush_registered, iter_configured_targets,
+    iter_profile_targets, safe_mode_enabled, serialize_payload,
 };
+pub use outbound_runtime::{OutboundWebhookHooks, flush_process_queue};
 
 pub const DEFAULT_HOST: &str = "0.0.0.0";
 pub const DEFAULT_PORT: u16 = 8644;
@@ -318,9 +320,134 @@ struct DeliveryInfo {
     created_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStatKey {
+    len: u64,
+    modified_nanos: u128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+fn metadata_stat_key(metadata: &std::fs::Metadata) -> FileStatKey {
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileStatKey {
+            len: metadata.len(),
+            modified_nanos,
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            ctime_secs: metadata.ctime(),
+            ctime_nanos: metadata.ctime_nsec(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        FileStatKey {
+            len: metadata.len(),
+            modified_nanos,
+        }
+    }
+}
+
+fn stat_key_for(path: &Path) -> std::io::Result<FileStatKey> {
+    std::fs::metadata(path).map(|metadata| metadata_stat_key(&metadata))
+}
+
+#[derive(Debug, Default)]
+struct DynamicCache {
+    stat: Option<FileStatKey>,
+    routes: BTreeMap<String, Value>,
+}
+
+fn resolve_profile_root(base: &Path, profile: Option<&str>) -> PathBuf {
+    let Some(name) = profile
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "default")
+    else {
+        return base.to_path_buf();
+    };
+    if base.file_name().and_then(|value| value.to_str()) == Some(name)
+        && base
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|value| value.to_str())
+            == Some("profiles")
+    {
+        return base.to_path_buf();
+    }
+    let state_root = base
+        .parent()
+        .filter(|parent| {
+            parent.file_name().and_then(|value| value.to_str()) == Some("profiles")
+        })
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| base.to_path_buf());
+    state_root.join("profiles").join(name)
+}
+
+/// Persist coalescer windows in the base profile's webhook state ledger. Events for routed
+/// profiles still carry their profile name in the serialized snapshot so dispatch stays scoped.
+struct LedgerCoalesceStore {
+    root: PathBuf,
+}
+
+impl CoalesceStore for LedgerCoalesceStore {
+    fn save(&self, group_key: &str, event: &SettledEvent, settle_at: f64, updated_at: f64) {
+        let Ok(event_json) = serde_json::to_string(event) else {
+            return;
+        };
+        let ledger = hermes_sqlite::SqliteWebhookLedger::open(&self.root);
+        if let Err(error) = ledger.save_coalesce(group_key, &event_json, settle_at, updated_at) {
+            eprintln!("[webhook] coalescer persistence save failed: {error}");
+        }
+    }
+
+    fn remove(&self, group_key: &str) {
+        let ledger = hermes_sqlite::SqliteWebhookLedger::open(&self.root);
+        if let Err(error) = ledger.remove_coalesce(group_key) {
+            eprintln!("[webhook] coalescer persistence remove failed: {error}");
+        }
+    }
+
+    fn load(&self) -> Vec<StoredPending> {
+        let ledger = hermes_sqlite::SqliteWebhookLedger::open(&self.root);
+        match ledger.load_coalesce() {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|row| {
+                    let event: SettledEvent = serde_json::from_str(&row.event_json).ok()?;
+                    Some(StoredPending {
+                        group_key: row.group_key,
+                        event,
+                        settle_at: row.settle_at,
+                        updated_at: row.updated_at,
+                    })
+                })
+                .collect(),
+            Err(error) => {
+                eprintln!("[webhook] coalescer persistence load failed: {error}");
+                Vec::new()
+            }
+        }
+    }
+}
+
 struct Inner {
     config: WebhookConfig,
-    dynamic: Mutex<BTreeMap<String, Value>>,
+    dynamic: Mutex<DynamicCache>,
     seen: Mutex<HashMap<String, Instant>>,
     rate: Mutex<HashMap<String, VecDeque<Instant>>>,
     delivery_info: Mutex<HashMap<String, DeliveryInfo>>,
@@ -596,31 +723,8 @@ impl Inner {
     /// launch profile home; `/p/<profile>/` routes resolve to that named profile's directory
     /// under the state root (matching `hermes_cli.profiles.get_profile_dir`).
     fn profile_root_for(&self, profile: Option<&str>) -> Option<PathBuf> {
-        let base = self.profile_root()?;
-        let Some(name) = profile
-            .map(str::trim)
-            .filter(|name| !name.is_empty() && *name != "default")
-        else {
-            return Some(base.to_path_buf());
-        };
-        if base.file_name().and_then(|value| value.to_str()) == Some(name)
-            && base
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|value| value.to_str())
-                == Some("profiles")
-        {
-            return Some(base.to_path_buf());
-        }
-        let state_root = base
-            .parent()
-            .filter(|parent| {
-                parent.file_name().and_then(|value| value.to_str()) == Some("profiles")
-            })
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| base.to_path_buf());
-        Some(state_root.join("profiles").join(name))
+        self.profile_root()
+            .map(|base| resolve_profile_root(base, profile))
     }
 
     fn reload_dynamic_routes(&self) {
@@ -628,25 +732,55 @@ impl Inner {
             return;
         };
         let path = root.join(DYNAMIC_ROUTES_FILENAME);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            if self
-                .dynamic
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
-            {
+        let stat = match stat_key_for(&path) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut cache = self
+                    .dynamic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache.stat.is_some() || !cache.routes.is_empty() {
+                    cache.routes.clear();
+                    cache.stat = None;
+                }
                 return;
             }
-            self.dynamic
+            Err(error) => {
+                eprintln!("[webhook] Failed to stat dynamic routes: {error}");
+                return;
+            }
+        };
+        {
+            let cache = self
+                .dynamic
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.stat.as_ref() == Some(&stat) {
+                return;
+            }
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
-        let Ok(Value::Object(entries)) =
-            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
-        else {
-            return;
+        let parsed = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'));
+        let entries = match parsed {
+            Ok(Value::Object(entries)) => entries,
+            Ok(_) => {
+                // Keep the last good snapshot and remember this version so it is parsed once.
+                self.dynamic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stat = Some(stat);
+                return;
+            }
+            Err(error) => {
+                eprintln!("[webhook] Failed to parse dynamic routes: {error}");
+                self.dynamic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stat = Some(stat);
+                return;
+            }
         };
         let mut allowed = BTreeMap::new();
         for (name, route) in entries {
@@ -680,10 +814,12 @@ impl Inner {
             }
             allowed.insert(name, route);
         }
-        *self
+        let mut cache = self
             .dynamic
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = allowed;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.routes = allowed;
+        cache.stat = Some(stat);
     }
 
     fn route(&self, name: &str) -> Option<Value> {
@@ -692,12 +828,27 @@ impl Inner {
             self.dynamic
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .routes
                 .get(name)
                 .cloned()
         })
     }
 
-    fn record_rate_limit_hit(&self, route_name: &str, now: Instant) -> bool {
+    fn record_rate_limit_hit(&self, route_name: &str, now: Instant, profile: Option<&str>) -> bool {
+        if let Some(root) = self.profile_root_for(profile) {
+            let ledger = hermes_sqlite::SqliteWebhookLedger::open(root);
+            match ledger.record_rate_hit(
+                route_name,
+                now_epoch(),
+                RATE_WINDOW_SECONDS as f64,
+                self.config.rate_limit,
+            ) {
+                Ok(allowed) => return allowed,
+                Err(error) => {
+                    eprintln!("[webhook] durable rate-limit ledger unavailable: {error}");
+                }
+            }
+        }
         let mut windows = self
             .rate
             .lock()
@@ -714,6 +865,58 @@ impl Inner {
         }
         window.push_back(now);
         true
+    }
+
+    fn record_receipt(
+        &self,
+        profile: Option<&str>,
+        route_name: &str,
+        delivery_id: &str,
+        status: &str,
+    ) {
+        let Some(root) = self.profile_root_for(profile) else {
+            return;
+        };
+        let identity = format!(
+            "{}|{}|{}",
+            profile.unwrap_or("default"),
+            route_name,
+            delivery_id
+        );
+        let ledger = hermes_sqlite::SqliteWebhookLedger::open(root);
+        if let Err(error) = ledger.record_receipt(
+            &identity,
+            route_name,
+            profile,
+            delivery_id,
+            status,
+            now_epoch(),
+            IDEMPOTENCY_TTL_SECONDS,
+        ) {
+            eprintln!("[webhook] durable admission receipt failed: {error}");
+        }
+    }
+
+    fn update_receipt(
+        &self,
+        profile: Option<&str>,
+        route_name: &str,
+        delivery_id: &str,
+        status: &str,
+    ) {
+        let Some(root) = self.profile_root_for(profile) else {
+            return;
+        };
+        let identity = format!(
+            "{}|{}|{}",
+            profile.unwrap_or("default"),
+            route_name,
+            delivery_id
+        );
+        let ledger = hermes_sqlite::SqliteWebhookLedger::open(root);
+        if let Err(error) = ledger.update_receipt_status(&identity, status, now_epoch()) {
+            eprintln!("[webhook] durable admission receipt update failed: {error}");
+        }
     }
 
     fn record_delivery_id(&self, identity: &str, profile: Option<&str>, now: Instant) -> bool {
@@ -969,10 +1172,15 @@ impl Inner {
         let route = route_name.to_owned();
         tokio::spawn(async move {
             match trigger(request).await {
-                Ok(CronTriggerOutcome::Queued) => {}
+                Ok(CronTriggerOutcome::Queued) | Ok(CronTriggerOutcome::Executed) => {}
                 Ok(CronTriggerOutcome::NotFound) => {
                     eprintln!(
                         "[webhook] cron-trigger job={job} route={route} did not complete cleanly: job not found"
+                    );
+                }
+                Ok(CronTriggerOutcome::Failed { error }) => {
+                    eprintln!(
+                        "[webhook] cron-trigger job={job} route={route} did not complete cleanly: {error}"
                     );
                 }
                 Err(error) => {
@@ -1016,6 +1224,7 @@ impl Inner {
             );
         }
         self.prune_delivery_info(now);
+        let profile_for_receipt = profile.clone();
         let mut source = SessionSource::new(PlatformId::new("webhook"), identity);
         source.chat_name = Some(format!("webhook/{route_name}"));
         source.chat_type = ChatType::Dm;
@@ -1038,7 +1247,9 @@ impl Inner {
         sender
             .send(event)
             .await
-            .map_err(|_| anyhow::anyhow!("webhook inbound channel closed"))
+            .map_err(|_| anyhow::anyhow!("webhook inbound channel closed"))?;
+        self.record_receipt(profile_for_receipt.as_deref(), route_name, delivery_id, "admitted");
+        Ok(())
     }
 
     async fn dispatch_settled(&self, event: SettledEvent) {
@@ -1066,8 +1277,20 @@ impl Inner {
                 "[webhook] Coalesced delivery {delivery_id} on route {} was not admitted",
                 event.route_name
             );
+            self.record_receipt(
+                event.profile.as_deref(),
+                &event.route_name,
+                &delivery_id,
+                "admission_failed",
+            );
             self.release_delivery_id_for(&identity, event.profile.as_deref());
             for superseded in &event.superseded {
+                self.record_receipt(
+                    event.profile.as_deref(),
+                    &event.route_name,
+                    superseded,
+                    "admission_failed",
+                );
                 self.release_delivery_id_for(
                     &format!(
                         "{}|{}|{}",
@@ -1078,6 +1301,13 @@ impl Inner {
                     event.profile.as_deref(),
                 );
             }
+        } else {
+            self.update_receipt(
+                event.profile.as_deref(),
+                &event.route_name,
+                &delivery_id,
+                "settled",
+            );
         }
     }
 }
@@ -1096,37 +1326,70 @@ fn route_matches_profile(route: &Value, request_profile: Option<&str>) -> bool {
     !configured.is_empty() && configured == request_profile.unwrap_or("default")
 }
 
+fn write_private_value(root: &Path, filename: &str, value: &Value) -> std::io::Result<()> {
+    std::fs::create_dir_all(root)?;
+    let path = root.join(filename);
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(root)?;
+    std::io::Write::write_all(&mut temporary, text.as_bytes())?;
+    std::io::Write::write_all(&mut temporary, b"\n")?;
+    temporary.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    temporary
+        .persist(&path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn read_private_object(path: &Path) -> serde_json::Map<String, Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return serde_json::Map::new();
+    };
+    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// Persist the MCP replay cursor beside the route without clobbering the route's stored grant
+/// (`subscription_id`, `refresh_before`, `granted_at`, `url`), writing atomically at 0600.
 fn store_mcp_cursor(root: &Path, route_name: &str, cursor: &str) {
     let path = root.join(MCP_STATE_FILENAME);
-    let mut state = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .unwrap_or_else(|| json!({}));
-    if !state.is_object() {
-        state = json!({});
+    let mut state = read_private_object(&path);
+    let mut entry = state
+        .get(route_name)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("cursor".to_owned(), Value::String(cursor.to_owned()));
+    state.insert(route_name.to_owned(), Value::Object(entry));
+    if let Err(error) = write_private_value(root, MCP_STATE_FILENAME, &Value::Object(state)) {
+        eprintln!("[webhook] MCP event cursor write failed: {error}");
     }
-    state[route_name] = json!({"cursor": cursor});
-    let _ = std::fs::write(
-        path,
-        serde_json::to_string_pretty(&state).unwrap_or_default(),
-    );
 }
 
 fn remove_mcp_route(root: &Path, route_name: &str) {
-    for filename in [DYNAMIC_ROUTES_FILENAME, MCP_STATE_FILENAME] {
-        let path = root.join(filename);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if let Some(map) = value.as_object_mut() {
-            map.remove(route_name);
-            let _ = std::fs::write(
-                path,
-                serde_json::to_string_pretty(&value).unwrap_or_default(),
-            );
+    if subscriptions::subscriptions_path(root).exists() {
+        let _ = subscriptions::mutate_subscriptions(root, |subscriptions| {
+            subscriptions.remove(route_name);
+            Ok(())
+        });
+    }
+    let state_path = root.join(MCP_STATE_FILENAME);
+    if state_path.exists() {
+        let mut state = read_private_object(&state_path);
+        state.remove(route_name);
+        if let Err(error) =
+            write_private_value(root, MCP_STATE_FILENAME, &Value::Object(state))
+        {
+            eprintln!("[webhook] MCP event state removal failed: {error}");
         }
     }
 }
@@ -1221,14 +1484,14 @@ async fn handle_webhook(
             &format!("Unknown route: {route_name}"),
         );
     }
+    let profile = request_profile.clone();
     let now_instant = Instant::now();
-    if !inner.record_rate_limit_hit(&route_name, now_instant) {
+    if !inner.record_rate_limit_hit(&route_name, now_instant, profile.as_deref()) {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     let Some(mut payload) = parse_body(&body) else {
         return error_response(StatusCode::BAD_REQUEST, "Cannot parse body");
     };
-    let profile = request_profile.clone();
     if mcp_event_block(&route_config).is_some() && payload.is_object() {
         if let Some(kind) = payload.get("type").and_then(Value::as_str) {
             match kind {
@@ -1246,25 +1509,26 @@ async fn handle_webhook(
                     return json_response(StatusCode::OK, json!({"challenge": challenge}));
                 }
                 "terminated" => {
-                    if let Some(root) = inner.profile_root() {
-                        remove_mcp_route(root, &route_name);
+                    if let Some(root) = inner.profile_root_for(profile.as_deref()) {
+                        remove_mcp_route(&root, &route_name);
                         inner
                             .dynamic
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .routes
                             .remove(&route_name);
                     }
                     return json_response(StatusCode::OK, json!({"status": "terminated"}));
                 }
                 "gap" => {
                     if let (Some(root), Some(cursor)) = (
-                        inner.profile_root(),
+                        inner.profile_root_for(profile.as_deref()),
                         payload
                             .get("cursor")
                             .and_then(Value::as_str)
                             .filter(|c| !c.is_empty()),
                     ) {
-                        store_mcp_cursor(root, &route_name, cursor);
+                        store_mcp_cursor(&root, &route_name, cursor);
                     }
                     return json_response(StatusCode::OK, json!({"status": "gap"}));
                 }
@@ -1277,13 +1541,13 @@ async fn handle_webhook(
             }
         }
         if let (Some(root), Some(cursor)) = (
-            inner.profile_root(),
+            inner.profile_root_for(profile.as_deref()),
             payload
                 .get("cursor")
                 .and_then(Value::as_str)
                 .filter(|c| !c.is_empty()),
         ) {
-            store_mcp_cursor(root, &route_name, cursor);
+            store_mcp_cursor(&root, &route_name, cursor);
         }
     }
     let mut delivery_id = mcp_event_delivery_id(&route_config, &payload)
@@ -1389,6 +1653,7 @@ async fn handle_webhook(
         );
     }
     if let Some(job_ref) = cron_job.as_deref() {
+        inner.record_receipt(profile.as_deref(), &route_name, &delivery_id, "cron_queued");
         inner.fire_cron_trigger(
             profile.clone(),
             &route_name,
@@ -1419,11 +1684,18 @@ async fn handle_webhook(
         );
         let result = inner.deliver_message(&destination, &prompt).await;
         if result.success {
+            inner.record_receipt(profile.as_deref(), &route_name, &delivery_id, "delivered");
             return json_response(
                 StatusCode::OK,
                 json!({"status": "delivered", "route": route_name, "target": deliver, "delivery_id": delivery_id}),
             );
         }
+        inner.record_receipt(
+            profile.as_deref(),
+            &route_name,
+            &delivery_id,
+            "delivery_failed",
+        );
         return json_response(
             StatusCode::BAD_GATEWAY,
             json!({"status": "error", "error": "Delivery failed", "delivery_id": delivery_id}),
@@ -1447,6 +1719,12 @@ async fn handle_webhook(
             route_config.clone(),
             now,
         ) {
+            inner.record_receipt(
+                profile.as_deref(),
+                &route_name,
+                &delivery_id,
+                "coalesced",
+            );
             return json_response(
                 StatusCode::ACCEPTED,
                 json!({"status": "coalesced", "route": route_name, "event": event_type, "delivery_id": delivery_id}),
@@ -1470,6 +1748,12 @@ async fn handle_webhook(
             json!({"status": "accepted", "route": route_name, "event": event_type, "delivery_id": delivery_id}),
         ),
         Err(error) => {
+            inner.record_receipt(
+                profile.as_deref(),
+                &route_name,
+                &delivery_id,
+                "admission_failed",
+            );
             inner.release_delivery_id_for(&identity, profile.as_deref());
             eprintln!("[webhook] admission failed for {route_name}: {error:#}");
             error_response(
@@ -1500,14 +1784,22 @@ impl WebhookPlatform {
             fatal_error: Mutex::default(),
         });
         let weak = Arc::downgrade(&inner);
-        let _ = inner.coalescer.set(Coalescer::new(Arc::new(move |event| {
+        let dispatch: coalesce::DispatchFn = Arc::new(move |event| {
             let weak = weak.clone();
             Box::pin(async move {
                 if let Some(inner) = weak.upgrade() {
                     inner.dispatch_settled(event).await;
                 }
-            })
-        })));
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        });
+        let coalescer = match inner.profile_root().map(Path::to_path_buf) {
+            Some(root) => Coalescer::with_store(
+                dispatch,
+                Arc::new(LedgerCoalesceStore { root }),
+            ),
+            None => Coalescer::new(dispatch),
+        };
+        let _ = inner.coalescer.set(coalescer);
         Ok(Self {
             inner,
             listener: Mutex::default(),
@@ -1685,6 +1977,9 @@ impl Platform for WebhookPlatform {
             .inbound
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(inbound);
+        if let Some(engine) = self.inner.coalescer.get() {
+            engine.restore(now_epoch()).await;
+        }
         let stop = tokio_util::sync::CancellationToken::new();
         *self
             .stop

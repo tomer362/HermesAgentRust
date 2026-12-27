@@ -1496,3 +1496,222 @@ async fn deliver_only_falls_back_to_profile_home_channel() {
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
     platform.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn dynamic_subscription_stat_cache_reload_keeps_last_good_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DYNAMIC_ROUTES_FILENAME);
+    let route = |name: &str| {
+        json!({
+            name: {
+                "secret": INSECURE_NO_AUTH,
+                "mcp_event": {"server": "s", "name": "evt"},
+                "prompt": "test {data}"
+            }
+        })
+        .to_string()
+    };
+    std::fs::write(&path, route("first")).unwrap();
+    let platform = WebhookPlatform::new(webhook_config(
+        json!({}),
+        json!({"profile_root": dir.path()}),
+    ))
+    .unwrap();
+    let inner = Arc::clone(&platform.inner);
+    let post = |route_name: &'static str, challenge: &'static str| {
+        let inner = Arc::clone(&inner);
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Request-ID", challenge.parse().unwrap());
+            let body = Bytes::from(
+                json!({"type": "verification", "challenge": challenge}).to_string(),
+            );
+            let response =
+                handle_webhook(inner, None, route_name.to_owned(), headers, body).await;
+            (response.status(), response_body(response).await)
+        }
+    };
+    assert_eq!(post("first", "c1").await.0, StatusCode::OK);
+
+    // Malformed replacement keeps the last good snapshot.
+    std::fs::write(&path, "{not json").unwrap();
+    let (status, body) = post("second", "c2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(post("first", "c3").await.0, StatusCode::OK);
+
+    // Atomic replacement (different inode/length) reloads the new route.
+    std::fs::write(&path, route("second-route")).unwrap();
+    assert_eq!(post("second-route", "c4").await.0, StatusCode::OK);
+    assert_eq!(post("first", "c5").await.0, StatusCode::NOT_FOUND);
+
+    // Removing the file clears dynamic routes.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(post("second-route", "c6").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn mcp_cursor_store_preserves_grant_and_terminated_removes_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let route_name = "mcp-feed";
+    std::fs::write(
+        dir.path().join(DYNAMIC_ROUTES_FILENAME),
+        json!({
+            route_name: {
+                "secret": INSECURE_NO_AUTH,
+                "mcp_event": {"server": "ambush", "name": "feed.created"},
+                "prompt": "Event {eventId}: {data}"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(MCP_STATE_FILENAME),
+        json!({
+            route_name: {
+                "subscription_id": "sub_123",
+                "refresh_before": "2030-01-01T00:00:00Z",
+                "granted_at": 100.0,
+                "url": "https://example.test/webhooks/mcp-feed"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let platform = WebhookPlatform::new(webhook_config(
+        json!({}),
+        json!({"profile_root": dir.path()}),
+    ))
+    .unwrap();
+    let inner = Arc::clone(&platform.inner);
+    let post = |payload: Value| {
+        let inner = Arc::clone(&inner);
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Request-ID", "del-mcp".parse().unwrap());
+            let response = handle_webhook(
+                inner,
+                None,
+                route_name.to_owned(),
+                headers,
+                Bytes::from(payload.to_string()),
+            )
+            .await;
+            (response.status(), response_body(response).await)
+        }
+    };
+    assert_eq!(post(json!({"type": "gap", "cursor": "c-42"})).await.0, StatusCode::OK);
+    let state: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join(MCP_STATE_FILENAME)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state[route_name]["cursor"], "c-42");
+    assert_eq!(state[route_name]["subscription_id"], "sub_123");
+    assert_eq!(state[route_name]["refresh_before"], "2030-01-01T00:00:00Z");
+    assert_eq!(state[route_name]["url"], "https://example.test/webhooks/mcp-feed");
+    assert_eq!(post(json!({"type": "terminated"})).await.0, StatusCode::OK);
+    let routes_after = std::fs::read_to_string(dir.path().join(DYNAMIC_ROUTES_FILENAME))
+        .unwrap_or_default();
+    assert!(!routes_after.contains(route_name));
+    let state: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join(MCP_STATE_FILENAME)).unwrap(),
+    )
+    .unwrap();
+    assert!(state.get(route_name).is_none());
+}
+
+#[tokio::test]
+async fn durable_rate_limit_and_receipts_survive_platform_recreation() {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = json!({
+        "hook": {"secret": INSECURE_NO_AUTH, "prompt": "hi"}
+    });
+    let mut config = webhook_config(routes.clone(), json!({"profile_root": dir.path()}));
+    config.rate_limit = 1;
+    let first = WebhookPlatform::new(config.clone()).unwrap();
+    let post = |platform: &WebhookPlatform| {
+        let inner = Arc::clone(&platform.inner);
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Request-ID", "rate-delivery".parse().unwrap());
+            let response = handle_webhook(
+                inner,
+                None,
+                "hook".to_owned(),
+                headers,
+                Bytes::from_static(br#"{"n":1}"#),
+            )
+            .await;
+            (response.status(), response_body(response).await)
+        }
+    };
+    // No inbound listener: admission fails, but the rate hit and receipt are durable.
+    let (status, body) = post(&first).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let ledger = hermes_sqlite::SqliteWebhookLedger::open(dir.path());
+    assert_eq!(ledger.rate_count("hook", now_epoch(), 60.0).unwrap(), 1);
+    let receipt = ledger
+        .receipt("default|hook|rate-delivery")
+        .unwrap()
+        .expect("admission receipt");
+    assert_eq!(receipt.status, "admission_failed");
+    let second = WebhookPlatform::new(config).unwrap();
+    let (status, _) = post(&second).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_coalesced_group_dispatches_on_listener_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = json!({
+        "deploy": {
+            "secret": INSECURE_NO_AUTH,
+            "prompt": "Deploy {service}",
+            "coalesce": {"key": "service", "window_seconds": 30, "max_wait_seconds": 300}
+        }
+    });
+    let platform = Arc::new(
+        WebhookPlatform::new(webhook_config(
+            routes.clone(),
+            json!({"profile_root": dir.path()}),
+        ))
+        .unwrap(),
+    );
+    let event = SettledEvent {
+        route_name: "deploy".to_owned(),
+        event_type: "push".to_owned(),
+        profile: None,
+        route_config: routes["deploy"].clone(),
+        payload: json!({"service": "api"}),
+        prompt: "Deploy api".to_owned(),
+        delivery_id: "persisted-1".to_owned(),
+        first_at: now_epoch() - 60.0,
+        count: 1,
+        superseded: Vec::new(),
+    };
+    let ledger = hermes_sqlite::SqliteWebhookLedger::open(dir.path());
+    ledger
+        .save_coalesce(
+            "deploy|api",
+            &serde_json::to_string(&event).unwrap(),
+            now_epoch() - 1.0,
+            now_epoch() - 60.0,
+        )
+        .unwrap();
+    let runner = Arc::new(CollectRunner {
+        prompts: Mutex::default(),
+    });
+    let (addr, task, shutdown) = start_router(platform.clone(), runner.clone()).await;
+    let _ = addr;
+    for _ in 0..200 {
+        if !runner.prompts.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(runner.prompts.lock().unwrap().as_slice(), ["Deploy api"]);
+    assert!(ledger.load_coalesce().unwrap().is_empty());
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    platform.disconnect().await.unwrap();
+}

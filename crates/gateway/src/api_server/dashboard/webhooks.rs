@@ -18,6 +18,103 @@ use super::scope;
 use super::{json_error, state_write_lock};
 use crate::webhook::subscriptions::{self, ReplaceError};
 
+/// Result of the best-effort post-enable gateway restart seam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::api_server::dashboard) struct GatewayRestartOutcome {
+    pub started: bool,
+    pub pid: Option<u32>,
+    pub action: String,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+/// Injectable gateway restart launcher used by `POST /api/webhooks/enable`. The save stays
+/// authoritative: a failure is reported as `needs_restart` with `restart_error` instead of
+/// failing the enable request.
+pub(in crate::api_server::dashboard) trait GatewayRestartLauncher: Send + Sync {
+    fn restart(&self, profile: Option<&str>) -> GatewayRestartOutcome;
+}
+
+#[cfg(test)]
+pub(in crate::api_server::dashboard) struct DisabledGatewayRestart;
+
+#[cfg(test)]
+impl GatewayRestartLauncher for DisabledGatewayRestart {
+    fn restart(&self, _profile: Option<&str>) -> GatewayRestartOutcome {
+        GatewayRestartOutcome {
+            started: false,
+            pid: None,
+            action: "gateway-restart".to_owned(),
+            error: Some(
+                "automatic gateway restart is unavailable from this dashboard host; restart the gateway manually"
+                    .to_owned(),
+            ),
+            busy: false,
+        }
+    }
+}
+
+#[cfg(not(test))]
+pub(in crate::api_server::dashboard) struct ProcessGatewayRestart;
+
+#[cfg(not(test))]
+impl GatewayRestartLauncher for ProcessGatewayRestart {
+    fn restart(&self, profile: Option<&str>) -> GatewayRestartOutcome {
+        let executable = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                return GatewayRestartOutcome {
+                    started: false,
+                    pid: None,
+                    action: "gateway-restart".to_owned(),
+                    error: Some(format!("resolve hermes executable: {error}")),
+                    busy: false,
+                };
+            }
+        };
+        let mut command = std::process::Command::new(executable);
+        if let Some(profile) = profile.map(str::trim).filter(|name| !name.is_empty()) {
+            if profile != "default" {
+                command.arg("--profile").arg(profile);
+            }
+        }
+        command
+            .arg("gateway")
+            .arg("restart")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match command.spawn() {
+            Ok(child) => GatewayRestartOutcome {
+                started: true,
+                pid: Some(child.id()),
+                action: "gateway-restart".to_owned(),
+                error: None,
+                busy: false,
+            },
+            Err(error) => GatewayRestartOutcome {
+                started: false,
+                pid: None,
+                action: "gateway-restart".to_owned(),
+                error: Some(format!("spawn gateway restart: {error}")),
+                busy: false,
+            },
+        }
+    }
+}
+
+pub(in crate::api_server::dashboard) fn default_gateway_restart_launcher()
+-> std::sync::Arc<dyn GatewayRestartLauncher> {
+    #[cfg(test)]
+    {
+        std::sync::Arc::new(DisabledGatewayRestart)
+    }
+    #[cfg(not(test))]
+    {
+        std::sync::Arc::new(ProcessGatewayRestart)
+    }
+}
+
 fn resolve_root(state: &GatewayState, profile: Option<&str>) -> Result<PathBuf, Response> {
     let requested = profile.map(str::trim).filter(|value| !value.is_empty());
     match scope::resolve_requested(state, requested, true) {
@@ -66,14 +163,34 @@ pub(super) async fn enable_webhooks(State(state): State<GatewayState>, uri: Uri)
     })
     .await;
     match result {
-        Ok(Ok(())) => Json(json!({
-            "ok": true,
-            "platform": "webhook",
-            "enabled": true,
-            "needs_restart": true,
-            "restart_started": false,
-        }))
-        .into_response(),
+        Ok(Ok(())) => {
+            let requested_profile = profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| state.profile_name.clone());
+            let launcher = state.dashboard.gateway_restart_launcher();
+            let outcome = launcher.restart(requested_profile.as_deref());
+            let mut payload = json!({
+                "ok": true,
+                "platform": "webhook",
+                "enabled": true,
+                "needs_restart": !outcome.started,
+                "restart_started": outcome.started,
+                "restart_action": outcome.action,
+            });
+            if let Some(pid) = outcome.pid {
+                payload["restart_pid"] = json!(pid);
+            }
+            if let Some(error) = outcome.error {
+                payload["restart_error"] = json!(error);
+            }
+            if outcome.busy {
+                payload["restart_busy"] = json!(true);
+            }
+            Json(payload).into_response()
+        }
         Ok(Err(error)) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to enable webhook platform: {error:#}"),

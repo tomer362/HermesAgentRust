@@ -295,6 +295,7 @@ struct FakeImap {
     mails: Mutex<Vec<FakeMail>>,
     seen: Mutex<HashSet<String>>,
     fail_login: AtomicBool,
+    fail_unseen: AtomicBool,
 }
 
 async fn serve_imap(fake: Arc<FakeImap>) -> u16 {
@@ -353,6 +354,17 @@ async fn serve_imap(fake: Arc<FakeImap>) -> u16 {
                             let arg2 = sub.next().unwrap_or("").to_owned();
                             match subcommand.as_str() {
                                 "SEARCH" => {
+                                    if arg1.eq_ignore_ascii_case("UNSEEN")
+                                        && fake.fail_unseen.load(Ordering::Relaxed)
+                                    {
+                                        let _ = write
+                                            .write_all(
+                                                format!("{tag} NO search failed\r\n").as_bytes(),
+                                            )
+                                            .await;
+                                        let _ = write.flush().await;
+                                        continue;
+                                    }
                                     let uids: Vec<String> = if arg1.eq_ignore_ascii_case("UNSEEN") {
                                         let seen = fake.seen.lock().unwrap();
                                         fake.mails
@@ -960,4 +972,157 @@ fn registry_entry_and_settings_parse_email_sms_webhook() {
     assert!(webhook.enabled);
     assert_eq!(webhook.extra["secret"], json!("abc"));
     assert_eq!(webhook.extra["port"], json!(9001));
+}
+
+#[test]
+fn rfc2231_encoded_words_charsets_and_nested_multipart() {
+    use encoding_rs::GBK;
+    let (_, params) = parse_parameters("attachment; filename*=utf-8''%E4%BD%A0%E5%A5%BD.txt");
+    assert_eq!(params.get("filename").map(String::as_str), Some("你好.txt"));
+    let (_, continued) = parse_parameters(
+        "attachment; filename*0*=utf-8''%E4%BD%A0; filename*1*=%E5%A5%BD.txt",
+    );
+    assert_eq!(continued.get("filename").map(String::as_str), Some("你好.txt"));
+    let (_, plain_cont) = parse_parameters("attachment; filename*0=\"part-\"; filename*1=\"two.txt\"");
+    assert_eq!(plain_cont.get("filename").map(String::as_str), Some("part-two.txt"));
+    let (_, words) = parse_parameters(
+        "attachment; filename=\"=?utf-8?B?5L2g5aW9LnR4dA==?=\"",
+    );
+    assert_eq!(
+        decode_header_value(words.get("filename").map(String::as_str).unwrap()),
+        "你好.txt"
+    );
+    let gbk = base64_encode(&[0xC4, 0xE3, 0xBA, 0xC3]);
+    assert_eq!(decode_header_value(&format!("=?gbk?B?{gbk}?=")), "你好");
+    assert_eq!(decode_header_value("=?unknown-8bit?B?SGVsbG8=?="), "Hello");
+    assert!(decode_charset("你好".as_bytes(), "unknown-8bit", true) == "你好");
+    let (gbk_bytes, _, _) = GBK.encode("你好");
+    assert_eq!(decode_charset(&gbk_bytes, "gb2312", true), "你好");
+    assert_eq!(decode_charset(b"Hello", "not-a-codec-!!", true), "Hello");
+
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(
+        b"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
+--outer\r\n\
+Content-Type: multipart/alternative; boundary=\"inner\"\r\n\r\n\
+--inner\r\n\
+Content-Type: text/plain; charset=gb2312\r\n\
+Content-Transfer-Encoding: 8bit\r\n\r\n",
+    );
+    raw.extend_from_slice(&gbk_bytes);
+    raw.extend_from_slice(
+        b"\r\n--inner\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n<p>HTML fallback</p>\r\n\
+--inner--\r\n\
+--outer\r\n\
+Content-Type: multipart/related; boundary=\"deep\"\r\n\r\n\
+--deep\r\n\
+Content-Type: application/pdf\r\n\
+Content-Disposition: attachment; filename*=utf-8''%E6%96%87%E4%BB%B6.pdf\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+JVBERi0xLjQ=\r\n\
+--deep--\r\n\
+--outer--\r\n",
+    );
+    let (headers_raw, body_raw) = split_headers_body(&raw);
+    let headers = parse_headers(headers_raw);
+    assert_eq!(extract_text_from_entity(&headers, body_raw), "你好");
+    let attachments = extract_attachments(&headers, body_raw, false, Some(profile));
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].filename, "文件.pdf");
+    assert_eq!(attachments[0].media_type, "application/pdf");
+    assert_eq!(std::fs::read(&attachments[0].path).unwrap(), b"%PDF-1.4");
+
+    // Outbound non-ASCII attachment filenames use RFC 2231 too.
+    let message = build_message(
+        "hermes@bot.test",
+        "to@example.org",
+        "s",
+        "b",
+        "<m@bot.test>",
+        "date",
+        None,
+        &[("文件.pdf".to_owned(), b"%PDF".to_vec())],
+    );
+    assert!(message.contains("filename*=utf-8''%E6%96%87%E4%BB%B6.pdf"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_failure_notifies_fatal_handler_and_reconnect_restores_seen_snapshot() {
+    let _guard = ENV_LOCK.lock().await;
+    let imap = Arc::new(FakeImap::default());
+    let smtp = Arc::new(FakeSmtp::default());
+    let imap_port = serve_imap(imap.clone()).await;
+    let smtp_port = serve_smtp(smtp.clone()).await;
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::write(profile.path().join(".env"), "EMAIL_ALLOW_ALL_USERS=true\n").unwrap();
+    hermes_config::credentials::activate(profile.path());
+    let mut cfg = config(imap_port, smtp_port);
+    cfg.profile = Some(profile.path().to_path_buf());
+
+    let first = Arc::new(EmailPlatform::new(cfg.clone()));
+    imap.mails.lock().unwrap().push(FakeMail {
+        uid: "1".to_owned(),
+        raw: raw_plain(
+            "Alice <alice@example.com>",
+            "Old",
+            "<old@example.com>",
+            Some("mx.bot.test; dmarc=pass header.from=example.com"),
+            "old body",
+        ),
+    });
+    imap.mails.lock().unwrap().push(FakeMail {
+        uid: "2".to_owned(),
+        raw: raw_plain(
+            "Alice <alice@example.com>",
+            "Old two",
+            "<old2@example.com>",
+            Some("mx.bot.test; dmarc=pass header.from=example.com"),
+            "old body two",
+        ),
+    });
+    assert!(first.connect().await.unwrap());
+    // New mail arrived during the outage; a fresh adapter reconnecting must not mark it seen.
+    imap.mails.lock().unwrap().push(FakeMail {
+        uid: "3".to_owned(),
+        raw: raw_plain(
+            "Alice <alice@example.com>",
+            "During outage",
+            "<outage@example.com>",
+            Some("mx.bot.test; dmarc=pass header.from=example.com"),
+            "new body",
+        ),
+    });
+    let second = Arc::new(EmailPlatform::new(cfg));
+    assert!(second.connect_with_reconnect(true).await.unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    assert_eq!(second.poll_once(&tx).await.unwrap(), 1);
+    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.source.chat_id, "alice@example.com");
+    assert!(event.text.contains("During outage"));
+
+    let notified: Arc<Mutex<Vec<FatalErrorInfo>>> = Arc::new(Mutex::new(Vec::new()));
+    let notified_clone = Arc::clone(&notified);
+    second.set_fatal_error_handler(Arc::new(move |info| {
+        let notified = Arc::clone(&notified_clone);
+        Box::pin(async move {
+            notified.lock().unwrap().push(info);
+        })
+    }));
+    imap.fail_unseen.store(true, Ordering::Relaxed);
+    assert!(second.poll_once(&tx).await.is_err());
+    let events = notified.lock().unwrap().clone();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].code, "email_imap_fetch_failed");
+    assert!(events[0].retryable);
+    assert_eq!(
+        second.fatal_error().map(|(code, _, _)| code).as_deref(),
+        Some("email_imap_fetch_failed")
+    );
+    imap.fail_unseen.store(false, Ordering::Relaxed);
 }

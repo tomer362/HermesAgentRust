@@ -2312,6 +2312,7 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
+    cron_scheduler::install_gateway_event_runner();
     let cli = Cli::parse();
     let root = match cli.state_dir.clone() {
         Some(root) => root,
@@ -2934,6 +2935,11 @@ async fn run() -> Result<()> {
             if let Some(host) = &plugin_host {
                 host.shutdown().await;
             }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                hermes_gateway::webhook::flush_process_queue(),
+            )
+            .await;
         }
         Action::Compaction {
             action:

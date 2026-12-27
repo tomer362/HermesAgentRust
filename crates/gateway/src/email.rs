@@ -9,7 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -543,29 +545,37 @@ fn header_first<'a>(headers: &'a BTreeMap<String, Vec<String>>, name: &str) -> &
         .map_or("", String::as_str)
 }
 
-fn decode_charset(payload: &[u8], charset: &str, errors_replace: bool) -> String {
+fn decode_charset(payload: &[u8], charset: &str, _errors_replace: bool) -> String {
     let label = charset
         .trim()
         .trim_matches('"')
         .trim_matches('\'')
         .to_ascii_lowercase();
-    let label = match label.as_str() {
-        "" => "utf-8",
-        "unknown-8bit" | "unknown" | "x-unknown" | "default" => "utf-8",
-        "gb2312" | "gbk" | "gb18030" => "utf-8",
+    match label.as_str() {
+        "" | "unknown-8bit" | "unknown" | "x-unknown" | "default" | "us-ascii" | "ascii"
+        | "utf8" | "utf-8" => {
+            return String::from_utf8_lossy(payload).into_owned();
+        }
         "iso-8859-1" | "latin-1" | "latin1" | "ansi_x3.110-1983" => {
             return payload.iter().map(|byte| *byte as char).collect();
         }
-        "us-ascii" | "ascii" => "utf-8",
+        _ => {}
+    }
+    let mapped = match label.as_str() {
+        "gb2312" | "gbk" | "gb18030" | "gb_2312-80" | "x-gbk" => "gb18030",
+        "ks_c_5601-1987" | "ksc5601" => "euc-kr",
+        "cp-850" => "ibm850",
         other => other,
     };
-    if label == "utf-8" {
-        if errors_replace {
-            return String::from_utf8_lossy(payload).into_owned();
-        }
-        return String::from_utf8_lossy(payload).into_owned();
+    if let Some(encoding) = encoding_rs::Encoding::for_label(mapped.as_bytes()) {
+        let (decoded, _) = encoding.decode_without_bom_handling(payload);
+        return decoded.into_owned();
     }
-    String::from_utf8_lossy(payload).into_owned()
+    // Unknown or malformed labels degrade lossily to UTF-8, then latin-1 never fails.
+    match std::str::from_utf8(payload) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(payload).into_owned(),
+    }
 }
 
 fn decode_quoted_printable_bytes(input: &[u8]) -> Vec<u8> {
@@ -912,62 +922,329 @@ fn strip_html(html: &str) -> String {
     collapsed.trim().to_owned()
 }
 
-fn parse_content_type(value: &str) -> (String, BTreeMap<String, String>) {
-    let mut pieces = value.split(';');
-    let mime = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
-    let mut params = BTreeMap::new();
-    for piece in pieces {
-        if let Some((key, value)) = piece.split_once('=') {
-            params.insert(
-                key.trim().to_ascii_lowercase(),
-                value.trim().trim_matches('"').to_owned(),
-            );
+fn split_header_tokens(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if quoted {
+            if ch == '\\' {
+                escaped = true;
+                current.push(ch);
+            } else {
+                if ch == '"' {
+                    quoted = false;
+                }
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                quoted = true;
+                current.push(ch);
+            }
+            ';' => {
+                tokens.push(current.trim().to_owned());
+                current.clear();
+            }
+            other => current.push(other),
         }
     }
-    (mime, params)
+    if !current.trim().is_empty() {
+        tokens.push(current.trim().to_owned());
+    }
+    tokens
+}
+
+fn unquote_param(value: &str) -> String {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in rest.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn percent_decode_bytes(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+fn decode_rfc2231_value(raw: &str, encoded: bool) -> String {
+    if !encoded {
+        return decode_header_value(raw);
+    }
+    let mut pieces = raw.splitn(3, '\'');
+    let first = pieces.next().unwrap_or("");
+    let second = pieces.next();
+    let rest = pieces.next();
+    let (charset, data) = match (first, second, rest) {
+        (charset, Some(_language), Some(rest)) => (charset, rest),
+        _ => ("utf-8", raw),
+    };
+    let bytes = percent_decode_bytes(data);
+    decode_charset(&bytes, charset, true)
+}
+
+/// Parse `type/subtype; key=value; key*=charset''value; key*0*=...` parameters, decoding
+/// RFC 2231 continuations and percent-encoded values.
+fn parse_parameters(value: &str) -> (String, BTreeMap<String, String>) {
+    let tokens = split_header_tokens(value);
+    let mime = tokens
+        .first()
+        .map(|head| head.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut plain: BTreeMap<String, String> = BTreeMap::new();
+    let mut continuations: BTreeMap<String, BTreeMap<usize, (String, bool)>> = BTreeMap::new();
+    let mut single_encoded: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for token in tokens.iter().skip(1) {
+        let Some((key, raw_value)) = token.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let value = unquote_param(raw_value);
+        if let Some((base, section, encoded)) = parse_rfc2231_key(&key) {
+            match section {
+                Some(index) => {
+                    continuations
+                        .entry(base)
+                        .or_default()
+                        .insert(index, (value, encoded));
+                }
+                None => {
+                    single_encoded.insert(base, (value, encoded));
+                }
+            }
+        } else {
+            plain.insert(key, value);
+        }
+    }
+    for (base, encoded) in single_encoded {
+        plain.insert(base, decode_rfc2231_value(&encoded.0, encoded.1));
+    }
+    for (base, sections) in continuations {
+        let mut joined = String::new();
+        let mut any_encoded = false;
+        for (_, (value, encoded)) in sections {
+            if encoded {
+                any_encoded = true;
+                if joined.is_empty() {
+                    joined.push_str(&value);
+                } else {
+                    joined.push_str(&value);
+                }
+            } else {
+                joined.push_str(&value);
+            }
+        }
+        plain.insert(base, decode_rfc2231_value(&joined, any_encoded));
+    }
+    (mime, plain)
+}
+
+fn parse_rfc2231_key(key: &str) -> Option<(String, Option<usize>, bool)> {
+    let (base, rest) = key.split_once('*')?;
+    if base.is_empty() {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some((base.to_owned(), None, true));
+    }
+    let (number, encoded) = if let Some(number) = rest.strip_suffix('*') {
+        (number, true)
+    } else {
+        (rest, false)
+    };
+    if number.is_empty() || !number.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let index = number.parse::<usize>().ok()?;
+    Some((base.to_owned(), Some(index), encoded))
+}
+
+fn parse_content_type(value: &str) -> (String, BTreeMap<String, String>) {
+    parse_parameters(value)
+}
+
+fn valid_header_params(headers: &BTreeMap<String, Vec<String>>, name: &str) -> BTreeMap<String, String> {
+    let (_, params) = parse_parameters(header_first(headers, name));
+    params
+}
+
+fn boundary_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    let marker = format!("--{boundary}");
+    let marker_bytes = marker.as_bytes();
+    let mut parts = Vec::new();
+    let mut part_start: Option<usize> = None;
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let line_end = body[pos..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| pos + offset + 1)
+            .unwrap_or(body.len());
+        let mut line = &body[pos..line_end];
+        if line.ends_with(b"\n") {
+            line = &line[..line.len() - 1];
+        }
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        if line.starts_with(marker_bytes) {
+            let rest = &line[marker_bytes.len()..];
+            let rest_trimmed = String::from_utf8_lossy(rest);
+            let rest_trimmed = rest_trimmed.trim();
+            if rest_trimmed.is_empty() || rest_trimmed == "--" || rest_trimmed.starts_with("--") {
+                if let Some(start) = part_start.take() {
+                    let mut end = pos;
+                    if end >= start + 2 && &body[end - 2..end] == b"\r\n" {
+                        end -= 2;
+                    } else if end > start && body[end - 1] == b'\n' {
+                        end -= 1;
+                    }
+                    parts.push(&body[start..end]);
+                }
+                if rest_trimmed.starts_with("--") {
+                    break;
+                }
+                part_start = Some(line_end);
+                pos = line_end;
+                continue;
+            }
+        }
+        pos = line_end;
+    }
+    if let Some(start) = part_start
+        && start <= body.len()
+    {
+        let mut end = body.len();
+        if end >= start + 2 && &body[end - 2..end] == b"\r\n" {
+            end -= 2;
+        }
+        parts.push(&body[start..end]);
+    }
+    parts
+}
+
+fn is_attachment_part(
+    headers: &BTreeMap<String, Vec<String>>,
+    mime: &str,
+) -> bool {
+    let disposition = header_first(headers, "content-disposition").to_ascii_lowercase();
+    let is_inline_text = mime == "text/plain" || mime == "text/html";
+    disposition.contains("attachment")
+        || (disposition.contains("inline") && !is_inline_text)
+}
+
+fn collect_text_parts(
+    headers: &BTreeMap<String, Vec<String>>,
+    body: &[u8],
+    depth: usize,
+    budget: &mut usize,
+    plain: &mut Option<String>,
+    html: &mut Option<String>,
+) {
+    if depth > 16 || *budget == 0 {
+        return;
+    }
+    *budget = budget.saturating_sub(1);
+    let content_type = header_first(headers, "content-type");
+    let (mime, params) = parse_content_type(content_type);
+    if mime.starts_with("multipart/") {
+        let Some(boundary) = params.get("boundary") else {
+            return;
+        };
+        if header_first(headers, "content-disposition")
+            .to_ascii_lowercase()
+            .contains("attachment")
+        {
+            return;
+        }
+        for part in boundary_parts(body, boundary) {
+            let (part_headers_raw, part_body) = split_headers_body(part);
+            let part_headers = parse_headers(part_headers_raw);
+            let (part_mime, _) = parse_content_type(header_first(&part_headers, "content-type"));
+            if part_mime.starts_with("multipart/") {
+                collect_text_parts(&part_headers, part_body, depth + 1, budget, plain, html);
+                continue;
+            }
+            if is_attachment_part(&part_headers, &part_mime) {
+                continue;
+            }
+            collect_text_parts(&part_headers, part_body, depth + 1, budget, plain, html);
+        }
+        return;
+    }
+    if is_attachment_part(headers, &mime) {
+        return;
+    }
+    let decoded = decode_transfer_body(headers, body);
+    let decoded_text = decode_charset(
+        &decoded,
+        params.get("charset").map_or("utf-8", String::as_str),
+        true,
+    );
+    match mime.as_str() {
+        "text/plain" if plain.is_none() && !decoded_text.trim().is_empty() => {
+            *plain = Some(decoded_text);
+        }
+        "text/html" if html.is_none() => *html = Some(decoded_text),
+        "" if plain.is_none() => *plain = Some(decoded_text),
+        _ => {}
+    }
 }
 
 fn extract_text_from_entity(headers: &BTreeMap<String, Vec<String>>, body: &[u8]) -> String {
     let content_type = header_first(headers, "content-type");
     let (mime, params) = parse_content_type(content_type);
     if mime.starts_with("multipart/") {
-        let Some(boundary) = params.get("boundary") else {
-            return String::new();
-        };
-        let text_bytes = String::from_utf8_lossy(body).into_owned();
-        let marker = format!("--{boundary}");
         let mut plain = None;
         let mut html = None;
-        for part in text_bytes.split(&marker).skip(1) {
-            let part = part
-                .strip_prefix("\r\n")
-                .or_else(|| part.strip_prefix('\n'))
-                .unwrap_or(part);
-            let part = part.strip_suffix("--").unwrap_or(part);
-            let (part_headers_raw, part_body) = split_headers_body(part.as_bytes());
-            let part_headers = parse_headers(part_headers_raw);
-            let disposition =
-                header_first(&part_headers, "content-disposition").to_ascii_lowercase();
-            if disposition.contains("attachment") {
-                continue;
-            }
-            let (part_mime, part_params) =
-                parse_content_type(header_first(&part_headers, "content-type"));
-            let decoded = decode_transfer_body(&part_headers, part_body);
-            let decoded_text = decode_charset(
-                &decoded,
-                part_params.get("charset").map_or("utf-8", String::as_str),
-                true,
-            );
-            match part_mime.as_str() {
-                "text/plain" if plain.is_none() && !decoded_text.trim().is_empty() => {
-                    plain = Some(decoded_text);
-                }
-                "text/html" if html.is_none() => html = Some(decoded_text),
-                "" if plain.is_none() => plain = Some(decoded_text),
-                _ => {}
-            }
-        }
+        let mut budget = 256usize;
+        collect_text_parts(headers, body, 0, &mut budget, &mut plain, &mut html);
         if let Some(plain) = plain {
             return plain;
         }
@@ -994,6 +1271,99 @@ pub struct ParsedAttachment {
     pub media_type: String,
 }
 
+fn attachment_filename(headers: &BTreeMap<String, Vec<String>>) -> Option<String> {
+    let disposition = valid_header_params(headers, "content-disposition");
+    let content_type = valid_header_params(headers, "content-type");
+    disposition
+        .get("filename")
+        .or_else(|| content_type.get("name"))
+        .map(|name| decode_header_value(name).trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+fn walk_attachments(
+    headers: &BTreeMap<String, Vec<String>>,
+    body: &[u8],
+    depth: usize,
+    budget: &mut usize,
+    skip: bool,
+    profile: Option<&Path>,
+    attachments: &mut Vec<ParsedAttachment>,
+) {
+    if skip || depth > 16 || *budget == 0 {
+        return;
+    }
+    *budget = budget.saturating_sub(1);
+    let content_type = header_first(headers, "content-type");
+    let (mime, params) = parse_content_type(content_type);
+    if mime.starts_with("multipart/") {
+        let Some(boundary) = params.get("boundary") else {
+            return;
+        };
+        for part in boundary_parts(body, boundary) {
+            let (part_headers_raw, part_body) = split_headers_body(part);
+            let part_headers = parse_headers(part_headers_raw);
+            walk_attachments(
+                &part_headers,
+                part_body,
+                depth + 1,
+                budget,
+                skip,
+                profile,
+                attachments,
+            );
+        }
+        return;
+    }
+    if !is_attachment_part(headers, &mime) {
+        return;
+    }
+    let payload = decode_transfer_body(headers, body);
+    if payload.is_empty() {
+        return;
+    }
+    let filename = attachment_filename(headers).unwrap_or_else(|| {
+        format!(
+            "attachment.{}",
+            mime.rsplit('/').next().unwrap_or("bin")
+        )
+    });
+    let extension = Path::new(&filename)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+        .unwrap_or_else(|| media::extension_for_mime(&mime, ".bin"));
+    let image = matches!(
+        extension.as_str(),
+        ".jpg" | ".jpeg" | ".png" | ".gif" | ".webp"
+    );
+    let Some(profile) = profile else {
+        return;
+    };
+    let kind = if image {
+        MediaKind::Image
+    } else {
+        MediaKind::Document
+    };
+    let Ok(path) = media::cache_media_bytes(profile, kind, &extension, &payload) else {
+        return;
+    };
+    attachments.push(ParsedAttachment {
+        path: path.to_string_lossy().into_owned(),
+        filename,
+        kind: if image {
+            MessageType::Photo
+        } else {
+            MessageType::Document
+        },
+        media_type: if mime.is_empty() {
+            "application/octet-stream".to_owned()
+        } else {
+            mime
+        },
+    });
+}
+
 fn extract_attachments(
     headers: &BTreeMap<String, Vec<String>>,
     body: &[u8],
@@ -1004,97 +1374,22 @@ fn extract_attachments(
         return Vec::new();
     }
     let content_type = header_first(headers, "content-type");
-    let (mime, params) = parse_content_type(content_type);
+    let (mime, _) = parse_content_type(content_type);
     if !mime.starts_with("multipart/") {
         return Vec::new();
     }
-    let Some(boundary) = params.get("boundary") else {
-        return Vec::new();
-    };
-    let marker = format!("--{boundary}");
-    let text_bytes = String::from_utf8_lossy(body).into_owned();
     let mut attachments = Vec::new();
-    for part in text_bytes.split(&marker).skip(1) {
-        let part = part
-            .strip_prefix("\r\n")
-            .or_else(|| part.strip_prefix('\n'))
-            .unwrap_or(part);
-        let part = part.strip_suffix("--").unwrap_or(part);
-        let (part_headers_raw, part_body) = split_headers_body(part.as_bytes());
-        let part_headers = parse_headers(part_headers_raw);
-        let disposition = header_first(&part_headers, "content-disposition").to_ascii_lowercase();
-        let (part_mime, part_params) =
-            parse_content_type(header_first(&part_headers, "content-type"));
-        let is_inline_text = part_mime == "text/plain" || part_mime == "text/html";
-        if !disposition.contains("attachment")
-            && !(disposition.contains("inline") && !is_inline_text)
-        {
-            continue;
-        }
-        let payload = decode_transfer_body(&part_headers, part_body);
-        if payload.is_empty() {
-            continue;
-        }
-        let filename = disposition_filename(
-            &disposition,
-            header_first(&part_headers, "content-disposition"),
-        )
-        .or_else(|| part_params.get("name").cloned())
-        .map(|name| decode_header_value(&name))
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "attachment.{}",
-                part_mime.rsplit('/').next().unwrap_or("bin")
-            )
-        });
-        let extension = Path::new(&filename)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
-            .unwrap_or_else(|| media::extension_for_mime(&part_mime, ".bin"));
-        let image = matches!(
-            extension.as_str(),
-            ".jpg" | ".jpeg" | ".png" | ".gif" | ".webp"
-        );
-        let Some(profile) = profile else {
-            continue;
-        };
-        let kind = if image {
-            MediaKind::Image
-        } else {
-            MediaKind::Document
-        };
-        let Ok(path) = media::cache_media_bytes(profile, kind, &extension, &payload) else {
-            continue;
-        };
-        attachments.push(ParsedAttachment {
-            path: path.to_string_lossy().into_owned(),
-            filename,
-            kind: if image {
-                MessageType::Photo
-            } else {
-                MessageType::Document
-            },
-            media_type: if part_mime.is_empty() {
-                "application/octet-stream".to_owned()
-            } else {
-                part_mime
-            },
-        });
-    }
+    let mut budget = 256usize;
+    walk_attachments(
+        headers,
+        body,
+        0,
+        &mut budget,
+        skip,
+        profile,
+        &mut attachments,
+    );
     attachments
-}
-
-fn disposition_filename(lower: &str, raw: &str) -> Option<String> {
-    let lower_pos = lower.find("filename=")?;
-    let raw = &raw[lower_pos + "filename=".len()..];
-    let value = if let Some(rest) = raw.strip_prefix('"') {
-        rest.split('"').next().unwrap_or("")
-    } else {
-        raw.split(';').next().unwrap_or("").trim()
-    };
-    (!value.is_empty()).then(|| value.to_owned())
 }
 
 // ── Sender authentication ──────────────────────────────────────────────────
@@ -1752,6 +2047,22 @@ fn rfc2047_if_needed(value: &str) -> String {
     }
 }
 
+fn rfc2231_filename_param(filename: &str) -> String {
+    let cleaned = clean_header(filename).replace('"', "'");
+    if cleaned.is_ascii() {
+        return format!("filename=\"{cleaned}\"");
+    }
+    let mut encoded = String::new();
+    for byte in cleaned.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("filename*=utf-8''{encoded}")
+}
+
 fn wrap_base64(text: &str) -> String {
     let encoded = base64_encode(text.as_bytes());
     encoded
@@ -1800,12 +2111,12 @@ fn build_message(
     message.push_str(&wrap_base64(body));
     message.push_str("\r\n");
     for (filename, bytes) in attachments {
-        let safe_name = clean_header(filename).replace('"', "'");
         message.push_str(&format!("--{boundary}\r\n"));
         message.push_str("Content-Type: application/octet-stream\r\n");
         message.push_str("Content-Transfer-Encoding: base64\r\n");
         message.push_str(&format!(
-            "Content-Disposition: attachment; filename=\"{safe_name}\"\r\n\r\n"
+            "Content-Disposition: attachment; {}\r\n\r\n",
+            rfc2231_filename_param(filename)
         ));
         let encoded = base64_encode(bytes);
         for chunk in encoded.as_bytes().chunks(76) {
@@ -1819,6 +2130,24 @@ fn build_message(
 
 // ── Adapter ────────────────────────────────────────────────────────────────
 
+/// Structured fatal-error notification handed to an injected handler (gateway reconnect /
+/// operator-alert seam; mirrors upstream `set_fatal_error_handler`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FatalErrorInfo {
+    pub code: String,
+    pub detail: String,
+    pub retryable: bool,
+}
+
+pub type EmailFatalErrorHandler = Arc<
+    dyn Fn(FatalErrorInfo) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+/// Per-account seen-UID snapshots surviving adapter recreation within this process (the
+/// reconnect watcher builds a fresh adapter per retry).
+static SEEN_UID_SNAPSHOTS: LazyLock<Mutex<HashMap<String, HashSet<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 struct Inner {
     config: EmailConfig,
     media_policy: Mutex<Option<MediaPolicy>>,
@@ -1828,6 +2157,7 @@ struct Inner {
     stop: Mutex<Option<CancellationToken>>,
     connected: Mutex<bool>,
     fatal_error: Mutex<Option<(String, String, bool)>>,
+    fatal_handler: Mutex<Option<EmailFatalErrorHandler>>,
 }
 
 pub struct EmailPlatform {
@@ -1846,7 +2176,65 @@ impl EmailPlatform {
                 stop: Mutex::new(None),
                 connected: Mutex::new(false),
                 fatal_error: Mutex::new(None),
+                fatal_handler: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Install a fatal-error notification callback (called on connect failures and mid-poll IMAP
+    /// fetch failures; bounded, awaited detached from the poll loop path).
+    pub fn set_fatal_error_handler(&self, handler: EmailFatalErrorHandler) {
+        *self
+            .inner
+            .fatal_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handler);
+    }
+
+    fn snapshot_key(&self) -> String {
+        let profile = self
+            .inner
+            .config
+            .profile
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "default".to_owned());
+        format!("{profile}|{}", self.inner.config.address)
+    }
+
+    fn update_seen_snapshot(&self) {
+        let seen = self
+            .inner
+            .seen_uids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        SEEN_UID_SNAPSHOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.snapshot_key(), seen);
+    }
+
+    async fn notify_fatal(&self, info: FatalErrorInfo) {
+        let handler = self
+            .inner
+            .fatal_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(handler) = handler {
+            handler(info).await;
+        }
+    }
+
+    async fn notify_current_fatal(&self) {
+        if let Some((code, detail, retryable)) = self.fatal_error() {
+            self.notify_fatal(FatalErrorInfo {
+                code,
+                detail,
+                retryable,
+            })
+            .await;
         }
     }
 
@@ -1910,12 +2298,24 @@ impl EmailPlatform {
 
     async fn probe_imap(&self, is_reconnect: bool) -> Result<()> {
         let mut client = ImapClient::connect(&self.inner.config).await?;
-        let baseline_done = *self
-            .inner
-            .baseline_done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !baseline_done || !is_reconnect {
+        let snapshot = if is_reconnect {
+            SEEN_UID_SNAPSHOTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&self.snapshot_key())
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(snapshot) = snapshot {
+            // Same-process reconnect: restore the previous baseline so mail received during
+            // the outage stays eligible for the next poll.
+            *self
+                .inner
+                .seen_uids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        } else {
             let existing = client.uid_search_all().await?;
             {
                 let mut seen = self
@@ -1931,12 +2331,13 @@ impl EmailPlatform {
                     *seen = sorted.into_iter().rev().take(1000).collect();
                 }
             }
-            *self
-                .inner
-                .baseline_done
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         }
+        *self
+            .inner
+            .baseline_done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.update_seen_snapshot();
         client.logout().await;
         Ok(())
     }
@@ -1950,9 +2351,27 @@ impl EmailPlatform {
     /// Poll once, deduplicate by UID, authorize before fetching the full message, and dispatch
     /// accepted messages into `inbound`.
     pub async fn poll_once(&self, inbound: &InboundSender) -> Result<usize> {
-        let mut client = ImapClient::connect(&self.inner.config).await?;
-        let unseen = client.uid_search_unseen().await?;
+        let mut client = match ImapClient::connect(&self.inner.config).await {
+            Ok(client) => client,
+            Err(error) => {
+                let detail = format!("IMAP fetch failed: {error:#}");
+                self.set_fatal("email_imap_fetch_failed", &detail, true);
+                self.notify_current_fatal().await;
+                return Err(error);
+            }
+        };
+        let unseen = match client.uid_search_unseen().await {
+            Ok(uids) => uids,
+            Err(error) => {
+                let detail = format!("IMAP fetch failed: {error:#}");
+                self.set_fatal("email_imap_fetch_failed", &detail, true);
+                self.notify_current_fatal().await;
+                client.logout().await;
+                return Err(error);
+            }
+        };
         let mut dispatched = 0;
+        let mut fetch_error: Option<String> = None;
         for uid in unseen {
             if self
                 .inner
@@ -1974,6 +2393,7 @@ impl EmailPlatform {
                 Ok(_) => continue,
                 Err(error) => {
                     eprintln!("[Email] IMAP header fetch failed for UID {uid}: {error:#}");
+                    fetch_error = Some(format!("IMAP header fetch failed for UID {uid}: {error:#}"));
                     break;
                 }
             };
@@ -2002,6 +2422,7 @@ impl EmailPlatform {
                 Ok(_) => continue,
                 Err(error) => {
                     eprintln!("[Email] IMAP full fetch failed for UID {uid}: {error:#}");
+                    fetch_error = Some(format!("IMAP full fetch failed for UID {uid}: {error:#}"));
                     break;
                 }
             };
@@ -2023,6 +2444,11 @@ impl EmailPlatform {
             dispatched += 1;
         }
         client.logout().await;
+        self.update_seen_snapshot();
+        if let Some(detail) = fetch_error {
+            self.set_fatal("email_imap_fetch_failed", &detail, true);
+            self.notify_current_fatal().await;
+        }
         Ok(dispatched)
     }
 
@@ -2268,6 +2694,60 @@ impl EmailPlatform {
         }
     }
 
+    /// Connect with an explicit reconnect mode: `is_reconnect = true` restores the same-process
+    /// seen-UID baseline instead of marking the whole mailbox seen again.
+    pub async fn connect_with_reconnect(&self, is_reconnect: bool) -> Result<bool> {
+        if let Some(message) = self.missing_config() {
+            let detail = format!(
+                "Not configured — {message}. Set EMAIL_ADDRESS, EMAIL_PASSWORD, EMAIL_IMAP_HOST and EMAIL_SMTP_HOST via env or platforms.email in config.yaml."
+            );
+            let ok = self.set_fatal("email_missing_configuration", &detail, false);
+            self.notify_current_fatal().await;
+            return Ok(ok);
+        }
+        if let Err(error) = self.probe_imap(is_reconnect).await {
+            let detail = format!(
+                "IMAP connection to {}:{} failed: {error:#}",
+                self.inner.config.imap_host, self.inner.config.imap_port
+            );
+            let ok = self.set_fatal("email_imap_connect_error", &detail, true);
+            self.notify_current_fatal().await;
+            return Ok(ok);
+        }
+        if let Err(error) = self.probe_smtp().await {
+            let text = error.to_string();
+            if text.contains("authentication failed") {
+                let detail = format!(
+                    "SMTP authentication failed for {}: {text}. Check EMAIL_PASSWORD (for Gmail/Outlook this must be an app password).",
+                    self.inner.config.address
+                );
+                let ok = self.set_fatal("email_auth_error", &detail, false);
+                self.notify_current_fatal().await;
+                return Ok(ok);
+            }
+            let detail = format!(
+                "SMTP connection to {} failed: {text}",
+                self.inner.config.smtp_host
+            );
+            let ok = self.set_fatal("email_smtp_connect_error", &detail, true);
+            self.notify_current_fatal().await;
+            return Ok(ok);
+        }
+        if self.inner.config.require_authenticated_sender
+            && self.inner.config.authserv_id.is_empty()
+        {
+            eprintln!(
+                "[Email] authserv-id is not configured; refusing to trust Authentication-Results. Set EMAIL_AUTHSERV_ID or platforms.email.authserv_id, or set EMAIL_TRUST_FROM_HEADER=true / require_authenticated_sender: false."
+            );
+        }
+        *self
+            .inner
+            .connected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        Ok(true)
+    }
+
     fn validate_outbound_media(&self, location: &str) -> Option<SendResult> {
         let policy = self
             .inner
@@ -2312,47 +2792,7 @@ impl Platform for EmailPlatform {
     }
 
     async fn connect(&self) -> Result<bool> {
-        if let Some(message) = self.missing_config() {
-            let detail = format!(
-                "Not configured — {message}. Set EMAIL_ADDRESS, EMAIL_PASSWORD, EMAIL_IMAP_HOST and EMAIL_SMTP_HOST via env or platforms.email in config.yaml."
-            );
-            return Ok(self.set_fatal("email_missing_configuration", &detail, false));
-        }
-        if let Err(error) = self.probe_imap(false).await {
-            let detail = format!(
-                "IMAP connection to {}:{} failed: {error:#}",
-                self.inner.config.imap_host, self.inner.config.imap_port
-            );
-            return Ok(self.set_fatal("email_imap_connect_error", &detail, true));
-        }
-        if let Err(error) = self.probe_smtp().await {
-            let text = error.to_string();
-            if text.contains("authentication failed") {
-                let detail = format!(
-                    "SMTP authentication failed for {}: {text}. Check EMAIL_PASSWORD (for Gmail/Outlook this must be an app password).",
-                    self.inner.config.address
-                );
-                return Ok(self.set_fatal("email_auth_error", &detail, false));
-            }
-            let detail = format!(
-                "SMTP connection to {} failed: {text}",
-                self.inner.config.smtp_host
-            );
-            return Ok(self.set_fatal("email_smtp_connect_error", &detail, true));
-        }
-        if self.inner.config.require_authenticated_sender
-            && self.inner.config.authserv_id.is_empty()
-        {
-            eprintln!(
-                "[Email] authserv-id is not configured; refusing to trust Authentication-Results. Set EMAIL_AUTHSERV_ID or platforms.email.authserv_id, or set EMAIL_TRUST_FROM_HEADER=true / require_authenticated_sender: false."
-            );
-        }
-        *self
-            .inner
-            .connected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        Ok(true)
+        EmailPlatform::connect_with_reconnect(self, false).await
     }
 
     async fn disconnect(&self) -> Result<()> {
