@@ -16,6 +16,8 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 
 use crate::backup_archive::verify_sqlite_file;
+use crate::gateway_service;
+use crate::uninstall_cleanup;
 
 const DATA_REMOVED_RECORD: &str = ".hermes-data-removed";
 const LOCK_FILES: [&str; 3] = [".backup.lock", "gateway.lock", ".tick.lock"];
@@ -331,6 +333,49 @@ fn print_plan(home: &Path, plan: &Plan, full: bool, data: bool) {
     }
 }
 
+fn print_cleanup_plan(plan: &uninstall_cleanup::CleanupPlan) {
+    if plan.is_empty() {
+        return;
+    }
+    println!("Cleanup outside the home:");
+    if !plan.shell_configs.is_empty() {
+        println!("  Shell PATH entries:");
+        for path in &plan.shell_configs {
+            println!("    {}", path.display());
+        }
+    }
+    if !plan.wrappers.is_empty() {
+        println!("  Wrapper scripts:");
+        for path in &plan.wrappers {
+            println!("    {}", path.display());
+        }
+    }
+    if !plan.node_symlinks.is_empty() {
+        println!("  Managed node/npm/npx symlinks:");
+        for path in &plan.node_symlinks {
+            println!("    {}", path.display());
+        }
+    }
+    if !plan.profile_aliases.is_empty() {
+        println!("  Profile aliases:");
+        for name in &plan.profile_aliases {
+            println!("    {name}");
+        }
+    }
+    if !plan.removable.is_empty() {
+        println!("  Caches / leftovers:");
+        for path in &plan.removable {
+            println!("    {}", path.display());
+        }
+    }
+    if !plan.preserved.is_empty() {
+        println!("  Preserved XDG data:");
+        for path in &plan.preserved {
+            println!("    {}", path.display());
+        }
+    }
+}
+
 fn print_dry_run(home: &Path, plan: &Plan, full: bool, data: bool) {
     println!("Dry run: no files, services, or environment entries will be changed.");
     println!();
@@ -517,6 +562,14 @@ pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
     }
 
     let plan = build_plan(state_root, &guarded, full, data, args.remove_profiles)?;
+    let cleanup_user_home = uninstall_cleanup::user_home();
+    let cleanup = if data {
+        uninstall_cleanup::CleanupPlan::default()
+    } else if let Some(user_home) = &cleanup_user_home {
+        uninstall_cleanup::plan(user_home, state_root, &guarded, full, args.remove_profiles)
+    } else {
+        uninstall_cleanup::CleanupPlan::default()
+    };
     if !args.yes && !args.dry_run {
         println!();
         println!("Current Installation:");
@@ -525,6 +578,9 @@ pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
         println!("  Secrets: {}", guarded.join(".env").display());
         println!();
         print_plan(&guarded, &plan, full, data);
+        if !data {
+            print_cleanup_plan(&cleanup);
+        }
         println!();
         let suffix = if data {
             "to remove this home's data"
@@ -539,12 +595,40 @@ pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
     }
     if args.dry_run {
         print_dry_run(&guarded, &plan, full, data);
+        if !data {
+            if !cleanup.is_empty() {
+                println!("Would also clean up outside the home:");
+                print_cleanup_plan(&cleanup);
+            }
+            if let Some(user_home) = &cleanup_user_home
+                && gateway_service::gateway_service_installed(state_root, &guarded)
+            {
+                println!("  Gateway service artifacts under {}", user_home.display());
+            }
+        }
         return Ok(());
     }
     if !args.yes {
         println!();
-    } else if !args.dry_run && !plan.remove.is_empty() {
+    } else if !args.dry_run && (!plan.remove.is_empty() || !cleanup.is_empty()) {
         print_plan(&guarded, &plan, full, data);
+        if !data {
+            print_cleanup_plan(&cleanup);
+        }
+    }
+    if !data
+        && (!plan.remove.is_empty() || guarded.exists())
+        && (!cleanup.is_empty() || gateway_service::gateway_service_installed(state_root, &guarded))
+    {
+        println!();
+        println!("Checking for running gateway...");
+        let runner = gateway_service::default_runner();
+        if !gateway_service::uninstall_gateway_service(state_root, &guarded, runner.as_ref()) {
+            println!("No gateway service or processes found");
+        }
+        if !cleanup.is_empty() {
+            uninstall_cleanup::execute(&cleanup);
+        }
     }
     if guarded.exists() || !plan.remove.is_empty() {
         if plan.remove.is_empty() {

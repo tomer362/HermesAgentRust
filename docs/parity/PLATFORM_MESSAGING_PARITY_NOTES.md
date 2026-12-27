@@ -376,6 +376,21 @@ home-channel/target recognition, webhook delivery-target lists and the config en
 
 ---
 
+# Discord / Slack platform extension depth slice
+
+Bounded depth extension for the Discord and Slack adapters on branch
+`feat/platform-extensions-depth`: Discord missed-message recovery with the profile SQLite ledger
+(`<profile>/gateway/discord_message_recovery.db`), live history backfill, forum channel posting,
+gateway liveness watchdog, bot-tag debounce continuations and username-to-ID allowlist
+resolution; Slack model-picker/vault-code Block Kit actions, thread history
+hydration/rehydration with persisted watermarks and thread-root image recovery, bounded
+multi-workspace token loading/routing and the cross-process app-token lock; shared media
+magic-byte validation, bounded BMP/ICO -> PNG transcoding, audio container extension sniffing
+and connector download roots. Details, tests and remaining gaps are tracked in
+`docs/parity/PLATFORM_EXTENSIONS_GAPS.md`.
+
+---
+
 # Gateway clarify transport and live messaging bridge slice
 
 This bounded extension wires the gateway-side clarify queue and the live platform messaging tools

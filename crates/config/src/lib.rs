@@ -24,6 +24,7 @@ pub mod memory;
 pub mod memory_provider;
 pub mod moa;
 pub mod model;
+pub mod oauth_grants;
 pub mod profile_clone;
 pub mod profile_config;
 pub mod profile_create;

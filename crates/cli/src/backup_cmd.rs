@@ -1,46 +1,157 @@
 //! `hermes backup` and `hermes import` — full ZIP archives with manifests and integrity checks,
-//! plus the existing `--quick` state snapshots.
+//! plus quick state snapshots and `/backup snapshot` support.
 //!
-//! Ports the bounded backup/restore slice of upstream `hermes_cli/backup.py` and
-//! `hermes_cli/backup_restore.py`: timestamped quick snapshots under `state-snapshots/`, full
-//! archives of the selected profile with exclusion rules and a SHA-256 manifest, retention
-//! pruning, and restore with validation, dry-run, confirmation and rollback on publish failure.
+//! Ports the bounded backup/restore slice of upstream `hermes_cli/backup.py`: timestamped quick
+//! snapshots under `state-snapshots/`, full archives of the selected profile with exclusion rules
+//! and a SHA-256 manifest, memory-provider `_external/` state, retention pruning, cross-process
+//! backup locking, and restore (implemented in [`crate::backup_restore`]) with manifestless
+//! upstream ZIPs, `.hermes/`/`hermes/` prefix normalization and rollback on publish failure.
 
-use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use crate::backup_archive::{
-    ArchiveEntry, BackupManifest, MANIFEST_NAME, ManifestFile, atomic_write, decode_zip,
-    encode_zip, is_sqlite_name, relative_archive_path, safe_relative_path, sha256_hex,
-    snapshot_sqlite_file, verify_sqlite_file,
+    ArchiveEntry, BackupManifest, MANIFEST_NAME, ManifestFile, atomic_write, encode_zip,
+    is_sqlite_name, relative_archive_path, sha256_hex, snapshot_sqlite_file,
 };
+use crate::backup_external::collect_external_entries;
+pub use crate::backup_restore::restore;
 
-/// Files the quick snapshot protects, mapped to the Rust profile store.
-const QUICK_FILES: [&str; 5] = [
+/// Files the quick snapshot protects, mapped to the Rust profile store and upstream
+/// `_QUICK_STATE_FILES`.
+const QUICK_FILES: [&str; 18] = [
     "sessions.sqlite3",
+    "state.db",
     "config.yaml",
     ".env",
     "auth.json",
     "cron/jobs.json",
+    "cron/executions.db",
+    "gateway_state.json",
+    "channel_directory.json",
+    "channel_aliases.json",
+    "processes.json",
+    "gateway/discord_message_recovery.db",
+    "projects.db",
+    "response_store.db",
+    "memory_store.db",
+    "verification_evidence.db",
+    "kanban.db",
+    "feishu_comment_pairing.json",
 ];
+/// Directory entries in the quick snapshot set (recursive).
+const QUICK_DIRS: [&str; 3] = ["pairing", "platforms/pairing", "kanban/boards"];
 /// Upstream `_QUICK_DEFAULT_KEEP`.
 const QUICK_DEFAULT_KEEP: usize = 20;
 const SNAPSHOT_DIR: &str = "state-snapshots";
+/// Upstream `_backup_operation_lock` default timeout.
+const BACKUP_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+const BACKUP_LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// Cross-process advisory lock on `<root>/.backup.lock` (full and quick snapshots).
+#[derive(Debug)]
+pub struct BackupLock {
+    file: fs::File,
+}
+
+impl BackupLock {
+    pub fn acquire(root: &Path) -> Result<Self> {
+        Self::acquire_with_timeout(root, BACKUP_LOCK_TIMEOUT)
+    }
+
+    pub fn acquire_with_timeout(root: &Path, timeout: Duration) -> Result<Self> {
+        fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
+        let path = root.join(".backup.lock");
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&path)
+            .with_context(|| format!("open backup lock {}", path.display()))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        bail!("another Hermes backup is already running");
+                    }
+                    std::thread::sleep(BACKUP_LOCK_POLL);
+                }
+                Err(fs::TryLockError::Error(error)) => {
+                    return Err(error).with_context(|| format!("lock {}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BackupLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Create one quick snapshot at the current clock and return its id.
+pub fn create_quick_snapshot(
+    root: &Path,
+    label: Option<&str>,
+    keep: Option<usize>,
+    max_file_size: Option<u64>,
+) -> Result<Option<String>> {
+    let lock = BackupLock::acquire(root)?;
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    snapshot_at(
+        root,
+        label,
+        &timestamp,
+        keep.or(Some(QUICK_DEFAULT_KEEP)),
+        max_file_size,
+        Some(&lock),
+    )
+}
 
 /// Create one quick snapshot and prune old ones.
 pub fn quick(root: &Path, label: Option<&str>) -> Result<()> {
-    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
-    snapshot(root, label, &timestamp)
+    let id = create_quick_snapshot(root, label, Some(QUICK_DEFAULT_KEEP), None)?;
+    if let Some(id) = id {
+        println!("State snapshot created: {id}");
+        let count = list(root).len();
+        println!(
+            "  {count} snapshot(s) stored in {}/{SNAPSHOT_DIR}/",
+            root.display()
+        );
+        println!("  Restore with: /backup snapshot restore {id}");
+    } else {
+        println!("No state files found to snapshot.");
+    }
+    Ok(())
 }
 
-/// Create one snapshot at an explicit timestamp (tests need a fixed clock).
-fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
+/// Create a snapshot at an explicit timestamp (tests need a fixed clock), holding the backup
+/// slot when one is not already held.
+pub(crate) fn snapshot_at(
+    root: &Path,
+    label: Option<&str>,
+    timestamp: &str,
+    keep: Option<usize>,
+    max_file_size: Option<u64>,
+    held_lock: Option<&BackupLock>,
+) -> Result<Option<String>> {
+    let _owned_lock = if held_lock.is_none() {
+        Some(BackupLock::acquire(root)?)
+    } else {
+        None
+    };
     let root = root.to_owned();
     let snapshots = root.join(SNAPSHOT_DIR);
     let base = match label.filter(|label| !label.trim().is_empty()) {
@@ -68,33 +179,144 @@ fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
         let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700));
     }
 
-    let copied = match stage(&root, &staging, &id, timestamp, label) {
-        Ok(copied) => copied,
+    let staged = match stage(&root, &staging, &id, timestamp, label, max_file_size) {
+        Ok(staged) => staged,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
             return Err(error);
         }
     };
-    if copied == 0 {
+    if staged.copied == 0 {
         let _ = fs::remove_dir_all(&staging);
-        println!("No state files found to snapshot.");
-        return Ok(());
+        return Ok(None);
     }
+    tighten_snapshot_tree(&staging);
     let destination = snapshots.join(&id);
     if let Err(error) = fs::rename(&staging, &destination) {
         let _ = fs::remove_dir_all(&staging);
         return Err(error).with_context(|| format!("publish {}", destination.display()));
     }
-    prune(&snapshots, QUICK_DEFAULT_KEEP)?;
+    if staged.oversized_skipped.is_empty()
+        && let Some(keep) = keep
+    {
+        prune(&snapshots, keep)?;
+    }
+    Ok(Some(id))
+}
 
-    println!("State snapshot created: {id}");
-    let count = list(&root).len();
-    println!(
-        "  {count} snapshot(s) stored in {}/{SNAPSHOT_DIR}/",
-        root.display()
+struct Staged {
+    copied: usize,
+    oversized_skipped: Vec<String>,
+}
+
+fn copy_quick_file(
+    root: &Path,
+    staging: &Path,
+    relative: &str,
+    manifest: &mut serde_json::Map<String, serde_json::Value>,
+    oversized: &mut Vec<String>,
+    max_file_size: Option<u64>,
+) -> Result<bool> {
+    let source = root.join(relative);
+    let metadata = match fs::symlink_metadata(&source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("inspect snapshot source"),
+    };
+    if !metadata.file_type().is_file() {
+        bail!("snapshot source {} is not a regular file", source.display());
+    }
+    if let Some(max) = max_file_size
+        && metadata.len() > max
+    {
+        println!(
+            "  \u{26a0} Snapshot: skipping {relative} ({} bytes exceeds {max} byte limit)",
+            metadata.len()
+        );
+        if is_sqlite_name(relative) {
+            oversized.push(relative.to_owned());
+        }
+        return Ok(false);
+    }
+    if is_sqlite_name(relative) {
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let sidecar = source.with_file_name(format!(
+                "{}{suffix}",
+                source.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            if sidecar.exists() {
+                bail!(
+                    "{} has an active SQLite {suffix} sidecar; snapshot needs a clean store",
+                    source.display()
+                );
+            }
+        }
+    }
+    let destination = staging.join(relative);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(&source, &destination).with_context(|| format!("copy {}", source.display()))?;
+    manifest.insert(
+        relative.to_owned(),
+        json!(fs::metadata(&destination)?.len()),
     );
-    println!("  Restore with: /backup snapshot restore {id}");
-    Ok(())
+    Ok(true)
+}
+
+fn copy_quick_dir(
+    root: &Path,
+    staging: &Path,
+    relative_dir: &str,
+    manifest: &mut serde_json::Map<String, serde_json::Value>,
+    oversized: &mut Vec<String>,
+    max_file_size: Option<u64>,
+) -> Result<usize> {
+    let base = root.join(relative_dir);
+    if !base.is_dir() {
+        return Ok(0);
+    }
+    let mut stack = vec![base];
+    let mut copied = 0;
+    while let Some(directory) = stack.pop() {
+        let mut children: Vec<_> = fs::read_dir(&directory)
+            .with_context(|| format!("read {}", directory.display()))?
+            .collect::<io::Result<Vec<_>>>()?;
+        children.sort_by_key(|entry| entry.file_name());
+        for entry in children {
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .context("snapshot path outside root")?;
+            let relative_text = relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if relative_text.contains("/workspaces/") || relative_text.contains("/attachments/") {
+                continue;
+            }
+            if metadata.is_dir() {
+                stack.push(path);
+            } else if metadata.file_type().is_file()
+                && copy_quick_file(
+                    root,
+                    staging,
+                    &relative_text,
+                    manifest,
+                    oversized,
+                    max_file_size,
+                )?
+            {
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
 }
 
 /// Copy the critical files and the manifest into `staging`; the number of files copied.
@@ -104,45 +326,32 @@ fn stage(
     id: &str,
     timestamp: &str,
     label: Option<&str>,
-) -> Result<usize> {
+    max_file_size: Option<u64>,
+) -> Result<Staged> {
     let mut manifest = serde_json::Map::new();
+    let mut oversized = Vec::new();
     let mut copied = 0;
     for relative in QUICK_FILES {
-        let source = root.join(relative);
-        match fs::symlink_metadata(&source) {
-            Ok(metadata) if metadata.file_type().is_file() => {
-                if relative.ends_with(".sqlite3") {
-                    for suffix in ["-journal", "-wal", "-shm"] {
-                        if source
-                            .with_file_name(format!(
-                                "{}{suffix}",
-                                source.file_name().unwrap_or_default().to_string_lossy()
-                            ))
-                            .exists()
-                        {
-                            bail!(
-                                "{} has an active SQLite {suffix} sidecar; snapshot needs a clean store",
-                                source.display()
-                            );
-                        }
-                    }
-                }
-                let destination = staging.join(relative);
-                if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&source, &destination)
-                    .with_context(|| format!("copy {}", source.display()))?;
-                manifest.insert(
-                    relative.to_owned(),
-                    json!(fs::metadata(&destination)?.len()),
-                );
-                copied += 1;
-            }
-            Ok(_) => bail!("snapshot source {} is not a regular file", source.display()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("inspect snapshot source"),
+        if copy_quick_file(
+            root,
+            staging,
+            relative,
+            &mut manifest,
+            &mut oversized,
+            max_file_size,
+        )? {
+            copied += 1;
         }
+    }
+    for relative in QUICK_DIRS {
+        copied += copy_quick_dir(
+            root,
+            staging,
+            relative,
+            &mut manifest,
+            &mut oversized,
+            max_file_size,
+        )?;
     }
     if copied > 0 {
         // Upstream `_create_quick_snapshot_locked` manifest shape (backup.py:1311-1322).
@@ -158,14 +367,46 @@ fn stage(
             "total_size": total,
             "files": manifest,
             "failed_dbs": [],
-            "oversized_skipped": [],
+            "oversized_skipped": oversized,
         });
         fs::write(
             staging.join("manifest.json"),
             serde_json::to_vec_pretty(&meta)?,
         )?;
     }
-    Ok(copied)
+    Ok(Staged {
+        copied,
+        oversized_skipped: oversized,
+    })
+}
+
+/// Publish a quick snapshot tree owner-only (upstream `publish_private_tree`).
+fn tighten_snapshot_tree(staging: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut stack = vec![staging.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+                if let Ok(entries) = fs::read_dir(&path) {
+                    for entry in entries.flatten() {
+                        stack.push(entry.path());
+                    }
+                }
+            } else if metadata.file_type().is_file() {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = staging;
 }
 
 /// Published snapshot directories; hidden names (in-flight `.partial` staging) are not ones.
@@ -182,7 +423,7 @@ fn snapshot_dirs(snapshots: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 /// Excluded directory names anywhere in the tree (upstream `_EXCLUDED_DIRS`).
-const EXCLUDED_DIRS: [&str; 12] = [
+pub(crate) const EXCLUDED_DIRS: [&str; 12] = [
     "__pycache__",
     ".git",
     "node_modules",
@@ -197,7 +438,7 @@ const EXCLUDED_DIRS: [&str; 12] = [
     ".cache",
 ];
 /// Additional cache/build directories pruned anywhere (upstream `_EXCLUDED_DIRS`).
-const EXCLUDED_CACHE_DIRS: [&str; 5] = [
+pub(crate) const EXCLUDED_CACHE_DIRS: [&str; 5] = [
     ".tox",
     ".nox",
     ".pytest_cache",
@@ -224,14 +465,15 @@ const KEPT_CACHE_SUBDIRS: [&str; 7] = [
     "citations",
     "generated",
 ];
-const EXCLUDED_NAMES: [&str; 3] = [".backup.lock", "gateway.pid", "cron.pid"];
+pub(crate) const EXCLUDED_NAMES: [&str; 3] = [".backup.lock", "gateway.pid", "cron.pid"];
 const EXCLUDED_PREFIXES: [&str; 3] = [
     "state.db.pre-update-emergency-",
     "state.db.replaced-",
     "state.db.retired-wal-",
 ];
-const EXCLUDED_SUFFIXES: [&str; 5] = [".pyc", ".pyo", ".db-wal", ".db-shm", ".db-journal"];
-const IMPORT_SKIP_NAMES: [&str; 5] = [
+pub(crate) const EXCLUDED_SUFFIXES: [&str; 5] =
+    [".pyc", ".pyo", ".db-wal", ".db-shm", ".db-journal"];
+pub(crate) const IMPORT_SKIP_NAMES: [&str; 5] = [
     "gateway_state.json",
     "gateway.pid",
     "cron.pid",
@@ -301,11 +543,50 @@ fn absolute_lexical(path: &Path) -> PathBuf {
     normalized
 }
 
+/// True when a symlink target stays inside the backup root without escaping it.
+fn symlink_target_safe(root: &Path, path: &Path, target: &Path) -> bool {
+    if target.is_absolute() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(relative_parent) = parent.strip_prefix(root).ok() else {
+        return false;
+    };
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in relative_parent.components() {
+        if let Component::Normal(part) = component {
+            parts.push(part.to_os_string());
+        }
+    }
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+struct BackupFile {
+    path: PathBuf,
+    relative: String,
+    symlink: Option<String>,
+    mode: Option<u32>,
+}
+
 fn collect_backup_files(
     root: &Path,
     current: &Path,
     output: &Path,
-    files: &mut Vec<(PathBuf, String)>,
+    files: &mut Vec<BackupFile>,
 ) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(current)
         .with_context(|| format!("read directory {}", current.display()))?
@@ -315,13 +596,28 @@ fn collect_backup_files(
         let path = entry.path();
         let metadata =
             fs::symlink_metadata(&path).with_context(|| format!("inspect {}", path.display()))?;
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
         let relative = path
             .strip_prefix(root)
             .with_context(|| format!("{} is outside {}", path.display(), root.display()))?;
         if should_exclude(relative) {
+            continue;
+        }
+        if metadata.file_type().is_symlink() {
+            let target =
+                fs::read_link(&path).with_context(|| format!("read symlink {}", path.display()))?;
+            if !symlink_target_safe(root, &path, &target) {
+                continue;
+            }
+            let Some(target_text) = target.to_str() else {
+                continue;
+            };
+            let relative = relative_archive_path(root, &path)?;
+            files.push(BackupFile {
+                path,
+                relative,
+                symlink: Some(target_text.to_owned()),
+                mode: Some(0o777),
+            });
             continue;
         }
         if metadata.is_dir() {
@@ -331,7 +627,12 @@ fn collect_backup_files(
                 continue;
             }
             let relative = relative_archive_path(root, &path)?;
-            files.push((path, relative));
+            files.push(BackupFile {
+                path,
+                relative,
+                symlink: None,
+                mode: file_mode(&metadata),
+            });
         }
     }
     Ok(())
@@ -430,44 +731,71 @@ pub fn full(root: &Path, output: Option<PathBuf>, keep: usize) -> Result<()> {
     if !root.is_dir() {
         bail!("Hermes home directory not found at {}", root.display());
     }
+    let _lock = BackupLock::acquire(root)?;
     let out_path = resolve_backup_output(output)?;
     println!("Scanning {} ...", root.display());
     let mut files = Vec::new();
     collect_backup_files(root, root, &out_path, &mut files)?;
-    if files.is_empty() {
+    let (external, skipped_external) = collect_external_entries(root)?;
+    if files.is_empty() && external.is_empty() {
         println!("No files to back up.");
         return Ok(());
     }
-    println!("Backing up {} files ...", files.len());
+    let total_files = files.len() + external.len();
+    println!("Backing up {total_files} files ...");
     let started = Instant::now();
     let scratch = tempfile::tempdir().context("create backup staging directory")?;
-    let mut manifest_files = Vec::with_capacity(files.len());
-    let mut entries = Vec::with_capacity(files.len() + 1);
+    let mut manifest_files = Vec::with_capacity(total_files);
+    let mut entries = Vec::with_capacity(total_files + 1);
     let mut total_bytes = 0u64;
-    for (index, (path, relative)) in files.into_iter().enumerate() {
-        let data = if is_sqlite_name(&relative) {
+    for (index, file) in files.into_iter().enumerate() {
+        let data = if let Some(target) = &file.symlink {
+            target.as_bytes().to_vec()
+        } else if is_sqlite_name(&file.relative) {
             let snapshot = scratch.path().join(format!("snapshot-{index}.db"));
-            snapshot_sqlite_file(&path, &snapshot)?;
-            fs::read(&snapshot).with_context(|| format!("read snapshot of {}", path.display()))?
+            snapshot_sqlite_file(&file.path, &snapshot)?;
+            fs::read(&snapshot)
+                .with_context(|| format!("read snapshot of {}", file.path.display()))?
         } else {
-            fs::read(&path).with_context(|| format!("read {}", path.display()))?
+            fs::read(&file.path).with_context(|| format!("read {}", file.path.display()))?
         };
         total_bytes += data.len() as u64;
         manifest_files.push(ManifestFile {
-            path: relative.clone(),
+            path: file.relative.clone(),
             size: data.len() as u64,
             sha256: sha256_hex(&data),
+            mode: file.mode,
+            symlink: file.symlink.clone(),
         });
         entries.push(ArchiveEntry {
-            name: relative,
+            name: file.relative,
             data,
+            mode: file.mode,
+            symlink: file.symlink.is_some(),
+        });
+    }
+    for file in external {
+        let data = fs::read(&file.path).with_context(|| format!("read {}", file.path.display()))?;
+        total_bytes += data.len() as u64;
+        manifest_files.push(ManifestFile {
+            path: file.arcname.clone(),
+            size: data.len() as u64,
+            sha256: sha256_hex(&data),
+            mode: file.mode,
+            symlink: None,
+        });
+        entries.push(ArchiveEntry {
+            name: file.arcname,
+            data,
+            mode: file.mode,
+            symlink: false,
         });
     }
     let manifest = BackupManifest::new(chrono::Utc::now().to_rfc3339(), manifest_files);
-    let mut with_manifest = vec![ArchiveEntry {
-        name: MANIFEST_NAME.to_owned(),
-        data: serde_json::to_vec_pretty(&manifest)?,
-    }];
+    let mut with_manifest = vec![ArchiveEntry::file(
+        MANIFEST_NAME,
+        serde_json::to_vec_pretty(&manifest)?,
+    )];
     with_manifest.extend(entries);
     let archive = encode_zip(&with_manifest)?;
     atomic_write(&out_path, &archive, Some(0o600))?;
@@ -480,6 +808,31 @@ pub fn full(root: &Path, output: Option<PathBuf>, keep: usize) -> Result<()> {
         format_size(archive.len() as u64),
         elapsed
     );
+    if total_files > 0
+        && manifest
+            .files
+            .iter()
+            .any(|file| file.path.starts_with("_external/"))
+    {
+        let count = manifest
+            .files
+            .iter()
+            .filter(|file| file.path.starts_with("_external/"))
+            .count();
+        println!(
+            "\n  Included {count} memory-provider file(s) stored outside {}.",
+            root.display()
+        );
+    }
+    if !skipped_external.is_empty() {
+        println!(
+            "\n  Skipped {} memory-provider path(s) outside your home directory (not portable):",
+            skipped_external.len()
+        );
+        for path in skipped_external.iter().take(10) {
+            println!("    {path}");
+        }
+    }
     println!(
         "\nRestore with: hermes import {}",
         out_path.file_name().unwrap_or_default().to_string_lossy()
@@ -500,29 +853,14 @@ pub fn full(root: &Path, output: Option<PathBuf>, keep: usize) -> Result<()> {
     Ok(())
 }
 
-fn is_secret_name(name: &str) -> bool {
+pub(crate) fn is_secret_name(name: &str) -> bool {
     matches!(
         name,
         ".env" | "auth.json" | "state.db" | "sessions.sqlite3" | "vault.key" | "vault.json.enc"
     )
 }
 
-fn restore_mode(relative: &Path, existing: Option<u32>) -> u32 {
-    if let Some(mode) = existing {
-        return mode & !0o6000;
-    }
-    let name = relative
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    if is_secret_name(name) || name == "config.yaml" {
-        0o600
-    } else {
-        0o644
-    }
-}
-
-fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
+pub(crate) fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -535,7 +873,7 @@ fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
     }
 }
 
-fn import_skipped(relative: &str) -> bool {
+pub(crate) fn import_skipped(relative: &str) -> bool {
     let name = Path::new(relative)
         .file_name()
         .and_then(|name| name.to_str())
@@ -544,292 +882,6 @@ fn import_skipped(relative: &str) -> bool {
         || EXCLUDED_SUFFIXES
             .iter()
             .any(|suffix| relative.ends_with(suffix))
-}
-
-fn reject_symlink_components(root: &Path, relative: &Path) -> Result<()> {
-    if let Ok(metadata) = fs::symlink_metadata(root)
-        && metadata.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to restore through a linked target root {}",
-            root.display()
-        );
-    }
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                bail!(
-                    "refusing to restore through linked path {}",
-                    current.display()
-                )
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            Err(error) => {
-                return Err(error).with_context(|| format!("inspect {}", current.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn ensure_dirs_tracked(root: &Path, parent: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
-    if parent.exists() {
-        return Ok(());
-    }
-    let mut missing = Vec::new();
-    let mut cursor = parent.to_path_buf();
-    loop {
-        if cursor.exists() {
-            break;
-        }
-        if cursor == root || cursor.parent().is_none() {
-            break;
-        }
-        missing.push(cursor.clone());
-        let Some(next) = cursor.parent() else {
-            break;
-        };
-        cursor = next.to_path_buf();
-    }
-    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    missing.reverse();
-    for directory in missing {
-        if directory != root {
-            created.push(directory);
-        }
-    }
-    Ok(())
-}
-
-struct JournalEntry {
-    target: PathBuf,
-    previous: Option<(Vec<u8>, Option<u32>)>,
-}
-
-/// Restore a full backup archive into `root`.
-///
-/// The archive is fully decompressed, CRC-checked, matched against its manifest (sizes and
-/// SHA-256) and its SQLite members are integrity-checked before any target file changes. Existing
-/// files are backed up and every publish is atomic; a failure mid-publish rolls back all files
-/// already replaced.
-pub fn restore(root: &Path, archive_path: &Path, force: bool, dry_run: bool) -> Result<()> {
-    let archive_path = if archive_path.is_absolute() {
-        archive_path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(archive_path)
-    };
-    if !archive_path.is_file() {
-        bail!("File not found: {}", archive_path.display());
-    }
-    let raw = fs::read(&archive_path)
-        .with_context(|| format!("read backup archive {}", archive_path.display()))?;
-    let members = decode_zip(&raw)
-        .with_context(|| format!("Not a valid zip file: {}", archive_path.display()))?;
-    let manifest_bytes = members.get(MANIFEST_NAME).with_context(|| {
-        format!(
-            "zip does not appear to be a Hermes backup: missing {MANIFEST_NAME} (manifestless upstream archives are not yet supported)"
-        )
-    })?;
-    let manifest: BackupManifest =
-        serde_json::from_slice(manifest_bytes).context("backup manifest is not valid JSON")?;
-    if manifest.format != crate::backup_archive::MANIFEST_FORMAT {
-        bail!("unsupported backup manifest format {:?}", manifest.format);
-    }
-    if manifest.version != crate::backup_archive::MANIFEST_VERSION {
-        bail!("unsupported backup manifest version {}", manifest.version);
-    }
-    let mut listed = BTreeSet::new();
-    for file in &manifest.files {
-        if file.path == MANIFEST_NAME {
-            bail!("manifest lists its own reserved path");
-        }
-        safe_relative_path(&file.path)
-            .with_context(|| format!("backup manifest contains an unsafe path: {:?}", file.path))?;
-        if !listed.insert(file.path.clone()) {
-            bail!("backup manifest lists {} more than once", file.path);
-        }
-    }
-    let archive_names: BTreeSet<String> = members
-        .keys()
-        .filter(|name| name.as_str() != MANIFEST_NAME)
-        .cloned()
-        .collect();
-    for name in &archive_names {
-        safe_relative_path(name)
-            .with_context(|| format!("archive contains an unsafe member path: {name:?}"))?;
-    }
-    if listed != archive_names {
-        let missing: Vec<_> = listed.difference(&archive_names).cloned().collect();
-        let extra: Vec<_> = archive_names.difference(&listed).cloned().collect();
-        bail!("backup archive does not match its manifest (missing={missing:?}, extra={extra:?})");
-    }
-    for file in &manifest.files {
-        let data = members
-            .get(&file.path)
-            .with_context(|| format!("missing archive member {}", file.path))?;
-        if data.len() as u64 != file.size {
-            bail!(
-                "backup member {} size mismatch: manifest {}, archive {}",
-                file.path,
-                file.size,
-                data.len()
-            );
-        }
-        let digest = sha256_hex(data);
-        if !digest.eq_ignore_ascii_case(&file.sha256) {
-            bail!("backup member {} failed SHA-256 integrity check", file.path);
-        }
-        if is_sqlite_name(&file.path) {
-            let scratch = tempfile::Builder::new()
-                .prefix("hermes-restore-check.")
-                .suffix(".db")
-                .tempfile()
-                .context("create SQLite validation file")?;
-            fs::write(scratch.path(), data)?;
-            verify_sqlite_file(scratch.path())
-                .with_context(|| format!("archived database {} is invalid", file.path))?;
-        }
-    }
-
-    let mut ordered: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
-    let mut skipped = Vec::new();
-    for file in &manifest.files {
-        let relative = safe_relative_path(&file.path)?;
-        if import_skipped(&file.path) {
-            skipped.push(file.path.clone());
-            continue;
-        }
-        let data = members
-            .get(&file.path)
-            .context("validated archive member disappeared")?
-            .clone();
-        ordered.push((file.path.clone(), relative, data));
-    }
-
-    println!("Backup contains {} files", manifest.files.len());
-    println!("Target: {}", root.display());
-    if !skipped.is_empty() {
-        println!(
-            "Preserving host runtime state ({} file(s) skipped):",
-            skipped.len()
-        );
-        for path in &skipped {
-            println!("  {path}");
-        }
-    }
-    let has_existing = root.join("config.yaml").exists() || root.join(".env").exists();
-    if dry_run {
-        println!("\nDry run: no files changed.");
-        println!(
-            "Would restore {} file(s) into {} ({} runtime file(s) skipped).",
-            ordered.len(),
-            root.display(),
-            skipped.len()
-        );
-        if has_existing {
-            println!("Would overwrite existing Hermes configuration.");
-        }
-        for (path, _, _) in ordered.iter().take(50) {
-            println!("  {path}");
-        }
-        if ordered.len() > 50 {
-            println!("  ... and {} more", ordered.len() - 50);
-        }
-        return Ok(());
-    }
-    if has_existing && !force {
-        println!();
-        println!("Warning: Target directory already has Hermes configuration.");
-        println!("Importing will overwrite existing files with backup contents.");
-        println!();
-        print!("Continue? [y/N] ");
-        let _ = io::stdout().flush();
-        let mut answer = String::new();
-        let read = io::stdin().read_line(&mut answer);
-        if read.is_err() || read.unwrap_or(0) == 0 {
-            println!("\nAborted.");
-            bail!("Aborted.");
-        }
-        let answer = answer.trim().to_ascii_lowercase();
-        if answer != "y" && answer != "yes" {
-            println!("Aborted.");
-            return Ok(());
-        }
-    }
-
-    let started = Instant::now();
-    let root_created = !root.exists();
-    fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
-    let mut created_dirs = Vec::new();
-    let mut journal: Vec<JournalEntry> = Vec::new();
-    let publish = (|| -> Result<()> {
-        for (label, relative, data) in &ordered {
-            reject_symlink_components(root, relative)?;
-            let target = root.join(relative);
-            if let Some(parent) = target.parent() {
-                ensure_dirs_tracked(root, parent, &mut created_dirs)?;
-            }
-            let previous = match fs::symlink_metadata(&target) {
-                Ok(metadata) if metadata.file_type().is_file() => Some((
-                    fs::read(&target)
-                        .with_context(|| format!("read existing {}", target.display()))?,
-                    file_mode(&metadata),
-                )),
-                Ok(_) => bail!("{} exists and is not a regular file", target.display()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => {
-                    return Err(error).with_context(|| format!("inspect {}", target.display()));
-                }
-            };
-            let mode = restore_mode(relative, previous.as_ref().and_then(|(_, mode)| *mode));
-            atomic_write(&target, data, Some(mode))
-                .with_context(|| format!("restore {}", label))?;
-            journal.push(JournalEntry { target, previous });
-        }
-        Ok(())
-    })();
-    if let Err(error) = publish {
-        let mut rollback_errors = Vec::new();
-        for entry in journal.into_iter().rev() {
-            match entry.previous {
-                Some((bytes, mode)) => {
-                    if let Err(rollback) = atomic_write(&entry.target, &bytes, mode) {
-                        rollback_errors.push(format!("{}: {rollback:#}", entry.target.display()));
-                    }
-                }
-                None => {
-                    let _ = fs::remove_file(&entry.target);
-                }
-            }
-        }
-        for directory in created_dirs.into_iter().rev() {
-            let _ = fs::remove_dir(&directory);
-        }
-        if root_created {
-            let _ = fs::remove_dir(root);
-        }
-        if rollback_errors.is_empty() {
-            return Err(error.context("restore failed; previous files were rolled back"));
-        }
-        bail!(
-            "restore failed ({error:#}) and rollback was incomplete: {}",
-            rollback_errors.join("; ")
-        );
-    }
-    let elapsed = started.elapsed().as_secs_f64();
-    println!(
-        "\nImport complete: {} files restored in {:.1}s",
-        journal.len(),
-        elapsed
-    );
-    println!("  Target: {}", root.display());
-    println!("\nDone. Your Hermes configuration has been restored.");
-    Ok(())
 }
 
 fn sanitize(label: &str) -> String {
@@ -845,16 +897,18 @@ fn sanitize(label: &str) -> String {
         .collect()
 }
 
-/// Delete snapshot directories beyond the newest `keep`.
-fn prune(snapshots: &Path, keep: usize) -> Result<()> {
+/// Delete snapshot directories beyond the newest `keep`; return the count removed.
+pub(crate) fn prune(snapshots: &Path, keep: usize) -> Result<usize> {
     let mut entries =
         snapshot_dirs(snapshots).with_context(|| format!("read {}", snapshots.display()))?;
     entries.sort();
     let excess = entries.len().saturating_sub(keep);
+    let mut removed = 0;
     for path in entries.into_iter().take(excess) {
         fs::remove_dir_all(&path).with_context(|| format!("prune {}", path.display()))?;
+        removed += 1;
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// Snapshot ids currently stored, newest first.
@@ -868,6 +922,158 @@ pub fn list(root: &Path) -> Vec<String> {
         .collect();
     ids.sort_by(|left, right| right.cmp(left));
     ids
+}
+
+/// Manifest summaries for snapshots, newest first (`list_quick_snapshots`).
+pub fn list_details(root: &Path) -> Vec<serde_json::Value> {
+    let mut details = Vec::new();
+    for id in list(root) {
+        let snapshot = root.join(SNAPSHOT_DIR).join(&id);
+        let manifest = snapshot.join("manifest.json");
+        if let Ok(text) = fs::read_to_string(&manifest)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+            && value.is_object()
+        {
+            details.push(value);
+            continue;
+        }
+        details.push(json!({"id": id, "file_count": 0, "total_size": 0}));
+    }
+    details
+}
+
+/// Prune quick snapshots beyond `keep`, returning the number removed (`prune_quick_snapshots`).
+pub fn prune_quick(root: &Path, keep: usize) -> Result<usize> {
+    let _lock = BackupLock::acquire(root)?;
+    prune(&root.join(SNAPSHOT_DIR), keep)
+}
+
+const BACKUP_USAGE: &str = "Usage: /backup <subcommand>\n/backup snapshot [list|create [label]|restore <id>|prune [N]] \u{2014} state snapshots of Hermes config/state\n/backup export [profile] [-o output.tar.gz] \u{2014} export a profile to a shareable archive\n/backup import <archive.tar.gz> [--name <name>] \u{2014} import a shared profile archive as a new profile";
+
+/// `/backup snapshot ...` slash-command handler; returns output lines without printing.
+pub fn slash(root: &Path, args: &str) -> Vec<String> {
+    let mut words = args.split_whitespace();
+    let Some(subcommand) = words.next() else {
+        return BACKUP_USAGE
+            .lines()
+            .map(|line| format!("  {line}"))
+            .collect();
+    };
+    match subcommand.to_ascii_lowercase().as_str() {
+        "snapshot" => slash_snapshot(root, words.collect()),
+        _ => BACKUP_USAGE
+            .lines()
+            .map(|line| format!("  {line}"))
+            .collect(),
+    }
+}
+
+fn slash_snapshot(root: &Path, parts: Vec<&str>) -> Vec<String> {
+    let sub = parts
+        .first()
+        .map(|part| part.to_ascii_lowercase())
+        .unwrap_or_else(|| "list".to_owned());
+    match sub.as_str() {
+        "list" | "ls" => {
+            let details = list_details(root);
+            if details.is_empty() {
+                return vec![
+                    "  No state snapshots yet.".to_owned(),
+                    "  Create one: /backup snapshot create [label]".to_owned(),
+                ];
+            }
+            let mut lines = vec![
+                format!("  State snapshots ({}/state-snapshots/):", root.display()),
+                String::new(),
+                "    #  ID                                  Files       Size Label".to_owned(),
+            ];
+            for (index, snapshot) in details.iter().enumerate() {
+                let id = snapshot["id"].as_str().unwrap_or("?");
+                let files = snapshot["file_count"].as_u64().unwrap_or(0);
+                let size = snapshot["total_size"].as_u64().unwrap_or(0);
+                let label = snapshot["label"].as_str().unwrap_or("");
+                lines.push(format!(
+                    "  {:>3}  {:<35} {:>5} {:>10} {label}",
+                    index + 1,
+                    id,
+                    files,
+                    format_size(size)
+                ));
+            }
+            lines
+        }
+        "create" => {
+            let label = if parts.len() > 1 {
+                Some(parts[1..].join(" "))
+            } else {
+                None
+            };
+            match create_quick_snapshot(root, label.as_deref(), Some(QUICK_DEFAULT_KEEP), None) {
+                Ok(Some(id)) => vec![format!("  Snapshot created: {id}")],
+                Ok(None) => vec!["  No state files found to snapshot.".to_owned()],
+                Err(error) => vec![format!("  Snapshot failed: {error:#}")],
+            }
+        }
+        "restore" | "rewind" => {
+            let Some(raw_id) = parts.get(1).copied() else {
+                let mut lines = vec!["  Usage: /backup snapshot restore <snapshot-id>".to_owned()];
+                if let Some(most_recent) = list_details(root).first()
+                    && let Some(id) = most_recent["id"].as_str()
+                {
+                    lines.push(format!("  Most recent: {id}"));
+                }
+                return lines;
+            };
+            let snapshot_id = if let Ok(index) = raw_id.parse::<usize>() {
+                let snapshots = list(root);
+                if index == 0 || index > snapshots.len() {
+                    return vec![format!(
+                        "  Invalid snapshot number. Use 1-{}.",
+                        snapshots.len()
+                    )];
+                }
+                snapshots[index - 1].clone()
+            } else {
+                raw_id.to_owned()
+            };
+            match crate::backup_restore::restore_quick_snapshot(root, &snapshot_id) {
+                Ok(true) => vec![
+                    format!("  Restored state from: {snapshot_id}"),
+                    "  Restart recommended for gateway/dashboard processes to pick up state.db changes."
+                        .to_owned(),
+                ],
+                Ok(false) => vec![format!(
+                    "  Snapshot {snapshot_id} was not fully restored; some files were refused (see logs)"
+                )],
+                Err(_) if crate::backup_restore::quick_snapshot_dir(root, &snapshot_id).is_some() => {
+                    vec![format!(
+                        "  Snapshot {snapshot_id} was not fully restored; some files were refused (see logs)"
+                    )]
+                }
+                Err(_) => vec![format!("  Snapshot not found: {snapshot_id}")],
+            }
+        }
+        "prune" => {
+            let keep = if let Some(raw) = parts.get(1) {
+                if !raw.chars().all(|character| character.is_ascii_digit()) || raw.is_empty() {
+                    return vec!["  Usage: /backup snapshot prune [keep-count]".to_owned()];
+                }
+                raw.parse::<usize>().unwrap_or(QUICK_DEFAULT_KEEP)
+            } else {
+                QUICK_DEFAULT_KEEP
+            };
+            match prune_quick(root, keep) {
+                Ok(deleted) => vec![format!(
+                    "  Pruned {deleted} old snapshot(s) (keeping {keep})."
+                )],
+                Err(error) => vec![format!("  Snapshot prune failed: {error:#}")],
+            }
+        }
+        other => vec![
+            format!("  Unknown subcommand: {other}"),
+            "  Usage: /backup snapshot [list|create [label]|restore <id>|prune [N]]".to_owned(),
+        ],
+    }
 }
 
 #[cfg(test)]
@@ -905,14 +1111,50 @@ mod tests {
         assert!(manifest["timestamp"].is_string());
         assert_eq!(manifest["failed_dbs"], json!([]));
         assert_eq!(manifest["oversized_skipped"], json!([]));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(temporary.path().join(SNAPSHOT_DIR))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(snapshot.join("config.yaml"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]
     fn labels_collide_into_a_suffix_and_prune_keeps_the_newest() {
         let temporary = tempfile::tempdir().unwrap();
         seed(temporary.path());
-        snapshot(temporary.path(), Some("test"), "20261207-120000").unwrap();
-        snapshot(temporary.path(), Some("test"), "20261207-120000").unwrap();
+        snapshot_at(
+            temporary.path(),
+            Some("test"),
+            "20261207-120000",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        snapshot_at(
+            temporary.path(),
+            Some("test"),
+            "20261207-120000",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let ids = list(temporary.path());
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().any(|id| id.ends_with("-test")));
@@ -939,7 +1181,8 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         seed(temporary.path());
         fs::write(temporary.path().join("sessions.sqlite3-wal"), b"busy").unwrap();
-        let error = snapshot(temporary.path(), None, "20261207-120000").unwrap_err();
+        let error =
+            snapshot_at(temporary.path(), None, "20261207-120000", None, None, None).unwrap_err();
         assert!(error.to_string().contains("sidecar"), "{error}");
         let snapshots = temporary.path().join(SNAPSHOT_DIR);
         assert_eq!(fs::read_dir(&snapshots).unwrap().count(), 0);
@@ -956,5 +1199,54 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         quick(temporary.path(), None).unwrap();
         assert!(list(temporary.path()).is_empty());
+    }
+
+    #[test]
+    fn backup_lock_rejects_a_second_holder() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _held = BackupLock::acquire(temporary.path()).unwrap();
+        let error = BackupLock::acquire_with_timeout(temporary.path(), Duration::ZERO).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("another Hermes backup is already running"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn oversized_db_suppresses_pruning() {
+        let temporary = tempfile::tempdir().unwrap();
+        seed(temporary.path());
+        let first = snapshot_at(
+            temporary.path(),
+            Some("complete"),
+            "20261207-100000",
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        fs::write(temporary.path().join("sessions.sqlite3"), b"too-big-db").unwrap();
+        let second = snapshot_at(
+            temporary.path(),
+            Some("oversized"),
+            "20261207-110000",
+            Some(1),
+            Some(4),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(first, second);
+        let ids = list(temporary.path());
+        assert!(ids.contains(&first), "{ids:?}");
+        let second_dir = temporary.path().join(SNAPSHOT_DIR).join(&second);
+        assert!(!second_dir.join("sessions.sqlite3").exists());
+        let manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(second_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["oversized_skipped"], json!(["sessions.sqlite3"]));
     }
 }

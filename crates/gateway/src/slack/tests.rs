@@ -180,6 +180,9 @@ struct Fake {
     connections: AtomicUsize,
     ws_tx: Mutex<Option<mpsc::UnboundedSender<Outgoing>>>,
     reply_parents: Mutex<HashMap<String, Value>>,
+    reply_threads: Mutex<HashMap<String, Vec<Value>>>,
+    workspace_tokens: Mutex<HashMap<String, (String, String, String, String)>>,
+    token_calls: Mutex<Vec<(String, String)>>,
     ts_seq: AtomicUsize,
     failures: Mutex<Vec<Fault>>,
     open_failures: AtomicUsize,
@@ -273,12 +276,22 @@ async fn api(
         .unwrap()
         .push((method.clone(), body.clone()));
     let token = header_token(&headers);
+    fake.token_calls
+        .lock()
+        .unwrap()
+        .push((method.clone(), token.clone()));
     let expected = if method == "apps.connections.open" {
         fake.expect_app_token.lock().unwrap().clone()
     } else {
         fake.expect_bot_token.lock().unwrap().clone()
     };
-    if token != expected {
+    let workspace_identity = fake.workspace_tokens.lock().unwrap().get(&token).cloned();
+    let valid = if method == "apps.connections.open" {
+        token == expected
+    } else {
+        token == expected || workspace_identity.is_some()
+    };
+    if !valid {
         return Json(json!({"ok": false, "error": "invalid_auth"})).into_response();
     }
     if method == "apps.connections.open" {
@@ -307,10 +320,16 @@ async fn api(
         }
     }
     let payload = match method.as_str() {
-        "auth.test" => json!({
-            "ok": true, "team_id": "T1", "team": "Team",
-            "user_id": "UBOT", "bot_id": "B1", "user": "hermes"
-        }),
+        "auth.test" => match workspace_identity {
+            Some((team_id, user_id, user, team_name)) => json!({
+                "ok": true, "team_id": team_id, "team": team_name,
+                "user_id": user_id, "bot_id": format!("B-{team_id}"), "user": user
+            }),
+            None => json!({
+                "ok": true, "team_id": "T1", "team": "Team",
+                "user_id": "UBOT", "bot_id": "B1", "user": "hermes"
+            }),
+        },
         "users.info" => {
             let user = body.get("user").and_then(Value::as_str).unwrap_or("");
             let name = match user {
@@ -343,14 +362,18 @@ async fn api(
         }
         "conversations.replies" => {
             let ts = body.get("ts").and_then(Value::as_str).unwrap_or("");
-            let message = fake
-                .reply_parents
-                .lock()
-                .unwrap()
-                .get(ts)
-                .cloned()
-                .unwrap_or_else(|| json!({"ts": ts, "user": "U2", "text": ""}));
-            json!({"ok": true, "messages": [message], "has_more": false})
+            if let Some(messages) = fake.reply_threads.lock().unwrap().get(ts).cloned() {
+                json!({"ok": true, "messages": messages, "has_more": false})
+            } else {
+                let message = fake
+                    .reply_parents
+                    .lock()
+                    .unwrap()
+                    .get(ts)
+                    .cloned()
+                    .unwrap_or_else(|| json!({"ts": ts, "user": "U2", "text": ""}));
+                json!({"ok": true, "messages": [message], "has_more": false})
+            }
         }
         "chat.postMessage" => {
             let n = fake.ts_seq.fetch_add(1, Ordering::SeqCst);
@@ -364,7 +387,8 @@ async fn api(
         | "assistant.threads.setStatus"
         | "assistant.threads.setTitle"
         | "assistant.threads.setSuggestedPrompts"
-        | "chat.postEphemeral" => json!({"ok": true}),
+        | "chat.postEphemeral"
+        | "views.open" => json!({"ok": true}),
         "files.getUploadURLExternal" => {
             let base = fake.api_base.lock().unwrap().clone();
             json!({"ok": true, "upload_url": format!("{base}/upload/F1"), "file_id": "F1"})
@@ -461,9 +485,19 @@ async fn file_bytes() -> Response {
         .into_response()
 }
 
+fn unique_lock_dir() -> std::path::PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "hermes-slack-lock-test-{}-{serial}",
+        std::process::id()
+    ))
+}
+
 fn platform(base: &str) -> SlackPlatform {
     SlackPlatform::new("xoxb-test", "xapp-test", Some(base))
         .unwrap()
+        .with_lock_dir(unique_lock_dir())
         .with_env(|_| None)
         .with_backoff(Duration::from_millis(10), Duration::from_millis(50))
 }
@@ -1811,4 +1845,675 @@ async fn assistant_lifecycle_sets_suggested_prompts_and_titles_thread() {
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), listener).await;
+}
+
+// ----- Extension depth: hydration, model picker, vault code, app-token lock, workspaces -----
+
+#[tokio::test]
+async fn thread_hydration_prepends_context_and_caches_root_images() {
+    let (fake, base) = server().await;
+    let temp = tempfile::tempdir().unwrap();
+    let adapter = platform(&base)
+        .with_profile(temp.path())
+        .with_allow_private_urls(true)
+        .with_env(|name| (name == "SLACK_ALLOWED_USERS").then(|| "U1".to_owned()));
+    assert!(adapter.connect().await.unwrap());
+    fake.reply_threads.lock().unwrap().insert(
+        "100.1".to_owned(),
+        vec![
+            json!({
+                "ts": "100.1", "user": "U1", "text": "please see chart",
+                "files": [{
+                    "id": "F1", "name": "chart.png", "mimetype": "image/png",
+                    "url_private_download": format!("{base}/files/chart.png"),
+                }],
+            }),
+            json!({"ts": "100.2", "user": "U2", "text": "old note"}),
+            json!({"ts": "100.25", "user": "U2", "text": "missed while offline"}),
+        ],
+    );
+    let (sender, mut receiver) = mpsc::channel(4);
+    let payload = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "message", "channel": "C1", "channel_type": "channel",
+            "user": "U1", "text": "<@UBOT> explain", "ts": "100.3", "thread_ts": "100.1",
+        }
+    });
+    assert!(adapter.handle_event_payload(&payload, &sender).await);
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("thread event");
+    assert!(
+        event
+            .text
+            .starts_with("[Thread context — prior messages in this thread"),
+        "{}",
+        event.text
+    );
+    assert!(
+        event.text.contains("[thread parent] Ann: please see chart"),
+        "{}",
+        event.text
+    );
+    assert!(
+        event
+            .text
+            .contains("[unverified] Bob: missed while offline"),
+        "{}",
+        event.text
+    );
+    assert!(event.text.ends_with("explain"));
+    assert_eq!(event.media.len(), 1);
+    assert_eq!(event.message_type, MessageType::Photo);
+    let cached = std::path::Path::new(&event.media[0].location);
+    assert!(cached.is_file(), "{}", cached.display());
+    assert!(cached.starts_with(temp.path().join("cache").join("images")));
+    assert_eq!(std::fs::read(cached).unwrap(), b"\x89PNG\r\n\x1a\npngbytes");
+    assert_eq!(
+        adapter.get_thread_watermark("C1", "100.1", "T1").as_deref(),
+        Some("100.3")
+    );
+    assert_eq!(adapter.thread_rehydration_checked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn thread_rehydration_uses_persisted_watermark_and_skips_repeat_fetches() {
+    let (fake, base) = server().await;
+    let extra = BTreeMap::from([("free_response_channels".to_owned(), json!(["C1"]))]);
+    let adapter = platform(&base)
+        .with_extra(extra)
+        .with_env(|name| (name == "SLACK_ALLOWED_USERS").then(|| "U1".to_owned()));
+    assert!(adapter.connect().await.unwrap());
+    fake.reply_threads.lock().unwrap().insert(
+        "100.1".to_owned(),
+        vec![
+            json!({"ts": "100.1", "user": "U1", "text": "root text"}),
+            json!({"ts": "100.2", "user": "U1", "text": "old reply"}),
+            json!({"ts": "100.25", "user": "U1", "text": "missed while offline"}),
+        ],
+    );
+    adapter.set_thread_watermark("C1", "100.1", "T1", "100.2");
+    let (sender, mut receiver) = mpsc::channel(8);
+
+    // First ordinary reply after a restart: rehydrate only the delta past the persisted watermark.
+    let first = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "message", "channel": "C1", "channel_type": "channel",
+            "user": "U1", "text": "<@UBOT> continue", "ts": "100.3", "thread_ts": "100.1",
+        }
+    });
+    assert!(adapter.handle_event_payload(&first, &sender).await);
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("rehydrated event");
+    assert!(
+        event.text.contains("missed while offline"),
+        "{}",
+        event.text
+    );
+    assert!(!event.text.contains("old reply"));
+    assert!(!event.text.contains("root text"));
+    assert!(event.text.ends_with("continue"));
+    let replies_after_first = fake.bodies("conversations.replies").len();
+    assert_eq!(replies_after_first, 1);
+    assert_eq!(
+        adapter.get_thread_watermark("C1", "100.1", "T1").as_deref(),
+        Some("100.3")
+    );
+
+    // An active-thread @mention refreshes the delta (one more fetch), still with no new context.
+    let second = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "message", "channel": "C1", "channel_type": "channel",
+            "user": "U1", "text": "<@UBOT> second", "ts": "100.4", "thread_ts": "100.1",
+        }
+    });
+    assert!(adapter.handle_event_payload(&second, &sender).await);
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("second event");
+    assert_eq!(event.text, "second");
+    assert_eq!(
+        fake.bodies("conversations.replies").len(),
+        replies_after_first + 1
+    );
+    assert_eq!(
+        adapter.get_thread_watermark("C1", "100.1", "T1").as_deref(),
+        Some("100.4")
+    );
+
+    // A later plain reply only advances the watermark; no further API fetch.
+    let third = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "message", "channel": "C1", "channel_type": "channel",
+            "user": "U1", "text": "plain follow up", "ts": "100.5", "thread_ts": "100.1",
+        }
+    });
+    assert!(adapter.handle_event_payload(&third, &sender).await);
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("third event");
+    assert_eq!(event.text, "plain follow up");
+    assert_eq!(
+        fake.bodies("conversations.replies").len(),
+        replies_after_first + 1
+    );
+    assert_eq!(
+        adapter.get_thread_watermark("C1", "100.1", "T1").as_deref(),
+        Some("100.5")
+    );
+}
+
+#[tokio::test]
+async fn model_picker_drills_down_switches_models_and_handles_cancel_expiry_author() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base)
+        .with_env(|name| (name == "SLACK_ALLOW_ALL_USERS").then(|| "true".to_owned()));
+    assert!(adapter.connect().await.unwrap());
+    let calls = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let calls_clone = calls.clone();
+    let callback: ModelSelectedCallback = Arc::new(move |chat, model, provider| {
+        let calls = calls_clone.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push((chat, model, provider));
+            Ok("Switched!".to_owned())
+        })
+    });
+    let providers = vec![
+        json!({"slug": "openrouter", "name": "OpenRouter", "models": ["anthropic/claude-sonnet-4", "openai/gpt-5"], "total_models": 2}),
+        json!({"slug": "anthropic", "name": "Anthropic", "models": ["claude-sonnet-4-20250514"], "total_models": 1}),
+    ];
+    let sent = adapter
+        .send_model_picker(
+            "C1",
+            &providers,
+            "gpt-5-mini",
+            "openrouter",
+            "sess-1",
+            Some(callback.clone()),
+            Some(&json!({"team_id": "T1", "user_id": "U1", "thread_id": "100.1"})),
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let msg_ts = sent.message_id.clone().unwrap();
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    assert_eq!(posted["thread_ts"], json!("100.1"));
+    assert_eq!(
+        posted["blocks"][1]["elements"][0]["action_id"],
+        json!("hermes_model_provider")
+    );
+    assert_eq!(
+        posted["blocks"][1]["elements"][0]["options"][0]["value"],
+        json!("0")
+    );
+    assert_eq!(
+        posted["blocks"][1]["elements"][1]["action_id"],
+        json!("hermes_model_cancel")
+    );
+
+    // Another user's click is refused privately without mutating the picker.
+    let refused = json!({
+        "type": "block_actions", "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "user": {"id": "U2", "name": "bob"},
+        "message": {"ts": msg_ts, "thread_ts": "100.1"},
+        "actions": [{"action_id": "hermes_model_provider", "selected_option": {"value": "1"}}],
+    });
+    assert!(adapter.handle_block_actions(&refused).await.is_none());
+    assert!(
+        fake.bodies("chat.postEphemeral").last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("Only <@U1>")
+    );
+    assert!(
+        adapter
+            .model_picker_state
+            .lock()
+            .unwrap()
+            .contains_key(&format!("T1:{msg_ts}"))
+    );
+
+    // Provider select advances to the model stage for that provider.
+    let pick_provider = json!({
+        "type": "block_actions", "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "user": {"id": "U1", "name": "owner"},
+        "message": {"ts": msg_ts, "thread_ts": "100.1"},
+        "actions": [{"action_id": "hermes_model_provider", "selected_option": {"value": "1"}}],
+    });
+    assert!(adapter.handle_block_actions(&pick_provider).await.is_none());
+    let update = fake.bodies("chat.update").pop().unwrap();
+    assert_eq!(
+        update["blocks"][1]["elements"][0]["action_id"],
+        json!("hermes_model_model")
+    );
+    assert_eq!(
+        update["blocks"][1]["elements"][1]["action_id"],
+        json!("hermes_model_back")
+    );
+
+    // Back returns to the provider stage; then model select runs the callback and records.
+    let back = json!({
+        "type": "block_actions", "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "user": {"id": "U1", "name": "owner"},
+        "message": {"ts": msg_ts, "thread_ts": "100.1"},
+        "actions": [{"action_id": "hermes_model_back", "value": "anthropic"}],
+    });
+    assert!(adapter.handle_block_actions(&back).await.is_none());
+    let update = fake.bodies("chat.update").pop().unwrap();
+    assert_eq!(
+        update["blocks"][1]["elements"][0]["action_id"],
+        json!("hermes_model_provider")
+    );
+    let pick_provider_again = pick_provider.clone();
+    assert!(
+        adapter
+            .handle_block_actions(&pick_provider_again)
+            .await
+            .is_none()
+    );
+    let pick_model = json!({
+        "type": "block_actions", "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "user": {"id": "U1", "name": "owner"},
+        "message": {"ts": msg_ts, "thread_ts": "100.1"},
+        "actions": [{"action_id": "hermes_model_model", "selected_option": {"value": "0"}}],
+    });
+    let decision = adapter.handle_block_actions(&pick_model).await.unwrap();
+    assert_eq!(decision["kind"], json!("model_picker"));
+    assert_eq!(decision["model_id"], json!("claude-sonnet-4-20250514"));
+    assert_eq!(decision["provider_slug"], json!("anthropic"));
+    assert_eq!(decision["success"], json!(true));
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[(
+            "C1".to_owned(),
+            "claude-sonnet-4-20250514".to_owned(),
+            "anthropic".to_owned()
+        )]
+    );
+    let updates = fake.bodies("chat.update");
+    assert!(updates.iter().any(|body| {
+        body["blocks"][0]["text"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Model switched"))
+    }));
+    assert!(
+        !adapter
+            .model_picker_state
+            .lock()
+            .unwrap()
+            .contains_key(&format!("T1:{msg_ts}"))
+    );
+
+    // Stale controls visibly expire; Cancel dismisses a live picker.
+    let stale = json!({
+        "type": "block_actions", "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "user": {"id": "U1", "name": "owner"},
+        "message": {"ts": "999.999"},
+        "actions": [{"action_id": "hermes_model_cancel", "value": "cancel"}],
+    });
+    assert!(adapter.handle_block_actions(&stale).await.is_none());
+    let update = fake.bodies("chat.update").pop().unwrap();
+    assert!(
+        update["blocks"][0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("expired")
+    );
+
+    let second = adapter
+        .send_model_picker(
+            "C1",
+            &providers,
+            "gpt-5-mini",
+            "openrouter",
+            "sess-1",
+            Some(callback),
+            Some(&json!({"team_id": "T1", "user_id": "U1"})),
+        )
+        .await;
+    let second_ts = second.message_id.unwrap();
+    let cancel = json!({
+        "type": "block_actions", "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "user": {"id": "U1", "name": "owner"},
+        "message": {"ts": second_ts},
+        "actions": [{"action_id": "hermes_model_cancel", "value": "cancel"}],
+    });
+    assert!(adapter.handle_block_actions(&cancel).await.is_none());
+    let update = fake.bodies("chat.update").pop().unwrap();
+    assert!(
+        update["blocks"][0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled")
+    );
+    assert!(adapter.model_picker_state.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn vault_code_modal_is_author_only_private_and_retires_the_card() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base)
+        .with_env(|name| (name == "SLACK_ALLOW_ALL_USERS").then(|| "true".to_owned()));
+    assert!(adapter.connect().await.unwrap());
+    let submitted = Arc::new(Mutex::new(None::<String>));
+    let submitted_clone = submitted.clone();
+    let submit: VaultCodeSubmit = Arc::new(move |code| {
+        *submitted_clone.lock().unwrap() = Some(code);
+        true
+    });
+    let sent = adapter
+        .send_vault_code_prompt(
+            "C1",
+            "login.example.com",
+            "one-time code",
+            "U1",
+            submit,
+            60.0,
+            Some(&json!({"team_id": "T1", "thread_id": "100.1"})),
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let msg_ts = sent.message_id.unwrap();
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    assert_eq!(posted["thread_ts"], json!("100.1"));
+    assert!(
+        posted["blocks"][0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("login.example.com")
+    );
+    let elements = posted["blocks"][1]["elements"].as_array().unwrap();
+    assert_eq!(elements[0]["action_id"], json!("hermes_vault_code_open"));
+    let token = elements[0]["value"].as_str().unwrap().to_owned();
+
+    // Another allowlisted member cannot open the modal; refused privately.
+    let other_click = json!({
+        "type": "block_actions", "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "user": {"id": "U2", "name": "bob"},
+        "message": {"ts": msg_ts, "thread_ts": "100.1"},
+        "actions": [{"action_id": "hermes_vault_code_open", "value": token}],
+        "trigger_id": "trig-1",
+    });
+    assert!(adapter.handle_block_actions(&other_click).await.is_none());
+    assert!(fake.bodies("views.open").is_empty());
+    let ephemeral = fake.bodies("chat.postEphemeral").pop().unwrap();
+    assert_eq!(ephemeral["user"], json!("U2"));
+    assert!(
+        ephemeral["text"]
+            .as_str()
+            .unwrap()
+            .contains("Only the person who started")
+    );
+
+    // Author opens the private modal; the card token is opaque metadata.
+    let author_click = json!({
+        "type": "block_actions", "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "user": {"id": "U1", "name": "owner"},
+        "message": {"ts": msg_ts, "thread_ts": "100.1"},
+        "actions": [{"action_id": "hermes_vault_code_open", "value": token}],
+        "trigger_id": "trig-1",
+    });
+    assert!(adapter.handle_block_actions(&author_click).await.is_none());
+    let opened = fake.bodies("views.open").pop().unwrap();
+    assert_eq!(opened["trigger_id"], json!("trig-1"));
+    let view = opened["view"].clone();
+    assert_eq!(view["callback_id"], json!("hermes_vault_code_submit"));
+    assert_eq!(view["private_metadata"], json!(token));
+    assert_eq!(
+        view["blocks"][0]["block_id"],
+        json!("hermes_vault_code_block")
+    );
+    assert_eq!(
+        view["blocks"][0]["element"]["action_id"],
+        json!("hermes_vault_code_value")
+    );
+
+    // A forged submitter from another user is refused with modal errors.
+    let mut forged_view = view.clone();
+    forged_view["state"] = json!({"values": {"hermes_vault_code_block": {"hermes_vault_code_value": {"value": "000000"}}}});
+    let forged = json!({
+        "type": "view_submission", "team": {"id": "T1"},
+        "user": {"id": "U2"}, "view": forged_view,
+    });
+    let ack = adapter.handle_view_submission(&forged).await;
+    assert_eq!(ack["response_action"], json!("errors"));
+    assert!(submitted.lock().unwrap().is_none());
+
+    // The author's submission reaches the callback, retires the card and is never recorded.
+    let mut submit_view = view.clone();
+    submit_view["state"] = json!({"values": {"hermes_vault_code_block": {"hermes_vault_code_value": {"value": " 123456 "}}}});
+    let submission = json!({
+        "type": "view_submission", "team": {"id": "T1"},
+        "user": {"id": "U1"}, "view": submit_view,
+    });
+    let ack = adapter.handle_view_submission(&submission).await;
+    assert_eq!(ack, json!({}));
+    assert_eq!(submitted.lock().unwrap().as_deref(), Some("123456"));
+    assert!(adapter.interaction_decisions().is_empty());
+    let update = fake.bodies("chat.update").pop().unwrap();
+    assert!(
+        update["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["type"] != json!("actions"))
+    );
+    assert!(
+        update["blocks"][1]["elements"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("submitted")
+    );
+    assert!(!format!("{:?}", fake.bodies("views.open")).contains("123456"));
+    assert!(!format!("{:?}", fake.bodies("chat.update")).contains("123456"));
+
+    // Late/duplicate submit after retirement is refused.
+    let late = adapter.handle_view_submission(&submission).await;
+    assert_eq!(late["response_action"], json!("errors"));
+    assert!(
+        late["errors"]["hermes_vault_code_block"]
+            .as_str()
+            .unwrap()
+            .contains("ended")
+    );
+
+    // An expired card refuses the author privately without opening a modal.
+    let views_before = fake.bodies("views.open").len();
+    let expired_submit: VaultCodeSubmit = Arc::new(|_| true);
+    let expired = adapter
+        .send_vault_code_prompt(
+            "C1",
+            "login.example.com",
+            "",
+            "U1",
+            expired_submit,
+            0.0,
+            Some(&json!({"team_id": "T1"})),
+        )
+        .await;
+    assert!(expired.success);
+    let expired_ts = expired.message_id.unwrap();
+    let expired_post = fake.bodies("chat.postMessage").pop().unwrap();
+    let expired_token = expired_post["blocks"][1]["elements"][0]["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expired_click = json!({
+        "type": "block_actions", "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "user": {"id": "U1", "name": "owner"},
+        "message": {"ts": expired_ts},
+        "actions": [{"action_id": "hermes_vault_code_open", "value": expired_token}],
+        "trigger_id": "trig-2",
+    });
+    assert!(adapter.handle_block_actions(&expired_click).await.is_none());
+    assert_eq!(fake.bodies("views.open").len(), views_before);
+    assert!(
+        fake.bodies("chat.postEphemeral").last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("ended")
+    );
+}
+
+#[tokio::test]
+async fn app_token_lock_conflicts_release_on_disconnect_and_auth_failure() {
+    let (fake, base) = server().await;
+    let lock_dir = tempfile::tempdir().unwrap();
+    let adapter = platform(&base).with_lock_dir(lock_dir.path());
+    assert!(adapter.connect().await.unwrap());
+    let lock_path = crate::platform_lock::scoped_lock_path(
+        lock_dir.path(),
+        crate::platform_lock::SLACK_APP_TOKEN_SCOPE,
+        "xapp-test",
+    );
+    assert!(lock_path.is_file());
+    adapter.disconnect().await.unwrap();
+    assert!(!lock_path.exists());
+
+    // Auth failure releases the acquired lock so a later retry can proceed.
+    *fake.expect_bot_token.lock().unwrap() = "xoxb-other".into();
+    let failing = platform(&base).with_lock_dir(lock_dir.path());
+    assert!(failing.connect().await.is_err());
+    assert!(!lock_path.exists());
+    *fake.expect_bot_token.lock().unwrap() = "xoxb-test".into();
+
+    #[cfg(unix)]
+    {
+        // A live foreign process holding the app token blocks connect before any auth call.
+        let live_pid = 1u32;
+        if hermes_config::gateway_pid::is_alive(live_pid) {
+            let foreign = json!({
+                "pid": live_pid,
+                "start_time": hermes_config::gateway_pid::process_start_time(live_pid),
+                "scope": "slack-app-token",
+                "identity_hash": crate::platform_lock::scope_hash("xapp-test"),
+            });
+            std::fs::write(&lock_path, foreign.to_string()).unwrap();
+            let auth_before = fake
+                .token_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, _)| method == "auth.test")
+                .count();
+            let blocked = platform(&base).with_lock_dir(lock_dir.path());
+            let error = blocked.connect().await.unwrap_err().to_string();
+            assert!(error.contains("already in use"), "{error}");
+            assert_eq!(
+                fake.token_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(method, _)| method == "auth.test")
+                    .count(),
+                auth_before
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_workspace_tokens_authenticate_route_events_and_sends() {
+    let (fake, base) = server().await;
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::write(
+        profile.path().join("slack_tokens.json"),
+        r#"{"T2": {"token": "xoxb-two", "team_name": "Team Two"}}"#,
+    )
+    .unwrap();
+    fake.workspace_tokens.lock().unwrap().insert(
+        "xoxb-two".to_owned(),
+        (
+            "T2".to_owned(),
+            "UBOT2".to_owned(),
+            "hermes2".to_owned(),
+            "Team Two".to_owned(),
+        ),
+    );
+    let adapter = platform(&base).with_profile(profile.path());
+    assert!(adapter.connect().await.unwrap());
+    assert_eq!(adapter.bot().unwrap().team_id.as_deref(), Some("T1"));
+    assert_eq!(adapter.workspaces.lock().unwrap().len(), 2);
+    let auth_tokens: Vec<String> = fake
+        .token_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, _)| method == "auth.test")
+        .map(|(_, token)| token.clone())
+        .collect();
+    assert!(auth_tokens.contains(&"xoxb-test".to_owned()));
+    assert!(auth_tokens.contains(&"xoxb-two".to_owned()));
+
+    // Event team resolution: authenticated install wins; foreign teams stay unscoped.
+    assert_eq!(
+        adapter.resolve_team_id(
+            &json!({"team": "T2"}),
+            &json!({"authorizations": [{"team_id": "T2"}]})
+        ),
+        "T2"
+    );
+    assert_eq!(
+        adapter.resolve_team_id(&json!({"team": "T9"}), &json!({})),
+        ""
+    );
+    assert_eq!(
+        adapter.resolve_team_id(&json!({"team": "T2"}), &json!({"team_id": "T1"})),
+        "T1"
+    );
+    assert_eq!(
+        adapter.resolve_team_id(&json!({"team": "T2"}), &json!({})),
+        "T2"
+    );
+
+    // Inbound T2 event uses the workspace bot identity and token for user/name lookups.
+    let (sender, mut receiver) = mpsc::channel(4);
+    let payload = json!({
+        "team_id": "T2",
+        "event": {
+            "type": "message", "channel": "D2", "channel_type": "im",
+            "user": "U1", "text": "<@UBOT2> hello two", "ts": "3000.1",
+            "team": "T2", "client_msg_id": "mw1",
+        }
+    });
+    assert!(adapter.handle_event_payload(&payload, &sender).await);
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("T2 event");
+    assert_eq!(event.text, "hello two");
+    assert_eq!(event.source.scope_id.as_deref(), Some("T2"));
+    assert_eq!(event.source.user_name.as_deref(), Some("Ann"));
+    assert!(
+        fake.token_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, token)| method == "users.info" && token == "xoxb-two")
+    );
+
+    // Outbound send with workspace metadata uses the owning workspace token.
+    let sent = adapter
+        .send(
+            "C2",
+            "hello workspace",
+            None,
+            Some(&json!({"team_id": "T2"})),
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    assert!(
+        fake.token_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, token)| method == "chat.postMessage" && token == "xoxb-two")
+    );
+    assert_eq!(
+        fake.bodies("chat.postMessage").last().unwrap()["channel"],
+        json!("C2")
+    );
 }

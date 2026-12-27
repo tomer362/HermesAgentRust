@@ -118,6 +118,74 @@ Upstream references: `hermes_cli/security_audit.py`,
   accepts `--skip-plugins`/`--skip-mcp`/`--skip-venv`, and injects OSV endpoints
   through `HERMES_OSV_BATCH_URL` / `HERMES_OSV_VULN_URL` for loopback tests.
 
+### Backup/restore depth (manifestless ZIPs, ZIP64, external state, quick restore)
+
+- `crates/cli/src/backup_archive.rs` now supports ZIP64 entry counts/offsets and
+  member bounds (`MAX_ARCHIVE_ENTRIES`, `MAX_MEMBER_BYTES`, total expanded cap,
+  decompression bound), preserves Unix mode bits and symlink entries in ZIP
+  central-directory metadata, and decodes members with `ZipMember` metadata.
+  The manifest's `ManifestFile` gained optional `mode`/`symlink` fields.
+- `crates/cli/src/backup_cmd.rs`:
+  - holds a cross-process `.backup.lock` while creating full backups, quick
+    snapshots and pruning snapshots (rejecting a concurrent operation);
+  - archives safe relative symlinks and source modes; retains the existing
+    manifest shape with optional metadata;
+  - extends quick snapshots to the upstream state-file/directory list
+    (`state.db`, project/kanban/response/memory stores, pairing directories),
+    supports per-file size caps/oversized tracking (skipping pruning on
+    incomplete snapshots), manifest summaries and `/backup snapshot` helpers
+    (list/create/restore/prune, numeric ids, traversal refusal).
+- `crates/cli/src/backup_external.rs` (new) collects memory-provider state
+  outside the profile home from the active provider's plugin manifest,
+  `memory.<provider>` `backup_paths`/path-like config values and the
+  `~/.<provider>` convention, archives it under `_external/<home-relative>`, and
+  reports paths outside home as skipped.
+- `crates/cli/src/backup_restore.rs` (new) implements the restore path:
+  - accepts manifestless upstream ZIPs (CRC/size validated; Hermes marker
+    required) as well as manifest archives, and strips a common
+    `.hermes/`/`hermes/` wrapper prefix;
+  - restores `_external/` members under the user home with credential files
+    owner-only, rejects symlink traversal/unsafe targets, preserves modes and
+    recreates safe relative symlinks, follows an existing target symlink instead
+    of replacing it, and keeps the existing atomic publish/rollback journal;
+  - reserves affected root/profile homes with `gateway.lock` maintenance records
+    and refuses restore when a live gateway pid/lock owns the profile;
+  - merges live single-use OAuth grants into restored `auth.json` using
+    `crates/config/src/oauth_grants.rs` (new, shared with profile cloning) while
+    validating auth-store shape/legacy `systems` migration and hard-link
+    refusal;
+  - restores profile alias wrappers after a successful restore;
+  - implements `restore_quick_snapshot` (validated id/manifest, per-file modes,
+    `.db` integrity checks, atomic writes, auth merge/refusal tracked as an
+    incomplete restore while other files still publish).
+- `crates/cli/src/slash.rs` / `interactive.rs` expose `/backup snapshot ...`
+  (including numbered restore and prune); `/backup export`/`import` still print
+  usage.
+
+### Uninstall cleanup depth
+
+- `crates/cli/src/gateway_service.rs` (new) provides a runner-injectable
+  (`HERMES_FAKE_SERVICE_RUNNER` log seam for tests) gateway service lifecycle
+  hook: stops standalone pid-file gateways, sweeps launchd gateway plists
+  (`ai.hermes.gateway*` and legacy `io.nousresearch.hermes-agent.gateway*`)
+  and matching systemd user units, and restarts matching services after update.
+- `crates/cli/src/uninstall_cleanup.rs` (new) adds shell-rc PATH cleanup
+  (atomic mode-preserving rewrite), wrapper-script removal with marker guards,
+  Hermes-managed node/npm/npx symlinks, profile alias wrappers for removed
+  profiles, XDG cache always / XDG data on full, macOS Library Hermes entries,
+  and dry-run/plan reporting. `--data` remains scoped to home data and skips
+  global cleanup.
+
+### Update/repair hooks
+
+- `crates/cli/src/update_cmd.rs` runs pre-update quick snapshots (label
+  `pre-update`, keep 1, 1 GiB per-file cap) for the active home and sibling
+  profiles before apply/repair unless `--no-backup` is given, runs the
+  non-interactive `config migrate` path
+  (`config_cmd::migrate_for_update`) for the active home and named profiles, and
+  invokes the gateway service restart hook after publishing the artifact.
+  Hook failures warn but never fail the update.
+
 ### Supporting change
 
 - `crates/cli/src/completion.rs` builds clap's command tree on an 8 MiB
@@ -156,39 +224,63 @@ CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/target \
 - `crates/cli/tests/security_cli.rs`: loopback OSV batch/detail responses,
   pinned plugin/MCP discovery, severity threshold exits, skip flags, bare
   subcommand default, and network failure exit code.
+- Depth additions:
+  - `crates/cli/tests/backup_cli.rs`: manifestless `.hermes/`/`hermes/` prefix
+    restore + profile wrappers, `_external/` restore and full backup/restore
+    round-trip with outside-home skip, symlink/mode round-trip, backup lock and
+    restore reservation contention, and manifestless auth OAuth grant merge.
+  - `crates/cli/tests/slash_commands.rs`: `/backup snapshot` list/restore/
+    traversal refusal/create/prune.
+  - `crates/cli/tests/uninstall_cli.rs`: service plist sweep with fake runner
+    log, shell rc/wrapper/XDG/macOS Library cleanup, dry-run preservation,
+    keep-data XDG data preservation, `--data` global-cleanup exclusion and
+    profile alias wrapper removal.
+  - `crates/cli/tests/update_cli.rs`: apply/repair pre-update quick snapshot,
+    config version migration and service restart hook.
+  - Unit tests in `backup_archive.rs` (ZIP64 counts, mode/symlink metadata,
+    member bounds), `backup_cmd.rs` (lock, oversized snapshot pruning),
+    `backup_restore.rs` (quick restore OAuth merge/auth refusal), `gateway_service.rs`,
+    `uninstall_cleanup.rs`, and `crates/config/src/oauth_grants.rs`.
 
 Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
 --all-targets -- -D warnings`, and `cargo test --workspace`.
 
 ## Known gaps / not ported yet
 
-- **Backup/restore**: manifestless upstream ZIPs and ZIPs wrapped in a common
-  `.hermes/`/`hermes/` directory prefix are rejected; no memory-provider
-  `_external/` home paths; no `/backup snapshot` slash-command restore for
-  quick snapshots; archives are built in memory and limited to non-ZIP64
-  (<65535 entries, <4 GiB per member); no cross-process `.backup.lock`; empty
-  directories and symlinks are not archived; file mode bits from the source are
-  not stored in the manifest; restore uses atomic file replacement rather than
-  SQLite page-copy with foreign-holder scans, does not coordinate gateway/
-  runtime ownership, does not merge live single-use OAuth grants into
-  `auth.json`, does not restore profile wrappers/aliases or revive gateway
-  services, and does not implement `--keep-host` or deleted-holder checks.
-- **Uninstall**: no code checkout, wrapper script, PATH/shell-rc, Windows
-  registry/launcher, node symlink, macOS launchd/cache, XDG cache, desktop GUI
-  userData, gateway/systemd service or legacy runtime cleanup; `--gui` reports
-  no GUI because those artifacts are not ported; sealed-steward detection and
-  the Python `--mode` entrypoint are not ported; the typed confirmation menu is
-  simplified; default root `--full --yes` preserves `profiles/` unless
-  `--remove-profiles` is explicit (upstream interactive prompts separately).
-- **Update/repair**: not a git source checkout/fleet updater; no pre-update
-  quick snapshot/full ZIP hook, config migration prompts, stash/branch logic,
-  service restarts or multi-profile fleet verification; metadata schema is this
-  port's injectable contract (version/channel/artifacts with sha256/size), not
-  upstream's release-channel/git protocol; SHA-256 only (no signature
-  verification); default install directory is the current executable's parent;
-  `_install_repair.py` Windows launcher/PATH repair and `_update_takeover.py`
-  historical updater handoff are not ported; Windows venv-holder guards are not
-  applicable/ported.
+- **Backup/restore**: memory-provider `_external/` paths are discovered from
+  declarative plugin manifests, `memory.<provider>` config values and the
+  `~/.<provider>` convention rather than executing Python `backup_paths()`;
+  plugin-declared single-use OAuth refresh providers beyond the four built-ins
+  are not merged; quick snapshot restore still does not roll back already
+  restored files when a later file is refused; archives are still built/decoded
+  in memory (bounded to 250k members, 8 GiB/member, 16 GiB expanded); restore
+  uses atomic file replacement rather than SQLite page-copy with foreign-holder
+  scans (`.db` members are integrity-checked before publish), does not implement
+  `--keep-host`/deleted-holder checks, does not collect full host-watch/socket
+  runtime state, and does not auto-revive/install a gateway service after import
+  (restore only recreates profile alias wrappers).
+- **Uninstall**: still no code checkout removal, legacy runtime trees
+  (`node/`, `bin/uv`), Windows registry/User PATH/env/launcher handling,
+  desktop GUI userData/app-bundle cleanup (so `--gui`/`--gui-summary` report no
+  GUI), macOS dashboard/serve launchd jobs, system-scope systemd units, or
+  sealed-steward detection/python `--mode` entrypoint; service cleanup uses the
+  injectable runner and only sweeps Hermes-named launchd plists/user systemd
+  units plus pid-file gateway termination; shell rc cleanup only removes
+  Hermes-tagged PATH lines (does not parse arbitrary shell syntax); default
+  root `--full --yes` preserves `profiles/` unless `--remove-profiles` is
+  explicit.
+- **Update/repair**: not a git source checkout/fleet updater; pre-update hook is
+  quick snapshots only (no full pre-update ZIP mode), sibling snapshots are
+  best-effort; config migration hook runs the non-interactive migration without
+  interactive required-key/new-option prompts or receipts/owed-step tracking;
+  service restart hook only targets discovered launchd/systemd-user artifacts
+  (a manual pid-file gateway only gets a restart recommendation); no
+  state-db post-update auto-restore, git stash/branch/fleet verification,
+  Windows launcher/PATH repair or historical updater takeover; metadata schema
+  is this port's injectable contract (version/channel/artifacts with
+  sha256/size), not upstream's release-channel/git protocol; SHA-256 only (no
+  signature verification); default install directory is the current
+  executable's parent.
 - **Verify**: no `detect_project_facts` command merge; no verification-evidence
   ledger; readiness poll is a minimal IPv4 HTTP probe; no streaming phase output;
   start teardown relies on Unix process-group kill (direct child fallback on

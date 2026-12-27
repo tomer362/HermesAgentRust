@@ -1564,7 +1564,7 @@ impl SkillManage {
         match action {
             "create" => skill_usage::record_created(&self.profile, name, background),
             "patch" | "edit" | "write_file" | "remove_file" => {
-                skill_usage::bump_patch(&self.profile, name);
+                skill_usage::bump_patch_with_action(&self.profile, name, action, None, None);
             }
             "delete" if !archived => skill_usage::forget(&self.profile, name),
             _ => {}

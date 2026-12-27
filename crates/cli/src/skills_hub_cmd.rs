@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use hermes_tools::skills_hub::sources::UrlSource;
 use hermes_tools::{
-    skill_usage, skills_ast_audit, skills_guard, skills_hub, skills_sync, skills_tool::SkillsTool,
+    skill_usage, skills_ast_audit, skills_guard, skills_hub, skills_list, skills_sync,
+    skills_tool::SkillsTool,
 };
 
 fn confirm(prompt: &str) -> bool {
@@ -54,7 +55,8 @@ pub fn search(
     let query_lower = query.trim().to_lowercase();
     let mut rows: Vec<Value> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    if let Some(skills) = listed.get("skills").and_then(Value::as_array) {
+    let provider_filter = skills_hub::remote::HubRouter::provider_filter_of(source).is_some();
+    if !provider_filter && let Some(skills) = listed.get("skills").and_then(Value::as_array) {
         for skill in skills {
             let name = skill.get("name").and_then(Value::as_str).unwrap_or("");
             let description = skill
@@ -82,29 +84,27 @@ pub fn search(
             }));
         }
     }
-    for row in skills_hub::hub_search_rows(profile, query) {
-        let name = row.get("name").and_then(Value::as_str).unwrap_or("");
-        if seen.contains(name) {
-            continue;
+    if !provider_filter {
+        for row in skills_hub::hub_search_rows(profile, query) {
+            let name = row.get("name").and_then(Value::as_str).unwrap_or("");
+            if seen.contains(name) {
+                continue;
+            }
+            let row_source = row.get("source").and_then(Value::as_str).unwrap_or("hub");
+            if source != "all"
+                && !source_matches(source, row_source)
+                && !source_matches(source, "hub")
+            {
+                continue;
+            }
+            rows.push(row);
         }
-        let row_source = row.get("source").and_then(Value::as_str).unwrap_or("hub");
-        if source != "all" && !source_matches(source, row_source) && !source_matches(source, "hub")
-        {
-            continue;
-        }
-        rows.push(row);
     }
     if !matches!(source, "local" | "builtin")
         && let Some(router) = skills_hub::remote::router_from_env(profile)
     {
         for meta in router.search(query, source, limit.max(1)) {
             if seen.contains(&meta.name) {
-                continue;
-            }
-            if source != "all"
-                && !source_matches(source, &meta.source)
-                && !source_matches(source, "hub")
-            {
                 continue;
             }
             seen.insert(meta.name.clone());
@@ -150,13 +150,188 @@ fn source_matches(filter: &str, source: &str) -> bool {
         || filter == source
         || (filter == "local" && matches!(source, "agent" | "local" | "create_dir" | "project"))
         || (filter == "github" && source == "github")
-        || (filter == "skills-sh" && source == "skills.sh")
+        || (filter == "skills-sh" && matches!(source, "skills.sh" | "skills-sh"))
+        || (filter == "skills.sh" && matches!(source, "skills.sh" | "skills-sh"))
+        || (filter == "browse.sh" && source == "browse-sh")
         || (filter == "hub"
             && matches!(
                 source,
-                "hub" | "github" | "clawhub" | "skills-sh" | "skills.sh" | "url"
+                "hub"
+                    | "github"
+                    | "clawhub"
+                    | "skills-sh"
+                    | "skills.sh"
+                    | "url"
+                    | "hermes-index"
+                    | "well-known"
+                    | "lobehub"
+                    | "browse-sh"
             ))
         || (filter == "official" && matches!(source, "bundled" | "hub" | "official"))
+}
+
+const EXTRA_META_LABELS: [(&str, &str); 7] = [
+    ("repo_url", "Repo"),
+    ("detail_url", "Detail Page"),
+    ("index_url", "Index"),
+    ("endpoint", "Endpoint"),
+    ("install_command", "Install Command"),
+    ("installs", "Installs"),
+    ("weekly_installs", "Weekly Installs"),
+];
+
+fn extra_metadata_lines(extra: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (key, label) in EXTRA_META_LABELS {
+        let Some(value) = extra.get(key) else {
+            continue;
+        };
+        match value {
+            Value::String(text) if text.is_empty() => continue,
+            Value::Array(items) if items.is_empty() => continue,
+            Value::Object(map) if map.is_empty() => continue,
+            Value::Null => continue,
+            other => lines.push(format!("{label}: {}", value_display(other))),
+        }
+    }
+    if let Some(security) = extra.get("security_audits").and_then(Value::as_object)
+        && !security.is_empty()
+    {
+        let mut entries: Vec<&String> = security.keys().collect();
+        entries.sort();
+        let joined = entries
+            .into_iter()
+            .map(|key| {
+                format!(
+                    "{key}={}",
+                    security.get(key).map(value_display).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("Security: {joined}"));
+    }
+    lines
+}
+
+fn value_display(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn skill_md_preview(bundle: &skills_hub::SkillBundle) -> Option<String> {
+    let bytes = bundle.files.get("SKILL.md")?;
+    let content = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = content.lines().collect();
+    let more = lines
+        .len()
+        .checked_sub(50)
+        .filter(|extra| *extra > 0)
+        .map(|extra| format!("\n\n... ({extra} more lines)"))
+        .unwrap_or_default();
+    Some(format!(
+        "{}{more}",
+        lines
+            .iter()
+            .take(50)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
+}
+
+/// `hermes skills inspect <identifier>`: local installed skill first, otherwise resolve the
+/// identifier against the configured remote registries (when enabled) and preview metadata +
+/// the bounded first-50-lines SKILL.md preview (upstream `do_inspect` / `inspect_skill`).
+pub fn inspect(profile: &Path, identifier: &str, json: bool) -> Result<()> {
+    match skills_list::inspect(profile, identifier, json) {
+        Ok(()) => Ok(()),
+        Err(local_error) => {
+            let message = format!("{local_error:#}");
+            if !message.contains("no profile-local skill") {
+                return Err(local_error);
+            }
+            let Some(router) = skills_hub::remote::router_from_env(profile) else {
+                return Err(local_error);
+            };
+            let raw = identifier.trim();
+            let resolved = if raw.starts_with("http://")
+                || raw.starts_with("https://")
+                || raw.contains('/')
+                || raw.starts_with("well-known:")
+            {
+                raw.to_owned()
+            } else {
+                router
+                    .resolve_identifier(raw, "all")
+                    .unwrap_or_else(|_| raw.to_owned())
+            };
+            let meta = router.inspect(&resolved, None);
+            let bundle = router.fetch(&resolved, None);
+            let Some(meta) = meta.or_else(|| {
+                bundle.as_ref().map(|bundle| skills_hub::SkillMeta {
+                    name: if bundle.name.is_empty() {
+                        resolved.rsplit('/').next().unwrap_or(&resolved).to_owned()
+                    } else {
+                        bundle.name.clone()
+                    },
+                    description: String::new(),
+                    source: bundle.source.clone(),
+                    identifier: bundle.identifier.clone(),
+                    trust_level: bundle.trust_level.clone(),
+                    repo: None,
+                    path: None,
+                    tags: Vec::new(),
+                    extra: Default::default(),
+                })
+            }) else {
+                return Err(local_error);
+            };
+            let preview = bundle.as_ref().and_then(skill_md_preview);
+            if json {
+                let mut payload = serde_json::json!({
+                    "name": meta.name,
+                    "description": meta.description,
+                    "source": meta.source,
+                    "trust_level": meta.trust_level,
+                    "identifier": meta.identifier,
+                    "tags": meta.tags,
+                    "extra": meta.extra,
+                });
+                if let Some(repo) = &meta.repo {
+                    payload["repo"] = json!(repo);
+                }
+                if let Some(path) = &meta.path {
+                    payload["path"] = json!(path);
+                }
+                if let Some(preview) = &preview {
+                    payload["skill_md_preview"] = json!(preview);
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+                );
+                return Ok(());
+            }
+            println!("Skill: {}", meta.name);
+            println!("Description: {}", meta.description);
+            println!("Source: {}", meta.source);
+            println!("Trust: {}", meta.trust_level);
+            println!("Identifier: {}", meta.identifier);
+            if !meta.tags.is_empty() {
+                println!("Tags: {}", meta.tags.join(", "));
+            }
+            for line in extra_metadata_lines(&meta.extra) {
+                println!("{line}");
+            }
+            if let Some(preview) = preview {
+                println!("\nSKILL.md Preview:\n{preview}\n\nhermes skills install <id> to install");
+            }
+            Ok(())
+        }
+    }
 }
 
 pub fn install(
@@ -336,6 +511,57 @@ fn print_outcome(outcome: skills_hub::InstallOutcome) {
     if !outcome.report.is_empty() {
         println!("{}", outcome.report);
     }
+    if let Some(provenance) = outcome.scan_provenance.as_object()
+        && !provenance.is_empty()
+    {
+        let fresh = provenance.get("fresh").and_then(Value::as_bool) == Some(true);
+        println!(
+            "Scan provenance: {}; scanner {}; hash {}",
+            if fresh { "fresh" } else { "cached" },
+            provenance
+                .get("scanner_version")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+            provenance
+                .get("bundle_hash")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        );
+        let rules = provenance
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|rules| !rules.is_empty())
+            .unwrap_or_else(|| "none".to_owned());
+        println!(
+            "Source: {}; scanned {}; rules: {}",
+            provenance
+                .get("source_url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty())
+                .unwrap_or("(unknown)"),
+            provenance
+                .get("scanned_at")
+                .and_then(Value::as_str)
+                .unwrap_or("(unknown)"),
+            rules
+        );
+        if provenance
+            .get("secrets_findings")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+        {
+            println!(
+                "Possible credentials detected above. Review the flagged lines before using this skill."
+            );
+        }
+    }
     println!("Installed: {}", outcome.install_path);
     println!("Files: {}", outcome.files.join(", "));
 }
@@ -388,6 +614,127 @@ pub fn check(profile: &Path, name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn has_local_edits(profile: &Path, skill_name: &str) -> bool {
+    let recorded = skills_hub::get_installed(profile, skill_name)
+        .and_then(|entry| {
+            entry
+                .get("content_hash")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    if recorded.is_empty() {
+        return false;
+    }
+    let Ok(targets) = skills_hub::audit_targets(profile, Some(skill_name)) else {
+        return false;
+    };
+    targets
+        .into_iter()
+        .next()
+        .and_then(|(_, path, _)| path)
+        .is_some_and(|path| skills_guard::content_hash(&path) != recorded)
+}
+
+/// `hermes skills update [name] [--force]` (upstream `do_update`): fetch each installed skill
+/// reporting `update_available` pinned to its recorded source registry and re-run the scan gate.
+/// Skills edited locally are skipped unless `--force`; `--force` only overwrites local edits and
+/// never overrides the scan decision.
+pub fn update(profile: &Path, name: Option<&str>, force: bool) -> Result<()> {
+    let Some(router) = skills_hub::remote::router_from_env(profile) else {
+        fail(
+            "Remote Skills Hub adapters are disabled. Set HERMES_SKILLS_HUB_REMOTE=1 (or endpoint overrides) to update hub-installed skills.",
+        );
+    };
+    let rows = skills_hub::check_for_skill_updates_with(profile, name, &router);
+    let updates: Vec<Value> = rows
+        .into_iter()
+        .filter(|row| row.get("status").and_then(Value::as_str) == Some("update_available"))
+        .collect();
+    if updates.is_empty() {
+        println!("No updates available.");
+        return Ok(());
+    }
+    let mut skipped_local: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for row in &updates {
+        let skill_name = row
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let identifier = row
+            .get("identifier")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let source = row
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let Some(installed) = skills_hub::get_installed(profile, &skill_name) else {
+            failed.push(skill_name);
+            continue;
+        };
+        let install_path = installed
+            .get("install_path")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let category = install_path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .unwrap_or("");
+        if !force && has_local_edits(profile, &skill_name) {
+            println!(
+                "Skipping: {skill_name} — you have local edits (update would overwrite them)."
+            );
+            skipped_local.push(skill_name);
+            continue;
+        }
+        println!("Updating: {skill_name}");
+        let source_id = Some(source.as_str()).filter(|value| !value.is_empty());
+        let Some(bundle) = router.fetch(&identifier, source_id) else {
+            println!("Error: could not download '{identifier}' from {source}.");
+            failed.push(skill_name);
+            continue;
+        };
+        match skills_hub::reinstall_bundle(profile, &bundle, category, Some(&skill_name)) {
+            Ok(outcome) => {
+                println!("{}", outcome.report.lines().last().unwrap_or("Installed"));
+                println!("Updated: {}", outcome.install_path);
+            }
+            Err(error) => {
+                println!("Not updated: {skill_name} — {error}");
+                failed.push(skill_name);
+            }
+        }
+    }
+    let updated = updates
+        .len()
+        .saturating_sub(skipped_local.len() + failed.len());
+    if updated > 0 {
+        println!("Updated {updated} skill(s).");
+    }
+    if !skipped_local.is_empty() {
+        skipped_local.sort();
+        println!(
+            "{} skill(s) kept your local edits: {}.",
+            skipped_local.len(),
+            skipped_local.join(", ")
+        );
+        println!("Overwrite with: hermes skills update <name> --force");
+    }
+    if !failed.is_empty() {
+        failed.sort();
+        fail(&format!(
+            "Not updated: {} (see the messages above).",
+            failed.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 pub fn audit(profile: &Path, name: Option<&str>, deep: bool) -> Result<()> {
     let targets = match skills_hub::audit_targets(profile, name) {
         Ok(targets) => targets,
@@ -418,7 +765,11 @@ pub fn audit(profile: &Path, name: Option<&str>, deep: bool) -> Result<()> {
         } else {
             identifier
         };
-        let result = skills_guard::scan_skill(&path, source, None, None);
+        let source = skills_hub::untrusted_scan_source(
+            source,
+            entry.get("source").and_then(Value::as_str).unwrap_or(""),
+        );
+        let result = skills_guard::scan_skill(&path, &source, None, None);
         println!("{}", skills_guard::format_scan_report(&result));
         if deep {
             let findings = skills_ast_audit::ast_scan_path(&path);

@@ -190,6 +190,24 @@ struct Entry {
     frontmatter: Map<String, Value>,
     /// Present for plugin-registered read-only skills; points at the validated skill directory.
     plugin_dir: Option<PathBuf>,
+    /// Original validated SKILL.md path for plugin skills (stale-entry checks).
+    plugin_path: Option<PathBuf>,
+    /// Plugin namespace/bare name for bundle-context banners.
+    plugin_namespace: Option<String>,
+    plugin_bare_name: Option<String>,
+}
+
+impl Entry {
+    fn plugin_skill_path(&self) -> PathBuf {
+        self.plugin_path
+            .clone()
+            .or_else(|| self.plugin_dir.as_ref().map(|dir| dir.join("SKILL.md")))
+            .unwrap_or_default()
+    }
+
+    fn path_is_valid(&self) -> bool {
+        self.plugin_skill_path().is_file()
+    }
 }
 
 impl SkillsTool {
@@ -275,6 +293,9 @@ impl SkillsTool {
                     meta,
                     frontmatter,
                     plugin_dir: None,
+                    plugin_path: None,
+                    plugin_namespace: None,
+                    plugin_bare_name: None,
                 }
             })
             .collect();
@@ -294,6 +315,9 @@ impl SkillsTool {
                 load_name: skill.qualified_name.clone(),
                 frontmatter: skill.frontmatter.clone(),
                 plugin_dir: Some(directory.to_path_buf()),
+                plugin_path: Some(skill.path.clone()),
+                plugin_namespace: Some(skill.namespace.clone()),
+                plugin_bare_name: Some(skill.name.clone()),
             });
         }
         let names: Vec<String> = entries.iter().map(|e| e.meta.name.clone()).collect();
@@ -473,13 +497,35 @@ impl SkillsTool {
     }
 
     fn view_uncached(&self, arguments: &Value) -> String {
-        let Some(name) = arguments.get("name").and_then(Value::as_str) else {
+        let Some(raw_name) = arguments.get("name").and_then(Value::as_str) else {
             return fail("Missing required parameter 'name'.", Vec::new());
         };
+        // Models sometimes write the skills-index "plugin" heading as a prefix
+        // (`plugin:namespace:skill`); strip it so the qualified lookup matches.
+        let normalized_name = raw_name
+            .strip_prefix("plugin:")
+            .filter(|rest| rest.contains(':'))
+            .unwrap_or(raw_name);
+        let name = normalized_name;
         let file_path = arguments
             .get("file_path")
             .and_then(Value::as_str)
             .filter(|p| !p.is_empty());
+        if let Some((namespace, _)) = name.split_once(':') {
+            let valid_namespace = !namespace.is_empty()
+                && namespace.len() <= 64
+                && namespace
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'));
+            if !valid_namespace {
+                return fail(
+                    format!(
+                        "Invalid namespace '{namespace}' in '{name}'. Namespaces must match [a-zA-Z0-9_-]+."
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
         if let Some(error) = lookup_path_error(name) {
             return fail(error, hint(LOOKUP_HINT));
         }
@@ -504,13 +550,50 @@ impl SkillsTool {
             &disabled,
         ) {
             Ok(entry) => entry,
-            Err(response) => return response,
+            Err(response) => {
+                if let Some((namespace, bare)) = name.split_once(':') {
+                    let siblings: Vec<String> = self
+                        .plugin_skills
+                        .iter()
+                        .filter(|skill| skill.namespace == namespace)
+                        .map(|skill| skill.qualified_name.clone())
+                        .collect();
+                    if !siblings.is_empty()
+                        && !self
+                            .plugin_skills
+                            .iter()
+                            .any(|skill| skill.qualified_name == name)
+                    {
+                        return fail(
+                            format!("Skill '{bare}' not found in plugin '{namespace}'."),
+                            vec![
+                                ("available_skills", J::strings(&siblings)),
+                                (
+                                    "hint",
+                                    J::S(format!(
+                                        "The '{namespace}' plugin provides {} skill(s).",
+                                        siblings.len()
+                                    )),
+                                ),
+                            ],
+                        );
+                    }
+                }
+                return response;
+            }
         };
-        let content = match (
-            &entry.plugin_dir,
-            self.read_skill_text(&entry.meta.root, &entry.meta.path),
-        ) {
-            (Some(directory), _) => match self.read_plugin_skill_text(directory) {
+        if entry.plugin_dir.is_some() && !entry.path_is_valid() {
+            return fail(
+                format!(
+                    "Skill '{}' file no longer exists at {}. The registry entry has been cleaned up — try again after the plugin is reloaded.",
+                    entry.load_name,
+                    entry.plugin_skill_path().display()
+                ),
+                Vec::new(),
+            );
+        }
+        let content = match &entry.plugin_dir {
+            Some(directory) => match self.read_plugin_skill_text(directory) {
                 Ok(content) => content,
                 Err(error) => {
                     return fail(
@@ -519,13 +602,15 @@ impl SkillsTool {
                     );
                 }
             },
-            (None, Ok(content)) => content,
-            (None, Err(error)) => {
-                return fail(
-                    format!("Failed to read skill '{name}': {error}"),
-                    Vec::new(),
-                );
-            }
+            None => match self.read_skill_text(&entry.meta.root, &entry.meta.path) {
+                Ok(content) => content,
+                Err(error) => {
+                    return fail(
+                        format!("Failed to read skill '{name}': {error}"),
+                        Vec::new(),
+                    );
+                }
+            },
         };
         let (frontmatter, _) = split_frontmatter(&content);
         if !platform_ok(&frontmatter) {
@@ -586,6 +671,30 @@ impl SkillsTool {
         };
         let local_root = self.profile.join("skills");
         let is_local = entry.plugin_dir.is_none() && entry.meta.root == local_root;
+        let plugin_banner = match (&entry.plugin_namespace, &entry.plugin_bare_name) {
+            (Some(namespace), Some(bare)) => {
+                let mut siblings: Vec<String> = self
+                    .plugin_skills
+                    .iter()
+                    .filter(|skill| &skill.namespace == namespace && &skill.name != bare)
+                    .map(|skill| skill.name.clone())
+                    .collect();
+                siblings.sort();
+                let mut banner =
+                    format!("[Bundle context: This skill is part of the '{namespace}' plugin.");
+                if !siblings.is_empty() {
+                    banner.push_str(&format!(
+                        "\nSibling skills: {}.\nUse qualified form to invoke siblings (e.g. {namespace}:{}).",
+                        siblings.join(", "),
+                        siblings[0]
+                    ));
+                }
+                banner.push_str("]\n\n");
+                banner
+            }
+            _ => String::new(),
+        };
+        let rendered_content = format!("{plugin_banner}{content}");
         let mut result = vec![
             ("success", J::B(true)),
             ("name", J::S(resolved.clone())),
@@ -600,7 +709,7 @@ impl SkillsTool {
             ),
             ("tags", J::strings(&tag_list("tags"))),
             ("related_skills", J::strings(&tag_list("related_skills"))),
-            ("content", J::S(content)),
+            ("content", J::S(rendered_content)),
             (
                 "path",
                 J::S(match &entry.plugin_dir {
@@ -641,6 +750,12 @@ impl SkillsTool {
             result.push(("metadata", J::from_value(metadata)));
         }
         crate::skill_usage::bump_view(&self.profile, &resolved);
+        crate::skill_usage::bump_use_with_context(
+            &self.profile,
+            &resolved,
+            self.dedup_task_id.as_deref(),
+            None,
+        );
         render(J::O(result))
     }
 
@@ -1546,5 +1661,76 @@ mod tests {
         assert!(view["content"].as_str().unwrap().contains("Project body."));
         let untrusted = SkillsTool::new(&profile).with_project_cwd(None);
         let _ = untrusted;
+    }
+
+    #[test]
+    fn plugin_skills_support_prefix_banner_stale_and_missing_lookup() {
+        let root = profile();
+        let plugin_dir = root.path().join("plugins/feature/skills/guide");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let skill_md = plugin_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_md,
+            "---\nname: guide\ndescription: Feature guide\n---\n# Guide\nDo the thing.\n",
+        )
+        .unwrap();
+        let plugin_skill = |name: &str, path: PathBuf| PluginSkill {
+            qualified_name: format!("feature:{name}"),
+            namespace: "feature".to_owned(),
+            name: name.to_owned(),
+            path,
+            description: "Feature guide".to_owned(),
+            frontmatter: Map::new(),
+        };
+        let sibling_dir = root.path().join("plugins/feature/skills/other");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let sibling_md = sibling_dir.join("SKILL.md");
+        std::fs::write(&sibling_md, "---\nname: other\n---\nOther.\n").unwrap();
+        let tool = SkillsTool::new(root.path()).with_plugin_skills(vec![
+            plugin_skill("guide", skill_md.clone()),
+            plugin_skill("other", sibling_md),
+        ]);
+        // Index-heading prefix form resolves like the qualified name.
+        let view = parse(&tool.view(&json!({"name": "plugin:feature:guide"})));
+        assert_eq!(view["success"], true);
+        assert_eq!(view["name"], "feature:guide");
+        let content = view["content"].as_str().unwrap();
+        assert!(content.contains("Do the thing."), "{content}");
+        assert!(content.contains("Bundle context"), "{content}");
+        assert!(content.contains("Sibling skills: other"), "{content}");
+        assert!(!content.contains("Sibling skills: guide"), "{content}");
+        // Unknown skill in a known plugin lists the plugin's available skills.
+        let missing = parse(&tool.view(&json!({"name": "feature:nonexistent"})));
+        assert_eq!(missing["success"], false);
+        assert!(
+            missing["error"]
+                .as_str()
+                .unwrap()
+                .contains("not found in plugin")
+        );
+        assert_eq!(
+            missing["available_skills"],
+            json!(["feature:guide", "feature:other"])
+        );
+        // Invalid namespace is rejected before local fallback.
+        let invalid = parse(&tool.view(&json!({"name": "bad.namespace:foo"})));
+        assert_eq!(invalid["success"], false);
+        assert!(
+            invalid["error"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid namespace")
+        );
+        // A deleted backing file self-heals with an actionable stale-entry error.
+        std::fs::remove_file(&skill_md).unwrap();
+        let stale = parse(&tool.view(&json!({"name": "feature:guide"})));
+        assert_eq!(stale["success"], false);
+        assert!(
+            stale["error"]
+                .as_str()
+                .unwrap()
+                .contains("no longer exists"),
+            "{stale}"
+        );
     }
 }

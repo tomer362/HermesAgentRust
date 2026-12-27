@@ -355,8 +355,24 @@ pub fn status(profile: &Path) -> i32 {
     0
 }
 
-pub fn usage(profile: &Path, sort: &str, provenance: Option<&str>, json: bool) -> i32 {
-    let mut rows = skill_usage::usage_report(profile);
+pub async fn usage(profile: &Path, sort: &str, provenance: Option<&str>, json: bool) -> i32 {
+    let plugin_host = match hermes_tools::plugins::PluginHost::load_profile(profile).await {
+        Ok(host) => Some(std::sync::Arc::new(host)),
+        Err(_) => None,
+    };
+    let plugin_skills: Vec<String> = match &plugin_host {
+        Some(host) => host
+            .skill_registrations()
+            .await
+            .into_iter()
+            .map(|skill| skill.qualified_name)
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut rows = skill_usage::usage_report_with_plugin_skills(profile, &plugin_skills);
+    if let Some(host) = plugin_host {
+        host.shutdown().await;
+    }
     if let Some(filter) = provenance {
         rows.retain(|row| row.get("provenance").and_then(Value::as_str) == Some(filter));
     }
@@ -842,18 +858,191 @@ pub fn set_paused(profile: &Path, paused: bool) -> i32 {
     0
 }
 
-pub fn run() -> i32 {
+pub async fn run(
+    profile: &Path,
+    dry_run: bool,
+    _synchronous: bool,
+    _background: bool,
+    consolidate: bool,
+) -> i32 {
+    if !hermes_tools::curator::is_enabled(profile) {
+        println!("curator: disabled via config; enable with `curator.enabled: true`");
+        return 1;
+    }
+    let plugin_host = match hermes_tools::plugins::PluginHost::load_profile(profile).await {
+        Ok(host) => Some(std::sync::Arc::new(host)),
+        Err(error) => {
+            eprintln!("warning: plugin host discovery failed: {error}");
+            None
+        }
+    };
+    let _subscription = plugin_host.as_ref().map(|host| {
+        crate::plugin_lifecycle::subscribe_skill_lifecycle(std::sync::Arc::clone(host))
+    });
     println!(
-        "curator: the auxiliary-model curator review pass is not ported. Deterministic transitions are available with `hermes curator prune`; inspect state with `hermes curator status`."
+        "{}",
+        if dry_run {
+            "curator: running DRY-RUN (report only, no mutations)..."
+        } else {
+            "curator: running review pass..."
+        }
     );
-    1
+    let config_consolidate = hermes_tools::curator::get_consolidate(profile);
+    if !consolidate && !config_consolidate {
+        println!(
+            "curator: consolidation is off — running prune-only (deterministic stale/archive). Pass --consolidate or set `curator.consolidate: true` to enable the LLM merge pass."
+        );
+    }
+    let options = hermes_tools::curator::CuratorRunOptions {
+        dry_run,
+        consolidate: if consolidate { Some(true) } else { None },
+    };
+    let result = hermes_tools::curator::run_curator_review(profile, &options, None);
+    if let Some(snapshot) = &result.snapshot {
+        println!("curator: snapshot created at {}", snapshot.display());
+    }
+    let auto = &result.auto_transitions;
+    if dry_run {
+        println!(
+            "auto (preview): {} candidate skill(s) — no transitions applied in dry-run",
+            auto.get("checked").and_then(Value::as_i64).unwrap_or(0)
+        );
+    } else {
+        println!(
+            "auto: checked={} stale={} archived={} reactivated={}",
+            auto.get("checked").and_then(Value::as_i64).unwrap_or(0),
+            auto.get("marked_stale")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            auto.get("archived").and_then(Value::as_i64).unwrap_or(0),
+            auto.get("reactivated").and_then(Value::as_i64).unwrap_or(0)
+        );
+    }
+    for line in result.final_summary.lines() {
+        println!("curator: {line}");
+    }
+    if let Some(report_dir) = &result.report_dir {
+        println!("curator: report written to {}", report_dir.display());
+    }
+    if let Some(host) = &plugin_host {
+        crate::plugin_lifecycle::notify_post_curator_run(
+            host,
+            result.report_dir.as_deref(),
+            dry_run,
+        )
+        .await;
+    }
+    if let Some(host) = plugin_host {
+        host.shutdown().await;
+    }
+    0
 }
 
-pub fn backup() -> i32 {
+pub fn backup(profile: &Path, reason: Option<&str>) -> i32 {
+    if !hermes_tools::curator_backup::is_enabled(profile) {
+        println!(
+            "curator: backups are disabled via config (`curator.backup.enabled: false`); re-enable to snapshot"
+        );
+        return 1;
+    }
+    let Some(snapshot) =
+        hermes_tools::curator_backup::snapshot_skills(profile, reason.unwrap_or("manual"))
+    else {
+        println!("curator: snapshot failed — check logs (backup disabled or IO error)");
+        return 1;
+    };
+    println!("curator: snapshot created at {}", snapshot.display());
+    0
+}
+
+pub fn list_backups(profile: &Path) -> i32 {
     println!(
-        "curator: whole-tree snapshot backups are not ported; use the per-mutation ledger (`hermes curator ledger`)."
+        "{}",
+        hermes_tools::curator_backup::summarize_backups(profile)
     );
-    1
+    0
+}
+
+pub fn rollback_snapshot(profile: &Path, backup_id: Option<&str>, yes: bool) -> i32 {
+    let Some(target) = hermes_tools::curator_backup::resolve_backup(profile, backup_id) else {
+        if hermes_tools::curator_backup::list_backups(profile).is_empty() {
+            println!(
+                "curator: no snapshots exist yet. Take one with `hermes curator backup` or wait for the next curator run."
+            );
+        } else {
+            println!(
+                "curator: no snapshot matching {}.",
+                backup_id
+                    .map(|id| format!("id {id:?}"))
+                    .unwrap_or_else(|| "your query".to_owned())
+            );
+            println!("Available:");
+            println!(
+                "{}",
+                hermes_tools::curator_backup::summarize_backups(profile)
+            );
+        }
+        return 1;
+    };
+    let id = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("?")
+        .to_owned();
+    let manifest = hermes_tools::curator_backup::read_backup_manifest(&target);
+    println!("Rollback target: {id}");
+    if !manifest.is_null() {
+        println!(
+            "  reason:      {}",
+            manifest
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+        );
+        println!(
+            "  created_at:  {}",
+            manifest
+                .get("created_at")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+        );
+        println!(
+            "  skill files: {}",
+            manifest
+                .get("skill_files")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        );
+        if let Some(cron) = manifest.get("cron_jobs").and_then(Value::as_object) {
+            if cron.get("backed_up").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "  cron jobs:   {} (will be restored for skill-link fields only)",
+                    cron.get("jobs_count").and_then(Value::as_i64).unwrap_or(0)
+                );
+            } else {
+                println!(
+                    "  cron jobs:   not in snapshot ({})",
+                    cron.get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("not captured")
+                );
+            }
+        }
+    }
+    println!(
+        "\nThis will replace the current skills tree (a safety snapshot of the current state is taken first so this is undoable). Cron jobs that still exist will have their skills/skill fields restored from the snapshot; all other cron fields are left alone."
+    );
+    if !yes && !confirm("Proceed? [y/N] ", "curator: cancelled", "") {
+        return 1;
+    }
+    let (ok, message, _) = hermes_tools::curator_backup::rollback(profile, Some(&id));
+    if ok {
+        println!("curator: {message}");
+        0
+    } else {
+        println!("curator: rollback failed — {message}");
+        1
+    }
 }
 
 #[cfg(test)]

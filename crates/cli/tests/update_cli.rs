@@ -5,20 +5,35 @@ use std::sync::mpsc;
 
 use tempfile::TempDir;
 
+fn user_home(state: &Path) -> std::path::PathBuf {
+    let home = state
+        .parent()
+        .map(|parent| parent.join("user-home"))
+        .unwrap_or_else(|| state.join("user-home"));
+    let _ = std::fs::create_dir_all(&home);
+    home
+}
+
 fn cli(state: &Path, arguments: &[&str]) -> Output {
+    let home = user_home(state);
     Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
         .arg(state)
         .args(arguments)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .output()
         .unwrap()
 }
 
 fn cli_stdin(state: &Path, arguments: &[&str], input: &str) -> Output {
+    let home = user_home(state);
     let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
         .arg(state)
         .args(arguments)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -518,4 +533,132 @@ fn offline_metadata_file_local_artifact_and_unsafe_target_rejected() {
         "{}",
         stderr(&wrong_channel)
     );
+}
+
+#[test]
+fn update_and_repair_run_pre_update_snapshot_config_migration_and_service_restart_hooks() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("config.yaml"),
+        "model:\n  default: hook-model\n_config_version: 55\n",
+    )
+    .unwrap();
+    std::fs::write(state.join("sessions.sqlite3"), b"db").unwrap();
+    let home = user_home(&state);
+    let launch_agents = home.join("Library/LaunchAgents");
+    std::fs::create_dir_all(&launch_agents).unwrap();
+    std::fs::write(
+        launch_agents.join("ai.hermes.gateway.plist"),
+        format!("<plist>{}</plist>", state.display()),
+    )
+    .unwrap();
+    let runner_log = temporary.path().join("runner.log");
+
+    let install = temporary.path().join("install");
+    let target = install.join("hermes");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::write(&target, b"old-binary").unwrap();
+    let artifact_path = temporary.path().join("hermes-new");
+    let artifact_bytes = b"hooked-artifact".to_vec();
+    std::fs::write(&artifact_path, &artifact_bytes).unwrap();
+    let digest = sha256_hex(&artifact_bytes);
+    let metadata_path = temporary.path().join("metadata.json");
+    std::fs::write(
+        &metadata_path,
+        serde_json::json!({
+            "version": "9.9.9",
+            "channel": "stable",
+            "artifact": {
+                "target": "hermes",
+                "path": artifact_path.display().to_string(),
+                "sha256": digest,
+                "size": artifact_bytes.len(),
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let applied = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .args([
+            "update",
+            "--yes",
+            "--metadata",
+            metadata_path.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HERMES_FAKE_SERVICE_RUNNER", &runner_log)
+        .output()
+        .unwrap();
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    let text = stdout(&applied);
+    assert!(text.contains("Pre-update snapshot:"), "{text}");
+    assert!(text.contains("Configuration migrated for"), "{text}");
+    assert!(text.contains("Restarted macOS gateway service"), "{text}");
+    assert_eq!(std::fs::read(&target).unwrap(), artifact_bytes);
+    let snapshots: Vec<_> = std::fs::read_dir(state.join("state-snapshots"))
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+    let snapshot_dir = &snapshots[0];
+    assert!(
+        snapshot_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with("-pre-update"))
+    );
+    assert!(
+        std::fs::read_to_string(snapshot_dir.join("config.yaml"))
+            .unwrap()
+            .contains("_config_version: 55")
+    );
+    assert_eq!(
+        std::fs::read(snapshot_dir.join("sessions.sqlite3")).unwrap(),
+        b"db"
+    );
+    let live = hermes_config::document::parse_document(
+        &std::fs::read_to_string(state.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(live["_config_version"], serde_json::json!(56));
+    let calls = std::fs::read_to_string(&runner_log).unwrap();
+    assert!(calls.contains("launchctl kickstart -k gui/"), "{calls}");
+
+    std::fs::write(&target, b"corrupted").unwrap();
+    let repaired = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .args([
+            "update",
+            "--repair",
+            "--yes",
+            "--metadata",
+            metadata_path.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HERMES_FAKE_SERVICE_RUNNER", &runner_log)
+        .output()
+        .unwrap();
+    assert!(repaired.status.success(), "{}", stderr(&repaired));
+    let text = stdout(&repaired);
+    assert!(text.contains("Pre-update snapshot:"), "{text}");
+    assert!(text.contains("Repaired"), "{text}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"hooked-artifact");
+    let remaining = std::fs::read_dir(state.join("state-snapshots"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .count();
+    assert_eq!(remaining, 1);
 }
