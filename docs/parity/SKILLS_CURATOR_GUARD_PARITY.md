@@ -39,9 +39,21 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
   fail-closed single-entry rollback with pre-rollback safety entry.
 - **CLI** (`crates/cli/src/curator_cmd.rs`, `crates/cli/src/skills_hub_cmd.rs`):
   `hermes curator status|usage|pin|unpin|lock|unlock|list-unmanaged|adopt|archive|restore|
-  list-archived|prune|pause|resume|ledger|rollback`; `hermes skills search|install|uninstall|
-  check|audit [--deep]|list-modified|diff|reset|list|inspect|trust|untrust|tap`; `skills
-  list`/`inspect` and `SkillsTool` read external/create_dir roots; `skill_view` bumps usage.
+  list-archived|prune|pause|resume|ledger|rollback|backup|run`; `hermes skills search|install|
+  uninstall|check|update|audit [--deep]|list-modified|diff|reset|list|inspect|trust|untrust|tap`;
+  `skills list`/`inspect` and `SkillsTool` read external/create_dir roots; `skill_view` bumps usage.
+- **Curator review pass + whole-tree backups** (`crates/tools/src/curator.rs`,
+  `crates/tools/src/curator_backup.rs`, `crates/cli/src/plugin_lifecycle.rs`): deterministic
+  stale/archive/reactivate transitions (cron-reference/lock/pin protection, first-sight
+  seed/reanchor), injectable `CuratorReviewRunner` seam with prompt + dry-run banner, candidate
+  filtering (no bundled/disabled), consolidated-vs-pruned classification from structured YAML /
+  absorbed_into declarations / tool-call audit, per-run `logs/curator/<stamp>/run.json` +
+  `REPORT.md` + `cron_rewrites.json`, cron `skills`/`skill` rewrite, `.curator_state` updates,
+  `on_skill_lifecycle`/`post_curator_run` plugin hook wiring. Snapshots tar.gz the skills tree
+  under `.curator_backups/<utc-id>/` with manifest + cron capture, excluded internals/transients,
+  retention pruning, safety-snapshot-first undoable rollback with traversal/link-rejecting tar
+  reader, excluded-subtree carry-over and live cron skill-link restore; CLI
+  `curator backup`, `curator run [--dry-run|--consolidate]`, `curator rollback --list|--id <snap>|--yes`.
 - **Hub/sync seams** (`crates/tools/src/skills_hub.rs`,
   `crates/tools/src/skills_sync.rs`): `.hub/lock.json` atomic provenance lock, name/path
   validation, bundle hashing symmetric with `skills_guard::content_hash`, quarantine staging +
@@ -60,22 +72,34 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
   snapshot export/import and whole-tree curator backup snapshots/rollback are not ported.
 - `skill_manage` and `terminal` enforce locks; `write_file`/`patch` path-refusal wiring is
   covered in the follow-up parity doc.
-- The LLM curator review/consolidation pass (`hermes curator run`) and plugin lifecycle
-  hooks are not ported; deterministic prune/archive/adopt/lock/ledger flows are ported.
+- The LLM curator review orchestrator exists with an injectable runner seam and CLI `curator run`
+  wiring, but this build ships no auxiliary-model runner implementation (CLI with `--consolidate`
+  records a clear `no curator review runner configured` error while still reporting); background
+  threaded execution (`--background`) is not asynchronous and `--synchronous`/`--background` flags
+  are accepted but run inline. Backup snapshots use a pure-Rust ustar/flate2 writer/reader instead
+  of Python `tarfile` (directory fsync parity and cross-device move fallback are bounded); cron
+  restore rewrites only `skills`/`skill` fields.
+- Plugin shell hooks (`hooks:` config) and project-plugin discovery wiring in all gateway/RPC
+  hosts remain bounded gaps; `on_skill_lifecycle` forwarding is best-effort async and plugin
+  skills stay read-only inside the plugin directory.
 - Scanner rules are a Rust-regex-compatible subset (no look-around): a few context-sensitive
   upstream variants are simplified by hand (root-rm temp exemptions, SQL exec exemption,
-  sudo event names, provider-key read list is static).
+  sudo event names, provider-key read list is static). Secrets metadata is the static
+  credential/exfiltration finding subset rather than the external NVIDIA SkillEvaluator binary.
 - External skill roots are read through the same no-follow scanning and foreground
   mutations work in place; background review may improve but never delete them.
 
 ## Tests
 
 - `crates/config/src/skills.rs`: config parsing/path resolution/root precedence.
-- `crates/tools/src/{skills_guard,skill_linter,skills_ast_audit,skill_usage,skill_ledger,skill_lock,skills_hub,skills_sync}.rs` unit tests.
+- `crates/tools/src/{skills_guard,skill_linter,skills_ast_audit,skill_usage,skill_ledger,skill_lock,skills_hub,skills_sync,curator_backup}.rs` unit tests.
 - `crates/tools/src/skill_manage/tests.rs`: create_dir routing, external roots, locks/batch
   preflight, background ownership/consolidation/read-before-write/scan, lint warnings,
   ledger rollback, usage bumps.
+- `crates/tools/tests/curator_depth.rs`: classification/reconciliation, prune-only transitions
+  with dry-run/reports, fake consolidation runner, cron rewrites, snapshot rollback undoability.
 - `crates/cli/tests/skills_curator.rs`, `crates/cli/tests/skills_hub_seam.rs`: CLI
-  curator lock/pin/adopt/archive/restore/prune/ledger/rollback and hub install/search/audit/
-  uninstall/check/bundled sync/reset/external listing; follow-up remote/project/opt tests are
-  listed in `SKILLS_REMOTE_PROJECT_PARITY.md`.
+  curator lock/pin/adopt/archive/restore/prune/ledger/rollback/run/backup/rollback-snapshot and
+  post_curator_run plugin hook; hub install/search/audit/uninstall/check/bundled sync/reset/
+  external listing; follow-up remote/project/opt tests are listed in
+  `SKILLS_REMOTE_PROJECT_PARITY.md`.

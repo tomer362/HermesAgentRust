@@ -2492,6 +2492,16 @@ fn missing_config_fields(raw: &str) -> Result<Vec<String>> {
 
 #[allow(unused_assignments)]
 fn migrate(root: &Path) -> Result<()> {
+    migrate_config(root, true).map(|_| ())
+}
+
+/// Post-update non-interactive config migration hook; returns whether the config changed.
+pub(crate) fn migrate_for_update(root: &Path) -> Result<bool> {
+    migrate_config(root, false)
+}
+
+#[allow(unused_assignments)]
+fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     println!();
     println!("\u{1f504} Checking configuration for updates...");
     println!();
@@ -2509,7 +2519,7 @@ fn migrate(root: &Path) -> Result<()> {
     if missing_env.is_empty() && missing.is_empty() && current >= latest {
         println!("\u{2713} Configuration is up to date!");
         println!();
-        return Ok(());
+        return Ok(false);
     }
     if current < latest {
         println!("  Config version: {current} \u{2192} {latest}");
@@ -4244,20 +4254,29 @@ fn migrate(root: &Path) -> Result<()> {
         Ok(_) => {}
         Err(error) => warnings.push(format!("managed-scope reconciliation skipped: {error}")),
     }
-    if updated != raw {
+    let changed = updated != raw;
+    if changed {
         write_config(root, &updated)?;
     }
 
-    let mut console = crate::prompt::Console::stdio();
-    let (_, required_warnings) = crate::config_interactive::prompt_required_env(
-        root,
-        crate::config_interactive::REQUIRED_ENV_VARS,
-        &mut console,
-    )?;
-    warnings.extend(required_warnings);
-    crate::config_interactive::offer_new_optional_env_vars(root, current, latest, &mut console)?;
-    let skill_warnings = crate::config_interactive::offer_skill_config_vars(root, &mut console)?;
-    warnings.extend(skill_warnings);
+    if interactive {
+        let mut console = crate::prompt::Console::stdio();
+        let (_, required_warnings) = crate::config_interactive::prompt_required_env(
+            root,
+            crate::config_interactive::REQUIRED_ENV_VARS,
+            &mut console,
+        )?;
+        warnings.extend(required_warnings);
+        crate::config_interactive::offer_new_optional_env_vars(
+            root,
+            current,
+            latest,
+            &mut console,
+        )?;
+        let skill_warnings =
+            crate::config_interactive::offer_skill_config_vars(root, &mut console)?;
+        warnings.extend(skill_warnings);
+    }
 
     println!();
     // New defaults are only reported; `load_config` deep-merges them at read time (config.py:1242).
@@ -4271,10 +4290,13 @@ fn migrate(root: &Path) -> Result<()> {
         }
     }
     println!();
-    if failed.is_some() {
-        std::process::exit(1);
+    if let Some(failed) = failed {
+        if interactive {
+            std::process::exit(1);
+        }
+        bail!("config migration stopped at v{failed}");
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn missing_config_paths(schema: &Value, user: &Value, prefix: Vec<String>) -> Vec<String> {

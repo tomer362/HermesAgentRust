@@ -422,9 +422,20 @@ where
     let port = hermes_config::credentials::get("API_SERVER_PORT")
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
-    let listener = TcpListener::bind((host.as_str(), port))
-        .await
-        .with_context(|| format!("bind API gateway to {host}:{port}"))?;
+    let listener = match TcpListener::bind((host.as_str(), port)).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            let _ = crate::logging::append(
+                &state.profile_root,
+                "gateway.log",
+                "ERROR",
+                "gateway.platforms.api_server",
+                "",
+                &format!("[api_server] failed to bind {host}:{port}: {error}"),
+            );
+            return Err(error).with_context(|| format!("bind API gateway to {host}:{port}"));
+        }
+    };
     let address = listener.local_addr()?;
     println!("Gateway API listening at http://{address}");
     io::stdout().flush()?;

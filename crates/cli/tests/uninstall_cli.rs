@@ -4,22 +4,37 @@ use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
 
+fn user_home(state: &Path) -> std::path::PathBuf {
+    let home = state
+        .parent()
+        .map(|parent| parent.join("user-home"))
+        .unwrap_or_else(|| state.join("user-home"));
+    let _ = std::fs::create_dir_all(&home);
+    home
+}
+
 fn cli(state: &Path, arguments: &[&str]) -> Output {
+    let home = user_home(state);
     Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
         .arg(state)
         .args(arguments)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .output()
         .unwrap()
 }
 
 fn cli_profile(state: &Path, profile: &str, arguments: &[&str]) -> Output {
+    let home = user_home(state);
     Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
         .arg(state)
         .arg("--profile")
         .arg(profile)
         .args(arguments)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .output()
         .unwrap()
 }
@@ -28,11 +43,29 @@ fn cli_default(state: &Path, arguments: &[&str]) -> Output {
     cli_profile(state, "default", arguments)
 }
 
+fn cli_home_env(state: &Path, arguments: &[&str], envs: &[(&str, &str)]) -> Output {
+    let home = user_home(state);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .arg("--state-dir")
+        .arg(state)
+        .args(arguments)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
 fn cli_stdin(state: &Path, arguments: &[&str], input: &str) -> Output {
+    let home = user_home(state);
     let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
         .arg(state)
         .args(arguments)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -260,4 +293,161 @@ fn guard_refuses_a_linked_home_or_a_home_containing_the_user_home() {
     let text = format!("{}{}", stdout(&refused), stderr(&refused));
     assert!(text.contains("contains your home folder"), "{text}");
     assert!(home.join("config.yaml").is_file());
+}
+
+#[test]
+fn cleanup_removes_wrappers_shell_path_cache_services_and_respects_dry_run() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed_home(&state);
+    let home = user_home(&state);
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    std::fs::create_dir_all(home.join(".cache/hermes")).unwrap();
+    std::fs::create_dir_all(home.join(".local/share/hermes")).unwrap();
+    let launch_agents = home.join("Library/LaunchAgents");
+    std::fs::create_dir_all(&launch_agents).unwrap();
+    std::fs::write(
+        launch_agents.join("ai.hermes.gateway.plist"),
+        format!("<plist>{}</plist>", state.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        launch_agents.join("ai.hermes.gateway-work.plist"),
+        format!("<plist>{}</plist>", state.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        launch_agents.join("io.nousresearch.hermes-agent.gateway.plist"),
+        format!("<plist>{}</plist>", state.display()),
+    )
+    .unwrap();
+    std::fs::write(launch_agents.join("com.other.agent.plist"), "<plist/>").unwrap();
+    std::fs::write(
+        home.join(".local/bin/hermes"),
+        "#!/bin/sh\nexec python -m hermes_cli.main \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".bashrc"),
+        "# Hermes Agent\nexport PATH=\"$HOME/.local/bin:$PATH\"\nexport KEEP=1\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".cache/hermes/state"), "cache").unwrap();
+    std::fs::write(home.join(".local/share/hermes/data"), "data").unwrap();
+    let runner_log = temporary.path().join("service-runner.log");
+    let log_env = runner_log.to_string_lossy().into_owned();
+
+    let dry = cli_home_env(
+        &state,
+        &["uninstall", "--full", "--dry-run"],
+        &[("HERMES_FAKE_SERVICE_RUNNER", &log_env)],
+    );
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    assert!(launch_agents.join("ai.hermes.gateway.plist").is_file());
+    assert!(home.join(".local/bin/hermes").is_file());
+    assert!(home.join(".cache/hermes").exists());
+    assert!(!runner_log.exists());
+
+    let full = cli_home_env(
+        &state,
+        &["uninstall", "--full", "--yes"],
+        &[("HERMES_FAKE_SERVICE_RUNNER", &log_env)],
+    );
+    assert!(full.status.success(), "{}", stderr(&full));
+    let text = stdout(&full);
+    assert!(text.contains("Uninstall Complete!"), "{text}");
+    assert!(!launch_agents.join("ai.hermes.gateway.plist").exists());
+    assert!(!launch_agents.join("ai.hermes.gateway-work.plist").exists());
+    assert!(
+        !launch_agents
+            .join("io.nousresearch.hermes-agent.gateway.plist")
+            .exists()
+    );
+    assert!(launch_agents.join("com.other.agent.plist").exists());
+    let calls = std::fs::read_to_string(&runner_log).unwrap();
+    assert!(calls.contains("launchctl bootout gui/"), "{calls}");
+    assert!(calls.contains("launchctl unload"), "{calls}");
+    assert!(!home.join(".local/bin/hermes").exists());
+    let bashrc = std::fs::read_to_string(home.join(".bashrc")).unwrap();
+    assert!(!bashrc.contains("Hermes Agent"), "{bashrc}");
+    assert!(!bashrc.contains(".local/bin"), "{bashrc}");
+    assert!(bashrc.contains("KEEP=1"), "{bashrc}");
+    assert!(!home.join(".cache/hermes").exists());
+    assert!(!home.join(".local/share/hermes").exists());
+    // Named profiles survive a default full uninstall even though their config directory stays.
+    assert!(state.join("profiles/coder/config.yaml").is_file());
+}
+
+#[test]
+fn keep_data_uninstall_preserves_xdg_data_but_removes_cache_and_wrapper() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed_home(&state);
+    let home = user_home(&state);
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    std::fs::create_dir_all(home.join(".cache/hermes")).unwrap();
+    std::fs::create_dir_all(home.join(".local/share/hermes")).unwrap();
+    std::fs::write(
+        home.join(".local/bin/hermes"),
+        "#!/bin/sh\nexec python -m hermes_cli.main \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".cache/hermes/state"), "cache").unwrap();
+    std::fs::write(home.join(".local/share/hermes/data"), "data").unwrap();
+    let keep = cli(&state, &["uninstall", "--yes"]);
+    assert!(keep.status.success(), "{}", stderr(&keep));
+    let text = stdout(&keep);
+    assert!(text.contains("Uninstall Complete!"), "{text}");
+    assert!(state.join("config.yaml").is_file());
+    assert!(!home.join(".local/bin/hermes").exists());
+    assert!(!home.join(".cache/hermes").exists());
+    assert_eq!(
+        std::fs::read_to_string(home.join(".local/share/hermes/data")).unwrap(),
+        "data"
+    );
+}
+
+#[test]
+fn data_only_uninstall_leaves_global_cleanup_alone() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed_home(&state);
+    let home = user_home(&state);
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    std::fs::create_dir_all(home.join(".cache/hermes")).unwrap();
+    std::fs::write(
+        home.join(".local/bin/hermes"),
+        "#!/bin/sh\nexec python -m hermes_cli.main \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".cache/hermes/state"), "cache").unwrap();
+    let data = cli(&state, &["uninstall", "--data", "--yes"]);
+    assert!(data.status.success(), "{}", stderr(&data));
+    assert!(home.join(".local/bin/hermes").is_file());
+    assert!(home.join(".cache/hermes/state").is_file());
+    assert!(state.join("profiles/coder/config.yaml").is_file());
+}
+
+#[test]
+fn full_uninstall_with_profiles_removes_profile_alias_wrappers() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed_home(&state);
+    let home = user_home(&state);
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    for name in ["coder", "other"] {
+        std::fs::write(
+            home.join(".local/bin").join(name),
+            format!("#!/bin/sh\nexec hermes -p {name} \"$@\"\n"),
+        )
+        .unwrap();
+    }
+    let removed = cli(
+        &state,
+        &["uninstall", "--full", "--remove-profiles", "--yes"],
+    );
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    assert!(!home.join(".local/bin/coder").exists());
+    assert!(!home.join(".local/bin/other").exists());
+    assert!(!state.join("profiles").exists());
 }

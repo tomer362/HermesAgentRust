@@ -235,10 +235,11 @@ fn ledger_lists_entries_and_rolls_back_one_mutation() {
 }
 
 #[test]
-fn pause_resume_and_unported_commands_report_clearly() {
+fn pause_resume_run_and_backup_commands_succeed() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");
     let profile = seed(&state);
+    write_skill(&profile, "demo", "demo");
     let paused = cli(&state, &["curator", "pause"]);
     assert!(paused.status.success());
     assert!(stdout(&paused).contains("curator: paused"));
@@ -247,8 +248,204 @@ fn pause_resume_and_unported_commands_report_clearly() {
     let resumed = cli(&state, &["curator", "resume"]);
     assert!(resumed.status.success());
     assert!(stdout(&resumed).contains("curator: resumed"));
-    assert_eq!(cli(&state, &["curator", "run"]).status.code(), Some(1));
-    assert!(stdout(&cli(&state, &["curator", "run"])).contains("not ported"));
-    assert_eq!(cli(&state, &["curator", "backup"]).status.code(), Some(1));
-    let _ = profile;
+
+    let run = cli(&state, &["curator", "run"]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_text = stdout(&run);
+    assert!(
+        run_text.contains("curator: running review pass..."),
+        "{run_text}"
+    );
+    assert!(
+        run_text.contains("curator: report written to"),
+        "{run_text}"
+    );
+    assert!(profile.join("logs/curator").is_dir());
+
+    let backup = cli(&state, &["curator", "backup", "--reason", "manual"]);
+    assert!(
+        backup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&backup.stderr)
+    );
+    assert!(stdout(&backup).contains("snapshot created at"));
+    let listed = cli(&state, &["curator", "rollback", "--list"]);
+    assert!(listed.status.success());
+    assert!(stdout(&listed).contains("manual"));
+}
+
+#[test]
+fn curator_run_snapshots_and_rollback_restores_tree() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    write_skill(&profile, "demo", "demo");
+    write_skill(&profile, "keep", "keep");
+    let usage = json!({
+        "demo": {"created_by": "agent", "state": "active", "use_count": 1,
+                 "last_used_at": "2020-01-01T00:00:00+00:00",
+                 "created_at": "2020-01-01T00:00:00+00:00", "pinned": false},
+        "keep": {"created_by": "agent", "state": "active", "use_count": 1,
+                 "last_used_at": "2026-12-20T00:00:00+00:00", "pinned": true}
+    });
+    std::fs::write(
+        profile.join("skills/.usage.json"),
+        serde_json::to_string_pretty(&usage).unwrap(),
+    )
+    .unwrap();
+
+    let dry = cli(&state, &["curator", "run", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_text = stdout(&dry);
+    assert!(dry_text.contains("DRY-RUN"), "{dry_text}");
+    assert!(profile.join("skills/demo/SKILL.md").is_file());
+    let state_value: Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.join("skills/.curator_state")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state_value["run_count"], 0);
+    assert!(
+        state_value["last_run_summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("dry-run auto:")
+    );
+
+    let real = cli(&state, &["curator", "run"]);
+    assert!(
+        real.status.success(),
+        "{}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    let real_text = stdout(&real);
+    assert!(real_text.contains("archived=1"), "{real_text}");
+    assert!(profile.join("skills/.archive/demo/SKILL.md").is_file());
+    assert!(!profile.join("skills/demo").exists());
+    assert!(profile.join("skills/keep/SKILL.md").is_file());
+    let report_dir = {
+        let state_value: Value = serde_json::from_str(
+            &std::fs::read_to_string(profile.join("skills/.curator_state")).unwrap(),
+        )
+        .unwrap();
+        state_value["last_report_path"].as_str().unwrap().to_owned()
+    };
+    let run_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(std::path::Path::new(&report_dir).join("run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(run_json["auto_transitions"]["archived"], 1);
+    assert_eq!(run_json["archived"], json!([]));
+    let report_md =
+        std::fs::read_to_string(std::path::Path::new(&report_dir).join("REPORT.md")).unwrap();
+    assert!(report_md.contains("archived (no LLM, pure time-based staleness): 1"));
+
+    let backup = cli(&state, &["curator", "backup", "--reason", "manual"]);
+    assert!(backup.status.success());
+    let backup_text = stdout(&backup);
+    assert!(backup_text.contains("snapshot created at"), "{backup_text}");
+    let backup_path = backup_text
+        .split("snapshot created at ")
+        .nth(1)
+        .unwrap()
+        .trim();
+    let backup_id = std::path::Path::new(backup_path)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Mutate the live tree, then roll back to the manual snapshot.
+    std::fs::write(profile.join("skills/keep/SKILL.md"), "changed\n").unwrap();
+    write_skill(&profile, "new-skill", "new");
+    let rolled = cli(
+        &state,
+        &["curator", "rollback", "--id", &backup_id, "--yes"],
+    );
+    assert!(
+        rolled.status.success(),
+        "stderr={} stdout={}",
+        String::from_utf8_lossy(&rolled.stderr),
+        String::from_utf8_lossy(&rolled.stdout)
+    );
+    let rolled_text = stdout(&rolled);
+    assert!(
+        rolled_text.contains("restored from snapshot"),
+        "{rolled_text}"
+    );
+    assert!(
+        std::fs::read_to_string(profile.join("skills/keep/SKILL.md"))
+            .unwrap()
+            .contains("Body.")
+    );
+    assert!(!profile.join("skills/new-skill").exists());
+    let backups = profile.join("skills/.curator_backups");
+    assert!(std::fs::read_dir(&backups).unwrap().flatten().any(|entry| {
+        std::fs::read_to_string(entry.path().join("manifest.json"))
+            .map(|text| text.contains("pre-rollback"))
+            .unwrap_or(false)
+    }));
+}
+
+#[test]
+fn curator_run_fires_post_curator_run_plugin_hook() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    write_skill(&profile, "demo", "demo");
+    std::fs::write(
+        profile.join("config.yaml"),
+        "curator:\n  enabled: true\nplugins:\n  isolation: host\n  enabled: [hookplugin]\n",
+    )
+    .unwrap();
+    let plugin = profile.join("plugins/hookplugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.yaml"),
+        "name: hookplugin\nversion: 1.0.0\ndescription: hook fixture\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("__init__.py"),
+        r#"
+import json, os
+
+def register(ctx):
+    def on_curator(run_dir=None, run_json_path=None, report_md_path=None, dry_run=None):
+        target = os.path.join(os.path.dirname(__file__), "hook_fired.json")
+        with open(target, "w", encoding="utf-8") as handle:
+            json.dump({"run_dir": run_dir, "run_json_path": run_json_path,
+                       "report_md_path": report_md_path, "dry_run": dry_run}, handle)
+        return None
+    ctx.register_hook("post_curator_run", on_curator)
+"#,
+    )
+    .unwrap();
+    let run = cli(&state, &["curator", "run"]);
+    assert!(
+        run.status.success(),
+        "stderr={} stdout={}",
+        String::from_utf8_lossy(&run.stderr),
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let fired = std::fs::read_to_string(plugin.join("hook_fired.json"))
+        .expect("post_curator_run plugin hook should have fired");
+    let payload: Value = serde_json::from_str(&fired).unwrap();
+    assert_eq!(payload["dry_run"], false);
+    let run_json_path = payload["run_json_path"].as_str().unwrap();
+    assert!(std::path::Path::new(run_json_path).is_file(), "{payload}");
+    assert_eq!(
+        payload["report_md_path"].as_str().unwrap(),
+        std::path::Path::new(run_json_path)
+            .with_file_name("REPORT.md")
+            .display()
+            .to_string()
+    );
 }

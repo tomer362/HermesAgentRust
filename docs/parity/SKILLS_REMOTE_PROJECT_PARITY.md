@@ -14,6 +14,50 @@ override is configured, so offline/CI runs stay local.
 
 ## Implemented
 
+### Follow-up depth slice (remote adapters, inspect/update, metadata)
+
+- **Centralized Hermes index** (`crates/tools/src/skills_hub/hermes_index.rs`): ranked search
+  (exact name > prefix > provider > whole-word > substring, index order tiebreak) with provider
+  filters (`--source nvidia|openai|anthropic|...`), zero-API metadata inspect, fetch through
+  `resolved_github_id` / `repo/path` fallback (skills.sh tree discovery, official upstream
+  metadata, shared `skills` slug relabel), and a 6h disk cache under
+  `skills/.hub/index-cache/hermes-index.json` with stale fallback on fetch failure
+  (`HERMES_SKILLS_HUB_HERMES_INDEX_URL` override).
+- **Well-known endpoints / LobeHub / browse.sh** (`crates/tools/src/skills_hub/registries.rs`):
+  `/.well-known/skills/index.json` discovery (index URL query normalization, explicit
+  `well-known:` identifiers with `#fragment` round-trip, advertised-file fetch with unsafe path
+  rejection, inspect from SKILL.md frontmatter); LobeHub agent catalog search/inspect and
+  agent JSON -> SKILL.md conversion (tags/systemRole/Instructions; `HERMES_SKILLS_HUB_LOBEHUB_URL`);
+  browse.sh catalog search/inspect with metadata extras (`slug`, `hostname`, `category`,
+  `source_url`, `recommended_method`, `proxies`, `install_count`), detail `skillMdUrl` resolution
+  with `raw.githubusercontent.com` source fallback (`HERMES_SKILLS_HUB_BROWSE_SH_URL`).
+- **Owner enrichment and marketplace metadata** (`skills_hub/sources.rs`): ClawHub
+  `enrich_owners` batch lookup with bounded immediate retries (no sleeps), 50-consecutive-failure
+  abort and optional budget, exposed through `SkillSource::enrich_owners`/`HubRouter::enrich_owners`;
+  skills.sh detail-page parsing for weekly installs, install command, page/prose titles and
+  `security_audits` (agent-trust-hub/socket/snyk) merged into inspect extras and bundle metadata.
+  GitHub tap provider labels (`extra.provider`) and provider-filtered tap scanning.
+- **Scan provenance + secrets metadata** (`skills_guard.rs`, `skills_hub.rs`): cached scan
+  results under `skills/.hub/scan-cache` keyed by content digest + source identity + scanner
+  version, `scan_skill_cached` attestation (`bundle_hash`, `scanner_version`, `source`,
+  `source_url`, `trust_level`, `verdict`, `findings`, `rules`, `scanned_at`, `fresh`,
+  `secrets_findings`), `source_url_for_bundle`, lock `scan_provenance` persisted on install
+  and printed by `skills install` with a possible-credentials warning. Hub audit now uses
+  `untrusted_scan_source` so reserved publisher identifiers never elevate trust.
+- **CLI remote inspect/update** (`crates/cli/src/skills_hub_cmd.rs`): `skills inspect` falls
+  back to configured remote adapters for non-local identifiers (metadata/tags/extra labels,
+  security audits, first-50-lines SKILL.md preview, `--json`); `skills update [name] [--force]`
+  fetches updates pinned to the recorded source registry, skips locally edited skills unless
+  `--force`, and reaches reinstall through `reinstall_bundle` without using `--force` as a
+  scan-gate override; `skills search --source` accepts new adapter ids and provider filters.
+- **Plugin skills + lifecycle hooks** (`skills_tool.rs`, `skill_usage.rs`,
+  `crates/cli/src/plugin_lifecycle.rs`): `plugin:<namespace>:<skill>` prefix normalization,
+  namespace validation, bundle-context sibling banner, stale-entry self-heal error, known-plugin
+  missing-skill `available_skills`, usage reporting includes `provenance: "plugin"` rows (never
+  curated), `on_skill_lifecycle` observer seam fired after committed usage writes
+  (created/loaded/patched/edited/installed/stale/archived/restored) and forwarded to the loaded
+  plugin host in CLI chat and curator runs.
+
 ### Injectable remote Skills Hub adapters (`crates/tools/src/skills_hub/`)
 
 - **Guarded HTTP seam** (`http.rs`): pluggable `HttpClient` (default `ReqwestHttp` over blocking
@@ -113,12 +157,16 @@ override is configured, so offline/CI runs stay local.
 
 ## Gaps
 
-- Remote adapters cover the bounded official/GitHub/ClawHub/skills.sh/direct-URL slice; the
-  centralized Hermes index, LobeHub, browse.sh, well-known endpoints, GitHub App auth/gh CLI token
-  fallback, ClawHub owner enrichment/OCR index, skills.sh detail-page scraping/security audit
-  metadata, ClawHub retry/backoff sleeps and disk index caches are not ported.
-- CLI `skills inspect` remains the local installed-skill inspector; there is no remote inspect or
-  `skills update` command (update checks and bundle fetch seams are implemented).
+- Remote adapters now cover official/GitHub/ClawHub/skills.sh/URL plus the centralized Hermes
+  index, LobeHub, browse.sh and well-known endpoints, ClawHub owner enrichment, skills.sh detail
+  security-audit metadata and cached scan provenance. Still not ported: GitHub App JWT / `gh`
+  CLI token fallback and rejected-token retry chains, ClawHub OCR index/429 `Retry-After`
+  backoff sleeps and shared cross-process index meta caches (Hermes index has its own disk cache),
+  LobeHub/browse.sh detail caching beyond per-instance memory, and skills.sh featured-homepage
+  fallback when sitemap shards are unreachable.
+- CLI `skills update` requires remote adapters enabled and runs synchronously; no TUI/gateway
+  update confirmation surface. Remote `skills inspect` requires metadata or a bundle from the
+  configured router; local-skill inspection is unchanged.
 - Project-local loading is profile/CLI/cwd based; gateway session-cwd pinning and slash-command
   untrusted notices beyond the helper are not wired. Project-tier provenance is reported through
   the external root path.
@@ -126,19 +174,23 @@ override is configured, so offline/CI runs stay local.
   the release API exists and is tested, and reset runs on session reset.
 - File-tool guards act on the local workspace/profile; remote/SSH backend write paths are not
   separately modeled (matching the existing local terminal/file tool scope).
+- Plugin skills remain read-only and constrained to the plugin directory's `SKILL.md`; plugin
+  tool platform defaults (`default_platforms`) and gateway/RPC plugin-host loading stay gaps.
 
 ## Tests
 
 - `crates/tools/tests/skills_hub_remote.rs`: loopback HTTP fixture + fake `HttpClient` tests for
-  official/GitHub/ClawHub/skills.sh/URL search/inspect/fetch, ZIP download, owner mismatch,
-  metadata SSRF block, redirect/credential guard, bundle install trust policy (reserved-origin
+  official/GitHub/ClawHub/skills.sh/URL plus Hermes index search/provider/cache stale fallback,
+  well-known/LobeHub/browse.sh adapters, ClawHub owner enrichment, skills.sh detail security
+  audits, scan provenance/cache/secrets metadata, bundle install trust policy (reserved-origin
   dangerous block), orphan/revision-skipping update checks and support-path extraction.
-- `crates/cli/tests/skills_hub_remote.rs`: CLI loopback search/install/check/update_available and
-  URL name handling through endpoint env overrides.
+- `crates/cli/tests/skills_hub_remote.rs`: CLI loopback search/install/check/update/remote
+  inspect/update skip-local-edits/--force and URL name handling through endpoint env overrides.
 - `crates/tools/tests/skills_project_lock.rs`: dispatcher `write_file`/`patch`/V4A/record lock
   refusals and free-file allowance.
 - Unit tests in `crates/config/src/skills.rs` (project root/trust/layout/precedence),
   `crates/tools/src/skills_list.rs` (project shadowing/quarantine/cache),
-  `crates/tools/src/skills_tool.rs` (dedup + project cwd), `skill_view_dedup.rs`,
-  `skills_sync.rs` (rename relocation), `skills_sync/{ops,optional}.rs`,
+  `crates/tools/src/skills_tool.rs` (dedup + project cwd + plugin skill lookup/prefix/banner/stale),
+  `skill_view_dedup.rs`, `skills_sync.rs` (rename relocation), `skills_sync/{ops,optional}.rs`,
+  `skills_guard.rs` (scan cache/secrets findings), `skill_usage.rs` (lifecycle events/plugin rows),
   `crates/cli/tests/{skills_hub_seam,skills_opt,skills_trust}.rs`.

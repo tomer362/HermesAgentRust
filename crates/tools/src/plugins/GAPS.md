@@ -66,7 +66,12 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   - `register_skill(name, path, description, frontmatter)` produces a read-only
     `<plugin-name>:<name>` skill. The host canonicalizes the path, requires `SKILL.md`, requires
     it to stay inside the plugin directory (symlink escapes are rejected) and bounds size; the
-    CLI attaches plugin skills to `skills_list`/`skill_view` and the skills index.
+    CLI attaches plugin skills to `skills_list`/`skill_view` and the skills index. Follow-up:
+    `plugin:<namespace>:<skill>` prefix normalization, namespace validation, bundle-context
+    sibling banner, stale-entry self-heal errors, known-plugin missing-skill `available_skills`,
+    `provenance: "plugin"` usage rows, and the `on_skill_lifecycle` observer/plugin forwarding plus
+    `post_curator_run` hook notification are wired through `skills_tool.rs`, `skill_usage.rs` and
+    `crates/cli/src/plugin_lifecycle.rs`.
   - `register_provider(name, base_url, key_env, aliases, api_mode, display_name, model)` (and the
     `register_model_provider` alias) registers a data-only provider profile. Profiles are
     validated (http(s) URL, safe name/key env/api mode, unique across owners) and never shadow
@@ -75,6 +80,16 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   - `register_system_prompt_section(id, content, position, max_chars)` validates ids, position,
     and bounded content (32 sections / 8000 chars total); the CLI appends the rendered
     length-framed sections to a new session prompt.
+  - `register_redaction_patterns(patterns)` additively registers credential-token regexes with
+    the host redactor (validated, source-keyed by plugin, removed on host shutdown) and
+    `redact_text(text, force=False)` scrubs through the host redactor using the profile's
+    `security.redact_secrets` preference unless forced. `PluginHost` exposes both through nested
+    host requests from the external Python worker.
+  - **Static isolation audit** (`plugins::isolation`): `audit_plugin_dir` classifies
+    host/in_process/portable without importing code (manifest kind, dashboard streaming markers,
+    Hermes imports/monkeypatching/direct registry calls, unsupported/skipped ctx methods,
+    degraded hooks, model-provider `create_client`, ctx methods). `hermes plugins validate`
+    reports it as informational `isolation` JSON/text output like upstream.
 - **Tool registration policy and dispatcher bridge**: provider-safe names, built-in name/alias
   reservation with `override=True` + `tools.override` capability grant (or legacy
   `allow_tool_override: true`), optional per-plugin allowlist, duplicate/cross-plugin collision
@@ -145,11 +160,14 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   instance yet), and `tool_execution`/`llm_execution` middleware plus `llm_request` middleware
   application to provider request bodies are host APIs without a native provider call site.
 - **Other PluginContext registration surfaces**: system prompt callable session-info evaluation
-  (callables are evaluated at load with an empty mapping), session env resolvers, redaction
-  patterns, locales, event bus `emit`/`subscribe`, auxiliary tasks, object-taking provider
+  (callables are evaluated at load with an empty mapping), session env resolvers, locales, event
+  bus `emit`/`subscribe`, auxiliary tasks, object-taking provider
   registrars (image/video/web/browser/TTS/STT/memory/context engine/delegation/secret source/
   terminal env), dashboard APIs, CLI commands (`register_cli_command`), portable package
-  skills/MCP adaptation, `register_automation_blueprint`.
+  skills/MCP adaptation, `register_automation_blueprint`. Plugin static isolation audit is
+  line-based (no Python AST) and cannot report unparseable Python files like upstream's
+  SyntaxError note; unload cleanup of redaction patterns runs at host shutdown (per-plugin
+  unload is not exposed by this bounded host API).
 - **Hook integration coverage**: the native `run_turn` loop fires the documented pre/post tool,
   pre/post LLM-turn and session hooks through `TurnHooks`, and the CLI chat path loads the host
   and attaches it to `Tools`. The gateway/RPC/desktop hosts do not yet load a plugin host into
@@ -157,12 +175,13 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   kanban, cron and auxiliary-call hooks are not wired (host dispatch can be called directly).
 - **Python dependency installation/admission and package manager** (`pm/*`), full upstream
   security scanner patterns, capability consent UI, auto-update gateway cadence/auto-apply
-  ticks, updater locks, live catalog disk cache/TTL, in-process Python plugins and subprocess
-  capability/registration probing remain gaps (details in `docs/parity/PLUGINS_CLI_PARITY.md`).
-  `plugins install --yes-deps` is still refused; `plugins doctor` and `plugins validate` are
-  static and do not execute plugin code. Catalog live fetch is injectable via
-  `HERMES_PLUGIN_CATALOG_URL` but has no default remote URL/cache; pip entry-point PyPI checks
-  report unknown.
+  ticks beyond the boot pass, full upstream scanner context heuristics, a default remote catalog
+  URL, in-process Python plugins and Python dependency satisfaction checks remain gaps (details in
+  `docs/parity/PLUGINS_CLI_PARITY.md`). `plugins install --yes-deps` is still refused. The
+  catalog live cache/TTL/backoff and newer-pin merge are implemented via
+  `HERMES_PLUGIN_CATALOG_URL`; the core-override/private-import audits are bounded static
+  analyzers rather than a Python AST. Project plugins (`HERMES_ENABLE_PROJECT_PLUGINS=1`) are
+  now listed and override user plugins by key.
 - **Manifest gates not enforced at runtime**: `requires_hermes` syntax is validated but not
   version-gated (the port's version axis differs); `python_dependencies` are surfaced only and
   never installed; `kind` special discovery (`model-provider`, `exclusive`, `platform`) is not

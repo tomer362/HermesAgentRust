@@ -118,6 +118,131 @@ Upstream references: `hermes_cli/security_audit.py`,
   accepts `--skip-plugins`/`--skip-mcp`/`--skip-venv`, and injects OSV endpoints
   through `HERMES_OSV_BATCH_URL` / `HERMES_OSV_VULN_URL` for loopback tests.
 
+### Gateway service management and diagnostics (`hermes gateway install|uninstall|setup`)
+
+Upstream references: `hermes_cli/gateway.py` (`_cmd_install`, `_cmd_uninstall`,
+`systemd_install`, `systemd_uninstall`, `launchd_install`, `launchd_uninstall`,
+`generate_systemd_unit`, `get_service_name`, `_profile_suffix`),
+`hermes_cli/gateway_launchd.py` (`generate_launchd_plist`), `hermes_cli/gateway_windows.py`
+(`get_task_name`, launcher/task XML builders, `install`, `uninstall`),
+`hermes_cli/gateway_setup_service.py`, `hermes_cli/service_manager.py` (`detect_service_manager`,
+`S6ServiceManager`, `s6_service_up`), `hermes_cli/doctor_platform.py`
+(`_check_s6_supervision`, `_check_windows_gateway_autostart`),
+`hermes_cli/gateway_bundled_env.py`, `hermes_constants.py` (`get_managed_system`).
+
+- `crates/cli/src/gateway_service/mod.rs` provides a declarative [`ServicePlan`] (directory/file
+  writes, removals, commands) for launchd, systemd (user/system), Windows Scheduled Task and s6
+  longrun slots. `plan_install`, `plan_uninstall`, `plan_start` and `apply_plan` execute through an
+  injectable `CommandRunner` (`SystemCommandRunner` by default). `--dry-run` prints the plan
+  without writing files or running commands; `--json` emits plan/outcome JSON. Definitions carry
+  explicit `--state-dir`/`--profile`, `HERMES_HOME`, `HERMES_SUPERVISED_CHILD`, deterministic PATH,
+  restart/exit policy (`SuccessExitStatus=75`, `RestartPreventExitStatus=78`), launchd
+  `KeepAlive SuccessfulExit=false`, and s6 `run`/`finish`/`log/run` scripts (`finish` exits 125 on
+  clean exit 0 and EX_CONFIG 78).
+- `crates/cli/src/gateway_service/cli.rs` wires `hermes gateway install` (`--force`, `--system`,
+  `--dry-run`, `--no-start-now`, `--no-start-on-login`, `--backend`, `--run-as-user`,
+  `--if-missing`, `--json`), `uninstall` (`--system`, `--dry-run`, `--backend`, `--json`) and
+  `setup` (`--install`, `--decline`, `--start`, `--dry-run`, status/overlay display). Setup consent
+  is recorded in `gateway.service_install_choice` only after a successful non-dry-run install, and
+  `install --if-missing` honours a recorded `decline`/`install` choice. Uninstall refuses from
+  inside a supervised gateway process.
+- `crates/cli/src/gateway_service/paths.rs` resolves cross-platform service identities/paths from
+  an injected `ServiceContext` (profile suffix, XDG/systemd unit dirs, LaunchAgents, Windows task
+  script/Startup folder, s6 scandirs) and refuses to overwrite or remove a definition whose pinned
+  `HERMES_HOME` belongs to another install. `HERMES_HOME` extraction covers systemd/launchd/Windows/
+  s6 definitions.
+- `crates/config/src/managed.rs` ports package-manager managed-install detection (`HERMES_MANAGED`
+  env or `.managed` marker, opt-out values) and builds the **managed-install service overlay**
+  (`HERMES_MANAGED`, `HERMES_MANAGED_DIR` when present, and bundled-resource pointers
+  `HERMES_BUNDLED_PLUGINS`/`SKILLS`/`LOCALES`, `HERMES_OPTIONAL_SKILLS`, `HERMES_TUI_DIR`).
+  Managed installs refuse service install/uninstall/setup; generated definitions bake the overlay
+  into systemd/launchd/Windows/s6 env blocks.
+- `crates/cli/src/gateway_service/supervision.rs` + `doctor_cmd.rs` add service-manager detection
+  and supervision checks: under s6, static `main-hermes`/`dashboard` services are probed from the
+  root scandir with `s6-svstat -o up`, while per-profile `gateway-*` slots are listed from the
+  dynamic scandir (warn + issue when slots exist but none are up; informational when no slot is
+  registered). On Windows, `schtasks /Query ... /V /FO LIST` plus Startup-folder entries are
+  checked; redundant Startup items alongside a registered Scheduled Task warn and `doctor --fix`
+  removes the redundant Startup launchers. Other hosts print no extra section.
+- Gateway log wiring: `crates/gateway/src/{serve.rs,api_server/mod.rs}` append lifecycle records to
+  `<profile>/logs/gateway.log` through the existing redacting rotator
+  (`crates/gateway/src/logging.rs`, 5 MiB × 3 backups): startup/refusal, monitoring runtime state,
+  platform roster, API server bind failure/listening/stopped, serving failure and shutdown; the
+  detached `gateway start` child now appends stdout to `gateway.log` and stderr to
+  `gateway.error.log` (replacing `gateway.stdout.log`).
+- `hermes monitoring status` (`crates/cli/src/monitoring_cmd.rs`) reports OTLP traces/metrics/logs
+  signal targets, env-backed header names (never values), allowlisted resource attributes and a
+  hashed `service.instance.id`, and the built-in exporter availability while keeping the vendor SDK
+  line.
+
+### Backup/restore depth (manifestless ZIPs, ZIP64, external state, quick restore)
+
+- `crates/cli/src/backup_archive.rs` now supports ZIP64 entry counts/offsets and
+  member bounds (`MAX_ARCHIVE_ENTRIES`, `MAX_MEMBER_BYTES`, total expanded cap,
+  decompression bound), preserves Unix mode bits and symlink entries in ZIP
+  central-directory metadata, and decodes members with `ZipMember` metadata.
+  The manifest's `ManifestFile` gained optional `mode`/`symlink` fields.
+- `crates/cli/src/backup_cmd.rs`:
+  - holds a cross-process `.backup.lock` while creating full backups, quick
+    snapshots and pruning snapshots (rejecting a concurrent operation);
+  - archives safe relative symlinks and source modes; retains the existing
+    manifest shape with optional metadata;
+  - extends quick snapshots to the upstream state-file/directory list
+    (`state.db`, project/kanban/response/memory stores, pairing directories),
+    supports per-file size caps/oversized tracking (skipping pruning on
+    incomplete snapshots), manifest summaries and `/backup snapshot` helpers
+    (list/create/restore/prune, numeric ids, traversal refusal).
+- `crates/cli/src/backup_external.rs` (new) collects memory-provider state
+  outside the profile home from the active provider's plugin manifest,
+  `memory.<provider>` `backup_paths`/path-like config values and the
+  `~/.<provider>` convention, archives it under `_external/<home-relative>`, and
+  reports paths outside home as skipped.
+- `crates/cli/src/backup_restore.rs` (new) implements the restore path:
+  - accepts manifestless upstream ZIPs (CRC/size validated; Hermes marker
+    required) as well as manifest archives, and strips a common
+    `.hermes/`/`hermes/` wrapper prefix;
+  - restores `_external/` members under the user home with credential files
+    owner-only, rejects symlink traversal/unsafe targets, preserves modes and
+    recreates safe relative symlinks, follows an existing target symlink instead
+    of replacing it, and keeps the existing atomic publish/rollback journal;
+  - reserves affected root/profile homes with `gateway.lock` maintenance records
+    and refuses restore when a live gateway pid/lock owns the profile;
+  - merges live single-use OAuth grants into restored `auth.json` using
+    `crates/config/src/oauth_grants.rs` (new, shared with profile cloning) while
+    validating auth-store shape/legacy `systems` migration and hard-link
+    refusal;
+  - restores profile alias wrappers after a successful restore;
+  - implements `restore_quick_snapshot` (validated id/manifest, per-file modes,
+    `.db` integrity checks, atomic writes, auth merge/refusal tracked as an
+    incomplete restore while other files still publish).
+- `crates/cli/src/slash.rs` / `interactive.rs` expose `/backup snapshot ...`
+  (including numbered restore and prune); `/backup export`/`import` still print
+  usage.
+
+### Uninstall cleanup depth
+
+- `crates/cli/src/gateway_service.rs` (new) provides a runner-injectable
+  (`HERMES_FAKE_SERVICE_RUNNER` log seam for tests) gateway service lifecycle
+  hook: stops standalone pid-file gateways, sweeps launchd gateway plists
+  (`ai.hermes.gateway*` and legacy `io.nousresearch.hermes-agent.gateway*`)
+  and matching systemd user units, and restarts matching services after update.
+- `crates/cli/src/uninstall_cleanup.rs` (new) adds shell-rc PATH cleanup
+  (atomic mode-preserving rewrite), wrapper-script removal with marker guards,
+  Hermes-managed node/npm/npx symlinks, profile alias wrappers for removed
+  profiles, XDG cache always / XDG data on full, macOS Library Hermes entries,
+  and dry-run/plan reporting. `--data` remains scoped to home data and skips
+  global cleanup.
+
+### Update/repair hooks
+
+- `crates/cli/src/update_cmd.rs` runs pre-update quick snapshots (label
+  `pre-update`, keep 1, 1 GiB per-file cap) for the active home and sibling
+  profiles before apply/repair unless `--no-backup` is given, runs the
+  non-interactive `config migrate` path
+  (`config_cmd::migrate_for_update`) for the active home and named profiles, and
+  invokes the gateway service restart hook after publishing the artifact.
+  Hook failures warn but never fail the update.
+
 ### Supporting change
 
 - `crates/cli/src/completion.rs` builds clap's command tree on an 8 MiB
@@ -156,39 +281,92 @@ CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/target \
 - `crates/cli/tests/security_cli.rs`: loopback OSV batch/detail responses,
   pinned plugin/MCP discovery, severity threshold exits, skip flags, bare
   subcommand default, and network failure exit code.
+- `crates/cli/tests/gateway_service_cli.rs`: cross-platform dry-run plan JSON for
+  systemd/launchd/Windows/s6 against a pinned fake home, human install/uninstall plans,
+  Windows task/launcher paths, s6 dynamic scandir registration, managed-install refusal,
+  setup status overlay + recorded decline + `--if-missing` skip, dry-run setup not recording
+  consent, and supervised-uninstall refusal.
+- `crates/cli/src/gateway_service/{mod,paths,definitions,supervision}.rs` unit tests with a
+  fake `CommandRunner` and temporary trees: plan/apply for all backends (including s6
+  `start_now=false` down marker and uninstall cleanup), foreign `HERMES_HOME` refusal, required
+  command failure abort vs best-effort failure, `service_running` manager queries, managed env
+  overlay rendering, s6 static/dynamic supervision separation and warnings, Windows redundant
+  autostart check/fix, service-manager detection, and foreign-definition path parsing.
+- `crates/config/src/managed.rs`: managed env/marker parsing/opt-outs and service overlay env
+  pairs.
+- `crates/cli/tests/gateway_logging_cli.rs`: gateway start/stop writes lifecycle + API server
+  lines to `gateway.log` (with `gateway.error.log` sidecar) and rotates an over-limit log to
+  `.1` on the first append.
+- `crates/cli/tests/monitoring_cli.rs` / `monitoring_cmd.rs`: signal endpoint targets, header env
+  names only, sanitized resource attributes/instance id, and built-in exporter availability.
+- Depth additions:
+  - `crates/cli/tests/backup_cli.rs`: manifestless `.hermes/`/`hermes/` prefix
+    restore + profile wrappers, `_external/` restore and full backup/restore
+    round-trip with outside-home skip, symlink/mode round-trip, backup lock and
+    restore reservation contention, and manifestless auth OAuth grant merge.
+  - `crates/cli/tests/slash_commands.rs`: `/backup snapshot` list/restore/
+    traversal refusal/create/prune.
+  - `crates/cli/tests/uninstall_cli.rs`: service plist sweep with fake runner
+    log, shell rc/wrapper/XDG/macOS Library cleanup, dry-run preservation,
+    keep-data XDG data preservation, `--data` global-cleanup exclusion and
+    profile alias wrapper removal.
+  - `crates/cli/tests/update_cli.rs`: apply/repair pre-update quick snapshot,
+    config version migration and service restart hook.
+  - Unit tests in `backup_archive.rs` (ZIP64 counts, mode/symlink metadata,
+    member bounds), `backup_cmd.rs` (lock, oversized snapshot pruning),
+    `backup_restore.rs` (quick restore OAuth merge/auth refusal), `gateway_service.rs`,
+    `uninstall_cleanup.rs`, and `crates/config/src/oauth_grants.rs`.
 
 Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
 --all-targets -- -D warnings`, and `cargo test --workspace`.
 
 ## Known gaps / not ported yet
 
-- **Backup/restore**: manifestless upstream ZIPs and ZIPs wrapped in a common
-  `.hermes/`/`hermes/` directory prefix are rejected; no memory-provider
-  `_external/` home paths; no `/backup snapshot` slash-command restore for
-  quick snapshots; archives are built in memory and limited to non-ZIP64
-  (<65535 entries, <4 GiB per member); no cross-process `.backup.lock`; empty
-  directories and symlinks are not archived; file mode bits from the source are
-  not stored in the manifest; restore uses atomic file replacement rather than
-  SQLite page-copy with foreign-holder scans, does not coordinate gateway/
-  runtime ownership, does not merge live single-use OAuth grants into
-  `auth.json`, does not restore profile wrappers/aliases or revive gateway
-  services, and does not implement `--keep-host` or deleted-holder checks.
-- **Uninstall**: no code checkout, wrapper script, PATH/shell-rc, Windows
-  registry/launcher, node symlink, macOS launchd/cache, XDG cache, desktop GUI
-  userData, gateway/systemd service or legacy runtime cleanup; `--gui` reports
-  no GUI because those artifacts are not ported; sealed-steward detection and
-  the Python `--mode` entrypoint are not ported; the typed confirmation menu is
-  simplified; default root `--full --yes` preserves `profiles/` unless
-  `--remove-profiles` is explicit (upstream interactive prompts separately).
-- **Update/repair**: not a git source checkout/fleet updater; no pre-update
-  quick snapshot/full ZIP hook, config migration prompts, stash/branch logic,
-  service restarts or multi-profile fleet verification; metadata schema is this
-  port's injectable contract (version/channel/artifacts with sha256/size), not
-  upstream's release-channel/git protocol; SHA-256 only (no signature
-  verification); default install directory is the current executable's parent;
-  `_install_repair.py` Windows launcher/PATH repair and `_update_takeover.py`
-  historical updater handoff are not ported; Windows venv-holder guards are not
-  applicable/ported.
+- **Gateway service management**: `gateway setup` is non-interactive (no platform
+  setup wizard generation, no TTY consent prompt); `--system` does not enforce
+  root/euid or writable `/etc` preflight (the command fails at apply); systemd
+  linger auto-enable, unit refresh/repair on every start, `--force-unit-path`
+  repointing, legacy unit migration, launchd osascript Local Network wrapper and
+  deferred reload helpers, Windows UAC/elevated handoff, startup-fallback install
+  when `schtasks` is denied, and legacy launcher pruning are not ported; s6
+  registration uses a direct plan/apply instead of root-owned staging/skeleton
+  seeding and does not dispatch existing `gateway start|stop|restart` through s6
+  (pid-file lifecycle behavior is preserved). `gateway status` still reports the
+  manual pid-file gateway; installed-service status is shown by `gateway setup`.
+- **Backup/restore**: memory-provider `_external/` paths are discovered from
+  declarative plugin manifests, `memory.<provider>` config values and the
+  `~/.<provider>` convention rather than executing Python `backup_paths()`;
+  plugin-declared single-use OAuth refresh providers beyond the four built-ins
+  are not merged; quick snapshot restore still does not roll back already
+  restored files when a later file is refused; archives are still built/decoded
+  in memory (bounded to 250k members, 8 GiB/member, 16 GiB expanded); restore
+  uses atomic file replacement rather than SQLite page-copy with foreign-holder
+  scans (`.db` members are integrity-checked before publish), does not implement
+  `--keep-host`/deleted-holder checks, does not collect full host-watch/socket
+  runtime state, and does not auto-revive/install a gateway service after import
+  (restore only recreates profile alias wrappers).
+- **Uninstall**: still no code checkout removal, legacy runtime trees
+  (`node/`, `bin/uv`), Windows registry/User PATH/env/launcher handling,
+  desktop GUI userData/app-bundle cleanup (so `--gui`/`--gui-summary` report no
+  GUI), macOS dashboard/serve launchd jobs, system-scope systemd units, or
+  sealed-steward detection/python `--mode` entrypoint; service cleanup uses the
+  injectable runner and only sweeps Hermes-named launchd plists/user systemd
+  units plus pid-file gateway termination; shell rc cleanup only removes
+  Hermes-tagged PATH lines (does not parse arbitrary shell syntax); default
+  root `--full --yes` preserves `profiles/` unless `--remove-profiles` is
+  explicit.
+- **Update/repair**: not a git source checkout/fleet updater; pre-update hook is
+  quick snapshots only (no full pre-update ZIP mode), sibling snapshots are
+  best-effort; config migration hook runs the non-interactive migration without
+  interactive required-key/new-option prompts or receipts/owed-step tracking;
+  service restart hook only targets discovered launchd/systemd-user artifacts
+  (a manual pid-file gateway only gets a restart recommendation); no
+  state-db post-update auto-restore, git stash/branch/fleet verification,
+  Windows launcher/PATH repair or historical updater takeover; metadata schema
+  is this port's injectable contract (version/channel/artifacts with
+  sha256/size), not upstream's release-channel/git protocol; SHA-256 only (no
+  signature verification); default install directory is the current
+  executable's parent.
 - **Verify**: no `detect_project_facts` command merge; no verification-evidence
   ledger; readiness poll is a minimal IPv4 HTTP probe; no streaming phase output;
   start teardown relies on Unix process-group kill (direct child fallback on
@@ -202,6 +380,7 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
   / external secret managers (keychain/crypto dependencies), `hermes_cli/
   migrate.py` agent-import flows (only `migrate xai` exists, unchanged),
   `doctor` / `status` / `config` / `profile` commands (already ported in prior
-  slices and preserved), and `hermes_cli/security.py`/`secrets.py` are not
+  slices and preserved, except the new s6/Windows supervision checks), and
+  `hermes_cli/security.py`/`secrets.py` are not
   present as top-level files at the pinned revision (only subcommand parsers
   and the modules noted above).

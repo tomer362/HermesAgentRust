@@ -962,3 +962,54 @@ fn undo_across_a_compaction_boundary_is_refused_with_its_text() {
         .unwrap();
     assert_eq!(covered, 8);
 }
+
+#[test]
+fn backup_slash_snapshots_list_restore_prune_and_reject_traversal() {
+    let fixture = Fixture::new("model:\n  default: live\n");
+    let snapshot_id = "20260101-000000-test";
+    let snapshot = fixture.root.join("state/state-snapshots").join(snapshot_id);
+    std::fs::create_dir_all(&snapshot).unwrap();
+    let snapshot_config = "model:\n  default: snap\n";
+    std::fs::write(snapshot.join("config.yaml"), snapshot_config).unwrap();
+    std::fs::write(
+        snapshot.join("manifest.json"),
+        json!({
+            "id": snapshot_id,
+            "file_count": 1,
+            "total_size": snapshot_config.len(),
+            "files": {"config.yaml": snapshot_config.len()},
+            "label": "test"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let replies = fixture.replies(&[text("unused")]);
+    let output = fixture.run(
+        &replies,
+        false,
+        "/backup snapshot list\n/backup snapshot restore ../outside\n/backup snapshot restore 1\n/backup snapshot create after-restore\n/backup snapshot prune 1\n/quit\n",
+    );
+    let out = stdout(&output);
+    assert!(out.contains("State snapshots ("), "{out}");
+    assert!(out.contains(snapshot_id), "{out}");
+    assert!(out.contains("Snapshot not found: ../outside"), "{out}");
+    assert!(
+        out.contains(&format!("Restored state from: {snapshot_id}")),
+        "{out}"
+    );
+    assert!(out.contains("Restart recommended"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("state/config.yaml")).unwrap(),
+        snapshot_config
+    );
+    assert!(out.contains("Snapshot created:"), "{out}");
+    assert!(
+        out.contains("Pruned 1 old snapshot(s) (keeping 1)."),
+        "{out}"
+    );
+    let remaining: Vec<_> = std::fs::read_dir(fixture.root.join("state/state-snapshots"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .collect();
+    assert_eq!(remaining.len(), 1);
+}

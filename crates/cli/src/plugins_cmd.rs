@@ -73,7 +73,14 @@ fn manifest_info(dir: &Path, prefix: &str) -> Option<(String, String, String, St
     Some((name, version, description, key, manifest))
 }
 
-fn scan_level(base: &Path, skip: &[&str], prefix: &str, depth: usize, seen: &mut Vec<PluginEntry>) {
+fn scan_level_source(
+    base: &Path,
+    skip: &[&str],
+    prefix: &str,
+    depth: usize,
+    source_override: Option<&str>,
+    seen: &mut Vec<PluginEntry>,
+) {
     let Ok(entries) = fs::read_dir(base) else {
         return;
     };
@@ -95,20 +102,22 @@ fn scan_level(base: &Path, skip: &[&str], prefix: &str, depth: usize, seen: &mut
         }
         let Some((name, version, description, key, manifest)) = manifest_info(&dir, prefix) else {
             if depth == 0 {
-                scan_level(&dir, &[], dir_name, 1, seen);
+                scan_level_source(&dir, &[], dir_name, 1, source_override, seen);
             }
             continue;
         };
-        let source = if dir.join(".git").exists() {
-            "git"
+        let source = if let Some(override_source) = source_override {
+            override_source.to_owned()
+        } else if dir.join(".git").exists() {
+            "git".to_owned()
         } else {
-            "user"
+            "user".to_owned()
         };
         seen.push(PluginEntry {
             name,
             version,
             description,
-            source: source.to_owned(),
+            source,
             dir: dir.clone(),
             key,
             manifest,
@@ -116,10 +125,38 @@ fn scan_level(base: &Path, skip: &[&str], prefix: &str, depth: usize, seen: &mut
     }
 }
 
+fn scan_level(base: &Path, skip: &[&str], prefix: &str, depth: usize, seen: &mut Vec<PluginEntry>) {
+    scan_level_source(base, skip, prefix, depth, None, seen);
+}
+
 fn discover(root: &Path) -> Vec<PluginEntry> {
     let mut seen = Vec::new();
     scan_level(&root.join("plugins"), &SKIP_AT_ROOT, "", 0, &mut seen);
     let options = hermes_tools::plugins::PluginDiscoveryOptions::from_env();
+    if (options.include_project || options.project_dir.is_some())
+        && let Some(project_dir) = options.project_dir.as_ref()
+        && project_dir != &root.join("plugins")
+    {
+        let mut project = Vec::new();
+        scan_level_source(project_dir, &[], "", 0, Some("project"), &mut project);
+        if !project.is_empty() {
+            // Later sources win on key collision: project > user.
+            let project_keys: BTreeSet<String> = project
+                .iter()
+                .flat_map(|entry| {
+                    let mut names = vec![entry.key.clone(), entry.name.clone()];
+                    if let Some(leaf) = entry.key.rsplit('/').next() {
+                        names.push(leaf.to_owned());
+                    }
+                    names
+                })
+                .collect();
+            seen.retain(|entry| {
+                !project_keys.contains(&entry.key) && !project_keys.contains(&entry.name)
+            });
+            seen.extend(project);
+        }
+    }
     let (entrypoints, _) =
         hermes_tools::plugins::discover_entrypoint_manifests(&options.entry_point_paths);
     for manifest in entrypoints {
@@ -628,48 +665,52 @@ fn write_config(root: &Path, text: &str) -> Result<()> {
 }
 
 pub(crate) fn auto_update(root: &Path, state: Option<&str>) -> Result<()> {
-    let config = read_config_value(root)?;
-    let check_hours = doc::get_path(&config, "plugins.auto_update_check_hours")
-        .ok()
-        .flatten()
-        .and_then(Value::as_f64)
-        .unwrap_or(24.0)
-        .max(0.0);
-    let auto_apply = match state {
-        Some(state) => {
-            let enabled = state == "on";
-            let text = read_config(root)?;
-            let mut text = if text.trim().is_empty() {
-                "{}\n".to_owned()
-            } else {
-                text
-            };
-            if text.trim() == "{}" {
-                text = String::new();
-            }
-            text = doc::set_text(&text, "plugins.auto_apply", &Value::Bool(enabled), false)
-                .context("write plugins.auto_apply")?;
-            write_config(root, &text)?;
-            if enabled {
-                let marker = root.join("plugin-update-checks").join("last-run");
-                if marker.is_file() {
-                    fs::remove_file(&marker).context("clear the plugin update marker")?;
-                }
-            }
-            enabled
-        }
-        None => doc::get_path(&config, "plugins.auto_apply")
-            .ok()
-            .flatten()
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+    let state = match state {
+        Some(state) => crate::plugin_cadence::set_auto_update(root, state == "on")?,
+        None => crate::plugin_cadence::auto_update_state(root),
     };
     println!(
         "Plugin auto-update: {} (gateway check every {}h; updates load in new sessions)",
-        if auto_apply { "on" } else { "off" },
-        format_hours(check_hours)
+        if state.auto_apply { "on" } else { "off" },
+        format_hours(state.check_hours)
     );
     Ok(())
+}
+
+/// Plain-text lines for the interactive `/plugins` quick glance.
+pub(crate) fn slash_lines(root: &Path) -> Vec<String> {
+    let entries = discover(root);
+    if entries.is_empty() {
+        return vec![
+            "No plugins installed.".to_owned(),
+            "  Install one: hermes plugins install <owner/repo>".to_owned(),
+        ];
+    }
+    let config = read_config_value(root).unwrap_or_else(|_| Value::Object(Default::default()));
+    let enabled = enabled_set(&config);
+    let disabled = disabled_set(&config);
+    let mut sorted = entries;
+    sorted.sort_by(|left, right| left.key.cmp(&right.key));
+    let mut lines = vec![format!("User plugins ({}):", sorted.len())];
+    for entry in &sorted {
+        let state = status(entry, &enabled, &disabled);
+        let glyph = match state {
+            "enabled" => "\u{2713}",
+            "disabled" => "\u{2717}",
+            _ => "\u{25cb}",
+        };
+        let version = if entry.version.is_empty() {
+            String::new()
+        } else {
+            format!(" v{}", entry.version)
+        };
+        lines.push(format!(
+            "  {glyph} {} ({state}){version} \u{2014} {}",
+            entry.name, entry.source
+        ));
+    }
+    lines.push("  Full list: hermes plugins list".to_owned());
+    lines
 }
 
 const CAPABILITIES: [(&str, &[&str]); 10] = [
