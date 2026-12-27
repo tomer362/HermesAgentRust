@@ -389,9 +389,7 @@ fn resolve_profile_root(base: &Path, profile: Option<&str>) -> PathBuf {
     }
     let state_root = base
         .parent()
-        .filter(|parent| {
-            parent.file_name().and_then(|value| value.to_str()) == Some("profiles")
-        })
+        .filter(|parent| parent.file_name().and_then(|value| value.to_str()) == Some("profiles"))
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| base.to_path_buf());
@@ -1248,7 +1246,12 @@ impl Inner {
             .send(event)
             .await
             .map_err(|_| anyhow::anyhow!("webhook inbound channel closed"))?;
-        self.record_receipt(profile_for_receipt.as_deref(), route_name, delivery_id, "admitted");
+        self.record_receipt(
+            profile_for_receipt.as_deref(),
+            route_name,
+            delivery_id,
+            "admitted",
+        );
         Ok(())
     }
 
@@ -1342,9 +1345,7 @@ fn write_private_value(root: &Path, filename: &str, value: &Value) -> std::io::R
             .as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    temporary
-        .persist(&path)
-        .map_err(|error| error.error)?;
+    temporary.persist(&path).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -1386,9 +1387,7 @@ fn remove_mcp_route(root: &Path, route_name: &str) {
     if state_path.exists() {
         let mut state = read_private_object(&state_path);
         state.remove(route_name);
-        if let Err(error) =
-            write_private_value(root, MCP_STATE_FILENAME, &Value::Object(state))
-        {
+        if let Err(error) = write_private_value(root, MCP_STATE_FILENAME, &Value::Object(state)) {
             eprintln!("[webhook] MCP event state removal failed: {error}");
         }
     }
@@ -1719,12 +1718,7 @@ async fn handle_webhook(
             route_config.clone(),
             now,
         ) {
-            inner.record_receipt(
-                profile.as_deref(),
-                &route_name,
-                &delivery_id,
-                "coalesced",
-            );
+            inner.record_receipt(profile.as_deref(), &route_name, &delivery_id, "coalesced");
             return json_response(
                 StatusCode::ACCEPTED,
                 json!({"status": "coalesced", "route": route_name, "event": event_type, "delivery_id": delivery_id}),
@@ -1793,10 +1787,7 @@ impl WebhookPlatform {
             }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         });
         let coalescer = match inner.profile_root().map(Path::to_path_buf) {
-            Some(root) => Coalescer::with_store(
-                dispatch,
-                Arc::new(LedgerCoalesceStore { root }),
-            ),
+            Some(root) => Coalescer::with_store(dispatch, Arc::new(LedgerCoalesceStore { root })),
             None => Coalescer::new(dispatch),
         };
         let _ = inner.coalescer.set(coalescer);

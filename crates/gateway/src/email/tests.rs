@@ -979,15 +979,19 @@ fn rfc2231_encoded_words_charsets_and_nested_multipart() {
     use encoding_rs::GBK;
     let (_, params) = parse_parameters("attachment; filename*=utf-8''%E4%BD%A0%E5%A5%BD.txt");
     assert_eq!(params.get("filename").map(String::as_str), Some("你好.txt"));
-    let (_, continued) = parse_parameters(
-        "attachment; filename*0*=utf-8''%E4%BD%A0; filename*1*=%E5%A5%BD.txt",
+    let (_, continued) =
+        parse_parameters("attachment; filename*0*=utf-8''%E4%BD%A0; filename*1*=%E5%A5%BD.txt");
+    assert_eq!(
+        continued.get("filename").map(String::as_str),
+        Some("你好.txt")
     );
-    assert_eq!(continued.get("filename").map(String::as_str), Some("你好.txt"));
-    let (_, plain_cont) = parse_parameters("attachment; filename*0=\"part-\"; filename*1=\"two.txt\"");
-    assert_eq!(plain_cont.get("filename").map(String::as_str), Some("part-two.txt"));
-    let (_, words) = parse_parameters(
-        "attachment; filename=\"=?utf-8?B?5L2g5aW9LnR4dA==?=\"",
+    let (_, plain_cont) =
+        parse_parameters("attachment; filename*0=\"part-\"; filename*1=\"two.txt\"");
+    assert_eq!(
+        plain_cont.get("filename").map(String::as_str),
+        Some("part-two.txt")
     );
+    let (_, words) = parse_parameters("attachment; filename=\"=?utf-8?B?5L2g5aW9LnR4dA==?=\"");
     assert_eq!(
         decode_header_value(words.get("filename").map(String::as_str).unwrap()),
         "你好.txt"
@@ -1046,7 +1050,10 @@ JVBERi0xLjQ=\r\n\
         None,
         &[("文件.pdf".to_owned(), b"%PDF".to_vec())],
     );
-    assert!(message.contains("filename*=utf-8''%E6%96%87%E4%BB%B6.pdf"), "{message}");
+    assert!(
+        message.contains("filename*=utf-8''%E6%96%87%E4%BB%B6.pdf"),
+        "{message}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

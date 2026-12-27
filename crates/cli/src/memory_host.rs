@@ -96,7 +96,8 @@ pub fn attach_with_registry(
             platform,
         )));
     }
-    if let Some(outbound) = hermes_gateway::webhook::OutboundWebhookHooks::for_profile(profile, None)
+    if let Some(outbound) =
+        hermes_gateway::webhook::OutboundWebhookHooks::for_profile(profile, None)
     {
         layers.push(Arc::new(outbound) as Arc<dyn TurnHooks>);
     }

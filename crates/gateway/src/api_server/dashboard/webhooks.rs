@@ -31,7 +31,9 @@ pub(in crate::api_server::dashboard) struct GatewayRestartOutcome {
 /// Injectable gateway restart launcher used by `POST /api/webhooks/enable`. The save stays
 /// authoritative: a failure is reported as `needs_restart` with `restart_error` instead of
 /// failing the enable request.
-pub(in crate::api_server::dashboard) trait GatewayRestartLauncher: Send + Sync {
+pub(in crate::api_server::dashboard) trait GatewayRestartLauncher:
+    Send + Sync
+{
     fn restart(&self, profile: Option<&str>) -> GatewayRestartOutcome;
 }
 
@@ -73,10 +75,10 @@ impl GatewayRestartLauncher for ProcessGatewayRestart {
             }
         };
         let mut command = std::process::Command::new(executable);
-        if let Some(profile) = profile.map(str::trim).filter(|name| !name.is_empty()) {
-            if profile != "default" {
-                command.arg("--profile").arg(profile);
-            }
+        if let Some(profile) = profile.map(str::trim).filter(|name| !name.is_empty())
+            && profile != "default"
+        {
+            command.arg("--profile").arg(profile);
         }
         command
             .arg("gateway")

@@ -237,13 +237,7 @@ impl Coalescer {
             if let Some(store) = &self.inner.store {
                 store.save(&group_key, &event, settle_at, now);
             }
-            pending.insert(
-                group_key.clone(),
-                PendingEvent {
-                    event,
-                    generation,
-                },
-            );
+            pending.insert(group_key.clone(), PendingEvent { event, generation });
             delay
         };
         self.schedule_timer(group_key, generation, delay);
@@ -343,18 +337,15 @@ mod tests {
 
     impl CoalesceStore for MemoryStore {
         fn save(&self, group_key: &str, event: &SettledEvent, settle_at: f64, updated_at: f64) {
-            self.inner
-                .lock()
-                .unwrap()
-                .insert(
-                    group_key.to_owned(),
-                    StoredPending {
-                        group_key: group_key.to_owned(),
-                        event: event.clone(),
-                        settle_at,
-                        updated_at,
-                    },
-                );
+            self.inner.lock().unwrap().insert(
+                group_key.to_owned(),
+                StoredPending {
+                    group_key: group_key.to_owned(),
+                    event: event.clone(),
+                    settle_at,
+                    updated_at,
+                },
+            );
         }
         fn remove(&self, group_key: &str) {
             self.inner.lock().unwrap().remove(group_key);
@@ -375,7 +366,10 @@ mod tests {
                 settled.lock().unwrap().push(event);
             })
         });
-        let first = Coalescer::with_store(Arc::clone(&dispatch), store.clone() as Arc<dyn CoalesceStore>);
+        let first = Coalescer::with_store(
+            Arc::clone(&dispatch),
+            store.clone() as Arc<dyn CoalesceStore>,
+        );
         assert!(first.enqueue(
             "deploy",
             &json!({"key": "service", "window_seconds": 30, "max_wait_seconds": 300}),
@@ -427,7 +421,10 @@ mod tests {
                 settled.lock().unwrap().push(event);
             })
         });
-        let first = Coalescer::with_store(Arc::clone(&dispatch), store.clone() as Arc<dyn CoalesceStore>);
+        let first = Coalescer::with_store(
+            Arc::clone(&dispatch),
+            store.clone() as Arc<dyn CoalesceStore>,
+        );
         assert!(first.enqueue(
             "deploy",
             &json!({"key": "service", "window_seconds": 5, "max_wait_seconds": 30}),

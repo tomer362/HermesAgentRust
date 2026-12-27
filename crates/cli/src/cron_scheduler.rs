@@ -55,7 +55,7 @@ use crate::cron_script;
 use crate::{ChatModel, Tools, Toolset, cron_list, profiles};
 
 pub const DEFAULT_CLAIM_TTL_SECONDS: i64 = 1800;
-pub const DEFAULT_SCRIPT_TIMEOUT_SECONDS: u64 = 120;
+pub const DEFAULT_SCRIPT_TIMEOUT_SECONDS: u64 = 3600;
 pub const DEFAULT_MAX_JOBS_PER_TICK: usize = 30;
 
 type SenderFn = Arc<dyn Fn(&DeliveryTarget, &str) -> DeliveryResult + Send + Sync>;
@@ -333,6 +333,25 @@ impl Ctx {
     /// port's existing raw-delivery behavior (the port historically delivered unwrapped output).
     fn should_wrap_response(&self, job: &Map<String, Value>) -> bool {
         should_wrap_response_value(job, &self.config_doc)
+    }
+    /// `cron.output_retention` (default 50; non-positive disables pruning), matching upstream
+    /// `_cron_output_keep`.
+    fn output_retention(&self) -> i64 {
+        match self
+            .config_doc
+            .get("cron")
+            .and_then(|cron| cron.get("output_retention"))
+        {
+            Some(Value::Number(number)) => number
+                .as_i64()
+                .or_else(|| number.as_f64().map(|value| value as i64))
+                .unwrap_or(cron_output::DEFAULT_OUTPUT_RETENTION as i64),
+            Some(Value::String(text)) => text
+                .trim()
+                .parse::<i64>()
+                .unwrap_or(cron_output::DEFAULT_OUTPUT_RETENTION as i64),
+            _ => cron_output::DEFAULT_OUTPUT_RETENTION as i64,
+        }
     }
     fn reserve_run_slot(&self) -> bool {
         let Some(budget) = &self.run_budget else {
@@ -1729,10 +1748,12 @@ fn recover_abandoned_deliveries(ctx: &Ctx) -> Vec<String> {
                 false,
                 Some(error),
             );
-            lines.push(format!(
+            let line = format!(
                 "delivery {}: fenced unknown ({}); outcome written back",
                 row.execution_id, error
-            ));
+            );
+            ctx.log("WARNING", "cron.delivery_queue", &line);
+            lines.push(line);
         }
     }
     lines
@@ -2436,7 +2457,9 @@ fn recover_stale_executions(ctx: &Ctx) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-async fn build_scheduler_ctx(config: &SchedulerConfig, now: DateTime<Utc>) -> Result<Ctx> {
+/// Shared scheduler context opening: config/model settings, claims/execution ledger, delivery
+/// router/ledger/queue and resolved delivery environment. `run_budget` is installed by `tick`.
+async fn open_ctx(config: &SchedulerConfig, now: DateTime<Utc>) -> Result<Ctx> {
     let config_source = profiles::read_config(&config.root).unwrap_or_default();
     let config_doc = hermes_config::document::parse_document(&config_source).unwrap_or(Value::Null);
     let model_config = ModelConfig::parse_for_profile(&config.root, &config_source)
@@ -2469,7 +2492,7 @@ async fn build_scheduler_ctx(config: &SchedulerConfig, now: DateTime<Utc>) -> Re
         ledger,
         queue,
         delivery_env,
-        run_budget: Some(Arc::new(AtomicUsize::new(0))),
+        run_budget: None,
         run_limit: config.max_jobs_per_tick.max(1),
     })
 }
@@ -2506,15 +2529,13 @@ pub async fn execute_job_for_event(
     else {
         return Ok(CronTriggerOutcome::NotFound);
     };
-    if let Err(error) = hermes_tools::cronjob_manage::api_cron_trigger(
-        &config.root,
-        &job_id,
-        extra_prompt,
-    ) {
+    if let Err(error) =
+        hermes_tools::cronjob_manage::api_cron_trigger(&config.root, &job_id, extra_prompt)
+    {
         return Ok(CronTriggerOutcome::Failed { error });
     }
     let now = Utc::now();
-    let ctx = match build_scheduler_ctx(config, now).await {
+    let mut ctx = match open_ctx(config, now).await {
         Ok(ctx) => ctx,
         Err(error) => {
             return Ok(CronTriggerOutcome::Failed {
@@ -2522,6 +2543,7 @@ pub async fn execute_job_for_event(
             });
         }
     };
+    ctx.run_budget = Some(Arc::new(AtomicUsize::new(0)));
     let cancel = CancellationToken::new();
     match job(&ctx, &job_id, &cancel).await {
         Ok((_lines, true, _missed)) => Ok(CronTriggerOutcome::Executed),
@@ -2582,11 +2604,11 @@ pub async fn tick(
     if ids.is_empty() && !has_runtime_state {
         return Ok(report);
     }
-    let max_parallel = resolve_max_parallel_workers(config, &{
-        let source = profiles::read_config(&config.root).unwrap_or_default();
-        hermes_config::document::parse_document(&source).unwrap_or(Value::Null)
-    });
-    let ctx = build_scheduler_ctx(config, now).await?;
+    let config_source = profiles::read_config(&config.root).unwrap_or_default();
+    let config_doc = hermes_config::document::parse_document(&config_source).unwrap_or(Value::Null);
+    let max_parallel = resolve_max_parallel_workers(config, &config_doc);
+    let mut ctx = open_ctx(config, now).await?;
+    ctx.run_budget = Some(Arc::new(AtomicUsize::new(0)));
 
     report.lines.append(&mut recover_stale_executions(&ctx)?);
     report.lines.extend(drain_delivery_queue(&ctx, 20).await);
@@ -2618,15 +2640,19 @@ pub async fn tick(
     };
     for entry in retries {
         let delivered = entry.result.success;
-        report.lines.push(format!(
-            "delivery retry {}: {}",
-            entry.obligation_id,
-            if delivered {
-                "delivered".to_owned()
-            } else {
-                entry.result.error.unwrap_or_else(|| "failed".to_owned())
-            }
-        ));
+        let outcome = if delivered {
+            "delivered".to_owned()
+        } else {
+            entry.result.error.unwrap_or_else(|| "failed".to_owned())
+        };
+        ctx.log(
+            if delivered { "INFO" } else { "WARNING" },
+            "cron.scheduler",
+            &format!("delivery retry {}: {outcome}", entry.obligation_id),
+        );
+        report
+            .lines
+            .push(format!("delivery retry {}: {outcome}", entry.obligation_id));
         if delivered {
             writeback_ledger_retry_success(&ctx, &entry.obligation_id);
         }
@@ -2692,6 +2718,24 @@ pub async fn tick(
     Ok(report)
 }
 
+/// Queue-only handoff drain for the gateway housekeeping watch (and any caller that wants to
+/// drain durable deliveries between scheduled ticks). Does not evaluate due jobs or touch ticker
+/// markers. Returns immediately without opening/creating the queue when `cron/deliveries.db` does
+/// not exist (upstream `drain_delivery_queue` existence gate), so profiles that never use the
+/// restart-safe queue pay no store cost.
+pub async fn drain_delivery_handoff(
+    config: &SchedulerConfig,
+    now: DateTime<Utc>,
+    shutdown: &CancellationToken,
+) -> Result<Vec<String>> {
+    let _ = shutdown;
+    if !config.root.join("cron").join("deliveries.db").exists() {
+        return Ok(Vec::new());
+    }
+    let ctx = open_ctx(config, now).await?;
+    Ok(drain_delivery_queue(&ctx, 20).await)
+}
+
 /// Upstream `_resolve_max_parallel_workers`: explicit config override > env
 /// `HERMES_CRON_MAX_PARALLEL` > `cron.max_parallel_jobs` > unbounded (capped at
 /// `max_jobs_per_tick` by the caller). Invalid/zero values mean unbounded; malformed env warns.
@@ -2708,17 +2752,30 @@ fn resolve_max_parallel_workers(config: &SchedulerConfig, config_doc: &Value) ->
         match raw.parse::<i64>() {
             Ok(value) if value > 0 => return Some(value as usize),
             Ok(_) => return None,
-            Err(_) => eprintln!(
-                "warning: Invalid HERMES_CRON_MAX_PARALLEL value; defaulting to unbounded"
-            ),
+            Err(_) => {
+                let message = "Invalid HERMES_CRON_MAX_PARALLEL value; defaulting to unbounded";
+                cron_log::log(&config.root, "WARNING", "cron.scheduler", message);
+                eprintln!("warning: {message}");
+            }
         }
     }
     match config_doc
         .get("cron")
         .and_then(|cron| cron.get("max_parallel_jobs"))
-        .and_then(Value::as_i64)
+        .and_then(parallel_workers_value)
     {
         Some(value) if value > 0 => Some(value as usize),
+        _ => None,
+    }
+}
+
+/// Parse `cron.max_parallel_jobs`: YAML numbers and numeric strings (upstream `int(...)`).
+fn parallel_workers_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value as i64)),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
         _ => None,
     }
 }
@@ -3323,7 +3380,7 @@ async fn job(
     };
     if !verdict.cancelled() {
         let document_prompt = prompt_used.unwrap_or_else(|| spec.prompt.clone());
-        if let Some(path) = cron_output::save_run_document(
+        if let Some(path) = cron_output::save_run_document_with_retention(
             &ctx.root,
             &object,
             id,
@@ -3331,6 +3388,7 @@ async fn job(
             &archive_response,
             &ctx.now_iso(),
             archive_status,
+            ctx.output_retention(),
         ) {
             ctx.log(
                 "INFO",
@@ -4035,6 +4093,92 @@ pub fn resolve_gateway_ticker_interval(root: &Path, config_source: &str) -> Dura
     )
 }
 
+/// Resolve `cron.script_timeout_seconds`: explicit CLI flag > profile/process env
+/// `HERMES_CRON_SCRIPT_TIMEOUT` > `cron.script_timeout_seconds` > 3600s (upstream
+/// `scheduler_script._get_script_timeout`). Invalid env values log a warning and fall through.
+pub fn resolve_script_timeout_seconds(
+    root: &Path,
+    config_source: &str,
+    explicit: Option<u64>,
+) -> u64 {
+    if let Some(seconds) = explicit {
+        return seconds.max(1);
+    }
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    if let Some(raw) = profile_env
+        .resolve("HERMES_CRON_SCRIPT_TIMEOUT", |key| std::env::var(key).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        match raw.parse::<f64>().ok().map(|value| value as i64) {
+            Some(value) if value > 0 => return value as u64,
+            _ => cron_log::log(
+                root,
+                "WARNING",
+                "cron.scheduler",
+                &format!("Invalid HERMES_CRON_SCRIPT_TIMEOUT={raw:?}; using config/default"),
+            ),
+        }
+    }
+    let from_config = hermes_config::document::parse_document(config_source)
+        .ok()
+        .and_then(|doc| {
+            doc.get("cron")
+                .and_then(|cron| cron.get("script_timeout_seconds"))
+                .and_then(|value| match value {
+                    Value::Number(number) => number
+                        .as_i64()
+                        .or_else(|| number.as_f64().map(|value| value as i64)),
+                    Value::String(text) => text.trim().parse::<i64>().ok(),
+                    _ => None,
+                })
+        })
+        .filter(|seconds| *seconds > 0);
+    from_config.map_or(DEFAULT_SCRIPT_TIMEOUT_SECONDS, |seconds| seconds as u64)
+}
+
+/// Enumerate profile homes the gateway cron ticker serves: `default` plus every named profile
+/// with an identity marker under `<state_root>/profiles/`, augmented with the selected launch home
+/// (which may live outside the state root). Homes that do not exist on disk are omitted.
+pub fn enumerate_profile_homes(
+    state_root: &Path,
+    launch_name: &str,
+    launch_root: &Path,
+) -> Vec<(String, PathBuf)> {
+    let mut homes: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(profiles) = profiles::Profiles::at(state_root.to_path_buf())
+        && let Ok(listing) = profiles.list(None)
+    {
+        for (name, _) in listing {
+            let home = if name == "default" {
+                state_root.to_path_buf()
+            } else {
+                state_root.join("profiles").join(&name)
+            };
+            if home.is_dir() {
+                homes.push((name, home));
+            }
+        }
+    }
+    let launch_canonical = launch_root
+        .canonicalize()
+        .unwrap_or_else(|_| launch_root.to_path_buf());
+    if launch_root.is_dir()
+        && !homes.iter().any(|(_, home)| {
+            home.canonicalize().unwrap_or_else(|_| home.clone()) == launch_canonical
+        })
+    {
+        homes.push((launch_name.to_owned(), launch_root.to_path_buf()));
+    }
+    homes
+        .into_iter()
+        .map(|(name, home)| {
+            let canonical = home.canonicalize().unwrap_or(home);
+            (name, canonical)
+        })
+        .collect()
+}
+
 /// The gateway-hosted cron ticker pass used by `hermes gateway run`: same scheduler engine and
 /// live platform sender bridge as the explicit daemon, driven by the gateway ticker loop's
 /// lifecycle guards and marker files.
@@ -4073,6 +4217,21 @@ impl hermes_gateway::cron_ticker::CronTick for GatewayTicker {
             tick(&config, now, &shutdown)
                 .await
                 .map(|report| report.lines)
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    fn drain(
+        &self,
+        now: DateTime<Utc>,
+        shutdown: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<Vec<String>, String>> + Send>,
+    > {
+        let config = self.config.clone();
+        Box::pin(async move {
+            drain_delivery_handoff(&config, now, &shutdown)
+                .await
                 .map_err(|error| format!("{error:#}"))
         })
     }
@@ -4293,12 +4452,185 @@ mod tests {
             None
         );
         assert_eq!(
+            resolve_max_parallel_workers(&config, &json!({"cron": {"max_parallel_jobs": "2"}})),
+            Some(2)
+        );
+        assert_eq!(
             resolve_max_parallel_workers(
                 &config.clone().with_max_parallel(Some(3)),
                 &json!({"cron": {"max_parallel_jobs": 2}})
             ),
             Some(3)
         );
+    }
+
+    #[test]
+    fn script_timeout_resolution_prefers_explicit_env_then_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        let configured = "cron:\n  script_timeout_seconds: 42\n";
+        assert_eq!(
+            resolve_script_timeout_seconds(&root, configured, Some(7)),
+            7
+        );
+        assert_eq!(resolve_script_timeout_seconds(&root, configured, None), 42);
+        std::fs::write(root.join(".env"), "HERMES_CRON_SCRIPT_TIMEOUT=99\n").unwrap();
+        assert_eq!(resolve_script_timeout_seconds(&root, configured, None), 99);
+        std::fs::write(root.join(".env"), "HERMES_CRON_SCRIPT_TIMEOUT=bogus\n").unwrap();
+        assert_eq!(resolve_script_timeout_seconds(&root, configured, None), 42);
+        assert_eq!(
+            resolve_script_timeout_seconds(&root, "", None),
+            DEFAULT_SCRIPT_TIMEOUT_SECONDS
+        );
+    }
+
+    #[test]
+    fn enumerate_profile_homes_lists_default_named_and_launch_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let work = state.join("profiles/work");
+        let unmarked = state.join("profiles/unmarked");
+        let custom = dir.path().join("custom-profile");
+        for root in [&state, &work, &unmarked, &custom] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        std::fs::write(state.join("config.yaml"), "\n").unwrap();
+        std::fs::write(work.join("config.yaml"), "\n").unwrap();
+        // `unmarked` has no identity marker so it is not a profile.
+        let homes = enumerate_profile_homes(&state, "custom", &custom);
+        let names: Vec<&str> = homes.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["default", "work", "custom"]);
+        assert_eq!(homes[0].1, state.canonicalize().unwrap());
+        assert_eq!(homes[1].1, work.canonicalize().unwrap());
+        assert_eq!(homes[2].1, custom.canonicalize().unwrap());
+    }
+
+    #[tokio::test]
+    async fn drain_delivery_handoff_drains_queue_without_ticking_due_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+        let next = "2030-01-01T10:00:00+00:00";
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": [{
+                "id": "j", "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": next,
+                "last_status": "delivery_queued",
+                "last_delivery_queued": {"canonical": {"status": "pending"}},
+                "canonical_completions": ["exec-1"]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let now = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // No queue file: the handoff drain is a no-op and must not create one.
+        let config = SchedulerConfig::new(root.clone());
+        assert!(
+            drain_delivery_handoff(&config, now, &CancellationToken::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!root.join("cron/deliveries.db").exists());
+
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        let execution = executions
+            .create(
+                "j",
+                "worker",
+                None,
+                "proc",
+                42,
+                None,
+                "2030-01-01T09:00:00Z",
+            )
+            .unwrap();
+        executions
+            .finish(
+                &execution.id,
+                "proc",
+                42,
+                true,
+                None,
+                false,
+                Some("queued"),
+                "2030-01-01T09:00:01Z",
+            )
+            .unwrap();
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": [{
+                "id": "j", "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": next,
+                "last_status": "delivery_queued",
+                "last_delivery_queued": {"canonical": {"status": "pending"}},
+                "canonical_completions": [execution.id]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let queue = DeliveryQueue::open(root.clone());
+        queue
+            .enqueue(
+                &execution.id,
+                &json!({"id": "j", "name": "J", "deliver": "telegram:42"}),
+                "queued payload",
+                false,
+                "2030-01-01T09:59:00Z",
+            )
+            .unwrap();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_sender = sent.clone();
+        let config = config.with_sender(move |target, body| {
+            sent_sender
+                .lock()
+                .unwrap()
+                .push((target.to_target_string(), body.to_owned()));
+            DeliveryResult {
+                target: target.to_target_string(),
+                success: true,
+                message_id: Some("m1".to_owned()),
+                error: None,
+            }
+        });
+        let lines = drain_delivery_handoff(&config, now, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&execution.id) && line.contains("delivered")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![("telegram:42".to_owned(), "queued payload".to_owned())]
+        );
+        assert_eq!(
+            queue.get_status(&execution.id).unwrap().unwrap().status,
+            DeliveryQueueStatus::Delivered
+        );
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        assert_eq!(stored["jobs"][0]["next_run_at"], next);
+        assert_eq!(stored["jobs"][0]["last_status"], "ok");
+        assert!(stored["jobs"][0]["last_delivery_queued"].is_null());
+        // Queue-only drain did not execute the due job: only the handoff execution exists and
+        // its delivery outcome was written back from the queue drain.
+        let executions = CronExecutions::open(root).unwrap();
+        let rows = executions.list(Some("j"), 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, execution.id);
+        assert_eq!(rows[0].delivery_outcome.as_deref(), Some("delivered"));
     }
 
     #[tokio::test]
@@ -5606,10 +5938,8 @@ mod tests {
             outcome,
             hermes_gateway::webhook::cron::CronTriggerOutcome::Executed
         );
-        let stored: Value = serde_json::from_slice(
-            &std::fs::read(root.join("cron/jobs.json")).unwrap(),
-        )
-        .unwrap();
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
         let job = &stored["jobs"][0];
         assert!(job.get("last_run_at").is_some());
         assert_eq!(job["last_status"], "ok");
@@ -5632,5 +5962,4 @@ mod tests {
             hermes_gateway::webhook::cron::CronTriggerOutcome::NotFound
         );
     }
-
 }

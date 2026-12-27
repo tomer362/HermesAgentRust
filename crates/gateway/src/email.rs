@@ -8,8 +8,8 @@
 //! (for loopback test servers).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
@@ -1071,14 +1071,8 @@ fn parse_parameters(value: &str) -> (String, BTreeMap<String, String>) {
         for (_, (value, encoded)) in sections {
             if encoded {
                 any_encoded = true;
-                if joined.is_empty() {
-                    joined.push_str(&value);
-                } else {
-                    joined.push_str(&value);
-                }
-            } else {
-                joined.push_str(&value);
             }
+            joined.push_str(&value);
         }
         plain.insert(base, decode_rfc2231_value(&joined, any_encoded));
     }
@@ -1109,7 +1103,10 @@ fn parse_content_type(value: &str) -> (String, BTreeMap<String, String>) {
     parse_parameters(value)
 }
 
-fn valid_header_params(headers: &BTreeMap<String, Vec<String>>, name: &str) -> BTreeMap<String, String> {
+fn valid_header_params(
+    headers: &BTreeMap<String, Vec<String>>,
+    name: &str,
+) -> BTreeMap<String, String> {
     let (_, params) = parse_parameters(header_first(headers, name));
     params
 }
@@ -1169,14 +1166,10 @@ fn boundary_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     parts
 }
 
-fn is_attachment_part(
-    headers: &BTreeMap<String, Vec<String>>,
-    mime: &str,
-) -> bool {
+fn is_attachment_part(headers: &BTreeMap<String, Vec<String>>, mime: &str) -> bool {
     let disposition = header_first(headers, "content-disposition").to_ascii_lowercase();
     let is_inline_text = mime == "text/plain" || mime == "text/html";
-    disposition.contains("attachment")
-        || (disposition.contains("inline") && !is_inline_text)
+    disposition.contains("attachment") || (disposition.contains("inline") && !is_inline_text)
 }
 
 fn collect_text_parts(
@@ -1322,12 +1315,8 @@ fn walk_attachments(
     if payload.is_empty() {
         return;
     }
-    let filename = attachment_filename(headers).unwrap_or_else(|| {
-        format!(
-            "attachment.{}",
-            mime.rsplit('/').next().unwrap_or("bin")
-        )
-    });
+    let filename = attachment_filename(headers)
+        .unwrap_or_else(|| format!("attachment.{}", mime.rsplit('/').next().unwrap_or("bin")));
     let extension = Path::new(&filename)
         .extension()
         .and_then(|ext| ext.to_str())
@@ -2139,9 +2128,8 @@ pub struct FatalErrorInfo {
     pub retryable: bool,
 }
 
-pub type EmailFatalErrorHandler = Arc<
-    dyn Fn(FatalErrorInfo) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
->;
+pub type EmailFatalErrorHandler =
+    Arc<dyn Fn(FatalErrorInfo) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Per-account seen-UID snapshots surviving adapter recreation within this process (the
 /// reconnect watcher builds a fresh adapter per retry).

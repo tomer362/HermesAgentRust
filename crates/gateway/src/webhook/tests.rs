@@ -1523,11 +1523,9 @@ async fn dynamic_subscription_stat_cache_reload_keeps_last_good_snapshot() {
         async move {
             let mut headers = HeaderMap::new();
             headers.insert("X-Request-ID", challenge.parse().unwrap());
-            let body = Bytes::from(
-                json!({"type": "verification", "challenge": challenge}).to_string(),
-            );
-            let response =
-                handle_webhook(inner, None, route_name.to_owned(), headers, body).await;
+            let body =
+                Bytes::from(json!({"type": "verification", "challenge": challenge}).to_string());
+            let response = handle_webhook(inner, None, route_name.to_owned(), headers, body).await;
             (response.status(), response_body(response).await)
         }
     };
@@ -1600,7 +1598,10 @@ async fn mcp_cursor_store_preserves_grant_and_terminated_removes_atomically() {
             (response.status(), response_body(response).await)
         }
     };
-    assert_eq!(post(json!({"type": "gap", "cursor": "c-42"})).await.0, StatusCode::OK);
+    assert_eq!(
+        post(json!({"type": "gap", "cursor": "c-42"})).await.0,
+        StatusCode::OK
+    );
     let state: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.path().join(MCP_STATE_FILENAME)).unwrap(),
     )
@@ -1608,10 +1609,13 @@ async fn mcp_cursor_store_preserves_grant_and_terminated_removes_atomically() {
     assert_eq!(state[route_name]["cursor"], "c-42");
     assert_eq!(state[route_name]["subscription_id"], "sub_123");
     assert_eq!(state[route_name]["refresh_before"], "2030-01-01T00:00:00Z");
-    assert_eq!(state[route_name]["url"], "https://example.test/webhooks/mcp-feed");
+    assert_eq!(
+        state[route_name]["url"],
+        "https://example.test/webhooks/mcp-feed"
+    );
     assert_eq!(post(json!({"type": "terminated"})).await.0, StatusCode::OK);
-    let routes_after = std::fs::read_to_string(dir.path().join(DYNAMIC_ROUTES_FILENAME))
-        .unwrap_or_default();
+    let routes_after =
+        std::fs::read_to_string(dir.path().join(DYNAMIC_ROUTES_FILENAME)).unwrap_or_default();
     assert!(!routes_after.contains(route_name));
     let state: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.path().join(MCP_STATE_FILENAME)).unwrap(),

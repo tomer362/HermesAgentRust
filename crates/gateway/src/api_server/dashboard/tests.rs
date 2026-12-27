@@ -2325,10 +2325,7 @@ async fn webhook_enable_uses_injected_restart_launcher_seam() {
         fail: Arc<AtomicBool>,
     }
     impl super::webhooks::GatewayRestartLauncher for FakeRestart {
-        fn restart(
-            &self,
-            profile: Option<&str>,
-        ) -> super::webhooks::GatewayRestartOutcome {
+        fn restart(&self, profile: Option<&str>) -> super::webhooks::GatewayRestartOutcome {
             self.called.lock().unwrap().push(profile.map(str::to_owned));
             if self.fail.load(Ordering::Relaxed) {
                 super::webhooks::GatewayRestartOutcome {
@@ -2378,7 +2375,10 @@ async fn webhook_enable_uses_injected_restart_launcher_seam() {
     assert_eq!(body["needs_restart"], false);
     assert_eq!(body["restart_started"], true);
     assert_eq!(body["restart_pid"], 4242);
-    assert_eq!(called.lock().unwrap().as_slice(), &[Some("tester".to_owned())]);
+    assert_eq!(
+        called.lock().unwrap().as_slice(),
+        &[Some("tester".to_owned())]
+    );
     assert!(
         crate::webhook::subscriptions::is_enabled(&root),
         "config save stays authoritative"

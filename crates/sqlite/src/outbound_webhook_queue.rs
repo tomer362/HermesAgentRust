@@ -76,11 +76,10 @@ impl SqliteOutboundWebhookQueue {
             params![url, label, event, body, timeout as i64, now],
         )?;
         let id = transaction.last_insert_rowid();
-        let total: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM outbound_webhook_queue",
-            [],
-            |row| row.get(0),
-        )?;
+        let total: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM outbound_webhook_queue", [], |row| {
+                row.get(0)
+            })?;
         if total > MAX_OUTBOUND_QUEUE_ROWS {
             transaction.execute(
                 "DELETE FROM outbound_webhook_queue WHERE id IN (
@@ -132,11 +131,10 @@ impl SqliteOutboundWebhookQueue {
             return Ok(0);
         }
         let connection = self.connection()?;
-        let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM outbound_webhook_queue",
-            [],
-            |row| row.get(0),
-        )?;
+        let count: i64 =
+            connection.query_row("SELECT COUNT(*) FROM outbound_webhook_queue", [], |row| {
+                row.get(0)
+            })?;
         Ok(count.max(0) as usize)
     }
 }

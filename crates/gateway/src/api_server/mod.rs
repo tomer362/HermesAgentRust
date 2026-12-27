@@ -1956,9 +1956,7 @@ async fn prepare_gateway_turn_with_surfaces(
             ),
         ));
     }
-    if let Some(outbound) =
-        crate::webhook::OutboundWebhookHooks::for_profile(profile_root, None)
-    {
+    if let Some(outbound) = crate::webhook::OutboundWebhookHooks::for_profile(profile_root, None) {
         hook_layers.push(Arc::new(outbound));
     }
     match hook_layers.len() {

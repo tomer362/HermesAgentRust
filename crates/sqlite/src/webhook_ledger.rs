@@ -340,7 +340,15 @@ impl SqliteWebhookLedger {
             "INSERT OR REPLACE INTO webhook_receipts
              (identity, route, profile, delivery_id, status, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![identity, route, profile, delivery_id, status, created_at, now],
+            params![
+                identity,
+                route,
+                profile,
+                delivery_id,
+                status,
+                created_at,
+                now
+            ],
         )?;
         transaction.execute(
             "DELETE FROM webhook_receipts WHERE updated_at < ?1",
@@ -488,15 +496,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let ledger = SqliteWebhookLedger::open(directory.path());
         ledger
-            .record_receipt(
-                "default|r|d1",
-                "r",
-                None,
-                "d1",
-                "coalesced",
-                100.0,
-                3600.0,
-            )
+            .record_receipt("default|r|d1", "r", None, "d1", "coalesced", 100.0, 3600.0)
             .unwrap();
         ledger
             .record_receipt(
@@ -517,11 +517,19 @@ mod tests {
         assert_eq!(receipt.profile.as_deref(), Some("work"));
         assert_eq!(receipt.created_at, 100.0);
         assert_eq!(receipt.updated_at, 110.0);
-        assert!(ledger.update_receipt_status("default|r|d1", "settled", 120.0).unwrap());
+        assert!(
+            ledger
+                .update_receipt_status("default|r|d1", "settled", 120.0)
+                .unwrap()
+        );
         assert_eq!(
             ledger.receipt("default|r|d1").unwrap().unwrap().status,
             "settled"
         );
-        assert!(!ledger.update_receipt_status("missing", "settled", 120.0).unwrap());
+        assert!(
+            !ledger
+                .update_receipt_status("missing", "settled", 120.0)
+                .unwrap()
+        );
     }
 }

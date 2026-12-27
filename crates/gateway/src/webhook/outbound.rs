@@ -401,12 +401,9 @@ impl OutboundWebhookDispatcher {
         let worker_queue_root = queue_root.clone();
         tokio::spawn(async move {
             while let Some(queued) = receiver.recv().await {
-                let _ = deliver_with_client(
-                    &worker_client,
-                    &queued.delivery,
-                    queued.secret.as_deref(),
-                )
-                .await;
+                let _ =
+                    deliver_with_client(&worker_client, &queued.delivery, queued.secret.as_deref())
+                        .await;
                 if let (Some(id), Some(root)) = (queued.queue_id, worker_queue_root.as_deref()) {
                     let queue = hermes_sqlite::SqliteOutboundWebhookQueue::open(root);
                     let _ = queue.delete(id);

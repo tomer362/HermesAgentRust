@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use crate::cron_log;
 
 pub const MAX_CONTEXT_CHARS: usize = 8000;
-const OUTPUT_RETENTION: usize = 50;
+pub const DEFAULT_OUTPUT_RETENTION: usize = 50;
 const PROMPT_FRAME: &str = "**Prompt Characters:** ";
 const RESPONSE_FRAME: &str = "**Response Characters:** ";
 const PROMPT_HEADING: &str = "## Prompt\n\n";
@@ -90,7 +90,8 @@ pub fn render_run_document(
     )
 }
 
-/// Write one run document and prune the per-job archive to the bounded retention count.
+/// Write one run document and prune the per-job archive to the default retention count.
+#[allow(dead_code)]
 pub fn save_run_document(
     root: &Path,
     job: &Map<String, Value>,
@@ -99,6 +100,33 @@ pub fn save_run_document(
     response: &str,
     now_iso: &str,
     status: Option<&str>,
+) -> Option<PathBuf> {
+    save_run_document_with_retention(
+        root,
+        job,
+        job_id,
+        prompt,
+        response,
+        now_iso,
+        status,
+        DEFAULT_OUTPUT_RETENTION as i64,
+    )
+}
+
+/// Write one run document honoring `cron.output_retention` (upstream `_cron_output_keep`):
+/// non-positive retention disables pruning, otherwise only that many `*.md` run documents are
+/// kept per job. The monitor snapshot (`monitor_last_output.txt`) and other non-markdown files
+/// are never pruned so monitor diff state always survives archive rotation.
+#[allow(clippy::too_many_arguments)]
+pub fn save_run_document_with_retention(
+    root: &Path,
+    job: &Map<String, Value>,
+    job_id: &str,
+    prompt: &str,
+    response: &str,
+    now_iso: &str,
+    status: Option<&str>,
+    retention: i64,
 ) -> Option<PathBuf> {
     let dir = output_dir(root, job_id)?;
     std::fs::create_dir_all(&dir).ok()?;
@@ -116,11 +144,15 @@ pub fn save_run_document(
     let mut temporary = tempfile::NamedTempFile::new_in(&dir).ok()?;
     std::io::Write::write_all(&mut temporary, document.as_bytes()).ok()?;
     temporary.persist(&path).ok()?;
-    prune_archives(&dir);
+    prune_archives(&dir, retention);
     Some(path)
 }
 
-fn prune_archives(dir: &Path) {
+fn prune_archives(dir: &Path, retention: i64) {
+    if retention <= 0 {
+        return;
+    }
+    let keep = usize::try_from(retention).unwrap_or(DEFAULT_OUTPUT_RETENTION);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -136,7 +168,7 @@ fn prune_archives(dir: &Path) {
         })
         .collect();
     files.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
-    for stale in files.into_iter().skip(OUTPUT_RETENTION) {
+    for stale in files.into_iter().skip(keep) {
         let _ = std::fs::remove_file(stale);
     }
 }
@@ -489,5 +521,71 @@ mod tests {
     fn truncated_writer_frame_is_unusable() {
         let document = "# Cron Job: x\n\n**Prompt Characters:** 4\n## Prompt\n\nhi\n\n**Response Characters:** 4\n## Response\n\nbody";
         assert_eq!(archive_answer(document), None);
+    }
+
+    #[test]
+    fn retention_keeps_newest_documents_and_preserves_monitor_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let job = job(json!({"monitor_script": "mon.sh"}));
+        let output = root.join("cron/output/job-a");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("monitor_last_output.txt"), "snapshot").unwrap();
+        for hour in 9..12 {
+            save_run_document_with_retention(
+                root,
+                &job,
+                "job-a",
+                "prompt",
+                &format!("answer {hour}"),
+                &format!("2030-01-01T{hour:02}:00:00Z"),
+                None,
+                2,
+            )
+            .unwrap();
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&output)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "2030-01-01_10-00-00.md".to_owned(),
+                "2030-01-01_11-00-00.md".to_owned(),
+                "monitor_last_output.txt".to_owned(),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(output.join("monitor_last_output.txt")).unwrap(),
+            "snapshot"
+        );
+        // Non-positive retention disables pruning.
+        for hour in 12..14 {
+            save_run_document_with_retention(
+                root,
+                &job,
+                "job-a",
+                "prompt",
+                "answer",
+                &format!("2030-01-01T{hour:02}:00:00Z"),
+                None,
+                0,
+            )
+            .unwrap();
+        }
+        let docs = std::fs::read_dir(&output)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            })
+            .count();
+        assert_eq!(docs, 4);
     }
 }

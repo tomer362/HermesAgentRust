@@ -28,7 +28,9 @@ pub enum CronTriggerOutcome {
     Executed,
     NotFound,
     /// The job exists but the runner could not claim/complete it.
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
 }
 
 pub type CronTriggerFn = Arc<
@@ -62,7 +64,9 @@ static INSTALLED_EVENT_RUNNER: std::sync::OnceLock<std::sync::Mutex<Option<Insta
 /// embedders without one keep the queue-and-tick behavior.
 pub fn install_cron_event_runner(runner: Option<CronTriggerFn>) {
     let slot = INSTALLED_EVENT_RUNNER.get_or_init(|| std::sync::Mutex::new(None));
-    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = runner;
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = runner;
 }
 
 /// Default trigger: use an installed in-process runner when present, otherwise queue the job in

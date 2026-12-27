@@ -864,5 +864,4 @@ mod tests {
         let plain = windows_bootstrap_argv(&python, &[], "run.py");
         assert_eq!(plain, vec![python, "run.py".to_owned()]);
     }
-
 }

@@ -4,29 +4,46 @@ Source: pinned upstream `tools/read_extract.py`, `tools/file_tools.py`,
 `tools/file_operations*.py`, `tools/binary_extensions.py`,
 `website/docs/user-guide/features/document-extraction.md`, and
 `tests/tools/test_read_extract.py`. Canonical Rust modules:
-`crates/tools/src/documents.rs` and `crates/tools/src/documents/` (`pdf.rs`,
-`legacy_office.rs`, `odf.rs`, `rtf.rs`, `epub.rs`, `pptx.rs`), wired through
-`read_file.rs`, `search_files/content.rs`, `directory.rs` and `dispatcher.rs`.
+`crates/tools/src/documents.rs` and `crates/tools/src/documents/` (`pdf.rs`
+with `pdf/{filters,cmap,content,layout}.rs`, `legacy_office.rs` with
+`legacy_office/xls.rs`, `odf.rs`, `rtf.rs`, `epub.rs`, `pptx.rs`), wired
+through `read_file.rs`, `search_files/content.rs`, `directory.rs` and
+`dispatcher.rs`.
 
 ## Ported offline conversions
 
-- PDF text layer (`documents/pdf.rs`): tolerant object scan, object streams,
-  Flate/ASCIIHex/ASCII85/RunLength filters, page tree traversal, `ToUnicode`
-  CMaps, `Tj`/`TJ`/`'`/`"`/text-positioning operators, encrypted-PDF refusal,
-  scanned-page `EXTRACTION COVERAGE WARNING` gap map, all-blank `NEEDS OCR`
-  warning, bounded pages (2,000) and output characters (8M), and per-line
-  redaction through `read_file`.
+- PDF text layer (`documents/pdf.rs` + `documents/pdf/`): tolerant object scan
+  and object streams (`/ObjStm`), Flate/raw-deflate/LZW/ASCIIHex/ASCII85/
+  RunLength filters with bounded PNG (Sub/Up/Average/Paeth) and TIFF
+  predictors via `DecodeParms`, page tree traversal, font `ToUnicode` CMaps
+  (multi-byte codespace, `bfchar`, `bfrange` arrays/ranges), positioned
+  content operators (`Tj`/`TJ`/`'`/`"`/`Td`/`TD`/`Tm`/`T*/TL`), visual line
+  layout with aligned multi-column Markdown table reconstruction, bounded
+  form XObject recursion (resources/matrix/depth/cycle/invocation caps), image
+  and inline-image text placeholders, encrypted-PDF refusal, scanned-page
+  `EXTRACTION COVERAGE WARNING` gap map (placeholders do not hide coverage
+  gaps), all-blank `NEEDS OCR` warning, bounded pages (2,000) and output
+  characters (8M), and per-line redaction through `read_file`.
 - PPTX/PPTM/PPSX/PPSM (`documents/pptx.rs`): numeric slide order and OOXML
   paragraph/run text.
 - ODT/ODS/ODP (`documents/odf.rs`): `content.xml` paragraphs, headings,
-  tables/cells (`text:s` spacing), and presentation slides.
-- RTF (`documents/rtf.rs`): groups, skipped destinations, `\'hh`, `\uN`
-  with fallback skip, paragraph/tab breaks, and bounded output.
+  tables/cells (`text:s` spacing, repeated rows/columns, covered cells, spans),
+  presentation slides, note/comment skipping, and bounded table/output limits
+  with truncation notices.
+- RTF (`documents/rtf.rs`): groups, skipped destinations, `\'hh` with ANSI
+  codepage selection (1252/1251), `\uN` fallback skip and surrogate pairs,
+  paragraph/page/tab breaks, and bounded output with truncation metadata.
 - EPUB (`documents/epub.rs`): `container.xml` → OPF spine → XHTML chapters,
-  skipping head/style/script, with markup-stripping fallback.
-- Legacy binary Office (`documents/legacy_office.rs`): bounded OLE compound
-  file reader plus Word `.doc` piece tables, Excel `.xls` BIFF8 SST/label/
-  number records, and PowerPoint `.ppt`/`.pps`/`.pot` text atoms.
+  skipping head/style/script/title/svg, image alt placeholders, markup/entity
+  fallback that strips tags before decoding entities, and bounded chapter/output
+  truncation.
+- Legacy binary Office (`documents/legacy_office.rs`,
+  `documents/legacy_office/xls.rs`): bounded OLE compound file reader plus
+  Word `.doc` piece tables with field-instruction omission, Excel `.xls` BIFF8
+  `BOUNDSHEET` sheet grids (`LABEL`/`LABELSST`/`NUMBER`/`RK`/`MULRK`/`BOOLERR`/
+  `FORMULA`+`STRING` cached values, hidden-sheet omission, flat-string
+  fallback for minimal BIFF files), and PowerPoint `.ppt`/`.pps`/`.pot` text
+  atoms.
 
 ## Converter seam and metadata
 
@@ -35,40 +52,57 @@ When supplied it handles upstream's anydoc extension set; without one the
 built-in pure-Rust path is used. `.xlsb` is converter-only and returns a clear
 offline unavailable error (`optional anydoc converter ... no automatic network
 conversion or install`). `read_file` extracted results include a `conversion`
-object (`format`, `converter`, `offline`, and PDF `pages`/`empty_pages`/
-`truncated`); unavailable legacy errors carry the same offline metadata with
-`converter: "unavailable"`.
+object (`format`, `converter`, `offline`, PDF `pages`/`empty_pages`/`truncated`,
+`tables`, `images`, and `notices` for bounded truncation, coverage gaps,
+placeholders, reconstructed tables or a non-offline injected converter);
+unavailable legacy errors carry the same offline metadata with
+`converter: "unavailable"` and an offline notice. All extraction paths are
+offline; the only place network-capable conversion can enter is an explicitly
+injected `DocumentConverter`, whose `offline` flag and notice are surfaced.
 
 ## Read modes, repair and search
 
-- Programmatic `execute_code` cell mode now reaches `read_file` and
+- Programmatic `execute_code` cell mode reaches `read_file` and
   `search_files`: read results carry gutter-free `text`, skip the model
-  character budget, directory reads carry structured `entries`, content
-  searches always carry ready `matches` dicts (including empty), files searches
-  always carry `files`, and model-facing loop/repeat guards do not fire.
-- Missing-name Unicode-equivalent repair now also extracts document variants
-  (instead of treating the repaired document as raw bytes); similar-name
-  suggestions remain.
-- Rewrite hints and binary document/PDF write guards are preserved.
+  character budget, directory reads carry structured `entries`; content
+  searches always carry ready `matches` dicts (including empty), count mode
+  always carries `counts` (including empty), files searches always carry
+  `files`, and model-facing loop/repeat guards do not fire.
 - `search_files` content/count/files-only modes extract recognized documents
   through the same bounded offline converters before matching; extracted
-  matches still pass workspace redaction.
+  matches still pass workspace redaction. Results report
+  `documents_searched` and `documents_skipped`; extraction failures become a
+  bounded offline warning instead of silently disappearing.
+- Missing-name Unicode-equivalent repair extracts document variants (instead
+  of treating the repaired document as raw bytes), carries conversion
+  unavailable metadata for binary/converter-only failures, and keeps
+  similar-name suggestions.
+- Rewrite hints and binary document/PDF write guards are preserved.
 
 ## Evidence
 
 `crates/tools/tests/document_extraction.rs` builds deterministic minimal PDF
-(compressed and uncompressed), RTF, ODF, EPUB, PPTX, CFB `.doc`/`.xls`/`.ppt`,
-and OOXML fixtures in tempdirs and covers conversions, coverage warnings,
-redaction, metadata, unavailable converters, injected converters, document
-search, programmatic read/search modes, missing-name repair and write guards.
-Existing `document_toolchain.rs`, tools library tests and new module unit tests
-cover the preserved notebook/DOCX/XLSX/SQLite/binary behavior.
+(compressed/uncompressed, positioned tables, form XObjects/images, raw
+metadata, redaction), RTF, ODF, EPUB, PPTX, CFB `.doc`/`.xls`/`.ppt` (including
+sheet grids and field codes), and OOXML fixtures in tempdirs and covers
+conversions, coverage warnings, redaction, metadata/notices, unavailable
+converters, injected converters, document search counts/skips, programmatic
+read/search modes, missing-name repair and write guards. PDF module unit tests
+cover filters/predictors, object-stream predictors, CMaps, layout/table
+reconstruction, form/image placeholders and OCR coverage. Existing
+`document_toolchain.rs`, tools library tests and module unit tests cover the
+preserved notebook/DOCX/XLSX/SQLite/binary behavior.
 
 ## Bounded gaps
 
-PDF table layout, vector/image content, some advanced CMaps/predictors and
-form XObjects are not reconstructed; pages with less than 20 characters count
-as coverage gaps (matching the upstream threshold), so very short pages can
-receive a coverage warning. Legacy Office extraction is best-effort text (no
-styles, tables or chart data), `.xlsb` remains converter-only, and no network
-conversion or hosted OCR is attempted.
+PDF layout/table reconstruction is a bounded heuristic over positioned text
+runs (it does not parse tagged PDF structure, vector graphics, charts, or
+arbitrary multi-page table continuations); form XObjects recurse to a fixed
+depth/invocation cap and image/vector content is represented by placeholders
+only; some exotic CMaps (named `usecmap`/CID-to-GID maps) and unsupported
+stream filters are skipped; pages with fewer than 20 text characters count as
+coverage gaps (matching the upstream threshold). Legacy Office extraction is
+best-effort text/grid output (no styles, charts, macros or full formula
+evaluation), `.xlsb` remains converter-only, EPUB/OOXML/ODF packages have
+bounded part/output sizes, and no network conversion or hosted OCR is
+attempted.

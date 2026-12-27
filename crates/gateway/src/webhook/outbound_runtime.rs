@@ -25,7 +25,8 @@ pub struct OutboundWebhookHooks {
     dispatcher: Arc<OutboundWebhookDispatcher>,
 }
 
-static PROFILE_DISPATCHERS: LazyLock<Mutex<HashMap<(PathBuf, String), Arc<OutboundWebhookDispatcher>>>> =
+type ProfileDispatcherMap = Mutex<HashMap<(PathBuf, String), Arc<OutboundWebhookDispatcher>>>;
+static PROFILE_DISPATCHERS: LazyLock<ProfileDispatcherMap> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn profile_name(profile_root: &Path, explicit: Option<&str>) -> String {
@@ -126,10 +127,7 @@ mod tests {
         std::fs::write(root.join(".env"), "WORK_HOOK_SECRET=profile-only-secret\n").unwrap();
         let targets = iter_profile_targets(&root);
         assert_eq!(targets.len(), 1);
-        assert_eq!(
-            targets[0].secret.as_deref(),
-            Some("profile-only-secret")
-        );
+        assert_eq!(targets[0].secret.as_deref(), Some("profile-only-secret"));
         assert_eq!(targets[0].secret_env.as_deref(), Some("WORK_HOOK_SECRET"));
     }
 
@@ -196,8 +194,7 @@ mod tests {
                                 })
                                 .unwrap_or(0);
                             if buffer.len() >= index + 4 + length {
-                                let body =
-                                    text[index + 4..index + 4 + length].to_owned();
+                                let body = text[index + 4..index + 4 + length].to_owned();
                                 let _ = tx.send((head.to_owned(), body)).await;
                                 break;
                             }
@@ -247,12 +244,7 @@ mod tests {
         let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut events = Vec::new();
             while events.len() < 2 {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    rx.recv(),
-                )
-                .await
-                {
+                match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await {
                     Ok(Some(item)) => events.push(item),
                     _ => break,
                 }
@@ -275,5 +267,4 @@ mod tests {
         assert_eq!(queue.count().unwrap(), 0);
         server.abort();
     }
-
 }
