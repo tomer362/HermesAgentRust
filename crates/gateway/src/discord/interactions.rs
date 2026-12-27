@@ -3,11 +3,20 @@
 //! `adapter_component_auth.py`, `adapter_slash_auth.py` and `adapter.py` view builders.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 /// Optional live authorization probe layered over the connect-time allowlist snapshot.
 pub type LiveAuth<'a> = &'a dyn Fn(&str) -> Option<bool>;
+
+/// Owned live authorization callback stored by the adapter (`None`/`Some(false)` denies,
+/// `Some(true)` confirms, `None` falls back to role/pairing grants).
+pub type LiveAuthCallback = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+
+/// Snapshot refresh callback invoked before interaction/slash authorization (returns
+/// `(allowed_users, allowed_roles)`).
+pub type AuthorizationRefresh = Arc<dyn Fn() -> (HashSet<String>, HashSet<String>) + Send + Sync>;
 
 fn truthy(raw: Option<String>) -> bool {
     raw.is_some_and(|value| {

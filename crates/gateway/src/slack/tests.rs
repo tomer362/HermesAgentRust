@@ -476,7 +476,15 @@ async fn server() -> (Arc<Fake>, String) {
     (fake, api_base)
 }
 
-async fn file_bytes() -> Response {
+async fn file_bytes(Path(name): Path<String>) -> Response {
+    if name.ends_with(".mp4") || name.contains("audio_message") {
+        let mut bytes = vec![0u8; 24];
+        bytes[3] = 24;
+        bytes[4..8].copy_from_slice(b"ftyp");
+        bytes[8..12].copy_from_slice(b"mp42");
+        bytes[12..16].copy_from_slice(b"isom");
+        return (StatusCode::OK, [("content-type", "audio/mp4")], bytes).into_response();
+    }
     (
         StatusCode::OK,
         [("content-type", "image/png")],
@@ -2516,4 +2524,231 @@ async fn multi_workspace_tokens_authenticate_route_events_and_sends() {
         fake.bodies("chat.postMessage").last().unwrap()["channel"],
         json!("C2")
     );
+}
+
+#[test]
+fn stream_word_boundary_resume_helper_backs_up_and_handles_edge_cases() {
+    // Mid-word cut backs up to the start of the broken word.
+    assert_eq!(SlackPlatform::prose_resume_point("Hello world!", 8), 6);
+    // Cut after a whole word with a following space keeps the cut.
+    assert_eq!(SlackPlatform::prose_resume_point("Hello world!", 5), 5);
+    // Exact word boundary with whitespace at the cut is preserved.
+    assert_eq!(
+        SlackPlatform::prose_resume_point("Here is the answer.", 19),
+        19
+    );
+    // One long token with no whitespace keeps the original cut.
+    let token = "y".repeat(120);
+    let text = format!("{token}tail");
+    assert_eq!(
+        SlackPlatform::prose_resume_point(&text, token.len()),
+        token.len()
+    );
+    // Fragment of the first word with a later word boundary asks for a full resend.
+    assert_eq!(
+        SlackPlatform::prose_resume_point("<<A-fin-stre then more", 10),
+        0
+    );
+    // Out-of-range cuts clamp safely.
+    assert_eq!(SlackPlatform::prose_resume_point("short", 99), 5);
+    assert_eq!(SlackPlatform::prose_resume_point("short", 0), 0);
+}
+
+#[tokio::test]
+async fn native_stream_expired_reopen_resumes_at_word_boundary() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base);
+    let meta = json!({"thread_id": "111.000", "user_id": "U123"});
+    assert!(
+        adapter
+            .send_draft("D1", 11, "Hello wo", Some(&meta))
+            .await
+            .success
+    );
+    assert_eq!(
+        fake.bodies("chat.startStream").last().unwrap()["markdown_text"],
+        "Hello wo"
+    );
+    // Simulate the stream expiring mid-word: reopening must resend the whole broken word,
+    // not start the new message at "rld!".
+    fake.failures.lock().unwrap().push((
+        "chat.appendStream".to_owned(),
+        200,
+        None,
+        json!({"ok": false, "error": "message_not_in_streaming_state"}),
+    ));
+    let reopened = adapter
+        .send_draft("D1", 11, "Hello world!", Some(&meta))
+        .await;
+    assert!(reopened.success, "{:?}", reopened.error);
+    assert_eq!(
+        fake.bodies("chat.startStream").last().unwrap()["markdown_text"],
+        "world!"
+    );
+}
+
+#[tokio::test]
+async fn native_stream_rejected_finalize_posts_word_boundary_continuation_once() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base);
+    let meta = json!({"thread_id": "111.000", "user_id": "U123"});
+    assert!(
+        adapter
+            .send_draft("D1", 12, "Hello wo", Some(&meta))
+            .await
+            .success
+    );
+    // Reject both the sealing append and the in-place update during finalize.
+    fake.failures.lock().unwrap().push((
+        "chat.stopStream".to_owned(),
+        200,
+        None,
+        json!({"ok": false, "error": "restricted_action"}),
+    ));
+    fake.failures.lock().unwrap().push((
+        "chat.update".to_owned(),
+        200,
+        None,
+        json!({"ok": false, "error": "cant_update_message"}),
+    ));
+    let sent = adapter
+        .send("D1", "Hello world, done now.", None, Some(&meta))
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    assert_eq!(fake.bodies("chat.stopStream").len(), 1);
+    assert_eq!(fake.bodies("chat.update").len(), 1);
+    let posts = fake.bodies("chat.postMessage");
+    assert_eq!(posts.len(), 1);
+    let text = posts[0]["text"].as_str().unwrap();
+    // The continuation resumes at the word boundary (no mid-word seam, no duplicate full copy).
+    assert_eq!(text, "world, done now.");
+    assert!(!text.contains("Hello wo"));
+}
+
+#[tokio::test]
+async fn slack_voice_clip_is_cached_as_audio_with_matching_extension_and_mime() {
+    let (fake, base) = server().await;
+    let temp = tempfile::tempdir().unwrap();
+    let adapter = platform(&base)
+        .with_profile(temp.path())
+        .with_allow_private_urls(true)
+        .with_env(|name| (name == "SLACK_ALLOWED_USERS").then(|| "U2".to_owned()));
+    let (sender, mut receiver) = mpsc::channel(4);
+    let payload = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "message", "channel": "D1", "channel_type": "im",
+            "user": "U2", "text": "voice note", "ts": "1901.000001",
+            "files": [{
+                "id": "F1", "name": "audio_message.mp4", "mimetype": "video/mp4",
+                "subtype": "slack_audio", "size": 24,
+                "url_private_download": format!("{base}/files/audio_message.mp4"),
+            }]
+        }
+    });
+    assert!(adapter.handle_event_payload(&payload, &sender).await);
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("voice clip event");
+    assert_eq!(event.message_type, MessageType::Voice);
+    assert_eq!(event.media.len(), 1);
+    let attachment = &event.media[0];
+    assert_eq!(attachment.kind, MessageType::Voice);
+    assert!(
+        attachment
+            .mime_type
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("audio/"),
+        "{:?}",
+        attachment.mime_type
+    );
+    let cached = std::path::Path::new(&attachment.location);
+    assert!(cached.is_file(), "{}", cached.display());
+    assert!(cached.starts_with(temp.path().join("cache").join("audio")));
+    let extension = cached.extension().and_then(|ext| ext.to_str()).unwrap();
+    assert!(extension == "m4a" || extension == "mp4", "{extension}");
+    assert_ne!(extension, "ogg");
+    assert_eq!(std::fs::read(cached).unwrap().len(), 24);
+    let _ = fake;
+}
+
+#[tokio::test]
+async fn workspace_scoped_caches_isolate_same_timestamp_and_threads_across_workspaces() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base);
+    // processed_ts cache is per workspace marker.
+    adapter.remember_processed("T1", "2000.1");
+    assert!(adapter.is_processed("T1", "2000.1"));
+    assert!(!adapter.is_processed("T2", "2000.1"));
+
+    // assistant thread cache is keyed/filtered by workspace.
+    adapter.cache_assistant_thread(&json!({
+        "channel_id": "C1", "thread_ts": "111.1", "team_id": "T1", "user_id": "U1",
+    }));
+    assert!(
+        adapter
+            .assistant_thread_for("T1", "C1", "111.1", Some("111.1"), "U1")
+            .is_some()
+    );
+    assert!(
+        adapter
+            .assistant_thread_for("T2", "C1", "111.1", Some("111.1"), "U1")
+            .is_none()
+    );
+
+    // Approval resolved/request caches are keyed by workspace marker.
+    let approval = adapter
+        .send_exec_approval_options(
+            "D1",
+            "rm -rf /tmp/x",
+            "sess",
+            None,
+            false,
+            true,
+            true,
+            false,
+            Some("req-1"),
+            Some(&json!({"team_id": "T1"})),
+        )
+        .await;
+    assert!(approval.success);
+    let ts = approval.message_id.unwrap();
+    let key = adapter.marker("T1", &ts);
+    assert!(adapter.approval_resolved.lock().unwrap().contains_key(&key));
+    assert!(adapter.approval_requests.lock().unwrap().contains_key(&key));
+    assert!(!adapter.approval_requests.lock().unwrap().contains_key(&ts));
+
+    // last_thread and status_started caches include the workspace identity.
+    let sent = adapter
+        .send(
+            "C1",
+            "hello",
+            None,
+            Some(&json!({"team_id": "T1", "thread_id": "111.1"})),
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    assert!(
+        adapter
+            .last_thread
+            .lock()
+            .unwrap()
+            .contains_key(&adapter.marker("T1", "C1"))
+    );
+    adapter
+        .send_typing_in("C1", Some(&json!({"team_id": "T1", "thread_id": "111.1"})))
+        .await
+        .unwrap();
+    assert!(
+        adapter
+            .status_started
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key == "T1:C1:111.1")
+    );
+    adapter.clear_thread_status("C1", "111.1").await;
+    assert!(adapter.status_started.lock().unwrap().is_empty());
+    let _ = fake;
 }

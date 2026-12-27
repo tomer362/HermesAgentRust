@@ -487,6 +487,8 @@ impl WhatsAppCloudPlatform {
             max_bytes: self.inner.config.max_download_bytes,
             require_slack_cdn: false,
             max_redirects: 3,
+            proxy_platform_env: Some("WHATSAPP_CLOUD_PROXY"),
+            ..FetchPolicy::default()
         }
     }
 

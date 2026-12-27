@@ -763,6 +763,15 @@ impl MatrixPlatform {
             max_bytes: self.config.max_media_bytes,
             require_slack_cdn: false,
             max_redirects: 3,
+            proxy_platform_env: Some("MATRIX_PROXY"),
+            configured_proxy: self
+                .extra
+                .get("proxy_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ..FetchPolicy::default()
         }
     }
 
