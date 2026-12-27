@@ -51,6 +51,7 @@ pub struct Messages {
     /// Durable-equivalent in-memory suppression for thinking blocks the
     /// upstream rejected on signature validation.
     rejected_thinking: Mutex<HashSet<String>>,
+    pub(super) output_tokens_cap: Option<u32>,
 }
 
 impl Messages {
@@ -156,6 +157,7 @@ impl Messages {
             request_trace: None,
             native: hermes_config::model::NativeConfig::default(),
             rejected_thinking: Mutex::new(HashSet::new()),
+            output_tokens_cap: None,
         })
     }
 
@@ -569,7 +571,8 @@ impl Messages {
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
         let limit = output_limit(&self.model);
-        let mut recovery = Recovery::new(self.stream, Some(limit), Some(limit));
+        let requested = self.output_tokens_cap.unwrap_or(limit);
+        let mut recovery = Recovery::new(self.stream, Some(requested), Some(limit));
         loop {
             let attempt = self
                 .attempt(&recovery.history(history), output, recovery.max_tokens())

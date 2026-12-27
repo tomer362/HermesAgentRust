@@ -82,6 +82,12 @@ pub struct ConversionMetadata {
     pub empty_pages: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tables: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 impl ConversionMetadata {
@@ -93,6 +99,9 @@ impl ConversionMetadata {
             pages: None,
             empty_pages: None,
             truncated: None,
+            tables: None,
+            images: None,
+            notices: Vec::new(),
         }
     }
 }
@@ -167,6 +176,14 @@ pub fn extract_document(
     {
         let text = converter.convert(data, path, ext.trim_start_matches('.'))?;
         let text = finalize_text(&text)?;
+        let notices = if converter.offline() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "Injected converter '{}' reports online capability; this extraction seam itself performs no network access, and converter behavior is caller-supplied.",
+                converter.name()
+            )]
+        };
         return Ok(ExtractedDocument {
             text,
             metadata: ConversionMetadata {
@@ -176,6 +193,9 @@ pub fn extract_document(
                 pages: None,
                 empty_pages: None,
                 truncated: None,
+                tables: None,
+                images: None,
+                notices,
             },
         });
     }
@@ -197,30 +217,87 @@ pub fn extract_document(
             pptx::extract(data)?,
             ConversionMetadata::builtin(&format, "builtin-ooxml"),
         ),
-        ".odt" | ".ods" | ".odp" => (
-            odf::extract(data, &ext)?,
-            ConversionMetadata::builtin(&format, "builtin-odf"),
-        ),
-        ".rtf" => (
-            rtf::extract(data)?,
-            ConversionMetadata::builtin(&format, "builtin-rtf"),
-        ),
-        ".epub" => (
-            epub::extract(data)?,
-            ConversionMetadata::builtin(&format, "builtin-epub"),
-        ),
+        ".odt" | ".ods" | ".odp" => {
+            let extracted = odf::extract(data, &ext)?;
+            let mut metadata = ConversionMetadata::builtin(&format, "builtin-odf");
+            metadata.tables = (extracted.tables > 0).then_some(extracted.tables);
+            metadata.truncated = extracted.truncated.then_some(true);
+            if extracted.truncated {
+                metadata.notices.push(
+                    "OpenDocument extraction was truncated by the bounded output limit.".to_owned(),
+                );
+            }
+            (extracted.text, metadata)
+        }
+        ".rtf" => {
+            let extracted = rtf::extract(data)?;
+            let mut metadata = ConversionMetadata::builtin(&format, "builtin-rtf");
+            metadata.truncated = extracted.truncated.then_some(true);
+            if extracted.truncated {
+                metadata
+                    .notices
+                    .push("RTF extraction was truncated by the bounded output limit.".to_owned());
+            }
+            (extracted.text, metadata)
+        }
+        ".epub" => {
+            let extracted = epub::extract(data)?;
+            let mut metadata = ConversionMetadata::builtin(&format, "builtin-epub");
+            metadata.truncated = extracted.truncated.then_some(true);
+            if extracted.truncated {
+                metadata.notices.push(format!(
+                    "EPUB extraction was truncated after {} chapter(s) by the bounded output limit.",
+                    extracted.chapters
+                ));
+            }
+            (extracted.text, metadata)
+        }
         ".pdf" => {
             let extracted = pdf::extract(data, path)?;
             let mut metadata = ConversionMetadata::builtin(&format, "builtin-pdf");
             metadata.pages = Some(extracted.pages);
             metadata.empty_pages = Some(extracted.empty_pages);
             metadata.truncated = extracted.truncated.then_some(true);
+            metadata.tables = (extracted.tables > 0).then_some(extracted.tables);
+            metadata.images = (extracted.images > 0).then_some(extracted.images);
+            if extracted.images > 0 {
+                metadata.notices.push(format!(
+                    "{} PDF image object(s) were emitted as text placeholders; OCR is not attempted offline.",
+                    extracted.images
+                ));
+            }
+            if extracted.tables > 0 {
+                metadata.notices.push(format!(
+                    "{} aligned table(s) were reconstructed from PDF text layout.",
+                    extracted.tables
+                ));
+            }
+            if extracted.truncated {
+                metadata.notices.push(
+                    "PDF extraction was truncated by the bounded page/character limits.".to_owned(),
+                );
+            }
+            if extracted.empty_pages > 0 {
+                metadata.notices.push(format!(
+                    "{} of {} PDF page(s) yielded fewer than 20 text characters and may be scanned images or blank.",
+                    extracted.empty_pages, extracted.pages
+                ));
+            }
             (extracted.text, metadata)
         }
-        ".doc" | ".xls" | ".ppt" | ".pps" | ".pot" => (
-            legacy_office::extract(data, &ext)?,
-            ConversionMetadata::builtin(&format, "builtin-legacy-office"),
-        ),
+        ".doc" | ".xls" | ".ppt" | ".pps" | ".pot" => {
+            let extracted = legacy_office::extract(data, &ext)?;
+            let mut metadata = ConversionMetadata::builtin(&format, "builtin-legacy-office");
+            metadata.tables = extracted.sheets;
+            metadata.truncated = extracted.truncated.then_some(true);
+            if extracted.truncated {
+                metadata.notices.push(
+                    "Legacy Office extraction was truncated by the bounded output limit."
+                        .to_owned(),
+                );
+            }
+            (extracted.text, metadata)
+        }
         ".db" | ".sqlite" | ".sqlite3" => (
             extract_sqlite(data)?,
             ConversionMetadata::builtin(&format, "builtin-sqlite"),
@@ -627,16 +704,34 @@ impl<'a> ZipArchive<'a> {
             .data
             .get(payload..payload + compressed_size)
             .ok_or_else(|| invalid_zip(kind))?;
+        if uncompress_size_bounded(uncompressed_size).is_none() {
+            return Err(extraction_error(format!(
+                "Not a valid {kind}: entry exceeds the bounded package part size"
+            )));
+        }
         if compressed_size == 0 && uncompressed_size == 0 {
             return Ok(Vec::new());
         }
         match method {
-            0 => Ok(raw.to_vec()),
+            0 => {
+                if raw.len() > MAX_DOCUMENT_BYTES {
+                    return Err(extraction_error(format!(
+                        "Not a valid {kind}: entry exceeds the bounded package part size"
+                    )));
+                }
+                Ok(raw.to_vec())
+            }
             8 => {
-                let mut decoded = Vec::with_capacity(uncompressed_size);
-                DeflateDecoder::new(raw)
+                let mut decoded = Vec::with_capacity(uncompressed_size.min(MAX_DOCUMENT_BYTES));
+                let mut limited = DeflateDecoder::new(raw).take(MAX_DOCUMENT_BYTES as u64 + 1);
+                limited
                     .read_to_end(&mut decoded)
                     .map_err(|_| invalid_zip(kind))?;
+                if decoded.len() > MAX_DOCUMENT_BYTES {
+                    return Err(extraction_error(format!(
+                        "Not a valid {kind}: entry exceeds the bounded package part size"
+                    )));
+                }
                 Ok(decoded)
             }
             _ => Err(extraction_error(format!(
@@ -644,6 +739,10 @@ impl<'a> ZipArchive<'a> {
             ))),
         }
     }
+}
+
+fn uncompress_size_bounded(size: usize) -> Option<usize> {
+    (size <= MAX_DOCUMENT_BYTES).then_some(size)
 }
 
 fn invalid_zip(kind: &str) -> ExtractionError {
@@ -890,6 +989,36 @@ fn decode_entities(text: &str) -> String {
                 "gt" => Some('>'),
                 "quot" => Some('"'),
                 "apos" => Some('\''),
+                "nbsp" => Some('\u{00a0}'),
+                "mdash" => Some('\u{2014}'),
+                "ndash" => Some('\u{2013}'),
+                "hellip" => Some('\u{2026}'),
+                "lsquo" => Some('\u{2018}'),
+                "rsquo" => Some('\u{2019}'),
+                "ldquo" => Some('\u{201c}'),
+                "rdquo" => Some('\u{201d}'),
+                "bull" => Some('\u{2022}'),
+                "copy" => Some('\u{00a9}'),
+                "reg" => Some('\u{00ae}'),
+                "trade" => Some('\u{2122}'),
+                "euro" => Some('\u{20ac}'),
+                "pound" => Some('\u{00a3}'),
+                "yen" => Some('\u{00a5}'),
+                "cent" => Some('\u{00a2}'),
+                "sect" => Some('\u{00a7}'),
+                "para" => Some('\u{00b6}'),
+                "deg" => Some('\u{00b0}'),
+                "plusmn" => Some('\u{00b1}'),
+                "times" => Some('\u{00d7}'),
+                "divide" => Some('\u{00f7}'),
+                "frac12" => Some('\u{00bd}'),
+                "eacute" => Some('\u{00e9}'),
+                "egrave" => Some('\u{00e8}'),
+                "agrave" => Some('\u{00e0}'),
+                "ccedil" => Some('\u{00e7}'),
+                "uuml" => Some('\u{00fc}'),
+                "ouml" => Some('\u{00f6}'),
+                "auml" => Some('\u{00e4}'),
                 _ if entity.starts_with("#x") || entity.starts_with("#X") => {
                     u32::from_str_radix(&entity[2..], 16)
                         .ok()

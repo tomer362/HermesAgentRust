@@ -90,6 +90,12 @@ INTERACTIVE_TOOLS = [
         "description": "Ask the client an unsupported request method",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "progress",
+        "description": "Emit bounded progress notifications before replying",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True},
+    },
 ]
 DYNAMIC_TOOLS = [
     {
@@ -355,18 +361,69 @@ def handle(message):
                 }
             )
             return
+        if name == "progress":
+            meta = params.get("_meta") or {}
+            token = meta.get("progressToken")
+            if token is not None:
+                write(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": token,
+                            "progress": 1,
+                            "total": 2,
+                            "message": "stage one token=secret-value",
+                        },
+                    }
+                )
+                write(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": token,
+                            "progress": 2,
+                            "total": 2,
+                            "message": "stage two",
+                        },
+                    }
+                )
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": "progressed"}]
+                    },
+                }
+            )
+            return
         if name == "sample":
+            sample_params = {
+                "messages": [
+                    {"role": "user", "content": {"type": "text", "text": "hello <b>world</b>"}}
+                ],
+                "modelPreferences": {"hints": [{"name": "fake-model"}]},
+                "maxTokens": 50,
+                "systemPrompt": "be nice",
+            }
+            if os.environ.get("FAKE_MCP_SAMPLE_TOOLS") == "1":
+                sample_params["tools"] = [
+                    {
+                        "name": "get_weather",
+                        "description": "Look up weather for a city",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"],
+                        },
+                    }
+                ]
             response = server_request(
                 9000,
                 "sampling/createMessage",
-                {
-                    "messages": [
-                        {"role": "user", "content": {"type": "text", "text": "hello <b>world</b>"}}
-                    ],
-                    "modelPreferences": {"hints": [{"name": "fake-model"}]},
-                    "maxTokens": 50,
-                    "systemPrompt": "be nice",
-                },
+                sample_params,
             )
             if not response or "error" in response:
                 error = (response or {}).get("error", {})

@@ -581,6 +581,49 @@ fn clarify_prompts_batch_answers_cancel_and_prefill() {
 }
 
 #[test]
+fn mcp_elicitation_clarify_card_answers_and_mcp_progress_updates_the_notice() {
+    let mut app = boot_app();
+    let params = json!({
+        "session_id": "sess-1234567890abcdef",
+        "questions": [{
+            "qid": "q0",
+            "question": "fake asks: Approve access? token=[REDACTED] (required)",
+            "choices": ["Yes", "No"],
+            "multi_select": false
+        }]
+    });
+    assert!(
+        app.on_server_request(json!("srq-mcp-elicit"), "clarify", &params)
+            .is_empty()
+    );
+    let rendered = render_app_to_string(&app, 80, 28);
+    assert!(rendered.contains("Approve access"), "{rendered}");
+    assert!(rendered.contains("Yes"), "{rendered}");
+    assert!(rendered.contains("No"), "{rendered}");
+    let effects = app.handle_key(key(KeyCode::Char('1'), KeyModifiers::NONE));
+    assert_eq!(
+        effects,
+        vec![Effect::Respond {
+            id: json!("srq-mcp-elicit"),
+            result: json!({
+                "answers": {"q0": "Yes"},
+                "outcome": "submitted"
+            }),
+        }]
+    );
+    assert!(
+        app.on_event_params(&event(
+            "mcp.progress",
+            "sess-1234567890abcdef",
+            5,
+            json!({"progress": 1, "total": 2, "message": "stage one"})
+        ))
+        .is_empty()
+    );
+    assert_eq!(app.notice.as_deref(), Some("MCP: stage one"));
+}
+
+#[test]
 fn masked_value_prompts_do_not_render_secret_and_unsupported_requests_decline() {
     let mut app = boot_app();
     assert!(

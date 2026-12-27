@@ -2568,7 +2568,12 @@ impl Tools {
             Some(Tool::BrowserDialog(browser)) => Ok(browser.browser_dialog(&call.arguments).await),
             Some(Tool::BrowserVault(browser)) => Ok(browser.browser_vault(&call.arguments).await),
             Some(Tool::ComputerUse(tool)) => Ok(tool.invoke(&call.arguments)),
-            Some(Tool::Mcp(tool)) => Ok(tool.call_for_model(&call.arguments).await),
+            Some(Tool::Mcp(tool)) => {
+                let cancel = self.cancel_signal();
+                Ok(tool
+                    .call_for_model_with_cancel(&call.arguments, Some(cancel))
+                    .await)
+            }
             Some(Tool::Plugin(tool)) => Ok(tool.call_for_model(&call.arguments).await),
             Some(Tool::Kanban(tool)) => Ok(tool.invoke(&call.arguments).await),
             Some(Tool::MessageAgent(tool)) => Ok(tool.invoke(&call.arguments).await),

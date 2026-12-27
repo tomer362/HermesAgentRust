@@ -189,6 +189,72 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   PKCE/DCR/login dance with the stdin paste fallback (when no cached token exists) before probing
   and saving; cached tokens skip re-login.
 
+## Implemented (session host integration and bounded model sampling)
+
+- **Model-backed sampling** (`tools/src/mcp/sampling.rs`, `tools/src/mcp/audit.rs`,
+  `providers/src/auxiliary_client.rs`, `runtime/src/lib.rs`):
+  - `AuxiliaryTaskClient::complete_chat` resolves the profile `auxiliary.mcp` route (falling back
+    to the main model route), forwards messages, optional system prompt, tool definitions, model
+    override (config > server hint > default), temperature, `max_tokens` output cap and timeout,
+    preserves tool-call/text/truncation replies with usage, and records auxiliary `mcp` usage.
+  - `ChatModel` applies per-request output caps across Chat Completions, Anthropic Messages,
+    Responses (and Bedrock/Gemini recovery), so the sampling `max_tokens_cap` is enforced on the
+    wire. `complete_model_reply` preserves structured `ModelReply` tool calls.
+  - `ModelSamplingHandler` ports upstream `tools/mcp/sampling.py`: sliding-window per-minute rate
+    limit, per-server config (`sampling.enabled`, `max_rpm`, `timeout`, `max_tokens_cap`,
+    `max_tool_rounds`, `expose_client_tools`, `model`, `allowed_models`, `log_level`), model hint
+    routing and allowed-model gate, MCP message/tool conversion (including `tool_use` and
+    `tool_result` round trips), bounded tool-use rounds (0 disables), sanitized/redacted errors,
+    cancellation/timeout, metrics, and best-effort redacted one-line audit events in
+    `<profile>/logs/agent.log` (prompts/arguments/values never audited).
+  - `sampling: {tools: {}}` capability is opt-in via `expose_client_tools` (strict servers reject
+    unknown sub-capabilities); default capability is `{}`.
+- **Elicitation forms and surfaces** (`tools/src/mcp/elicitation_form.rs`,
+  `tools/src/mcp/interactive_session.rs`):
+  - `ask_form`/`parse_form`/`coerce_answer` port upstream `tools/mcp/elicitation_form.py` on top of
+    `ClarifyPrompt`: schema-ordered fields in batches of 5, at most 2 re-asks, typed coercion for
+    string/integer/number/boolean/enum/multi-select with bounds/format validation, blank-skip
+    defaults and decline when nothing was answered.
+  - `SessionElicitationHandler` routes form elicitation through clarify when bound, else a binary
+    approval using safe consent content (`safe_consent_content`), else the host registry, else
+    fail-closed decline; URL mode declines without prompting. Timeouts return cancel/decline,
+    metrics count accepted/declined/cancelled/errors, and audit lines are bounded/redacted.
+  - `SessionSamplingHandler` wraps the model handler and falls back to `HostSamplingHandler` when
+    the profile has no resolvable model route, with the configured timeout and cancellation.
+- **Real session wiring** (`tools/src/mcp/session.rs`, `tools/src/mcp/registry.rs`,
+  `tools/src/dispatcher.rs`, `cli/src/{main,interactive}.rs`, `rpc/src/{backend,server}.rs`,
+  `gateway/src/api_server/mod.rs`, `tui/src/{protocol,app}.rs`):
+  - Shared per-profile MCP connections now build `SessionSamplingHandler`/
+    `SessionElicitationHandler` and a per-connection `CallContextSlot`; each returned `McpTool`
+    binds the active session's `SessionInteractiveContext` (session id, clarify/approval/progress
+    hooks, cancellation, optional host registry).
+  - CLI interactive chat binds stdin clarify/approval/progress handlers and session id; one-shot
+    chat binds session id (sampling model route works; no clarify surface declines elicitation).
+  - RPC `ProfileBackend` shares `RpcServer::mcp_host()` with the session context, routes
+    elicitation to `clarify`/`approval` server requests (TUI cards) when a client advertises
+    `server_requests`, otherwise falls back to the host registry (`mcp.interactive.*`), and emits
+    `mcp.progress` events from MCP progress notifications. Tool approval delegates MCP/plugin
+    tools to the inner tool set (fixing streaming/InteractiveTools blocking MCP calls).
+  - Gateway turns bind clarify/approval surfaces (streaming `clarify.request`/`approval.request`
+    SSE transport and messaging surfaces) plus streaming `hermes.mcp.progress` events; MCP tools
+    now reach the inner approval gate in streaming turns too.
+  - MCP tool calls request a `_meta.progressToken` when the context has a progress hook, forward
+    turn cancellation, send `notifications/cancelled` on timeout/cancel even when the runtime's
+    `select!` drops the outer tool future, and audit/redact errors; TUI parses `mcp.progress` into
+    a bounded notice and renders MCP form questions through the existing clarify card.
+  - `mcp_servers.<name>.sampling` / `.elicitation` parsing supports nested config, env
+    interpolation, defaults and bounds (`enabled` defaults true; URL mode unsupported).
+- Tests: `crates/tools/tests/mcp_transport_depth.rs` (context-bound progress/cancel on dropped
+  tool future), `crates/tools/tests/mcp_sessions.rs` (capability advertise/disable),
+  `crates/tools/src/mcp/{tests,sampling}.rs` (config parsing, audit redaction),
+  `crates/providers/src/auxiliary_client.rs` (loopback `complete_chat` tool calls/caps/timeout/
+  usage), `crates/rpc/tests/server_requests.rs` (RPC session clarify request, host-registry
+  fallback for sampling/elicitation, loopback auxiliary model tool-use + usage),
+  `crates/cli/tests/mcp_sessions.rs` (CLI sampling tool-use against loopback model, interactive
+  stdin elicitation redaction), `crates/cli/tests/gateway_tools.rs` (gateway SSE progress +
+  clarify + tool-use polling), `crates/tui/tests/{app_tests,loopback}.rs` (MCP clarify card and
+  progress notice, real RPC+TUI elicitation round trip).
+
 ## Tests added
 
 - `crates/tools/tests/mcp_oauth_flow.rs` — local loopback fake authorization server:
@@ -311,12 +377,11 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   cross-process pinned-port reservation (we bind the first available pinned port directly during
   login), provider-specific token/registration error humanizers beyond Figma, and device flow
   partial DCR state persistence (deliberately atomic).
-- **Interactive capabilities**: sampling tool-use loops, rate limiting / per-server audit metrics,
-  model hint routing and allowed-model policies are integration responsibilities of the injected
-  handler; form-field-by-field interactive prompting/curses form UI and approval-surface bridge
-  are not ported. The RPC host registry is injectable via `RpcServer::mcp_host()` but the default
-  CLI/gateway/RPC session tool wiring still connects MCP servers with default fail-closed
-  handlers unless a host supplies them. Streamable HTTP session-expired recovery remains at the
+- **Interactive capabilities**: URL-mode elicitation still declines fail-closed (needs a browser +
+  `elicitation/complete` completion loop), the Ink/Desktop host-registry specific pending cards
+  are not rendered by the TUI (TUI surfaces receive server-request `clarify`/`approval` cards and
+  `mcp.progress` notices; RPC hosts can poll `mcp.interactive.*`), and upstream's deprecated
+  sampling MRTR behavior is not ported. Streamable HTTP session-expired recovery remains at the
   supervisor/explicit `reconnect()` layer (SSE stream resume and protocol re-negotiation on
   reconnect are supported).
 - **Resources/prompts/events (remaining gaps)**: gateway webhook delivery/signing and

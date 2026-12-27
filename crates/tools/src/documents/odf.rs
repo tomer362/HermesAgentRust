@@ -3,6 +3,11 @@
 
 use super::{Element, ExtractionError, Node, ZipArchive, extraction_error, parse_xml};
 
+const MAX_ODF_CHARS: usize = 8 * 1024 * 1024;
+const MAX_ODF_ROWS: usize = 5_000;
+const MAX_ODF_COLUMNS: usize = 256;
+const MAX_TABLE_REPEAT: usize = 5_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Text,
@@ -10,10 +15,16 @@ enum Kind {
     Presentation,
 }
 
+pub(super) struct OdfExtraction {
+    pub text: String,
+    pub tables: usize,
+    pub truncated: bool,
+}
+
 fn skippable(element: &Element) -> bool {
     matches!(
         element.local(),
-        "annotation" | "notes" | "tracked-changes" | "cell-comment"
+        "annotation" | "note" | "notes" | "tracked-changes" | "cell-comment" | "soft-page-break"
     )
 }
 
@@ -66,7 +77,7 @@ fn inline_text(element: &Element, out: &mut String) {
             return;
         }
         "line-break" => {
-            out.push(' ');
+            out.push('\n');
             return;
         }
         _ => {}
@@ -82,33 +93,108 @@ fn inline_text(element: &Element, out: &mut String) {
 fn block_text(element: &Element) -> String {
     let mut text = String::new();
     inline_text(element, &mut text);
-    collapse_whitespace(&text)
+    if !text.contains('\n') {
+        return collapse_whitespace(&text);
+    }
+    text.split('\n')
+        .map(collapse_whitespace)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn collect_table(element: &Element, out: &mut Vec<String>) {
-    let name = element.attr("name").unwrap_or("Table");
-    out.push(format!("# ── Sheet: {name} ──"));
-    let mut rows = Vec::new();
+struct TableRows {
+    rows: Vec<String>,
+    chars: usize,
+    truncated: bool,
+}
+
+impl TableRows {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            chars: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, row: String) {
+        if self.rows.len() >= MAX_ODF_ROWS || self.chars >= MAX_ODF_CHARS {
+            self.truncated = true;
+            return;
+        }
+        let remaining = MAX_ODF_CHARS.saturating_sub(self.chars);
+        if row.len() > remaining {
+            self.truncated = true;
+            self.rows.push(row.chars().take(remaining).collect());
+            self.chars = MAX_ODF_CHARS;
+            return;
+        }
+        self.chars += row.len() + 1;
+        self.rows.push(row);
+    }
+}
+
+fn collect_table(element: &Element, kind: Kind, out: &mut Vec<String>, tables: &mut usize) -> bool {
+    let name = element
+        .attr("name")
+        .unwrap_or(if kind == Kind::Spreadsheet {
+            "Sheet"
+        } else {
+            "Table"
+        });
+    if *tables < 200 {
+        out.push(format!(
+            "# ── {}: {name} ──",
+            if kind == Kind::Spreadsheet {
+                "Sheet"
+            } else {
+                "Table"
+            }
+        ));
+        *tables += 1;
+    }
+    let mut rows = TableRows::new();
     collect_table_rows(element, &mut rows);
-    if rows.is_empty() {
+    while rows.rows.last().is_some_and(|row| row.trim().is_empty()) {
+        rows.rows.pop();
+    }
+    if rows.rows.is_empty() {
         out.push("(empty)".to_owned());
     } else {
-        out.extend(rows);
+        out.extend(rows.rows);
     }
     out.push(String::new());
+    rows.truncated
 }
 
-fn collect_table_rows(element: &Element, rows: &mut Vec<String>) {
-    if skippable(element) {
+fn collect_table_rows(element: &Element, rows: &mut TableRows) {
+    if skippable(element) || rows.truncated {
         return;
     }
     if element.local() == "table-row" {
         let mut cells = Vec::new();
         collect_cells(element, &mut cells);
-        while cells.last().is_some_and(|cell: &String| cell.is_empty()) {
+        while cells.last().is_some_and(|cell| cell.is_empty()) {
             cells.pop();
         }
-        rows.push(cells.join("\t"));
+        let repeat = element
+            .attr("number-rows-repeated")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_TABLE_REPEAT);
+        let has_content = cells.iter().any(|cell| !cell.trim().is_empty());
+        let actual = if has_content {
+            repeat.min(MAX_ODF_ROWS.saturating_sub(rows.rows.len()))
+        } else {
+            1
+        };
+        let row = cells.join("\t");
+        for _ in 0..actual {
+            rows.push(row.clone());
+            if rows.truncated {
+                break;
+            }
+        }
         return;
     }
     for child in &element.children {
@@ -122,24 +208,45 @@ fn collect_cells(element: &Element, cells: &mut Vec<String>) {
     if skippable(element) {
         return;
     }
-    if element.local() == "table-cell" {
-        let mut parts = Vec::new();
-        collect_paragraphs(element, &mut parts);
-        let text = if parts.is_empty() {
-            let mut inline = String::new();
-            inline_text(element, &mut inline);
-            collapse_whitespace(&inline)
+    let local = element.local();
+    if local == "table-cell" || local == "covered-table-cell" {
+        let text = if local == "covered-table-cell" {
+            String::new()
         } else {
-            parts.join(" ")
+            let mut parts = Vec::new();
+            collect_paragraphs(element, &mut parts);
+            if parts.is_empty() {
+                let mut inline = String::new();
+                inline_text(element, &mut inline);
+                collapse_whitespace(&inline)
+            } else {
+                parts.join(" ")
+            }
         };
         let repeat = element
             .attr("number-columns-repeated")
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(1)
-            .clamp(1, 256);
-        for _ in 0..repeat {
-            cells.push(text.clone());
+            .clamp(1, MAX_ODF_COLUMNS);
+        let span = element
+            .attr("number-columns-spanned")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_ODF_COLUMNS);
+        let total = repeat.saturating_mul(span).min(MAX_ODF_COLUMNS);
+        for index in 0..total {
+            if cells.len() >= MAX_ODF_COLUMNS {
+                break;
+            }
+            cells.push(if index < repeat {
+                text.clone()
+            } else {
+                String::new()
+            });
         }
+        return;
+    }
+    if element.local() == "table" {
         return;
     }
     for child in &element.children {
@@ -167,7 +274,14 @@ fn collect_paragraphs(element: &Element, out: &mut Vec<String>) {
     }
 }
 
-fn walk(element: &Element, kind: Kind, out: &mut Vec<String>, slide: &mut usize) {
+fn walk(
+    element: &Element,
+    kind: Kind,
+    out: &mut Vec<String>,
+    slide: &mut usize,
+    tables: &mut usize,
+    truncated: &mut bool,
+) {
     if skippable(element) {
         return;
     }
@@ -181,13 +295,13 @@ fn walk(element: &Element, kind: Kind, out: &mut Vec<String>, slide: &mut usize)
                 return;
             }
             if element.local() == "table" {
-                collect_table(element, out);
+                *truncated |= collect_table(element, kind, out, tables);
                 return;
             }
         }
         Kind::Spreadsheet => {
             if element.local() == "table" {
-                collect_table(element, out);
+                *truncated |= collect_table(element, kind, out, tables);
                 return;
             }
         }
@@ -206,16 +320,20 @@ fn walk(element: &Element, kind: Kind, out: &mut Vec<String>, slide: &mut usize)
                 out.push(String::new());
                 return;
             }
+            if element.local() == "table" {
+                *truncated |= collect_table(element, kind, out, tables);
+                return;
+            }
         }
     }
     for child in &element.children {
         if let Node::Element(child) = child {
-            walk(child, kind, out, slide);
+            walk(child, kind, out, slide, tables, truncated);
         }
     }
 }
 
-pub(super) fn extract(data: &[u8], extension: &str) -> Result<String, ExtractionError> {
+pub(super) fn extract(data: &[u8], extension: &str) -> Result<OdfExtraction, ExtractionError> {
     let kind_name = match extension {
         ".odt" => "ODT",
         ".ods" => "ODS",
@@ -232,7 +350,16 @@ pub(super) fn extract(data: &[u8], extension: &str) -> Result<String, Extraction
     let root = parse_xml(&content, "content.xml")?;
     let mut out = Vec::new();
     let mut slide = 0usize;
-    walk(&root, kind, &mut out, &mut slide);
+    let mut tables = 0usize;
+    let mut truncated = false;
+    walk(
+        &root,
+        kind,
+        &mut out,
+        &mut slide,
+        &mut tables,
+        &mut truncated,
+    );
     while out.last().is_some_and(|line| line.is_empty()) {
         out.pop();
     }
@@ -242,8 +369,29 @@ pub(super) fn extract(data: &[u8], extension: &str) -> Result<String, Extraction
         )));
     }
     let mut text = out.join("\n");
+    let mut chars = 0usize;
+    let limited: String = text
+        .chars()
+        .take_while(|character| {
+            if chars >= MAX_ODF_CHARS {
+                return false;
+            }
+            chars += 1;
+            let _ = character;
+            true
+        })
+        .collect();
+    if limited.chars().count() < text.chars().count() {
+        truncated = true;
+        text = limited;
+        text.push_str("\n… [ODF extraction truncated at the bounded output limit]");
+    }
     text.push('\n');
-    Ok(text)
+    Ok(OdfExtraction {
+        text,
+        tables,
+        truncated,
+    })
 }
 
 #[cfg(test)]

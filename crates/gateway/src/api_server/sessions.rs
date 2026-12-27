@@ -531,10 +531,23 @@ fn runtime_lock_error(request: &RuntimeRequest) -> Option<Response> {
 }
 
 fn lock_payload(request: &RuntimeRequest, confirmed: bool) -> Value {
+    let mut model_options = request.model_options.clone();
+    if !model_options.contains_key("reasoning")
+        && !model_options.contains_key("reasoning_effort")
+        && let Some(reasoning) = request.options.reasoning.as_ref()
+    {
+        model_options.insert("reasoning".to_owned(), reasoning_metadata(reasoning));
+    }
+    if !model_options.contains_key("service_tier")
+        && !model_options.contains_key("fast")
+        && let Some(service_tier) = request.options.service_tier.as_ref()
+    {
+        model_options.insert("service_tier".to_owned(), json!(service_tier));
+    }
     json!({
         "provider": request.requested_provider,
         "model": request.requested_model,
-        "model_options": Value::Object(request.model_options.clone()),
+        "model_options": Value::Object(model_options),
         "route_source": request.route_source,
         "confirmed": confirmed,
         "updated_at": now_secs_f64(),

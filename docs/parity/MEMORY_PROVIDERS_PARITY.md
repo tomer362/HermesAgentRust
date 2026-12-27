@@ -157,10 +157,13 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 - **Dashboard/provider setup extras**: provider setup commands and dependency
   installation (`POST /api/memory/providers/{name}/setup` is a bounded
   status/declaration report only; submitted setup values are refused in favor of
-  `PUT .../config`), provider OAuth routes, `storage=provider` provider-owned
-  writers (no code load), `memory.provider` dynamic options in
+  `PUT .../config`), memory-provider plugin OAuth/login hooks, `storage=provider`
+  provider-owned writers (no code load), `memory.provider` dynamic options in
   `/api/config/schema`, and legacy `get_config_schema()` panels beyond
-  `config_schema.json` are not ported.
+  `config_schema.json` are not ported. The generic provider OAuth/token status
+  routes (`/api/providers/oauth*`) are now ported as a bounded dashboard slice
+  (`crates/gateway/src/api_server/dashboard/providers_admin.rs`) for the curated
+  provider catalog, not for arbitrary memory-provider plugins.
 - **Profile lifecycle hooks**: `on_profile_created`/`on_profile_renamed` provider
   callbacks and secret-scope hydration for provider hooks are not invoked (native
   provider code is not loaded); config/state cloning is ported.
