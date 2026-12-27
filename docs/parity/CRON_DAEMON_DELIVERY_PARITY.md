@@ -60,6 +60,50 @@ Follow-up depth over the opt-in cron scheduler daemon / gateway cron ticker
   - Lock contention skips and tick errors append `cron.scheduler` records to
     `logs/agent.log` (errors redacted) alongside the existing heartbeat/error markers.
 
+## Follow-up extension: multi-profile ticker, queue-only drain, archive retention, script timeout
+
+- **Multi-profile gateway ticker** (`crates/gateway/src/cron_ticker.rs`,
+  `crates/cli/src/cron_scheduler.rs`, `crates/cli/src/main.rs`):
+  - `spawn_profiles` re-enumerates profile homes every cycle (live enumerator), filters
+    homes that no longer exist on disk so a deleted profile is never resurrected, and
+    deduplicates repeated homes. `hermes gateway run` enumerates `default` plus every
+    named profile with an identity marker under the state root and appends the selected
+    `--profile` launch home when it lives outside that roster.
+  - Each profile is gated by `profile_gate_allows`: another live gateway process's
+    `gateway.pid` stands the profile down (no tick, no heartbeat); this process's own
+    record, missing/junk records and probe failures fail open. Gated/deleted profiles
+    keep no markers.
+  - Each profile has its own tick lock/ESTOP/drain checks, heartbeat/success/error
+    markers and `agent.log`; one profile's tick failure or panic does not cancel healthy
+    siblings. `cron status` on a profile reads its own markers.
+  - Cadence matches upstream `InProcessCronScheduler`: deadline scheduling with
+    overrun re-baseline, exponential fd-exhaustion (`EMFILE`/`ENFILE`) backoff capped at
+    15 minutes (`backoff_wait_seconds`), and a housekeeping queue watch across every
+    served profile that triggers **queue-only** drains (`CronTick::drain`) for changed
+    roots without re-anchoring the scheduled tick deadline.
+- **Queue-only handoff drain** (`crates/cli/src/cron_scheduler.rs`):
+  - New `drain_delivery_handoff` opens no store when `cron/deliveries.db` does not
+    exist (upstream `drain_delivery_queue` existence gate) and otherwise drains pending
+    handoff rows through the same live sender bridge/ledger without evaluating due jobs
+    or touching ticker markers. Dead-owner fencing now also logs
+    `WARNING cron.delivery_queue` to `agent.log`; ledger retry outcomes log at
+    `cron.scheduler` INFO/WARNING.
+  - `GatewayTicker::drain` wires the queue-only drain into the gateway ticker's
+    housekeeping watch for each profile.
+- **Archive capture / retention and monitor snapshots**
+  (`crates/cli/src/cron_output.rs`, `crates/cli/src/cron_scheduler.rs`):
+  - Run archives honor `cron.output_retention` (default 50, non-positive disables
+    pruning) instead of a fixed count, while non-`.md` files such as
+    `monitor_last_output.txt` are always preserved across rotation. Run documents stay
+    length-framed and `context_from` still reads newest-mtime usable archives.
+- **Script timeout overlay** (`crates/cli/src/cron_scheduler.rs`,
+  `crates/cli/src/main.rs`): `--script-timeout-seconds` > profile/process
+  `HERMES_CRON_SCRIPT_TIMEOUT` > `cron.script_timeout_seconds` > 3600s, matching
+  upstream `_get_script_timeout`; malformed env values log a warning and fall through.
+- **Parallel worker resolution**: `cron.max_parallel_jobs` accepts numeric YAML strings
+  as well as numbers (upstream `int(...)`), and an invalid `HERMES_CRON_MAX_PARALLEL`
+  also records a `cron.scheduler` warning in `agent.log`.
+
 ## Tests
 
 - `crates/cli/src/cron_incidents_cmd.rs`: fake-clock cooldown boundary, reminder and
@@ -80,7 +124,17 @@ Follow-up depth over the opt-in cron scheduler daemon / gateway cron ticker
   failing-tick `agent.log` record (alongside existing deadline/heartbeat/ESTOP tests).
 - `crates/cli/tests/cron_daemon.rs`: fake-clock daemon writes scheduler, monitor and
   redacted failure lines to `logs/agent.log`; `crates/cli/tests/cron_tick.rs` and
-  `cron_incidents.rs` cover tick/`cron run` log lines.
+  `cron_incidents.rs` cover tick/`cron run` log lines; config `cron.output_retention`
+  prunes run archives while preserving `monitor_last_output.txt`.
+- `crates/gateway/src/cron_ticker.rs`: fd-exhaustion backoff, profile home filtering and
+  own-vs-foreign gateway ownership gate, multi-profile queue watch, multi-profile tick
+  with failure isolation/gating/deleted-profile skip, and queue-only drain pass marker
+  isolation/ESTOP/lock behavior.
+- `crates/cli/src/cron_scheduler.rs`: script timeout env/config precedence,
+  profile-home enumeration (identity markers + launch home), queue-only handoff drain
+  without ticking due jobs, string `max_parallel_jobs`, and queue-drain writeback.
+- `crates/cli/src/cron_output.rs`: configurable retention, non-positive retention and
+  monitor snapshot preservation.
 
 ## Remaining gaps / parity notes
 
@@ -90,10 +144,12 @@ Follow-up depth over the opt-in cron scheduler daemon / gateway cron ticker
 - Warning-suppression policy is applied to cron failure/diagnostic delivery only; the
   broader gateway runtime diagnostics gates (`warning_notifications.py` across chat,
   CLI and API surfaces) are not ported.
-- Queue handoff remains an in-process enqueue/claim/send (pending rows from an external
-  worker or crashed process drain on the next pass); there is no detached worker
-  process. Ledger retry success still carries text only and does not re-mark an incident
-  alerted after a later retry.
-- The gateway ticker still covers the selected profile only (no cross-profile
-  multiplex enumeration or Desktop-vs-gateway owner probe beyond the shared profile
-  lock).
+- The gateway ticker ticks every local profile server-side, but the port has no
+  Desktop-owned dashboard ticker fallback and no hot-serve/profile-reservation set:
+  enumeration is a live directory read each cycle and the ownership gate only probes a
+  profile's own `gateway.pid` (no published multiplexer `served_profiles` roster). The
+  in-process duplicate-spawn guard keys multiplex loops by state root and single-profile
+  loops by profile root, not by every served home.
+- Queue-only handoff drain is still in-process (no detached gateway drain process);
+  ledger retry rows remain text-only and a later retry success still does not re-mark a
+  failure incident alerted.

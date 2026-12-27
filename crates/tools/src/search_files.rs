@@ -417,7 +417,7 @@ impl Directory {
 pub fn definition() -> serde_json::Value {
     serde_json::json!({
         "name": "search_files",
-        "description": "Find workspace paths by filename glob or search file contents with a line regex.",
+        "description": "Find workspace paths by filename glob or search file contents with a line regex. Recognized documents (.pdf, Office, OpenDocument, RTF, EPUB, notebooks, SQLite) are extracted offline through the same bounded converters as read_file before matching; extracted matches are redacted and results report documents_searched/documents_skipped with an offline notice for skipped documents.",
         "parameters": {
             "type": "object",
             "properties": {
