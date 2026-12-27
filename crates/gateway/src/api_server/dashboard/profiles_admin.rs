@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -38,6 +39,7 @@ use hermes_config::profile_meta::read_meta;
 use hermes_config::profile_remove::{gateway_running, stop_gateway};
 use hermes_config::profile_transfer;
 use hermes_config::profiles::{Profiles, normalize_name};
+use hermes_tools::memory_provider::RegistryProfileLifecycleHook;
 
 fn state_root(profile_root: &Path) -> PathBuf {
     let Some(parent) = profile_root.parent() else {
@@ -238,8 +240,10 @@ pub(super) async fn create_profile(
     let name_for_write = name.clone();
     let source_for_write = source_name.clone();
     let description_for_write = description.clone();
+    let memory_registry = state.dashboard.memory_registry();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
-        let profiles = profiles_for_state_root(&root)?;
+        let profiles = profiles_for_state_root(&root)?
+            .with_lifecycle_hook(Arc::new(RegistryProfileLifecycleHook::new(memory_registry)));
         let source = match source_for_write.as_deref() {
             Some(source) => {
                 let details = profiles.show_details(source).map_err(|error| {
@@ -418,8 +422,10 @@ pub(super) async fn rename_profile(
     let root = state.profile_root.clone();
     let old_for_write = name.clone();
     let new_for_write = new_name.clone();
+    let memory_registry = state.dashboard.memory_registry();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
-        let profiles = profiles_for_state_root(&root)?;
+        let profiles = profiles_for_state_root(&root)?
+            .with_lifecycle_hook(Arc::new(RegistryProfileLifecycleHook::new(memory_registry)));
         let (old_canon, old_dir) = profiles
             .rename_preflight(&old_for_write, &new_for_write)
             .map_err(|error| {

@@ -2332,7 +2332,9 @@ async fn run() -> Result<()> {
 
     // `Profiles::at` resolves a selected profile directory (`<state>/profiles/<name>`) back to
     // its state root, so every command (including completion) works from either launch form.
-    let profiles = Profiles::at(root)?;
+    let profiles = Profiles::at(root)?.with_lifecycle_hook(
+        crate::memory_host::profile_lifecycle_hook(crate::memory_host::default_registry()),
+    );
     let profiles_dir = profiles.state_root().join("profiles");
 
     match cli.action {

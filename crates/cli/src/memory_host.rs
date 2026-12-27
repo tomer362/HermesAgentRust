@@ -13,6 +13,13 @@ use hermes_runtime::TurnHooks;
 use hermes_tools::memory_provider::{MemoryManager, MemoryProviderRegistry};
 use hermes_tools::memory_turn::{CompositeTurnHooks, MemoryTurnHooks};
 
+/// Attach the default registry's provider lifecycle hook (on_profile_created / on_profile_renamed).
+pub fn profile_lifecycle_hook(
+    registry: MemoryProviderRegistry,
+) -> Arc<dyn hermes_config::profile_memory_config::ProfileLifecycleHook> {
+    Arc::new(hermes_tools::memory_provider::RegistryProfileLifecycleHook::new(registry))
+}
+
 /// Registry used by the native CLI. External provider plugin code is not loaded in this
 /// bounded port; native providers can be registered here by future slices/tests.
 pub fn default_registry() -> MemoryProviderRegistry {
