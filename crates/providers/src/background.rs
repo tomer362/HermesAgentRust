@@ -27,9 +27,11 @@ impl BackgroundWorker for ThreadWorker {
 
 /// Deterministic worker used by unit/integration tests: tasks are queued and only run when
 /// [`ManualWorker::run_pending`] is called. Queue state is shared across clones.
+type ManualTask = (String, Box<dyn FnOnce() + Send + 'static>);
+
 #[derive(Clone, Default)]
 pub struct ManualWorker {
-    tasks: std::sync::Arc<Mutex<Vec<(String, Box<dyn FnOnce() + Send + 'static>)>>>,
+    tasks: std::sync::Arc<Mutex<Vec<ManualTask>>>,
 }
 
 impl ManualWorker {

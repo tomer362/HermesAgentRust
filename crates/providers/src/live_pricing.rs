@@ -753,7 +753,7 @@ impl PricingPrewarmer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = last.get(profile_key).copied() {
             let elapsed = now - previous;
-            if elapsed >= 0.0 && elapsed < DAILY_PRICING_REFRESH_SECONDS {
+            if (0.0..DAILY_PRICING_REFRESH_SECONDS).contains(&elapsed) {
                 return false;
             }
         }
