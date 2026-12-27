@@ -412,7 +412,121 @@ pub struct InstalledProvider {
     pub schema_error: Option<String>,
 }
 
+/// One external (non-pip) dependency declared in a provider manifest's `external_dependencies`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderExternalDependency {
+    pub name: String,
+    pub check: String,
+    pub install: String,
+}
+
+impl ProviderExternalDependency {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "name": self.name,
+            "check": self.check,
+            "install": self.install,
+        })
+    }
+}
+
 impl InstalledProvider {
+    fn manifest_object(&self) -> Option<&Map<String, Value>> {
+        self.manifest.as_ref().and_then(Value::as_object)
+    }
+
+    fn manifest_string_list(&self, key: &str) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let Some(items) = self
+            .manifest_object()
+            .and_then(|manifest| manifest.get(key))
+            .and_then(Value::as_array)
+        else {
+            return out;
+        };
+        for item in items {
+            let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            if seen.insert(text.to_owned()) {
+                out.push(text.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Declared Python/pip requirements from the manifest (`pip_dependencies` then
+    /// `python_dependencies`). Native dependency preparation is not executed here.
+    pub fn pip_dependencies(&self) -> Vec<String> {
+        let mut deps = self.manifest_string_list("pip_dependencies");
+        for entry in self.manifest_string_list("python_dependencies") {
+            if !deps.contains(&entry) {
+                deps.push(entry);
+            }
+        }
+        deps
+    }
+
+    /// Declared external sidecar dependencies (`name`, `check`, `install`), bounded and trimmed.
+    pub fn external_dependencies(&self) -> Vec<ProviderExternalDependency> {
+        let Some(items) = self
+            .manifest_object()
+            .and_then(|manifest| manifest.get("external_dependencies"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in items {
+            let Some(object) = item.as_object() else {
+                continue;
+            };
+            let field = |key: &str| {
+                object
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let dependency = ProviderExternalDependency {
+                name: field("name"),
+                check: field("check"),
+                install: field("install"),
+            };
+            if !dependency.name.is_empty()
+                || !dependency.check.is_empty()
+                || !dependency.install.is_empty()
+            {
+                out.push(dependency);
+            }
+        }
+        out
+    }
+
+    /// Passive setup/readiness declaration payload. Dependency checks are never executed while
+    /// rendering a panel, so a declared dependency reports `dependencies_installed: false`.
+    pub fn setup_info_payload(&self) -> Value {
+        let pip_dependencies = self.pip_dependencies();
+        let external_dependencies = self.external_dependencies();
+        let declared = !pip_dependencies.is_empty() || !external_dependencies.is_empty();
+        serde_json::json!({
+            "name": self.name,
+            "description": self.description,
+            "schema_fields": self.schema.as_ref().map_or(0, |schema| schema.fields.len()),
+            "schema": self.schema.as_ref().map(ProviderConfigSchema::dashboard_json),
+            "pip_dependencies": pip_dependencies,
+            "python_dependencies_declared": !self.pip_dependencies().is_empty(),
+            "external_dependencies": external_dependencies
+                .iter()
+                .map(ProviderExternalDependency::to_json)
+                .collect::<Vec<_>>(),
+            "required_env": self.required_env(),
+            "dependencies_installed": !declared,
+        })
+    }
+
     /// Environment variables the provider declares as needed (`requires_env` + schema env keys).
     pub fn required_env(&self) -> Vec<String> {
         let mut env_vars = BTreeSet::new();
@@ -601,6 +715,12 @@ pub fn find_installed_provider(profile: &Path, name: &str) -> Option<InstalledPr
     installed_providers(profile)
         .into_iter()
         .find(|provider| provider.name == name.trim())
+}
+
+/// Whether a discovered provider directory is parked by `plugins.disabled`.
+pub fn is_provider_parked(profile: &Path, name: &str) -> bool {
+    find_installed_provider(profile, name)
+        .is_some_and(|provider| provider_is_parked(profile, &provider))
 }
 
 fn provider_is_parked(profile: &Path, provider: &InstalledProvider) -> bool {

@@ -3,11 +3,13 @@
 use std::sync::{Arc, Mutex};
 
 use hermes_config::memory_provider::MemoryProviderConfig;
+use hermes_config::profile_create::CreateOptions;
+use hermes_config::profiles::Profiles;
 use hermes_contracts::ToolCall;
 use hermes_runtime::{ToolDispatcher, ToolPreparation};
 use hermes_tools::memory_provider::{
     MemoryManager, MemoryProvider, MemoryProviderInit, MemoryProviderRegistry, ProviderToolContext,
-    RecallStatus, TurnStartContext, normalize_rewrite,
+    RecallStatus, RegistryProfileLifecycleHook, TurnStartContext, normalize_rewrite,
 };
 use hermes_tools::{Tools, Toolset};
 use serde_json::{Value, json};
@@ -24,6 +26,8 @@ struct FakeState {
     tool_calls: Vec<(String, Value)>,
     messages_seen: Vec<Value>,
     last_author: Option<String>,
+    factory_calls: usize,
+    lifecycle_calls: Vec<String>,
 }
 
 struct FakeProvider {
@@ -731,4 +735,136 @@ fn guide_events(state: &Arc<Mutex<FakeState>>) {
             .any(|event| event.starts_with("init:sess-9:cli:")),
         "{events:?}"
     );
+}
+
+struct LifecycleProvider {
+    state: Arc<Mutex<FakeState>>,
+}
+
+impl MemoryProvider for LifecycleProvider {
+    fn name(&self) -> &str {
+        "recorder"
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn on_profile_created(&mut self, profile_name: &str, hermes_home: &std::path::Path) {
+        let secret = hermes_config::secret_scope::get_secret("PROBE_PROFILE_KEY");
+        let caller_only = hermes_config::secret_scope::get_secret("PATH");
+        self.state.lock().unwrap().lifecycle_calls.push(format!(
+            "created:{profile_name}:{}:{secret:?}:{caller_only:?}",
+            hermes_home.display()
+        ));
+    }
+
+    fn on_profile_renamed(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+        hermes_home: &std::path::Path,
+    ) {
+        let secret = hermes_config::secret_scope::get_secret("PROBE_PROFILE_KEY");
+        self.state.lock().unwrap().lifecycle_calls.push(format!(
+            "renamed:{old_name}:{new_name}:{}:{secret:?}",
+            hermes_home.display()
+        ));
+    }
+}
+
+#[test]
+fn profile_lifecycle_hooks_receive_hydrated_secrets_and_follow_env_refs() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path();
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(
+        root.join("config.yaml"),
+        "memory:\n  provider: ${PROBE_MEMORY_PROVIDER}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".env"),
+        "PROBE_MEMORY_PROVIDER=recorder\nPROBE_PROFILE_KEY=clone-value\n",
+    )
+    .unwrap();
+    let lifecycle = Arc::new(Mutex::new(FakeState::default()));
+    let mut registry = MemoryProviderRegistry::new();
+    let state_for_factory = Arc::clone(&lifecycle);
+    registry.register("recorder", move || {
+        state_for_factory.lock().unwrap().factory_calls += 1;
+        Ok(Box::new(LifecycleProvider {
+            state: Arc::clone(&state_for_factory),
+        }))
+    });
+    let profiles = Profiles::at(root.to_path_buf())
+        .unwrap()
+        .with_lifecycle_hook(Arc::new(RegistryProfileLifecycleHook::new(registry)));
+
+    // A fresh profile with no external provider never hydrates/loads the provider.
+    profiles.create("fresh").unwrap();
+    assert_eq!(lifecycle.lock().unwrap().factory_calls, 0);
+
+    // Cloning carries memory.provider/.env; the hook sees the clone's own secret, not the
+    // caller's process environment (PATH exists in the process but not in the profile scope).
+    assert!(std::env::var("PATH").is_ok());
+    let created = profiles
+        .create_with(
+            "work",
+            &CreateOptions {
+                clone_from: Some(root.to_path_buf()),
+                ..CreateOptions::default()
+            },
+        )
+        .unwrap();
+    let renamed = profiles.rename("work", "job").unwrap();
+    let guard = lifecycle.lock().unwrap();
+    assert_eq!(guard.factory_calls, 2);
+    assert_eq!(
+        guard.lifecycle_calls,
+        vec![
+            format!(
+                "created:work:{}:Some(\"clone-value\"):None",
+                created.display()
+            ),
+            format!(
+                "renamed:work:job:{}:Some(\"clone-value\")",
+                renamed.display()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn lifecycle_hook_is_best_effort_when_provider_hook_panics() {
+    struct Panics;
+    impl MemoryProvider for Panics {
+        fn name(&self) -> &str {
+            "panics"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn on_profile_created(&mut self, _profile_name: &str, _hermes_home: &std::path::Path) {
+            panic!("provider hook boom");
+        }
+    }
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path();
+    std::fs::write(root.join("config.yaml"), "memory:\n  provider: panics\n").unwrap();
+    let mut registry = MemoryProviderRegistry::new();
+    registry.register("panics", || Ok(Box::new(Panics)));
+    let profiles = Profiles::at(root.to_path_buf())
+        .unwrap()
+        .with_lifecycle_hook(Arc::new(RegistryProfileLifecycleHook::new(registry)));
+    let created = profiles
+        .create_with(
+            "work",
+            &CreateOptions {
+                clone_from: Some(root.to_path_buf()),
+                ..CreateOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(created.is_dir());
 }

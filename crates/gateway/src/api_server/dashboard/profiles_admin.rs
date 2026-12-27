@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -39,6 +40,7 @@ use hermes_config::profile_provision::{self, ProvisionOptions};
 use hermes_config::profile_remove::{gateway_running, stop_gateway};
 use hermes_config::profile_transfer;
 use hermes_config::profiles::{Profiles, normalize_name};
+use hermes_tools::memory_provider::RegistryProfileLifecycleHook;
 
 fn state_root(profile_root: &Path) -> PathBuf {
     let Some(parent) = profile_root.parent() else {
@@ -316,8 +318,10 @@ pub(super) async fn create_profile(
     let name_for_write = name.clone();
     let source_for_write = source_name.clone();
     let description_for_write = description.clone();
+    let memory_registry = state.dashboard.memory_registry();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
-        let profiles = profiles_for_state_root(&root)?;
+        let profiles = profiles_for_state_root(&root)?
+            .with_lifecycle_hook(Arc::new(RegistryProfileLifecycleHook::new(memory_registry)));
         let source = match source_for_write.as_deref() {
             Some(source) => {
                 let details = profiles.show_details(source).map_err(|error| {
@@ -593,8 +597,10 @@ pub(super) async fn rename_profile(
     let root = state.profile_root.clone();
     let old_for_write = name.clone();
     let new_for_write = new_name.clone();
+    let memory_registry = state.dashboard.memory_registry();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
-        let profiles = profiles_for_state_root(&root)?;
+        let profiles = profiles_for_state_root(&root)?
+            .with_lifecycle_hook(Arc::new(RegistryProfileLifecycleHook::new(memory_registry)));
         let (old_canon, old_dir) = profiles
             .rename_preflight(&old_for_write, &new_for_write)
             .map_err(|error| {
@@ -615,12 +621,15 @@ pub(super) async fn rename_profile(
         let new_dir = profiles
             .rename(&old_canon, &new_for_write)
             .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
-        let retargeted = profiles.retarget_active(&old_canon, &new_for_write);
         let new_canon = new_dir
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::to_owned)
             .unwrap_or_else(|| new_for_write.clone());
+        let _ =
+            hermes_sqlite::rekey_profile_identity(profiles.state_root(), &old_canon, &new_canon);
+        let _ = hermes_sqlite::rekey_profile_identity(&new_dir, &old_canon, &new_canon);
+        let retargeted = profiles.retarget_active(&old_canon, &new_for_write);
         Ok(json!({
             "ok": true,
             "name": new_canon,
@@ -1012,6 +1021,7 @@ pub(super) async fn delete_profile(
         profiles
             .remove_dir(&dir)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+        let _ = hermes_sqlite::purge_profile_identity(profiles.state_root(), &canon);
         Ok(json!({
             "ok": true,
             "name": canon,

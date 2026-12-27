@@ -66,6 +66,21 @@ fn is_spawn_credential(name: &str) -> bool {
 }
 
 impl ProfileEnv {
+    /// Load only the profile's own `.env` layer; project, managed and process layers are excluded.
+    /// Used by the profile secret scope so a hook sees the target profile's secrets and never a
+    /// caller shell fallback.
+    pub fn load_profile_only(profile_root: &Path) -> Self {
+        let user_path = profile_root.join(ENV_FILE);
+        let mut layers = Vec::new();
+        if let Some(assignments) = read_env_file(&user_path, "profile .env") {
+            layers.push(Layer {
+                assignments,
+                override_layer: true,
+            });
+        }
+        Self { layers, root: None }
+    }
+
     /// Read the profile's `.env`, `.op.env`, the project directory's `.env` and the
     /// administrator-managed `.env` (from `$HERMES_MANAGED_DIR`, launch-only).
     pub fn load(profile_root: &Path) -> Self {

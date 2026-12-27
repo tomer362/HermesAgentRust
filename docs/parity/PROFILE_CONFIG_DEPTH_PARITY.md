@@ -5,6 +5,8 @@ Upstream pinned at `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10
 `profiles_config.py`, `profile_cmd.py`, `profile_model_seed.py`,
 `hermes_cli/config.py`, `config_value_checks.py`, `config_migrations.py`,
 `hermes_cli/skin_cmd.py`, and `hermes_cli/web_routers/profiles.py`.
+See also `SESSION_IMPORT_MIGRATION_DEPTH_PARITY.md` for profile identity rekey/purge, clone/import
+config migration, `--sync-imports`, Relay config migration, and profile transfer compatibility.
 
 ## Implemented
 

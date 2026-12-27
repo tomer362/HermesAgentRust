@@ -52,6 +52,7 @@ mod mcp_list;
 mod memory_cmd;
 mod memory_host;
 mod migrate_agent;
+mod migrate_relay;
 mod migrate_xai;
 mod moa_cmd;
 mod model_cmd;
@@ -246,6 +247,15 @@ enum MigrateAction {
         /// Skip the timestamped backup when applying.
         #[arg(long)]
         no_backup: bool,
+    },
+    /// Convert legacy NeMo Relay exporter variables into relay-plugins.toml.
+    Relay {
+        /// Migrate the default home and every named profile.
+        #[arg(long)]
+        all_profiles: bool,
+        /// Skip activating the generated file through Relay's validator (not available here).
+        #[arg(long)]
+        no_validate: bool,
     },
 }
 
@@ -2311,6 +2321,8 @@ enum ProfileAction {
     },
     /// Rename a profile ('default': sets a display name; id unchanged).
     Rename { old_name: String, new_name: String },
+    /// Retry session/routing/kanban identity migration for a renamed profile.
+    MigrateIdentity { old_name: String, new_name: String },
     /// Show a profile's distribution manifest.
     Info { profile_name: String },
     /// Export a profile to a tar.gz archive.
@@ -2440,7 +2452,9 @@ async fn run() -> Result<()> {
 
     // `Profiles::at` resolves a selected profile directory (`<state>/profiles/<name>`) back to
     // its state root, so every command (including completion) works from either launch form.
-    let profiles = Profiles::at(root)?;
+    let profiles = Profiles::at(root)?.with_lifecycle_hook(
+        crate::memory_host::profile_lifecycle_hook(crate::memory_host::default_registry()),
+    );
     let profiles_dir = profiles.state_root().join("profiles");
 
     match cli.action {
@@ -3300,6 +3314,9 @@ async fn run() -> Result<()> {
                 } => profile_cmd::alias(&profiles, &profile_name, alias_name.as_deref(), remove),
                 ProfileAction::Rename { old_name, new_name } => {
                     profile_cmd::rename(&profiles, &old_name, &new_name)
+                }
+                ProfileAction::MigrateIdentity { old_name, new_name } => {
+                    profile_cmd::migrate_identity(&profiles, &old_name, &new_name)
                 }
                 ProfileAction::Info { profile_name } => {
                     profile_cmd::guard(profile_info::info(profiles.state_root(), &profile_name))
@@ -4689,6 +4706,17 @@ async fn run() -> Result<()> {
             let code = match action {
                 Some(MigrateAction::Xai { apply, no_backup }) => {
                     migrate_xai::run(&root, apply, no_backup)?;
+                    0
+                }
+                Some(MigrateAction::Relay {
+                    all_profiles,
+                    no_validate: _,
+                }) => {
+                    if all_profiles {
+                        migrate_relay::run_all(profiles.state_root())?
+                    } else {
+                        migrate_relay::run_single(&root)?
+                    }
                     0
                 }
                 Some(MigrateAction::Openclaw {

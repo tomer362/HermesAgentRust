@@ -28,14 +28,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
+use hermes_config::auxiliary_config::{AuxiliaryTaskSettings, task_settings_for_profile};
 use hermes_config::memory::MemoryConfig;
 use hermes_config::model::{CacheTtl, CacheTtlCeilings, ReasoningConfig};
 use hermes_config::providers::CustomProviders;
 use hermes_config::review::ReviewConfig;
 use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::{
-    AdapterError, ApprovalDecision, Session, ToolDispatcher, ToolEffect, ToolPreparation,
-    TurnInput, TurnLimits, pricing::UsageRecord, run_turn,
+    AdapterError, ApprovalDecision, Model as _, Session, ToolDispatcher, ToolEffect,
+    ToolPreparation, TurnInput, TurnLimits, pricing::UsageRecord, run_turn,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -1255,7 +1256,7 @@ async fn run_review(
         CancellationToken::new(),
         TurnLimits {
             max_model_calls: MAX_MODEL_CALLS,
-            timeout: REVIEW_TIMEOUT,
+            timeout: review_timeout(&setup.root),
             compaction: None,
         },
     )
@@ -1283,8 +1284,48 @@ async fn record_usage(setup: &ReviewSetup, parent: &SessionId, usage: &[UsageRec
     }
 }
 
+fn review_task_settings(root: &std::path::Path) -> AuxiliaryTaskSettings {
+    hermes_config::profile_config::read_config(root)
+        .ok()
+        .and_then(|raw| task_settings_for_profile(root, &raw, "background_review").ok())
+        .unwrap_or_default()
+}
+
+fn review_timeout(root: &std::path::Path) -> Duration {
+    let settings = review_task_settings(root);
+    Duration::from_secs_f64(
+        settings
+            .timeout_seconds
+            .map(|seconds| seconds.max(0.001))
+            .unwrap_or(REVIEW_TIMEOUT.as_secs_f64()),
+    )
+}
+
+fn configure_review_model(
+    mut model: ChatModel,
+    settings: &AuxiliaryTaskSettings,
+    main_reasoning: &Option<ReasoningConfig>,
+) -> ChatModel {
+    if let Some(extra_body) = &settings.extra_body
+        && extra_body
+            .as_object()
+            .is_none_or(|object| !object.is_empty())
+    {
+        model = model.with_extra_body(Some(extra_body.clone()));
+    }
+    model.set_reasoning(
+        settings
+            .reasoning_effort
+            .clone()
+            .or_else(|| main_reasoning.clone()),
+    );
+    model.set_max_output_tokens(settings.max_tokens);
+    model
+}
+
 /// The review fork's model: its own route when `auxiliary.background_review` resolves, else a
-/// client on the main route (never streaming).
+/// client on the main route (never streaming). Task `extra_body`, `reasoning_effort` and
+/// `max_tokens` apply on either route; the task timeout bounds the review turn.
 fn build_model(
     setup: &ReviewSetup,
     main: &MainRoute,
@@ -1293,6 +1334,7 @@ fn build_model(
     system_prompt: Option<String>,
     session_id: Option<&str>,
 ) -> anyhow::Result<(ChatModel, bool)> {
+    let settings = review_task_settings(&setup.root);
     if let Some(route) = &config.route {
         match auxiliary::resolve_for_native(
             &setup.root,
@@ -1304,7 +1346,12 @@ fn build_model(
             system_prompt.clone(),
             &main.native,
         ) {
-            Some((model, _label)) => return Ok((model, true)),
+            Some((model, _label)) => {
+                return Ok((
+                    configure_review_model(model, &settings, &main.reasoning),
+                    true,
+                ));
+            }
             None => eprintln!(
                 "\u{26A0} auxiliary.background_review.provider='{}' (model '{}') could not be routed; falling back to the main model",
                 route.provider.as_deref().unwrap_or(""),
@@ -1335,7 +1382,10 @@ fn build_model(
         Some(route) => providers::finish(built, route)?,
         None => built,
     };
-    Ok((built, false))
+    Ok((
+        configure_review_model(built, &settings, &main.reasoning),
+        false,
+    ))
 }
 
 #[cfg(test)]

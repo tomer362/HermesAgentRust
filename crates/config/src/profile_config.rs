@@ -3,8 +3,27 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail, ensure};
+
+/// Optional profile-config migration hook installed by the CLI (`config migrate`). A cloned or
+/// imported profile whose `config.yaml` predates the schema is migrated non-interactively before
+/// publication, mirroring upstream `profiles_config._migrate_profile_config_if_outdated`.
+type ConfigMigrator = fn(&Path);
+
+static PROFILE_CONFIG_MIGRATOR: OnceLock<ConfigMigrator> = OnceLock::new();
+
+pub fn install_profile_config_migrator(migrator: ConfigMigrator) {
+    let _ = PROFILE_CONFIG_MIGRATOR.set(migrator);
+}
+
+/// Run the installed migrator (if any) on *root*; callers suppress migration failures.
+pub fn migrate_profile_config_if_outdated(root: &Path) {
+    if let Some(migrate) = PROFILE_CONFIG_MIGRATOR.get() {
+        migrate(root);
+    }
+}
 
 pub const CONFIG_MARKER: &str = "config.yaml";
 pub const SOUL_FILE: &str = "SOUL.md";
@@ -325,32 +344,6 @@ pub fn write_config_text(root: &Path, content: &str) -> Result<()> {
         .map_err(|error| error.error)
         .context("replace profile config")?;
     Ok(())
-}
-
-type ProfileConfigMigrator = fn(&Path);
-
-static PROFILE_CONFIG_MIGRATOR: std::sync::Mutex<Option<ProfileConfigMigrator>> =
-    std::sync::Mutex::new(None);
-
-/// Install the silent, non-interactive config migrator used for freshly cloned or imported
-/// profiles (the CLI wires its `hermes config migrate` implementation here). Library-only callers
-/// that never install a migrator keep copied configs unchanged until the user runs a migration.
-pub fn install_profile_config_migrator(migrator: ProfileConfigMigrator) {
-    if let Ok(mut slot) = PROFILE_CONFIG_MIGRATOR.lock() {
-        *slot = Some(migrator);
-    }
-}
-
-/// Best-effort migration of an outdated profile `config.yaml` before publication. A missing
-/// config or a missing/failing migrator never fails profile creation or import.
-pub fn migrate_profile_config_if_outdated(profile_dir: &Path) {
-    if fs::symlink_metadata(profile_dir.join(CONFIG_MARKER)).is_err() {
-        return;
-    }
-    let migrator = PROFILE_CONFIG_MIGRATOR.lock().ok().and_then(|slot| *slot);
-    if let Some(migrator) = migrator {
-        migrator(profile_dir);
-    }
 }
 
 /// Persist `approvals.mode` in the profile's `config.yaml` (`set_config_value`).

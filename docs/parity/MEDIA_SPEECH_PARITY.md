@@ -140,9 +140,11 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   so those sources pass through or fail with a convert hint for crop/downscale; PNG-only
   re-encoding can be larger than JPEG for photos; OpenAI image editing still uses repeated
   multipart `image` parts rather than the SDK's array shape.
-- **Vision/video analysis**: native multimodal tool-result attach fast path, history embed
-  budgets/repeat-image caps, duplicate-image refusal and computer-use screenshot shrinking are
-  not ported. Region crop/downscale works for PNG/BMP only. Anthropic is sent the Messages wire
+- **Vision/video analysis**: `auxiliary.vision.max_tokens` is forwarded on all three wire shapes,
+  but the auxiliary client's `fallback_chain`, transient retry/backoff ladder and OAuth refresh
+  rungs are not wired into this tool's native wire implementation. Native multimodal
+  tool-result attach fast path, history embed budgets/repeat-image caps, duplicate-image refusal
+  and computer-use screenshot shrinking are not ported. Region crop/downscale works for PNG/BMP only. Anthropic is sent the Messages wire
   shape with image/video blocks (the real Anthropic API does not accept video frames; providers
   supporting Anthropic-compatible video may); Gemini native base normalization is limited to a
   version-segment check (no Vertex Express `/publishers/google` completion). Video frame
