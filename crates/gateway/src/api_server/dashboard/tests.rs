@@ -76,6 +76,7 @@ pub(super) fn test_state(
         response_locks: Arc::new(ResponseLocks::default()),
         processes: Arc::default(),
         reviews: Arc::default(),
+        memory_sessions: Arc::default(),
         dashboard,
         metrics: Arc::new(super::super::ApiMetrics::default()),
         ws_chat: Arc::new(RpcServer::new(root.to_path_buf(), runner)),

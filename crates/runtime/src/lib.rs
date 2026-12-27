@@ -92,6 +92,12 @@ pub trait Model: Send {
     /// Override the output token cap (`max_tokens`) for the next reply, or clear it with
     /// `None`. Used by the truncation ladder when retrying a cut-off tool call. Default: no-op.
     fn set_max_output_tokens(&mut self, _cap: Option<u64>) {}
+
+    /// The configured base output token cap, preserved across turn iterations unless the
+    /// truncation ladder temporarily boosts it. Default: `None`.
+    fn max_output_tokens(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Which model answers a compaction summary request.
@@ -731,6 +737,7 @@ async fn run_turn_core(
     let mut truncation_ladder: Option<truncation::TruncationLadder> = None;
     let mut request_tail: Vec<Message> = Vec::new();
     let mut pending_hint: Option<&'static str> = None;
+    let base_output_cap = model.max_output_tokens();
     let mut output_cap: Option<u64> = None;
     let mut guard = session
         .compaction_guard()
@@ -1107,7 +1114,7 @@ async fn run_turn_core(
             request.extend(request_tail.iter().cloned());
             let request = empty::apply_request_hint(&request, pending_hint);
             pending_hint = None;
-            model.set_max_output_tokens(output_cap);
+            model.set_max_output_tokens(output_cap.or(base_output_cap));
             let mut output = TextOutput {
                 events: &events,
                 response: String::new(),
@@ -1226,7 +1233,7 @@ async fn run_turn_core(
                     truncation_ladder = None;
                     request_tail.clear();
                     output_cap = None;
-                    model.set_max_output_tokens(None);
+                    model.set_max_output_tokens(base_output_cap);
                     break (
                         ModelStep::Text(final_response, reasoning),
                         prompt_tokens,
@@ -1268,7 +1275,7 @@ async fn run_turn_core(
                     truncation_ladder = None;
                     request_tail.clear();
                     output_cap = None;
-                    model.set_max_output_tokens(None);
+                    model.set_max_output_tokens(base_output_cap);
                     break (
                         ModelStep::Tools {
                             calls,
@@ -1325,7 +1332,7 @@ async fn run_turn_core(
                             truncation_ladder = None;
                             request_tail.clear();
                             output_cap = None;
-                            model.set_max_output_tokens(None);
+                            model.set_max_output_tokens(base_output_cap);
                             break (ModelStep::Text(response, Vec::new()), prompt_tokens, usage);
                         }
                     }

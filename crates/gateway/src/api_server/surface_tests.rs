@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::State;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, body::Bytes};
 use hermes_sqlite::SqliteResponseStore;
+use hermes_tools::memory_provider::{MemoryProvider, MemoryProviderInit, MemoryProviderRegistry};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
@@ -49,6 +51,7 @@ fn test_state() -> (TempDir, GatewayState) {
         response_locks: Arc::new(ResponseLocks::default()),
         processes: Arc::default(),
         reviews: Arc::default(),
+        memory_sessions: Arc::default(),
         dashboard: Arc::new(
             super::dashboard::DashboardState::from_environment(&root)
                 .expect("test dashboard state"),
@@ -1179,6 +1182,177 @@ async fn room_dispatch_grants_run_scope_status_and_close() {
     assert_eq!(body["object"], "hermes.room_member.run_close");
     assert_eq!(body["closed"], false);
     assert_eq!(body["run_id"], run_id);
+}
+
+#[derive(Clone)]
+struct CaptureState(Arc<Mutex<Vec<Value>>>);
+
+async fn capture_completions(
+    State(state): State<CaptureState>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    state.0.lock().unwrap().push(body);
+    Json(json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "Mock reply"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    }))
+}
+
+#[tokio::test]
+async fn gateway_cache_reuses_one_memory_manager_across_session_turns() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let provider_app = Router::new()
+        .route("/v1/chat/completions", post(capture_completions))
+        .with_state(CaptureState(Arc::clone(&requests)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, provider_app).await.unwrap();
+    });
+    let base_url = format!("http://{address}/v1");
+
+    let (_directory, state) = test_state();
+    std::fs::write(
+        state.profile_root.join("config.yaml"),
+        format!(
+            "model:\n  default: test-model\n  base_url: {base_url}\nplatform_toolsets:\n  api_server: [memory]\nmemory:\n  provider: fake\n"
+        ),
+    )
+    .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+
+    struct CachingProvider {
+        events: Arc<Mutex<Vec<String>>>,
+        queued: String,
+    }
+    impl MemoryProvider for CachingProvider {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn initialize(&mut self, session_id: &str, context: &MemoryProviderInit) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("init:{session_id}:{}", context.platform));
+        }
+        fn prefetch(&mut self, query: &str, session_id: &str) -> String {
+            let mut events = self.events.lock().unwrap();
+            events.push(format!("prefetch:{session_id}:{query}"));
+            let out = std::mem::take(&mut self.queued);
+            events.push(format!("prefetch_out:{out:?}"));
+            out
+        }
+        fn queue_prefetch(&mut self, query: &str, session_id: &str) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("queue:{session_id}:{query}"));
+            self.queued = format!("- cached for {query}");
+        }
+        fn sync_turn(
+            &mut self,
+            _user_content: &str,
+            _assistant_content: &str,
+            session_id: &str,
+            _messages: Option<&[Value]>,
+            _turn_author: Option<&Value>,
+        ) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("sync:{session_id}"));
+        }
+    }
+
+    let mut registry = MemoryProviderRegistry::new();
+    let events_for_factory = Arc::clone(&events);
+    registry.register("fake", move || {
+        Ok(Box::new(CachingProvider {
+            events: Arc::clone(&events_for_factory),
+            queued: String::new(),
+        }))
+    });
+    state.dashboard.set_memory_registry(registry);
+    let app = app(state);
+
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        "/api/sessions",
+        Some(KEY),
+        Some(json!({"id": "cache-session", "source": "api_server"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for message in ["remember tea", "what tea"] {
+        let (status, body, _) = request(
+            &app,
+            Method::POST,
+            "/api/sessions/cache-session/chat",
+            Some(KEY),
+            Some(json!({"message": message})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["message"]["content"], json!("Mock reply"));
+    }
+
+    let events = events.lock().unwrap().clone();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.starts_with("init:"))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"init:cache-session:api_server".to_owned()),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"prefetch:cache-session:remember tea".to_owned()),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"queue:cache-session:remember tea".to_owned()),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"prefetch:cache-session:what tea".to_owned()),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"prefetch_out:\"- cached for remember tea\"".to_owned()),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"sync:cache-session".to_owned()),
+        "{events:?}"
+    );
+    let captured = requests.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+    assert!(
+        captured[1].to_string().contains("cached for remember tea"),
+        "second turn request: {}",
+        captured[1]
+    );
+    assert!(
+        !captured[0].to_string().contains("cached for remember tea"),
+        "first turn request: {}",
+        captured[0]
+    );
 }
 
 async fn mock_provider() -> (String, Arc<AtomicUsize>) {

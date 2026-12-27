@@ -702,6 +702,7 @@ impl VisionAnalyze {
             .build()
             .map_err(|error| error.to_string())?;
         let base = base_url.trim_end_matches('/');
+        let max_tokens = media::media_config(&self.profile).vision.max_tokens;
         let url = match provider {
             "anthropic" => {
                 if base.ends_with("/v1") {
@@ -735,7 +736,7 @@ impl VisionAnalyze {
                 }
                 json!({
                     "model": model,
-                    "max_tokens": 4096,
+                    "max_tokens": max_tokens.unwrap_or(4096),
                     "messages": [{"role": "user", "content": content}]
                 })
             }
@@ -749,14 +750,29 @@ impl VisionAnalyze {
                         }
                     }));
                 }
+                let mut generation = json!({"temperature": 0.1});
+                if let Some(cap) = max_tokens {
+                    generation["maxOutputTokens"] = json!(cap);
+                }
                 json!({
                     "contents": [{"role": "user", "parts": parts}],
-                    "generationConfig": {"temperature": 0.1}
+                    "generationConfig": generation
                 })
             }
             _ => {
                 let content = openai_content(payload);
-                json!({"model": model, "messages": [{"role": "user", "content": content}]})
+                let mut body =
+                    json!({"model": model, "messages": [{"role": "user", "content": content}]});
+                if let Some(cap) = max_tokens {
+                    let param = hermes_providers::request_policy::max_tokens_param(
+                        Some(provider),
+                        base_url,
+                        model,
+                    )
+                    .unwrap_or("max_tokens");
+                    body[param] = json!(cap);
+                }
+                body
             }
         };
         // One retry on empty content (reasoning-only response), mirroring `_call_vision_llm`.

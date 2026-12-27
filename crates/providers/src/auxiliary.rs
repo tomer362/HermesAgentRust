@@ -10,15 +10,19 @@
 //! environment variables.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use hermes_config::auxiliary_config::{AuxiliaryTaskSettings, task_settings_for_profile};
 use hermes_config::credentials;
 use hermes_config::model::{AuxiliaryRoute, CompressionConfig, NativeConfig};
+use hermes_config::profile_config::read_config;
 use hermes_config::providers::{CustomProvider, CustomProviders};
+use hermes_runtime::Model as _;
 use serde_json::Value;
 
 use crate::api_mode::ApiMode;
 use crate::key_cmd::build_command_token_provider;
-use crate::model::ChatModel;
+use crate::model::{AuxiliaryCandidate, ChatModel};
 use crate::pool::{self, Credential};
 
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
@@ -102,18 +106,66 @@ fn apply_at(
     providers: &CustomProviders,
     native: &NativeConfig,
 ) -> ChatModel {
-    let route = config.auxiliary.as_ref().and_then(|route| {
-        resolve_context(
+    let settings = profile_root.and_then(|root| {
+        read_config(root)
+            .ok()
+            .and_then(|raw| task_settings_for_profile(root, &raw, "compression").ok())
+    });
+    let max_tokens = settings.as_ref().and_then(|settings| settings.max_tokens);
+    let primary_timeout = settings.as_ref().and_then(|settings| {
+        settings
+            .timeout_seconds
+            .map(|seconds| Duration::from_secs_f64(seconds.max(300.0).max(0.001)))
+    });
+    let primary_route = settings
+        .as_ref()
+        .and_then(|settings| settings.route.clone())
+        .or_else(|| config.auxiliary.clone());
+    let has_explicit_route = primary_route.is_some();
+    let mut candidates = Vec::new();
+    if let Some(route) = primary_route
+        && let Some((model, label)) = resolve_context(
             profile_root,
             session_id,
-            route,
+            &route,
             main_model,
             providers,
             Vec::new(),
             None,
             native,
         )
-    });
+    {
+        candidates.push(AuxiliaryCandidate {
+            model: configure_summary_model(model, settings.as_ref(), max_tokens),
+            provider: label,
+            timeout: primary_timeout,
+        });
+    }
+    if has_explicit_route && let Some(settings) = &settings {
+        for entry in &settings.fallback_chain {
+            let Some((model, label)) = resolve_context(
+                profile_root,
+                session_id,
+                &entry.route,
+                main_model,
+                providers,
+                Vec::new(),
+                None,
+                native,
+            ) else {
+                continue;
+            };
+            let timeout = entry
+                .timeout_seconds
+                .map(|seconds| Duration::from_secs_f64(seconds.max(0.001)))
+                .or(primary_timeout);
+            candidates.push(AuxiliaryCandidate {
+                model: configure_summary_model(model, Some(settings), max_tokens),
+                provider: label,
+                timeout,
+            });
+        }
+    }
     model
         .with_summary_model(config.summary_model.clone())
         .with_native_compaction(
@@ -122,7 +174,30 @@ fn apply_at(
             None,
             config.checkpoint_required.unwrap_or(false),
         )
-        .with_auxiliary(route)
+        .with_auxiliary_candidates(candidates)
+}
+
+fn configure_summary_model(
+    mut model: ChatModel,
+    settings: Option<&AuxiliaryTaskSettings>,
+    max_tokens: Option<u64>,
+) -> ChatModel {
+    if let Some(settings) = settings {
+        if let Some(extra_body) = &settings.extra_body
+            && extra_body
+                .as_object()
+                .is_none_or(|object| !object.is_empty())
+        {
+            model = model.with_extra_body(Some(extra_body.clone()));
+        }
+        if let Some(reasoning) = settings.reasoning_effort.clone() {
+            model.set_reasoning(Some(reasoning));
+        }
+    }
+    if let Some(cap) = max_tokens {
+        model.set_max_output_tokens(Some(cap));
+    }
+    model
 }
 
 /// The model for `route` and the provider label its usage is billed under. A route that does not

@@ -56,21 +56,43 @@ impl ChatModel {
     }
 }
 
-/// A resolved `auxiliary.<task>` endpoint: the model that answers that task's calls, with the
-/// provider label its usage is billed under.
+/// One resolved `auxiliary.<task>` candidate endpoint: the model that answers that task's
+/// calls, the provider label its usage is billed under, and an optional per-candidate timeout
+/// (`auxiliary.<task>.fallback_chain[i].timeout`).
+pub struct AuxiliaryCandidate {
+    pub model: ChatModel,
+    pub provider: String,
+    pub timeout: Option<std::time::Duration>,
+}
+
+/// Resolved `auxiliary.<task>` candidates in attempt order (primary, then `fallback_chain`).
 pub(super) struct Auxiliary {
-    pub(super) model: ChatModel,
-    pub(super) provider: String,
+    pub(super) candidates: Vec<AuxiliaryCandidate>,
+    pub(super) active: usize,
 }
 
 impl ChatModel {
     /// Send compaction summaries to their own endpoint (`auxiliary.compression` with a provider,
     /// `base_url` or `api_key`), with one retry on the main model when it fails.
     #[must_use]
-    pub fn with_auxiliary(mut self, route: Option<(ChatModel, String)>) -> Self {
+    pub fn with_auxiliary(self, route: Option<(ChatModel, String)>) -> Self {
         let Some((model, provider)) = route else {
             return self;
         };
+        self.with_auxiliary_candidates(vec![AuxiliaryCandidate {
+            model,
+            provider,
+            timeout: None,
+        }])
+    }
+
+    /// Send compaction summaries to the first configured candidate (`auxiliary.compression`,
+    /// then its `fallback_chain`) whose request succeeds.
+    #[must_use]
+    pub fn with_auxiliary_candidates(mut self, candidates: Vec<AuxiliaryCandidate>) -> Self {
+        if candidates.is_empty() {
+            return self;
+        }
         let slot = match &mut self {
             Self::Fixture(_) => return self,
             Self::Completions(inner) => &mut inner.auxiliary,
@@ -79,7 +101,10 @@ impl ChatModel {
             Self::Bedrock(inner) => &mut inner.auxiliary,
             Self::Gemini(inner) => &mut inner.auxiliary,
         };
-        *slot = Some(Box::new(Auxiliary { model, provider }));
+        *slot = Some(Box::new(Auxiliary {
+            candidates,
+            active: 0,
+        }));
         self
     }
 
@@ -750,6 +775,15 @@ impl Completions {
     ) -> Result<(String, Option<TokenUsage>), AdapterError> {
         let summary_model = self.request_model(self.summary_model_name(route));
         let mut body = json!({"model": summary_model, "messages": messages});
+        if let Some(cap) = self.output_tokens_cap {
+            let param = crate::request_policy::max_tokens_param(
+                self.provider.as_deref(),
+                &self.base_url,
+                &self.model,
+            )
+            .unwrap_or("max_tokens");
+            body[param] = json!(cap);
+        }
         apply_extra_body(&mut body, &self.extra_body);
         record_request_trace(
             &self.request_trace,
@@ -1785,10 +1819,58 @@ impl Model for ChatModel {
         if route == SummaryRoute::Configured
             && let Some(auxiliary) = self.auxiliary_mut()
         {
-            return auxiliary
-                .model
-                .summarize_counted_on(SummaryRoute::Configured, messages)
-                .await;
+            let mut last_error: Option<AdapterError> = None;
+            for index in 0..auxiliary.candidates.len() {
+                let result = {
+                    let candidate = &mut auxiliary.candidates[index];
+                    match candidate.timeout {
+                        Some(timeout) => tokio::time::timeout(
+                            timeout,
+                            candidate
+                                .model
+                                .summarize_counted_on(SummaryRoute::Configured, messages),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(ModelFailure::new(
+                                FailureKind::Timeout,
+                                format!(
+                                    "auxiliary compression call timed out after {:.1}s",
+                                    timeout.as_secs_f64()
+                                ),
+                            )
+                            .into())
+                        }),
+                        None => {
+                            candidate
+                                .model
+                                .summarize_counted_on(SummaryRoute::Configured, messages)
+                                .await
+                        }
+                    }
+                };
+                match result {
+                    Ok(reply) => {
+                        auxiliary.active = index;
+                        return Ok(reply);
+                    }
+                    Err(error) => {
+                        let class = crate::auxiliary_recovery::classify_error(&*error);
+                        if !class.fallback_eligible() {
+                            return Err(error);
+                        }
+                        last_error = Some(error);
+                    }
+                }
+            }
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+            return Err(ModelFailure::new(
+                FailureKind::NoProvider,
+                "no auxiliary compaction route resolved",
+            )
+            .into());
         }
         match self {
             Self::Fixture(model) => Ok((model.summarize(messages).await?, None)),
@@ -1807,8 +1889,12 @@ impl Model for ChatModel {
         if route == SummaryRoute::Configured
             && let Some(auxiliary) = self.auxiliary()
         {
-            let mut billing = auxiliary.model.billing_route()?;
-            billing.provider.clone_from(&auxiliary.provider);
+            let candidate = auxiliary
+                .candidates
+                .get(auxiliary.active)
+                .or_else(|| auxiliary.candidates.first())?;
+            let mut billing = candidate.model.billing_route()?;
+            billing.provider.clone_from(&candidate.provider);
             return Some(billing);
         }
         match self {
@@ -1841,6 +1927,17 @@ impl Model for ChatModel {
             Self::Responses(model) => model.output_tokens_cap = cap,
             Self::Bedrock(model) => model.output_tokens_cap = cap,
             Self::Gemini(model) => model.output_tokens_cap = cap,
+        }
+    }
+
+    fn max_output_tokens(&self) -> Option<u64> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => model.output_tokens_cap.map(u64::from),
+            Self::Messages(model) => model.output_tokens_cap.map(u64::from),
+            Self::Responses(model) => model.output_tokens_cap.map(u64::from),
+            Self::Bedrock(model) => model.output_tokens_cap.map(u64::from),
+            Self::Gemini(model) => model.output_tokens_cap.map(u64::from),
         }
     }
 }

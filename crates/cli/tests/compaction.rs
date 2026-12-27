@@ -827,3 +827,119 @@ fn auxiliary_named_custom_provider_runs_key_cmd() {
     assert_eq!(aux[0].0["model"], "box-model");
     assert_eq!(aux[0].1.as_deref(), Some("Bearer aux-minted-token"));
 }
+
+fn spawn_scripted_aux(
+    listener: std::net::TcpListener,
+    responses: Vec<(u16, Value)>,
+) -> thread::JoinHandle<AuxRequests> {
+    thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, body) in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            requests.push(read_request_with_auth(&socket));
+            let body = body.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        requests
+    })
+}
+
+#[test]
+fn compression_fallback_chain_and_task_max_tokens_reach_the_wire() {
+    let directory = TempDir::new().expect("temporary profile");
+    let root = directory.path();
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("config.yaml"),
+        "model: {context_length: 4000}\ncompression: {protect_first_n: 1}\n",
+    )
+    .unwrap();
+    let first = chat(root, None, &query(0), json!([self::reply("answer 0")]));
+    let session = first["session_id"].as_str().unwrap().to_owned();
+    for index in 1..5 {
+        chat(
+            root,
+            Some(&session),
+            &query(index),
+            json!([self::reply("answer")]),
+        );
+    }
+    let main_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let main_base = format!("http://{}/v1", main_listener.local_addr().unwrap());
+    let aux_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let aux_base = format!("http://{}/v1", aux_listener.local_addr().unwrap());
+    let backup_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backup_base = format!("http://{}/v1", backup_listener.local_addr().unwrap());
+    std::fs::write(
+        state.join("config.yaml"),
+        format!(
+            "model: {{default: main-model, base_url: '{main_base}', context_length: 4000}}\ncompression: {{protect_first_n: 1}}\nauxiliary:\n  transient_retries: 0\n  compression:\n    provider: custom\n    model: aux-model\n    base_url: '{aux_base}'\n    api_key: aux-secret\n    timeout: 70\n    max_tokens: 77\n    fallback_chain:\n      - provider: custom\n        model: backup-model\n        base_url: '{backup_base}'\n        api_key: backup-secret\n        timeout: 7\n"
+        ),
+    )
+    .unwrap();
+    let aux_server = spawn_scripted_aux(aux_listener, vec![(500, json!({"error": "aux down"}))]);
+    let backup_server = spawn_scripted_aux(
+        backup_listener,
+        vec![(200, completion(AUX_SUMMARY, "stop"))],
+    );
+    let main_server = spawn_scripted_aux(main_listener, vec![(200, completion("done", "stop"))]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .env_clear()
+        .env("HERMES_CHAT_COMPLETIONS_API_KEY", "loopback-key");
+    for name in ["SystemRoot", "WINDIR", "PATH"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let output = command
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["chat", "-q", &query(5), "--resume", &session, "--json"])
+        .output()
+        .unwrap();
+    let main_requests = main_server.join().unwrap();
+    let aux_requests = aux_server.join().unwrap();
+    let backup_requests = backup_server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(main_requests.len(), 1);
+    assert_eq!(aux_requests.len(), 1);
+    let (aux_body, aux_auth) = &aux_requests[0];
+    assert_eq!(aux_body["model"], "aux-model");
+    assert_eq!(aux_body["max_tokens"], 77);
+    assert_eq!(aux_auth.as_deref(), Some("Bearer aux-secret"));
+    assert_eq!(backup_requests.len(), 1);
+    let (backup_body, backup_auth) = &backup_requests[0];
+    assert_eq!(backup_body["model"], "backup-model");
+    assert_eq!(backup_body["max_tokens"], 77);
+    assert_eq!(backup_auth.as_deref(), Some("Bearer backup-secret"));
+    assert!(
+        main_requests[0].0["messages"]
+            .to_string()
+            .contains("AUX ENDPOINT SUMMARY")
+    );
+    let connection = rusqlite::Connection::open(state.join("sessions.sqlite3")).unwrap();
+    let (model, provider, base_url): (String, String, String) = connection
+        .query_row(
+            "SELECT model, billing_provider, billing_base_url FROM session_model_usage WHERE session_id = ?1 AND task = 'compression'",
+            [&session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(model, "backup-model");
+    assert_eq!(provider, "custom");
+    assert!(base_url.starts_with(&backup_base), "{base_url}");
+}

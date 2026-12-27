@@ -2073,3 +2073,75 @@ async fn fal_and_xai_video_outputs_download_locally_when_enabled() {
             .any(|call| call.path == "/files/xai.mp4")
     );
 }
+
+#[tokio::test]
+async fn vision_task_max_tokens_is_forwarded_on_every_wire_shape() {
+    let (base, calls) = serve(|call| {
+        if call.path == "/v1/messages" {
+            (
+                200,
+                json!({"content": [{"type": "text", "text": "anthropic ok"}]}).to_string(),
+                "application/json",
+            )
+        } else if call.path.starts_with("/v1beta/models/") {
+            (
+                200,
+                json!({"candidates": [{"content": {"parts": [{"text": "gemini ok"}]}}]})
+                    .to_string(),
+                "application/json",
+            )
+        } else {
+            (
+                200,
+                json!({"choices": [{"message": {"content": "openai ok"}}]}).to_string(),
+                "application/json",
+            )
+        }
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "auxiliary:\n  vision:\n    provider: openai\n    model: vision-model\n    base_url: {base}\n    api_key: vision-key\n    max_tokens: 123\n"
+    ));
+    let image = fixture.write_file("pixel.png", PNG);
+    let vision = VisionAnalyze::new(&fixture.profile);
+    let value = parse(
+        &vision
+            .invoke_vision(&json!({"image_url": image.display().to_string(), "question": "q"}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(body_json(&calls.lock().unwrap()[0])["max_tokens"], 123);
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "auxiliary:\n  vision:\n    provider: anthropic\n    model: claude-test\n    base_url: {base}\n    api_key: vision-key\n    max_tokens: 77\n"
+        ),
+    )
+    .unwrap();
+    let value = parse(
+        &vision
+            .invoke_vision(&json!({"image_url": image.display().to_string(), "question": "q"}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(body_json(&calls.lock().unwrap()[1])["max_tokens"], 77);
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "auxiliary:\n  vision:\n    provider: gemini\n    model: gemini-test\n    base_url: {base}\n    api_key: vision-key\n    max_tokens: 88\n"
+        ),
+    )
+    .unwrap();
+    let value = parse(
+        &vision
+            .invoke_vision(&json!({"image_url": image.display().to_string(), "question": "q"}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(
+        body_json(&calls.lock().unwrap()[2])["generationConfig"]["maxOutputTokens"],
+        88
+    );
+}
