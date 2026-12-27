@@ -17,6 +17,8 @@ use hermes_config::document as doc;
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::security_posture;
+
 const OSV_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
 const OSV_VULN_URL: &str = "https://api.osv.dev/v1/vulns/{vid}";
 const HTTP_TIMEOUT: u64 = 20;
@@ -432,7 +434,11 @@ fn render_human(findings: &[(Component, Vulnerability)], total: usize) -> String
     lines.join("\n")
 }
 
-fn render_json(findings: &[(Component, Vulnerability)], total: usize) -> String {
+fn render_json(
+    findings: &[(Component, Vulnerability)],
+    total: usize,
+    posture_warnings: &[String],
+) -> String {
     let payload = json!({
         "total_components_scanned": total,
         "finding_count": findings.len(),
@@ -446,8 +452,28 @@ fn render_json(findings: &[(Component, Vulnerability)], total: usize) -> String 
             "summary": vulnerability.summary,
             "fixed_versions": vulnerability.fixed_versions,
         })).collect::<Vec<_>>(),
+        "posture_warnings": posture_warnings,
     });
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+}
+
+fn print_posture_warnings(posture_warnings: &[String]) {
+    if posture_warnings.is_empty() {
+        return;
+    }
+    println!();
+    println!("Security posture warnings:");
+    for line in security_posture::render_lines(posture_warnings) {
+        println!("{line}");
+    }
+}
+
+fn posture_for(root: &Path) -> Vec<String> {
+    let config = hermes_config::profiles::read_config(root)
+        .ok()
+        .and_then(|source| doc::merged_config(&source).ok())
+        .unwrap_or_else(|| json!({}));
+    security_posture::audit(root, &config)
 }
 
 /// Run `hermes security audit`; returns the process exit code.
@@ -460,6 +486,7 @@ pub async fn run(root: &Path, args: SecurityAuditArgs) -> i32 {
         );
         return 2;
     }
+    let posture_warnings = posture_for(root);
     let mut components = Vec::new();
     if !args.skip_plugins {
         components.extend(discover_plugins(root));
@@ -472,12 +499,10 @@ pub async fn run(root: &Path, args: SecurityAuditArgs) -> i32 {
     let total = components.len();
     if total == 0 {
         if args.json {
-            println!(
-                "{}",
-                json!({"total_components_scanned": 0, "finding_count": 0, "findings": []})
-            );
+            println!("{}", render_json(&[], 0, &posture_warnings));
         } else {
             println!("No components discovered (everything skipped, or empty environment).");
+            print_posture_warnings(&posture_warnings);
         }
         return 0;
     }
@@ -524,9 +549,10 @@ pub async fn run(root: &Path, args: SecurityAuditArgs) -> i32 {
             .then_with(|| left.1.osv_id.cmp(&right.1.osv_id))
     });
     if args.json {
-        println!("{}", render_json(&findings, total));
+        println!("{}", render_json(&findings, total, &posture_warnings));
     } else {
         println!("{}", render_human(&findings, total));
+        print_posture_warnings(&posture_warnings);
     }
     let threshold = severity_order(&fail_on);
     if findings

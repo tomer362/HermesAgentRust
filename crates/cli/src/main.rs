@@ -84,6 +84,7 @@ mod refresh_prompts;
 mod save_transcript;
 mod secrets_cmd;
 mod security_cmd;
+mod security_posture;
 mod sessions_cmd;
 mod sessions_export;
 mod sessions_filters;
