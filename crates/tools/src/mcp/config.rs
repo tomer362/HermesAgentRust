@@ -14,6 +14,9 @@ use hermes_config::credentials::ProfileEnv;
 use hermes_config::profile_config;
 use hermes_config::schema::{Config, Value as SchemaValue};
 
+use super::elicitation_form::ElicitationConfig;
+use super::sampling::{SamplingConfig, SamplingLogLevel};
+
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: f64 = 60.0;
 pub const DEFAULT_TOOL_TIMEOUT_SECS: f64 = 300.0;
 
@@ -162,6 +165,10 @@ pub struct ServerConfig {
     pub protocol: String,
     pub proxy: Option<String>,
     pub lifecycle: LifecycleConfig,
+    /// `mcp_servers.<name>.sampling` guardrails/model settings.
+    pub sampling: SamplingConfig,
+    /// `mcp_servers.<name>.elicitation` enable/timeout settings.
+    pub elicitation: ElicitationConfig,
     /// Profile home used to locate `mcp-tokens/` for OAuth auth. `None` falls back to
     /// `$HERMES_HOME` / `~/.hermes`.
     pub hermes_home: Option<PathBuf>,
@@ -196,6 +203,8 @@ impl ServerConfig {
             protocol: "auto".to_owned(),
             proxy: None,
             lifecycle: LifecycleConfig::default(),
+            sampling: SamplingConfig::default(),
+            elicitation: ElicitationConfig::default(),
             hermes_home: None,
         }
     }
@@ -423,6 +432,8 @@ fn parse_server(
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
     let lifecycle = parse_lifecycle(map, env, workspace);
+    let sampling = parse_sampling(map, env, workspace);
+    let elicitation = parse_elicitation(map, env, workspace);
     Some(ServerConfig {
         command,
         args,
@@ -449,8 +460,102 @@ fn parse_server(
         protocol,
         proxy,
         lifecycle,
+        sampling,
+        elicitation,
         hermes_home: None,
     })
+}
+
+fn parsed_int(value: Option<&SchemaValue>, default: u32, minimum: u32) -> u32 {
+    let parsed = value.and_then(|value| match value {
+        SchemaValue::Int(number) => Some(*number),
+        SchemaValue::Float(number) if number.is_finite() => Some(*number as i64),
+        SchemaValue::Str(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    });
+    parsed
+        .map(|number| number.max(i64::from(minimum)).min(i64::from(u32::MAX)) as u32)
+        .unwrap_or(default)
+}
+
+fn parsed_seconds(value: Option<&SchemaValue>, default: f64, minimum: f64) -> f64 {
+    let parsed = value.and_then(|value| match value {
+        SchemaValue::Int(number) => Some(*number as f64),
+        SchemaValue::Float(number) => Some(*number),
+        SchemaValue::Str(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    });
+    match parsed {
+        Some(number) if number.is_finite() => number.max(minimum),
+        _ => default,
+    }
+}
+
+fn parse_sampling(
+    map: &BTreeMap<String, SchemaValue>,
+    env: &dyn Fn(&str) -> Option<String>,
+    workspace: &Path,
+) -> SamplingConfig {
+    let Some(nested) = map.get("sampling").and_then(SchemaValue::as_map) else {
+        return SamplingConfig::default();
+    };
+    let text = |key: &str| -> Option<String> {
+        let value = nested.get(key)?;
+        let raw = string_like(value)?;
+        Some(render_text(&raw, env, workspace).text)
+    };
+    let allowed_models = match nested.get("allowed_models") {
+        Some(SchemaValue::Seq(items)) => items
+            .iter()
+            .filter_map(string_like)
+            .map(|raw| render_text(&raw, env, workspace).text.trim().to_owned())
+            .filter(|model| !model.is_empty())
+            .collect(),
+        Some(SchemaValue::Str(raw)) => {
+            let model = render_text(raw, env, workspace).text.trim().to_owned();
+            if model.is_empty() {
+                Vec::new()
+            } else {
+                vec![model]
+            }
+        }
+        _ => Vec::new(),
+    };
+    SamplingConfig {
+        enabled: boolish(nested.get("enabled"), true),
+        max_rpm: parsed_int(nested.get("max_rpm"), 10, 1),
+        timeout: Duration::from_secs_f64(parsed_seconds(nested.get("timeout"), 30.0, 1.0)),
+        max_tokens_cap: u64::from(parsed_int(nested.get("max_tokens_cap"), 4096, 1)),
+        max_tool_rounds: parsed_int(nested.get("max_tool_rounds"), 5, 0),
+        expose_client_tools: boolish(nested.get("expose_client_tools"), false),
+        model: text("model")
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty()),
+        allowed_models,
+        log_level: SamplingLogLevel::parse(&text("log_level").unwrap_or_else(|| "info".to_owned())),
+    }
+}
+
+fn parse_elicitation(
+    map: &BTreeMap<String, SchemaValue>,
+    env: &dyn Fn(&str) -> Option<String>,
+    workspace: &Path,
+) -> ElicitationConfig {
+    let Some(nested) = map.get("elicitation").and_then(SchemaValue::as_map) else {
+        return ElicitationConfig::default();
+    };
+    let timeout = nested
+        .get("timeout")
+        .and_then(string_like)
+        .map(|raw| render_text(&raw, env, workspace).text)
+        .and_then(|text| text.trim().parse::<f64>().ok());
+    ElicitationConfig {
+        enabled: boolish(nested.get("enabled"), true),
+        timeout: Duration::from_secs_f64(match timeout {
+            Some(seconds) if seconds.is_finite() => seconds.max(1.0),
+            _ => 300.0,
+        }),
+    }
 }
 
 fn parse_string_maps(

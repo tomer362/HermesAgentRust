@@ -55,6 +55,7 @@ pub struct Bedrock {
     pub(super) api_note: Option<String>,
     pub(super) request_trace: Option<crate::request_trace::RequestTrace>,
     pub(super) native: NativeConfig,
+    pub(super) output_tokens_cap: Option<u32>,
 }
 
 impl Bedrock {
@@ -100,6 +101,7 @@ impl Bedrock {
             api_note: None,
             request_trace: None,
             native: NativeConfig::default(),
+            output_tokens_cap: None,
         })
     }
 
@@ -463,7 +465,7 @@ impl Bedrock {
         history: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
-        let mut recovery = Recovery::new(self.stream, None, None);
+        let mut recovery = Recovery::new(self.stream, self.output_tokens_cap, None);
         loop {
             let attempt = self
                 .attempt(&recovery.history(history), output, recovery.max_tokens())

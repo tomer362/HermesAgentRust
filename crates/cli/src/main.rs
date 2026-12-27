@@ -2331,7 +2331,13 @@ async fn run() -> Result<()> {
                     );
                 }
             }
-            let mcp = hermes_tools::mcp::session_tools(&root, &mcp_selection).await;
+            let mcp_context = hermes_tools::mcp::SessionInteractiveContext::new();
+            let mcp = hermes_tools::mcp::session_tools_with_context(
+                &root,
+                &mcp_selection,
+                Some(Arc::clone(&mcp_context)),
+            )
+            .await;
             for problem in &mcp.problems {
                 eprintln!("warning: {problem}");
             }
@@ -2398,6 +2404,7 @@ async fn run() -> Result<()> {
             };
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
+            mcp_context.set_session_id(id.as_str());
             let plugin_turn_hooks = plugin_host
                 .clone()
                 .map(|host| host as Arc<dyn hermes_runtime::TurnHooks>);
@@ -2782,6 +2789,7 @@ async fn run() -> Result<()> {
                     prompt_cache: Some(prompt_cache),
                     memory_manager: memory_manager.clone(),
                     subagents: interactive_subagents,
+                    mcp_context: Some(Arc::clone(&mcp_context)),
                 })
                 .await?;
             } else {

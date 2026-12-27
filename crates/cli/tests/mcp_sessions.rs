@@ -124,6 +124,25 @@ fn hermes(root: &Path, arguments: &[&str]) -> Output {
         .unwrap()
 }
 
+fn interactive_hermes(root: &Path, input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(root)
+        .arg("chat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -185,6 +204,90 @@ fn one_shot_chat_calls_an_mcp_tool_and_survives_a_broken_server() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn sampling_route_uses_main_model_tool_use_and_returns_it_to_the_server() {
+    let Some(python) = python() else { return };
+    let root = tempdir().unwrap();
+    let (address, requests) = model_server(vec![
+        tool_call("mcp__fake__sample", json!({})),
+        json!({"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": null,
+            "tool_calls": [{"id": "call-weather", "type": "function", "function": {
+                "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]}}]}),
+        text("done"),
+    ]);
+    let trace = configure(
+        root.path(),
+        address,
+        &python,
+        "      FAKE_MCP_MODE: interactive\n      FAKE_MCP_SAMPLE_TOOLS: \"1\"\n",
+        "",
+    );
+    let output = hermes(root.path(), &["chat", "-q", "hi"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        offered(&next(&requests)).contains(&"mcp__fake__sample"),
+        "sample tool was not offered"
+    );
+    let sampling = next(&requests);
+    assert_eq!(sampling["model"], json!("fake-model"), "{sampling}");
+    assert_eq!(sampling["max_tokens"], json!(50), "{sampling}");
+    assert!(
+        sampling["messages"].to_string().contains("be nice"),
+        "{sampling}"
+    );
+    assert!(
+        sampling["messages"]
+            .to_string()
+            .contains("hello <b>world</b>"),
+        "{sampling}"
+    );
+    assert_eq!(
+        sampling["tools"][0]["function"]["name"],
+        json!("get_weather"),
+        "{sampling}"
+    );
+    let final_request = next(&requests);
+    let tool_result = last_message(&final_request);
+    assert!(
+        tool_result.contains("sampled:assistant:fake-model:"),
+        "{tool_result}"
+    );
+    assert!(tool_result.contains("tool_use"), "{tool_result}");
+    assert!(tool_result.contains("get_weather"), "{tool_result}");
+    assert!(tool_result.contains("Paris"), "{tool_result}");
+    assert_eq!(method_count(&trace, "tools/call"), 1);
+}
+
+#[test]
+fn interactive_elicitation_prompts_on_stdin_and_redacts_the_server_message() {
+    let Some(python) = python() else { return };
+    let root = tempdir().unwrap();
+    let (address, requests) = model_server(vec![
+        tool_call("mcp__fake__elicit", json!({})),
+        text("done"),
+    ]);
+    let trace = configure(
+        root.path(),
+        address,
+        &python,
+        "      FAKE_MCP_MODE: interactive\n",
+        "",
+    );
+    let output = interactive_hermes(root.path(), "go\nYes\n");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Approve access"), "{stdout}");
+    assert!(stdout.contains("Yes"), "{stdout}");
+    assert!(!stdout.contains("secret-value"), "{stdout}");
+    next(&requests);
+    let after = next(&requests);
+    let tool_result = last_message(&after);
+    assert!(tool_result.contains("elicited:accept"), "{tool_result}");
+    assert!(tool_result.contains("approved"), "{tool_result}");
+    assert_eq!(method_count(&trace, "tools/call"), 1);
 }
 
 #[test]
