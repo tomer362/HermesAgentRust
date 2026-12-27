@@ -348,6 +348,11 @@ impl GatewayState {
             &profile_root,
         ));
         processes.set_async_notifications(true);
+        let dashboard = Arc::new(
+            dashboard::DashboardState::from_environment()
+                .context("initialize dashboard authentication")?,
+        );
+        dashboard.configure_refresh_warmers(&profile_root);
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
@@ -370,10 +375,7 @@ impl GatewayState {
             response_locks: Arc::default(),
             processes,
             reviews: Arc::default(),
-            dashboard: Arc::new(
-                dashboard::DashboardState::from_environment()
-                    .context("initialize dashboard authentication")?,
-            ),
+            dashboard,
             metrics: Arc::new(ApiMetrics::default()),
             ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(
                 profile_root.clone(),
@@ -415,6 +417,8 @@ where
         GatewayState::from_environment(profile.as_deref(), profile_root)
     })
     .await??;
+    let watcher_shutdown = CancellationToken::new();
+    spawn_catalog_refresh_watcher(state.profile_root.clone(), watcher_shutdown.clone());
     let host = hermes_config::credentials::get("API_SERVER_HOST")
         .filter(|host| !host.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HOST.to_owned());
@@ -451,6 +455,7 @@ where
         &format!("[api_server] API server listening on http://{host}:{port} (model: {model})"),
     );
     let result = serve(listener, state, shutdown).await;
+    watcher_shutdown.cancel();
     let _ = crate::logging::append(
         &log_root,
         "gateway.log",
@@ -460,6 +465,36 @@ where
         "[api_server] API server stopped",
     );
     result
+}
+
+/// Upstream `_model_catalog_refresh_watcher`: force-refresh configured remote catalogs on the
+/// manifest TTL cadence and run the daily forced pricing prewarm. Default remote URLs stay
+/// cache-only (only explicitly configured overrides are dialed); startup settles for 30 s first.
+fn spawn_catalog_refresh_watcher(profile_root: PathBuf, shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+        }
+        loop {
+            let root = profile_root.clone();
+            let interval = tokio::task::spawn_blocking(move || {
+                let raw = profiles::read_config(&root).unwrap_or_default();
+                let config = hermes_config::document::merged_config_for_profile(&root, &raw)
+                    .unwrap_or_else(|_| json!({}));
+                let _ =
+                    hermes_providers::catalog_manifest::refresh_configured_catalogs(&root, &config);
+                let _ = hermes_providers::live_pricing::maybe_daily_prewarm_profile_pricing(&root);
+                hermes_providers::catalog_manifest::refresh_interval_seconds(&config)
+            })
+            .await
+            .unwrap_or(1200.0);
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs_f64(interval.max(60.0))) => {}
+            }
+        }
+    });
 }
 
 pub fn selected_profile_name(profile_root: &Path) -> Option<String> {

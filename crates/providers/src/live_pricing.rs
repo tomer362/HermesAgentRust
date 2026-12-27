@@ -6,18 +6,23 @@
 //! fetching is behind the injectable [`PricingJsonSource`] seam; tests use fixtures or loopback
 //! HTTP. Fireworks pricing comes from the models.dev registry (`pricing::models_dev_pricing`).
 
-use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
+use hermes_runtime::clock::{Clock, SystemClock};
 use serde_json::Value;
 
+use crate::background::{BackgroundWorker, ThreadWorker};
 use crate::pricing::{self, PricingCache, PricingEntry};
 
 /// Default live catalog fetch timeout (`fetch_models_with_pricing(timeout=8.0)`).
 pub const DEFAULT_TIMEOUT_SECONDS: f64 = 8.0;
 /// How long an authenticated Nous catalog stays trusted (`_NOUS_CATALOG_TTL_SECONDS`).
 pub const NOUS_CATALOG_TTL_SECONDS: f64 = 300.0;
+/// Daily background pricing refresh cadence.
+pub const DAILY_PRICING_REFRESH_SECONDS: f64 = 24.0 * 3600.0;
 
 /// Providers with a live pricing fetcher (Fireworks is served from models.dev).
 pub const LIVE_PRICING_PROVIDERS: &[&str] = &[
@@ -437,14 +442,41 @@ pub async fn fetch_provider_pricing_with(
     cache.store(&scope, api_key, rows, now, ttl)
 }
 
+fn global_cache_cell() -> &'static Arc<PricingCache> {
+    static CACHE: OnceLock<Arc<PricingCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Arc::new(PricingCache::new()))
+}
+
 fn global_cache() -> &'static PricingCache {
-    static CACHE: OnceLock<PricingCache> = OnceLock::new();
-    CACHE.get_or_init(PricingCache::new)
+    global_cache_cell().as_ref()
+}
+
+/// Process-resident pricing cache shared by CLI/dashboard refreshes and background prewarm.
+pub fn global_pricing_cache() -> Arc<PricingCache> {
+    Arc::clone(global_cache_cell())
 }
 
 /// Process-resident live pricing cache used by CLI/dashboard refreshes.
 pub fn clear_live_pricing_cache() {
     global_cache().clear();
+}
+
+/// Endpoint cache root for one provider request (`root` from the catalog URL, query stripped,
+/// trailing `/models` removed); `None` when the provider has no live pricing fetcher or the
+/// request is not buildable (e.g. Novita without a key).
+pub fn pricing_cache_scope(provider: &str, base_url: &str, api_key: &str) -> Option<String> {
+    let canonical = crate::catalog::normalize_provider(provider);
+    if !supports_live_pricing(&canonical) {
+        return None;
+    }
+    let (url, _) = catalog_request(&canonical, base_url, api_key)?;
+    Some(
+        url.split('?')
+            .next()
+            .unwrap_or(&url)
+            .trim_end_matches("/models")
+            .to_owned(),
+    )
 }
 
 /// Cached-only live pricing for a provider without any I/O (hot paths: dashboard rows).
@@ -489,6 +521,297 @@ pub async fn provider_pricing(
         now,
     )
     .await
+}
+
+/// One provider endpoint to warm in the background. `api_key` is never printed by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PricingPrewarmTarget {
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+impl PricingPrewarmTarget {
+    pub fn new(
+        provider: impl Into<String>,
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for PricingPrewarmTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PricingPrewarmTarget")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Build prewarm targets for the profile's live-pricing providers that actually have a
+/// credential (or an explicitly configured loopback endpoint, for local fixtures). Unconfigured
+/// first-party cloud providers are never dialed.
+pub fn prewarm_targets_for_profile(profile_root: &Path) -> Vec<PricingPrewarmTarget> {
+    let mut targets = Vec::new();
+    for entry in crate::catalog::canonical_providers() {
+        if !supports_live_pricing(entry.slug) {
+            continue;
+        }
+        let (base_url, key, canonical) =
+            crate::live_catalog::catalog_credentials(profile_root, entry.slug);
+        let loopback = url_allowed(&base_url) && base_url.starts_with("http://");
+        if key.trim().is_empty() && !loopback {
+            continue;
+        }
+        if catalog_request(&canonical, &base_url, &key).is_none() {
+            continue;
+        }
+        targets.push(PricingPrewarmTarget::new(canonical, base_url, key));
+    }
+    targets
+}
+
+struct PricingPrewarmGuard {
+    state: Arc<PricingPrewarmer>,
+    key: String,
+}
+
+impl Drop for PricingPrewarmGuard {
+    fn drop(&mut self) {
+        self.state
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+/// Single-flight pricing cache prewarmer with injectable cache/source/clock/worker seams and an
+/// optional once-per-day forced refresh schedule.
+pub struct PricingPrewarmer {
+    cache: Arc<PricingCache>,
+    source: Arc<dyn PricingJsonSource>,
+    clock: Arc<dyn Clock>,
+    worker: Arc<dyn BackgroundWorker>,
+    in_flight: Mutex<BTreeSet<String>>,
+    last_daily: Mutex<BTreeMap<String, f64>>,
+}
+
+impl PricingPrewarmer {
+    pub fn new(
+        cache: Arc<PricingCache>,
+        source: Arc<dyn PricingJsonSource>,
+        clock: Arc<dyn Clock>,
+        worker: Arc<dyn BackgroundWorker>,
+    ) -> Self {
+        Self {
+            cache,
+            source,
+            clock,
+            worker,
+            in_flight: Mutex::new(BTreeSet::new()),
+            last_daily: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Fresh cache rows for a prewarm target without I/O.
+    pub fn cached(&self, target: &PricingPrewarmTarget) -> BTreeMap<String, PricingEntry> {
+        let Some(scope) = pricing_cache_scope(&target.provider, &target.base_url, &target.api_key)
+        else {
+            return BTreeMap::new();
+        };
+        self.cache
+            .get(&scope, &target.api_key, self.clock.now())
+            .unwrap_or_default()
+    }
+
+    fn prewarm_key(profile_key: &str, targets: &[PricingPrewarmTarget]) -> String {
+        let mut scopes: Vec<String> = targets
+            .iter()
+            .filter_map(|target| {
+                let scope =
+                    pricing_cache_scope(&target.provider, &target.base_url, &target.api_key)?;
+                Some(format!(
+                    "{}|{}|{}",
+                    crate::catalog::normalize_provider(&target.provider),
+                    scope,
+                    pricing::pricing_auth_fingerprint(&target.api_key)
+                ))
+            })
+            .collect();
+        scopes.sort();
+        scopes.dedup();
+        format!("{profile_key}\0{}", scopes.join("\u{1f}"))
+    }
+
+    /// Warm picker pricing caches without blocking the caller: at most one live worker per
+    /// profile + endpoint-scope set. Returns `true` when a worker was started (or reused).
+    pub fn prewarm_async(
+        self: &Arc<Self>,
+        profile_key: &str,
+        targets: &[PricingPrewarmTarget],
+        force_refresh: bool,
+    ) -> bool {
+        if targets.is_empty() {
+            return false;
+        }
+        let key = format!(
+            "{}\0{}",
+            Self::prewarm_key(profile_key, targets),
+            if force_refresh { "force" } else { "warm" }
+        );
+        {
+            let mut in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !in_flight.insert(key.clone()) {
+                return true;
+            }
+        }
+        let state = Arc::clone(self);
+        let task_key = key.clone();
+        let targets = targets.to_vec();
+        let spawned = self.worker.spawn(
+            "hermes-picker-pricing-prewarm",
+            Box::new(move || {
+                let _guard = PricingPrewarmGuard {
+                    state: Arc::clone(&state),
+                    key: task_key,
+                };
+                let task = move || {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    runtime.block_on(async move {
+                        for target in &targets {
+                            let now = state.clock.now();
+                            let _ = fetch_provider_pricing_with(
+                                state.source.as_ref(),
+                                state.cache.as_ref(),
+                                &target.provider,
+                                &target.base_url,
+                                &target.api_key,
+                                DEFAULT_TIMEOUT_SECONDS,
+                                force_refresh,
+                                now,
+                            )
+                            .await;
+                        }
+                    });
+                };
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    // Called from inside an async runtime (tests/manual worker): run the
+                    // blocking worker on its own OS thread so runtimes are never nested.
+                    let _ = std::thread::Builder::new()
+                        .name("hermes-pricing-prewarm-worker".to_owned())
+                        .spawn(task)
+                        .and_then(|handle| {
+                            handle.join().map_err(|_| {
+                                std::io::Error::other("pricing prewarm worker panicked")
+                            })
+                        });
+                } else {
+                    task();
+                }
+            }),
+        );
+        if !spawned {
+            self.in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+        }
+        spawned
+    }
+
+    /// Run the forced prewarm at most once per [`DAILY_PRICING_REFRESH_SECONDS`] per profile.
+    /// Returns `true` when this call launched/reused a worker, `false` when not yet due.
+    pub fn maybe_daily_prewarm(
+        self: &Arc<Self>,
+        profile_key: &str,
+        targets: &[PricingPrewarmTarget],
+    ) -> bool {
+        if targets.is_empty() {
+            return false;
+        }
+        let now = self.clock.now();
+        let mut last = self
+            .last_daily
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = last.get(profile_key).copied() {
+            let elapsed = now - previous;
+            if elapsed >= 0.0 && elapsed < DAILY_PRICING_REFRESH_SECONDS {
+                return false;
+            }
+        }
+        last.insert(profile_key.to_owned(), now);
+        drop(last);
+        self.prewarm_async(profile_key, targets, true)
+    }
+}
+
+fn global_prewarmer() -> &'static Arc<PricingPrewarmer> {
+    static PREWARMER: OnceLock<Arc<PricingPrewarmer>> = OnceLock::new();
+    PREWARMER.get_or_init(|| {
+        Arc::new(PricingPrewarmer::new(
+            global_pricing_cache(),
+            Arc::new(HttpPricingJsonSource),
+            Arc::new(SystemClock),
+            Arc::new(ThreadWorker),
+        ))
+    })
+}
+
+/// Process-level background pricing prewarm (default HTTP source/thread worker).
+pub fn prewarm_pricing_async(
+    profile_key: &str,
+    targets: &[PricingPrewarmTarget],
+    force_refresh: bool,
+) -> bool {
+    global_prewarmer().prewarm_async(profile_key, targets, force_refresh)
+}
+
+/// Process-level prewarmer instance (for callers that need injectable state or cache reads).
+pub fn global_pricing_prewarmer() -> Arc<PricingPrewarmer> {
+    Arc::clone(global_prewarmer())
+}
+
+/// Process-level once-per-day forced pricing prewarm.
+pub fn maybe_daily_prewarm_pricing(profile_key: &str, targets: &[PricingPrewarmTarget]) -> bool {
+    global_prewarmer().maybe_daily_prewarm(profile_key, targets)
+}
+
+/// Build prewarm targets from a profile and start the background prewarm (non-blocking).
+pub fn prewarm_profile_pricing_async(profile_root: &Path, force_refresh: bool) -> bool {
+    let targets = prewarm_targets_for_profile(profile_root);
+    if targets.is_empty() {
+        return false;
+    }
+    let profile_key = profile_root.display().to_string();
+    prewarm_pricing_async(&profile_key, &targets, force_refresh)
+}
+
+/// Build prewarm targets from a profile and run the once-per-day forced refresh when due.
+pub fn maybe_daily_prewarm_profile_pricing(profile_root: &Path) -> bool {
+    let targets = prewarm_targets_for_profile(profile_root);
+    if targets.is_empty() {
+        return false;
+    }
+    let profile_key = profile_root.display().to_string();
+    maybe_daily_prewarm_pricing(&profile_key, &targets)
 }
 
 #[cfg(test)]

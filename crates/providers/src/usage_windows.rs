@@ -15,6 +15,9 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+pub mod fetch;
+pub mod warm;
+
 /// A snapshot older than this renders as unknown instead of a confident gauge.
 pub const SNAPSHOT_STALE_AFTER_SECONDS: f64 = 15.0 * 60.0;
 /// A window at or above this percent is exhausted.
@@ -290,12 +293,21 @@ impl UsageCache {
             if provider.is_empty() {
                 continue;
             }
-            let mut snapshot = UsageSnapshot::from_json(entry);
-            if let Some(snapshot) = &mut snapshot {
+            let has_provider_snapshot = [
+                "windows",
+                "details",
+                "fetched_at",
+                "source",
+                "unavailable_reason",
+                "plan_usage",
+            ]
+            .iter()
+            .any(|field| entry.get(*field).is_some());
+            if has_provider_snapshot && let Some(mut snapshot) = UsageSnapshot::from_json(entry) {
                 if snapshot.provider.is_empty() {
                     snapshot.provider = provider.clone();
                 }
-                cache.snapshots.insert(provider.clone(), snapshot.clone());
+                cache.snapshots.insert(provider.clone(), snapshot);
             }
             if let Some(accounts) = entry.get("accounts").and_then(Value::as_object) {
                 for (identity, account_value) in accounts {
@@ -335,6 +347,18 @@ impl UsageCache {
 
 /// Read the profile's usage snapshot cache; missing/malformed files yield an empty cache.
 pub fn load_usage_cache(profile_root: &Path) -> UsageCache {
+    let _guard = usage_cache_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_usage_cache_unlocked(profile_root)
+}
+
+fn usage_cache_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn load_usage_cache_unlocked(profile_root: &Path) -> UsageCache {
     let Ok(text) = std::fs::read_to_string(usage_cache_path(profile_root)) else {
         return UsageCache::default();
     };
@@ -346,6 +370,24 @@ pub fn load_usage_cache(profile_root: &Path) -> UsageCache {
 
 /// Persist a [`UsageCache`] atomically to the profile cache path.
 pub fn save_usage_cache(profile_root: &Path, cache: &UsageCache) -> bool {
+    let _guard = usage_cache_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    save_usage_cache_unlocked(profile_root, cache)
+}
+
+/// Read-modify-write the profile cache under the shared lock so concurrent background warming
+/// and foreground fetches cannot drop each other's snapshots.
+pub fn update_usage_cache(profile_root: &Path, update: impl FnOnce(&mut UsageCache)) -> bool {
+    let _guard = usage_cache_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = load_usage_cache_unlocked(profile_root);
+    update(&mut cache);
+    save_usage_cache_unlocked(profile_root, &cache)
+}
+
+fn save_usage_cache_unlocked(profile_root: &Path, cache: &UsageCache) -> bool {
     let path = usage_cache_path(profile_root);
     let Some(parent) = path.parent() else {
         return false;
@@ -455,7 +497,7 @@ pub fn account_identity(provider: &str, token: &str, entry_id: &str) -> String {
     format!("fp:{hex}")
 }
 
-fn codex_principal_identity(token: &str) -> Option<String> {
+pub(crate) fn codex_principal_identity(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let decoded = engine.decode(payload.trim_end_matches('=')).ok()?;

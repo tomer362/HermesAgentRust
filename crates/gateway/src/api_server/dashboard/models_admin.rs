@@ -95,7 +95,11 @@ fn merged_config_for(root: &Path) -> Value {
 }
 
 fn registry_for(root: &Path, config: &Value, now: f64, refresh: bool) -> Value {
-    models_dev::load_models_dev_from_config(root, config, now, refresh)
+    if refresh {
+        models_dev::load_models_dev_from_config(root, config, now, true)
+    } else {
+        models_dev::load_models_dev_from_config_swr_default(root, config, false)
+    }
 }
 
 fn auto_context_length(
@@ -275,13 +279,38 @@ pub(super) async fn model_options(State(state): State<GatewayState>, uri: Uri) -
     let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
     let now = now_epoch();
     let live = collect_live_pricing_for_dashboard(root, &config, now, refresh).await;
-    Json(model_options_payload_full_with_live(
+    let payload = model_options_payload_full_with_live(
         &state,
         include_unconfigured,
         explicit_only,
         refresh,
         &live,
-    ))
+    );
+    if !refresh {
+        if let Some(prewarmer) = state.dashboard.pricing_prewarmer() {
+            let targets = live_pricing::prewarm_targets_for_profile(root);
+            let profile_key = root.display().to_string();
+            let _ = prewarmer.prewarm_async(&profile_key, &targets, false);
+        }
+        if let Some(warmer) = state.dashboard.usage_warmer() {
+            let mut providers: Vec<String> = payload["providers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["authenticated"].as_bool() == Some(true))
+                .filter_map(|row| row["slug"].as_str())
+                .filter(|slug| usage_windows::warm::has_account_usage(slug))
+                .map(str::to_owned)
+                .collect();
+            let (pooled, requests) = usage_windows::warm::pooled_usage_requests(root);
+            providers.extend(pooled);
+            let mut seen = std::collections::BTreeSet::new();
+            providers.retain(|provider| seen.insert(provider.clone()));
+            let _ = warmer.refresh_providers_async(&providers);
+            let _ = warmer.refresh_entries_async(&requests);
+        }
+    }
+    Json(payload)
 }
 
 pub(super) fn model_options_payload(
@@ -424,6 +453,8 @@ pub(super) fn model_options_payload_full_with_live(
     let registry = registry_for(root, &config, now, refresh);
     if refresh {
         let _ = catalog_manifest::load_manifest_from_config(root, &config, now, true);
+    } else {
+        let _ = catalog_manifest::load_manifest_from_config_swr_default(root, &config, false);
     }
     let usage_cache = usage_windows::load_usage_cache(root);
     let mut rows: Vec<Value> = Vec::new();

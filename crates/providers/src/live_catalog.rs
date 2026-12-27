@@ -81,8 +81,12 @@ pub fn manifest_cache_path(profile_root: &Path) -> PathBuf {
     profile_root.join("cache").join("model_catalog.json")
 }
 
-/// Read the whole provider-model cache, or an empty map on any error.
-pub fn load_provider_cache(
+fn provider_cache_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn load_provider_cache_unlocked(
     profile_root: &Path,
 ) -> std::collections::BTreeMap<String, CatalogCacheEntry> {
     let Ok(text) = std::fs::read_to_string(provider_cache_path(profile_root)) else {
@@ -91,8 +95,17 @@ pub fn load_provider_cache(
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-/// Best-effort atomic save of the provider-model cache (owner-only on Unix).
-pub fn save_provider_cache(
+/// Read the whole provider-model cache, or an empty map on any error.
+pub fn load_provider_cache(
+    profile_root: &Path,
+) -> std::collections::BTreeMap<String, CatalogCacheEntry> {
+    let _guard = provider_cache_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_provider_cache_unlocked(profile_root)
+}
+
+fn save_provider_cache_unlocked(
     profile_root: &Path,
     cache: &std::collections::BTreeMap<String, CatalogCacheEntry>,
 ) {
@@ -117,23 +130,41 @@ pub fn save_provider_cache(
     let _ = file.persist(&path);
 }
 
-/// Store one cache row.
+/// Best-effort atomic save of the provider-model cache (owner-only on Unix).
+pub fn save_provider_cache(
+    profile_root: &Path,
+    cache: &std::collections::BTreeMap<String, CatalogCacheEntry>,
+) {
+    let _guard = provider_cache_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    save_provider_cache_unlocked(profile_root, cache);
+}
+
+/// Store one cache row (read-modify-write under the shared provider-cache lock so concurrent
+/// discovery workers cannot drop each other's rows).
 pub fn store_cache_entry(profile_root: &Path, provider: &str, entry: CatalogCacheEntry) {
-    let mut cache = load_provider_cache(profile_root);
+    let _guard = provider_cache_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = load_provider_cache_unlocked(profile_root);
     cache.insert(provider.to_owned(), entry);
-    save_provider_cache(profile_root, &cache);
+    save_provider_cache_unlocked(profile_root, &cache);
 }
 
 /// Clear the whole provider-model cache, or one provider's row (`clear_provider_models_cache`).
 pub fn clear_provider_models_cache(profile_root: &Path, provider: Option<&str>) {
+    let _guard = provider_cache_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(provider) = provider else {
         let _ = std::fs::remove_file(provider_cache_path(profile_root));
         return;
     };
-    let mut cache = load_provider_cache(profile_root);
+    let mut cache = load_provider_cache_unlocked(profile_root);
     let normalized = normalized_cache_slug(provider);
     if cache.remove(&normalized).is_some() {
-        save_provider_cache(profile_root, &cache);
+        save_provider_cache_unlocked(profile_root, &cache);
     }
 }
 
@@ -603,7 +634,7 @@ pub async fn provider_model_ids_with_probe(
     let canonical = normalized_cache_slug(provider);
     let fingerprint = credential_fingerprint(profile_root, provider);
     let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-    let mut cache = load_provider_cache(profile_root);
+    let cache = load_provider_cache(profile_root);
     let existing = cache.get(&canonical).cloned();
 
     if !force_refresh
@@ -657,8 +688,9 @@ pub async fn provider_model_ids_with_probe(
                 let curated =
                     models_dev::merge_provider_catalog(&registry, &canonical, &curated, None);
                 if !curated.is_empty() {
-                    cache.insert(
-                        canonical.clone(),
+                    store_cache_entry(
+                        profile_root,
+                        &canonical,
                         CatalogCacheEntry {
                             fp: fingerprint.clone(),
                             at: now,
@@ -666,7 +698,6 @@ pub async fn provider_model_ids_with_probe(
                             fallback: true,
                         },
                     );
-                    save_provider_cache(profile_root, &cache);
                 }
                 return ProviderCatalogResult {
                     provider: canonical,
@@ -704,8 +735,9 @@ pub async fn provider_model_ids_with_probe(
     };
     let fallback = live.is_none();
     if !models.is_empty() {
-        cache.insert(
-            canonical.clone(),
+        store_cache_entry(
+            profile_root,
+            &canonical,
             CatalogCacheEntry {
                 fp: fingerprint,
                 at: now,
@@ -713,7 +745,6 @@ pub async fn provider_model_ids_with_probe(
                 fallback,
             },
         );
-        save_provider_cache(profile_root, &cache);
     }
     ProviderCatalogResult {
         provider: canonical,

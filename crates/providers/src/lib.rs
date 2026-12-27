@@ -9,6 +9,7 @@ pub mod api_mode;
 pub mod aux_models;
 pub mod auxiliary;
 pub mod auxiliary_client;
+pub mod background;
 pub mod capabilities;
 pub mod catalog;
 mod catalog_data;
