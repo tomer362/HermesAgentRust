@@ -203,6 +203,7 @@ impl Profiles {
             refuse_existing_target(&target, &name)?;
         }
         fs::rename(dir, &target).with_context(|| format!("create profile {name}"))?;
+        self.notify_profile_created(&name, &target);
         Ok(target)
     }
 

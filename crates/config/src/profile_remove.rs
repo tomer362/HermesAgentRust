@@ -141,7 +141,7 @@ impl Profiles {
             .with_context(|| format!("rename profile {old_canon} to {new_canon}"))?;
         // Best-effort history: a metadata write failure must never fail the rename itself.
         let mut previous = read_meta(&new_dir).previous_names;
-        previous.push(old_canon);
+        previous.push(old_canon.clone());
         let _ = write_meta(
             &new_dir,
             &MetaUpdate {
@@ -149,6 +149,7 @@ impl Profiles {
                 ..MetaUpdate::default()
             },
         );
+        self.notify_profile_renamed(&old_canon, &new_canon, &new_dir);
         Ok(new_dir)
     }
 }

@@ -340,10 +340,17 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   native plugin manifest discovery, `plugins.enabled`/`disabled` runtime status,
   manifest validation/load-order diagnostics, hidden-plugin flags and
   memory-provider options without leaking declared env values.
-  `POST /api/memory/providers/{name}/setup` validates the provider and returns a
-  bounded status/dependency report (`executed: false`, declared
-  `external_dependencies` reported as `not_run`, submitted `values` refused 400)
-  without running provider code or commands.
+  `POST /api/memory/providers/{name}/setup` runs declared manifest
+  `external_dependencies` check/install/verify commands through an injectable
+  runner (fake-runner bounded tests; pip deps report `pip`/`not_run`; no declared
+  steps remains `no_declared_steps`/`executed: false`), persists optional legacy
+  values when a provider is registered, and refuses values without a registered
+  provider (400). `GET/POST /api/memory/providers/{name}/oauth/{status,start}`
+  expose the injectable provider OAuth seam (default 404 unsupported); memory
+  config routes support `storage=provider` reads/writes and legacy
+  `get_config_schema()` panels through the dashboard provider registry, and
+  `/api/config/schema` exposes dynamic `memory.provider` options; profile
+  create/rename invoke registered provider lifecycle hooks with profile secrets.
 - **Embedded UI**: `GET /`, `/login`, `/assets/dashboard.css`,
   `/assets/dashboard.js`, `/assets/login.js`, `/favicon.svg` / `/favicon.ico`
   implement token login, logout, status cards, session browser with transcript,
@@ -527,10 +534,17 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   Memory-provider status/selection/config/reset routes are ported
   (`GET /api/memory`, `PUT /api/memory/provider`, `POST /api/memory/reset`,
   `GET/PUT /api/memory/providers/{name}/config`), and
-  `POST /api/memory/providers/{name}/setup` reports bounded readiness/dependency
-  status without executing setup commands; provider code loading, dependency
-  installs and memory-provider plugin OAuth/login hooks remain gaps (the generic
-  curated provider OAuth routes are ported; see `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
+  `POST /api/memory/providers/{name}/setup` persists optional legacy values for a
+  registered provider and runs declared external dependency check/install/verify
+  steps through an injectable runner (default bounded subprocess runner; pip deps
+  report `not_run`), plus provider OAuth status/start seams
+  (`/oauth/status`, `/oauth/start`), `storage=provider` reads/writes via the
+  dashboard provider registry (fail-closed 503/501/400 without saving secrets first),
+  legacy `get_config_schema()` panels, dynamic `memory.provider` options in
+  `/api/config/schema`, and profile create/rename provider lifecycle hooks with the
+  profile secret scope bound. Provider code loading, Python dependency preparation
+  and OAuth flow execution remain gaps (the generic curated provider OAuth routes
+  are ported; see `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
   `/api/cron/fire` is allowlisted as public on the
   dashboard surface; the gateway API server owns the real NAS-JWT-authenticated
   handler (see `API_SERVER_PARITY.md`), and dashboard cron UI/forwarders are
