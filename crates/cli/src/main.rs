@@ -51,6 +51,7 @@ mod mcp_cmd;
 mod mcp_list;
 mod memory_cmd;
 mod memory_host;
+mod migrate_agent;
 mod migrate_xai;
 mod moa_cmd;
 mod model_cmd;
@@ -152,6 +153,91 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum MigrateAction {
+    /// Import your OpenClaw setup into Hermes.
+    Openclaw {
+        /// OpenClaw directory (default: auto-detect ~/.openclaw and legacy names).
+        #[arg(long)]
+        source: Option<String>,
+        /// Preview only.
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace existing items on name conflicts.
+        #[arg(long)]
+        overwrite: bool,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Also import OpenClaw's allowlisted API keys and bot tokens.
+        #[arg(long)]
+        migrate_secrets: bool,
+    },
+    /// Import your Claude Code setup into Hermes.
+    #[command(name = "claude-code")]
+    ClaudeCode {
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Import your Codex CLI setup into Hermes.
+    Codex {
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Import your Cursor setup into Hermes.
+    Cursor {
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Import a Grok Bot export into Hermes.
+    #[command(name = "grok-bot")]
+    GrokBot {
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Created routines run instead of staying paused (not imported by this bounded port).
+        #[arg(long)]
+        activate_routines: bool,
+        /// Only this Bot, by name (repeatable).
+        #[arg(long = "bot", value_name = "NAME")]
+        bots: Vec<String>,
+    },
+    /// Import OpenBot agent workspaces into Hermes.
+    Openbot {
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+        #[arg(long)]
+        activate_routines: bool,
+        #[arg(long = "bot", value_name = "NAME")]
+        bots: Vec<String>,
+    },
     /// Rewrite xAI models retired on May 15, 2026 in config.yaml.
     Xai {
         /// Rewrite config.yaml in-place (default: dry-run).
@@ -2156,6 +2242,24 @@ enum ProfileAction {
         /// Source profile to clone from; implies --clone unless --clone-all is set.
         #[arg(long, value_name = "SOURCE")]
         clone_from: Option<String>,
+        /// Also copy the source's messaging channels (bot tokens, allowlists, platform sections).
+        #[arg(long)]
+        clone_channels: bool,
+        /// With --clone/--clone-from: also carry the agent-importers sync manifest.
+        #[arg(long)]
+        sync_imports: bool,
+        /// Pin the new profile's main model (requires a provider; dashboard/CLI picker value).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Provider for --model.
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// MCP server JSON object (or @FILE/path with a JSON object or array); repeatable.
+        #[arg(long = "mcp-server", alias = "mcp-servers", value_name = "JSON")]
+        mcp_servers: Vec<String>,
+        /// Keep only these installed skills after create (repeatable or comma-separated).
+        #[arg(long = "keep-skills", value_name = "NAME", value_delimiter = ',')]
+        keep_skills: Vec<String>,
         /// Skip wrapper script creation.
         #[arg(long)]
         no_alias: bool,
@@ -2314,6 +2418,9 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
+    hermes_config::profile_config::install_profile_config_migrator(
+        config_cmd::migrate_profile_config_if_outdated,
+    );
     cron_scheduler::install_gateway_event_runner();
     let cli = Cli::parse();
     let root = match cli.state_dir.clone() {
@@ -3134,6 +3241,12 @@ async fn run() -> Result<()> {
                     clone,
                     clone_all,
                     clone_from,
+                    clone_channels,
+                    sync_imports,
+                    model,
+                    provider,
+                    mcp_servers,
+                    keep_skills,
                     no_alias,
                     no_skills,
                     description,
@@ -3145,6 +3258,12 @@ async fn run() -> Result<()> {
                         clone,
                         clone_all,
                         clone_from,
+                        clone_channels,
+                        sync_imports,
+                        model,
+                        provider,
+                        mcp_servers,
+                        keep_skills,
                         no_alias,
                         no_skills,
                         description,
@@ -4567,13 +4686,128 @@ async fn run() -> Result<()> {
         }
         Action::Migrate { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            match action {
+            let code = match action {
                 Some(MigrateAction::Xai { apply, no_backup }) => {
-                    migrate_xai::run(&root, apply, no_backup)?
+                    migrate_xai::run(&root, apply, no_backup)?;
+                    0
                 }
-                None => {
-                    anyhow::bail!("agent import migration is not ported; use `hermes migrate xai`")
-                }
+                Some(MigrateAction::Openclaw {
+                    source,
+                    dry_run,
+                    overwrite,
+                    yes,
+                    migrate_secrets,
+                }) => migrate_agent::run_named(
+                    &root,
+                    "openclaw",
+                    migrate_agent::AgentImportArgs {
+                        source,
+                        dry_run,
+                        overwrite,
+                        yes,
+                        migrate_secrets,
+                        activate_routines: false,
+                        bots: Vec::new(),
+                    },
+                )?,
+                Some(MigrateAction::ClaudeCode {
+                    source,
+                    dry_run,
+                    overwrite,
+                    yes,
+                }) => migrate_agent::run_named(
+                    &root,
+                    "claude-code",
+                    migrate_agent::AgentImportArgs {
+                        source,
+                        dry_run,
+                        overwrite,
+                        yes,
+                        migrate_secrets: false,
+                        activate_routines: false,
+                        bots: Vec::new(),
+                    },
+                )?,
+                Some(MigrateAction::Codex {
+                    source,
+                    dry_run,
+                    overwrite,
+                    yes,
+                }) => migrate_agent::run_named(
+                    &root,
+                    "codex",
+                    migrate_agent::AgentImportArgs {
+                        source,
+                        dry_run,
+                        overwrite,
+                        yes,
+                        migrate_secrets: false,
+                        activate_routines: false,
+                        bots: Vec::new(),
+                    },
+                )?,
+                Some(MigrateAction::Cursor {
+                    source,
+                    dry_run,
+                    overwrite,
+                    yes,
+                }) => migrate_agent::run_named(
+                    &root,
+                    "cursor",
+                    migrate_agent::AgentImportArgs {
+                        source,
+                        dry_run,
+                        overwrite,
+                        yes,
+                        migrate_secrets: false,
+                        activate_routines: false,
+                        bots: Vec::new(),
+                    },
+                )?,
+                Some(MigrateAction::GrokBot {
+                    source,
+                    dry_run,
+                    overwrite,
+                    yes,
+                    activate_routines,
+                    bots,
+                }) => migrate_agent::run_named(
+                    &root,
+                    "grok-bot",
+                    migrate_agent::AgentImportArgs {
+                        source,
+                        dry_run,
+                        overwrite,
+                        yes,
+                        migrate_secrets: false,
+                        activate_routines,
+                        bots,
+                    },
+                )?,
+                Some(MigrateAction::Openbot {
+                    source,
+                    dry_run,
+                    overwrite,
+                    yes,
+                    activate_routines,
+                    bots,
+                }) => migrate_agent::run_named(
+                    &root,
+                    "openbot",
+                    migrate_agent::AgentImportArgs {
+                        source,
+                        dry_run,
+                        overwrite,
+                        yes,
+                        migrate_secrets: false,
+                        activate_routines,
+                        bots,
+                    },
+                )?,
+                None => migrate_agent::run_bare(&root)?,
+            };
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Action::Security { action } => {

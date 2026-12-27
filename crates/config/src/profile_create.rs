@@ -26,6 +26,12 @@ pub struct CreateOptions {
     pub clone_from: Option<PathBuf>,
     /// With `clone_from`: copy all state (`--clone-all`) instead of config/skills/memory files.
     pub clone_all: bool,
+    /// With a clone: keep the source's messaging channels instead of stripping them.
+    pub clone_channels: bool,
+    /// With `--clone` / `--clone-from`: also carry the agent-importers `import-sync.json`.
+    pub sync_imports: bool,
+    /// Optional persona text written to the new profile's `SOUL.md`.
+    pub soul: Option<String>,
     pub no_skills: bool,
     pub description: Option<String>,
 }
@@ -168,6 +174,14 @@ impl Profiles {
             "--no-skills is mutually exclusive with --clone / --clone-from / --clone-all \
              (cloning explicitly copies skills from the source profile)."
         );
+        ensure!(
+            !(options.sync_imports && options.clone_from.is_none()),
+            "--sync-imports requires --clone or --clone-from (there is no import manifest to carry over without a source profile)."
+        );
+        ensure!(
+            !(options.clone_channels && options.clone_from.is_none()),
+            "--clone-channels only applies to a clone (--clone, --clone-from or --clone-all)."
+        );
         let name = normalize(name)?;
         ensure!(
             name != DEFAULT,
@@ -185,6 +199,26 @@ impl Profiles {
                 "Source profile does not exist at {}",
                 source.display()
             );
+            if options.clone_channels {
+                let source_label = if fs::canonicalize(source).is_ok_and(|source| {
+                    fs::canonicalize(&self.root).is_ok_and(|root| source == root)
+                }) {
+                    DEFAULT.to_owned()
+                } else {
+                    source
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("default")
+                        .to_owned()
+                };
+                if let Some(refusal) = crate::profile_channels::clone_channels_refusal(
+                    &self.root,
+                    source,
+                    &source_label,
+                ) {
+                    bail!("{refusal}");
+                }
+            }
         }
         // Hidden staging dir (`.name.staging-*` never normalises to a profile name): 0700.
         let staging = tempfile::Builder::new()
@@ -217,13 +251,22 @@ impl Profiles {
                 for subdir in profile_clone::PROFILE_DIRS {
                     make_dir(&dir.join(subdir))?;
                 }
-                profile_clone::clone_config_into(source, dir)?;
+                profile_clone::clone_config_into(source, dir, options.sync_imports)?;
             }
             (None, _) => {
                 for subdir in profile_clone::PROFILE_DIRS {
                     make_dir(&dir.join(subdir))?;
                 }
             }
+        }
+        if let Some(source) = &options.clone_from
+            && !options.clone_channels
+        {
+            let include_state = options.clone_all;
+            crate::profile_channels::strip_channel_settings(dir, include_state, Some(source))?;
+        }
+        if let Some(soul) = options.soul.as_deref() {
+            crate::profile_config::write_identity_text(dir, SOUL_FILE, soul)?;
         }
         // The profile marker: a source without a config.yaml still yields a usable profile.
         // A fresh profile inherits only the launch profile's `model` (and its selected custom
@@ -273,6 +316,11 @@ impl Profiles {
                     ..MetaUpdate::default()
                 },
             )?;
+        }
+        // Config-only clones upgrade an outdated config to the current schema before publish;
+        // `--clone-all` snapshots stay byte-for-byte apart from runtime/history/channel stripping.
+        if options.clone_from.is_some() && !options.clone_all {
+            crate::profile_config::migrate_profile_config_if_outdated(dir);
         }
         Ok(())
     }
@@ -617,6 +665,111 @@ mod tests {
             "{error}"
         );
         assert!(bare.join("note.txt").is_file());
+    }
+
+    #[test]
+    fn clone_strips_channels_unless_opted_in_and_sync_imports_copies_manifest() {
+        let state = tempdir().unwrap();
+        let profiles = Profiles::at(state.path().to_path_buf()).unwrap();
+        fs::write(state.path().join("config.yaml"), "model:\n  default: m\nplatforms:\n  telegram:\n    enabled: true\ngateway:\n  multiplex_profiles: true\n  platform_connect_timeout: 45\n").unwrap();
+        fs::write(
+            state.path().join(".env"),
+            "OPENAI_API_KEY=sk-model\nTELEGRAM_BOT_TOKEN=1:x\nTELEGRAM_ALLOWED_USERS=42\n",
+        )
+        .unwrap();
+        fs::write(
+            state.path().join("import-sync.json"),
+            "{\"version\":1,\"agents\":{\"codex\":{}}}",
+        )
+        .unwrap();
+        let clone = profiles
+            .create_with(
+                "plain",
+                &CreateOptions {
+                    clone_from: Some(state.path().to_path_buf()),
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        let env = fs::read_to_string(clone.join(".env")).unwrap();
+        assert!(env.contains("OPENAI_API_KEY=sk-model"), "{env}");
+        assert!(!env.contains("TELEGRAM"), "{env}");
+        let config = fs::read_to_string(clone.join("config.yaml")).unwrap();
+        assert!(
+            !config.contains("platforms") && !config.contains("telegram"),
+            "{config}"
+        );
+        assert!(config.contains("platform_connect_timeout: 45"), "{config}");
+        assert!(!clone.join("import-sync.json").exists());
+
+        let twin = profiles
+            .create_with(
+                "twin",
+                &CreateOptions {
+                    clone_from: Some(state.path().to_path_buf()),
+                    clone_channels: true,
+                    sync_imports: true,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            fs::read_to_string(twin.join(".env"))
+                .unwrap()
+                .contains("TELEGRAM_BOT_TOKEN=1:x")
+        );
+        assert!(
+            fs::read_to_string(twin.join("config.yaml"))
+                .unwrap()
+                .contains("telegram:")
+        );
+        assert_eq!(
+            fs::read_to_string(twin.join("import-sync.json")).unwrap(),
+            "{\"version\":1,\"agents\":{\"codex\":{}}}"
+        );
+        let refused = profiles
+            .create_with(
+                "nope",
+                &CreateOptions {
+                    clone_channels: true,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("--clone-channels only applies"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn clone_all_drops_channel_state_unless_opted_in() {
+        let state = tempdir().unwrap();
+        let profiles = Profiles::at(state.path().to_path_buf()).unwrap();
+        fs::write(state.path().join("config.yaml"), "model:\n  default: m\n").unwrap();
+        fs::create_dir_all(state.path().join("platforms/pairing")).unwrap();
+        fs::write(
+            state
+                .path()
+                .join("platforms/pairing/telegram_approved.json"),
+            "{}",
+        )
+        .unwrap();
+        fs::write(state.path().join("discord_threads.json"), "{}").unwrap();
+        let full = profiles
+            .create_with(
+                "full",
+                &CreateOptions {
+                    clone_from: Some(state.path().to_path_buf()),
+                    clone_all: true,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(!full.join("platforms").exists());
+        assert!(!full.join("discord_threads.json").exists());
     }
 
     #[test]

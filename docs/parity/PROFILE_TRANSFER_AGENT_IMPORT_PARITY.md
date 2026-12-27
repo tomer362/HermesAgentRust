@@ -1,0 +1,186 @@
+# Profile clone/transfer seeding and agent import migration depth
+
+Upstream pinned at `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10b9e678`:
+`hermes_cli/profiles.py`, `profile_channels.py`, `profile_provision.py`,
+`profile_model_seed.py`, `profiles_config.py`, `profiles_initialization.py`,
+`profiles_export_scrub.py`, `home_data_layout.py`, `setup_agent_import.py`,
+`migrate.py`, `setup_migration.py`, `subcommands/{profile,migrate}.py`,
+`web_models.py`, `web_routers/{profiles,skills}.py`.
+Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
+`website/docs/guides/migrate-from-openclaw.md`.
+
+## Implemented
+
+### Messaging-channel stripping (`--clone-channels`)
+
+- `crates/config/src/profile_channels.rs` (bounded port of `hermes_cli/profile_channels.py`):
+  - `ChannelKeyIndex` maps channel env keys to messaging platform ids using the canonical
+    `<PLATFORM>_` prefixes, historical aliases (`EMAIL_`, `QQ_`, `GATEWAY_RELAY_`, `TWILIO_`),
+    and gateway policy keys (`GATEWAY_ALLOW_ALL_USERS`, `GATEWAY_ALLOWED_USERS`). Shared tool
+    prefixes (`EMAIL_`, `TWILIO_`, `HASS_`) are channel-owned only when the source explicitly
+    enables that adapter or carries a complete credential set; policy markers are always
+    channel-owned.
+  - `strip_channel_env_file` removes channel assignments from `.env` while preserving comments,
+    blank lines, `export ` prefixes and unrelated provider/tool keys verbatim.
+  - `strip_channel_config` removes `platforms`, `gateway.platforms`, platform sections
+    (top-level and under `gateway.`), and multiplexer-owner keys (`multiplex_profiles`,
+    `profile_routes`) comment-preservingly, dropping an emptied `gateway:` section.
+  - `strip_channel_settings` also drops per-bot runtime state (`platforms`, `pairing`,
+    `whatsapp`, `gateway`, channel directories and `<platform>_*` entries) for `--clone-all`.
+  - `channel_platforms_configured`, `shared_channel_credentials`,
+    `format_stripped_notice`, `shared_credential_warning`, and `clone_channels_refusal` (when a
+    live default multiplexer's `gateway_state.json` `served_profiles` owns the source) drive the
+    CLI/dashboard notice and refusal.
+- `crates/config/src/profile_create.rs` (`CreateOptions.{clone_channels,sync_imports,soul}`) strips
+  channels for both config clones and `--clone-all` before publish unless `clone_channels` is set,
+  refuses `--clone-channels` without a clone, and runs channel stripping before config migration.
+- `crates/cli/src/profile_cmd.rs`, `crates/cli/src/main.rs`, and
+  `crates/gateway/src/api_server/dashboard/profiles_admin.rs` expose `--clone-channels` / the
+  dashboard `clone_channels` field and print/return the upstream-shaped notice or shared-credential
+  warning.
+
+### Skill/MCP seeding, model pinning and `--keep-skills`
+
+- `crates/config/src/profile_provision.rs` (bounded port of `hermes_cli/profile_provision.py`):
+  - `normalize_mcp_server_create` validates dashboard/CLI `MCPServerCreate` JSON shapes (exactly
+    one of URL or command, transport-specific args/env rules, auth `none`/`header`/`oauth`) and
+    builds the config entry; header auth stores `Authorization: Bearer ${MCP_<NAME>_API_KEY}` and
+    keeps the secret out of `config.yaml`.
+  - `write_profile_mcp_servers` skips malformed or caller-rejected entries, persists bearer tokens
+    to the profile `.env` via the validated atomic env writer, and merges into `mcp_servers`
+    comment-preservingly.
+  - `write_profile_model` pins `model.provider` and `model.default` through the comment-preserving
+    config editor.
+  - `disable_unselected_skills` disables installed `SKILL.md` skills not listed in `keep_skills`
+    (never `hermes-agent`), writing sorted `skills.disabled` idempotently.
+  - `apply_provisioning` runs the steps best-effort after core create and returns structured
+    results/warnings (`model_set`/`model_error`, `mcp_written`/`mcp_skipped`, `skills_disabled`).
+- `crates/config/src/skills.rs` (`bundled_skills_dir`) shares the bundled-skill source lookup
+  (`HERMES_BUNDLED_SKILLS`, then `skills/`) used by fresh-profile seeding (via
+  `hermes_tools::skills_sync::sync_skills` in the CLI and dashboard routes) and existing
+  `skills opt-out`/`skills install` commands.
+- CLI `hermes profile create` (`crates/cli/src/main.rs`, `crates/cli/src/profile_cmd.rs`) adds
+  `--clone-channels`, `--sync-imports`, `--model`, `--provider`, repeatable `--mcp-server`
+  (JSON object or `@FILE`/JSON file), and repeatable/comma-separated `--keep-skills`; fresh
+  profiles seed configured bundled skills and apply provisioning with provider validation and
+  MCP security validation.
+- Dashboard `POST /api/profiles` accepts `clone_channels`, `sync_imports`, `soul`, `model`, `provider`,
+  `mcp_servers`, `keep_skills` and `hub_skills`; it validates provider names against the
+  dashboard home's custom providers/built-in registry, validates MCP entries with the shared
+  security validator, seeds bundled skills for fresh profiles when available, and returns
+  `model_set`, `model_error`, `mcp_written`, `skills_disabled`, `hub_installs`, and `warnings`.
+
+### Profile clone/import config migration consistency
+
+- `crates/config/src/profile_config.rs` adds an injectable profile config migrator hook
+  (`install_profile_config_migrator`, `migrate_profile_config_if_outdated`), a shared atomic
+  mode-preserving `write_config_text` helper, and best-effort invocation.
+- `crates/cli/src/config_cmd.rs` adds silent non-interactive
+  `migrate_profile_config_if_outdated` reusing the full versioned `migrate_config` ladder with
+  output suppressed; `crates/cli/src/main.rs` installs the hook at CLI startup.
+- Config-only clones (`--clone`/`--clone-from`) and `hermes profile import` migrate outdated
+  `config.yaml` before publication (consistent with upstream `_migrate_profile_config_if_outdated`),
+  while `--clone-all` snapshots remain byte-for-byte unchanged apart from explicit
+  runtime/history/channel stripping.
+
+### Profile transfer compatibility and exclude lists
+
+- `crates/config/src/profile_transfer.rs`:
+  - default-profile export root allow-list adds `kanban.db`, `kanban/`, and `import-sync.json`
+    (plus the existing `.env.example`, `profile.yaml`, `mcp.json`, `distribution.yaml`), so
+    portable snapshots carry board/sync state;
+  - named and default exports drop exact `gateway-connections.json`,
+    `gateway-connection-tokens.json`, `backend_migration.json` stores and their sidecar copies
+    (`gateway-connections.json.*`, `gateway-connection-tokens.json.*`,
+    `gateway-connection.json.*`) alongside the existing credential path rules;
+  - `--clone`/`--clone-from --sync-imports` copies `import-sync.json` (external agent-tree
+    pointer, never a link to the source profile).
+
+### Agent import migration (`hermes migrate`)
+
+- `crates/cli/src/migrate_agent.rs` (bounded local port of `setup_agent_import.py`,
+  `migrate.py`, and the offline part of the `agent-importers` plugin):
+  - source detection mirrors the six upstream sources and their directories/export globs:
+    OpenClaw (`.openclaw`/`.clawdbot`/`.moltbot`), Claude Code (`.claude`), Codex CLI (`.codex`),
+    Cursor (`.cursor`), Grok Bot (macOS/Windows/Linux app dirs or `Downloads/grok-bot-export*`),
+    and OpenBot (desktop dirs or `OpenBot/Agents`);
+  - bare `hermes migrate` reports detected sources and the named command to run (non-interactive
+    wording matches upstream); named subcommands `openclaw`, `claude-code`, `codex`, `cursor`,
+    `grok-bot`, and `openbot` accept `--source`, `--dry-run`, `--overwrite`, `-y/--yes`,
+    plus `--migrate-secrets` for OpenClaw and `--activate-routines`/`--bot` for Grok
+    Bot/OpenBot;
+  - previews list every planned item and always precede writes; non-interactive sessions stop at
+    preview unless `--yes`; `--dry-run` never touches disk;
+  - Claude Code imports `CLAUDE.md` memory entries, `permissions.allow`/`deny` Bash rules to
+    `command_allowlist`/`approvals.deny`, `mcpServers` from `settings.json` and
+    `~/.claude.json`, and `skills/*` into `skills/claude-code-imports/`, and registers a digest
+    in `import-sync.json`;
+  - Codex imports `AGENTS.md`, `memories/*.md`, skills, and `config.toml [mcp_servers.*]` (using
+    the existing `toml` parser), with `import-sync.json` registration;
+  - Cursor imports `AGENTS.md`, `rules/*.md|*.mdc` (frontmatter stripped), `mcp.json`
+    `mcpServers`, recursive `skills/**` folders containing `SKILL.md`, and registers sync state;
+  - OpenClaw imports workspace `SOUL.md`, `MEMORY.md`/`USER.md`/daily memory, skills, model
+    (`agents.defaults.model`) and behavior mappings (max turns, verbose, reasoning effort,
+    compression, human delay, timezone, terminal timeout/backend/image/cwd, approvals mode,
+    browser CDP/headless), MCP servers, and allowlisted env/provider/channel secrets only with
+    `--migrate-secrets`;
+  - Grok Bot imports instructions/role, memories/user facts, MCP servers, inline skill file
+    bundles or local skill paths, refuses credential-looking export keys, and warns about
+    unported routines;
+  - OpenBot imports agent workspace personas/memories/skills/MCP config and reports database-only
+    sources as unsupported;
+  - MCP entries from every importer strip secret-looking env/header names (`*_TOKEN`, `*_SECRET`,
+    `*_API_KEY`, `Authorization`, cookies, passwords, ...) and list them in the preview/report;
+    conflicts skip by default and replace with `--overwrite`.
+
+## Tests added / updated
+
+- `crates/config/src/profile_channels.rs` unit tests: env/config/state stripping, shared
+  tool-prefix behavior, configured-platform and shared-credential detection.
+- `crates/config/src/profile_provision.rs` unit tests: MCP normalization (header/oauth/stdio/
+  invalid), bearer-token env persistence and rejected-entry skipping, model pinning/validation,
+  `keep_skills` filtering and idempotence.
+- `crates/config/src/profile_create.rs` unit tests: clone channel stripping/opt-in, channel-state
+  removal on `--clone-all`, `--sync-imports` manifest copy, `--clone-channels` refusal without a
+  clone.
+- `crates/config/src/profile_transfer.rs` unit tests: new default export allow-list entries,
+  gateway-connection/backend-migration credential-store exclusions and sidecar recognition.
+- `crates/cli/tests/profile_provision_cli.rs`: end-to-end channel stripping/`--clone-channels`/
+  `--clone-all` state, fresh bundled-skill seeding + MCP/model/`--keep-skills` provisioning,
+  invalid MCP JSON rejection, provider rejection, clone/import config migration consistency vs
+  `--clone-all` snapshot preservation, `--sync-imports`.
+- `crates/cli/tests/migrate_agent_cli.rs`: bare source detection, Claude Code / Codex / Cursor
+  dry-run + apply + conflicts/overwrite + sync manifests, OpenClaw mappings/secret gating,
+  Grok Bot credential refusal, OpenBot workspace import.
+- `crates/cli/tests/migrate_cli.rs`: updated bare `migrate` expectation (detection report).
+- `crates/gateway/src/api_server/dashboard/admin_tests.rs`: dashboard profile create
+  `clone_channels`, `soul`, model/provider, `mcp_servers`, `keep_skills`, `hub_skills` warning,
+  invalid-provider/invalid-MCP handling and dry-run fields.
+- Existing profile lifecycle, config-depth CLI, dashboard admin, and session-import exact-ID
+  tests were kept intact and re-run.
+
+## Known gaps
+
+- Credential mirroring/auth sharing (`mirror_credentials`, `share_auth`/`--isolated-auth`,
+  `--no-credentials`, `mirror_launch_credentials` env/voice/auth.json copying) remain unported;
+  fresh profiles still inherit only the launch model seed and clones keep their own `.env`/auth
+  behavior. The `soul` create field is accepted by the dashboard, not exposed as a CLI flag.
+- Hub skill provisioning (`hub_skills` async local/remote installs) is reported as a warning and
+  not executed; bundled-skill sync only runs when a bundled skill source directory is configured.
+- Channel inventory is the bounded static platform/prefix table (no dynamic plugin
+  `shared_env_prefixes`/`credential_exclusive` registry evaluation). `--clone-channels` refusal
+  relies on the default root's live gateway pid + `gateway_state.json` `served_profiles`; the
+  Rust gateway does not yet record multiplexer-served lists or hot-serve new profiles.
+- Config migration for library-only callers that bypass the CLI (for example dashboard unit tests
+  constructing `Profiles` directly) requires the host process to install the migrator hook;
+  `--clone-all` snapshots stay unmigrated by design.
+- Agent importer gaps: Grok Bot routines are not created as paused cron jobs (only reported);
+  OpenBot SQLite database imports and chat/schedule state are not ported (workspace directories
+  work); OpenClaw custom provider catalogs, messaging allowlists/bot tokens beyond the single
+  Telegram token/allowlisted env keys, TTS settings, archives, and pre-migration backup archives
+  are not fully mapped; bare `hermes migrate` with a terminal reports detected sources instead of
+  running the interactive multi-select setup offer; the plugin's `hermes import-agent` command,
+  `--sync`, and catalog plugin install path remain outside this slice (only `import-sync.json`
+  registration/carry-over is implemented).
+- Profile transfer archive export remains the existing in-memory tar.gz implementation (1 GiB /
+  100k member caps, no Windows read-only/NTFS junction cleanup).

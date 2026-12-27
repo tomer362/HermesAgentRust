@@ -107,6 +107,9 @@ Upstream pinned at `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10
 
 ## Tests added
 
+- `crates/config/src/profile_channels.rs` / `profile_provision.rs` unit tests and the CLI/dashboard
+  tests listed in `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md` cover channel stripping,
+  MCP/model/`keep_skills` provisioning, transfer excludes and config migration consistency.
 - `crates/config/src/profile_transfer.rs` unit tests: credential path/store-copy matching, tar.gz
   round-trip with PAX long names/symlinks, secret-envelope masking, traversal rejection, export
   exclusion/scrub/import round-trip with permissions, default root allow-list, escaping-symlink
@@ -127,12 +130,13 @@ Upstream pinned at `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10
 
 ## Known gaps
 
-- Clone config migration (`profiles_config._migrate_profile_config_if_outdated`) is not invoked
-  from the config-crate create path; a cloned outdated `config.yaml` is copied as-is (existing
-  comments/multiplex stripping preserved) until the user runs `hermes config migrate`.
-- Credential mirroring/auth sharing, channel stripping/`--clone-channels`, hub skill seeding,
-  MCP server seeding, model/`keep_skills` provisioning options and `--sync-imports` remain outside
-  this slice.
+- Credential mirroring/auth sharing (`mirror_credentials`, `share_auth`, `--isolated-auth`,
+  `--no-credentials`, voice/auth mirroring), hub skill installs (reported as a warning), and
+  dynamic plugin channel-inventory hooks remain open; see
+  `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md` for the bounded clone/provision/agent
+  import slice and its gaps.
+- Library-only config migration requires the CLI-installed hook; dashboard unit tests constructing
+  `Profiles` directly do not auto-migrate until a host process installs it.
 - Dashboard profile model pinning (`PUT /api/profiles/{name}/model`), describe-auto, wrapper
   alias creation/removal on dashboard rename/import, setup-command/open-terminal, and live
   multiplexer hot-serving remain unported.

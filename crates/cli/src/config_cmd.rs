@@ -2037,12 +2037,28 @@ fn roster_souls(root: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+macro_rules! emit {
+    ($quiet:expr, $($arg:tt)*) => {{
+        if !$quiet {
+            println!($($arg)*);
+        }
+    }};
+}
+
+macro_rules! emit_err {
+    ($quiet:expr, $($arg:tt)*) => {{
+        if !$quiet {
+            eprintln!($($arg)*);
+        }
+    }};
+}
+
 /// Upstream `hermes config migrate`: report missing schema keys without materialising them, run
 /// the legacy-key/value-based ladder with the v12 floor and unversioned gating, stamp only through
 /// the last successful step, report missing environment variables and run the interactive
 /// required-key / new-optional-env / skill-setting prompts.
 macro_rules! step {
-    ($current:expr, $explicit:expr, $failed:ident, $warnings:ident, $user:ident, $updated:ident, $target:expr, $body:block) => {{
+    ($quiet:expr, $current:expr, $explicit:expr, $failed:ident, $warnings:ident, $user:ident, $updated:ident, $target:expr, $body:block) => {{
         if step_due($current, $target, $explicit) && $failed.is_none() {
             #[allow(clippy::redundant_closure_call)]
             let outcome: Result<()> = (|| -> Result<()> {
@@ -2061,7 +2077,7 @@ macro_rules! step {
                         "config migration to v{} failed: {error}. It and the steps after it run again on the next start (`hermes doctor` shows it)",
                         $target
                     );
-                    println!("  \u{26a0} {warning}");
+                    emit!($quiet, "  \u{26a0} {warning}");
                     $warnings.push(warning);
                     $failed = Some($target);
                 }
@@ -2510,19 +2526,45 @@ fn missing_config_fields(raw: &str) -> Result<Vec<String>> {
 
 #[allow(unused_assignments)]
 fn migrate(root: &Path) -> Result<()> {
-    migrate_config(root, true).map(|_| ())
+    migrate_config(root, true, false).map(|_| ())
 }
 
 /// Post-update non-interactive config migration hook; returns whether the config changed.
 pub(crate) fn migrate_for_update(root: &Path) -> Result<bool> {
-    migrate_config(root, false)
+    migrate_config(root, false, false)
+}
+
+/// Best-effort, silent non-interactive migration for a freshly cloned or imported profile
+/// (upstream `profiles_config._migrate_profile_config_if_outdated`): only outdated configs are
+/// touched, all output is suppressed, and a failure never fails the profile create/import.
+pub(crate) fn migrate_profile_config_if_outdated(root: &Path) {
+    let Ok(raw) = read_config(root) else {
+        return;
+    };
+    let Ok(user) = doc::parse_document(&raw) else {
+        return;
+    };
+    let latest = doc::get_path(doc::defaults(), "_config_version")
+        .ok()
+        .flatten()
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let current = doc::get_path(&user, "_config_version")
+        .ok()
+        .flatten()
+        .map(coerce_config_version)
+        .unwrap_or(0);
+    if current >= latest {
+        return;
+    }
+    let _ = migrate_config(root, false, true);
 }
 
 #[allow(unused_assignments)]
-fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
-    println!();
-    println!("\u{1f504} Checking configuration for updates...");
-    println!();
+fn migrate_config(root: &Path, interactive: bool, quiet: bool) -> Result<bool> {
+    emit!(quiet,);
+    emit!(quiet, "\u{1f504} Checking configuration for updates...");
+    emit!(quiet,);
     let raw = read_config(root)?;
     let mut user = doc::parse_document(&raw)?;
     let latest = doc::get_path(doc::defaults(), "_config_version")?
@@ -2543,26 +2585,28 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
         && missing.is_empty()
         && current >= latest
     {
-        println!("\u{2713} Configuration is up to date!");
-        println!();
+        emit!(quiet, "\u{2713} Configuration is up to date!");
+        emit!(quiet,);
         return Ok(false);
     }
     if current < latest {
-        println!("  Config version: {current} \u{2192} {latest}");
+        emit!(quiet, "  Config version: {current} \u{2192} {latest}");
     }
     if !missing.is_empty() {
-        println!(
+        emit!(
+            quiet,
             "\n  {} new config option(s) will be added with defaults",
             missing.len()
         );
     }
     if !missing_required.is_empty() {
-        println!(
+        emit!(
+            quiet,
             "\n  \u{26a0}\u{fe0f}  {} required API key(s) missing:",
             missing_required.len()
         );
         for var in &missing_required {
-            println!("     \u{2022} {}", var.name);
+            emit!(quiet, "     \u{2022} {}", var.name);
         }
     }
     let optional_missing: Vec<_> = missing_env
@@ -2575,18 +2619,20 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
         })
         .collect();
     if !optional_missing.is_empty() {
-        println!(
+        emit!(
+            quiet,
             "\n  \u{2139}\u{fe0f}  {} optional API key(s) not configured:",
             optional_missing.len()
         );
         for (name, info) in &optional_missing {
-            println!(
+            emit!(
+                quiet,
                 "     \u{2022} {name}{}",
                 tools_suffix(info, |tools| format!(" (enables: {tools})"))
             );
         }
     }
-    println!();
+    emit!(quiet,);
 
     let floor_refused = explicit_version && current < 12 && current < latest;
     let newer = explicit_version && current > latest;
@@ -2604,8 +2650,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 display_home(root)
             )
         };
-        eprintln!("\u{26a0} hermes config: {message}");
-        println!("  \u{26a0} {message}");
+        emit_err!(quiet, "\u{26a0} hermes config: {message}");
+        emit!(quiet, "  \u{26a0} {message}");
         warnings.push(message);
         failed_step = Some(0);
     }
@@ -2614,6 +2660,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 11 -> 12: custom_providers list -> providers dict. Entries are normalized to the v12 shape,
     // a colliding key gets a suffix and the legacy list is removed.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -2690,11 +2737,12 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     if let Some(next) = doc::unset_text(&updated, "custom_providers")? {
                         updated = next;
                     }
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Migrated {migrated} custom provider(s) to providers: section"
                     );
                     for (key, api) in migrated_keys {
-                        println!("    \u{2192} {key}: {api}");
+                        emit!(quiet, "    \u{2192} {key}: {api}");
                     }
                 }
             }
@@ -2703,6 +2751,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 12 -> 13: clear dead LLM_MODEL / OPENAI_MODEL from .env (config.yaml is the source of truth).
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -2713,7 +2762,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
         {
             for dead in ["LLM_MODEL", "OPENAI_MODEL"] {
                 if unset_env_value(root, dead)? {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Cleared {dead} from .env (no longer used \u{2014} config.yaml is source of truth)"
                     );
                 }
@@ -2725,6 +2775,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // OpenAI names to faster-whisper; only the raw config decides, and a nested model the user
     // already set is never overwritten.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -2775,13 +2826,17 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 if let Some(next) = doc::unset_text(&updated, "stt.model")? {
                     updated = next;
                 }
-                println!("  \u{2713} Migrated legacy stt.model to provider-specific config");
+                emit!(
+                    quiet,
+                    "  \u{2713} Migrated legacy stt.model to provider-specific config"
+                );
             }
         }
     );
 
     // 15 -> 16: display.tool_progress_overrides -> display.platforms.<plat>.tool_progress.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -2831,7 +2886,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     updated = next;
                 }
                 if !migrated.is_empty() {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Migrated tool_progress_overrides \u{2192} display.platforms: {}",
                         migrated.join(", ")
                     );
@@ -2843,6 +2899,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 16 -> 17: move legacy compression.summary_* keys into auxiliary.compression unless the
     // auxiliary slot already has an explicit value.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -2920,9 +2977,13 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 }
                 if removed {
                     if migrated.is_empty() {
-                        println!("  \u{2713} Removed unused compression.summary_* keys");
+                        emit!(
+                            quiet,
+                            "  \u{2713} Removed unused compression.summary_* keys"
+                        );
                     } else {
-                        println!(
+                        emit!(
+                            quiet,
                             "  \u{2713} Migrated compression.summary_* \u{2192} auxiliary.compression: {}",
                             migrated.join(", ")
                         );
@@ -2935,6 +2996,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 20 -> 21: plugins become opt-in. Grandfather installed user plugins that are not disabled
     // into `plugins.enabled` when the key is absent.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3016,11 +3078,13 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 )
                 .context("seed plugins.enabled")?;
                 if installed.is_empty() {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Plugins now opt-in: no existing plugins to grandfather. Use `hermes plugins enable <name>` to activate."
                     );
                 } else {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Plugins now opt-in: grandfathered {} existing plugin(s) into plugins.enabled",
                         installed.len()
                     );
@@ -3032,6 +3096,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 22 -> 23: the curator gained stable settings and a logs directory. Schema filling already
     // seeds the default keys; create the stable logs directory here.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3043,8 +3108,9 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
             let dir = root.join("logs").join("curator");
             if !dir.is_dir() {
                 match fs::create_dir_all(&dir) {
-                    Ok(()) => println!("  \u{2713} Created logs/curator/ for curator runs"),
-                    Err(error) => println!(
+                    Ok(()) => emit!(quiet, "  \u{2713} Created logs/curator/ for curator runs"),
+                    Err(error) => emit!(
+                        quiet,
                         "  \u{26a0}\u{fe0f}  Could not create {}: {error}",
                         dir.display()
                     ),
@@ -3055,6 +3121,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 24 -> 25: model_catalog TTL 24h -> 1h only while the old default is still present.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3070,13 +3137,17 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     "ttl_hours",
                     Some(&Value::from(1)),
                 )?;
-                println!("  \u{2713} Lowered model_catalog.ttl_hours to 1 (hourly picker refresh)");
+                emit!(
+                    quiet,
+                    "  \u{2713} Lowered model_catalog.ttl_hours to 1 (hourly picker refresh)"
+                );
             }
         }
     );
 
     // 28 -> 29: memory/skills tri-state write_mode -> boolean write_approval.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3111,7 +3182,10 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 }
             }
             if touched {
-                println!("  \u{2713} Renamed write_mode \u{2192} write_approval (boolean gate)");
+                emit!(
+                    quiet,
+                    "  \u{2713} Renamed write_mode \u{2192} write_approval (boolean gate)"
+                );
             }
         }
     );
@@ -3119,6 +3193,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 30 -> 31: verify-on-stop OFF (one-time). Missing or the "auto" sentinel becomes false; an
     // explicit true/false is preserved.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3139,7 +3214,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     "verify_on_stop",
                     Some(&Value::Bool(false)),
                 )?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Turned off verify-on-stop (agent.verify_on_stop: false). Set it to true to re-enable, or \"auto\" for the legacy surface-aware behavior."
                 );
             }
@@ -3149,6 +3225,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 31 -> 32: flip the baked-in literal true to OFF (one-time). A true set after v32 is never
     // touched because the step is gated by the initial config version.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3164,7 +3241,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     "verify_on_stop",
                     Some(&Value::Bool(false)),
                 )?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Turned off verify-on-stop (agent.verify_on_stop: false) \u{2014} the old default was written into your config as a literal true. Set it to true again to re-enable, or \"auto\" for the legacy surface-aware behavior."
                 );
             }
@@ -3174,6 +3252,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 32 -> 33: fold a raised deprecated `delegation.max_async_children` into
     // `delegation.max_concurrent_children`, then drop it.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3210,12 +3289,14 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                             false,
                         )
                         .context("fold delegation.max_async_children")?;
-                        println!(
+                        emit!(
+                            quiet,
                             "  \u{2713} delegation.max_concurrent_children={old_value} (folded from deprecated max_async_children)"
                         );
                     }
                 }
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Removed deprecated delegation.max_async_children \u{2014} delegation.max_concurrent_children now caps background delegations too."
                 );
             }
@@ -3226,6 +3307,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // agent.system_prompt; display.personality is authoritative now. Reset a saved name and
     // scrub agent.system_prompt when it verbatim-equals a known personality's rendered text.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3270,12 +3352,14 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 }
             }
             if let Some(personality) = &old_name {
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Personality reset to none (was '{personality}'). Personality state was previously saved inconsistently across surfaces and could re-enable a personality you had turned off. Run /personality {personality} to turn it back on."
                 );
             }
             if scrubbed_text {
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Removed personality text from agent.system_prompt (written by an older /personality). That field is now reserved for manual system prompts; personalities live in display.personality."
                 );
             }
@@ -3284,6 +3368,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 34 -> 35: background_process_notifications "all" -> "concise"; explicit choices preserved.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3302,7 +3387,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     "background_process_notifications",
                     Some(&Value::String("concise".to_owned())),
                 )?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Background process notifications switched from 'all' to 'concise' \u{2014} completions now show a one-line status message instead of the raw output dump. Set display.background_process_notifications: all to restore the old behavior."
                 );
             }
@@ -3311,6 +3397,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 35 -> 36: delegation.max_iterations 50 -> 250.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3326,7 +3413,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     "max_iterations",
                     Some(&Value::from(250)),
                 )?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Raised delegation.max_iterations from 50 to 250 \u{2014} subagents now get a larger per-child tool-call budget so delegated work finishes instead of truncating. Set delegation.max_iterations back to 50 to restore the old cap."
                 );
             }
@@ -3335,6 +3423,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 36 -> 37: delegation.max_concurrent_children 3 -> 10.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3351,7 +3440,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     "max_concurrent_children",
                     Some(&Value::from(10)),
                 )?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Raised delegation.max_concurrent_children from 3 to 10 \u{2014} independent delegated children now fan out wider in parallel. Each child consumes API tokens independently; set delegation.max_concurrent_children back to 3 to restore the old cap."
                 );
             }
@@ -3360,6 +3450,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 37 -> 38: drop the removed bundled NeMo Relay plugin from plugins.enabled.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3389,7 +3480,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     updated =
                         doc::set_text(&updated, "plugins.enabled", &Value::Array(kept), false)
                             .context("remove the legacy Relay plugin")?;
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{26a0} Removed legacy Relay plugin from plugins.enabled: {}. Configure a standard user or system Relay plugins.toml, or use HERMES_NEMO_RELAY_PLUGINS_TOML for an explicit user-file override.",
                         removed.join(", ")
                     );
@@ -3403,6 +3495,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     let mut removed_bfl = false;
 
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3449,7 +3542,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
         }
     );
     if removed_bfl {
-        println!(
+        emit!(
+            quiet,
             "  \u{2713} Removed the retired BFL FLUX 3 toolset from saved toolset lists \u{2014} video generation now lives under `hermes tools` \u{2192} Video Generation (Nous Subscription or FAL)."
         );
     }
@@ -3457,6 +3551,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 39 -> 40: model_catalog.ttl_hours -> ttl_minutes (default 20). Only the old default
     // (ttl_hours: 1, written by v25) is dropped; any other explicit ttl_hours is still honoured.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3469,7 +3564,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 && text_section_value(&updated, "model_catalog.ttl_hours")? == Some(Value::from(1))
             {
                 write_config_key(&mut updated, "model_catalog", "ttl_hours", None)?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Model catalog now refreshes every 20 minutes (model_catalog.ttl_minutes)"
                 );
             }
@@ -3479,6 +3575,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 40 -> 41: drop the plugin-era "## Messaging other agents" append from every roster
     // SOUL.md; Bot Chat sessions get the live roster instead.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3500,7 +3597,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 }
             }
             if !cleaned.is_empty() {
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Removed the plugin-era 'Messaging other agents' section from SOUL.md ({}) — Bot Chat sessions now get the live roster instead.",
                     cleaned.join(", ")
                 );
@@ -3510,6 +3608,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 41 -> 42: cron.model_drift_guard is gone; unpinned jobs run on their creation snapshot.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3520,7 +3619,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
         {
             if section_value(&user, "cron", "model_drift_guard").is_some() {
                 write_config_key(&mut updated, "cron", "model_drift_guard", None)?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Removed cron.model_drift_guard \u{2014} unpinned cron jobs now keep running on the model/provider they were created under when the global default changes, instead of being skipped. Pin a job or set cron.model to move it."
                 );
             }
@@ -3530,6 +3630,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 42 -> 43: gateway.multiplex_profile_allowlist is gone; a multiplexing gateway serves every
     // live profile under profiles/.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3540,7 +3641,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
         {
             if section_value(&user, "gateway", "multiplex_profile_allowlist").is_some() {
                 write_config_key(&mut updated, "gateway", "multiplex_profile_allowlist", None)?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Removed gateway.multiplex_profile_allowlist \u{2014} the multiplexing gateway now serves every profile under profiles/. Delete or archive a profile you do not want served."
                 );
             }
@@ -3549,6 +3651,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 43 -> 44: curator prunes faster; only the old seeded defaults are rewritten.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3570,7 +3673,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                         false,
                     )
                     .context("update curator.stale_after_days")?;
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} curator.stale_after_days 30\u{2192}14 \u{2014} unused skills are flagged stale after two weeks."
                     );
                 }
@@ -3582,7 +3686,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                         false,
                     )
                     .context("update curator.archive_after_days")?;
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} curator.archive_after_days 90\u{2192}30 \u{2014} skills unused for a month are archived to skills/.archive/ (recoverable with `hermes curator restore`). Set it back to 90 to keep the old window."
                     );
                 }
@@ -3593,6 +3698,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 44 -> 45: append the Connections toolset to saved explicit platform toolset lists unless
     // the user declined it in known_builtin_toolsets or disabled it globally.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3683,7 +3789,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                             .context("record the connections toolset offer")?;
                         }
                         enabled_for.sort();
-                        println!(
+                        emit!(
+                            quiet,
                             "  \u{2713} Enabled the Connections toolset (Gmail, Linear, Notion, local MCP servers) for {}. Uncheck Connections in `hermes tools` to turn it off.",
                             enabled_for.join(", ")
                         );
@@ -3696,6 +3803,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 45 -> 46: carry the profile editor's `disabled: true` choice onto `enabled: false` and drop
     // the inert key.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3750,7 +3858,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     turned_off.push(name.clone());
                 }
                 if !turned_off.is_empty() {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Turned off MCP servers the profile editor had marked disabled: {}.",
                         turned_off.join(", ")
                     );
@@ -3762,6 +3871,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 46 -> 47: compression.threshold_tokens defaults back to null (ratio-only). Drop only the
     // briefly shipped 256000 default; other caps and an explicit null are preserved.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3773,7 +3883,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
             if section_value(&user, "compression", "threshold_tokens") == Some(Value::from(256000))
             {
                 write_config_key(&mut updated, "compression", "threshold_tokens", None)?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Removed compression.threshold_tokens: 256000 \u{2014} the old default. Compaction follows compression.threshold (50% of the window) again. Set threshold_tokens to a token count to cap it on purpose."
                 );
             }
@@ -3783,6 +3894,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 47 -> 48: drop sandbox image keys still holding the old plain defaults so the file follows
     // the new desktop-stack default instead of pinning an image.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3828,7 +3940,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     dropped.push("singularity_image");
                 }
                 if !dropped.is_empty() {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} terminal.{}: was the old default; now follows the default sandbox image (nousresearch/hermes-sandbox:desktop).",
                         dropped.join(", terminal.")
                     );
@@ -3840,6 +3953,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 48 -> 49: a saved `terminal.vercel_runtime` still equal to the old seeded default is the
     // template copied, not a choice; drop it (and its .env mirror) so the image default applies.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3859,7 +3973,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 {
                     updated = next;
                 }
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} terminal.vercel_runtime: was the old default; fresh sandboxes now use the managed image."
                 );
                 if let Ok(env) = fs::read_to_string(env_path(root)) {
@@ -3869,7 +3984,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                             .is_some_and(|value| value.trim() == "node24")
                     });
                     if mirrored && unset_env_value(root, "TERMINAL_VERCEL_RUNTIME")? {
-                        println!(
+                        emit!(
+                            quiet,
                             "  \u{2713} Cleared TERMINAL_VERCEL_RUNTIME from .env (was the old default; the image is used instead)"
                         );
                     }
@@ -3880,6 +3996,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 49 -> 50: drop the retired tirith scanner keys.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3910,7 +4027,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     }
                 }
                 if !present.is_empty() {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Removed security.tirith_* \u{2014} the tirith scanner is no longer bundled with Hermes."
                     );
                 }
@@ -3921,6 +4039,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 50 -> 51: cron.bot_chat_delivery_timeout_seconds is gone with the local `hermes chat`
     // fallback lane; Bot Chat deliveries settle on the gateway receipt.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3936,7 +4055,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     "bot_chat_delivery_timeout_seconds",
                     None,
                 )?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Removed cron.bot_chat_delivery_timeout_seconds \u{2014} bot-chat deliveries are now admitted to the target profile's running gateway and tracked by receipt, so cron no longer runs (or times out) a Bot Chat turn of its own."
                 );
             }
@@ -3946,6 +4066,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 51 -> 52: agent-browser and the built-in browser_* tools left Hermes; `browser.backend` and
     // `extension_control` go, and AGENT_BROWSER_* settings move into the browser.* keys.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -3968,17 +4089,23 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                         .as_str()
                         .is_some_and(|text| text.trim().eq_ignore_ascii_case("off"));
                 if off {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Removed browser.backend: off \u{2014} the built-in browser tools are gone and browser_exec is the browser now; to turn browsing off, disable the `browser` toolset in `hermes tools`."
                     );
                 } else {
                     let note = backend_removed_note(backend);
-                    println!("  \u{2713} {}{}", note[..1].to_uppercase(), &note[1..]);
+                    emit!(
+                        quiet,
+                        "  \u{2713} {}{}",
+                        note[..1].to_uppercase(),
+                        &note[1..]
+                    );
                 }
             }
             if browser.contains_key("extension_control") {
                 write_config_key(&mut updated, "browser", "extension_control", None)?;
-                println!("  \u{2713} Removed browser.extension_control");
+                emit!(quiet, "  \u{2713} Removed browser.extension_control");
             }
             let mut moved = Vec::new();
             for (name, key) in AGENT_BROWSER_ENV_KEYS {
@@ -3995,14 +4122,16 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                 write_config_key(&mut updated, "browser", key, Some(&new_value))?;
                 moved.push(format!("{name} \u{2192} browser.{key}"));
                 if key == "user_data_dir" && new_value.as_str() != Some(value.as_str()) {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Pinned browser.user_data_dir to {}: {name}={value} was relative to the directory Hermes ran in; check that the browser logins are there.",
                         new_value.as_str().unwrap_or_default()
                     );
                 }
             }
             if !moved.is_empty() {
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Moved agent-browser settings from .env to config.yaml: {}",
                     moved.join(", ")
                 );
@@ -4012,6 +4141,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
 
     // 52 -> 53: clarify_timeout 3600 -> 90; a value the user picked themselves is kept.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -4027,7 +4157,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     "clarify_timeout",
                     Some(&Value::from(90)),
                 )?;
-                println!(
+                emit!(
+                    quiet,
                     "  \u{2713} Lowered agent.clarify_timeout from 3600 to 90 seconds (unanswered questions no longer hold the chat for an hour)"
                 );
             }
@@ -4037,6 +4168,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 53 -> 54: drop a prompt_caching.cache_ttl: "5m" only when it still carries the installer
     // template's comment; a bare 5m may be the user's pin and stays.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -4081,11 +4213,13 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     {
                         updated = next;
                     }
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Removed the template-seeded prompt_caching.cache_ttl: \"5m\". Prompt caching now follows \"auto\": the 1h tier for sessions you type into, 5m for subagents, cron and other machine-paced runs. Set cache_ttl: \"5m\" to pin the old behaviour."
                     );
                 } else {
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2139} prompt_caching.cache_ttl: \"5m\" pins every session to the 5m cache tier; the default is now \"auto\" (1h for sessions you type into). Remove the line to follow it."
                     );
                 }
@@ -4096,6 +4230,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // 54 -> 55: record core-era use of the Labs platforms leaving core (DingTalk/WeCom). The
     // install itself happens at startup from `_left_core_used`; this step only marks the rows.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -4133,13 +4268,17 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                     false,
                 )
                 .context("record left-core platform use")?;
-                println!("  \u{2713} Recorded core-era Labs platform use for the plugin cutover.");
+                emit!(
+                    quiet,
+                    "  \u{2713} Recorded core-era Labs platform use for the plugin cutover."
+                );
             }
         }
     );
 
     // 55 -> 56: move the retired default MoA Codex advisor (gpt-5.5) to its named replacement.
     step!(
+        quiet,
         current,
         explicit_version,
         failed_step,
@@ -4197,7 +4336,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
                         .context("rewrite the retired MoA Codex advisor")?;
                     moved.sort();
                     moved.dedup();
-                    println!(
+                    emit!(
+                        quiet,
                         "  \u{2713} Moved the retired MoA Codex advisor gpt-5.5 to gpt-6.1-sol in preset(s): {}.",
                         moved.join(", ")
                     );
@@ -4246,16 +4386,19 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
             .with_context(|| format!("disable suspicious MCP server '{name}'"))?;
             warnings.push(format!("Disabled suspicious MCP server '{name}'"));
             for issue in &issues {
-                println!("  \u{26a0} MCP server '{name}': {issue}");
+                emit!(quiet, "  \u{26a0} MCP server '{name}': {issue}");
             }
-            println!("  \u{26a0} Disabled MCP server '{name}' pending review");
+            emit!(
+                quiet,
+                "  \u{26a0} Disabled MCP server '{name}' pending review"
+            );
         }
     }
 
     // `_warn_invalid_platform_toolsets`: unknown toolset names silently disable tools.
     if let Ok(parsed) = doc::parse_document(&updated) {
         for warning in platform_toolset_warnings(&parsed) {
-            println!("  \u{26a0} {warning}");
+            emit!(quiet, "  \u{26a0} {warning}");
             warnings.push(warning);
         }
     }
@@ -4264,7 +4407,7 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
         && current < stamp_to
         && !floor_refused
     {
-        println!("Config version: {current} \u{2192} {stamp_to}");
+        emit!(quiet, "Config version: {current} \u{2192} {stamp_to}");
         updated = doc::set_text(
             &updated,
             "_config_version",
@@ -4277,7 +4420,8 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
     // layer pins (the admin value wins on every load; keeping a stale user copy is misleading).
     match managed::strip_managed_text(&updated) {
         Ok((stripped, removed)) if !removed.is_empty() => {
-            eprintln!(
+            emit_err!(
+                quiet,
                 "Note: {} managed setting(s) were not saved (managed by your administrator): {}",
                 removed.len(),
                 removed.join(", ")
@@ -4311,18 +4455,18 @@ fn migrate_config(root: &Path, interactive: bool) -> Result<bool> {
         warnings.extend(skill_warnings);
     }
 
-    println!();
+    emit!(quiet,);
     // New defaults are only reported; `load_config` deep-merges them at read time (config.py:1242).
     if !missing.is_empty() && failed.is_none() {
-        println!("\u{2713} Configuration updated!");
+        emit!(quiet, "\u{2713} Configuration updated!");
     }
     if !warnings.is_empty() {
-        println!();
+        emit!(quiet,);
         for warning in &warnings {
-            println!("  \u{26a0}\u{fe0f}  {warning}");
+            emit!(quiet, "  \u{26a0}\u{fe0f}  {warning}");
         }
     }
-    println!();
+    emit!(quiet,);
     if let Some(failed) = failed {
         if interactive {
             std::process::exit(1);

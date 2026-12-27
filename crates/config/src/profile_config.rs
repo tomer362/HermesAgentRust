@@ -294,6 +294,65 @@ pub fn read_config(root: &Path) -> Result<String> {
     fs::read_to_string(&path).context("read profile config")
 }
 
+/// Persist `config.yaml` atomically while preserving the existing file's mode. Shared by profile
+/// provisioning helpers that edit the text through `document::set_text`.
+pub fn write_config_text(root: &Path, content: &str) -> Result<()> {
+    let path = root.join(CONFIG_MARKER);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        ensure!(
+            metadata.file_type().is_file(),
+            "profile config must be a regular file"
+        );
+    }
+    #[cfg(unix)]
+    let existing_mode = fs::metadata(&path).ok().map(|metadata| {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
+    });
+    let mut staged = tempfile::NamedTempFile::new_in(root).context("stage profile config")?;
+    staged
+        .write_all(content.as_bytes())
+        .context("write profile config")?;
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    staged
+        .persist(&path)
+        .map_err(|error| error.error)
+        .context("replace profile config")?;
+    Ok(())
+}
+
+type ProfileConfigMigrator = fn(&Path);
+
+static PROFILE_CONFIG_MIGRATOR: std::sync::Mutex<Option<ProfileConfigMigrator>> =
+    std::sync::Mutex::new(None);
+
+/// Install the silent, non-interactive config migrator used for freshly cloned or imported
+/// profiles (the CLI wires its `hermes config migrate` implementation here). Library-only callers
+/// that never install a migrator keep copied configs unchanged until the user runs a migration.
+pub fn install_profile_config_migrator(migrator: ProfileConfigMigrator) {
+    if let Ok(mut slot) = PROFILE_CONFIG_MIGRATOR.lock() {
+        *slot = Some(migrator);
+    }
+}
+
+/// Best-effort migration of an outdated profile `config.yaml` before publication. A missing
+/// config or a missing/failing migrator never fails profile creation or import.
+pub fn migrate_profile_config_if_outdated(profile_dir: &Path) {
+    if fs::symlink_metadata(profile_dir.join(CONFIG_MARKER)).is_err() {
+        return;
+    }
+    let migrator = PROFILE_CONFIG_MIGRATOR.lock().ok().and_then(|slot| *slot);
+    if let Some(migrator) = migrator {
+        migrator(profile_dir);
+    }
+}
+
 /// Persist `approvals.mode` in the profile's `config.yaml` (`set_config_value`).
 ///
 /// Edits the text in place so comments survive; a shape it cannot edit safely
