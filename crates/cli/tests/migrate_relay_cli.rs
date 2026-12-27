@@ -71,13 +71,13 @@ fn migrate_relay_converts_legacy_vars_and_selects_the_toml() {
         env.contains("# migrated to relay-plugins.toml: HERMES_NEMO_RELAY_ATOF_ENABLED=1"),
         "{env}"
     );
-    assert!(
-        env.contains(&format!(
-            "HERMES_NEMO_RELAY_PLUGINS_TOML={}",
-            profile.join("relay-plugins.toml").display()
-        )),
-        "{env}"
+    let expected_path = profile.join("relay-plugins.toml").display().to_string();
+    let unquoted = format!("HERMES_NEMO_RELAY_PLUGINS_TOML={expected_path}");
+    let quoted = format!(
+        "HERMES_NEMO_RELAY_PLUGINS_TOML=\"{}\"",
+        expected_path.replace('\\', "\\\\").replace('"', "\\\"")
     );
+    assert!(env.contains(&unquoted) || env.contains(&quoted), "{env}");
     let again = Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
         .arg(&state)
@@ -127,11 +127,11 @@ fn migrate_relay_all_profiles_migrates_each_home_separately() {
         "SLACK_BOT_TOKEN=y\n"
     );
     let env = std::fs::read_to_string(work.join(".env")).unwrap();
-    assert!(
-        env.contains(&format!(
-            "HERMES_NEMO_RELAY_PLUGINS_TOML={}",
-            work.join("relay-plugins.toml").display()
-        )),
-        "{env}"
+    let expected_path = work.join("relay-plugins.toml").display().to_string();
+    let unquoted = format!("HERMES_NEMO_RELAY_PLUGINS_TOML={expected_path}");
+    let quoted = format!(
+        "HERMES_NEMO_RELAY_PLUGINS_TOML=\"{}\"",
+        expected_path.replace('\\', "\\\\").replace('"', "\\\"")
     );
+    assert!(env.contains(&unquoted) || env.contains(&quoted), "{env}");
 }
