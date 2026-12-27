@@ -184,7 +184,7 @@ pub fn ledger_enabled(profile: &Path) -> bool {
 }
 
 fn connect(profile: &Path) -> Result<Connection, AdapterError> {
-    fs::create_dir_all(profile).map_err(|error| AdapterError::from(error))?;
+    fs::create_dir_all(profile).map_err(AdapterError::from)?;
     let connection = crate::connect(&db_path(profile))?;
     for ddl in SCHEMA {
         connection.execute(ddl, [])?;
@@ -402,15 +402,12 @@ fn shell_words(raw: &str) -> Option<Vec<String>> {
                     quote = None;
                     has_token = true;
                 } else if ch == '\\' && active == '"' {
-                    if let Some(next) = chars.next() {
-                        if matches!(next, '"' | '\\' | '$' | '`') {
-                            current.push(next);
-                        } else {
-                            current.push('\\');
-                            current.push(next);
-                        }
+                    let next = chars.next()?;
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        current.push(next);
                     } else {
-                        return None;
+                        current.push('\\');
+                        current.push(next);
                     }
                 } else {
                     current.push(ch);
@@ -422,11 +419,8 @@ fn shell_words(raw: &str) -> Option<Vec<String>> {
                     has_token = true;
                 }
                 '\\' => {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    } else {
-                        return None;
-                    }
+                    let next = chars.next()?;
+                    current.push(next);
                     has_token = true;
                 }
                 ch if ch.is_whitespace() => {
