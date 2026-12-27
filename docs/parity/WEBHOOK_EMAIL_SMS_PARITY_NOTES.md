@@ -37,13 +37,16 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   Responses route back through `Platform::send`, with `log` success and cross-platform delivery
   through the gateway `GatewayMessenger` (`attach_messenger`). `deliver_only` routes direct-deliver
   the rendered prompt through the same messenger (200 delivered / 502 generic error).
-- Dynamic subscriptions reload from `<profile>/webhook_subscriptions.json` on request with static
-  routes taking precedence and invalid/blank-secret/disabled-scope entries skipped; dynamic
-  `deliver` must be a string known target, and a non-string/null target is skipped. MCP event
-  control envelopes are answered without an agent run: `verification` challenge echo,
-  `terminated` removes the dynamic route and MCP cursor state, `gap` stores the fresh cursor, unknown
-  `type` envelopes are acknowledged/ignored, occurrences dedupe on `eventId` (`mcp-event:<id>`),
-  and `{data}` prompt rendering uses the whole payload with the 32k truncation note.
+- Dynamic subscriptions reload from `<profile>/webhook_subscriptions.json` when the file's stat
+  identity changes (len/mtime/inode/ctime cached; malformed versions keep the last good snapshot
+  and are parsed once) with static routes taking precedence and invalid/blank-secret/disabled-scope
+  entries skipped; dynamic `deliver` must be a string known target, and a non-string/null target is
+  skipped. MCP event control envelopes are answered without an agent run: `verification` challenge
+  echo, `terminated` removes the dynamic route and MCP state via the locked atomic store, `gap`
+  stores the fresh cursor, unknown `type` envelopes are acknowledged/ignored, occurrences dedupe on
+  `eventId` (`mcp-event:<id>`), and `{data}` prompt rendering uses the whole payload with the 32k
+  truncation note. Cursor writes update `mcp_event_subscriptions.json` atomically at 0600 while
+  preserving the route's grant fields (`subscription_id`, `refresh_before`, `granted_at`, `url`).
 - Route scripts (`webhook/scripts.rs`): resolve under `<profile>/scripts/` (or `~/.hermes/...`,
   profile-home mapping, env expansion) with symlink/`..` escape rejection; `.sh`/`.bash` run via
   bash (Git Bash probe on Windows), other scripts via the profile's Python (managed env or
@@ -51,12 +54,19 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   set, timeout (`script_timeout_seconds`, default 30 s) with process-group kill, redacted
   stdout/stderr. JSON-object stdout replaces the payload before prompt rendering; plain text is
   attached as `script_output`; non-zero exit, empty/`[SILENT]` stdout, non-object JSON, or a
-  `[SILENT]`/`__hermes_ignore__` flag vetoes with `ignored reason=script`.
+  `[SILENT]`/`__hermes_ignore__` flag vetoes with `ignored reason=script`. The child env applies
+  the profile's `terminal.env_passthrough` overlay resolved from its own dotenv scope (provider
+  credentials and Hermes-managed vars stay refused), and Windows Python runs use the uv-venv
+  seam (base interpreter + `PYTHONPATH`/`VIRTUAL_ENV` overlay + `site.addsitedir` bootstrap).
 - Cron triggers (`webhook/cron.rs`): `cron_job` routes return 202
-  `{status:accepted, cron_job, event, delivery_id}` immediately and queue the referenced job in
-  the routed profile's cron store with transient context (`This run was triggered by webhook
-  event ...`). The job's own prompt/skills/delivery apply (route skills are not injected); jobs
-  execute on the profile's scheduler tick rather than an in-process manual runner.
+  `{status:accepted, cron_job, event, delivery_id}` immediately and run the referenced job in the
+  routed profile with transient context (`This run was triggered by webhook event ...`). The CLI
+  gateway installs the in-process `execute_job_for_event` runner (`cron_scheduler.rs`), which
+  resolves the job ref, stamps the one-fire context through the manual-run path, claims and
+  executes the full scheduler body immediately, restores the original future schedule and fails
+  cleanly for unknown/ambiguous refs. Library embedders without an installed runner keep the
+  queue-for-next-tick behavior. The job's own prompt/skills/delivery apply (route skills are not
+  injected).
 - Outbound `github_comment` delivery (`webhook/delivery.rs`): validates `repo`
   (`owner/name` charset) and positive `pr_number` before any CLI call, then runs
   `gh pr comment <n> --repo <owner/name> --body <content>` off the async loop with a 30 s
@@ -83,14 +93,21 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   configured, delivery ids are recorded in `sessions.sqlite3` (`webhook_deliveries`, 1 h TTL,
   bounded 4096 rows) alongside the in-memory hot cache, so replay protection survives adapter
   restarts; failed admissions and undispatched coalesced batches release their durable ids so a
-  retry processes again.
+  retry processes again. The same ledger now persists sliding-window per-route rate-limit hits
+  (`webhook_rate_hits`), pending coalescer snapshots (`webhook_coalesce`, restored/re-scheduled
+  on `listen`, overdue groups dispatched immediately) and bounded admission receipts
+  (`webhook_receipts` with coalesced/admitted/settled/admission_failed/cron_queued/delivered
+  statuses).
 - Dashboard subscription endpoints (`api_server/dashboard/webhooks.rs` sharing
   `webhook/subscriptions.rs` with `hermes webhook`): `GET /api/webhooks` (redacted summaries),
   `POST /api/webhooks` (create/replace, generic default pin, preserves existing invalid/valid
   pin on edit, secret surfaced once), `DELETE /api/webhooks/{name}`,
   `PUT /api/webhooks/{name}/enabled`, and `POST /api/webhooks/enable` (writes
-  `platforms.webhook.enabled`; reports `needs_restart` without spawning a restart). The CLI
-  subscription store was moved onto the same ordered atomic 0600/locked module.
+  `platforms.webhook.enabled`; runs an injectable gateway-restart seam that reports
+  `restart_started`/`restart_pid`/`restart_error`/`restart_busy` and `needs_restart`, with a
+  detached `hermes gateway restart` process launcher outside test builds and a disabled default
+  under `cfg(test)`). The CLI subscription store was moved onto the same ordered atomic
+  0600/locked module.
 
 ### Outbound hook webhooks (`crates/gateway/src/webhook/outbound.rs`)
 - `hooks.outbound` target parsing matching upstream rules (http(s) URL, known events only, matcher
@@ -103,6 +120,14 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   `flush()`, `dispatch_now()`, and `HERMES_SAFE_MODE` skip.
 - Wired into `hermes hooks test <event>` so configured outbound webhooks fire against the synthetic
   event payload and report per-target outcomes alongside shell hooks.
+- Agent-runtime lifecycle bridge (`webhook/outbound_runtime.rs`): `OutboundWebhookHooks` is a
+  runtime `TurnHooks` layer attached to CLI turns (via `memory_host`) and gateway API-server turns,
+  enqueueing every valid hook event (`post_tool_call`, `pre_tool_call`, `post_llm_call`,
+  `on_session_end`, …) with matchers applied. Targets parse from profile `config.yaml` with
+  `secret_env` resolved through that profile's own secret scope; queued deliveries persist in
+  `sessions.sqlite3` (`outbound_webhook_queue`, bounded 256 rows, no secrets stored) before entering
+  the in-process worker, drain on restart, and are flushed at CLI exit via
+  `flush_process_queue`/`flush_registered`.
 
 ### Email (`crates/gateway/src/email.rs`)
 - Config parsing from `platforms.email` extra and `EMAIL_*` env fallbacks (address, password,
@@ -113,11 +138,15 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   UNSEEN/ALL, bounded header preflight fetch (`BODY.PEEK[HEADER.FIELDS ...]`) before full RFC822
   fetch, UID STORE `\Seen`, graceful logout; first-connect baseline marks existing mail seen,
   seen-UID set bounded and retained across reconnect probes.
-- MIME/message parsing: RFC 2047 header decoding, robust single-addr-spec `From:` extraction
-  (ASCII-only case folding, multi-address/group/unterminated-quote rejection), automated sender
-  detection, plain-text preferred body with HTML fallback stripping, base64/quoted-printable
-  transfer decoding, multipart attachments cached into the profile media cache (image/doc
-  classification), subject prefix for new threads and reply-thread context.
+- MIME/message parsing: RFC 2047 header decoding with charset alias fallback (unknown-8bit,
+  GBK/GB2312 → GB18030 via encoding_rs, Latin-1 last resort, lossy never-raising decode), RFC 2231
+  parameter parsing (percent-encoded values and `*0*`/`*1*` continuations for filenames/names),
+  robust single-addr-spec `From:` extraction (ASCII-only case folding, multi-address/group/
+  unterminated-quote rejection), automated sender detection, plain-text preferred body with HTML
+  fallback stripping, base64/quoted-printable transfer decoding, recursive nested multipart
+  text/attachment extraction bounded by depth/part budgets and cached into the profile media cache
+  (image/doc classification), outbound RFC 2231 filenames for non-ASCII attachments, subject
+  prefix for new threads and reply-thread context.
 - Sender authentication from topmost `Authentication-Results` pinned to exact `authserv_id`:
   DMARC pass aligned `header.from`, single aligned SPF pass, aligned DKIM pass; fail-closed on
   missing/untrusted/pinned headers and malformed quotes/comments. Pre-dispatch gate drops self,
@@ -128,7 +157,11 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   Re: subject threading, multipart attachments validated against `MediaPolicy`, 50k character
   chunking with continuation message ids, error-kind classification, fatal error codes
   (`email_missing_configuration`, `email_imap_connect_error`, `email_auth_error`,
-  `email_smtp_connect_error`).
+  `email_smtp_connect_error`, `email_imap_fetch_failed`). Reconnect/fatal notification seam:
+  `connect_with_reconnect(true)` restores a same-process per-profile/address seen-UID snapshot
+  instead of re-marking the mailbox seen, and injected `set_fatal_error_handler` callbacks receive
+  structured `FatalErrorInfo` on connect failures and mid-poll IMAP fetch failures (partial batches
+  dispatch before escalation).
 - Registry entry with `EMAIL_*` required env, `EMAIL_ALLOWED_USERS` / `EMAIL_ALLOW_ALL_USERS`
   authz, and delivery ledger target integration (`email:<address>`).
 
@@ -179,32 +212,31 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
 - SMS: config parsing, markdown stripping, Twilio signature + port variant, loopback webhook
   signature/dedupe/echo/size cap, insecure local mode + startup guards, fake Twilio REST API for
   Basic auth/form fields/chunking/continuation/error mapping, delivery ledger row, registry wiring.
+- Follow-up depth tests: route script profile env passthrough + Windows uv-venv bootstrap seam;
+  durable rate limit/receipts across platform recreation, stat-cache dynamic reload/last-good
+  snapshot, MCP cursor preservation; persisted coalescer restore/overdue dispatch; profile-scoped
+  outbound secret resolution + durable queue drain/signing loopback; dashboard enable restart seam;
+  RFC 2231/encoded-word/GBK/nested multipart email parsing, reconnect seen-UID snapshot and fatal
+  handler notification; SQLite ledger/queue unit tests; CLI in-process cron event execution.
 
 ## Remaining gaps
 
-- Webhook ingress: route scripts run with a scrubbed env but do not forward the profile's
-  `terminal.env_passthrough` overlay and do not implement the Windows uv-venv site-packages
-  bootstrap; `cron_job` triggers queue through the profile scheduler rather than firing an
-  in-process agent run (`execute_job_for_event` equivalent); `/p/<profile>/` uses the routed
-  profile home for scripts/skills/home channel/cron/mirror/gh tokens, but the port still serves
-  one launch profile's listener without multiplexed profile adapter registries or shared-bot
-  target routing. Durable idempotency now survives restarts per profile, while rate limits,
-  coalescer windows and the durable admission ledger/run receipts/finalization recovery remain
-  in-memory (cross-restart coalescer flush and authority receipts are not ported). Dynamic
-  subscription reloading reads the file per request instead of stat caching; MCP event route
-  creation/grant storage is not ported. Legacy body-only V1 signatures are intentionally
-  rejected. Dashboard `POST /api/webhooks/enable` writes the config and reports
-  `needs_restart: true` without spawning `gateway restart`.
-- Outbound webhooks: parsing/dispatch is wired to `hermes hooks test` and exposed as a gateway
-  library API, but agent-runtime lifecycle event emission points (`post_tool_call`,
-  `on_session_end`, etc.) are not yet connected in the Rust runtime/CLI agent loop.
-  Profile-scoped multiplex secret resolution uses the caller's env closure; queue drain at
-  process exit and idempotent registration bookkeeping are not persisted.
-- Email: uses simple MIME parsing (no full RFC 2231/encoded-word folding, GBK family charset
-  caveats), no IMAP ID extension, no IPv4-only fallback/proxy support, no reconnect watcher/
-  fatal-error notification or pairing integration, and attachments are only extracted from
-  top-level multipart bodies. STARTTLS/TLS paths are implemented via rustls but loopback tests
-  exercise plaintext; `skip_attachments`/profile-less attachments are dropped rather than cached.
+- Webhook ingress: `/p/<profile>/` uses the routed profile home for scripts/skills/home
+  channel/cron/mirror/gh tokens, but the port still serves one launch profile's listener without
+  multiplexed profile adapter registries or shared-bot target routing. Coalescer snapshots live in
+  the base profile's ledger (routed profile is carried in the snapshot); full upstream durable
+  session-authority admission ledger, per-run receipt finalization/generation recovery and
+  paused-profile `profile_routes` refusal are not ported. Legacy body-only V1 signatures are
+  intentionally rejected. Dashboard auto-restart is a seam with a detached default process launcher
+  rather than the upstream restart-watcher PID/log lifecycle and live-session busy refusal.
+- Outbound webhooks: idempotent registration bookkeeping across plugin force-reloads and
+  multiplexed per-profile plugin managers remains process-local; durable queue rows re-resolve
+  secrets from current profile config (a target removed before restart drops its stale rows).
+- Email: no IMAP ID extension, no IPv4-only fallback/proxy support, no full reconnect watcher
+  with backoff/pairing notification, no GB18030/character-set transcoding for outbound bodies
+  beyond RFC 2047/2231 headers, and `message/rfc822` attached messages are treated as opaque
+  attachments. STARTTLS/TLS paths are implemented via rustls but loopback tests exercise
+  plaintext; `skip_attachments`/profile-less attachments are dropped rather than cached.
 - SMS: text-only (no MMS media, no message status callbacks), no per-profile scoped credential
   isolation beyond the caller's resolved config, no proxy support/shared-listener multiplexing,
   no standalone outbound sender outside the gateway platform, and inbound signature validation

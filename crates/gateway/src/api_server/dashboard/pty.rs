@@ -782,6 +782,7 @@ pub(super) fn key_segments(key: &str) -> (String, String) {
 /// (the leader pid check still matches direct children).
 #[allow(clippy::needless_return)]
 pub(super) fn process_ancestors(pid: u32) -> std::collections::HashSet<u32> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut ancestors = std::collections::HashSet::new();
     if pid <= 1 {
         return ancestors;

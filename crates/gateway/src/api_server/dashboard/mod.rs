@@ -227,6 +227,7 @@ pub(super) struct DashboardState {
     oauth_driver: Mutex<Arc<dyn providers_admin::ProviderOAuthFlow>>,
     model_listing_probe: Mutex<Arc<dyn hermes_providers::live_catalog::ModelListingProbe>>,
     model_listing_probe_injected: AtomicBool,
+    gateway_restart: Mutex<Arc<dyn webhooks::GatewayRestartLauncher>>,
 }
 
 impl DashboardState {
@@ -297,7 +298,28 @@ impl DashboardState {
                 hermes_providers::live_catalog::HttpModelListingProbe,
             )),
             model_listing_probe_injected: AtomicBool::new(false),
+            gateway_restart: Mutex::new(webhooks::default_gateway_restart_launcher()),
         }
+    }
+
+    pub(in crate::api_server::dashboard) fn gateway_restart_launcher(
+        &self,
+    ) -> Arc<dyn webhooks::GatewayRestartLauncher> {
+        self.gateway_restart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_gateway_restart_launcher(
+        &self,
+        launcher: Arc<dyn webhooks::GatewayRestartLauncher>,
+    ) {
+        *self
+            .gateway_restart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = launcher;
     }
 
     pub(in crate::api_server::dashboard) fn actions(&self) -> &actions::ActionStore {
