@@ -26,6 +26,8 @@ pub struct CreateOptions {
     pub clone_from: Option<PathBuf>,
     /// With `clone_from`: copy all state (`--clone-all`) instead of config/skills/memory files.
     pub clone_all: bool,
+    /// With `clone_from`/`--clone`: also carry the `import-agent` sync manifest.
+    pub sync_imports: bool,
     pub no_skills: bool,
     pub description: Option<String>,
 }
@@ -168,6 +170,10 @@ impl Profiles {
             "--no-skills is mutually exclusive with --clone / --clone-from / --clone-all \
              (cloning explicitly copies skills from the source profile)."
         );
+        ensure!(
+            !(options.sync_imports && options.clone_from.is_none()),
+            "--sync-imports requires --clone or --clone-from (there is no import manifest to carry over without a source profile)."
+        );
         let name = normalize(name)?;
         ensure!(
             name != DEFAULT,
@@ -217,7 +223,7 @@ impl Profiles {
                 for subdir in profile_clone::PROFILE_DIRS {
                     make_dir(&dir.join(subdir))?;
                 }
-                profile_clone::clone_config_into(source, dir)?;
+                profile_clone::clone_config_into(source, dir, options.sync_imports)?;
             }
             (None, _) => {
                 for subdir in profile_clone::PROFILE_DIRS {
@@ -273,6 +279,11 @@ impl Profiles {
                     ..MetaUpdate::default()
                 },
             )?;
+        }
+        // Config-only clones upgrade an outdated config to the current schema before publish;
+        // `--clone-all` snapshots stay byte-for-byte apart from runtime/history stripping.
+        if options.clone_from.is_some() && !options.clone_all {
+            crate::profile_config::migrate_profile_config_if_outdated(dir);
         }
         Ok(())
     }

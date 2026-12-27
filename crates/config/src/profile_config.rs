@@ -3,8 +3,27 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail, ensure};
+
+/// Optional profile-config migration hook installed by the CLI (`config migrate`). A cloned or
+/// imported profile whose `config.yaml` predates the schema is migrated non-interactively before
+/// publication, mirroring upstream `profiles_config._migrate_profile_config_if_outdated`.
+type ConfigMigrator = fn(&Path);
+
+static PROFILE_CONFIG_MIGRATOR: OnceLock<ConfigMigrator> = OnceLock::new();
+
+pub fn install_profile_config_migrator(migrator: ConfigMigrator) {
+    let _ = PROFILE_CONFIG_MIGRATOR.set(migrator);
+}
+
+/// Run the installed migrator (if any) on *root*; callers suppress migration failures.
+pub(crate) fn migrate_profile_config_if_outdated(root: &Path) {
+    if let Some(migrate) = PROFILE_CONFIG_MIGRATOR.get() {
+        migrate(root);
+    }
+}
 
 pub const CONFIG_MARKER: &str = "config.yaml";
 pub const SOUL_FILE: &str = "SOUL.md";

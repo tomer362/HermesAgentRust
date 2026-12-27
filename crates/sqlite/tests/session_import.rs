@@ -493,21 +493,77 @@ fn pending_and_malformed_tool_batches_are_refused() {
     }
 }
 
-#[test]
-fn structured_python_content_is_refused_as_non_text() {
+#[tokio::test]
+async fn import_renders_multimodal_python_content_and_placeholders() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("python-snapshot.sqlite3");
     create_snapshot(
         &source,
-        &[(12, "user", Some("\0json:[{\"type\":\"image\"}]"))],
+        &[
+            (
+                12,
+                "user",
+                Some(
+                    "\0json:[{\"type\":\"text\",\"text\":\"look\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}},{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"AAAA\"}},{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"AAAA\"}}]",
+                ),
+            ),
+            (
+                20,
+                "assistant",
+                Some(
+                    "\0json:{\"_multimodal\":true,\"content\":[{\"type\":\"text\",\"text\":\"result text\"},{\"type\":\"image\"}],\"text_summary\":\"tool summary\"}",
+                ),
+            ),
+            (
+                30,
+                "user",
+                Some("\0json:[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"image\"}]"),
+            ),
+            (
+                40,
+                "assistant",
+                Some("\0json:{\"_multimodal\":true,\"content\":[{\"type\":\"image\"}]}"),
+            ),
+            (
+                50,
+                "user",
+                Some("literal [image] [audio] [document] markers"),
+            ),
+        ],
     );
     let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
-    let error = read_python_session(&source, &id).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("structured content is outside this import slice")
+    let messages = read_python_session(&source, &id).unwrap();
+    assert_eq!(
+        messages,
+        vec![
+            Message::User {
+                content: "look\n[image]\n[audio]\n[document]".to_owned(),
+            },
+            Message::Assistant {
+                content: "tool summary".to_owned(),
+                reasoning: Vec::new(),
+            },
+            Message::User {
+                content: "see\n[image]".to_owned(),
+            },
+            Message::Assistant {
+                content: "[multimodal tool result]".to_owned(),
+                reasoning: Vec::new(),
+            },
+            Message::User {
+                content: "literal [image] [audio] [document] markers".to_owned(),
+            },
+        ]
     );
+    let root = temp.path().join("rust-profile");
+    assert_eq!(import_python_session(&source, &root, &id).unwrap(), 5);
+    let stored = SqliteSession::open(root, id, true)
+        .await
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(stored, messages);
 }
 
 #[tokio::test]

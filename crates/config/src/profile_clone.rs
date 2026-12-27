@@ -260,7 +260,7 @@ pub(crate) fn make_dir(path: &Path) -> Result<()> {
 }
 
 /// `--clone`: config files (`.env` owner-only), skills, memory files and installed plugins.
-pub(crate) fn clone_config_into(source: &Path, staging: &Path) -> Result<()> {
+pub(crate) fn clone_config_into(source: &Path, staging: &Path, sync_imports: bool) -> Result<()> {
     for relative in CLONE_CONFIG_FILES {
         copy_file_if_present(source, staging, relative)?;
     }
@@ -289,6 +289,9 @@ pub(crate) fn clone_config_into(source: &Path, staging: &Path) -> Result<()> {
             },
             false,
         )?;
+    }
+    if sync_imports {
+        copy_file_if_present(source, staging, "import-sync.json")?;
     }
     Ok(())
 }

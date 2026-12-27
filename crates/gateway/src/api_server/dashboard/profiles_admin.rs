@@ -287,6 +287,7 @@ pub(super) async fn create_profile(
         let options = CreateOptions {
             clone_from: source,
             clone_all,
+            sync_imports: false,
             no_skills,
             description: description_for_write,
         };
@@ -440,12 +441,15 @@ pub(super) async fn rename_profile(
         let new_dir = profiles
             .rename(&old_canon, &new_for_write)
             .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
-        let retargeted = profiles.retarget_active(&old_canon, &new_for_write);
         let new_canon = new_dir
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::to_owned)
             .unwrap_or_else(|| new_for_write.clone());
+        let _ =
+            hermes_sqlite::rekey_profile_identity(profiles.state_root(), &old_canon, &new_canon);
+        let _ = hermes_sqlite::rekey_profile_identity(&new_dir, &old_canon, &new_canon);
+        let retargeted = profiles.retarget_active(&old_canon, &new_for_write);
         Ok(json!({
             "ok": true,
             "name": new_canon,
@@ -837,6 +841,7 @@ pub(super) async fn delete_profile(
         profiles
             .remove_dir(&dir)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+        let _ = hermes_sqlite::purge_profile_identity(profiles.state_root(), &canon);
         Ok(json!({
             "ok": true,
             "name": canon,
