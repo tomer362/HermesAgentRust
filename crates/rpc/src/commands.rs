@@ -106,7 +106,9 @@ pub fn catalog(skills: Vec<(String, String)>) -> Value {
         if canon.contains_key(&key.to_ascii_lowercase()) {
             continue;
         }
-        skill_rows.push(json!([key, description]));
+        let row = json!([key, description]);
+        pairs.push(row.clone());
+        skill_rows.push(row);
         skills_map.insert(key, json!({"usage": 0, "origin": "local"}));
     }
     let skill_count = skills_map.len();

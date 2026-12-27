@@ -22,8 +22,15 @@ pub struct CronTriggerRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CronTriggerOutcome {
+    /// Queued for the profile scheduler's next tick (the default library behavior).
     Queued,
+    /// Claimed and executed in-process by an installed event runner.
+    Executed,
     NotFound,
+    /// The job exists but the runner could not claim/complete it.
+    Failed {
+        error: String,
+    },
 }
 
 pub type CronTriggerFn = Arc<
@@ -41,8 +48,38 @@ pub fn event_context(event_type: &str, route_name: &str, prompt: &str) -> String
     )
 }
 
-/// Default trigger: queue the job in the routed profile's cron store off the async runtime.
+type InstalledRunner = Arc<
+    dyn Fn(
+            CronTriggerRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<CronTriggerOutcome, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+static INSTALLED_EVENT_RUNNER: std::sync::OnceLock<std::sync::Mutex<Option<InstalledRunner>>> =
+    std::sync::OnceLock::new();
+
+/// Install (or clear with `None`) the in-process `execute_job_for_event` runner used by
+/// `cron_job` webhook routes. The CLI gateway host wires its scheduler engine here; library
+/// embedders without one keep the queue-and-tick behavior.
+pub fn install_cron_event_runner(runner: Option<CronTriggerFn>) {
+    let slot = INSTALLED_EVENT_RUNNER.get_or_init(|| std::sync::Mutex::new(None));
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = runner;
+}
+
+/// Default trigger: use an installed in-process runner when present, otherwise queue the job in
+/// the routed profile's cron store off the async runtime.
 pub fn default_cron_trigger() -> CronTriggerFn {
+    if let Some(slot) = INSTALLED_EVENT_RUNNER.get()
+        && let Some(runner) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    {
+        return runner;
+    }
     Arc::new(|request| {
         Box::pin(async move {
             let root = request.profile_root.clone();
