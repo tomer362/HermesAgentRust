@@ -172,17 +172,19 @@ async fn url_mode_elicitation_accepts_without_content_and_waits_for_completion()
     );
     assert_eq!(tracker.pending_count(), 0);
 
-    let requests = opened.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        requests[0].url,
-        "https://example.test/connect?token=secret-value"
-    );
-    assert_eq!(requests[0].host, "example.test");
-    assert!(!requests[0].message.contains("secret-value"));
-    let prompt = &approval.seen.lock().unwrap()[0];
-    assert!(prompt.contains("https://example.test/connect?token=secret-value"));
-    assert!(prompt.contains("Target host: example.test"));
+    {
+        let requests = opened.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url,
+            "https://example.test/connect?token=secret-value"
+        );
+        assert_eq!(requests[0].host, "example.test");
+        assert!(!requests[0].message.contains("secret-value"));
+        let prompt = &approval.seen.lock().unwrap()[0];
+        assert!(prompt.contains("https://example.test/connect?token=secret-value"));
+        assert!(prompt.contains("Target host: example.test"));
+    }
 
     let log = std::fs::read_to_string(dir.path().join("logs/agent.log")).unwrap();
     assert!(log.contains("mode=url"), "{log}");
