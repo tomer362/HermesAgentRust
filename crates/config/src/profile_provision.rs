@@ -27,6 +27,9 @@ pub struct ProvisionOptions {
 
 /// What [`apply_provisioning`] did and what it skipped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+type McpValidator = dyn Fn(&str, &Value) -> Vec<String>;
+type ModelValidator = dyn Fn(&str, &str) -> Result<(), String>;
+
 pub struct ProvisionReport {
     pub model_set: bool,
     pub model_error: Option<String>,
@@ -171,7 +174,7 @@ pub fn normalize_mcp_server_create(
 pub fn write_profile_mcp_servers(
     profile_dir: &Path,
     servers: &[Value],
-    validate: Option<&dyn Fn(&str, &Value) -> Vec<String>>,
+    validate: Option<&McpValidator>,
 ) -> ProvisionReport {
     let mut report = ProvisionReport::default();
     let mut pending: Vec<(String, Value, Option<String>)> = Vec::new();
@@ -332,14 +335,14 @@ fn walk_skill_names(directory: &Path, names: &mut BTreeSet<String>, depth: usize
                 continue;
             }
             walk_skill_names(&path, names, depth + 1);
-        } else if kind.is_file() && entry.file_name() == std::ffi::OsStr::new("SKILL.md") {
-            if let Some(parent) = path
+        } else if kind.is_file()
+            && entry.file_name() == std::ffi::OsStr::new("SKILL.md")
+            && let Some(parent) = path
                 .parent()
                 .and_then(Path::file_name)
                 .and_then(|name| name.to_str())
-            {
-                names.insert(parent.to_owned());
-            }
+        {
+            names.insert(parent.to_owned());
         }
     }
 }
@@ -403,8 +406,8 @@ pub fn disable_unselected_skills(profile_dir: &Path, keep: &[String]) -> Result<
 pub fn apply_provisioning(
     profile_dir: &Path,
     options: &ProvisionOptions,
-    validate_mcp: Option<&dyn Fn(&str, &Value) -> Vec<String>>,
-    validate_model: Option<&dyn Fn(&str, &str) -> std::result::Result<(), String>>,
+    validate_mcp: Option<&McpValidator>,
+    validate_model: Option<&ModelValidator>,
 ) -> ProvisionReport {
     let mut report = ProvisionReport::default();
     let model = options.model.as_deref().map(str::trim).unwrap_or("");

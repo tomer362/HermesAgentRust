@@ -267,7 +267,7 @@ impl ChannelKeyIndex {
                 }
             }
         }
-        prefixes.sort_by(|left, right| right.0.len().cmp(&left.0.len()));
+        prefixes.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
         prefixes.dedup();
         Self {
             platforms,
@@ -603,10 +603,10 @@ impl StrippedChannels {
                 ["gateway"] | ["gateway", "multiplex_profiles"] | ["gateway", "profile_routes"] => {
                 }
                 ["multiplex_profiles"] | ["profile_routes"] => {}
-                ["platforms", pid] | ["gateway", "platforms", pid] | [pid] | ["gateway", pid] => {
-                    if PLATFORM_IDS.contains(pid) {
-                        platforms.insert((*pid).to_owned());
-                    }
+                ["platforms", pid] | ["gateway", "platforms", pid] | [pid] | ["gateway", pid]
+                    if PLATFORM_IDS.contains(pid) =>
+                {
+                    platforms.insert((*pid).to_owned());
                 }
                 _ => {}
             }
