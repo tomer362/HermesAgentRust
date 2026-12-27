@@ -22,6 +22,7 @@ mod kanban_dispatch;
 mod kanban_notify;
 mod kanban_workspace;
 mod message_reactions;
+mod outbound_webhook_queue;
 mod prompt_refresh;
 mod response_store;
 mod run_idempotency;
@@ -127,6 +128,9 @@ pub use message_reactions::{
     StoredReaction, latest_row_id as latest_message_row_id, message_role,
     set_reaction as set_message_reaction, store_exists as session_store_exists,
 };
+pub use outbound_webhook_queue::{
+    MAX_OUTBOUND_QUEUE_ROWS, OutboundQueuedDelivery, SqliteOutboundWebhookQueue,
+};
 pub use prompt_refresh::{
     applied_prompt_epoch, compression_tip, count_sessions_with_stored_prompt, prompt_refresh_epoch,
     request_prompt_refresh, stamp_prompt_epoch,
@@ -184,7 +188,11 @@ pub use tool_pin::{stored_tool_pin, write_tool_pin};
 pub use usage_analytics::{
     AuxTaskUsage, DailyUsage, UsageAnalyticsReport, UsageRouteRow, usage_analytics_report,
 };
-pub use webhook_ledger::{MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, SqliteWebhookLedger};
+pub use webhook_ledger::{
+    CoalescePendingRow, MAX_COALESCE_ROWS as MAX_WEBHOOK_COALESCE_ROWS,
+    MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, MAX_RATE_ROWS as MAX_WEBHOOK_RATE_ROWS,
+    SqliteWebhookLedger, WebhookReceipt,
+};
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};

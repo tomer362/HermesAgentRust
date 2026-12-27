@@ -9,14 +9,16 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, ClarifyUi, ConnectionState, ModelPickerState, PanelState, PendingPrompt, PickerEditor,
-    PromptKind, Role, SessionPickerState, TranscriptSearchState, help_text, short_id,
+    App, ClarifyUi, ConnectionState, ModelPickerState, PaletteRow, PanelState, PendingPrompt,
+    PickerEditor, PromptKind, Role, SessionPickerState, TranscriptSearchState, help_text, short_id,
 };
 use crate::markdown;
 use crate::protocol::{ToolStatus, ToolTrace, truncate_chars};
 
 const MAX_INPUT_LINES: usize = 5;
 const MAX_PALETTE_ROWS: usize = 5;
+const MAX_PROMPT_ROWS: u16 = 22;
+const APPROVAL_COMMAND_PAGE_LINES: usize = 10;
 
 pub fn render_app(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -28,7 +30,7 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         app.overlay.is_some() && app.visible_prompt_index().is_none() && !panel_active;
     let prompt_index = app.visible_prompt_index();
     let palette = if prompt_index.is_none() && !picker_active && !panel_active {
-        app.palette_matches()
+        app.palette_rows()
     } else {
         Vec::new()
     };
@@ -79,7 +81,10 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         let prompt = &app.prompts[index];
         let (title, lines) = prompt_content(prompt, area.width.saturating_sub(2).max(1) as usize);
         let desired = (lines.len() as u16).saturating_add(2);
-        let prompt_height = desired.min(body_height).min(14).max(body_height.min(3));
+        let prompt_height = desired
+            .min(body_height)
+            .min(MAX_PROMPT_ROWS)
+            .max(body_height.min(3));
         let main_height = body_height.saturating_sub(prompt_height);
         let main_area = Rect {
             x: area.x,
@@ -472,12 +477,7 @@ fn wrap_text_with_width(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-fn render_palette(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    matches: &[&'static crate::app::SlashCommandDef],
-) {
+fn render_palette(frame: &mut Frame, area: Rect, app: &App, matches: &[PaletteRow]) {
     if matches.is_empty() || area.height == 0 {
         return;
     }
@@ -487,31 +487,48 @@ fn render_palette(
         .saturating_sub(visible)
         .min(matches.len().saturating_sub(visible));
     let mut lines = Vec::new();
-    for (offset, command) in matches.iter().skip(start).take(visible).enumerate() {
+    for (offset, row) in matches.iter().skip(start).take(visible).enumerate() {
         let index = start + offset;
         let marker = if index == selected { "▸ " } else { "  " };
-        let hint = if command.args_hint.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", command.args_hint)
+        let text = match row {
+            PaletteRow::Entry(command) => {
+                let hint = if command.args_hint.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", command.args_hint)
+                };
+                let aliases = if command.aliases.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " ({})",
+                        command
+                            .aliases
+                            .iter()
+                            .map(|alias| format!("/{alias}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                let kind = match command.source {
+                    crate::catalog::PaletteSource::Skill => "skill · ",
+                    _ => "",
+                };
+                format!(
+                    "{marker}/{}{hint}{aliases} — {kind}{}",
+                    command.name, command.description
+                )
+            }
+            PaletteRow::Item(item) => {
+                let label = item.label();
+                let kind = if item.is_skill() { "skill · " } else { "" };
+                if item.meta.trim().is_empty() {
+                    format!("{marker}{label} · {kind}completion")
+                } else {
+                    format!("{marker}{label} — {kind}{}", item.meta)
+                }
+            }
         };
-        let aliases = if command.aliases.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " ({})",
-                command
-                    .aliases
-                    .iter()
-                    .map(|alias| format!("/{alias}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
-        let text = format!(
-            "{marker}/{}{hint}{aliases} — {}",
-            command.name, command.description
-        );
         let style = if index == selected {
             Style::default()
                 .fg(app.theme.palette.accent)
@@ -626,10 +643,47 @@ fn prompt_content(prompt: &PendingPrompt, width: usize) -> (String, Vec<Line<'st
                         .add_modifier(Modifier::BOLD),
                 )));
             }
+            if approval.prompt.smart_denied {
+                for line in wrap_text(
+                    "Smart approval blocked this command — override once or deny; tell Hermes what to do instead.",
+                    width.max(1),
+                ) {
+                    lines.push(Line::from(Span::styled(
+                        line,
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+            }
             let detail = approval.prompt.display_detail();
             if !detail.trim().is_empty() && detail != header {
-                for line in wrap_text(&detail, width.saturating_sub(2).max(1)) {
-                    lines.push(Line::from(Span::raw(format!("  {line}"))));
+                let wrapped: Vec<String> = wrap_text(&detail, width.saturating_sub(2).max(1))
+                    .into_iter()
+                    .map(|line| format!("  {line}"))
+                    .collect();
+                let total = wrapped.len();
+                let (start, end, pages) =
+                    command_page(total, approval.page, APPROVAL_COMMAND_PAGE_LINES);
+                for line in &wrapped[start..end] {
+                    lines.push(Line::from(Span::raw(line.clone())));
+                }
+                if pages > 1 {
+                    let pager = if end < total {
+                        format!(
+                            "lines {}–{} of {total} · press v to see the rest before choosing",
+                            start + 1,
+                            end
+                        )
+                    } else {
+                        format!(
+                            "lines {}–{} of {total} (end) · press v to see the start",
+                            start + 1,
+                            end
+                        )
+                    };
+                    lines.push(Line::from(Span::styled(
+                        pager,
+                        Style::default().fg(Color::Yellow),
+                    )));
                 }
             }
             if let Some(tool) = approval
@@ -644,17 +698,19 @@ fn prompt_content(prompt: &PendingPrompt, width: usize) -> (String, Vec<Line<'st
                 )));
             }
             lines.push(Line::from(""));
-            for (index, choice) in approval.prompt.choices.iter().enumerate() {
+            let rows = approval.rows();
+            for (index, choice) in rows.iter().enumerate() {
                 let marker = if index == approval.selected {
                     "▸ "
                 } else {
                     "  "
                 };
-                let text = format!(
-                    "{marker}{}. {}",
-                    index + 1,
-                    crate::protocol::ApprovalPrompt::choice_label(choice)
-                );
+                let label = if choice == "tell" {
+                    "No, and tell Hermes what to do instead".to_owned()
+                } else {
+                    crate::protocol::ApprovalPrompt::choice_label(choice).to_owned()
+                };
+                let text = format!("{marker}{}. {label}", index + 1);
                 let style = if index == approval.selected {
                     Style::default()
                         .fg(Color::Cyan)
@@ -663,6 +719,17 @@ fn prompt_content(prompt: &PendingPrompt, width: usize) -> (String, Vec<Line<'st
                     Style::default()
                 };
                 lines.push(Line::from(Span::styled(text, style)));
+            }
+            if approval.telling {
+                lines.push(Line::from(vec![
+                    Span::styled("> ", Style::default().fg(Color::Cyan)),
+                    Span::raw(format!("{}▌", approval.instruction)),
+                ]));
+            } else if approval.tell_in_flight {
+                lines.push(Line::from(Span::styled(
+                    "Sending instruction… (denial follows)",
+                    Style::default().fg(Color::DarkGray),
+                )));
             }
             ("Approval".to_owned(), lines)
         }
@@ -709,6 +776,13 @@ fn prompt_content(prompt: &PendingPrompt, width: usize) -> (String, Vec<Line<'st
             (title, lines)
         }
     }
+}
+
+fn command_page(total: usize, page: usize, size: usize) -> (usize, usize, usize) {
+    let size = size.max(1);
+    let pages = total.div_ceil(size).max(1);
+    let start = (page % pages) * size;
+    (start, total.min(start + size), pages)
 }
 
 fn clarify_content(clarify: &ClarifyUi, width: usize) -> (String, Vec<Line<'static>>) {
@@ -1155,6 +1229,29 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
             Color::Green
         }),
     ));
+    if let Some(control) = &app.control {
+        if let Some(goal) = control.goal_line() {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(goal, Style::default().fg(Color::Yellow)));
+        }
+        if let Some(loop_line) = control.loop_line() {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(loop_line, Style::default().fg(Color::Cyan)));
+        }
+    }
+    if !app.subagents.is_empty() {
+        let active = app
+            .subagents
+            .iter()
+            .filter(|agent| agent.is_active())
+            .count();
+        let total = app.subagents.len();
+        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!("{active}/{total} agents"),
+            Style::default().fg(if active > 0 { Color::Cyan } else { Color::Gray }),
+        ));
+    }
     if !app.queued.is_empty() {
         spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         spans.push(Span::styled(
@@ -1192,11 +1289,18 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
                 None => String::new(),
             },
             FooterMode::Prompt(prompt) => match &prompt.kind {
-                PromptKind::Approval(_) => {
-                    "↑/↓ select · Enter confirm · 1-N or o/s/a/d quick pick · Esc deny".to_owned()
+                PromptKind::Approval(approval) => {
+                    if approval.telling {
+                        "type instruction · Enter steer + deny · Esc back".to_owned()
+                    } else {
+                        "↑/↓ select · Enter confirm · 1-N or o/s/a/d quick pick · v page · t tell · Esc deny"
+                            .to_owned()
+                    }
                 }
                 PromptKind::Clarify(clarify) => {
-                    if clarify.typing {
+                    if clarify.lock_in_flight {
+                        "saving answer…".to_owned()
+                    } else if clarify.typing {
                         "Enter lock answer · Esc back to choices".to_owned()
                     } else {
                         "↑/↓ select · Tab/Shift+Tab question · Enter confirm · Esc cancel"
@@ -1206,7 +1310,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
                 PromptKind::Value(_) => "Enter submit · Esc/Ctrl+C cancel".to_owned(),
             },
             FooterMode::Chat => {
-                if !app.palette_matches().is_empty() {
+                if !app.palette_rows().is_empty() {
                     "Tab/↑/↓ complete · Enter run · / commands".to_owned()
                 } else {
                     "Enter send · Shift+Enter newline · / commands · Ctrl+F search · Ctrl+C interrupt/clear/exit"

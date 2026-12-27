@@ -44,7 +44,8 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   subset), `config.show`, `profiles.list`, `model.options`, `tools.list`,
   `toolsets.list`, `skills.manage` (list/inspect), `skills.reload`,
   `commands.catalog`, `command.resolve`, `command.dispatch` (ported subset),
-  `complete.slash`, `slash.exec` (ported subset), `prompt.submit`,
+  `complete.slash`, `complete.path` (bounded local filesystem subset),
+  `slash.exec` (ported subset), `prompt.submit`,
   `approval.pending`, `approval.received`, `approval.respond`, and hosted-room
   `groups.capabilities`, `groups.list`, `groups.create`, `groups.state`, `groups.send`,
   `groups.rename`, `groups.context`, `groups.log`, `groups.disband`, `groups.stop`,
@@ -119,7 +120,9 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   dedup; `session.branch` requires a live parent, `session.branch_stored`
   reads the stored parent, and `session.fork` is a non-upstream alias.
 - `config.get`/`config.set` cover `model` (name plus optional `--provider`/
-  `--session` tokens), `reasoning` and `busy` only; model/reasoning changes are
+  `--session` tokens), `reasoning`, `busy`, `show_reasoning`, plus the bounded
+  `theme` (`display.tui_theme` read/write) and `auto_resume_recent`
+  (`display.tui_auto_resume_recent` read) keys; model/reasoning changes are
   session-scoped, take effect on the next turn (deferred while running), emit
   `session.info`, and persist `model`/`model_config` when the session row
   exists. Other upstream config keys and slash flag semantics (`--once`,
@@ -186,7 +189,13 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   dir; hub `search`/`browse`/`install` answer `4017`, and `skills.reload` is a
   rescan summary with no persistent diff cache. `commands.catalog` advertises a
   bounded subset of commands this backend actually executes (no quick/plugin/
-  bundle commands), `command.resolve`/`complete.slash` cover that subset, and
+  bundle commands), appends discoverable skills to `pairs`/`skills` like
+  upstream (skill bodies are not executable through `slash.exec` yet),
+  `command.resolve`/`complete.slash` cover that subset, `complete.path` lists
+  local filesystem entries relative to the client/session cwd (directories,
+  `~`/`./`/absolute prefixes, `@` directives and `@file:`/`@folder:` context
+  paths, max 30 items) without upstream's git/fuzzy workspace walk, plugin
+  `@<prefix>:` providers or remote terminal-backend listings, and
   `command.dispatch`/`slash.exec` handle the ported built-ins
   (status/usage/history/title/undo/model/reasoning/busy/config/profile/tools/
   toolsets/help/memory/skills/goal) without spawning upstream's slash worker or
@@ -229,7 +238,7 @@ Inventory methods not registered by this crate:
 `billing.state`,
 `billing.step_up`,
 `browser.manage`, `cli.exec`, `client.activity`,
-`clipboard.paste`, `complete.path`, `connection.respond`, `connectors.accounts`,
+`clipboard.paste`, `connection.respond`, `connectors.accounts`,
 `connectors.accounts.remove`, `connectors.accounts.rename`,
 `connectors.catalog`, `connectors.connect`, `connectors.list`,
 `connectors.operation.status`, `connectors.operation.wake`,
