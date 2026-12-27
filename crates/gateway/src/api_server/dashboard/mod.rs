@@ -215,6 +215,7 @@ pub(super) struct DashboardState {
     model_listing_probe_injected: AtomicBool,
     pricing_prewarmer: Mutex<Option<Arc<hermes_providers::live_pricing::PricingPrewarmer>>>,
     usage_warmer: Mutex<Option<Arc<hermes_providers::usage_windows::warm::UsageWarmer>>>,
+    gateway_restart: Mutex<Arc<dyn webhooks::GatewayRestartLauncher>>,
 }
 
 impl DashboardState {
@@ -283,6 +284,7 @@ impl DashboardState {
             model_listing_probe_injected: AtomicBool::new(false),
             pricing_prewarmer: Mutex::new(None),
             usage_warmer: Mutex::new(None),
+            gateway_restart: Mutex::new(webhooks::default_gateway_restart_launcher()),
         }
     }
 
@@ -290,6 +292,15 @@ impl DashboardState {
         &self,
     ) -> Option<Arc<hermes_providers::live_pricing::PricingPrewarmer>> {
         self.pricing_prewarmer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(in crate::api_server::dashboard) fn gateway_restart_launcher(
+        &self,
+    ) -> Arc<dyn webhooks::GatewayRestartLauncher> {
+        self.gateway_restart
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -331,6 +342,17 @@ impl DashboardState {
         self.set_usage_warmer(hermes_providers::usage_windows::warm::global_usage_warmer(
             profile_root,
         ));
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_gateway_restart_launcher(
+        &self,
+        launcher: Arc<dyn webhooks::GatewayRestartLauncher>,
+    ) {
+        *self
+            .gateway_restart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = launcher;
     }
 
     pub(in crate::api_server::dashboard) fn actions(&self) -> &actions::ActionStore {
