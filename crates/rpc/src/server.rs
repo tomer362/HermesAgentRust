@@ -216,6 +216,7 @@ struct LiveState {
     reasoning_effort: String,
     show_reasoning: bool,
     parent_session_id: Option<String>,
+    close_on_disconnect: bool,
     messages: Vec<Message>,
     queued: VecDeque<QueuedPrompt>,
     subscribers: HashSet<u64>,
@@ -447,9 +448,39 @@ impl RpcServer {
         }
         let notices = self.inner.requests.cancel_peer(id, "shutdown");
         self.emit_cancels(notices);
-        let sessions = lock(&self.inner.sessions);
-        for session in sessions.values() {
-            lock(&session.state).subscribers.remove(&id);
+        let reaped: Vec<Arc<LiveSession>> = {
+            let mut sessions = lock(&self.inner.sessions);
+            for session in sessions.values() {
+                lock(&session.state).subscribers.remove(&id);
+            }
+            let doomed: Vec<String> = sessions
+                .iter()
+                .filter_map(|(session_id, session)| {
+                    let state = lock(&session.state);
+                    (state.close_on_disconnect && state.subscribers.is_empty())
+                        .then(|| session_id.clone())
+                })
+                .collect();
+            doomed
+                .into_iter()
+                .filter_map(|session_id| sessions.remove(&session_id))
+                .collect()
+        };
+        for session in reaped {
+            let notices = self
+                .inner
+                .requests
+                .cancel_session(&session.id, "ws_disconnect");
+            self.emit_cancels(notices);
+            {
+                let mut state = lock(&session.state);
+                if let Some(cancel) = state.cancel.take() {
+                    cancel.cancel();
+                }
+                state.queued.clear();
+                state.subscribers.clear();
+            }
+            self.inner.replay.forget_session(&session.id);
         }
     }
 
@@ -1036,6 +1067,7 @@ impl RpcServer {
                 reasoning_effort,
                 show_reasoning,
                 parent_session_id: None,
+                close_on_disconnect: param_flag(params, "close_on_disconnect"),
                 messages: Vec::new(),
                 queued: VecDeque::new(),
                 subscribers: HashSet::new(),
@@ -1104,7 +1136,13 @@ impl RpcServer {
         }
         let omit_messages = param_flag(params, "omit_messages");
         if let Some(session) = self.live_session(&target) {
-            lock(&session.state).last_active = now_secs();
+            {
+                let mut state = lock(&session.state);
+                state.last_active = now_secs();
+                if param_flag(params, "close_on_disconnect") {
+                    state.close_on_disconnect = true;
+                }
+            }
             self.subscribe(peer, &session.id);
             return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
         }
@@ -1116,7 +1154,13 @@ impl RpcServer {
                 .cloned()
         };
         if let Some(session) = live_by_title {
-            lock(&session.state).last_active = now_secs();
+            {
+                let mut state = lock(&session.state);
+                state.last_active = now_secs();
+                if param_flag(params, "close_on_disconnect") {
+                    state.close_on_disconnect = true;
+                }
+            }
             self.subscribe(peer, &session.id);
             return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
         }
@@ -1136,7 +1180,13 @@ impl RpcServer {
             }
         };
         if let Some(session) = self.live_session(&stored_id) {
-            lock(&session.state).last_active = now_secs();
+            {
+                let mut state = lock(&session.state);
+                state.last_active = now_secs();
+                if param_flag(params, "close_on_disconnect") {
+                    state.close_on_disconnect = true;
+                }
+            }
             self.subscribe(peer, &session.id);
             return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
         }
@@ -1211,6 +1261,7 @@ impl RpcServer {
                 parent_session_id: metadata
                     .as_ref()
                     .and_then(|metadata| metadata.parent_session_id.clone()),
+                close_on_disconnect: param_flag(params, "close_on_disconnect"),
                 messages,
                 queued: VecDeque::new(),
                 subscribers: HashSet::new(),
@@ -4779,6 +4830,7 @@ impl RpcServer {
                 reasoning_effort,
                 show_reasoning,
                 parent_session_id: Some(parent_key),
+                close_on_disconnect: false,
                 messages: history,
                 queued: VecDeque::new(),
                 subscribers: HashSet::new(),
@@ -7634,6 +7686,89 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "_hosted_images",
         ]),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod close_on_disconnect_tests {
+    use super::*;
+
+    async fn request(
+        server: &RpcServer,
+        peer: &Peer,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let frame = server
+            .dispatch_for_peer(
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+                peer,
+            )
+            .await
+            .response
+            .expect("response frame");
+        assert!(frame.get("error").is_none(), "{frame}");
+        frame.get("result").cloned().expect("result value")
+    }
+
+    #[tokio::test]
+    async fn close_peer_reaps_close_on_disconnect_sessions_and_keeps_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = RpcServer::with_profile_backend(dir.path().to_path_buf());
+        let (peer, _rx) = server.open_peer(32);
+        let created = request(
+            &server,
+            &peer,
+            1,
+            "session.create",
+            json!({"close_on_disconnect": true}),
+        )
+        .await;
+        let flagged = created["session_id"].as_str().unwrap().to_owned();
+        let created = request(&server, &peer, 2, "session.create", json!({})).await;
+        let regular = created["session_id"].as_str().unwrap().to_owned();
+        assert!(server.live_session(&flagged).is_some());
+        assert!(server.live_session(&regular).is_some());
+        server.close_peer(peer.id);
+        assert!(server.live_session(&flagged).is_none());
+        assert!(server.live_session(&regular).is_some());
+    }
+
+    #[tokio::test]
+    async fn close_peer_keeps_a_session_while_another_client_is_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = RpcServer::with_profile_backend(dir.path().to_path_buf());
+        let (peer_a, _rx_a) = server.open_peer(32);
+        let (peer_b, _rx_b) = server.open_peer(32);
+        let created = request(
+            &server,
+            &peer_a,
+            1,
+            "session.create",
+            json!({"close_on_disconnect": true}),
+        )
+        .await;
+        let session_id = created["session_id"].as_str().unwrap().to_owned();
+        let resumed = request(
+            &server,
+            &peer_b,
+            2,
+            "session.resume",
+            json!({"session_id": session_id, "close_on_disconnect": true}),
+        )
+        .await;
+        assert_eq!(resumed["session_id"], session_id);
+        server.close_peer(peer_a.id);
+        assert!(
+            server.live_session(&session_id).is_some(),
+            "second client keeps the session alive"
+        );
+        server.close_peer(peer_b.id);
+        assert!(
+            server.live_session(&session_id).is_none(),
+            "last client disconnect reaps close_on_disconnect session"
+        );
     }
 }
 

@@ -875,3 +875,85 @@ async fn session_chat_stream_run_status_is_durable_and_hydrates() {
     assert_eq!(body["status"], "completed");
     assert_eq!(body["session_id"], "sess-1");
 }
+
+#[tokio::test]
+async fn session_mutation_authority_epoch_fences_old_receipts() {
+    let (_dir, root) = test_root();
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = client();
+    let import = json!({
+        "request_id": "epoch-import",
+        "expected_revision": 0,
+        "sessions": [{"id": "epoch-session", "source": "cli", "title": "Epoch", "messages": []}]
+    });
+    let (status, imported) = body(
+        client
+            .post(format!("{base}/api/sessions/import"))
+            .json(&import)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["authority_epoch"], 0);
+    let patch = json!({
+        "request_id": "epoch-patch",
+        "expected_revision": 1,
+        "title": "Renamed",
+    });
+    let (status, patched) = body(
+        client
+            .patch(format!("{base}/api/sessions/epoch-session"))
+            .json(&patch)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["authority_epoch"], 0);
+
+    assert_eq!(hermes_sqlite::current_runtime_epoch(&root).unwrap(), None);
+    assert_eq!(
+        hermes_sqlite::begin_runtime_epoch(&root, "owner-a").unwrap(),
+        1
+    );
+    assert_eq!(
+        hermes_sqlite::current_runtime_epoch(&root).unwrap(),
+        Some(1)
+    );
+    let (status, stale) = body(
+        client
+            .patch(format!("{base}/api/sessions/epoch-session"))
+            .json(&patch)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["detail"], "stale_epoch");
+
+    let (status, next) = body(
+        client
+            .patch(format!("{base}/api/sessions/epoch-session"))
+            .json(&json!({
+                "request_id": "epoch-patch-2",
+                "expected_revision": 2,
+                "title": "Renamed After Epoch",
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["authority_epoch"], 1);
+    assert_eq!(next["revision"], 3);
+    assert_eq!(
+        hermes_sqlite::begin_runtime_epoch(&root, "owner-b").unwrap(),
+        2
+    );
+}

@@ -36,6 +36,7 @@ mod subagent_status;
 mod tool_pin;
 mod usage_analytics;
 mod webhook_ledger;
+mod workspace_roots;
 
 pub use approval::{SqliteApprovalGrants, read_permanent_approvals};
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
@@ -140,13 +141,13 @@ pub use session_dashboard::{
     BulkDeleteOutcome, DashboardAroundPage, DashboardListPage, DashboardListQuery, DashboardPatch,
     DashboardPruneQuery, DashboardSearchQuery, DashboardSession, DashboardSessionError,
     DashboardTimelineEntry, DashboardTimelinePage, ImportOutcome, PruneOutcome, ReceiptIdentity,
-    SessionLease, SessionMutationSnapshot, acquire_session_lease, count_empty_sessions,
-    dashboard_bulk_delete, dashboard_delete_session, dashboard_import_sessions,
-    dashboard_latest_descendant, dashboard_list_sessions, dashboard_mutation_snapshot,
-    dashboard_owner_backfill, dashboard_patch_session, dashboard_prune_sessions,
-    dashboard_search_sessions, dashboard_session_detail, dashboard_session_messages,
-    dashboard_session_messages_around, dashboard_session_timeline, delete_empty_sessions,
-    validate_dashboard_import,
+    SessionLease, SessionMutationSnapshot, acquire_session_lease, begin_runtime_epoch,
+    count_empty_sessions, current_runtime_epoch, dashboard_bulk_delete, dashboard_delete_session,
+    dashboard_import_sessions, dashboard_latest_descendant, dashboard_list_sessions,
+    dashboard_mutation_snapshot, dashboard_owner_backfill, dashboard_patch_session,
+    dashboard_prune_sessions, dashboard_search_sessions, dashboard_session_detail,
+    dashboard_session_messages, dashboard_session_messages_around, dashboard_session_timeline,
+    delete_empty_sessions, validate_dashboard_import,
 };
 pub use session_mirror::{
     append_mirror_message, find_origin_session, find_session_for_origin, session_mirror_messages,
@@ -185,6 +186,7 @@ pub use usage_analytics::{
     AuxTaskUsage, DailyUsage, UsageAnalyticsReport, UsageRouteRow, usage_analytics_report,
 };
 pub use webhook_ledger::{MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, SqliteWebhookLedger};
+pub use workspace_roots::{SessionCwdUsage, distinct_session_cwds};
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};

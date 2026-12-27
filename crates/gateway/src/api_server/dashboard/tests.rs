@@ -21,7 +21,10 @@ use hermes_rpc::RpcServer;
 use hermes_rpc::backend::{RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner};
 use hermes_sqlite::SqliteResponseStore;
 use ring::rand::SystemRandom;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+use ring::signature::{
+    ECDSA_P256_SHA256_ASN1_SIGNING, RSA_PKCS1_SHA256, RSA_PSS_SHA256, RsaKeyPair,
+};
+use ring::signature::{EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -234,8 +237,31 @@ fn test_b64url_decode(input: &str) -> Vec<u8> {
     test_b64_decode(&standard)
 }
 
-fn sign_id_token(issuer: &str, nonce: &str) -> String {
-    let header = json!({"alg": "RS256", "kid": "test-key-1", "typ": "JWT"});
+fn der_ecdsa_to_jws(der: &[u8], coordinate_len: usize) -> Vec<u8> {
+    let mut offset = 2usize;
+    if der[1] & 0x80 != 0 {
+        offset += (der[1] & 0x7f) as usize;
+    }
+    let mut out = Vec::with_capacity(coordinate_len * 2);
+    for _ in 0..2 {
+        assert_eq!(der[offset], 0x02);
+        let len = der[offset + 1] as usize;
+        let value = &der[offset + 2..offset + 2 + len];
+        let value = value
+            .iter()
+            .position(|byte| *byte != 0)
+            .map(|index| &value[index..])
+            .unwrap_or(&[]);
+        let mut padded = vec![0u8; coordinate_len - value.len()];
+        padded.extend_from_slice(value);
+        out.extend_from_slice(&padded);
+        offset += 2 + len;
+    }
+    out
+}
+
+fn sign_id_token_for(issuer: &str, nonce: &str, alg: &str, ec_pkcs8: Option<&[u8]>) -> String {
+    let header = json!({"alg": alg, "kid": "test-key-1", "typ": "JWT"});
     let now = now_secs();
     let claims = json!({
         "iss": issuer,
@@ -250,33 +276,98 @@ fn sign_id_token(issuer: &str, nonce: &str) -> String {
     let header_b64 = oidc::base64url_encode(header.to_string().as_bytes());
     let payload_b64 = oidc::base64url_encode(claims.to_string().as_bytes());
     let signing_input = format!("{header_b64}.{payload_b64}");
-    let der = test_b64_decode(TEST_KEY_PKCS8_B64);
-    let key_pair = RsaKeyPair::from_pkcs8(&der).unwrap();
     let rng = SystemRandom::new();
-    let mut signature = vec![0u8; key_pair.public().modulus_len()];
-    key_pair
-        .sign(
-            &RSA_PKCS1_SHA256,
-            &rng,
-            signing_input.as_bytes(),
-            &mut signature,
-        )
-        .unwrap();
+    let signature = if alg == "ES256" {
+        let pkcs8 = ec_pkcs8.expect("EC key generated");
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8, &rng).unwrap();
+        let der = key_pair.sign(&rng, signing_input.as_bytes()).unwrap();
+        der_ecdsa_to_jws(der.as_ref(), 32)
+    } else {
+        let der = test_b64_decode(TEST_KEY_PKCS8_B64);
+        let key_pair = RsaKeyPair::from_pkcs8(&der).unwrap();
+        let mut signature = vec![0u8; key_pair.public().modulus_len()];
+        if alg.starts_with("PS") {
+            key_pair
+                .sign(
+                    &RSA_PSS_SHA256,
+                    &rng,
+                    signing_input.as_bytes(),
+                    &mut signature,
+                )
+                .unwrap();
+        } else {
+            key_pair
+                .sign(
+                    &RSA_PKCS1_SHA256,
+                    &rng,
+                    signing_input.as_bytes(),
+                    &mut signature,
+                )
+                .unwrap();
+        }
+        signature
+    };
     format!("{signing_input}.{}", oidc::base64url_encode(&signature))
 }
 
-#[derive(Default)]
 struct IdpInner {
     authorize: Option<HashMap<String, String>>,
     token_requests: Vec<HashMap<String, String>>,
     revocations: Vec<HashMap<String, String>>,
     userinfo_requests: usize,
     nonce_override: Option<String>,
+    alg: String,
+    ec_pkcs8: Option<Vec<u8>>,
+    ec_jwk: Option<Value>,
+}
+
+impl Default for IdpInner {
+    fn default() -> Self {
+        Self {
+            authorize: None,
+            token_requests: Vec::new(),
+            revocations: Vec::new(),
+            userinfo_requests: 0,
+            nonce_override: None,
+            alg: "RS256".to_owned(),
+            ec_pkcs8: None,
+            ec_jwk: None,
+        }
+    }
 }
 
 struct FakeIdp {
     issuer: String,
     inner: Mutex<IdpInner>,
+}
+
+impl FakeIdp {
+    fn set_alg(&self, alg: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.alg = alg.to_owned();
+        if alg == "ES256" && inner.ec_pkcs8.is_none() {
+            let rng = SystemRandom::new();
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            let key_pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                    .unwrap();
+            let public = key_pair.public_key().as_ref();
+            assert_eq!(public.len(), 65);
+            assert_eq!(public[0], 4);
+            inner.ec_jwk = Some(json!({
+                "kty": "EC",
+                "use": "sig",
+                "alg": "ES256",
+                "crv": "P-256",
+                "kid": "test-key-1",
+                "x": oidc::base64url_encode(&public[1..33]),
+                "y": oidc::base64url_encode(&public[33..65]),
+            }));
+            inner.ec_pkcs8 = Some(pkcs8.as_ref().to_vec());
+        }
+    }
 }
 
 async fn idp_discovery(State(idp): State<Arc<FakeIdp>>) -> Json<Value> {
@@ -308,10 +399,15 @@ async fn idp_authorize(
 
 async fn idp_token(State(idp): State<Arc<FakeIdp>>, body: Bytes) -> Response {
     let form = parse_form(&body);
-    let (authorize, nonce_override) = {
+    let (authorize, nonce_override, alg, ec_pkcs8) = {
         let mut inner = idp.inner.lock().unwrap();
         inner.token_requests.push(form.clone());
-        (inner.authorize.clone(), inner.nonce_override.clone())
+        (
+            inner.authorize.clone(),
+            inner.nonce_override.clone(),
+            inner.alg.clone(),
+            inner.ec_pkcs8.clone(),
+        )
     };
     if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
         if form.get("refresh_token").map(String::as_str) != Some("rt_initial") {
@@ -321,7 +417,7 @@ async fn idp_token(State(idp): State<Arc<FakeIdp>>, body: Bytes) -> Response {
             )
                 .into_response();
         }
-        let id_token = sign_id_token(&idp.issuer, "");
+        let id_token = sign_id_token_for(&idp.issuer, "", &alg, ec_pkcs8.as_deref());
         return Json(json!({
             "access_token": "opaque-at-2",
             "token_type": "Bearer",
@@ -367,7 +463,7 @@ async fn idp_token(State(idp): State<Arc<FakeIdp>>, body: Bytes) -> Response {
     let nonce = nonce_override
         .or_else(|| authorize.get("nonce").cloned())
         .unwrap_or_default();
-    let id_token = sign_id_token(&idp.issuer, &nonce);
+    let id_token = sign_id_token_for(&idp.issuer, &nonce, &alg, ec_pkcs8.as_deref());
     Json(json!({
         "access_token": "opaque-at",
         "token_type": "Bearer",
@@ -402,12 +498,16 @@ async fn idp_userinfo(State(idp): State<Arc<FakeIdp>>, headers: HeaderMap) -> Re
     .into_response()
 }
 
-async fn idp_jwks() -> Json<Value> {
+async fn idp_jwks(State(idp): State<Arc<FakeIdp>>) -> Json<Value> {
+    let inner = idp.inner.lock().unwrap();
+    if inner.alg == "ES256" {
+        return Json(json!({"keys": [inner.ec_jwk.clone().unwrap()]}));
+    }
     Json(json!({
         "keys": [{
             "kty": "RSA",
             "use": "sig",
-            "alg": "RS256",
+            "alg": inner.alg,
             "kid": "test-key-1",
             "n": TEST_JWK_N,
             "e": TEST_JWK_E,
@@ -1584,6 +1684,341 @@ async fn oidc_expired_session_transparent_refresh_rotates_tokens_and_audits() {
     );
 }
 
+#[tokio::test]
+async fn oidc_es256_and_ps256_jwks_tokens_login() {
+    for alg in ["ES256", "PS256"] {
+        let (_dir, root) = test_root();
+        let (issuer, idp) = spawn_idp().await;
+        idp.set_alg(alg);
+        let dashboard = dashboard(Some(oidc_config(&issuer)));
+        let state = test_state(&root, dashboard.clone(), Arc::new(ScriptedRunner));
+        let (base, _server) = spawn_gateway(state).await;
+        let client = no_redirect_client();
+        let (authorize_url, pkce_cookie, _params) = begin_login(&client, &base, "/").await;
+        let callback_url = visit_authorize(&client, &authorize_url).await;
+        let callback = client
+            .get(&callback_url)
+            .header(header::COOKIE, &pkce_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(callback.status(), StatusCode::FOUND, "alg {alg}");
+        let cookie =
+            find_cookie(&set_cookies(&callback), "hermes_session_at").expect("session cookie");
+        let me = client
+            .get(format!("{base}/api/auth/me"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me.status(), StatusCode::OK, "alg {alg}");
+        let me: Value = me.json().await.unwrap();
+        assert_eq!(me["user_id"], "usr_abc");
+        assert_eq!(me["provider"], "self-hosted");
+    }
+}
+
+#[tokio::test]
+async fn oidc_completed_callback_replay_is_cached_without_redeeming_again() {
+    let (_dir, root) = test_root();
+    let (issuer, idp) = spawn_idp().await;
+    let dashboard = dashboard(Some(oidc_config(&issuer)));
+    let state = test_state(&root, dashboard.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+    let (authorize_url, pkce_cookie, params) = begin_login(&client, &base, "/sessions").await;
+    let callback_url = visit_authorize(&client, &authorize_url).await;
+    let first = client
+        .get(&callback_url)
+        .header(header::COOKIE, &pkce_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::FOUND);
+    assert_eq!(first.headers().get(header::LOCATION).unwrap(), "/sessions");
+    assert_eq!(idp.inner.lock().unwrap().token_requests.len(), 1);
+
+    // A duplicate tab arrives without the deleted PKCE cookie: redirect to the cached landing,
+    // never redeeming the single-use code again.
+    let repeated = client
+        .get(format!(
+            "{base}/auth/callback?code=good_code&state={}",
+            percent_encode(params["state"].as_str().unwrap())
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeated.status(), StatusCode::FOUND);
+    assert_eq!(
+        repeated.headers().get(header::LOCATION).unwrap(),
+        "/sessions"
+    );
+    assert_eq!(idp.inner.lock().unwrap().token_requests.len(), 1);
+    assert!(
+        set_cookies(&repeated)
+            .iter()
+            .all(|cookie| !cookie.starts_with("hermes_session_at="))
+    );
+
+    // Cache entries expire after 120 seconds (deterministic fake-clock lookup).
+    let now = std::time::Instant::now();
+    dashboard.record_completed_callback_for_test(
+        "state-key",
+        super::CompletedSignIn {
+            native: false,
+            landing: "/after".to_owned(),
+        },
+        now,
+    );
+    assert_eq!(
+        dashboard
+            .completed_callback_for_test("state-key", now + Duration::from_secs(60))
+            .unwrap()
+            .landing,
+        "/after"
+    );
+    assert!(
+        dashboard
+            .completed_callback_for_test("state-key", now + Duration::from_secs(121))
+            .is_none()
+    );
+}
+
+async fn begin_native_login(
+    client: &reqwest::Client,
+    base: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> (String, String, String) {
+    let challenge = oidc::base64url_encode(&Sha256::digest(verifier.as_bytes()));
+    let response = client
+        .get(format!(
+            "{base}/auth/native/authorize?provider=self-hosted&code_challenge={}&code_challenge_method=S256&redirect_uri={}&state=client-state",
+            percent_encode(&challenge),
+            percent_encode(redirect_uri)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let authorize_url = response
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let pkce = find_cookie(&set_cookies(&response), "hermes_session_pkce").expect("pkce cookie");
+    (authorize_url, pkce, challenge)
+}
+
+#[tokio::test]
+async fn oidc_native_loopback_pkce_exchanges_tokens_and_refreshes() {
+    let (_dir, root) = test_root();
+    let (issuer, idp) = spawn_idp().await;
+    let dashboard = dashboard(Some(oidc_config(&issuer)));
+    let state = test_state(&root, dashboard.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+    let redirect_uri = "http://127.0.0.1:43123/cb";
+    let verifier = "native-verifier-1234567890";
+
+    // Validation errors fail before allocating broker state.
+    let bad_redirect = client
+        .get(format!(
+            "{base}/auth/native/authorize?code_challenge=x&code_challenge_method=S256&redirect_uri={}",
+            percent_encode("http://localhost:43123/cb")
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_redirect.status(), StatusCode::BAD_REQUEST);
+    let bad_method = client
+        .get(format!(
+            "{base}/auth/native/authorize?code_challenge=x&code_challenge_method=plain&redirect_uri={}",
+            percent_encode(redirect_uri)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_method.status(), StatusCode::BAD_REQUEST);
+
+    let (authorize_url, pkce, _challenge) =
+        begin_native_login(&client, &base, verifier, redirect_uri).await;
+    let callback_url = visit_authorize(&client, &authorize_url).await;
+    let callback = client
+        .get(&callback_url)
+        .header(header::COOKIE, &pkce)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), StatusCode::FOUND);
+    let location = callback
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        location.starts_with("http://127.0.0.1:43123/cb?code="),
+        "{location}"
+    );
+    assert!(
+        set_cookies(&callback)
+            .iter()
+            .all(|cookie| !cookie.starts_with("hermes_session_at=")),
+        "native flow never sets a cookie session"
+    );
+    let code = parse_query(location.split_once('?').unwrap().1)["code"].clone();
+    assert_eq!(
+        parse_query(location.split_once('?').unwrap().1)["state"],
+        "client-state"
+    );
+
+    // A repeated native callback answers the done page without redeeming the code again.
+    let repeated = client.get(&callback_url).send().await.unwrap();
+    assert_eq!(repeated.status(), StatusCode::OK);
+    assert!(repeated.text().await.unwrap().contains("Sign-in complete"));
+    assert_eq!(idp.inner.lock().unwrap().token_requests.len(), 1);
+
+    // The code is consumed even by a verifier mismatch.
+    let wrong = client
+        .post(format!("{base}/auth/native/token"))
+        .json(&json!({"code": code, "code_verifier": "wrong-verifier"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    let consumed = client
+        .post(format!("{base}/auth/native/token"))
+        .json(&json!({"code": code, "code_verifier": verifier}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consumed.status(), StatusCode::BAD_REQUEST);
+
+    // Complete a fresh flow and redeem it for bearer tokens.
+    let (authorize_url, pkce, _) = begin_native_login(&client, &base, verifier, redirect_uri).await;
+    let callback_url = visit_authorize(&client, &authorize_url).await;
+    let callback = client
+        .get(&callback_url)
+        .header(header::COOKIE, &pkce)
+        .send()
+        .await
+        .unwrap();
+    let location = callback
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let code = parse_query(location.split_once('?').unwrap().1)["code"].clone();
+    let token = client
+        .post(format!("{base}/auth/native/token"))
+        .json(&json!({"code": code, "code_verifier": verifier}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(token.status(), StatusCode::OK);
+    let token: Value = token.json().await.unwrap();
+    assert_eq!(token["token_type"], "Bearer");
+    assert_eq!(token["provider"], "self-hosted");
+    assert_eq!(token["user_id"], "usr_abc");
+    assert_eq!(token["refresh_token"], "rt_initial");
+    let access_token = token["access_token"].as_str().unwrap().to_owned();
+    let me = client
+        .get(format!("{base}/api/auth/me"))
+        .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+    let me: Value = me.json().await.unwrap();
+    assert_eq!(me["user_id"], "usr_abc");
+    assert_eq!(me["provider"], "self-hosted");
+
+    let refreshed = client
+        .post(format!("{base}/auth/native/refresh"))
+        .json(&json!({"refresh_token": "rt_initial"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), StatusCode::OK);
+    let refreshed: Value = refreshed.json().await.unwrap();
+    assert_eq!(refreshed["refresh_token"], "rt_rotated");
+    assert_eq!(refreshed["access_token"], access_token);
+
+    // The rotated-out refresh token no longer identifies a session.
+    let stale = client
+        .post(format!("{base}/auth/native/refresh"))
+        .json(&json!({"refresh_token": "rt_initial"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["error"],
+        "session_expired"
+    );
+
+    // Bearer logout revokes the native session as well.
+    let logout = client
+        .post(format!("{base}/auth/logout"))
+        .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::FOUND);
+    let me_after = client
+        .get(format!("{base}/api/auth/me"))
+        .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_after.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn login_chooser_lists_providers_and_redirects_missing_provider() {
+    let (_dir, root) = test_root();
+    let (issuer, _idp) = spawn_idp().await;
+    let dashboard = dashboard(Some(oidc_config(&issuer)));
+    let state = test_state(&root, dashboard.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+    let response = client
+        .get(format!("{base}/auth/login?next=%2Fsessions%3Fx%3D1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.headers().get(header::LOCATION).unwrap(),
+        "/login?next=%2Fsessions%3Fx%3D1"
+    );
+    let providers: Value = client
+        .get(format!("{base}/api/auth/providers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&str> = providers["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert!(names.contains(&"session-token"));
+    assert!(names.contains(&"self-hosted"));
+    let login = client.get(format!("{base}/login")).send().await.unwrap();
+    let html = login.text().await.unwrap();
+    assert!(html.contains("oidc-login"));
+}
+
 // ---------------------------------------------------------------------------
 // PTY keep-alive / replay / marker / sidecar relay, console curated engine,
 // workspace picker and WebSocket ticket/profile/logout scoping.
@@ -2314,4 +2749,107 @@ async fn webhook_subscription_api_redacts_secrets_enforces_pins_and_toggles() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn ws_cookie_session_expiry_reaps_open_socket_with_4401() {
+    let (_dir, root) = test_root();
+    let dashboard_state = dashboard(None);
+    let state = test_state(&root, dashboard_state.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+    let login = client
+        .post(format!("{base}/auth/password-login"))
+        .json(&json!({"provider": "session-token", "password": TOKEN}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = find_cookie(&set_cookies(&login), "hermes_session_at").expect("session cookie");
+    let session_id = cookie
+        .split_once('=')
+        .map(|(_, value)| value.to_owned())
+        .unwrap();
+
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = ws_url(&base, "/api/events?channel=expiry-chan")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse().unwrap());
+    let (mut events, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(dashboard_state.reap_expired_connections_for_test(), 0);
+    dashboard_state.expire_session_for_test(&session_id);
+    assert_eq!(dashboard_state.reap_expired_connections_for_test(), 1);
+    assert_eq!(ws_read_close_code(&mut events).await, 4401);
+}
+
+struct TestRelay {
+    peers: Mutex<Vec<std::sync::Weak<DashboardState>>>,
+    publishes: std::sync::atomic::AtomicUsize,
+}
+
+impl super::event_relay::EventRelay for TestRelay {
+    fn publish(&self, channel: &str, payload: &str) {
+        self.publishes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let peers = self.peers.lock().unwrap().clone();
+        for peer in peers {
+            if let Some(peer) = peer.upgrade() {
+                let _ = peer.deliver_relayed_event(channel, payload.to_owned());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pub_events_cross_gateway_relay_seam_forwards_once_without_loop() {
+    let (_dir_a, root_a) = test_root();
+    let (_dir_b, root_b) = test_root();
+    let dashboard_a = dashboard(None);
+    let dashboard_b = dashboard(None);
+    let relay = Arc::new(TestRelay {
+        peers: Mutex::new(vec![Arc::downgrade(&dashboard_b)]),
+        publishes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    dashboard_a.set_event_relay(relay.clone());
+    dashboard_b.set_event_relay(relay.clone());
+    let state_a = test_state(&root_a, dashboard_a.clone(), Arc::new(ScriptedRunner));
+    let state_b = test_state(&root_b, dashboard_b.clone(), Arc::new(ScriptedRunner));
+    let (base_a, _server_a) = spawn_gateway(state_a).await;
+    let (base_b, _server_b) = spawn_gateway(state_b).await;
+
+    let (mut events_b, _) = tokio_tungstenite::connect_async(ws_url(
+        &base_b,
+        &format!("/api/events?channel=relay-chan&token={TOKEN}"),
+    ))
+    .await
+    .unwrap();
+    let (mut publisher_a, _) = tokio_tungstenite::connect_async(ws_url(
+        &base_a,
+        &format!("/api/pub?channel=relay-chan&token={TOKEN}"),
+    ))
+    .await
+    .unwrap();
+    publisher_a
+        .send(Message::Text("{\"type\":\"relay.probe\"}".into()))
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), events_b.next())
+        .await
+        .expect("timed out waiting for relayed event")
+        .expect("events socket closed")
+        .expect("events frame error");
+    let Message::Text(text) = received else {
+        panic!("expected text event, got {received:?}");
+    };
+    assert!(text.as_str().contains("relay.probe"), "{text}");
+    assert_eq!(
+        relay.publishes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "relayed delivery must not re-publish into the relay"
+    );
+    publisher_a.close(None).await.unwrap();
+    events_b.close(None).await.unwrap();
 }

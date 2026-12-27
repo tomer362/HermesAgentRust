@@ -50,7 +50,8 @@ fn test_state() -> (TempDir, GatewayState) {
         processes: Arc::default(),
         reviews: Arc::default(),
         dashboard: Arc::new(
-            super::dashboard::DashboardState::from_environment().expect("test dashboard state"),
+            super::dashboard::DashboardState::from_environment(&root)
+                .expect("test dashboard state"),
         ),
         metrics: Arc::new(super::ApiMetrics::default()),
         ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(root.clone())),
