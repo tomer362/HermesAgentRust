@@ -89,6 +89,30 @@ fn quote_env_value(value: &str) -> String {
     }
 }
 
+fn parse_env_value(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut value = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    value.push(next);
+                } else {
+                    value.push(ch);
+                }
+            } else {
+                value.push(ch);
+            }
+        }
+        value
+    } else if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        raw[1..raw.len() - 1].to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
 fn read_env_lines(path: &Path) -> Result<(Vec<String>, std::collections::HashMap<String, String>)> {
     let text = fs::read_to_string(path).context("read .env")?;
     let lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
@@ -102,10 +126,7 @@ fn read_env_lines(path: &Path) -> Result<(Vec<String>, std::collections::HashMap
         let Some((_, raw)) = without_export.split_once('=') else {
             continue;
         };
-        let value = raw
-            .trim()
-            .trim_matches(|ch| ch == '"' || ch == '\'')
-            .to_owned();
+        let value = parse_env_value(raw.trim());
         env.insert(key.to_owned(), value);
     }
     Ok((lines, env))
