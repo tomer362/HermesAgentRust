@@ -141,12 +141,15 @@ pub fn safe_proxy_url_for_log(raw: &str) -> String {
     url.to_string()
 }
 
-/// Build a `reqwest::ClientBuilder` carrying the resolved proxy (if any) with `NO_PROXY` plus
-/// loopback bypass. Invalid proxy configuration is logged redacted and ignored so a bad proxy
-/// string cannot crash adapter startup.
-pub fn client_builder(platform_env: &str, configured: Option<&str>) -> ClientBuilder {
+/// Attach the resolved proxy (if any) with `NO_PROXY` plus loopback bypass to an existing
+/// builder. Invalid proxy configuration is logged redacted and ignored so a bad proxy string
+/// cannot crash adapter startup.
+pub fn apply_proxy(
+    builder: ClientBuilder,
+    platform_env: &str,
+    configured: Option<&str>,
+) -> ClientBuilder {
     let env = |name: &str| hermes_config::credentials::get(name);
-    let builder = reqwest::Client::builder();
     let Some(proxy_url) = resolve_proxy_url(platform_env, configured, &env) else {
         return builder;
     };
@@ -169,6 +172,13 @@ pub fn client_builder(platform_env: &str, configured: Option<&str>) -> ClientBui
             builder
         }
     }
+}
+
+/// Build a `reqwest::ClientBuilder` carrying the resolved proxy (if any) with `NO_PROXY` plus
+/// loopback bypass. Invalid proxy configuration is logged redacted and ignored so a bad proxy
+/// string cannot crash adapter startup.
+pub fn client_builder(platform_env: &str, configured: Option<&str>) -> ClientBuilder {
+    apply_proxy(reqwest::Client::builder(), platform_env, configured)
 }
 
 #[cfg(test)]

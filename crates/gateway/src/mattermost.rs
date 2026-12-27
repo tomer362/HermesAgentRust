@@ -806,6 +806,16 @@ impl MattermostPlatform {
             .ok_or_else(|| MattermostError::transport("upload response missing file_infos"))
     }
 
+    fn configured_proxy(&self) -> Option<String> {
+        self.platform_config
+            .extra
+            .get("proxy_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
     async fn media_with(
         &self,
         chat_id: &str,
@@ -822,6 +832,8 @@ impl MattermostPlatform {
             let policy = FetchPolicy {
                 allow_private: self.allow_private_urls,
                 max_bytes: self.config.max_media_bytes,
+                proxy_platform_env: Some("MATTERMOST_PROXY"),
+                configured_proxy: self.configured_proxy(),
                 ..FetchPolicy::default()
             };
             let fetched = match media::fetch_media(&self.client, location, None, &policy).await {
@@ -947,6 +959,8 @@ impl MattermostPlatform {
             let policy = FetchPolicy {
                 allow_private: self.allow_private_urls,
                 max_bytes: self.config.max_media_bytes,
+                proxy_platform_env: Some("MATTERMOST_PROXY"),
+                configured_proxy: self.configured_proxy(),
                 ..FetchPolicy::default()
             };
             let fetched = media::fetch_media(&self.client, location, None, &policy)

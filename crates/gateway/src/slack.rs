@@ -50,6 +50,7 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+mod audio;
 mod block_kit;
 mod interactions;
 mod model_picker;
@@ -587,6 +588,7 @@ pub struct SlackPlatform {
 
 #[derive(Clone)]
 struct SlackApprovalCard {
+    team_id: String,
     channel_id: String,
     message_ts: String,
     original_text: String,
@@ -979,17 +981,17 @@ impl SlackPlatform {
         map.insert(key, Instant::now());
     }
 
-    fn is_processed(&self, ts: &str) -> bool {
+    fn is_processed(&self, team_id: &str, ts: &str) -> bool {
         if ts.is_empty() {
             return false;
         }
         self.processed_ts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(ts)
+            .contains_key(&self.marker(team_id, ts))
     }
 
-    fn remember_processed(&self, ts: &str) {
+    fn remember_processed(&self, team_id: &str, ts: &str) {
         if ts.is_empty() {
             return;
         }
@@ -997,7 +999,7 @@ impl SlackPlatform {
             .processed_ts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::remember_lru(&mut map, ts.to_owned(), PROCESSED_TS_MAX);
+        Self::remember_lru(&mut map, self.marker(team_id, ts), PROCESSED_TS_MAX);
     }
 
     fn dedup_duplicate(&self, key: &str) -> bool {
@@ -1830,7 +1832,11 @@ impl SlackPlatform {
         let Some(thread_ts) = metadata.get("thread_ts").and_then(Value::as_str) else {
             return;
         };
-        let key = format!("{channel_id}:{thread_ts}");
+        let team_id = metadata
+            .get("team_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let key = format!("{team_id}:{channel_id}:{thread_ts}");
         let mut cache = self
             .assistant_threads
             .lock()
@@ -1852,6 +1858,7 @@ impl SlackPlatform {
 
     fn assistant_thread_for(
         &self,
+        team_id: &str,
         channel_id: &str,
         ts: &str,
         event_thread_ts: Option<&str>,
@@ -1863,6 +1870,13 @@ impl SlackPlatform {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for metadata in cache.values() {
             if metadata.get("channel_id").and_then(Value::as_str) != Some(channel_id) {
+                continue;
+            }
+            let stored_team = metadata
+                .get("team_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !stored_team.is_empty() && !team_id.is_empty() && stored_team != team_id {
                 continue;
             }
             let stored_thread = metadata
@@ -2074,7 +2088,8 @@ impl SlackPlatform {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            if self.is_processed(&original_ts) {
+            let edit_team_id = self.resolve_team_id(&event, payload);
+            if self.is_processed(&edit_team_id, &original_ts) {
                 return true;
             }
             let mut normalized = updated.clone();
@@ -2238,9 +2253,13 @@ impl SlackPlatform {
         {
             self.cache_assistant_thread(&metadata);
         }
-        if let Some((assistant_thread_ts, _)) =
-            self.assistant_thread_for(&channel_id, &ts, event_thread_ts.as_deref(), &user_id)
-        {
+        if let Some((assistant_thread_ts, _)) = self.assistant_thread_for(
+            &team_id,
+            &channel_id,
+            &ts,
+            event_thread_ts.as_deref(),
+            &user_id,
+        ) {
             self.set_assistant_thread_title(&channel_id, &assistant_thread_ts, &raw_text, &team_id)
                 .await;
         }
@@ -2262,7 +2281,7 @@ impl SlackPlatform {
         }
         let session_thread_ts = self.session_thread_ts(&ts, is_dm, event_thread_ts.as_deref());
         // Claim the message ts before enrichment so an edit/unfurl cannot create a second turn.
-        self.remember_processed(&ts);
+        self.remember_processed(&team_id, &ts);
         let original_raw = raw_text.clone();
         let mut command_probe = rewrite_known_bang_command(original_raw.trim_start());
         let mut original_text = if command_probe != original_raw.trim_start() {
@@ -2374,7 +2393,7 @@ impl SlackPlatform {
                 .last_thread
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.insert(channel_id.clone(), thread_ts.to_owned());
+            map.insert(self.marker(&team_id, &channel_id), thread_ts.to_owned());
             drop(map);
             self.register_delivered_thread(thread_ts, &team_id);
         }
@@ -2774,6 +2793,32 @@ impl SlackPlatform {
         ("unrelated", String::new())
     }
 
+    /// Back a continuation cut up to the previous word boundary (upstream `_prose_resume_point`).
+    /// Streaming frames land mid-word; resuming from the exact cut splits the last word across two
+    /// messages. If the cut sits inside a word, back up to after the last space/newline; when the
+    /// preview is a fragment of the first word and the word ends later, return 0 (full resend).
+    fn prose_resume_point(final_text: &str, cut: usize) -> usize {
+        let chars: Vec<char> = final_text.chars().collect();
+        let cut = cut.min(chars.len());
+        if cut == 0 || cut >= chars.len() {
+            return cut;
+        }
+        if chars[cut].is_whitespace() || chars[cut - 1].is_whitespace() {
+            return cut;
+        }
+        if let Some(boundary) = chars[..cut]
+            .iter()
+            .rposition(|ch| *ch == ' ' || *ch == '\n')
+        {
+            return boundary + 1;
+        }
+        if chars[cut..].iter().any(|ch| ch.is_whitespace()) {
+            0
+        } else {
+            cut
+        }
+    }
+
     fn stream_unsupported(&self, error: &ApiError) -> bool {
         let text = format!(
             "{} {}",
@@ -3002,7 +3047,8 @@ impl SlackPlatform {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&key);
                 }
-                let base = stream.sent.chars().count();
+                let cut = stream.sent.chars().count();
+                let base = Self::prose_resume_point(&text, cut);
                 match self
                     .start_stream(&key, draft_id, &text, metadata, base)
                     .await
@@ -3197,10 +3243,81 @@ impl SlackPlatform {
                     .remove(&key);
             }
             let _ = self.seal_stream(&key, &stream, None).await;
-            return None;
+            return self
+                .post_stream_continuation(chat_id, &stream, &text, metadata)
+                .await;
         }
-        self.commit_stream(&key, &stream, &text, metadata, &delta, false)
+        let committed = self
+            .commit_stream(&key, &stream, &text, metadata, &delta, false)
+            .await;
+        if committed.is_some() {
+            return committed;
+        }
+        // Finalize/update were both rejected: deliver only the unseen tail from a word boundary
+        // (never a second full copy and never a mid-word seam), falling back to the normal split
+        // path only when the continuation post itself fails.
+        self.post_stream_continuation(chat_id, &stream, &text, metadata)
             .await
+    }
+
+    async fn post_stream_continuation(
+        &self,
+        chat_id: &str,
+        stream: &ActiveStream,
+        text: &str,
+        metadata: Option<&Value>,
+    ) -> Option<SendResult> {
+        let cut = stream.sent.chars().count();
+        let base = Self::prose_resume_point(text, cut);
+        let tail: String = text
+            .chars()
+            .skip(base)
+            .collect::<String>()
+            .trim_start()
+            .to_owned();
+        if tail.trim().is_empty() {
+            // The streamed message already shows the complete answer.
+            return Some(SendResult::ok(Some(stream.ts.clone())));
+        }
+        let thread_ts = Self::resolve_thread_ts(None, metadata);
+        match self.post_chunks(chat_id, &tail, thread_ts.as_deref()).await {
+            Ok((ids, _payload)) => {
+                let team_id = self.metadata_team_id_for_chat(metadata, chat_id);
+                for ts in &ids {
+                    self.register_bot_message_ts(&team_id, ts);
+                }
+                if let Some(thread) = thread_ts.as_deref() {
+                    self.register_bot_message_ts(&team_id, thread);
+                    let mut map = self
+                        .last_thread
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    map.insert(self.marker(&team_id, chat_id), thread.to_owned());
+                }
+                if let Some(thread) = thread_ts.as_deref() {
+                    self.clear_thread_status(chat_id, thread).await;
+                }
+                let mut message_id = ids.last().cloned();
+                if message_id.is_none() {
+                    message_id = Some(stream.ts.clone());
+                }
+                let mut continuation = ids;
+                continuation.pop();
+                Some(SendResult {
+                    success: true,
+                    message_id,
+                    continuation_message_ids: continuation,
+                    ..SendResult::default()
+                })
+            }
+            Err(error) => {
+                eprintln!(
+                    "[slack] Stream continuation send failed: {}",
+                    redact(&error.to_string(), &self.secrets())
+                );
+                None
+            }
+        }
     }
 
     fn download_policy(&self) -> FetchPolicy {
@@ -3219,6 +3336,15 @@ impl SlackPlatform {
             max_bytes,
             require_slack_cdn: require_slack_cdn && !self.allow_private_urls,
             max_redirects: 3,
+            proxy_platform_env: Some("SLACK_PROXY"),
+            configured_proxy: self
+                .extra
+                .get("proxy_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ..FetchPolicy::default()
         }
     }
 
@@ -3244,11 +3370,12 @@ impl SlackPlatform {
         file: &Value,
         profile: &Path,
     ) -> Result<(PathBuf, String, MediaKind), String> {
-        let mimetype = file
+        let declared_mimetype = file
             .get("mimetype")
             .and_then(Value::as_str)
             .unwrap_or("application/octet-stream")
             .to_owned();
+        let file_kind = audio::slack_file_kind(file, &declared_mimetype);
         let url = file
             .get("url_private_download")
             .or_else(|| file.get("url_private"))
@@ -3268,26 +3395,71 @@ impl SlackPlatform {
             &self.download_policy(),
         )
         .await?;
-        let mimetype = fetched.content_type.unwrap_or(mimetype);
-        let kind = MediaKind::from_mime(&mimetype);
-        let default_ext = match kind {
-            MediaKind::Image => ".png",
-            MediaKind::Audio => ".ogg",
-            MediaKind::Video => ".mp4",
-            MediaKind::Document => ".bin",
-        };
-        let ext = if let Some(name) = file.get("name").and_then(Value::as_str) {
-            Path::new(name)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| format!(".{ext}"))
-                .unwrap_or_else(|| media::extension_for_mime(&mimetype, default_ext))
-        } else {
-            media::extension_for_mime(&mimetype, default_ext)
+        let content_mimetype = fetched
+            .content_type
+            .clone()
+            .unwrap_or_else(|| declared_mimetype.clone());
+        let (kind, ext, mut effective_mime) = match file_kind {
+            audio::SlackFileKind::Image => {
+                let ext = file
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| {
+                        Path::new(name)
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+                    })
+                    .unwrap_or_else(|| media::extension_for_mime(&content_mimetype, ".png"));
+                (MediaKind::Image, ext, content_mimetype)
+            }
+            audio::SlackFileKind::Audio | audio::SlackFileKind::VoiceClip => {
+                let ext = audio::resolve_slack_audio_ext(file, &declared_mimetype);
+                let mime = if file_kind == audio::SlackFileKind::VoiceClip {
+                    audio::ext_to_audio_mime(&ext)
+                } else {
+                    content_mimetype
+                };
+                (MediaKind::Audio, ext, mime)
+            }
+            audio::SlackFileKind::Video => {
+                let ext = file
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| {
+                        Path::new(name)
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+                    })
+                    .unwrap_or_else(|| media::extension_for_mime(&content_mimetype, ".mp4"));
+                (MediaKind::Video, ext, content_mimetype)
+            }
+            audio::SlackFileKind::Document => {
+                let ext = file
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| {
+                        Path::new(name)
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+                    })
+                    .unwrap_or_else(|| media::extension_for_mime(&content_mimetype, ".bin"));
+                (MediaKind::Document, ext, content_mimetype)
+            }
         };
         let path = media::cache_media_bytes(profile, kind, &ext, &fetched.bytes)
             .map_err(|error| format!("cache write failed: {error}"))?;
-        Ok((path, mimetype, kind))
+        if file_kind == audio::SlackFileKind::VoiceClip {
+            let cached_ext = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+                .unwrap_or(ext);
+            effective_mime = audio::ext_to_audio_mime(&cached_ext);
+        }
+        Ok((path, effective_mime, kind))
     }
 
     async fn collect_inbound_media(
@@ -3310,17 +3482,23 @@ impl SlackPlatform {
                 .and_then(Value::as_str)
                 .unwrap_or("application/octet-stream")
                 .to_owned();
-            let kind = MediaKind::from_mime(&mimetype);
-            let message_type = match kind {
-                MediaKind::Image => MessageType::Photo,
-                MediaKind::Audio => MessageType::Audio,
-                MediaKind::Video => MessageType::Video,
-                MediaKind::Document => MessageType::Document,
+            let file_kind = audio::slack_file_kind(&file, &mimetype);
+            let message_type = match file_kind {
+                audio::SlackFileKind::Image => MessageType::Photo,
+                audio::SlackFileKind::Audio | audio::SlackFileKind::VoiceClip => MessageType::Voice,
+                audio::SlackFileKind::Video => MessageType::Video,
+                audio::SlackFileKind::Document => MessageType::Document,
             };
             let file_name = file.get("name").and_then(Value::as_str).map(str::to_owned);
+            let mut effective_mime = mimetype.clone();
             let location = if let Some(profile) = self.profile.as_deref() {
                 match self.cache_inbound_file(&file, profile).await {
-                    Ok((path, _mime, _kind)) => path.to_string_lossy().into_owned(),
+                    Ok((path, mime, _kind)) => {
+                        if !mime.is_empty() {
+                            effective_mime = mime;
+                        }
+                        path.to_string_lossy().into_owned()
+                    }
                     Err(error) => {
                         notices.push(format!(
                             "{}: {error}",
@@ -3346,7 +3524,7 @@ impl SlackPlatform {
             media_items.push(MediaAttachment {
                 kind: message_type,
                 location,
-                mime_type: Some(mimetype),
+                mime_type: Some(effective_mime),
                 file_name,
             });
         }
@@ -3679,10 +3857,12 @@ impl SlackPlatform {
         if thread_ts.is_empty() || self.is_ignored_channel(chat_id) {
             return;
         }
+        let suffix = format!(":{chat_id}:{thread_ts}");
+        let legacy = format!("{chat_id}:{thread_ts}");
         self.status_started
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&format!("{chat_id}:{thread_ts}"));
+            .retain(|key, _| key != &legacy && !key.ends_with(&suffix));
         let _ = self
             .call_api(
                 "assistant.threads.setStatus",
@@ -3916,6 +4096,7 @@ impl SlackPlatform {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let team_id = self.metadata_team_id(metadata);
         match self
             .post_interactive_blocks(chat_id, &text, blocks, metadata)
             .await
@@ -3923,24 +4104,25 @@ impl SlackPlatform {
             Ok(payload) => {
                 let ts = id_text(payload.get("ts"));
                 if let Some(ts) = ts.as_deref() {
+                    let key = self.marker(&team_id, ts);
                     self.approval_resolved
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(ts.to_owned(), false);
+                        .insert(key.clone(), false);
                     if let Some(request_id) = request_id.filter(|id| !id.is_empty()) {
-                        let team_id = self.metadata_team_id(metadata);
                         let channel_id = self.dm_target(chat_id, Some(&team_id)).await;
                         self.remember_channel_team(&channel_id, &team_id);
                         self.approval_requests
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(ts.to_owned(), request_id.to_owned());
+                            .insert(key, request_id.to_owned());
                         self.approval_cards
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(
                                 request_id.to_owned(),
                                 SlackApprovalCard {
+                                    team_id: team_id.clone(),
                                     channel_id,
                                     message_ts: ts.to_owned(),
                                     original_text: original_text.clone(),
@@ -3991,14 +4173,15 @@ impl SlackPlatform {
         else {
             return;
         };
+        let key = self.marker(&card.team_id, &card.message_ts);
         self.approval_requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&card.message_ts);
+            .remove(&key);
         self.approval_resolved
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(card.message_ts.clone(), true);
+            .insert(key, true);
         self.finalize_interactive_message(
             &card.channel_id,
             &card.message_ts,
@@ -4130,10 +4313,11 @@ impl SlackPlatform {
                     let team_id = self.metadata_team_id(metadata);
                     let resolved_chat = self.dm_target(chat_id, Some(&team_id)).await;
                     self.remember_channel_team(&resolved_chat, &team_id);
+                    let resolved_key = self.marker(&team_id, ts);
                     self.clarify_resolved
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(ts.to_owned(), false);
+                        .insert(resolved_key, false);
                     self.clarify_messages
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4279,7 +4463,7 @@ impl SlackPlatform {
             "hermes_deny" => Some("deny"),
             _ => None,
         } {
-            let key = msg_ts.clone();
+            let key = self.marker(&team_id, &msg_ts);
             let request_id = self
                 .approval_requests
                 .lock()
@@ -4455,12 +4639,13 @@ impl SlackPlatform {
             } else {
                 index.to_owned()
             };
+            let resolved_key = self.marker(&team_id, &msg_ts);
             let already = {
                 let mut resolved = self
                     .clarify_resolved
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(flag) = resolved.get_mut(&msg_ts) {
+                if let Some(flag) = resolved.get_mut(&resolved_key) {
                     if *flag {
                         true
                     } else {
@@ -4468,7 +4653,7 @@ impl SlackPlatform {
                         false
                     }
                 } else {
-                    resolved.insert(msg_ts.clone(), true);
+                    resolved.insert(resolved_key.clone(), true);
                     false
                 }
             };
@@ -5640,7 +5825,7 @@ impl Platform for SlackPlatform {
                         .last_thread
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    map.insert(chat_id.clone(), thread_ts.to_owned());
+                    map.insert(self.marker(&team_id, &chat_id), thread_ts.to_owned());
                 }
                 let mut continuation = ids;
                 continuation.pop();
@@ -5792,11 +5977,13 @@ impl Platform for SlackPlatform {
     }
 
     async fn send_typing(&self, chat_id: &str) -> anyhow::Result<()> {
+        let team_id = self.metadata_team_id_for_chat(None, chat_id);
+        let key = self.marker(&team_id, chat_id);
         let thread = self
             .last_thread
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(chat_id)
+            .get(&key)
             .cloned();
         let metadata = thread.as_deref().map(|thread| json!({"thread_id": thread}));
         self.send_typing_in(chat_id, metadata.as_ref()).await
@@ -5810,7 +5997,8 @@ impl Platform for SlackPlatform {
             return Ok(());
         };
         let elapsed = {
-            let key = format!("{chat_id}:{thread_ts}");
+            let team_id = self.metadata_team_id_for_chat(metadata, chat_id);
+            let key = format!("{team_id}:{chat_id}:{thread_ts}");
             let mut started = self
                 .status_started
                 .lock()

@@ -819,10 +819,22 @@ impl Inner {
         Ok(token)
     }
 
+    fn configured_proxy(&self) -> Option<String> {
+        self.platform_config
+            .extra
+            .get("proxy_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
     async fn fetch_attachment_bytes(&self, url: &str) -> Result<(Vec<u8>, Option<String>), String> {
         let policy = FetchPolicy {
             allow_private: self.config.allow_private_urls,
             max_bytes: self.config.max_media_bytes,
+            proxy_platform_env: Some("TEAMS_PROXY"),
+            configured_proxy: self.configured_proxy(),
             ..FetchPolicy::default()
         };
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -1599,6 +1611,13 @@ impl TeamsPlatform {
                 let policy = FetchPolicy {
                     allow_private: inner.config.allow_private_urls,
                     max_bytes: inner.config.max_media_bytes,
+                    proxy_platform_env: Some("TEAMS_PROXY"),
+                    configured_proxy: inner
+                        .platform_config
+                        .extra
+                        .get("proxy_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     ..FetchPolicy::default()
                 };
                 if let Err(error) = media::validate_fetch_url(location, &policy).await {

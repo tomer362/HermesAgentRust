@@ -2,7 +2,8 @@
 //! (`acquire_scoped_lock`) and `gateway/status_scoped_locks.py`.
 //!
 //! Slack acquires a `slack-app-token` lock keyed by the app token's hash so a second gateway on
-//! the same machine cannot open a competing Socket Mode connection. Lock records carry the owner
+//! the same machine cannot open a competing Socket Mode connection; Discord acquires a
+//! `discord-bot-token` lock keyed by the bot token hash for the same reason. Lock records carry the owner
 //! PID and process start-time fingerprint; dead or recycled holders are reclaimed, live foreign
 //! holders are refused. The lock directory is `HERMES_GATEWAY_LOCK_DIR` when set, otherwise
 //! `$XDG_STATE_HOME/hermes/locks` (or `~/.local/state/hermes/locks`).
@@ -20,6 +21,8 @@ use hermes_config::gateway_pid::{is_alive, process_start_time, start_times_confl
 
 /// Upstream scope for Slack Socket Mode app-token locking.
 pub const SLACK_APP_TOKEN_SCOPE: &str = "slack-app-token";
+/// Upstream scope for Discord bot-token locking (`gateway/plugins/platforms/discord/adapter.py`).
+pub const DISCORD_BOT_TOKEN_SCOPE: &str = "discord-bot-token";
 
 /// Resolve the cross-profile lock directory (upstream `_get_lock_dir`).
 pub fn default_lock_dir() -> PathBuf {

@@ -38,6 +38,7 @@ struct FakeApi {
     next_command: AtomicUsize,
     guild_members: Mutex<Vec<Value>>,
     history: Mutex<HashMap<String, Vec<Value>>>,
+    archived_threads: Mutex<HashMap<String, Vec<Value>>>,
 }
 
 impl FakeApi {
@@ -118,6 +119,22 @@ async fn api(
     if method_text == "GET" && path.starts_with("guilds/") && path.ends_with("/members") {
         let members = fake.guild_members.lock().unwrap().clone();
         return axum::Json(Value::Array(members)).into_response();
+    }
+    if method_text == "GET" && path.starts_with("channels/") && path.contains("/threads/archived/")
+    {
+        let channel = path
+            .strip_prefix("channels/")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("0");
+        let threads = fake
+            .archived_threads
+            .lock()
+            .unwrap()
+            .get(channel)
+            .cloned()
+            .unwrap_or_default();
+        return axum::Json(json!({"threads": threads, "members": [], "has_more": false}))
+            .into_response();
     }
     if method_text == "GET" && path.starts_with("channels/") && path.contains("/messages") {
         let channel = path
@@ -485,8 +502,19 @@ fn enable() -> PlatformConfig {
     }
 }
 
+fn unique_lock_dir() -> std::path::PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "hermes-discord-lock-test-{}-{serial}",
+        std::process::id()
+    ))
+}
+
 fn platform(base: &str) -> DiscordPlatform {
-    DiscordPlatform::new("TEST:TOKEN", Some(base)).unwrap()
+    DiscordPlatform::new("TEST:TOKEN", Some(base))
+        .unwrap()
+        .with_lock_dir(unique_lock_dir())
 }
 
 fn platform_with_bot(base: &str) -> DiscordPlatform {
@@ -2367,4 +2395,375 @@ async fn liveness_watchdog_forces_reconnect_when_heartbeat_acks_stop() {
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), listener).await;
     assert!(fake_ws.connections.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn discord_bot_token_lock_releases_on_disconnect_and_auth_failure() {
+    let (fake, base) = api_server().await;
+    let lock_dir = tempfile::tempdir().unwrap();
+    let adapter = platform(&base).with_lock_dir(lock_dir.path());
+    assert!(adapter.connect().await.unwrap());
+    let lock_path = crate::platform_lock::scoped_lock_path(
+        lock_dir.path(),
+        crate::platform_lock::DISCORD_BOT_TOKEN_SCOPE,
+        "TEST:TOKEN",
+    );
+    assert!(lock_path.is_file());
+    adapter.disconnect().await.unwrap();
+    assert!(!lock_path.exists());
+
+    // Auth failure releases the acquired lock so a later retry can proceed.
+    fake.fail(
+        "GET users/@me",
+        401,
+        json!({"message": "401: Unauthorized", "code": 0}),
+    );
+    let failing = platform(&base).with_lock_dir(lock_dir.path());
+    assert!(failing.connect().await.is_err());
+    assert!(!lock_path.exists());
+
+    #[cfg(unix)]
+    {
+        let live_pid = 1u32;
+        if hermes_config::gateway_pid::is_alive(live_pid) {
+            let foreign = json!({
+                "pid": live_pid,
+                "start_time": hermes_config::gateway_pid::process_start_time(live_pid),
+                "scope": "discord-bot-token",
+                "identity_hash": crate::platform_lock::scope_hash("TEST:TOKEN"),
+            });
+            std::fs::write(&lock_path, foreign.to_string()).unwrap();
+            let users_before = fake.calls("GET", "users/@me").len();
+            let blocked = platform(&base).with_lock_dir(lock_dir.path());
+            let error = blocked.connect().await.unwrap_err().to_string();
+            assert!(error.contains("already in use"), "{error}");
+            assert_eq!(fake.calls("GET", "users/@me").len(), users_before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn interaction_auth_refresh_and_live_callback_apply_to_slash_and_components() {
+    let (fake, base) = api_server().await;
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let allow_snapshot = Arc::new(AtomicBool::new(true));
+    let allow_live = Arc::new(AtomicBool::new(true));
+    let refreshes_for_cb = refreshes.clone();
+    let snapshot_for_cb = allow_snapshot.clone();
+    let live_for_cb = allow_live.clone();
+    let adapter = platform_with_bot(&base)
+        .with_authorization_refresh(move || {
+            refreshes_for_cb.fetch_add(1, Ordering::SeqCst);
+            if snapshot_for_cb.load(Ordering::SeqCst) {
+                (HashSet::from(["42".to_owned()]), HashSet::new())
+            } else {
+                (HashSet::new(), HashSet::new())
+            }
+        })
+        .with_live_auth(move |user| {
+            assert_eq!(user, "42");
+            Some(live_for_cb.load(Ordering::SeqCst))
+        });
+    let (sender, mut receiver) = mpsc::channel(8);
+    let command = |id: &str| {
+        json!({
+            "id": id, "type": 2, "token": format!("tok-{id}"),
+            "data": {"name": "status"},
+            "channel_id": "500", "guild_id": "700",
+            "channel": {"id": "500", "name": "general", "type": 0},
+            "member": {"user": {"id": "42", "username": "owner"}, "roles": []},
+        })
+    };
+    assert!(adapter.handle_interaction(&command("i1"), &sender).await);
+    assert!(receiver.try_recv().is_ok());
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+
+    // Live callback revocation overrides the refreshed snapshot.
+    allow_live.store(false, Ordering::SeqCst);
+    assert!(adapter.handle_interaction(&command("i2"), &sender).await);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert!(receiver.try_recv().is_err());
+
+    // Snapshot refresh removing the user also revokes even when live_auth allows.
+    allow_live.store(true, Ordering::SeqCst);
+    allow_snapshot.store(false, Ordering::SeqCst);
+    assert!(adapter.handle_interaction(&command("i3"), &sender).await);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 3);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert!(receiver.try_recv().is_err());
+
+    // Component clicks go through the same refresh + live callback path.
+    allow_snapshot.store(true, Ordering::SeqCst);
+    allow_live.store(false, Ordering::SeqCst);
+    let click = json!({
+        "id": "c1", "type": 3, "token": "tok-c1",
+        "data": {"custom_id": "hermes_feedback"},
+        "channel_id": "500", "guild_id": "700",
+        "member": {"user": {"id": "42", "username": "owner"}, "roles": []},
+        "message": {"id": "900"},
+    });
+    assert!(adapter.handle_interaction(&click, &sender).await);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 4);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert!(adapter.interaction_decisions().is_empty());
+}
+
+#[tokio::test]
+async fn processing_reaction_cleanup_runs_on_errors_and_disconnect() {
+    let (fake, base) = api_server().await;
+    let adapter = platform_with_bot(&base);
+    assert!(adapter.processing_started("500", "42").await);
+    // A transient pending-removal failure is retried once before adding the final emoji.
+    fake.fail(
+        "DELETE channels/500/messages/42/reactions/%F0%9F%91%80/@me",
+        500,
+        json!({"message": "boom", "code": 0}),
+    );
+    assert!(adapter.processing_completed("500", "42", true).await);
+    assert_eq!(fake.calls("DELETE", "/reactions/%F0%9F%91%80/@me").len(), 2);
+    assert_eq!(fake.calls("PUT", "/reactions/%E2%9C%85/@me").len(), 1);
+
+    // If the final reaction fails, lifecycle reactions are cleaned up instead of leaving 👀.
+    assert!(adapter.processing_started("500", "43").await);
+    fake.fail(
+        "PUT channels/500/messages/43/reactions/%E2%9C%85/@me",
+        500,
+        json!({"message": "boom", "code": 0}),
+    );
+    assert!(!adapter.processing_completed("500", "43", true).await);
+    assert!(
+        !adapter
+            .pending_reactions
+            .lock()
+            .unwrap()
+            .contains(&("500".to_owned(), "43".to_owned()))
+    );
+    // Disconnect removes any still-open pending reaction.
+    assert!(adapter.processing_started("500", "44").await);
+    adapter.disconnect().await.unwrap();
+    assert!(adapter.pending_reactions.lock().unwrap().is_empty());
+    assert!(
+        fake.calls("DELETE", "/reactions/%F0%9F%91%80/@me")
+            .iter()
+            .any(|call| call.path == "channels/500/messages/44/reactions/%F0%9F%91%80/@me")
+    );
+}
+
+#[tokio::test]
+async fn missed_message_backfill_discovers_archived_public_threads() {
+    let (fake, base) = api_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let extra = BTreeMap::from([
+        (
+            "missed_message_backfill".to_owned(),
+            json!({
+                "enabled": true,
+                "channels": ["123"],
+                "window_seconds": 3600,
+                "limit": 10,
+                "max_dispatches": 10,
+                "max_attempts": 3,
+            }),
+        ),
+        ("require_mention".to_owned(), json!(true)),
+    ]);
+    let platform = platform_with_bot(&base)
+        .with_profile(profile.path())
+        .with_config(DiscordConfig::from_extra(&extra, &|_| None));
+    fake.archived_threads.lock().unwrap().insert(
+        "123".to_owned(),
+        vec![json!({
+            "id": "777",
+            "type": 11,
+            "parent_id": "123",
+            "name": "stale-thread",
+            "thread_metadata": {"archived": true},
+        })],
+    );
+    let message_id = current_snowflake(0);
+    fake.history.lock().unwrap().insert(
+        "777".to_owned(),
+        vec![json!({
+            "id": message_id,
+            "channel_id": "777",
+            "guild_id": "700",
+            "content": "<@1100> archived cry",
+            "type": 0,
+            "author": {"id": "200", "username": "ann", "bot": false},
+            "timestamp": recent_timestamp(),
+        })],
+    );
+    let (sender, mut receiver) = mpsc::channel(8);
+    assert_eq!(platform.run_missed_message_backfill(&sender).await, 1);
+    let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .expect("recovered archived-thread event");
+    assert_eq!(event.text, "archived cry");
+    assert_eq!(event.source.chat_id, "777");
+    assert_eq!(event.source.chat_type, ChatType::Thread);
+    assert_eq!(event.source.thread_id.as_deref(), Some("777"));
+    assert_eq!(event.source.parent_chat_id.as_deref(), Some("123"));
+    assert!(
+        event
+            .source
+            .chat_name
+            .as_deref()
+            .unwrap_or("")
+            .contains("stale-thread"),
+        "{:?}",
+        event.source.chat_name
+    );
+    let archived_calls = fake.calls("GET", "/threads/archived/public");
+    assert_eq!(archived_calls.len(), 1);
+    assert!(
+        archived_calls[0]
+            .path
+            .starts_with("channels/123/threads/archived/public"),
+        "{}",
+        archived_calls[0].path
+    );
+}
+
+fn ogg_opus_voice_sample(seconds: f64) -> Vec<u8> {
+    fn page(header_type: u8, granule: u64, seq: u32, packet: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"OggS");
+        out.push(0);
+        out.push(header_type);
+        out.extend_from_slice(&granule.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(1);
+        out.push(packet.len() as u8);
+        out.extend_from_slice(packet);
+        out
+    }
+    let mut head = Vec::new();
+    head.extend_from_slice(b"OpusHead");
+    head.extend_from_slice(&[1, 1]);
+    head.extend_from_slice(&312u16.to_le_bytes());
+    head.extend_from_slice(&48000u32.to_le_bytes());
+    head.extend_from_slice(&[0, 0, 0]);
+    let mut out = page(2, 0, 0, &head);
+    out.extend_from_slice(&page(4, (seconds * 48000.0) as u64 + 312, 1, &[0xfc; 8]));
+    out
+}
+
+#[tokio::test]
+async fn voice_media_posts_native_ogg_opus_message_and_falls_back_when_unavailable() {
+    struct VoiceRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+    impl media::MediaRunner for VoiceRunner {
+        fn run(
+            &self,
+            _program: &str,
+            args: &[String],
+            _timeout: Duration,
+        ) -> Result<media::MediaRunOutput, String> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let output = args.last().cloned().unwrap_or_default();
+            std::fs::write(output, ogg_opus_voice_sample(2.5)).unwrap();
+            Ok(media::MediaRunOutput {
+                status: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+    let (fake, base) = api_server().await;
+    let temp = tempfile::tempdir().unwrap();
+    let ogg = temp.path().join("reply.ogg");
+    std::fs::write(&ogg, ogg_opus_voice_sample(3.0)).unwrap();
+    let adapter = platform_with_bot(&base);
+    let sent = adapter
+        .send_media(
+            "500",
+            &MediaAttachment {
+                kind: MessageType::Voice,
+                location: ogg.to_string_lossy().into_owned(),
+                mime_type: Some("audio/ogg".into()),
+                file_name: Some("reply.ogg".into()),
+            },
+            None,
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let post = fake.calls("POST", "/messages").pop().unwrap();
+    let raw = String::from_utf8_lossy(&post.raw).into_owned();
+    assert!(raw.contains("\"flags\":8192"), "{raw}");
+    assert!(raw.contains("voice-message.ogg"), "{raw}");
+    assert!(raw.contains("\"duration_secs\":3.0"), "{raw}");
+    assert!(raw.contains("waveform"), "{raw}");
+    assert!(raw.contains("audio/ogg"), "{raw}");
+
+    // Non-Opus input is transcoded through the injected ffmpeg seam and gets the real duration.
+    let runner = Arc::new(VoiceRunner {
+        calls: Mutex::new(Vec::new()),
+    });
+    let tools = media::TranscodeTools {
+        runner: runner.clone(),
+        ffmpeg: Some("ffmpeg".to_owned()),
+        svg_rasterizer: None,
+    };
+    let transcoding = platform_with_bot(&base).with_transcode_tools(tools);
+    let mp3 = temp.path().join("spoken.mp3");
+    std::fs::write(&mp3, b"ID3fake").unwrap();
+    let sent = transcoding
+        .send_media(
+            "500",
+            &MediaAttachment {
+                kind: MessageType::Voice,
+                location: mp3.to_string_lossy().into_owned(),
+                mime_type: Some("audio/mpeg".into()),
+                file_name: Some("spoken.mp3".into()),
+            },
+            None,
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let post = fake.calls("POST", "/messages").pop().unwrap();
+    let raw = String::from_utf8_lossy(&post.raw).into_owned();
+    assert!(raw.contains("\"duration_secs\":2.5"), "{raw}");
+    {
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].iter().any(|arg| arg == "48k"));
+        assert!(calls[0].iter().any(|arg| arg == "libopus"));
+    }
+
+    // Missing ffmpeg falls back to a regular playable file attachment, not a mislabeled voice note.
+    let no_ffmpeg = media::TranscodeTools {
+        runner: Arc::new(VoiceRunner {
+            calls: Mutex::new(Vec::new()),
+        }),
+        ffmpeg: None,
+        svg_rasterizer: None,
+    };
+    let fallback = platform_with_bot(&base).with_transcode_tools(no_ffmpeg);
+    let wav = temp.path().join("tone.wav");
+    std::fs::write(&wav, b"RIFF\x00\x00\x00\x00WAVEfmt ").unwrap();
+    let sent = fallback
+        .send_media(
+            "500",
+            &MediaAttachment {
+                kind: MessageType::Voice,
+                location: wav.to_string_lossy().into_owned(),
+                mime_type: Some("audio/wav".into()),
+                file_name: Some("tone.wav".into()),
+            },
+            None,
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let post = fake.calls("POST", "/messages").pop().unwrap();
+    let raw = String::from_utf8_lossy(&post.raw).into_owned();
+    assert!(raw.contains("tone.wav"), "{raw}");
+    assert!(!raw.contains("\"flags\":8192"), "{raw}");
 }

@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
 chrono.workspace = true
 chrono-tz.workspace = true

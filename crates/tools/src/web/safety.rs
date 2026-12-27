@@ -195,9 +195,22 @@ fn proxy_configured() -> bool {
         .any(|name| hermes_config::credentials::get(name).is_some_and(|value| !value.is_empty()))
 }
 
+/// Injectable hostname lookup used by the pinned DNS resolver and URL pre-checks.
+pub type DnsLookup = Arc<dyn Fn(&str) -> Result<Vec<IpAddr>, String> + Send + Sync>;
+
 /// True when the URL target is not a private or internal address. Resolves the hostname and
 /// checks every answer; fails closed on DNS errors, unexpected input and ambiguous authorities.
 pub async fn is_safe_url(url: &str, allow_private: bool, fake_ip_ranges: &[Cidr]) -> bool {
+    is_safe_url_with_lookup(url, allow_private, fake_ip_ranges, None).await
+}
+
+/// [`is_safe_url`] with an injectable DNS lookup (tests and connect-time pinning coverage).
+pub async fn is_safe_url_with_lookup(
+    url: &str,
+    allow_private: bool,
+    fake_ip_ranges: &[Cidr],
+    lookup: Option<&DnsLookup>,
+) -> bool {
     let url = url.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
     let scheme = url
         .split_once(':')
@@ -224,10 +237,16 @@ pub async fn is_safe_url(url: &str, allow_private: bool, fake_ip_ranges: &[Cidr]
         if name.is_empty() || BLOCKED_HOSTNAMES.contains(&name.as_str()) {
             return false;
         }
-        match tokio::net::lookup_host((name.as_str(), port)).await {
-            Ok(found) => found.map(|socket| socket.ip()).collect(),
-            // A configured proxy resolves names itself; metadata names are refused above.
-            Err(_) => return proxy_configured(),
+        match lookup {
+            Some(lookup) => match lookup(&name) {
+                Ok(ips) => ips,
+                Err(_) => return proxy_configured(),
+            },
+            None => match tokio::net::lookup_host((name.as_str(), port)).await {
+                Ok(found) => found.map(|socket| socket.ip()).collect(),
+                // A configured proxy resolves names itself; metadata names are refused above.
+                Err(_) => return proxy_configured(),
+            },
         }
     };
     // Exact HTTPS hostnames allowed to resolve to private space (upstream's trusted list).
@@ -264,7 +283,7 @@ fn dns_error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + S
     Box::new(PinnedDnsError(message.into()))
 }
 
-type Lookup = Arc<dyn Fn(&str) -> Result<Vec<IpAddr>, String> + Send + Sync>;
+type Lookup = DnsLookup;
 
 /// Upstream `_resolved_http_connect_ips`: validate every resolved answer at TCP-connect time and
 /// return the dialable addresses (deduped, capped), rejecting metadata and private/internal
@@ -344,7 +363,6 @@ impl PinnedResolver {
         }
     }
 
-    #[cfg(test)]
     fn with_lookup(allow_private: bool, fake_ip_ranges: Vec<Cidr>, lookup: Lookup) -> Self {
         Self {
             allow_private,
@@ -389,11 +407,11 @@ pub fn pinned_client_builder(
     )))
 }
 
-#[cfg(test)]
-fn pinned_client_builder_with_lookup(
+/// A pinned client builder with an injectable DNS lookup (tests and local rebinding coverage).
+pub fn pinned_client_builder_with_lookup(
     allow_private: bool,
     fake_ip_ranges: &[Cidr],
-    lookup: Lookup,
+    lookup: DnsLookup,
 ) -> reqwest::ClientBuilder {
     reqwest::Client::builder().dns_resolver(Arc::new(PinnedResolver::with_lookup(
         allow_private,
