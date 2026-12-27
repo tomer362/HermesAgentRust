@@ -586,6 +586,7 @@ impl ToolStatus {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum GatewayEvent {
     Ready {
@@ -962,9 +963,9 @@ impl ClarifyPrompt {
         {
             let joined: Vec<String> = values
                 .into_iter()
-                .filter_map(|value| match value {
-                    Value::String(text) => Some(text),
-                    other => Some(other.to_string()),
+                .map(|value| match value {
+                    Value::String(text) => text,
+                    other => other.to_string(),
                 })
                 .collect();
             if !joined.is_empty() {

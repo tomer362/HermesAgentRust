@@ -1433,7 +1433,7 @@ impl App {
                     let reason_label = match reason.as_str() {
                         "timeout" | "timed_out" => "timed out",
                         "cancelled" | "canceled" => "cancelled",
-                        other if other.is_empty() => "cancelled",
+                        "" => "cancelled",
                         other => other,
                     };
                     let text = clarify
@@ -2975,7 +2975,7 @@ impl App {
                     result,
                 }];
             }
-            return Vec::new();
+            Vec::new()
         } else {
             let reply = match &mut self.prompts[index].kind {
                 PromptKind::Clarify(clarify) => clarify.handle_key(&key),
