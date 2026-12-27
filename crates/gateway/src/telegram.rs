@@ -103,6 +103,7 @@ pub struct TelegramPlatform {
     media_policy: Option<MediaPolicy>,
     allow_private_urls: bool,
     max_download_bytes: u64,
+    transcode_tools: Option<media::TranscodeTools>,
     callbacks: bool,
     approval_prompts: Mutex<HashMap<String, PromptState>>,
     approval_requests: Mutex<HashMap<String, String>>,
@@ -576,6 +577,7 @@ impl TelegramPlatform {
             media_policy: None,
             allow_private_urls: false,
             max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
+            transcode_tools: None,
             callbacks: false,
             approval_prompts: Mutex::default(),
             approval_requests: Mutex::default(),
@@ -587,6 +589,19 @@ impl TelegramPlatform {
             interaction_decisions: Mutex::default(),
             next_prompt_id: AtomicU64::new(1),
         })
+    }
+
+    /// Inject external transcode tools (tests and deterministic deployments).
+    #[must_use]
+    pub fn with_transcode_tools(mut self, tools: media::TranscodeTools) -> Self {
+        self.transcode_tools = Some(tools);
+        self
+    }
+
+    fn transcode_tools(&self) -> media::TranscodeTools {
+        self.transcode_tools
+            .clone()
+            .unwrap_or_else(media::TranscodeTools::discover)
     }
 
     /// Override the file download endpoint (defaults to deriving `file/bot<token>` from `base_url`).
@@ -817,6 +832,16 @@ impl TelegramPlatform {
             max_bytes: self.max_download_bytes,
             require_slack_cdn: false,
             max_redirects: 3,
+            proxy_platform_env: Some("TELEGRAM_PROXY"),
+            configured_proxy: self
+                .config
+                .as_ref()
+                .and_then(|config| config.extra.get("proxy_url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            ..FetchPolicy::default()
         }
     }
 
@@ -1743,7 +1768,7 @@ impl TelegramPlatform {
         if location.is_empty() {
             return SendResult::failed("media location is empty", SendErrorKind::BadFormat);
         }
-        let (method, field) = match attachment.kind {
+        let (mut method, mut field) = match attachment.kind {
             MessageType::Photo => ("sendPhoto", "photo"),
             MessageType::Video => ("sendVideo", "video"),
             MessageType::Audio => ("sendAudio", "audio"),
@@ -1751,7 +1776,7 @@ impl TelegramPlatform {
             MessageType::Sticker => ("sendSticker", "sticker"),
             _ => ("sendDocument", "document"),
         };
-        let (bytes, file_name, mime) = if location.starts_with("http://")
+        let (mut bytes, mut file_name, mut mime) = if location.starts_with("http://")
             || location.starts_with("https://")
         {
             match media::fetch_media(&self.client, location, None, &self.download_policy()).await {
@@ -1796,6 +1821,26 @@ impl TelegramPlatform {
                 .unwrap_or_else(|| "attachment".to_owned());
             (bytes, name, attachment.mime_type.clone())
         };
+        if attachment.kind == MessageType::Voice && media::ogg_opus_duration(&bytes).is_none() {
+            let extension = Path::new(&file_name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("bin");
+            let tools = self.transcode_tools();
+            if let Some(converted) = media::transcode_audio_bytes_to_ogg_opus_with_tools(
+                &tools,
+                &bytes,
+                extension,
+                "32k",
+                Duration::from_secs(60),
+            ) {
+                bytes = converted;
+                file_name = "voice.ogg".to_owned();
+                mime = Some("audio/ogg".to_owned());
+                method = "sendVoice";
+                field = "voice";
+            }
+        }
         let mut form = reqwest::multipart::Form::new().text("chat_id", chat_id.to_owned());
         if let Some(caption) = caption.filter(|caption| !caption.trim().is_empty()) {
             form = form.text("caption", truncate_utf16(caption.to_owned(), 1024));

@@ -2316,3 +2316,100 @@ async fn webhook_subscription_api_redacts_secrets_enforces_pins_and_toggles() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn webhook_enable_uses_injected_restart_launcher_seam() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FakeRestart {
+        called: Arc<Mutex<Vec<Option<String>>>>,
+        fail: Arc<AtomicBool>,
+    }
+    impl super::webhooks::GatewayRestartLauncher for FakeRestart {
+        fn restart(&self, profile: Option<&str>) -> super::webhooks::GatewayRestartOutcome {
+            self.called.lock().unwrap().push(profile.map(str::to_owned));
+            if self.fail.load(Ordering::Relaxed) {
+                super::webhooks::GatewayRestartOutcome {
+                    started: false,
+                    pid: None,
+                    action: "gateway-restart".to_owned(),
+                    error: Some("restart blocked".to_owned()),
+                    busy: true,
+                }
+            } else {
+                super::webhooks::GatewayRestartOutcome {
+                    started: true,
+                    pid: Some(4242),
+                    action: "gateway-restart".to_owned(),
+                    error: None,
+                    busy: false,
+                }
+            }
+        }
+    }
+
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "platforms:\n  webhook:\n    enabled: false\n",
+    )
+    .unwrap();
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let fail = Arc::new(AtomicBool::new(false));
+    let dashboard1 = dashboard(None);
+    dashboard1.set_gateway_restart_launcher(Arc::new(FakeRestart {
+        called: Arc::clone(&called),
+        fail: Arc::clone(&fail),
+    }));
+    let state = test_state(&root, dashboard1, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+    let auth = format!("Bearer {TOKEN}");
+    let response = client
+        .post(format!("{base}/api/webhooks/enable?profile=tester"))
+        .header(header::AUTHORIZATION, &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["needs_restart"], false);
+    assert_eq!(body["restart_started"], true);
+    assert_eq!(body["restart_pid"], 4242);
+    assert_eq!(
+        called.lock().unwrap().as_slice(),
+        &[Some("tester".to_owned())]
+    );
+    assert!(
+        crate::webhook::subscriptions::is_enabled(&root),
+        "config save stays authoritative"
+    );
+
+    // A launcher refusal reports needs_restart/error without failing the enable request.
+    let (_dir2, root2) = test_root();
+    std::fs::write(
+        root2.join("config.yaml"),
+        "platforms:\n  webhook:\n    enabled: false\n",
+    )
+    .unwrap();
+    fail.store(true, Ordering::Relaxed);
+    let dashboard2 = dashboard(None);
+    dashboard2.set_gateway_restart_launcher(Arc::new(FakeRestart {
+        called: Arc::clone(&called),
+        fail,
+    }));
+    let state2 = test_state(&root2, dashboard2, Arc::new(ScriptedRunner));
+    let (base2, _server2) = spawn_gateway(state2).await;
+    let response = client
+        .post(format!("{base2}/api/webhooks/enable"))
+        .header(header::AUTHORIZATION, &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["needs_restart"], true);
+    assert_eq!(body["restart_started"], false);
+    assert_eq!(body["restart_error"], "restart blocked");
+    assert_eq!(body["restart_busy"], true);
+}

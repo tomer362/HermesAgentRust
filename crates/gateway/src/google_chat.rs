@@ -2179,6 +2179,8 @@ impl Inner {
                 max_bytes: self.config.max_attachment_bytes,
                 require_slack_cdn: false,
                 max_redirects: 3,
+                proxy_platform_env: Some("GOOGLE_CHAT_PROXY"),
+                ..FetchPolicy::default()
             };
             match media::fetch_media_with_headers(&self.client, download_uri, &headers, &policy)
                 .await

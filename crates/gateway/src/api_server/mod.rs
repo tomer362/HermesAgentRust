@@ -1995,16 +1995,30 @@ async fn prepare_gateway_turn_with_surfaces(
         .sessions
         .as_ref()
         .and_then(|sessions| sessions.lease(profile_root, &session_id, memory_manager.clone()));
+    let mut hook_layers: Vec<Arc<dyn hermes_runtime::TurnHooks>> = Vec::new();
     if let Some(manager) = &memory_manager {
-        tools = tools
-            .with_memory_manager(Arc::clone(manager))
-            .with_turn_hooks(Arc::new(
-                hermes_tools::memory_turn::MemoryTurnHooks::with_profile(
-                    Arc::clone(manager),
-                    profile_root.to_path_buf(),
-                    "api_server",
-                ),
+        tools = tools.with_memory_manager(Arc::clone(manager));
+        hook_layers.push(Arc::new(
+            hermes_tools::memory_turn::MemoryTurnHooks::with_profile(
+                Arc::clone(manager),
+                profile_root.to_path_buf(),
+                "api_server",
+            ),
+        ));
+    }
+    if let Some(outbound) = crate::webhook::OutboundWebhookHooks::for_profile(profile_root, None) {
+        hook_layers.push(Arc::new(outbound));
+    }
+    match hook_layers.len() {
+        0 => {}
+        1 => {
+            tools = tools.with_turn_hooks(Arc::clone(&hook_layers[0]));
+        }
+        _ => {
+            tools = tools.with_turn_hooks(Arc::new(
+                hermes_tools::memory_turn::CompositeTurnHooks::new(hook_layers),
             ));
+        }
     }
     let identity =
         hermes_tools::PromptIdentity::new(Some(model_name.clone()), provider_name, platform);

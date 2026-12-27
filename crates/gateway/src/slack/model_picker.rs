@@ -347,16 +347,7 @@ impl SlackPlatform {
             eprintln!("[slack] Unauthorized model picker click by {user_id}");
             return None;
         }
-        let marker = if self
-            .model_picker_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(msg_ts)
-        {
-            msg_ts.to_owned()
-        } else {
-            self.marker(&team_id, msg_ts)
-        };
+        let marker = self.marker(&team_id, msg_ts);
         let Some(mut state) = self
             .model_picker_state
             .lock()

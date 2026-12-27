@@ -354,9 +354,13 @@ struct Harness {
 
 impl Harness {
     fn new(client: RpcClient, incoming: UnboundedReceiver<ClientIncoming>) -> Self {
+        Self::with_app(App::new(), client, incoming)
+    }
+
+    fn with_app(app: App, client: RpcClient, incoming: UnboundedReceiver<ClientIncoming>) -> Self {
         let (action_tx, action_rx) = mpsc::unbounded_channel();
         Self {
-            app: App::new(),
+            app,
             client,
             incoming,
             action_tx,
@@ -1388,5 +1392,346 @@ async fn app_driver_picker_search_rename_export_archive_and_delete_against_rpc()
                 .is_some_and(|picker| picker.rows.iter().all(|row| row.id != first_sid))
         })
         .await;
+    harness.client.close();
+}
+
+#[tokio::test]
+async fn app_driver_catalog_path_completion_recent_and_goal_loop_indicators() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    std::fs::write(workspace.join("src/file.txt"), "contents").unwrap();
+    let skill_dir = root.join("skills/demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[{"reply": {"type": "text", "chunks": ["Hello slash"]}}]"#,
+    );
+    let server = RpcServer::with_fixture(root, fixture);
+    let (client, incoming) = stdio_client(server);
+    let app = App::with_options(hermes_tui::AppOptions {
+        initial_cwd: Some(workspace.to_string_lossy().into_owned()),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let mut harness = Harness::with_app(app, client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.session_id.is_some() && app.slash_catalog.is_some()
+        })
+        .await;
+
+    assert!(
+        harness
+            .app
+            .slash_catalog
+            .as_ref()
+            .is_some_and(|catalog| !catalog.is_empty())
+    );
+    harness.app.set_input("/");
+    assert!(
+        harness
+            .app
+            .palette_matches()
+            .iter()
+            .any(|entry| entry.name == "demo-skill")
+    );
+    harness.app.set_input("");
+    type_text(&mut harness.app, "/demo");
+    assert!(
+        harness
+            .app
+            .palette_matches()
+            .iter()
+            .any(|entry| entry.name == "demo-skill")
+    );
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.palette_matches()
+                .iter()
+                .any(|entry| entry.name == "demo-skill")
+        })
+        .await;
+    harness
+        .app
+        .handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(harness.app.input, "/demo-skill");
+
+    harness.app.set_input("");
+    type_text(&mut harness.app, "open src/f");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.completions
+                .iter()
+                .any(|item| item.text == "src/file.txt")
+        })
+        .await;
+    harness
+        .app
+        .handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(harness.app.input, "open src/file.txt");
+
+    harness.app.set_input("");
+    type_text(&mut harness.app, "hello");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text == "Hello slash")
+        })
+        .await;
+    type_text(&mut harness.app, "/title First Recent");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.session_title() == Some("First Recent")
+        })
+        .await;
+    type_text(&mut harness.app, "/recent");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript
+                .iter()
+                .any(|entry| entry.text.contains("Resumed session"))
+        })
+        .await;
+
+    type_text(&mut harness.app, "/goal Build depth");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.control
+                .as_ref()
+                .and_then(|control| control.goal_line())
+                .is_some()
+        })
+        .await;
+    let rendered = render_app_to_string(&harness.app, 150, 24);
+    assert!(rendered.contains("⊙ goal"), "{rendered}");
+
+    type_text(&mut harness.app, "/loop 5m check CI --later");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.control
+                .as_ref()
+                .and_then(|control| control.loop_line())
+                .is_some()
+        })
+        .await;
+    let rendered = render_app_to_string(&harness.app, 150, 24);
+    assert!(rendered.contains("↻ loop"), "{rendered}");
+    harness.client.close();
+}
+
+#[tokio::test]
+async fn app_driver_syncs_display_tui_theme_and_configures_auto_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(
+        root.join("config.yaml"),
+        "display:\n  tui_theme: light\n  tui_auto_resume_recent: true\n",
+    )
+    .unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[{"reply": {"type": "text", "chunks": ["Recent stored"]}}]"#,
+    );
+    let server = RpcServer::with_fixture(root.clone(), fixture.clone());
+
+    // Seed one stored session through a raw client.
+    let (seed_client, mut seed_incoming) = stdio_client(server.clone());
+    let created = seed_client
+        .request("session.create", json!({"title": "Seeded"}))
+        .await
+        .unwrap();
+    let side = created["session_id"].as_str().unwrap().to_owned();
+    seed_client
+        .request("prompt.submit", json!({"session_id": side, "text": "seed"}))
+        .await
+        .unwrap();
+    loop {
+        match next_incoming(&mut seed_incoming).await {
+            ClientIncoming::Event(params) => {
+                if params["type"] == "message.complete" {
+                    assert_eq!(params["payload"]["text"], "Recent stored");
+                    break;
+                }
+            }
+            other => panic!("unexpected seed incoming: {other:?}"),
+        }
+    }
+    seed_client
+        .request("session.close", json!({"session_id": side}))
+        .await
+        .unwrap();
+    seed_client.close();
+
+    // Config-driven startup auto-resume plus display.tui_theme hydration.
+    let (client, incoming) = stdio_client(RpcServer::with_fixture(root, fixture));
+    let app = App::with_options(hermes_tui::AppOptions {
+        auto_resume_recent: None,
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let mut harness = Harness::with_app(app, client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.session_id.as_deref() == Some(side.as_str())
+                && app.theme.name == hermes_tui::ThemeName::Light
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text == "Recent stored")
+        })
+        .await;
+    assert_eq!(harness.app.session_title(), Some("Seeded"));
+
+    type_text(&mut harness.app, "/theme dark");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.notice.as_deref() == Some("Theme synced: dark")
+        })
+        .await;
+    let theme = harness
+        .client
+        .request("config.get", json!({"key": "theme"}))
+        .await
+        .unwrap();
+    assert_eq!(theme["value"], "dark");
+    assert_eq!(theme["configured"], true);
+    harness.client.close();
+}
+
+#[tokio::test]
+async fn app_driver_progressive_clarify_and_tell_then_deny_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "tool_calls", "calls": [
+                {"id": "call-c", "name": "clarify", "arguments": {"questions": [
+                    {"question": "Colour?", "choices": ["red", "blue"]},
+                    {"question": "Why?"}
+                ]}},
+                {"id": "call-w", "name": "write_file",
+                 "arguments": {"path": "never-written.txt", "content": "x"}}
+            ]}},
+            {"reply": {"type": "text", "chunks": ["All done"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let (client, incoming) = stdio_client(server);
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+    assert!(harness.app.clarify_lock_supported);
+    type_text(&mut harness.app, "start");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            matches!(
+                app.visible_prompt().map(|prompt| &prompt.kind),
+                Some(hermes_tui::app::PromptKind::Clarify(_))
+            )
+        })
+        .await;
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            matches!(
+                app.visible_prompt().map(|prompt| &prompt.kind),
+                Some(hermes_tui::app::PromptKind::Clarify(clarify))
+                    if !clarify.lock_in_flight
+                        && clarify.answers.get("q0").map(String::as_str) == Some("blue")
+                        && clarify.active == 1
+            )
+        })
+        .await;
+    type_text(&mut harness.app, "because");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            matches!(
+                app.visible_prompt().map(|prompt| &prompt.kind),
+                Some(hermes_tui::app::PromptKind::Approval(_))
+            )
+        })
+        .await;
+    assert!(harness.app.transcript.iter().any(
+        |entry| entry.text.contains("Colour? → blue") && entry.text.contains("Why? → because")
+    ));
+    let rendered = render_app_to_string(&harness.app, 90, 30);
+    assert!(rendered.contains("never-written.txt"), "{rendered}");
+    // Tell Hermes what to do instead, then the prompt is denied after steering.
+    harness
+        .app
+        .handle_key(key(KeyCode::Char('5'), KeyModifiers::NONE));
+    type_text(&mut harness.app, "skip the file");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app.prompts.is_empty()
+                && app.transcript.iter().any(|entry| entry.text == "All done")
+        })
+        .await;
+    assert!(
+        harness
+            .app
+            .transcript
+            .iter()
+            .any(|entry| entry.text.contains("Steer queued: skip the file")),
+        "{:?}",
+        harness.app.transcript
+    );
+    assert!(!harness.app.approval_history.is_empty());
     harness.client.close();
 }

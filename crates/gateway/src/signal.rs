@@ -881,6 +881,16 @@ pub struct SignalPlatform {
 }
 
 impl SignalPlatform {
+    fn configured_proxy(&self) -> Option<String> {
+        self.platform_config
+            .extra
+            .get("proxy_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
     pub fn new(config: SignalConfig) -> Result<Self> {
         if config.http_url.trim().is_empty() {
             bail!("Signal requires a signal-cli HTTP URL");
@@ -1639,6 +1649,8 @@ impl SignalPlatform {
             let policy = FetchPolicy {
                 allow_private: self.allow_private_urls,
                 max_bytes: self.config.max_attachment_bytes,
+                proxy_platform_env: Some("SIGNAL_PROXY"),
+                configured_proxy: self.configured_proxy(),
                 ..FetchPolicy::default()
             };
             let fetched = match media::fetch_media(&self.client, location, None, &policy).await {

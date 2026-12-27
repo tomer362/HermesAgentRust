@@ -16,7 +16,12 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   `--stdio-command "<prog> [args...]"`, `--stdio <prog> [args...]`, and
   `--profile-root <dir> [--fixture <file>]` (in-process `hermes-rpc` server over
   a stdio duplex). Initial `--session <id>` resumes a stored/live session;
-  `--title <title>` titles the auto-created session.
+  `--title <title>` titles the auto-created session. Startup auto-resume of
+  the most recent human-facing session is available through
+  `--auto-resume-recent` / `--no-auto-resume-recent` /
+  `HERMES_TUI_AUTO_RESUME_RECENT` and the gateway's
+  `display.tui_auto_resume_recent` config (`session.most_recent`); `/recent`
+  (`/continue`) does it on demand.
 - **Transport/RPC client**: newline-delimited stdio and WebSocket frames with
   the 16 MiB frame bound, request/response id correlation, bounded request
   timeout (120 s), background event delivery while requests are pending,
@@ -51,8 +56,12 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   `/colors`; `HERMES_TUI_LIGHT` / `HERMES_TUI_THEME` / `COLORFGBG` detection
   for auto). The selected theme is persisted in profile/state
   `tui-state.json` (via `--state-dir`, `--profile-root`, `HERMES_HOME`, …) and
-  restored on startup, with explicit env pins taking precedence. Palette colors
-  drive transcript, tool, prompt, footer, picker and code highlighting styles.
+  restored on startup, with explicit env pins taking precedence. On connect
+  the client reads `display.tui_theme` through `config.get {key:"theme"}` and
+  applies a configured pin unless an explicit env pin owns the theme; `/theme`
+  also writes `config.set {key:"theme"}` when the gateway supports it.
+  Palette colors drive transcript, tool, prompt, footer, picker and code
+  highlighting styles.
 - **Queue / steer editing**: `/queue [list|add <text>|edit <N> <text>|remove
   <N>|move <from> <to>|clear|steer <N>]` inspects and edits the local queue;
   `/steer <message>` (and `/queue steer <N>`) sends `session.steer` while a
@@ -91,24 +100,37 @@ recovers a live session after a disconnect with a bounded reconnect budget.
 - **Slash palette**: local `/` completion (`Tab`, `Shift+Tab`, `↑/↓`, `Enter`
   applies a non-exact prefix; footer hints) for `/help`, `/keys` (`/hotkeys`),
   `/search` (`/find`), `/new` (`/clear`, `/reset`), `/resume` (`/sessions`),
-  `/status`, `/stop` (`/interrupt`), `/queue` (`/q`), `/steer` (`/s`),
-  `/models`, `/theme` (`/colors`), `/copy`, `/export` (`/save`), `/quit`
-  (`/exit`). Matching ranks exact name/alias, name/alias prefix, name/alias
-  substring, description substring and fuzzy subsequence matches, shows
-  aliases in palette rows and help. Unknown slash commands fall through to
-  `slash.exec`; `!cmd` falls through to `shell.exec`; both surface the
+  `/recent` (`/continue`), `/status`, `/stop` (`/interrupt`), `/queue` (`/q`),
+  `/steer` (`/s`), `/models`, `/theme` (`/colors`), `/copy`, `/export`
+  (`/save`), `/quit` (`/exit`). Matching ranks exact name/alias, name/alias
+  prefix, name/alias substring, description substring and fuzzy subsequence
+  matches, shows aliases in palette rows and help. `commands.catalog` merges
+  non-shadowed backend commands and skills (with canon aliases, retired names
+  hidden, `slash_exec: false` hidden); `complete.slash` supplies command,
+  argument and inline `/skill` completions; `complete.path` supplies trailing
+  path / `@file:` / `@folder:` / `@` directive completions with upstream
+  replacement semantics. Unknown slash commands fall through to `slash.exec`
+  (with a `command.dispatch` retry for upstream's not-mine refusal);
+  `!cmd` falls through to `shell.exec`; unsupported methods surface the
   gateway's `-32601` gap as an error line.
 - **Prompts (server→client requests)**: `approval` (choices from explicit
   `choices` / `allow_permanent` / `allow_session` / `smart_denied`, `↑/↓`,
-  `1-N`, `o/s/a/d` quick keys, `Enter`, `Esc`/`Ctrl+C` deny), `clarify` (batch
-  questions, numbered choices, free-text "Other", multi-select via Space with
-  JSON-array answer string, prefilled reconnect `answers`, `Tab`/`Shift+Tab`
-  question switching, `Esc` cancel-all), `sudo`, `secret`,
-  `vault.unlock_prompt`, `vault.code` (masked where appropriate, `Enter`
-  submits `{value}`, `Esc`/`Ctrl+C` sends empty value). `request.cancel` removes
-  the card. Unsupported request methods are declined immediately with
-  `-32601` using upstream's unknown-method text. `client.capabilities` is sent
-  on every connection with `server_requests: true` and client identity.
+  `1-N`, `o/s/a/d`/`t` quick keys, `Enter`, `Esc`/`Ctrl+C` deny), 10-line
+  command paging with `v`, "No, and tell Hermes…" steer-then-deny flow (steer
+  failure/rejection keeps the instruction queued, then denies), smart-deny
+  explanatory copy, and a bounded per-session decision history via
+  `/approvals history`; `clarify` (batch questions, numbered choices,
+  free-text "Other", multi-select via Space with JSON-array answer string,
+  prefilled reconnect `answers`, `Tab`/`Shift+Tab` question switching, `Esc`
+  cancel-all) sends progressive `clarify.lock` calls when
+  `canonical_clarify_batch` is advertised (single final response fallback),
+  renders settled/abandoned transcript lines and handles expired/timeout
+  outcomes; `sudo`, `secret`, `vault.unlock_prompt`, `vault.code` (masked
+  where appropriate, `Enter` submits `{value}`, `Esc`/`Ctrl+C` sends empty
+  value). `request.cancel` removes the card. Unsupported request methods are
+  declined immediately with `-32601` using upstream's unknown-method text.
+  `client.capabilities` is sent on every connection with `server_requests:
+  true` and client identity.
 - **Reconnect/resume recovery**: on disconnect the client preserves the live
   transcript, streaming text/tools, `last_seq` and session target, schedules
   reconnects with a 3-attempts-per-60s sliding budget (delays 100/250/500 ms),
@@ -120,11 +142,14 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   the recovery budget is exhausted. `open_requests` from
   `session.resume`/`session.events.since` are re-delivered to the prompt
   handler, deduplicated by request id.
-- **Status/footer**: connection state (connecting/connected/reconnecting n/3/
-  disconnected), session title or short id, model/provider, running/ready,
-  queued count, token total, notice/hints, modal prompt/picker/panel controls.
-  The session picker shows pinned/archived markers from richer `session.list`
-  rows.
+- **Status/footer**: connection state (connecting/connected/reconnecting
+  n/3/disconnected), session title or short id, model/provider, running/ready,
+  queued count, token total, notice/hints, modal prompt/picker/panel controls,
+  goal/loop indicators hydrated from `session.control.read` and
+  `session.control.update` (active/paused/parked goal turns/subgoals/gates,
+  loop cadence/runs), and `active/total agents` from `subagent.list`.
+  `status.update` events render as transcript/notice lines. The session picker
+  shows pinned/archived markers from richer `session.list` rows.
 
 ## Unported upstream UI features
 
@@ -133,40 +158,44 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   handling, hyperlinks, focus graph, resize coalescing, and terminal-keyboard
   setup.
 - Full theming/skin pipeline (gateway `gateway.ready` skin colors/branding,
-  `config.yaml` `display.tui_theme` sync, OSC 10/11 probes, truecolor forcing),
-  i18n catalogs and locale selection. Local `/theme` persists to
-  `tui-state.json` rather than `config.yaml`.
+  OSC 10/11 probes, truecolor forcing), i18n catalogs and locale selection.
+  `display.tui_theme` config sync and local `tui-state.json` persistence are
+  both wired; gateway skin colors/branding remain unported.
 - Advanced markdown/terminal media beyond the bounded subset: ANSI color
   passthrough, emoji presentation normalization, inline images/kitty/sixel/
   terminal graphics, file/image attachments, clipboard images, startup images;
   transcript search covers rendered entries only and panels are not scrollable.
-- Full slash catalog / `commands.catalog` / `complete.slash` / `complete.path`,
-  skills and plugins hubs, reasoning/fast controls, config sync, `/billing` /
-  credits / subscription / free-tier overlays, connectors and vault management
-  overlays, onboarding/setup wizard, `/compress`, `/branch`, `/undo`/`/rewind`/
-  backtrack, `/title`, `/worktree`, `/personality`, voice/wake/pet/battery/
-  usage overlays, debug overlays. The local `/models` picker covers only the
-  flat `model.options` -> `config.set model` path.
-- Subagent roster/dock (`subagent.list`/`tail`/`steer`/`interrupt`), todo
-  panel, activity charms/verbs/faces/spinners, goal bar, loop bar, prompt cache
-  timers, context gauge, rich status rule (battery, git branch, MCP count,
-  active subagent count, version/update badge), statusbar modes.
+- Full slash ecosystem: quick/plugin/bundle commands and skill execution
+  beyond palette listing, skills/plugins hubs, reasoning/fast controls,
+  `/billing` / credits / subscription / free-tier overlays, connectors and
+  vault management overlays, onboarding/setup wizard, `/compress`, `/branch`,
+  `/undo`/`/rewind`/backtrack, `/title`, `/worktree`, `/personality`,
+  voice/wake/pet/battery/usage overlays, debug overlays. Dynamic
+  `commands.catalog` + `complete.slash` + `complete.path` palette entries and
+  argument/path/inline-skill completion are wired; `/help` remains the static
+  local table. The local `/models` picker covers only the flat
+  `model.options` -> `config.set model` path.
+- Subagent roster/dock (`subagent.list`/`tail`/`steer`/`interrupt` actions),
+  todo panel (wire fields absent), activity charms/verbs/faces/spinners, goal
+  bar, loop bar (footer indicators only), prompt cache timers, context gauge,
+  rich status rule (battery, git branch, MCP count, version/update badge),
+  statusbar modes.
 - Interactive queue editor keys/panel (editing is via `/queue` slash commands,
   though local queues now persist/restore), input-history editor (`Ctrl+G`
   `$EDITOR`), paste expansion, inline `{!cmd}` shell interpolation, `!cmd`
   execution (client sends `shell.exec`, unported in `hermes-rpc`),
   destructive-command confirmations for slash commands, active-session
   switcher/background session cards, usage tick notifications, protocol-error
-  gateway diagnostics beyond the notice, session polling/recent-session
-  auto-resume (`session.most_recent` unported), hidden-store toggle and
-  compression-lineage grouping in the picker.
-- Approval extras: command paging (`v`), paged long commands, "No, and tell
-  Hermes…" steer-then-deny flow, smart-deny explanatory copy, approval
-  decision history. Esc/deny is supported.
-- Clarify extras: progressive per-question `clarify.lock` RPC (unported
-  server-side; the client sends one final `{answers, outcome}` response),
-  `timed_out` client outcome handling, abandoned-form transcript formatting,
-  clarify-specific tool-complete/result presentation beyond generic tool rows.
+  gateway diagnostics beyond the notice, session polling beyond startup
+  `/recent`/auto-resume, hidden-store toggle and compression-lineage grouping
+  in the picker.
+- Approval extras still absent: server-side approval queue coalescing, `/approve
+  all` queue handling, durable decision history (client history is local per
+  session), and non-command approval kinds beyond the gateway payload.
+- Clarify extras still absent: clarify-specific tool-complete/result
+  presentation beyond settled/abandoned system lines, canonical shared-control
+  one-card-per-question flow, and non-sequential parallel locks (the client
+  allows one in-flight lock at a time).
 - Prompt extras: `vault.save_login` (requires structured JSON answer) is
   declined `-32601`; desktop/window/preview/terminal/tour/theme/connection/
   setup server requests are declined `-32601`; secret/sudo batch variants and
@@ -217,21 +246,27 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   best-effort (rejected/ended turns requeue locally); upstream's full pending
   input destination migration and busy-admission redirect semantics are not
   ported.
-- **Slash commands** are a static local subset. The palette ranks command
-  names/aliases by exact/prefix/substring/fuzzy match and descriptions by
-  substring; `/re` can still match both `resume` and alias `reset`. There are
-  no dynamic `commands.catalog` entries or argument completions. `/status`
-  shows only the bounded `session.status` output from `hermes-rpc`, not
-  upstream's full rendered status/billing/context dashboard.
-- **Theme persistence** is local `tui-state.json` (`--state-dir` /
-  `--profile-root` / `HERMES_HOME` / `~/.hermes`), not `config.yaml`; explicit
-  `HERMES_TUI_THEME` / `HERMES_TUI_LIGHT` env pins outrank the persisted pin.
+- **Slash commands** remain a local subset plus dynamic catalog/complete
+  entries. The palette ranks command names/aliases by exact/prefix/substring/
+  fuzzy match and descriptions by substring; `/re` can still match both
+  `resume` and alias `reset`. Argument/path completions are live via
+  `complete.slash`/`complete.path`; skill command bodies and plugin/quick
+  commands are not executable by `hermes-rpc` yet. `/status` shows only the
+  bounded `session.status` output from `hermes-rpc`, not upstream's full
+  rendered status/billing/context dashboard.
+- **Theme persistence** uses local `tui-state.json` (`--state-dir` /
+  `--profile-root` / `HERMES_HOME` / `~/.hermes`) and syncs with `config.yaml`
+  `display.tui_theme` when the gateway exposes `config.get/set theme`;
+  explicit `HERMES_TUI_THEME` / `HERMES_TUI_LIGHT` env pins outrank both the
+  persisted pin and config sync.
 - **Input rendering** clips long single-line drafts horizontally (no horizontal
   scroll), shows at most five composer rows, and has no selection/copy. Cursor
   position is placed for the visible composer line.
-- **Prompt rendering** is text-first and viewport-bounded (prompt panel max 14
-  rows; approval commands are not paged). Long clarify question/answer text is
-  clipped/wrapped within the panel.
+- **Prompt rendering** is text-first and viewport-bounded (prompt panel max 22
+  rows; approval commands page 10 wrapped lines at a time with `v`). Long
+  clarify question/answer text is clipped/wrapped within the panel.
+- **Status indicators** are compact footer spans (goal/loop/subagent);
+  goal/loop countdown timers and subagent polling/roster overlays are absent.
 
 ## Protocol gaps inherited from / interacting with `hermes-rpc`
 
@@ -241,12 +276,15 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   timeout/interrupt/close/disconnect. It advertises only that subset in
   `client.capabilities`; desktop window/preview/tour/theme requests remain
   unsupported and are declined `-32601`.
-- Unported methods used by fallthrough paths (`slash.exec`, `shell.exec`,
-  `complete.slash`, `complete.path`, `commands.catalog`, `session.most_recent`,
-  voice/connector/billing/etc.) answer `-32601`; the client shows those errors
-  rather than hiding them. `hermes-rpc` now supports a bounded `config.get`/
-  `config.set` (model/reasoning/busy) and `session.branch`/fork/mutate subset,
-  though this TUI's slash palette still routes them through `slash.exec`.
+- Fallthrough/remaining unported methods (`shell.exec`, voice/connector/
+  billing/etc.) answer `-32601`; the client shows those errors rather than
+  hiding them. `hermes-rpc` supports `commands.catalog`, `complete.slash`,
+  bounded `complete.path`, `slash.exec`/`command.dispatch`, `session.most_recent`,
+  `clarify.lock`, and a bounded `config.get`/`config.set`
+  (model/reasoning/busy/theme/auto_resume_recent) plus `session.branch`/fork/
+  mutate. The TUI uses the catalog/completion/config/control endpoints
+  directly; local `/theme`, `/approvals`, `/goal`, `/loop`, `/cron` etc. still
+  route through `slash.exec`.
 - `session.resume` snapshots do not carry `inflight`, `queued`,
   `pending_approval`, `open_requests`, `todo_state` or auto-continue state;
   `session.create` rejects seed messages and branching; busy `prompt.submit`
@@ -261,8 +299,12 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   and `session.history` now resolve stored (non-live) sessions as well as live
   ones, while canonical lineage/cursor/pin fields remain absent.
 - `request.cancel` and replay `open_requests` are now produced by `hermes-rpc`
-  and parsed by the client; the client still sends one final clarify response
-  rather than progressive `clarify.lock` calls.
+  and parsed by the client; the client sends progressive `clarify.lock` calls
+  when the gateway advertises `canonical_clarify_batch` and falls back to one
+  final response otherwise. `complete.path` is a bounded local filesystem
+  listing (no git/fuzzy workspace walk, plugin `@` providers, or remote
+  backend listings); `commands.catalog` now includes skill pairs but skill
+  bodies still are not executable by `hermes-rpc`.
 
 ## Verification
 
@@ -270,10 +312,17 @@ CI needs no real terminal: `crates/tui/tests/app_tests.rs` drives the pure
 `App` state machine and renders through Ratatui `TestBackend` (markdown
 tables/math/images/diff, theme/queue persistence and recovery, picker
 search/bulk/rename/archive/delete/export, transcript search/help panels and
-shortcuts, clipboard/export effects, palette ranking and the model picker);
+shortcuts, clipboard/export effects, palette ranking and the model picker,
+dynamic catalog/completion palette + dispatch fallback, approval
+paging/tell/history/smart-deny, progressive clarify lock/timeout transcripts,
+recent auto-resume, theme config sync, and goal/loop/subagent indicators);
 `crates/tui/tests/loopback.rs` exercises the real client loop and app driver
 against `hermes-rpc` servers over stdio duplex and WebSocket loopback,
-including streaming text/tool events, session list/new/resume, picker
-search/rename/export/archive/delete, server→client request responses, protocol
-noise, disconnect erroring and replay-based reconnect recovery. See
-`docs/parity/TUI_RICH_DEPTH_PARITY.md` for the rich-depth parity details.
+including streaming text/tool events, session list/new/resume, catalog/path
+completion, config-driven recent resume/theme sync, progressive clarify and
+tell-then-deny approval, picker search/rename/export/archive/delete,
+server→client request responses, protocol noise, disconnect erroring and
+replay-based reconnect recovery. `crates/rpc/tests/tui_completion_config.rs`
+covers bounded `complete.path`, theme/auto-resume config and
+`session.most_recent`. See `docs/parity/TUI_RICH_DEPTH_PARITY.md` for the
+rich-depth parity details.
