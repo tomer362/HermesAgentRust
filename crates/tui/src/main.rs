@@ -466,12 +466,11 @@ async fn main() -> anyhow::Result<()> {
     let theme_env_pinned = initial_theme.is_some();
     let env_auto_resume = std::env::var("HERMES_TUI_AUTO_RESUME_RECENT")
         .ok()
-        .map(|value| match value.trim().to_ascii_lowercase().as_str() {
+        .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
             "" => None,
             "1" | "true" | "on" | "yes" => Some(true),
             _ => Some(false),
-        })
-        .flatten();
+        });
     let auto_resume_recent = cli.auto_resume_recent.or(env_auto_resume);
     let mut app = App::with_options(AppOptions {
         initial_session,
