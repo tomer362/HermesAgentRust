@@ -50,6 +50,7 @@ mod clarify;
 mod cron_api;
 mod dashboard;
 mod idempotency;
+mod memory_sessions;
 mod messages;
 pub mod platform;
 mod responses;
@@ -314,6 +315,8 @@ struct GatewayState {
     processes: Arc<hermes_tools::terminal::background::Registry>,
     /// Per-session post-turn background reviewers.
     reviews: Arc<GatewayReviews>,
+    /// Per-session external memory-provider managers parked across turns.
+    memory_sessions: Arc<memory_sessions::ApiServerMemorySessions>,
     /// Dashboard authentication state, session cookies, WS tickets and bound-host guard.
     dashboard: Arc<dashboard::DashboardState>,
     /// Lightweight API-server metrics surfaced by `/health/detailed`.
@@ -348,6 +351,9 @@ impl GatewayState {
             &profile_root,
         ));
         processes.set_async_notifications(true);
+        let memory_sessions = Arc::new(memory_sessions::ApiServerMemorySessions::from_profile(
+            &profile_root,
+        ));
         let dashboard = Arc::new(
             dashboard::DashboardState::from_environment()
                 .context("initialize dashboard authentication")?,
@@ -375,6 +381,7 @@ impl GatewayState {
             response_locks: Arc::default(),
             processes,
             reviews: Arc::default(),
+            memory_sessions,
             dashboard,
             metrics: Arc::new(ApiMetrics::default()),
             ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(
@@ -383,6 +390,21 @@ impl GatewayState {
             acp: Arc::new(hermes_acp::AcpServer::with_profile_backend(profile_root)),
         })
     }
+
+    fn memory_turn_context(&self) -> MemoryTurnContext {
+        MemoryTurnContext {
+            sessions: Some(Arc::clone(&self.memory_sessions)),
+            registry: Some(self.dashboard.memory_registry()),
+        }
+    }
+}
+
+/// Per-turn memory-provider services: the shared session cache plus the active provider
+/// registry snapshot (native providers are not loaded by default).
+#[derive(Clone, Default)]
+struct MemoryTurnContext {
+    sessions: Option<Arc<memory_sessions::ApiServerMemorySessions>>,
+    registry: Option<hermes_tools::memory_provider::MemoryProviderRegistry>,
 }
 
 fn resolve_model_name(profile_name: Option<&str>, explicit: Option<&str>) -> String {
@@ -511,12 +533,14 @@ where
 {
     let runs = Arc::clone(&state.runs);
     let processes = Arc::clone(&state.processes);
+    let memory_sessions = Arc::clone(&state.memory_sessions);
     // Unfinished runs settle as `interrupted` (and persist so) before connections drain, and
     // background processes die with the gateway.
     let shutdown = async move {
         shutdown.await;
         runs.interrupt_all().await;
         processes.kill_all();
+        memory_sessions.close_all();
     };
     let app = middleware::from_fn_with_state(state.clone(), profile_prefix).layer(router(state));
     axum::serve(
@@ -859,6 +883,7 @@ async fn chat_completions(
             &state.profile_root,
             &state.processes,
             &state.reviews,
+            state.memory_turn_context(),
             session_id,
             Some(stream),
             &turn,
@@ -896,12 +921,20 @@ async fn chat_completions(
     let root = state.profile_root.clone();
     let processes = Arc::clone(&state.processes);
     let reviews = Arc::clone(&state.reviews);
+    let memory = state.memory_turn_context();
     let owned_turn = turn.clone();
     let compute = async move {
         let _slot = slot;
-        let (session_id, answer, usage, reasoning) =
-            run_gateway_turn_with_route(&root, &processes, &reviews, &owned_turn, session_id, None)
-                .await?;
+        let (session_id, answer, usage, reasoning) = run_gateway_turn_with_route(
+            &root,
+            &processes,
+            &reviews,
+            memory,
+            &owned_turn,
+            session_id,
+            None,
+        )
+        .await?;
         Ok(CompletedTurn {
             session_id,
             answer,
@@ -1237,6 +1270,8 @@ struct PreparedGatewayTurn {
     show_reasoning: bool,
     /// Completion notices drained at turn admission (prepended to the model input).
     pending_notices: Vec<String>,
+    /// Parks the session's provider manager back in the gateway cache when the turn drops.
+    _memory_lease: Option<memory_sessions::MemorySessionLease>,
 }
 
 impl PreparedGatewayTurn {
@@ -1599,6 +1634,7 @@ async fn prepare_gateway_turn(
     profile_root: &Path,
     processes: &hermes_tools::terminal::background::Registry,
     reviews: &GatewayReviews,
+    memory: MemoryTurnContext,
     requested_session: RequestedSession,
     stream: Option<StreamSetup>,
     turn: &ChatTurn,
@@ -1609,6 +1645,7 @@ async fn prepare_gateway_turn(
         profile_root,
         processes,
         reviews,
+        memory,
         requested_session,
         stream,
         turn,
@@ -1624,6 +1661,7 @@ async fn prepare_gateway_turn_with_surfaces(
     profile_root: &Path,
     processes: &hermes_tools::terminal::background::Registry,
     reviews: &GatewayReviews,
+    memory: MemoryTurnContext,
     requested_session: RequestedSession,
     stream: Option<StreamSetup>,
     turn: &ChatTurn,
@@ -1974,12 +2012,24 @@ async fn prepare_gateway_turn_with_surfaces(
         tools = tools.with_checkpoint_manager(manager);
     }
     tools.begin_turn();
-    let memory_manager = hermes_tools::memory_provider::MemoryProviderRegistry::new()
-        .load_profile_manager(profile_root, &session_id, platform)
-        .unwrap_or_else(|reason| {
-            warn_memory_provider_once(profile_root, &reason);
-            None
-        });
+    let registry = memory.registry.unwrap_or_default();
+    let cached = memory
+        .sessions
+        .as_ref()
+        .and_then(|sessions| sessions.checkout(profile_root, &session_id));
+    let memory_manager = match cached {
+        Some(manager) => Some(manager),
+        None => registry
+            .load_profile_manager(profile_root, &session_id, platform)
+            .unwrap_or_else(|reason| {
+                warn_memory_provider_once(profile_root, &reason);
+                None
+            }),
+    };
+    let memory_lease = memory
+        .sessions
+        .as_ref()
+        .and_then(|sessions| sessions.lease(profile_root, &session_id, memory_manager.clone()));
     let mut hook_layers: Vec<Arc<dyn hermes_runtime::TurnHooks>> = Vec::new();
     if let Some(manager) = &memory_manager {
         tools = tools.with_memory_manager(Arc::clone(manager));
@@ -2188,6 +2238,7 @@ async fn prepare_gateway_turn_with_surfaces(
         review,
         show_reasoning: config.display.show_for_platform(Some(platform)),
         pending_notices,
+        _memory_lease: memory_lease,
     })
 }
 
@@ -2207,6 +2258,7 @@ async fn run_gateway_turn_with_route(
     profile_root: &Path,
     processes: &hermes_tools::terminal::background::Registry,
     reviews: &GatewayReviews,
+    memory: MemoryTurnContext,
     turn: &ChatTurn,
     requested_session: RequestedSession,
     turn_route: Option<&TurnRoute>,
@@ -2216,6 +2268,7 @@ async fn run_gateway_turn_with_route(
             profile_root,
             processes,
             reviews,
+            memory,
             turn,
             requested_session,
             turn_route,
@@ -2230,6 +2283,7 @@ async fn run_gateway_turn_with_route_surfaces(
     profile_root: &Path,
     processes: &hermes_tools::terminal::background::Registry,
     reviews: &GatewayReviews,
+    memory: MemoryTurnContext,
     turn: &ChatTurn,
     requested_session: RequestedSession,
     turn_route: Option<&TurnRoute>,
@@ -2239,6 +2293,7 @@ async fn run_gateway_turn_with_route_surfaces(
         profile_root,
         processes,
         reviews,
+        memory,
         requested_session,
         None,
         turn,
@@ -2318,6 +2373,8 @@ pub struct AgentTurnRunner {
     profile_root: PathBuf,
     processes: Arc<hermes_tools::terminal::background::Registry>,
     reviews: Arc<GatewayReviews>,
+    memory_sessions: Arc<memory_sessions::ApiServerMemorySessions>,
+    memory_registry: hermes_tools::memory_provider::MemoryProviderRegistry,
     messenger: Option<Arc<dyn hermes_tools::messaging::PlatformMessenger>>,
     bot_mode: Arc<hermes_tools::messaging::BotModeRuntime>,
 }
@@ -2326,13 +2383,27 @@ impl AgentTurnRunner {
     pub fn new(profile_root: PathBuf) -> Self {
         let processes = hermes_tools::terminal::background::Registry::for_profile(&profile_root);
         processes.set_async_notifications(true);
+        let memory_sessions = Arc::new(memory_sessions::ApiServerMemorySessions::from_profile(
+            &profile_root,
+        ));
         Self {
             profile_root,
             processes: Arc::new(processes),
             reviews: Arc::default(),
+            memory_sessions,
+            memory_registry: Default::default(),
             messenger: None,
             bot_mode: Arc::new(hermes_tools::messaging::BotModeRuntime::system()),
         }
+    }
+
+    /// Inject a provider registry for messaging-platform turn tests/embedders.
+    pub fn with_memory_registry(
+        mut self,
+        registry: hermes_tools::memory_provider::MemoryProviderRegistry,
+    ) -> Self {
+        self.memory_registry = registry;
+        self
     }
 
     /// Attach the gateway platform bridge used by `message_agent` and `react_to_message`.
@@ -2425,6 +2496,10 @@ impl AgentTurnRunner {
             &self.profile_root,
             &self.processes,
             &self.reviews,
+            MemoryTurnContext {
+                sessions: Some(Arc::clone(&self.memory_sessions)),
+                registry: Some(self.memory_registry.clone()),
+            },
             RequestedSession::Named(request.session_id),
             None,
             &turn,

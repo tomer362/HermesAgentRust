@@ -280,7 +280,11 @@ impl Gemini {
         let contents = build_gemini_contents(&history, system.as_deref(), &self.model);
         let mut body = json!({
             "contents": contents,
-            "generationConfig": {"maxOutputTokens": GEMINI_DEFAULT_MAX_OUTPUT_TOKENS},
+            "generationConfig": {
+                "maxOutputTokens": self
+                    .output_tokens_cap
+                    .unwrap_or(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
+            },
         });
         if let Some(system) = system.filter(|text| !text.trim().is_empty()) {
             body["systemInstruction"] = json!({"parts": [{"text": system}]});

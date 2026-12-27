@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
+use hermes_config::auxiliary_task::PluginAuxiliaryTask;
 use hermes_contracts::{Message, SessionId, TokenUsage, TurnEvent};
 use hermes_providers::auxiliary_client::AuxiliaryTaskClient;
 use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, PromptChoice};
@@ -238,6 +239,7 @@ struct Inner {
     mcp_flows: hermes_tools::mcp::OAuthFlowRegistry,
     mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
     subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
+    plugin_tasks: Mutex<Vec<PluginAuxiliaryTask>>,
     groups_broadcast_counter: AtomicU64,
 }
 
@@ -295,6 +297,7 @@ impl RpcServer {
             mcp_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
             mcp_host,
             subagents,
+            plugin_tasks: Mutex::new(Vec::new()),
             groups_broadcast_counter: AtomicU64::new(1),
         });
         // One idle poller per server instance; a Weak keeps it from pinning the server after
@@ -354,6 +357,21 @@ impl RpcServer {
     ) -> Self {
         *lock(&self.inner.subagents) = Some(registry);
         self
+    }
+
+    /// Supply plugin auxiliary-task registrations for goal judge / draft route resolution.
+    pub fn with_plugin_tasks(self, tasks: impl IntoIterator<Item = PluginAuxiliaryTask>) -> Self {
+        *lock(&self.inner.plugin_tasks) = tasks.into_iter().collect();
+        self
+    }
+
+    fn auxiliary_task_client(&self, session_id: &str, task: &str) -> AuxiliaryTaskClient {
+        AuxiliaryTaskClient::new(
+            self.inner.profile_root.clone(),
+            Some(session_id.to_owned()),
+            task,
+        )
+        .with_plugin_tasks(lock(&self.inner.plugin_tasks).clone())
     }
 
     pub fn subagent_registry(
@@ -4047,11 +4065,7 @@ impl RpcServer {
             })
             .and_then(|state| state.get("goal").and_then(Value::as_str).map(str::to_owned));
         let (headline, contract) = if drafting {
-            let client = AuxiliaryTaskClient::new(
-                self.inner.profile_root.clone(),
-                Some(session_key.to_owned()),
-                "goal_judge",
-            );
+            let client = self.auxiliary_task_client(session_key, "goal_judge");
             let contract = match client
                 .complete(
                     Some(hermes_runtime::goal::DRAFT_CONTRACT_SYSTEM_PROMPT),
@@ -6290,11 +6304,7 @@ impl RpcServer {
 
     /// Post-turn goal judge/gates and `/loop` tick completion for an RPC turn.
     async fn post_turn_automation(&self, session_id: &str, response: &str) -> Option<String> {
-        let judge = AuxiliaryTaskClient::new(
-            self.inner.profile_root.clone(),
-            Some(session_id.to_owned()),
-            "goal_judge",
-        );
+        let judge = self.auxiliary_task_client(session_id, "goal_judge");
         let active_delegations = self
             .subagent_registry()
             .map(|registry| registry.active_count_for(session_id))

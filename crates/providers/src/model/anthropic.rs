@@ -512,7 +512,10 @@ impl Messages {
         let mut body = self.summary_body(wire)?;
         let model = self.summary_model_name(route);
         body["model"] = json!(self.request_model(model));
-        body["max_tokens"] = json!(output_limit(model));
+        body["max_tokens"] = json!(
+            self.output_tokens_cap
+                .unwrap_or_else(|| output_limit(model))
+        );
         super::record_request_trace(
             &self.request_trace,
             "anthropic_messages",
