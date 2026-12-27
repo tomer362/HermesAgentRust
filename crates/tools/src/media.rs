@@ -7,7 +7,10 @@
 //! environment variables so tests exercise the tools against local fake servers.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
+
+use regex::Regex;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -177,6 +180,42 @@ pub fn unsupported_video_format(path: &str) -> String {
 }
 
 /// Sniff common raster image magic bytes. Returns `None` for non-images or corrupt headers.
+/// ISO-BMFF still-image brands (`ftyp` at 4..8, major brand 8..12, compatible brands every 4
+/// bytes from 16). The brand scan is bounded by the declared ftyp box size; AV1 brands win over
+/// generic HEIF (`mif1`) so AVIF files with a generic major brand still classify correctly.
+pub fn sniff_ftyp_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if size < 16 || bytes.len() < size {
+        return None;
+    }
+    let limit = size.min(bytes.len());
+    let mut brands: Vec<&[u8]> = Vec::with_capacity(1 + limit.saturating_sub(16) / 4);
+    brands.push(&bytes[8..12]);
+    let mut offset = 16;
+    while offset + 4 <= limit {
+        brands.push(&bytes[offset..offset + 4]);
+        offset += 4;
+    }
+    if brands
+        .iter()
+        .any(|brand| matches!(*brand, b"avif" | b"avis" | b"av01"))
+    {
+        return Some("image/avif");
+    }
+    if brands.iter().any(|brand| {
+        matches!(
+            *brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heim" | b"heis"
+        )
+    }) {
+        return Some("image/heic");
+    }
+    None
+}
+
 pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("image/png");
@@ -193,6 +232,9 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"BM") {
         return Some("image/bmp");
     }
+    if let Some(mime) = sniff_ftyp_image_mime(bytes) {
+        return Some(mime);
+    }
     if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
         return Some("image/tiff");
     }
@@ -207,6 +249,156 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
         return Some("image/svg+xml");
     }
     None
+}
+
+const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TIFF_ENTRIES: usize = 4096;
+
+/// Validate an SVG payload as a safe, bounded vector image before embedding or transcoding.
+pub fn validate_svg(data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Err("SVG image is empty".to_owned());
+    }
+    if data.len() > MAX_SVG_BYTES {
+        return Err(format!(
+            "SVG image exceeds the {MAX_SVG_BYTES} byte validation limit"
+        ));
+    }
+    if data.contains(&0) {
+        return Err("SVG image contains NUL bytes".to_owned());
+    }
+    let text = std::str::from_utf8(data).map_err(|_| "SVG image is not valid UTF-8".to_owned())?;
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let lowered = text.to_ascii_lowercase();
+    let has_root =
+        lowered.starts_with("<svg") || (lowered.starts_with("<?xml") && lowered.contains("<svg"));
+    if !has_root {
+        return Err("SVG image has no <svg> root element".to_owned());
+    }
+    if !lowered.contains("</svg>") && !lowered.ends_with("/>") {
+        return Err("SVG image is not closed".to_owned());
+    }
+    static UNSAFE: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+        vec![
+            (
+                Regex::new(r"(?i)<!doctype|<!entity").expect("doctype regex"),
+                "DOCTYPE/ENTITY declarations are not allowed in SVG",
+            ),
+            (
+                Regex::new(r"(?i)<script\b|</script").expect("script regex"),
+                "script elements are not allowed in SVG",
+            ),
+            (
+                Regex::new(r"(?i)<foreignobject\b").expect("foreignObject regex"),
+                "foreignObject elements are not allowed in SVG",
+            ),
+            (
+                Regex::new(r"(?i)\bon[a-z]+\s*=").expect("event handler regex"),
+                "event handler attributes are not allowed in SVG",
+            ),
+            (
+                Regex::new(r"(?i)javascript\s*:|vbscript\s*:|data\s*:\s*text/html")
+                    .expect("script uri regex"),
+                "script URLs are not allowed in SVG",
+            ),
+            (
+                Regex::new(r#"(?i)(?:xlink:)?href\s*=\s*["']\s*(?:https?:|file:|//)"#)
+                    .expect("external href regex"),
+                "external references are not allowed in SVG",
+            ),
+            (
+                Regex::new(
+                    r#"(?i)@import\b|expression\s*\(|url\s*\(\s*['\"]?\s*(?:https?:|file:|//)"#,
+                )
+                .expect("external css regex"),
+                "external stylesheet references are not allowed in SVG",
+            ),
+        ]
+    });
+    for (pattern, message) in UNSAFE.iter() {
+        if pattern.is_match(text) {
+            return Err((*message).to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Validate the baseline TIFF IFD layout so malformed/truncated files fail before decoding.
+pub fn validate_tiff(data: &[u8]) -> Result<(), String> {
+    if data.len() < 8 {
+        return Err("TIFF image is too short".to_owned());
+    }
+    let little = match &data[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return Err("TIFF image has an invalid byte-order marker".to_owned()),
+    };
+    let u16_at = |offset: usize| -> Option<u16> {
+        let bytes: [u8; 2] = data.get(offset..offset + 2)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let u32_at = |offset: usize| -> Option<u32> {
+        let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    if u16_at(2) != Some(42) {
+        return Err("TIFF image has an invalid magic number".to_owned());
+    }
+    let offset = u32_at(4).ok_or_else(|| "TIFF image is truncated".to_owned())? as usize;
+    if offset < 8 || offset + 2 > data.len() {
+        return Err("TIFF first IFD offset is out of bounds".to_owned());
+    }
+    let count = u16_at(offset).unwrap_or(0) as usize;
+    if count == 0 || count > MAX_TIFF_ENTRIES {
+        return Err("TIFF IFD entry count is invalid".to_owned());
+    }
+    let end = offset
+        .checked_add(2)
+        .and_then(|value| value.checked_add(count.checked_mul(12)?))
+        .and_then(|value| value.checked_add(4))
+        .ok_or_else(|| "TIFF IFD layout overflows".to_owned())?;
+    if end > data.len() {
+        return Err("TIFF IFD entries are truncated".to_owned());
+    }
+    let mut tags = std::collections::HashSet::new();
+    for index in 0..count {
+        let entry = offset + 2 + index * 12;
+        if let Some(tag) = u16_at(entry) {
+            tags.insert(tag);
+        }
+    }
+    if !tags.contains(&256) || !tags.contains(&257) {
+        return Err("TIFF IFD does not describe image dimensions".to_owned());
+    }
+    Ok(())
+}
+
+/// Structural validation for sniffed image MIME formats that need extra codecs (HEIC/AVIF/TIFF/
+/// SVG). Cheap formats pass through unchanged.
+pub fn validate_image_data(data: &[u8], mime: &str) -> Result<(), String> {
+    match mime {
+        "image/svg+xml" => validate_svg(data),
+        "image/tiff" => validate_tiff(data),
+        "image/heic" | "image/avif" => {
+            if data.len() < 16 || &data[4..8] != b"ftyp" {
+                return Err("ISO-BMFF image has no complete ftyp box".to_owned());
+            }
+            let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+            if size < 16 || data.len() < size {
+                return Err("ISO-BMFF image ftyp box is truncated".to_owned());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Best-effort video MIME sniff from container magic bytes.
@@ -592,6 +784,8 @@ fn finalize_mime(
     match kind {
         MediaKind::Image => {
             if let Some(mime) = sniff_image_mime(bytes) {
+                validate_image_data(bytes, mime)
+                    .map_err(|error| format!("not an image: {error}"))?;
                 return Ok(mime.to_owned());
             }
             if let Some(mime) = declared.filter(|mime| is_image_mime(mime)) {
@@ -797,6 +991,37 @@ mod tests {
         );
         assert_eq!(video_mime_for_path("clip.MP4"), Some("video/mp4"));
         assert_eq!(video_mime_for_path("clip.flv"), None);
+    }
+
+    #[test]
+    fn sniffs_iso_bmff_still_brands_and_validates_svg_tiff() {
+        let mut avif = vec![0u8; 24];
+        avif[3] = 24;
+        avif[4..8].copy_from_slice(b"ftyp");
+        avif[8..12].copy_from_slice(b"mif1");
+        avif[16..20].copy_from_slice(b"avif");
+        assert_eq!(sniff_image_mime(&avif), Some("image/avif"));
+        assert!(validate_image_data(&avif, "image/avif").is_ok());
+        let truncated = vec![0u8; 24];
+        assert!(validate_image_data(&truncated, "image/avif").is_err());
+        assert!(validate_svg(br#"<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>"#).is_ok());
+        assert!(validate_svg(b"<svg><script>alert(1)</script></svg>").is_err());
+        assert!(validate_svg(b"<svg onload=\"x()\"></svg>").is_err());
+        assert!(validate_svg(b"<svg><image href=\"https://evil.example/x\"/></svg>").is_err());
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        for tag in [256u16, 257u16] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&3u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert!(validate_tiff(&tiff).is_ok());
+        assert!(validate_tiff(b"II*\0\xff\xff\xff\xff").is_err());
     }
 
     #[test]

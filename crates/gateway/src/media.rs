@@ -7,23 +7,37 @@
 //! SSRF/redirect-checked downloader used by the Discord and Slack adapters (Slack CDN allowlist,
 //! HTML sign-in rejection, size cap, bounded retry). It also owns magic-byte sniffing for the
 //! inbound image/audio cache, bounded BMP/ICO -> PNG image transcoding, and the per-profile
-//! connector download roots trusted by the delivery policy. Remaining gaps: remote sandbox
-//! fetches, Docker path translation, HEIC/AVIF/ffmpeg voice transcoding and DNS-pinning against
-//! rebinding at connect time.
+//! connector download roots trusted by the delivery policy. Also owns connect-time DNS-pinned
+//! media downloads, Docker container-path translation, bounded HEIC/AVIF/TIFF/SVG validation and
+//! transcoding, and the ffmpeg audio/voice transcoding seam. Remaining gaps: remote sandbox
+//! fetches (SSH/Modal/etc.).
 
 use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use hermes_config::document as doc;
 use hermes_config::web::Cidr;
-use hermes_tools::web::safety;
+use hermes_tools::web::safety::{self, DnsLookup};
 use reqwest::Url;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+mod docker;
+mod transcode;
+
+pub use docker::DockerMediaPaths;
+pub use hermes_tools::media::{validate_image_data, validate_svg, validate_tiff};
+pub use transcode::{
+    MediaRunOutput, MediaRunner, ProcessMediaRunner, TranscodeTools, find_binary,
+    ogg_opus_duration, transcode_audio_bytes_to_ogg_opus_with_tools, transcode_audio_to_ogg_opus,
+    transcode_audio_to_ogg_opus_with_tools, transcode_image_to_png_bounded,
+    transcode_image_with_tools,
+};
 
 /// System prefixes where delivery is never allowed.
 const DENIED_PREFIXES: [&str; 9] = [
@@ -117,6 +131,7 @@ pub struct MediaPolicy {
     pub trust_recent_seconds: f64,
     profile: PathBuf,
     home: Option<PathBuf>,
+    docker: Option<DockerMediaPaths>,
 }
 
 impl MediaPolicy {
@@ -184,6 +199,7 @@ impl MediaPolicy {
         {
             allow_dirs = split_allow_dirs(&text);
         }
+        let docker = DockerMediaPaths::from_config(source, profile);
         Self {
             strict,
             allow_dirs,
@@ -193,7 +209,15 @@ impl MediaPolicy {
             home: std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from),
+            docker,
         }
+    }
+
+    /// Override the Docker media path translator (tests and explicit deployment wiring).
+    #[must_use]
+    pub fn with_docker_paths(mut self, paths: DockerMediaPaths) -> Self {
+        self.docker = Some(paths);
+        self
     }
 
     /// The cache roots trusted unconditionally (upstream `MEDIA_DELIVERY_SAFE_ROOTS` and
@@ -216,15 +240,46 @@ impl MediaPolicy {
     }
 
     /// Validate a model-emitted media path; returns the resolved path when delivery is allowed.
+    /// Docker container-absolute paths (`/workspace/...`, `/root/...`, configured mounts) are
+    /// translated to their host sandbox files first.
     pub fn validate(&self, raw: &str, now: f64) -> Option<PathBuf> {
-        let expanded = expand_tilde(raw.trim());
-        if !expanded.is_absolute() {
-            return None;
-        }
-        let resolved = fs::canonicalize(&expanded).ok()?;
-        if !resolved.is_file() {
-            return None;
-        }
+        self.validate_with_context(raw, now, "", "", "")
+    }
+
+    /// [`validate`] with optional session/workspace binding for Docker sandbox selection.
+    pub fn validate_with_context(
+        &self,
+        raw: &str,
+        now: f64,
+        session_key: &str,
+        workspace_key: &str,
+        workspace_cwd: &str,
+    ) -> Option<PathBuf> {
+        let raw = raw.trim();
+        let expanded = expand_tilde(raw);
+        let translated = self
+            .docker
+            .as_ref()
+            .filter(|_| raw.starts_with('/'))
+            .and_then(|docker| docker.translate(raw, session_key, workspace_key, workspace_cwd));
+        let resolved = match translated {
+            Some(path) => {
+                if !path.is_file() {
+                    return None;
+                }
+                path
+            }
+            None => {
+                if !expanded.is_absolute() {
+                    return None;
+                }
+                let resolved = fs::canonicalize(&expanded).ok()?;
+                if !resolved.is_file() {
+                    return None;
+                }
+                resolved
+            }
+        };
         if is_project_env_basename(&resolved) {
             return None;
         }
@@ -379,7 +434,9 @@ fn recently_produced(path: &Path, now: f64, window: f64) -> bool {
         .unwrap_or(false)
 }
 
-/// Upstream `_FTYP_BRANDS`: ISO-BMFF still-image brands (`ftyp` at 4..8, brand at 8..12).
+/// Upstream `_FTYP_BRANDS`: ISO-BMFF still-image brands (`ftyp` at 4..8, major brand at 8..12,
+/// compatible brands every 4 bytes from 16). The scan is bounded by the declared ftyp box size so
+/// brands in a following box are never read; AV1 brands win over generic HEIF brands (`mif1`).
 fn ftyp_image_mime(data: &[u8]) -> Option<&'static str> {
     if data.len() < 12 || &data[4..8] != b"ftyp" {
         return None;
@@ -389,13 +446,29 @@ fn ftyp_image_mime(data: &[u8]) -> Option<&'static str> {
     if size < 16 || data.len() < size {
         return None;
     }
-    match &data[8..12] {
-        b"avif" | b"avis" => Some("image/avif"),
-        b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heim" | b"heis" => {
-            Some("image/heic")
-        }
-        _ => None,
+    let limit = size.min(data.len());
+    let mut brands: Vec<&[u8]> = Vec::with_capacity(1 + limit.saturating_sub(16) / 4);
+    brands.push(&data[8..12]);
+    let mut offset = 16;
+    while offset + 4 <= limit {
+        brands.push(&data[offset..offset + 4]);
+        offset += 4;
     }
+    if brands
+        .iter()
+        .any(|brand| matches!(*brand, b"avif" | b"avis" | b"av01"))
+    {
+        return Some("image/avif");
+    }
+    if brands.iter().any(|brand| {
+        matches!(
+            *brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heim" | b"heis"
+        )
+    }) {
+        return Some("image/heic");
+    }
+    None
 }
 
 /// Upstream `_sniff_mime_from_bytes`: detect an image MIME from magic bytes (None when unknown).
@@ -514,9 +587,9 @@ pub fn sniff_audio_extension(data: &[u8], fallback_ext: &str) -> String {
     }
 }
 
-/// Bounded image transcoder for formats not universally accepted by vision providers: decode a
-/// magic-verified BMP/ICO/TGA/PNM image under a byte/dimension limit and re-encode PNG. HEIC,
-/// AVIF, TIFF and SVG are intentionally outside this bounded slice (they need extra codecs).
+/// Pure-Rust bounded image transcoder: decode a magic-verified BMP/ICO image under a
+/// byte/dimension limit and re-encode PNG. HEIC/AVIF/TIFF/SVG go through
+/// [`transcode_image_with_tools`] (validated first, then bounded external decoding).
 pub fn transcode_image_to_png(data: &[u8]) -> Option<Vec<u8>> {
     use image::{ImageFormat, ImageReader, Limits};
     let mime = sniff_image_mime(data)?;
@@ -542,8 +615,9 @@ pub fn transcode_image_to_png(data: &[u8]) -> Option<Vec<u8>> {
 fn normalize_cached_image<'a>(
     bytes: &'a [u8],
     requested_ext: &str,
+    tools: &TranscodeTools,
 ) -> io::Result<(Cow<'a, [u8]>, String)> {
-    if !looks_like_image(bytes) {
+    let Some(detected_mime) = sniff_image_mime(bytes) else {
         let snippet = String::from_utf8_lossy(&bytes[..bytes.len().min(80)]);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -551,8 +625,8 @@ fn normalize_cached_image<'a>(
                 "Refusing to cache non-image data as {requested_ext} (starts with: {snippet:?})"
             ),
         ));
-    }
-    match sniff_image_mime(bytes) {
+    };
+    match Some(detected_mime) {
         Some("image/png") => Ok((Cow::Borrowed(bytes), ".png".to_owned())),
         Some("image/jpeg") => Ok((Cow::Borrowed(bytes), ".jpg".to_owned())),
         Some("image/gif") => Ok((Cow::Borrowed(bytes), ".gif".to_owned())),
@@ -565,6 +639,28 @@ fn normalize_cached_image<'a>(
                 )
             })?;
             Ok((Cow::Owned(transcoded), ".png".to_owned()))
+        }
+        Some(mime)
+            if matches!(
+                mime,
+                "image/heic" | "image/avif" | "image/tiff" | "image/svg+xml"
+            ) =>
+        {
+            if let Err(error) = validate_image_data(bytes, mime) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Refusing to cache invalid {mime} image: {error}"),
+                ));
+            }
+            match transcode_image_with_tools(tools, bytes, mime) {
+                Ok(transcoded) => Ok((Cow::Owned(transcoded), ".png".to_owned())),
+                Err(error) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Refusing to cache {mime} image: transcoding is not supported or failed ({error})"
+                    ),
+                )),
+            }
         }
         Some(mime) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -681,8 +777,19 @@ pub fn cache_media_bytes(
     ext: &str,
     bytes: &[u8],
 ) -> io::Result<PathBuf> {
+    cache_media_bytes_with_tools(profile, kind, ext, bytes, &TranscodeTools::discover())
+}
+
+/// [`cache_media_bytes`] with explicit external transcode tools (tests/fake runners).
+pub fn cache_media_bytes_with_tools(
+    profile: &Path,
+    kind: MediaKind,
+    ext: &str,
+    bytes: &[u8],
+    tools: &TranscodeTools,
+) -> io::Result<PathBuf> {
     let (content, extension): (Cow<'_, [u8]>, String) = match kind {
-        MediaKind::Image => normalize_cached_image(bytes, ext)?,
+        MediaKind::Image => normalize_cached_image(bytes, ext, tools)?,
         MediaKind::Audio => (Cow::Borrowed(bytes), sniff_audio_extension(bytes, ext)),
         _ => (Cow::Borrowed(bytes), sanitize_extension(ext)),
     };
@@ -719,7 +826,7 @@ pub struct FetchedMedia {
 }
 
 /// Options controlling an authenticated inbound media fetch.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FetchPolicy {
     /// The SSRF gate's `allow_private_urls` setting (default false).
     pub allow_private: bool,
@@ -730,6 +837,29 @@ pub struct FetchPolicy {
     pub require_slack_cdn: bool,
     /// Maximum redirect hops (upstream Slack allows 3).
     pub max_redirects: usize,
+    /// Optional DNS lookup override shared by the URL pre-check and the connect-time pinned
+    /// resolver (tests/embedders); `None` uses the system resolver.
+    pub dns_lookup: Option<DnsLookup>,
+    /// Proxy environment variable name for the pinned media client (`DISCORD_PROXY`, ...).
+    pub proxy_platform_env: Option<&'static str>,
+    /// Explicit configured `proxy_url` (YAML) for the pinned media client.
+    pub configured_proxy: Option<String>,
+}
+
+impl std::fmt::Debug for FetchPolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FetchPolicy")
+            .field("allow_private", &self.allow_private)
+            .field("fake_ip_ranges", &self.fake_ip_ranges)
+            .field("max_bytes", &self.max_bytes)
+            .field("require_slack_cdn", &self.require_slack_cdn)
+            .field("max_redirects", &self.max_redirects)
+            .field("has_dns_lookup", &self.dns_lookup.is_some())
+            .field("proxy_platform_env", &self.proxy_platform_env)
+            .field("has_configured_proxy", &self.configured_proxy.is_some())
+            .finish()
+    }
 }
 
 impl Default for FetchPolicy {
@@ -740,6 +870,9 @@ impl Default for FetchPolicy {
             max_bytes: 32 * 1024 * 1024,
             require_slack_cdn: false,
             max_redirects: 3,
+            dns_lookup: None,
+            proxy_platform_env: None,
+            configured_proxy: None,
         }
     }
 }
@@ -771,13 +904,58 @@ pub async fn validate_fetch_url(url: &str, policy: &FetchPolicy) -> Result<(), S
             safe_url_for_log(url)
         ));
     }
-    if !safety::is_safe_url(url, policy.allow_private, &policy.fake_ip_ranges).await {
+    if !safety::is_safe_url_with_lookup(
+        url,
+        policy.allow_private,
+        &policy.fake_ip_ranges,
+        policy.dns_lookup.as_ref(),
+    )
+    .await
+    {
         return Err(format!(
             "Blocked unsafe file URL (SSRF protection): {}",
             safe_url_for_log(url)
         ));
     }
     Ok(())
+}
+
+/// Build the connect-time DNS-pinned, no-auto-redirect client used for media downloads. DNS
+/// answers are validated inside the resolver (the only place rebinding can be stopped);
+/// Host/SNI stay the original hostname.
+fn build_download_client(policy: &FetchPolicy) -> Result<reqwest::Client, String> {
+    let builder = match policy.dns_lookup.as_ref() {
+        Some(lookup) => safety::pinned_client_builder_with_lookup(
+            policy.allow_private,
+            &policy.fake_ip_ranges,
+            Arc::clone(lookup),
+        ),
+        None => safety::pinned_client_builder(policy.allow_private, &policy.fake_ip_ranges),
+    };
+    let builder = crate::proxy::apply_proxy(
+        builder,
+        policy.proxy_platform_env.unwrap_or(""),
+        policy.configured_proxy.as_deref(),
+    )
+    .redirect(reqwest::redirect::Policy::none())
+    .timeout(Duration::from_secs(30));
+    builder
+        .build()
+        .map_err(|error| format!("failed to build pinned media download client: {error}"))
+}
+
+fn reqwest_error_text(error: &reqwest::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let detail = cause.to_string();
+        if !detail.is_empty() && !text.contains(&detail) {
+            text.push_str(": ");
+            text.push_str(&detail);
+        }
+        source = cause.source();
+    }
+    text
 }
 
 fn safe_url_for_log(url: &str) -> String {
@@ -810,10 +988,12 @@ pub async fn fetch_media_with_headers(
     headers: &[(&str, &str)],
     policy: &FetchPolicy,
 ) -> Result<FetchedMedia, String> {
+    let _ = client;
     validate_fetch_url(url, policy).await?;
+    let pinned = build_download_client(policy)?;
     let mut last_error = String::new();
     for attempt in 0..3u64 {
-        match fetch_once(client, url, headers, policy).await {
+        match fetch_once(&pinned, url, headers, policy).await {
             Ok(media) => return Ok(media),
             Err(FetchFailure::Fatal(message)) => return Err(message),
             Err(FetchFailure::Retryable(message)) => {
@@ -852,10 +1032,14 @@ async fn fetch_once(
         for (name, value) in &headers {
             request = request.header(name.as_str(), value.as_str());
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| FetchFailure::Retryable(format!("media download failed: {error}")))?;
+        let response = request.send().await.map_err(|error| {
+            let detail = reqwest_error_text(&error);
+            if detail.contains("Blocked request") || detail.contains("private/internal") {
+                FetchFailure::Fatal(format!("media download blocked at connect: {detail}"))
+            } else {
+                FetchFailure::Retryable(format!("media download failed: {detail}"))
+            }
+        })?;
         let status = response.status();
         if status.is_redirection() {
             let Some(location) = response
@@ -1245,5 +1429,245 @@ mod tests {
         assert!(policy.strict);
         assert!(!policy.trust_recent);
         assert_eq!(policy.validate(file.to_str().unwrap(), now()), None);
+    }
+    #[test]
+    fn avif_compatible_brand_wins_over_generic_heif_major_brand_and_box_is_bounded() {
+        let mut avif = vec![0u8; 24];
+        avif[3] = 24;
+        avif[4..8].copy_from_slice(b"ftyp");
+        avif[8..12].copy_from_slice(b"mif1");
+        avif[16..20].copy_from_slice(b"avif");
+        assert_eq!(sniff_image_mime(&avif), Some("image/avif"));
+        // A brand after the declared ftyp box is not scanned.
+        let mut bounded = avif.clone();
+        bounded[3] = 16;
+        bounded.resize(32, 0);
+        bounded[16..20].copy_from_slice(b"av01");
+        bounded[20..24].copy_from_slice(b"avif");
+        assert_eq!(sniff_image_mime(&bounded), Some("image/heic"));
+    }
+
+    #[test]
+    fn cache_validates_transcodes_and_rejects_invalid_heic_tiff_svg() {
+        use std::sync::Mutex;
+        struct PngRunner {
+            calls: Mutex<Vec<Vec<String>>>,
+        }
+        impl transcode::MediaRunner for PngRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[String],
+                _timeout: Duration,
+            ) -> Result<MediaRunOutput, String> {
+                self.calls.lock().unwrap().push(args.to_vec());
+                let target = if let Some(position) = args.iter().position(|arg| arg == "-o") {
+                    args.get(position + 1).cloned().unwrap_or_default()
+                } else if let Some(value) = args
+                    .iter()
+                    .find_map(|arg| arg.strip_prefix("--export-filename="))
+                {
+                    value.to_owned()
+                } else {
+                    args.last().cloned().unwrap_or_default()
+                };
+                fs::write(target, b"\x89PNG\r\n\x1a\nconverted").unwrap();
+                Ok(MediaRunOutput {
+                    status: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+        let temporary = TempDir::new().unwrap();
+        let profile = temporary.path();
+        let runner = Arc::new(PngRunner {
+            calls: Mutex::new(Vec::new()),
+        });
+        let tools = TranscodeTools::with_runner(runner.clone());
+
+        // Safe SVG validates and rasterizes to PNG.
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect/></svg>";
+        let path =
+            cache_media_bytes_with_tools(profile, MediaKind::Image, ".svg", svg, &tools).unwrap();
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert!(fs::read(&path).unwrap().starts_with(b"\x89PNG"));
+        // Script-bearing SVG is rejected before any tool runs.
+        let calls_before = runner.calls.lock().unwrap().len();
+        let unsafe_svg = b"<svg><script>alert(1)</script></svg>";
+        let error =
+            cache_media_bytes_with_tools(profile, MediaKind::Image, ".svg", unsafe_svg, &tools)
+                .unwrap_err();
+        assert!(error.to_string().contains("invalid"), "{error}");
+        assert_eq!(runner.calls.lock().unwrap().len(), calls_before);
+
+        // Valid baseline TIFF transcodes to PNG; malformed TIFF is rejected.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        for tag in [256u16, 257u16] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&3u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let path = cache_media_bytes_with_tools(profile, MediaKind::Image, ".tiff", &tiff, &tools)
+            .unwrap();
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("png"));
+        let error = cache_media_bytes_with_tools(
+            profile,
+            MediaKind::Image,
+            ".tiff",
+            b"II*\0\xff\xff\xff\xff",
+            &tools,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid"), "{error}");
+
+        // HEIC uses the ffmpeg seam when available.
+        let mut heic = vec![0u8; 24];
+        heic[3] = 24;
+        heic[4..8].copy_from_slice(b"ftyp");
+        heic[8..12].copy_from_slice(b"heic");
+        let path = cache_media_bytes_with_tools(profile, MediaKind::Image, ".heic", &heic, &tools)
+            .unwrap();
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("png"));
+    }
+
+    #[test]
+    fn docker_policy_translates_container_paths_before_policy_checks() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        let profile = root.join("profiles/work");
+        fs::create_dir_all(&profile).unwrap();
+        let paths = DockerMediaPaths {
+            volumes: Vec::new(),
+            cache_mounts: Vec::new(),
+            persistent: true,
+            mount_cwd_to_workspace: false,
+            shared_container_key: String::new(),
+            sandbox_dir: root.join("sandboxes"),
+            profile_key: "profile:work".to_owned(),
+            terminal_cwd: None,
+        };
+        let profile_key = hermes_exec::sanitize_task_id_for_path("profile:work");
+        let workspace_file = root
+            .join("sandboxes")
+            .join("docker")
+            .join(&profile_key)
+            .join("workspace")
+            .join("out.png");
+        fs::create_dir_all(workspace_file.parent().unwrap()).unwrap();
+        fs::write(&workspace_file, b"png").unwrap();
+        let policy = policy(&profile, "gateway:\n  strict: true\n").with_docker_paths(paths);
+        assert_eq!(
+            policy.validate("/workspace/out.png", now()),
+            Some(fs::canonicalize(&workspace_file).unwrap())
+        );
+        assert_eq!(policy.validate("/workspace/ghost.png", now()), None);
+        // The container's /root/.hermes credential surface is never translated via the home mount.
+        let secret = root
+            .join("sandboxes")
+            .join("docker")
+            .join(&profile_key)
+            .join("home")
+            .join(".hermes/auth.json");
+        fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        fs::write(&secret, b"secret").unwrap();
+        assert_eq!(policy.validate("/root/.hermes/auth.json", now()), None);
+    }
+
+    #[tokio::test]
+    async fn media_fetch_pins_dns_at_connect_time_and_blocks_rebinding() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_server() -> (
+            SocketAddr,
+            Arc<AtomicUsize>,
+            tokio::task::JoinHandle<Vec<u8>>,
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+            let handle = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = vec![0u8; 2048];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = buffer[..read].to_vec();
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 16\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\npngbytes",
+                    )
+                    .await;
+                request
+            });
+            (address, accepted, handle)
+        }
+
+        // First lookup (pre-check) sees a public IP, connect-time lookup returns loopback:
+        // the pinned resolver rejects before any socket connects.
+        let (address, accepted, handle) = spawn_server().await;
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counter = lookups.clone();
+        let lookup: DnsLookup = Arc::new(move |_host: &str| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+            } else {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))])
+            }
+        });
+        let policy = FetchPolicy {
+            allow_private: false,
+            dns_lookup: Some(lookup),
+            ..FetchPolicy::default()
+        };
+        let error = fetch_media(
+            &reqwest::Client::new(),
+            &format!("http://rebind.test:{}/media.png", address.port()),
+            None,
+            &policy,
+        )
+        .await
+        .expect_err("private connect-time answer must be blocked");
+        assert!(
+            error.contains("Blocked request") || error.contains("private/internal"),
+            "{error}"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+        handle.abort();
+
+        // Control: explicit allow_private connects to the vetted loopback answer and preserves
+        // the Host header/SNI hostname.
+        let (address, accepted, handle) = spawn_server().await;
+        let lookup: DnsLookup =
+            Arc::new(|_host: &str| Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]));
+        let policy = FetchPolicy {
+            allow_private: true,
+            dns_lookup: Some(lookup),
+            ..FetchPolicy::default()
+        };
+        let media = fetch_media(
+            &reqwest::Client::new(),
+            &format!("http://pinned.test:{}/media.png", address.port()),
+            None,
+            &policy,
+        )
+        .await
+        .expect("pinned loopback answer is dialed");
+        assert_eq!(media.bytes, b"\x89PNG\r\n\x1a\npngbytes");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        let request = handle.await.unwrap();
+        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        assert!(
+            request.contains(&format!("host: pinned.test:{}", address.port())),
+            "{request}"
+        );
     }
 }
