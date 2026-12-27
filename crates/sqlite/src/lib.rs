@@ -24,6 +24,7 @@ mod kanban_dispatch;
 mod kanban_notify;
 mod kanban_workspace;
 mod message_reactions;
+mod outbound_webhook_queue;
 mod profile_identity;
 mod prompt_refresh;
 mod response_store;
@@ -130,6 +131,9 @@ pub use message_reactions::{
     StoredReaction, latest_row_id as latest_message_row_id, message_role,
     set_reaction as set_message_reaction, store_exists as session_store_exists,
 };
+pub use outbound_webhook_queue::{
+    MAX_OUTBOUND_QUEUE_ROWS, OutboundQueuedDelivery, SqliteOutboundWebhookQueue,
+};
 pub use profile_identity::{
     ProfilePurgeCounts, ProfileRekeyCounts, purge_profile_identity, rekey_profile_identity,
     session_profile_name,
@@ -195,7 +199,11 @@ pub use tool_pin::{stored_tool_pin, write_tool_pin};
 pub use usage_analytics::{
     AuxTaskUsage, DailyUsage, UsageAnalyticsReport, UsageRouteRow, usage_analytics_report,
 };
-pub use webhook_ledger::{MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, SqliteWebhookLedger};
+pub use webhook_ledger::{
+    CoalescePendingRow, MAX_COALESCE_ROWS as MAX_WEBHOOK_COALESCE_ROWS,
+    MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, MAX_RATE_ROWS as MAX_WEBHOOK_RATE_ROWS,
+    SqliteWebhookLedger, WebhookReceipt,
+};
 
 use std::fs::{self, File, OpenOptions};
 use std::io;

@@ -241,6 +241,7 @@ struct Cli {
     fixture: Option<PathBuf>,
     session: Option<String>,
     title: Option<String>,
+    auto_resume_recent: Option<bool>,
     help: bool,
 }
 
@@ -256,6 +257,7 @@ fn parse_args() -> anyhow::Result<Cli> {
         fixture: None,
         session: None,
         title: None,
+        auto_resume_recent: None,
         help: false,
     };
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -308,6 +310,12 @@ fn parse_args() -> anyhow::Result<Cli> {
             "--title" => {
                 cli.title = Some(next_value(&arg)?);
             }
+            "--auto-resume-recent" => {
+                cli.auto_resume_recent = Some(true);
+            }
+            "--no-auto-resume-recent" => {
+                cli.auto_resume_recent = Some(false);
+            }
             other => {
                 return Err(anyhow::anyhow!("unknown argument: {other}"));
             }
@@ -325,6 +333,9 @@ fn usage() -> &'static str {
        hermes-tui --stdio <program> [args...]\n  \
        hermes-tui --profile-root <dir> [--fixture model.json] [options]\n\n\
      The HERMES_TUI_GATEWAY_URL environment variable supplies --url when set.\n\
+     --auto-resume-recent / HERMES_TUI_AUTO_RESUME_RECENT=1 resumes the most\n\
+     recent stored session at startup (default asks the gateway config\n\
+     display.tui_auto_resume_recent; /recent does it on demand).\n\
      Persistent theme/queue state lives under --state-dir, --profile-root,\n\
      HERMES_HOME or ~/.hermes (tui-state.json).\n\
      Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · Tab complete ·\n\
@@ -452,6 +463,15 @@ async fn main() -> anyhow::Result<()> {
         .map(TuiState::load)
         .unwrap_or_default();
     let initial_theme = hermes_tui::theme::env_theme_override(|key| std::env::var(key).ok());
+    let theme_env_pinned = initial_theme.is_some();
+    let env_auto_resume = std::env::var("HERMES_TUI_AUTO_RESUME_RECENT")
+        .ok()
+        .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "" => None,
+            "1" | "true" | "on" | "yes" => Some(true),
+            _ => Some(false),
+        });
+    let auto_resume_recent = cli.auto_resume_recent.or(env_auto_resume);
     let mut app = App::with_options(AppOptions {
         initial_session,
         initial_title: cli.title.clone(),
@@ -460,6 +480,8 @@ async fn main() -> anyhow::Result<()> {
         initial_state,
         initial_theme,
         state_dir: state_root,
+        theme_env_pinned,
+        auto_resume_recent,
     });
     let next_conn_id = Arc::new(AtomicU64::new(1));
     let mut current_conn = 0u64;

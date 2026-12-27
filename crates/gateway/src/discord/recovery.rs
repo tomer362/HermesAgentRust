@@ -5,7 +5,7 @@
 //! `_should_backfill_discord_message`, `_fetch_channel_context`) onto the profile-scoped SQLite
 //! recovery ledger (`hermes_sqlite::SqliteDiscordRecovery`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -832,6 +832,48 @@ impl DiscordPlatform {
         messages
     }
 
+    /// Fetch public archived child threads for a parent channel (`archived_threads(limit=...)` in
+    /// upstream), caching each thread's metadata before the scan so recovered messages normalize
+    /// as thread sources.
+    async fn discover_archived_threads(&self, channel_id: &str, limit: usize) -> Vec<String> {
+        let limit = limit.clamp(1, 100);
+        let path = format!("channels/{channel_id}/threads/archived/public?limit={limit}");
+        let Ok(payload) = self
+            .request(reqwest::Method::GET, &path, None, Duration::from_secs(30))
+            .await
+        else {
+            return Vec::new();
+        };
+        let Some(threads) = payload.get("threads").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let parent = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(channel_id)
+            .cloned();
+        let guild_id = parent.as_ref().and_then(|info| info.guild_id.clone());
+        let guild_name = parent.as_ref().and_then(|info| info.guild_name.clone());
+        let mut ids = Vec::new();
+        for thread in threads {
+            let Some(id) = super::id_text(thread.get("id")) else {
+                continue;
+            };
+            self.cache_channel(thread, guild_id.as_deref(), guild_name.as_deref());
+            ids.push(id);
+        }
+        ids
+    }
+
+    fn channel_is_thread(&self, channel_id: &str) -> bool {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(channel_id)
+            .is_some_and(|info| info.is_thread)
+    }
+
     /// Upstream `_run_missed_message_backfill`: reconcile recent messages missed while offline
     /// through the live admission gates and the durable SQLite ledger. Returns dispatched count.
     pub async fn run_missed_message_backfill(
@@ -879,7 +921,11 @@ impl DiscordPlatform {
         let mut dispatched = 0_i64;
         let mut error_text: Option<String> = None;
         let mut seen_channels: HashSet<String> = HashSet::new();
-        'channels: for channel_id in self.recovery_candidate_channels(&channels) {
+        let mut pending_channels: VecDeque<String> = self
+            .recovery_candidate_channels(&channels)
+            .into_iter()
+            .collect();
+        'channels: while let Some(channel_id) = pending_channels.pop_front() {
             if !seen_channels.insert(channel_id.clone()) {
                 continue;
             }
@@ -923,6 +969,16 @@ impl DiscordPlatform {
                 }
                 if dispatched as usize >= self.config.missed_backfill.max_dispatches {
                     break 'channels;
+                }
+            }
+            if !self.channel_is_thread(&channel_id) {
+                for thread_id in self
+                    .discover_archived_threads(&channel_id, self.config.missed_backfill.limit)
+                    .await
+                {
+                    if !seen_channels.contains(&thread_id) {
+                        pending_channels.push_back(thread_id);
+                    }
                 }
             }
         }
