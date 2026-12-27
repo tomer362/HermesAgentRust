@@ -1,20 +1,43 @@
-//! Durable webhook delivery-id ledger: lets webhook retries deduplicate across platform
-//! restarts (the in-memory cache remains the fast path) and releases ids when admission fails
-//! so a retry of the same provider delivery can be processed.
+//! Durable webhook state: delivery-id idempotency, rate-limit hits, restart-safe coalescer
+//! windows and admission receipts in `<profile>/sessions.sqlite3`. The in-memory maps in the
+//! webhook adapter remain the fast path; with a profile root configured every edge decision is
+//! committed here so retries and restarts observe the same state.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{AdapterError, connect};
 
 pub const MAX_LEDGER_ROWS: i64 = 4096;
+pub const MAX_COALESCE_ROWS: i64 = 1024;
+pub const MAX_RATE_ROWS: i64 = 8192;
+pub const RATE_ROW_TTL_SECONDS: f64 = 3600.0;
 
 #[derive(Clone, Debug)]
 pub struct SqliteWebhookLedger {
     db_path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoalescePendingRow {
+    pub group_key: String,
+    pub event_json: String,
+    pub settle_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebhookReceipt {
+    pub identity: String,
+    pub route: String,
+    pub profile: Option<String>,
+    pub delivery_id: String,
+    pub status: String,
+    pub created_at: f64,
+    pub updated_at: f64,
 }
 
 impl SqliteWebhookLedger {
@@ -38,7 +61,32 @@ impl SqliteWebhookLedger {
                 seen_at REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS webhook_deliveries_seen_at
-                ON webhook_deliveries(seen_at);",
+                ON webhook_deliveries(seen_at);
+            CREATE TABLE IF NOT EXISTS webhook_coalesce (
+                group_key TEXT PRIMARY KEY NOT NULL,
+                event_json TEXT NOT NULL,
+                settle_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS webhook_coalesce_settle_at
+                ON webhook_coalesce(settle_at);
+            CREATE TABLE IF NOT EXISTS webhook_rate_hits (
+                route TEXT NOT NULL,
+                hit_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS webhook_rate_hits_route
+                ON webhook_rate_hits(route, hit_at);
+            CREATE TABLE IF NOT EXISTS webhook_receipts (
+                identity TEXT PRIMARY KEY NOT NULL,
+                route TEXT NOT NULL,
+                profile TEXT,
+                delivery_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS webhook_receipts_updated_at
+                ON webhook_receipts(updated_at);",
         )?;
         Ok(connection)
     }
@@ -115,6 +163,254 @@ impl SqliteWebhookLedger {
         )?;
         Ok(count.max(0) as usize)
     }
+
+    /// Sliding-window per-route rate limit. Returns true when this hit is admitted after
+    /// pruning entries older than `window_seconds`; durable across restarts.
+    pub fn record_rate_hit(
+        &self,
+        route: &str,
+        now: f64,
+        window_seconds: f64,
+        limit: usize,
+    ) -> Result<bool, AdapterError> {
+        if limit == 0 {
+            return Ok(false);
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cutoff = now - window_seconds.max(0.0);
+        transaction.execute(
+            "DELETE FROM webhook_rate_hits WHERE route = ?1 AND hit_at < ?2",
+            params![route, cutoff],
+        )?;
+        let count: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM webhook_rate_hits WHERE route = ?1 AND hit_at >= ?2",
+            params![route, cutoff],
+            |row| row.get(0),
+        )?;
+        let allowed = (count as usize) < limit;
+        if allowed {
+            transaction.execute(
+                "INSERT INTO webhook_rate_hits(route, hit_at) VALUES (?1, ?2)",
+                params![route, now],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM webhook_rate_hits WHERE hit_at < ?1",
+            params![now - RATE_ROW_TTL_SECONDS.max(window_seconds)],
+        )?;
+        let total: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM webhook_rate_hits", [], |row| {
+                row.get(0)
+            })?;
+        if total > MAX_RATE_ROWS {
+            transaction.execute(
+                "DELETE FROM webhook_rate_hits WHERE rowid IN (
+                    SELECT rowid FROM webhook_rate_hits ORDER BY hit_at ASC LIMIT ?1
+                 )",
+                [total - MAX_RATE_ROWS],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(allowed)
+    }
+
+    /// Number of hits in the sliding window (diagnostics/tests).
+    pub fn rate_count(
+        &self,
+        route: &str,
+        now: f64,
+        window_seconds: f64,
+    ) -> Result<usize, AdapterError> {
+        if !Path::new(&self.db_path).exists() {
+            return Ok(0);
+        }
+        let connection = self.connection()?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM webhook_rate_hits WHERE route = ?1 AND hit_at >= ?2",
+            params![route, now - window_seconds.max(0.0)],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn clear_rate_hits(&self, route: &str) -> Result<(), AdapterError> {
+        if !Path::new(&self.db_path).exists() {
+            return Ok(());
+        }
+        let connection = self.connection()?;
+        connection.execute("DELETE FROM webhook_rate_hits WHERE route = ?1", [route])?;
+        Ok(())
+    }
+
+    /// Persist one pending coalescer group (latest event snapshot + absolute settle epoch).
+    pub fn save_coalesce(
+        &self,
+        group_key: &str,
+        event_json: &str,
+        settle_at: f64,
+        updated_at: f64,
+    ) -> Result<(), AdapterError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO webhook_coalesce(group_key, event_json, settle_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![group_key, event_json, settle_at, updated_at],
+        )?;
+        transaction.execute(
+            "DELETE FROM webhook_coalesce WHERE updated_at < ?1",
+            params![updated_at - 7.0 * 24.0 * 3600.0],
+        )?;
+        let total: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM webhook_coalesce", [], |row| {
+                row.get(0)
+            })?;
+        if total > MAX_COALESCE_ROWS {
+            transaction.execute(
+                "DELETE FROM webhook_coalesce WHERE group_key IN (
+                    SELECT group_key FROM webhook_coalesce ORDER BY settle_at ASC LIMIT ?1
+                 )",
+                [total - MAX_COALESCE_ROWS],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_coalesce(&self, group_key: &str) -> Result<(), AdapterError> {
+        if !Path::new(&self.db_path).exists() {
+            return Ok(());
+        }
+        let connection = self.connection()?;
+        connection.execute(
+            "DELETE FROM webhook_coalesce WHERE group_key = ?1",
+            [group_key],
+        )?;
+        Ok(())
+    }
+
+    /// Pending coalescer groups, oldest settle first.
+    pub fn load_coalesce(&self) -> Result<Vec<CoalescePendingRow>, AdapterError> {
+        if !Path::new(&self.db_path).exists() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT group_key, event_json, settle_at, updated_at
+             FROM webhook_coalesce ORDER BY settle_at ASC",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(CoalescePendingRow {
+                    group_key: row.get(0)?,
+                    event_json: row.get(1)?,
+                    settle_at: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record or update a durable webhook admission receipt. Old receipts are pruned by TTL and
+    /// the table is bounded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_receipt(
+        &self,
+        identity: &str,
+        route: &str,
+        profile: Option<&str>,
+        delivery_id: &str,
+        status: &str,
+        now: f64,
+        ttl_seconds: f64,
+    ) -> Result<(), AdapterError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let created_at: Option<f64> = transaction
+            .query_row(
+                "SELECT created_at FROM webhook_receipts WHERE identity = ?1",
+                [identity],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let created_at = created_at.unwrap_or(now);
+        transaction.execute(
+            "INSERT OR REPLACE INTO webhook_receipts
+             (identity, route, profile, delivery_id, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                identity,
+                route,
+                profile,
+                delivery_id,
+                status,
+                created_at,
+                now
+            ],
+        )?;
+        transaction.execute(
+            "DELETE FROM webhook_receipts WHERE updated_at < ?1",
+            params![now - ttl_seconds],
+        )?;
+        let total: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM webhook_receipts", [], |row| {
+                row.get(0)
+            })?;
+        if total > MAX_LEDGER_ROWS {
+            transaction.execute(
+                "DELETE FROM webhook_receipts WHERE identity IN (
+                    SELECT identity FROM webhook_receipts ORDER BY updated_at ASC LIMIT ?1
+                 )",
+                [total - MAX_LEDGER_ROWS],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn update_receipt_status(
+        &self,
+        identity: &str,
+        status: &str,
+        now: f64,
+    ) -> Result<bool, AdapterError> {
+        if !Path::new(&self.db_path).exists() {
+            return Ok(false);
+        }
+        let connection = self.connection()?;
+        let changed = connection.execute(
+            "UPDATE webhook_receipts SET status = ?2, updated_at = ?3 WHERE identity = ?1",
+            params![identity, status, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn receipt(&self, identity: &str) -> Result<Option<WebhookReceipt>, AdapterError> {
+        if !Path::new(&self.db_path).exists() {
+            return Ok(None);
+        }
+        let connection = self.connection()?;
+        Ok(connection
+            .query_row(
+                "SELECT identity, route, profile, delivery_id, status, created_at, updated_at
+                 FROM webhook_receipts WHERE identity = ?1",
+                [identity],
+                |row| {
+                    Ok(WebhookReceipt {
+                        identity: row.get(0)?,
+                        route: row.get(1)?,
+                        profile: row.get(2)?,
+                        delivery_id: row.get(3)?,
+                        status: row.get(4)?,
+                        created_at: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +450,86 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(reopened.live_count(4000.0, 3600.0).unwrap(), 1);
+    }
+
+    #[test]
+    fn rate_hits_persist_across_handles_and_window_expires() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = SqliteWebhookLedger::open(directory.path());
+        assert!(ledger.record_rate_hit("route", 100.0, 60.0, 2).unwrap());
+        assert!(ledger.record_rate_hit("route", 110.0, 60.0, 2).unwrap());
+        assert!(!ledger.record_rate_hit("route", 120.0, 60.0, 2).unwrap());
+        let reopened = SqliteWebhookLedger::open(directory.path());
+        assert!(!reopened.record_rate_hit("route", 121.0, 60.0, 2).unwrap());
+        assert_eq!(reopened.rate_count("route", 121.0, 60.0).unwrap(), 2);
+        // The first hit (t=100) expires at t=161; the t=110 hit is still in window.
+        assert!(reopened.record_rate_hit("route", 161.0, 60.0, 2).unwrap());
+        assert_eq!(reopened.rate_count("route", 161.0, 60.0).unwrap(), 2);
+        assert!(reopened.record_rate_hit("other", 161.0, 60.0, 1).unwrap());
+        assert!(!reopened.record_rate_hit("other", 162.0, 60.0, 1).unwrap());
+    }
+
+    #[test]
+    fn coalesce_snapshot_round_trips_and_removes() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = SqliteWebhookLedger::open(directory.path());
+        ledger
+            .save_coalesce("deploy|api", r#"{"delivery_id":"d2"}"#, 170.0, 160.0)
+            .unwrap();
+        ledger
+            .save_coalesce("deploy|web", r#"{"delivery_id":"d1"}"#, 140.0, 130.0)
+            .unwrap();
+        let rows = SqliteWebhookLedger::open(directory.path())
+            .load_coalesce()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].group_key, "deploy|web");
+        assert_eq!(rows[1].event_json, r#"{"delivery_id":"d2"}"#);
+        ledger.remove_coalesce("deploy|web").unwrap();
+        let rows = ledger.load_coalesce().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].settle_at, 170.0);
+    }
+
+    #[test]
+    fn receipts_update_status_and_preserve_creation_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = SqliteWebhookLedger::open(directory.path());
+        ledger
+            .record_receipt("default|r|d1", "r", None, "d1", "coalesced", 100.0, 3600.0)
+            .unwrap();
+        ledger
+            .record_receipt(
+                "default|r|d1",
+                "r",
+                Some("work"),
+                "d1",
+                "admitted",
+                110.0,
+                3600.0,
+            )
+            .unwrap();
+        let receipt = SqliteWebhookLedger::open(directory.path())
+            .receipt("default|r|d1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.status, "admitted");
+        assert_eq!(receipt.profile.as_deref(), Some("work"));
+        assert_eq!(receipt.created_at, 100.0);
+        assert_eq!(receipt.updated_at, 110.0);
+        assert!(
+            ledger
+                .update_receipt_status("default|r|d1", "settled", 120.0)
+                .unwrap()
+        );
+        assert_eq!(
+            ledger.receipt("default|r|d1").unwrap().unwrap().status,
+            "settled"
+        );
+        assert!(
+            !ledger
+                .update_receipt_status("missing", "settled", 120.0)
+                .unwrap()
+        );
     }
 }

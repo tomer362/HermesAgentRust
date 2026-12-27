@@ -4,8 +4,9 @@
 //! `X-Hermes-Signature-256: sha256=<hex>` over the raw body, bounded retries (transport/5xx only,
 //! never following redirects), a bounded in-process queue and one worker.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use regex::Regex;
@@ -93,6 +94,9 @@ pub struct OutboundWebhookTarget {
     pub events: Vec<String>,
     pub name: String,
     pub secret: Option<String>,
+    /// Environment variable name (`secret_env`) when the secret was resolved from the profile
+    /// scope; persisted queue rows re-resolve through this name instead of storing the secret.
+    pub secret_env: Option<String>,
     pub matcher: Option<String>,
     pub timeout: u64,
     compiled_matcher: Option<Regex>,
@@ -142,6 +146,20 @@ pub fn iter_configured_targets(
         .collect()
 }
 
+/// Parse `hooks.outbound` from a profile's config.yaml with `secret_env` resolved through that
+/// profile's own dotenv/secret scope (never the launch profile's environment).
+pub fn iter_profile_targets(profile_root: &Path) -> Vec<OutboundWebhookTarget> {
+    let Ok(source) = hermes_config::profile_config::read_config(profile_root) else {
+        return Vec::new();
+    };
+    let Ok(config) = hermes_config::document::merged_config(&source) else {
+        return Vec::new();
+    };
+    let profile_env = hermes_config::credentials::ProfileEnv::load(profile_root);
+    let env = |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok());
+    iter_configured_targets(&config, &env)
+}
+
 fn parse_single_target(
     raw: &Value,
     env: &dyn Fn(&str) -> Option<String>,
@@ -181,12 +199,13 @@ fn parse_single_target(
         })
         .unwrap_or(DEFAULT_TIMEOUT_SECONDS as i64)
         .clamp(1, MAX_TIMEOUT_SECONDS as i64) as u64;
-    let secret = match entry
+    let secret_env = entry
         .get("secret_env")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty())
-    {
+        .map(str::to_owned);
+    let secret = match &secret_env {
         Some(name) => env(name).filter(|value| !value.is_empty()),
         None => entry
             .get("secret")
@@ -207,6 +226,7 @@ fn parse_single_target(
             .unwrap_or_default()
             .to_owned(),
         secret,
+        secret_env,
         matcher,
         timeout,
         compiled_matcher,
@@ -332,11 +352,22 @@ pub struct OutboundWebhookDispatcher {
     notify: Arc<Notify>,
     profile: String,
     safe_mode: bool,
+    queue_root: Option<PathBuf>,
 }
 
 struct QueuedDelivery {
     delivery: OutboundDelivery,
     secret: Option<String>,
+    queue_id: Option<i64>,
+}
+
+static REGISTERED_DISPATCHERS: LazyLock<Mutex<Vec<Weak<OutboundWebhookDispatcher>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn now_epoch() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
 impl OutboundWebhookDispatcher {
@@ -344,6 +375,18 @@ impl OutboundWebhookDispatcher {
         targets: Vec<OutboundWebhookTarget>,
         profile: impl Into<String>,
         safe_mode: bool,
+    ) -> Self {
+        Self::with_queue(targets, profile, safe_mode, None)
+    }
+
+    /// Build a dispatcher backed by a durable queue in `queue_root/sessions.sqlite3`. Existing
+    /// undelivered rows are restored into the in-process worker and drained; secrets are resolved
+    /// from the current target config (never stored in the queue).
+    pub fn with_queue(
+        targets: Vec<OutboundWebhookTarget>,
+        profile: impl Into<String>,
+        safe_mode: bool,
+        queue_root: Option<PathBuf>,
     ) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -355,16 +398,21 @@ impl OutboundWebhookDispatcher {
         let worker_client = client.clone();
         let worker_pending = Arc::clone(&pending);
         let worker_notify = Arc::clone(&notify);
+        let worker_queue_root = queue_root.clone();
         tokio::spawn(async move {
             while let Some(queued) = receiver.recv().await {
                 let _ =
                     deliver_with_client(&worker_client, &queued.delivery, queued.secret.as_deref())
                         .await;
+                if let (Some(id), Some(root)) = (queued.queue_id, worker_queue_root.as_deref()) {
+                    let queue = hermes_sqlite::SqliteOutboundWebhookQueue::open(root);
+                    let _ = queue.delete(id);
+                }
                 worker_pending.fetch_sub(1, Ordering::SeqCst);
                 worker_notify.notify_waiters();
             }
         });
-        Self {
+        let dispatcher = Self {
             targets,
             client,
             queue: Mutex::new(Some(sender)),
@@ -372,11 +420,78 @@ impl OutboundWebhookDispatcher {
             notify,
             profile: profile.into(),
             safe_mode,
-        }
+            queue_root,
+        };
+        dispatcher.restore_persisted();
+        dispatcher
     }
 
     pub fn targets(&self) -> &[OutboundWebhookTarget] {
         &self.targets
+    }
+
+    /// Register this dispatcher for process-exit draining (`flush_registered`).
+    pub fn register(self: &Arc<Self>) {
+        let mut registered = REGISTERED_DISPATCHERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registered.retain(|weak| weak.strong_count() > 0);
+        registered.push(Arc::downgrade(self));
+    }
+
+    fn target_secret(&self, url: &str, event: &str) -> Option<Option<String>> {
+        self.targets
+            .iter()
+            .find(|target| target.url == url && target.events.iter().any(|name| name == event))
+            .map(|target| target.secret.clone())
+    }
+
+    fn restore_persisted(&self) {
+        let Some(root) = self.queue_root.clone() else {
+            return;
+        };
+        let queue = hermes_sqlite::SqliteOutboundWebhookQueue::open(&root);
+        let rows = match queue.rows() {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!("[outbound_webhook] queued delivery load failed: {error}");
+                return;
+            }
+        };
+        let sender = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(sender) = sender else {
+            return;
+        };
+        for row in rows {
+            let Some(secret) = self.target_secret(&row.url, &row.event) else {
+                // Target no longer configured: drop the stale durable row.
+                let _ = queue.delete(row.id);
+                continue;
+            };
+            let delivery = OutboundDelivery {
+                url: row.url,
+                label: row.label,
+                event: row.event,
+                body: row.body,
+                timeout: row.timeout,
+                signed: secret.is_some(),
+            };
+            self.pending.fetch_add(1, Ordering::SeqCst);
+            if sender
+                .try_send(QueuedDelivery {
+                    delivery,
+                    secret,
+                    queue_id: Some(row.id),
+                })
+                .is_err()
+            {
+                self.pending.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
     }
 
     /// Queue deliveries for one event; returns the number enqueued. Never blocks agent flow.
@@ -398,6 +513,23 @@ impl OutboundWebhookDispatcher {
             let delivery_id = uuid::Uuid::new_v4().simple().to_string();
             let body = serialize_payload(event, kwargs, &delivery_id, &self.profile, &timestamp);
             let delivery = build_delivery(event, target, body);
+            let queue_id = self.queue_root.as_deref().and_then(|root| {
+                let queue = hermes_sqlite::SqliteOutboundWebhookQueue::open(root);
+                match queue.enqueue(
+                    &delivery.url,
+                    &delivery.label,
+                    &delivery.event,
+                    &delivery.body,
+                    delivery.timeout,
+                    now_epoch(),
+                ) {
+                    Ok(id) => Some(id),
+                    Err(error) => {
+                        eprintln!("[outbound_webhook] durable queue enqueue failed: {error}");
+                        None
+                    }
+                }
+            });
             let sender = self
                 .queue
                 .lock()
@@ -410,10 +542,15 @@ impl OutboundWebhookDispatcher {
             match sender.try_send(QueuedDelivery {
                 delivery,
                 secret: target.secret.clone(),
+                queue_id,
             }) {
                 Ok(()) => count += 1,
                 Err(_) => {
                     self.pending.fetch_sub(1, Ordering::SeqCst);
+                    if let (Some(id), Some(root)) = (queue_id, self.queue_root.as_deref()) {
+                        let queue = hermes_sqlite::SqliteOutboundWebhookQueue::open(root);
+                        let _ = queue.delete(id);
+                    }
                     eprintln!(
                         "[outbound_webhook] queue full ({QUEUE_MAX_SIZE} pending) — dropping {event} for {}",
                         target.label()
@@ -465,6 +602,20 @@ impl OutboundWebhookDispatcher {
                 .push(deliver_with_client(&self.client, &delivery, target.secret.as_deref()).await);
         }
         outcomes
+    }
+}
+
+/// Drain every registered dispatcher (process-exit hook; bounded by the caller's timeout).
+pub async fn flush_registered() {
+    let dispatchers: Vec<Arc<OutboundWebhookDispatcher>> = {
+        let mut registered = REGISTERED_DISPATCHERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registered.retain(|weak| weak.strong_count() > 0);
+        registered.iter().filter_map(Weak::upgrade).collect()
+    };
+    for dispatcher in dispatchers {
+        dispatcher.flush().await;
     }
 }
 
