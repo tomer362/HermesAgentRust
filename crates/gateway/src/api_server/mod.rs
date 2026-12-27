@@ -348,11 +348,13 @@ impl GatewayState {
             &profile_root,
         ));
         processes.set_async_notifications(true);
-        let _ = hermes_sqlite::begin_runtime_epoch(
-            &profile_root,
-            &format!("gateway:{}", uuid::Uuid::new_v4().simple()),
-        )
-        .context("begin session authority epoch")?;
+        if profile_root.join("sessions.sqlite3").exists() {
+            let _ = hermes_sqlite::begin_runtime_epoch(
+                &profile_root,
+                &format!("gateway:{}", uuid::Uuid::new_v4().simple()),
+            )
+            .context("begin session authority epoch")?;
+        }
         let dashboard = Arc::new(
             dashboard::DashboardState::from_environment(&profile_root)
                 .context("initialize dashboard authentication")?,
