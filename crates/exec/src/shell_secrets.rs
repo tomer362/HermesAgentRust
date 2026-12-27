@@ -51,13 +51,33 @@ pub const SECRET_NAME_GLOBS: &[&str] = &[
 
 /// Names whose value may embed `user:pass@`; only these have their value inspected.
 pub const URL_SHAPED_NAME_GLOBS: &[&str] = &[
-    "*URL*", "*URI*", "*_DSN*", "*PROXY*", "*DATABASE*", "*CONN*", "*_HOST*",
+    "*URL*",
+    "*URI*",
+    "*_DSN*",
+    "*PROXY*",
+    "*DATABASE*",
+    "*CONN*",
+    "*_HOST*",
 ];
 
 /// Cheap superset for `compgen -X` (bash tests every export against every pattern there).
 const CANDIDATE_NAME_GLOBS: &[&str] = &[
-    "*TOKEN*", "*KEY*", "*SECRET*", "*PASS*", "*PWD*", "*AUTH*", "*BEARER*", "*DSN*", "*CRED*",
-    "*COOKIE*", "*WEBHOOK*", "*_CLIENT_ID", "*UR[LI]*", "*PROXY*", "*DATABASE*", "*CONN*",
+    "*TOKEN*",
+    "*KEY*",
+    "*SECRET*",
+    "*PASS*",
+    "*PWD*",
+    "*AUTH*",
+    "*BEARER*",
+    "*DSN*",
+    "*CRED*",
+    "*COOKIE*",
+    "*WEBHOOK*",
+    "*_CLIENT_ID",
+    "*UR[LI]*",
+    "*PROXY*",
+    "*DATABASE*",
+    "*CONN*",
     "*_HOST*",
 ];
 
@@ -221,7 +241,12 @@ impl SecretHandoff {
         names
     }
 
-    pub fn record(&self, snapshot_path: &str, generation: &str, declarations: BTreeMap<String, String>) {
+    pub fn record(
+        &self,
+        snapshot_path: &str,
+        generation: &str,
+        declarations: BTreeMap<String, String>,
+    ) {
         if generation.is_empty() {
             return;
         }
@@ -285,10 +310,7 @@ impl SecretHandoff {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -309,7 +331,11 @@ pub fn file_generation(path: &Path) -> String {
     let Some(rest) = head.strip_prefix(GEN_PREFIX) else {
         return String::new();
     };
-    rest.split(['\n', '\r']).next().unwrap_or_default().trim().to_owned()
+    rest.split(['\n', '\r'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
 }
 
 /// Marker strings for a session's secret stdout channel.
@@ -349,7 +375,11 @@ pub fn split_secret_marker(
 
 /// Bash function that prints credential-shaped exports to stdout as NUL-delimited
 /// `NAME=<declare -p>\0` records and removes them from the shell before `export -p` runs.
-pub fn secret_dump_function(secret_names: &[String], start_marker: &str, end_marker: &str) -> String {
+pub fn secret_dump_function(
+    secret_names: &[String],
+    start_marker: &str,
+    end_marker: &str,
+) -> String {
     let names: Vec<String> = secret_names
         .iter()
         .filter(|name| valid_env_name(name))
@@ -409,13 +439,12 @@ mod tests {
         fs::write(&snap, format!("{GEN_PREFIX}gen-1\n")).unwrap();
         let handoff = SecretHandoff::new();
         let mut declarations = BTreeMap::new();
-        declarations.insert(
-            "TOKEN".to_owned(),
-            "declare -x TOKEN=\"a b\"".to_owned(),
-        );
+        declarations.insert("TOKEN".to_owned(), "declare -x TOKEN=\"a b\"".to_owned());
         handoff.record(snap.to_string_lossy().as_ref(), "gen-1", declarations);
         assert_eq!(
-            handoff.restore_payload(snap.to_string_lossy().as_ref()).as_deref(),
+            handoff
+                .restore_payload(snap.to_string_lossy().as_ref())
+                .as_deref(),
             Some("declare -x TOKEN=\"a b\"\n")
         );
         assert_eq!(handoff.names(), vec!["TOKEN".to_owned()]);
@@ -428,12 +457,13 @@ mod tests {
     #[test]
     fn secret_marker_split_accepts_payloads_larger_than_the_cwd_window() {
         let payload = "TOKEN=declare -x TOKEN=\"".to_owned() + &"x".repeat(80_000) + "\"";
-        let raw = format!(
-            "out\n\n__START__{payload}__END__\nrest\n"
-        );
+        let raw = format!("out\n\n__START__{payload}__END__\nrest\n");
         let (value, cleaned) = split_secret_marker(&raw, "__START__", "__END__").unwrap();
         assert_eq!(value.unwrap().len(), payload.len());
-        assert!(cleaned.starts_with("out\n") && cleaned.ends_with("rest\n"), "{cleaned:?}");
+        assert!(
+            cleaned.starts_with("out\n") && cleaned.ends_with("rest\n"),
+            "{cleaned:?}"
+        );
         assert!(split_secret_marker("no markers", "__START__", "__END__").is_none());
         let no_newline = "abc\nxxxxx\n__START__x__END__\n__NEXT__";
         let (_, cleaned) = split_secret_marker(no_newline, "__START__", "__END__").unwrap();

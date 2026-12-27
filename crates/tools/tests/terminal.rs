@@ -602,7 +602,6 @@ async fn sandbox_backend_spills_redacted_overflow_output() {
     );
 }
 
-
 #[tokio::test]
 async fn shell_secret_handoff_keeps_secrets_out_of_snapshot_but_working() {
     let dir = tempfile::tempdir().unwrap();
@@ -693,13 +692,7 @@ async fn degraded_mode_fail_returns_error_envelope_instead_of_warn() {
     .unwrap();
     let terminal = terminal(&workspace, &profile);
     let session = SessionId::try_from("sess-fail".to_owned()).unwrap();
-    let result = run(
-        &terminal,
-        &session,
-        "f1",
-        json!({"command": "echo hi"}),
-    )
-    .await;
+    let result = run(&terminal, &session, "f1", json!({"command": "echo hi"})).await;
     assert_eq!(result["status"], "error", "{result}");
     assert!(
         result["error"]
@@ -743,11 +736,11 @@ async fn verification_ledger_records_pipeline_evidence_and_persists_status() {
     assert_eq!(passed["exit_code"], 0, "{passed}");
     assert_eq!(passed["pipeline_status"], json!([0, 0]), "{passed}");
     assert_eq!(
-        passed["verification_evidence"]["status"], "passed", "{passed}"
+        passed["verification_evidence"]["status"], "passed",
+        "{passed}"
     );
     assert_eq!(
-        passed["verification_evidence"]["canonical_command"],
-        "scripts/run_tests.sh",
+        passed["verification_evidence"]["canonical_command"], "scripts/run_tests.sh",
         "{passed}"
     );
     assert!(profile.join("verification_evidence.db").is_file());
@@ -763,11 +756,7 @@ async fn verification_ledger_records_pipeline_evidence_and_persists_status() {
     );
 
     // Leading verifier failure is attributed from the pipeline's own PIPESTATUS.
-    std::fs::write(
-        workspace.join("scripts").join("run_tests.sh"),
-        "exit 3\n",
-    )
-    .unwrap();
+    std::fs::write(workspace.join("scripts").join("run_tests.sh"), "exit 3\n").unwrap();
     let failed = run(
         &terminal,
         &session,
@@ -778,6 +767,7 @@ async fn verification_ledger_records_pipeline_evidence_and_persists_status() {
     assert_eq!(failed["exit_code"], 0, "{failed}");
     assert_eq!(failed["pipeline_status"], json!([3, 0]), "{failed}");
     assert_eq!(
-        failed["verification_evidence"]["status"], "failed", "{failed}"
+        failed["verification_evidence"]["status"], "failed",
+        "{failed}"
     );
 }

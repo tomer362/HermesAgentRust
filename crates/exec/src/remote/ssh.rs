@@ -787,17 +787,21 @@ impl SshTransport {
         args
     }
 
-    async fn run_ssh_checked(
-        &self,
-        remote_command: &str,
-        timeout: Duration,
-    ) -> io::Result<String> {
-        let (code, stdout, stderr) =
-            run_command_capture(&self.ssh_binary, &self.ssh_args(remote_command), timeout, None)
-                .await?;
+    async fn run_ssh_checked(&self, remote_command: &str, timeout: Duration) -> io::Result<String> {
+        let (code, stdout, stderr) = run_command_capture(
+            &self.ssh_binary,
+            &self.ssh_args(remote_command),
+            timeout,
+            None,
+        )
+        .await?;
         if code != 0 {
             let detail = stderr.trim();
-            let detail = if detail.is_empty() { stdout.trim() } else { detail };
+            let detail = if detail.is_empty() {
+                stdout.trim()
+            } else {
+                detail
+            };
             return Err(io::Error::other(format!(
                 "ssh remote command failed (rc={code}): {detail}"
             )));
@@ -835,26 +839,15 @@ impl SshTransport {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         if !parent.is_empty() {
-            self.run_ssh_checked(
-                &quoted_mkdir_command(&[parent]),
-                Duration::from_secs(10),
-            )
-            .await?;
+            self.run_ssh_checked(&quoted_mkdir_command(&[parent]), Duration::from_secs(10))
+                .await?;
         }
         let args =
             scp_upload_args_with_control(&self.control_dir, &self.config, host_path, remote_path);
-        let (code, _stdout, stderr) = run_command_capture(
-            &self.scp_binary,
-            &args,
-            Duration::from_secs(30),
-            None,
-        )
-        .await?;
+        let (code, _stdout, stderr) =
+            run_command_capture(&self.scp_binary, &args, Duration::from_secs(30), None).await?;
         if code != 0 {
-            return Err(io::Error::other(format!(
-                "scp failed: {}",
-                stderr.trim()
-            )));
+            return Err(io::Error::other(format!("scp failed: {}", stderr.trim())));
         }
         Ok(())
     }
@@ -863,12 +856,9 @@ impl SshTransport {
         if remote_paths.is_empty() {
             return Ok(());
         }
-        self.run_ssh_checked(
-            &quoted_rm_command(remote_paths),
-            Duration::from_secs(10),
-        )
-        .await
-        .map(|_| ())
+        self.run_ssh_checked(&quoted_rm_command(remote_paths), Duration::from_secs(10))
+            .await
+            .map(|_| ())
     }
 
     pub async fn ssh_bulk_upload(&self, files: &[(String, String)]) -> io::Result<()> {
@@ -919,18 +909,10 @@ impl SshTransport {
         let home = self.remote_home().await;
         let rel_base = format!("{home}/.hermes");
         let rel_base = rel_base.trim_start_matches('/');
-        let remote = format!(
-            "tar cf - --exclude='*.sock' -C / {}",
-            shell_quote(rel_base)
-        );
+        let remote = format!("tar cf - --exclude='*.sock' -C / {}", shell_quote(rel_base));
         let args = self.ssh_args(&remote);
-        let (code, stderr) = run_command_to_file(
-            &self.ssh_binary,
-            &args,
-            dest,
-            Duration::from_secs(120),
-        )
-        .await?;
+        let (code, stderr) =
+            run_command_to_file(&self.ssh_binary, &args, dest, Duration::from_secs(120)).await?;
         if code != 0 {
             let stderr = String::from_utf8_lossy(&stderr);
             let lines: Vec<&str> = stderr
@@ -966,12 +948,7 @@ impl SyncTransport for SshTransport {
     async fn bulk_upload(&self, files: &[(PathBuf, String)]) -> io::Result<()> {
         let pairs: Vec<(String, String)> = files
             .iter()
-            .map(|(host, remote)| {
-                (
-                    host.to_string_lossy().into_owned(),
-                    remote.clone(),
-                )
-            })
+            .map(|(host, remote)| (host.to_string_lossy().into_owned(), remote.clone()))
             .collect();
         self.ssh_bulk_upload(&pairs).await
     }
@@ -1029,7 +1006,10 @@ async fn run_command_capture(
         Ok(status) => status?,
         Err(_) => {
             let _ = child.kill().await;
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "ssh command timed out"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ssh command timed out",
+            ));
         }
     };
     let stdout = out_reader.await.unwrap_or_default();
@@ -1087,7 +1067,10 @@ async fn run_command_to_file(
         Ok(status) => status?,
         Err(_) => {
             let _ = child.kill().await;
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "ssh bulk download timed out"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ssh bulk download timed out",
+            ));
         }
     };
     let _ = write.await;
@@ -1150,7 +1133,10 @@ impl SshBackend {
     }
 
     pub fn sync_manager(&self) -> Option<Arc<FileSyncManager>> {
-        self.sync_manager.lock().ok().and_then(|guard| guard.clone())
+        self.sync_manager
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// Build an SSH sync transport bound to this backend's control directory.
@@ -1749,10 +1735,7 @@ mod tests {
         cfg.control_dir = Some(dir.path().join("control"));
         let backend = SshBackend::new(cfg);
         assert_eq!(backend.remote_home().await, "/home/alice");
-        assert_eq!(
-            backend.ensure_remote_dirs().await.unwrap(),
-            "/home/alice"
-        );
+        assert_eq!(backend.ensure_remote_dirs().await.unwrap(), "/home/alice");
         let source = dir.path().join("local.txt");
         fs::write(&source, "hello").unwrap();
         backend
@@ -1802,8 +1785,14 @@ mod tests {
             .await
             .unwrap();
         let ssh_calls = fs::read_to_string(&ssh_log).unwrap();
-        assert!(ssh_calls.contains("rm -f /home/alice/.hermes/skills/a.txt"), "{ssh_calls}");
-        assert!(ssh_calls.contains("tar cf - --exclude='*.sock'"), "{ssh_calls}");
+        assert!(
+            ssh_calls.contains("rm -f /home/alice/.hermes/skills/a.txt"),
+            "{ssh_calls}"
+        );
+        assert!(
+            ssh_calls.contains("tar cf - --exclude='*.sock'"),
+            "{ssh_calls}"
+        );
         assert!(ssh_calls.contains("echo $HOME"), "{ssh_calls}");
     }
 

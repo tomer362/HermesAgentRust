@@ -52,7 +52,14 @@ const PROJECT_MARKERS: &[&str] = &[
 ];
 
 const VERIFY_TARGETS: [&str; 8] = [
-    "test", "tests", "lint", "typecheck", "check", "build", "fmt", "format",
+    "test",
+    "tests",
+    "lint",
+    "typecheck",
+    "check",
+    "build",
+    "fmt",
+    "format",
 ];
 const MAX_VERIFY_COMMANDS: usize = 8;
 
@@ -541,7 +548,14 @@ fn skip_wrapper(tokens: &[String], index: usize) -> Option<usize> {
     let mut i = index + 1;
     match tokens[index].as_str() {
         "timeout" => {
-            let flags = ["-p", "--preserve-status", "-f", "--foreground", "-v", "--verbose"];
+            let flags = [
+                "-p",
+                "--preserve-status",
+                "-f",
+                "--foreground",
+                "-v",
+                "--verbose",
+            ];
             let valued = ["-s", "--signal", "-k", "--kill-after"];
             while i < tokens.len() && tokens[i].starts_with('-') && tokens[i] != "--" {
                 i += wrapper_width(&tokens[i], &flags, &valued)?;
@@ -595,10 +609,8 @@ fn strip_command_prefix(tokens: &[String]) -> Vec<String> {
     while i < tokens.len() {
         if matches!(tokens[i].as_str(), "command" | "time" | "noglob") {
             i += 1;
-        } else if matches!(
-            tokens[i].as_str(),
-            "timeout" | "nice" | "nohup" | "stdbuf"
-        ) && let Some(child) = skip_wrapper(tokens, i)
+        } else if matches!(tokens[i].as_str(), "timeout" | "nice" | "nohup" | "stdbuf")
+            && let Some(child) = skip_wrapper(tokens, i)
         {
             i = child;
         } else {
@@ -629,8 +641,7 @@ fn interpreter_family(token: &str) -> Option<&'static str> {
         "ruby" => "ruby",
         "perl" => "perl",
         _ => {
-            let prefix = name
-                .trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
+            let prefix = name.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
             match prefix {
                 "python" => "python",
                 "node" => "node",
@@ -644,7 +655,9 @@ fn interpreter_family(token: &str) -> Option<&'static str> {
 }
 
 fn harmless_interpreter_flag(token: &str) -> bool {
-    let re = Regex::new(r"^-(?:[IBuEsSOd]+|3(?:\.\d+)?|[WX].*)$").ok().unwrap();
+    let re = Regex::new(r"^-(?:[IBuEsSOd]+|3(?:\.\d+)?|[WX].*)$")
+        .ok()
+        .unwrap();
     re.is_match(token)
 }
 
@@ -714,8 +727,7 @@ fn find_canonical_match<'a>(
             continue;
         }
         for (index, segment) in segments.iter().enumerate() {
-            let candidate_tokens =
-                normalize_tokens(&strip_command_prefix(&segment.tokens));
+            let candidate_tokens = normalize_tokens(&strip_command_prefix(&segment.tokens));
             let status = segment_status(&segments, index, exit_code, pipeline_status);
             if status.is_none() && attributed {
                 continue;
@@ -829,16 +841,14 @@ fn ad_hoc_args(tokens: &[String], root: &Path) -> Option<Vec<String>> {
         name == "python"
             || name == "python3"
             || name == "py"
-            || name
-                .strip_prefix("python")
-                .is_some_and(|suffix| {
-                    !suffix.is_empty()
-                        && suffix
-                            .chars()
-                            .all(|ch| ch.is_ascii_digit() || ch == '.')
-                })
+            || name.strip_prefix("python").is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+            })
     };
-    let interpreter = if Path::new(command).file_name().and_then(|name| name.to_str()) == Some("env")
+    let interpreter = if Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("env")
         && candidate.get(1).is_some_and(|token| is_interpreter(token))
     {
         1
@@ -879,38 +889,43 @@ fn classify_in_workspace(
     output: &str,
     pipeline_status: Option<&[i64]>,
 ) -> Option<VerificationEvidence> {
-    let (canonical, kind, scope, status) =
-        if let Some((canonical, trailing, Some(status))) =
-            find_canonical_match(command, &facts.verify_commands, exit_code, pipeline_status, true)
-        {
-            let kind = kind_for_command(canonical);
-            let scope = if trailing.iter().any(|arg| looks_like_target(arg)) {
-                "targeted"
-            } else {
-                "full"
-            };
-            (canonical.to_owned(), kind, scope.to_owned(), status)
+    let (canonical, kind, scope, status) = if let Some((canonical, trailing, Some(status))) =
+        find_canonical_match(
+            command,
+            &facts.verify_commands,
+            exit_code,
+            pipeline_status,
+            true,
+        ) {
+        let kind = kind_for_command(canonical);
+        let scope = if trailing.iter().any(|arg| looks_like_target(arg)) {
+            "targeted"
         } else {
-            if !facts.verify_commands.is_empty()
-                || find_ad_hoc_match(command, &facts.root, exit_code).is_none()
-            {
-                return None;
-            }
-            let segments = split_shell_segments(command)?;
-            let status = segments
-                .iter()
-                .enumerate()
-                .find_map(|(index, _)| {
-                    ad_hoc_args(&segments[index].tokens, &facts.root)
-                        .and(segment_status(&segments, index, exit_code, pipeline_status))
-                })?;
-            (
-                "ad-hoc verification script".to_owned(),
-                "ad_hoc".to_owned(),
-                "targeted".to_owned(),
-                status,
-            )
+            "full"
         };
+        (canonical.to_owned(), kind, scope.to_owned(), status)
+    } else {
+        if !facts.verify_commands.is_empty()
+            || find_ad_hoc_match(command, &facts.root, exit_code).is_none()
+        {
+            return None;
+        }
+        let segments = split_shell_segments(command)?;
+        let status = segments.iter().enumerate().find_map(|(index, _)| {
+            ad_hoc_args(&segments[index].tokens, &facts.root).and(segment_status(
+                &segments,
+                index,
+                exit_code,
+                pipeline_status,
+            ))
+        })?;
+        (
+            "ad-hoc verification script".to_owned(),
+            "ad_hoc".to_owned(),
+            "targeted".to_owned(),
+            status,
+        )
+    };
     let cwd_resolved = resolve_dir(cwd);
     Some(VerificationEvidence {
         id: None,
@@ -983,10 +998,7 @@ fn prune_old_events(connection: &Connection, session_id: &str, root: &str) -> ru
     Ok(())
 }
 
-fn insert_evidence(
-    profile: &Path,
-    evidence: VerificationEvidence,
-) -> Option<VerificationEvidence> {
+fn insert_evidence(profile: &Path, evidence: VerificationEvidence) -> Option<VerificationEvidence> {
     let created_at = now_text();
     let connection = connect(profile).ok()?;
     connection
@@ -1098,7 +1110,12 @@ pub fn record_verify_run(
         command: "hermes verify".to_owned(),
         canonical_command: "hermes verify".to_owned(),
         kind: "verify".to_owned(),
-        scope: if scope == "targeted" { "targeted" } else { "full" }.to_owned(),
+        scope: if scope == "targeted" {
+            "targeted"
+        } else {
+            "full"
+        }
+        .to_owned(),
         status: if ok { "passed" } else { "failed" }.to_owned(),
         exit_code: if ok { 0 } else { 1 },
         cwd: resolved.to_string_lossy().into_owned(),
@@ -1325,11 +1342,7 @@ mod tests {
     use super::*;
 
     fn python_project(root: &Path) {
-        fs::write(
-            root.join("pyproject.toml"),
-            "[tool.pytest.ini_options]\n",
-        )
-        .unwrap();
+        fs::write(root.join("pyproject.toml"), "[tool.pytest.ini_options]\n").unwrap();
     }
 
     fn node_project(root: &Path) {
@@ -1395,7 +1408,12 @@ mod tests {
             )
             .is_none()
         );
-        for command in ["pytest || true", "pytest ; true", "pytest | tee log", "pytest &"] {
+        for command in [
+            "pytest || true",
+            "pytest ; true",
+            "pytest | tee log",
+            "pytest &",
+        ] {
             assert!(
                 classify_verification_command(command, dir.path(), "s1", 0, "", None).is_none(),
                 "{command}"
@@ -1410,8 +1428,7 @@ mod tests {
             "nice -n 5 pytest -q",
             "stdbuf -oL nohup pytest -q",
         ] {
-            let evidence =
-                classify_verification_command(command, dir.path(), "s1", 0, "", None);
+            let evidence = classify_verification_command(command, dir.path(), "s1", 0, "", None);
             assert!(evidence.is_some(), "{command} should classify");
         }
         let targeted = classify_verification_command(
@@ -1436,16 +1453,13 @@ mod tests {
         node_project(dir.path());
         let facts = project_facts(dir.path()).unwrap();
         assert!(facts.verify_commands.contains(&"pnpm run test".to_owned()));
-        assert!(facts.verify_commands.contains(&"scripts/run_tests.sh".to_owned()));
-        let lint = classify_verification_command(
-            "pnpm run lint",
-            dir.path(),
-            "s1",
-            0,
-            "",
-            None,
-        )
-        .unwrap();
+        assert!(
+            facts
+                .verify_commands
+                .contains(&"scripts/run_tests.sh".to_owned())
+        );
+        let lint =
+            classify_verification_command("pnpm run lint", dir.path(), "s1", 0, "", None).unwrap();
         assert_eq!(lint.kind, "lint");
         let wrapped = classify_verification_command(
             "env CI=1 bash scripts/run_tests.sh tests/test_widget.py",
@@ -1458,15 +1472,9 @@ mod tests {
         .unwrap();
         assert_eq!(wrapped.canonical_command, "scripts/run_tests.sh");
         assert_eq!(wrapped.scope, "targeted");
-        let script = classify_verification_command(
-            "./scripts/run_tests.sh",
-            dir.path(),
-            "s1",
-            0,
-            "",
-            None,
-        )
-        .unwrap();
+        let script =
+            classify_verification_command("./scripts/run_tests.sh", dir.path(), "s1", 0, "", None)
+                .unwrap();
         assert_eq!(script.canonical_command, "scripts/run_tests.sh");
     }
 
@@ -1491,10 +1499,7 @@ mod tests {
         // Persisted across fresh connections.
         let status = verification_status(profile, "s1", dir.path());
         assert_eq!(status.status, "failed");
-        assert_eq!(
-            status.evidence.unwrap()["canonical_command"],
-            "pytest"
-        );
+        assert_eq!(status.evidence.unwrap()["canonical_command"], "pytest");
         // Disabled ledger is inert and never creates the DB.
         let disabled_profile = profile_with_ledger(false);
         assert!(
@@ -1532,8 +1537,8 @@ mod tests {
             "unverified"
         );
         // A full workspace verify pass clears the stale state for other sessions too.
-        let verify = record_verify_run(profile, dir.path(), "default", true, "full", "all green")
-            .unwrap();
+        let verify =
+            record_verify_run(profile, dir.path(), "default", true, "full", "all green").unwrap();
         assert_eq!(verify.kind, "verify");
         assert_eq!(
             verification_status(profile, "s1", dir.path()).status,

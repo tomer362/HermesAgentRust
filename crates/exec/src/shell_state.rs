@@ -723,7 +723,11 @@ mod tests {
             false,
         );
         let out = run_bash(&script, &[], stdin.as_deref());
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let parsed = state.parse_output(&String::from_utf8_lossy(&out.stdout));
         assert_eq!(
             parsed.output.trim(),
@@ -738,13 +742,25 @@ mod tests {
             false,
         );
         let out = run_bash(&script, &[], stdin.as_deref());
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let _ = state.parse_output(&String::from_utf8_lossy(&out.stdout));
-        assert!(!std::fs::read_to_string(&snap).unwrap().contains("BIG_TOKEN"));
+        assert!(
+            !std::fs::read_to_string(&snap)
+                .unwrap()
+                .contains("BIG_TOKEN")
+        );
         let (script, stdin) =
             state.prepare_wrapped_command("printf '%s' \"${#BIG_TOKEN}\"", &work, false);
         let out = run_bash(&script, &[], stdin.as_deref());
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let parsed = state.parse_output(&String::from_utf8_lossy(&out.stdout));
         assert_eq!(parsed.output.trim(), "80000");
     }

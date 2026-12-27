@@ -230,20 +230,19 @@ fn missing_directory_path_fails_without_panicking() {
     assert!(!stderr(&output).is_empty());
 }
 
-
 #[test]
 fn verify_records_workspace_evidence_when_ledger_enabled() {
     let temporary = TempDir::new().unwrap();
     let home = temporary.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(
-        home.join("config.yaml"),
-        "agent:\n  verify_on_stop: true\n",
-    )
-    .unwrap();
+    std::fs::write(home.join("config.yaml"), "agent:\n  verify_on_stop: true\n").unwrap();
     let project = temporary.path().join("project");
     std::fs::create_dir_all(project.join(".hermes")).unwrap();
-    std::fs::write(project.join("pyproject.toml"), "[tool.pytest.ini_options]\n").unwrap();
+    std::fs::write(
+        project.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\n",
+    )
+    .unwrap();
     let ok_command = if cfg!(windows) { "echo ok" } else { "echo ok" };
     std::fs::write(
         project.join(".hermes/environment.json"),
@@ -255,17 +254,19 @@ fn verify_records_workspace_evidence_when_ledger_enabled() {
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
         .env("HERMES_HOME", &home)
-        .args(["verify", project.to_str().unwrap(), "--json", "--skip-start"])
+        .args([
+            "verify",
+            project.to_str().unwrap(),
+            "--json",
+            "--skip-start",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let db = home.join("verification_evidence.db");
     assert!(db.is_file(), "verification ledger database was not created");
-    let status = hermes_sqlite::verification_evidence::verification_status(
-        &home,
-        "default",
-        &project,
-    );
+    let status =
+        hermes_sqlite::verification_evidence::verification_status(&home, "default", &project);
     assert_eq!(status.status, "passed", "{status:?}");
     // --skip-start/--phase subsets are recorded as targeted, not as a full workspace pass.
     assert_eq!(

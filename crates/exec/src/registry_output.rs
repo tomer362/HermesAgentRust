@@ -74,7 +74,8 @@ pub fn adoptable_log(path: &str, output_dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let log = PathBuf::from(path);
-    if log.parent() != Some(output_dir) || log.extension().and_then(|ext| ext.to_str()) != Some("log")
+    if log.parent() != Some(output_dir)
+        || log.extension().and_then(|ext| ext.to_str()) != Some("log")
     {
         return None;
     }
@@ -248,10 +249,7 @@ mod tests {
             adoptable_log(&logs.join("proc_abc.txt").to_string_lossy(), &logs),
             None
         );
-        assert_eq!(
-            adoptable_log("../proc_abc.log", &logs),
-            None
-        );
+        assert_eq!(adoptable_log("../proc_abc.log", &logs), None);
     }
 
     #[test]

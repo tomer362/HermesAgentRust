@@ -186,13 +186,13 @@ pub use subagent_status::{
     update_subagent_lineage_status,
 };
 pub use tool_pin::{stored_tool_pin, write_tool_pin};
+pub use usage_analytics::{
+    AuxTaskUsage, DailyUsage, UsageAnalyticsReport, UsageRouteRow, usage_analytics_report,
+};
 pub use verification_evidence::{
     ProjectFacts, VerificationEvidence, VerificationStatus, classify_verification_command,
     ledger_enabled, mark_workspace_edited, project_facts, record_terminal_result,
     record_verify_run, verification_status,
-};
-pub use usage_analytics::{
-    AuxTaskUsage, DailyUsage, UsageAnalyticsReport, UsageRouteRow, usage_analytics_report,
 };
 pub use webhook_ledger::{
     CoalescePendingRow, MAX_COALESCE_ROWS as MAX_WEBHOOK_COALESCE_ROWS,

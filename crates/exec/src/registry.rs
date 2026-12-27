@@ -1001,10 +1001,7 @@ impl Shared {
                             .and_then(Value::as_str)
                             .and_then(|raw| adoptable_log(raw, dir))
                     })
-                    .filter(|log| {
-                        log.exists()
-                            && (exit_path(log).exists() || fate == "running")
-                    });
+                    .filter(|log| log.exists() && (exit_path(log).exists() || fate == "running"));
                 if fate == "running" || log_handoff.is_some() {
                     entries.push(Value::Object(obj.clone()));
                 }
@@ -1618,14 +1615,11 @@ impl Registry {
                         .and_then(Value::as_f64)
                         .map(|value| value as i64)
                 });
-            let log_path = settings
-                .output_dir
-                .as_deref()
-                .and_then(|dir| {
-                    obj.get("output_log")
-                        .and_then(Value::as_str)
-                        .and_then(|raw| adoptable_log(raw, dir))
-                });
+            let log_path = settings.output_dir.as_deref().and_then(|dir| {
+                obj.get("output_log")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| adoptable_log(raw, dir))
+            });
             let mut fate = Self::detached_fate(settings.probe.as_ref(), pid, expected_start);
             if log_path.is_some() {
                 // A worker spawn's output log and recorded exit outlive both the spawner and the
@@ -1760,7 +1754,9 @@ impl Registry {
                 notify_on_complete,
                 heartbeat_seconds,
             });
-            lock(&self.shared.inner).processes.push(Arc::clone(&process));
+            lock(&self.shared.inner)
+                .processes
+                .push(Arc::clone(&process));
             if let Some(log) = log_path {
                 supervise_log_adoption(Arc::clone(&process), backend.clone(), log);
             }
@@ -4410,10 +4406,7 @@ mod depth_tests {
         assert_eq!(waited["status"], "exited", "{waited}");
         assert_eq!(waited["exit_code"], 0, "{waited}");
         let log = registry.read_log(process.id(), None, 50);
-        assert!(
-            log["output"].as_str().unwrap().contains("LOG_OK"),
-            "{log}"
-        );
+        assert!(log["output"].as_str().unwrap().contains("LOG_OK"), "{log}");
         assert_eq!(recorded_exit_code(&log_path), Some(0));
         #[cfg(unix)]
         {
@@ -4463,18 +4456,17 @@ mod depth_tests {
                 SpawnOptions::default(),
             )
             .unwrap();
-        let ids: Vec<String> = serde_json::from_str::<Vec<Value>>(
-            &fs::read_to_string(&checkpoint).unwrap(),
-        )
-        .unwrap()
-        .into_iter()
-        .filter_map(|entry| {
-            entry
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect();
+        let ids: Vec<String> =
+            serde_json::from_str::<Vec<Value>>(&fs::read_to_string(&checkpoint).unwrap())
+                .unwrap()
+                .into_iter()
+                .filter_map(|entry| {
+                    entry
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
         assert!(ids.contains(&"proc_worker".to_owned()), "{ids:?}");
         assert!(ids.contains(&owner.id().to_owned()), "{ids:?}");
 
@@ -4492,14 +4484,15 @@ mod depth_tests {
         let polled = successor.poll("proc_worker");
         assert_eq!(polled["status"], "exited", "{polled}");
         assert_eq!(polled["exit_code"], 0, "{polled}");
-        assert!(successor_backend.signals().is_empty(), "recycled PID never signalled");
         assert!(
-            successor
-                .read_log("proc_worker", None, 50)["output"]
+            successor_backend.signals().is_empty(),
+            "recycled PID never signalled"
+        );
+        assert!(
+            successor.read_log("proc_worker", None, 50)["output"]
                 .as_str()
                 .unwrap()
                 .contains("serving")
         );
     }
-
 }

@@ -1450,10 +1450,7 @@ impl DockerBackend {
         env_names: &[String],
         interactive: bool,
     ) -> Vec<String> {
-        let mut args = vec![
-            docker.to_string_lossy().into_owned(),
-            "exec".to_owned(),
-        ];
+        let mut args = vec![docker.to_string_lossy().into_owned(), "exec".to_owned()];
         if interactive {
             args.push("-i".to_owned());
         }

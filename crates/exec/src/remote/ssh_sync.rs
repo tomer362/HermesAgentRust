@@ -197,7 +197,11 @@ impl FileSyncManager {
     {
         self.upload_only_host_paths = paths
             .into_iter()
-            .map(|path| resolve_abs(Path::new(path.as_ref())).to_string_lossy().into_owned())
+            .map(|path| {
+                resolve_abs(Path::new(path.as_ref()))
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
     }
 
@@ -227,9 +231,9 @@ impl FileSyncManager {
         {
             let state = self.state.lock().unwrap();
             if !force
-                && state.last_sync_time.is_some_and(|last| {
-                    now - last < self.sync_interval && now >= last
-                })
+                && state
+                    .last_sync_time
+                    .is_some_and(|last| now - last < self.sync_interval && now >= last)
             {
                 return Ok(0);
             }
@@ -259,7 +263,11 @@ impl FileSyncManager {
     async fn sync_transaction(
         &self,
         current_files: &[(String, String)],
-    ) -> io::Result<(usize, HashMap<String, FileSignature>, HashMap<String, String>)> {
+    ) -> io::Result<(
+        usize,
+        HashMap<String, FileSignature>,
+        HashMap<String, String>,
+    )> {
         let (prev_synced, prev_hashes) = {
             let state = self.state.lock().unwrap();
             (state.synced_files.clone(), state.pushed_hashes.clone())
@@ -328,11 +336,7 @@ impl FileSyncManager {
             .map(|(host, _)| host.clone())
     }
 
-    fn infer_host_path(
-        &self,
-        remote_path: &str,
-        mapping: &[(String, String)],
-    ) -> Option<String> {
+    fn infer_host_path(&self, remote_path: &str, mapping: &[(String, String)]) -> Option<String> {
         for (host, remote) in mapping {
             let host_path = Path::new(host);
             if self.is_upload_only(host) {
@@ -432,9 +436,11 @@ impl FileSyncManager {
 
     async fn sync_back_once(&self) -> Result<usize, String> {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let tar_path = directory
-            .path()
-            .join(format!("{}{}.tar", SYNC_BACK_TEMP_PREFIX, std::process::id()));
+        let tar_path = directory.path().join(format!(
+            "{}{}.tar",
+            SYNC_BACK_TEMP_PREFIX,
+            std::process::id()
+        ));
         self.transport
             .bulk_download(&tar_path)
             .await
@@ -581,10 +587,7 @@ pub fn cleanup_stale_sync_back_temp(
             continue;
         }
         let owner_part = rest.split('-').next().unwrap_or("");
-        let alive = owner_part
-            .parse::<u32>()
-            .map(&owner_alive)
-            .unwrap_or(true);
+        let alive = owner_part.parse::<u32>().map(&owner_alive).unwrap_or(true);
         let modified = metadata
             .modified()
             .ok()
@@ -623,10 +626,10 @@ mod tests {
     #[async_trait]
     impl SyncTransport for FakeTransport {
         async fn upload(&self, host_path: &Path, remote_path: &str) -> io::Result<()> {
-            self.uploads.lock().unwrap().push((
-                fs::read_to_string(host_path)?,
-                remote_path.to_owned(),
-            ));
+            self.uploads
+                .lock()
+                .unwrap()
+                .push((fs::read_to_string(host_path)?, remote_path.to_owned()));
             Ok(())
         }
         async fn delete(&self, remote_paths: &[String]) -> io::Result<()> {
@@ -675,10 +678,7 @@ mod tests {
         assert_eq!(manager.sync(true).await.unwrap(), 0, "unchanged skipped");
         fs::write(&host, "v2").unwrap();
         assert_eq!(manager.sync(true).await.unwrap(), 1);
-        assert_eq!(
-            transport.uploads.lock().unwrap().last().unwrap().0,
-            "v2"
-        );
+        assert_eq!(transport.uploads.lock().unwrap().last().unwrap().0, "v2");
         // Same bytes rewritten (same-size replacing) still confirms by content, no upload.
         let mtime = fs::metadata(&host).unwrap().modified().unwrap();
         fs::write(&host, "v2").unwrap();
@@ -729,14 +729,8 @@ mod tests {
             transport.clone(),
         )
         .with_max_bytes(1_000_000);
-        manager.seed_pushed_hash(
-            "/root/.hermes/skill.py",
-            &sha256_bytes(b"v1"),
-        );
-        manager.seed_pushed_hash(
-            "/root/.hermes/cred.json",
-            &sha256_bytes(b"host-secret"),
-        );
+        manager.seed_pushed_hash("/root/.hermes/skill.py", &sha256_bytes(b"v1"));
+        manager.seed_pushed_hash("/root/.hermes/cred.json", &sha256_bytes(b"host-secret"));
         manager.set_upload_only_host_paths([secret_str.as_str()]);
         assert_eq!(manager.sync_back().await.unwrap(), 2);
         assert_eq!(fs::read_to_string(&host).unwrap(), "v2");
@@ -770,16 +764,16 @@ mod tests {
     fn builders_and_temp_cleanup_match_upstream_rules() {
         assert_eq!(fallback_remote_home("root"), "/root");
         assert_eq!(fallback_remote_home("alice"), "/home/alice");
-        assert_eq!(parse_remote_home("  /srv/home/alice \n", "alice"), "/srv/home/alice");
+        assert_eq!(
+            parse_remote_home("  /srv/home/alice \n", "alice"),
+            "/srv/home/alice"
+        );
         assert_eq!(parse_remote_home("  \n", "alice"), "/home/alice");
         assert_eq!(
             quoted_mkdir_command(&["/a b".to_owned(), "/c".to_owned()]),
             "mkdir -p '/a b' /c"
         );
-        assert_eq!(
-            quoted_rm_command(&["/x".to_owned()]),
-            "rm -f /x"
-        );
+        assert_eq!(quoted_rm_command(&["/x".to_owned()]), "rm -f /x");
         assert_eq!(
             unique_parent_dirs(&[
                 ("h".to_owned(), "/base/skills/a".to_owned()),
@@ -808,7 +802,12 @@ mod tests {
                 .write(true)
                 .open(path)
                 .unwrap()
-                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs_f64(now - SYNC_BACK_STALE_SECONDS as f64 - 60.0))
+                .set_modified(
+                    UNIX_EPOCH
+                        + std::time::Duration::from_secs_f64(
+                            now - SYNC_BACK_STALE_SECONDS as f64 - 60.0,
+                        ),
+                )
                 .unwrap();
         }
         let alive = |pid: u32| pid == 1;

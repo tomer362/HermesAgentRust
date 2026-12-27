@@ -1164,12 +1164,7 @@ pub fn run(args: VerifyArgs) -> i32 {
             .phases
             .iter()
             .filter(|phase| !phase.output_tail.trim().is_empty())
-            .map(|phase| {
-                format!(
-                    "[{}] {}\n{}",
-                    phase.phase, phase.command, phase.output_tail
-                )
-            })
+            .map(|phase| format!("[{}] {}\n{}", phase.phase, phase.command, phase.output_tail))
             .collect();
         if let Some(readiness) = &result.readiness {
             tails.push(format!(
