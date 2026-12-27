@@ -282,6 +282,7 @@ impl AuxiliaryTaskClient {
             .or_else(|| config.model.clone())
             .unwrap_or_else(|| "unknown".to_owned());
 
+        #[allow(clippy::large_enum_variant)]
         enum Candidate {
             Primary { model: ChatModel, label: String },
             Fallback(AuxiliaryFallbackEntry),
@@ -1164,13 +1165,15 @@ mod tests {
             "goal_judge",
         );
         assert_eq!(client.complete(None, "judge").await.unwrap(), "done");
-        let primary = primary.requests.lock().unwrap();
-        assert_eq!(primary.len(), 1);
-        assert_eq!(primary[0].1["model"], "primary-model");
-        let backup = backup.requests.lock().unwrap();
-        assert_eq!(backup.len(), 1);
-        assert_eq!(backup[0].1["model"], "backup-model");
-        assert_eq!(backup[0].1["max_tokens"], 4096);
+        {
+            let primary = primary.requests.lock().unwrap();
+            assert_eq!(primary.len(), 1);
+            assert_eq!(primary[0].1["model"], "primary-model");
+            let backup = backup.requests.lock().unwrap();
+            assert_eq!(backup.len(), 1);
+            assert_eq!(backup[0].1["model"], "backup-model");
+            assert_eq!(backup[0].1["max_tokens"], 4096);
+        }
         let session =
             hermes_sqlite::SqliteSession::open(dir.path().to_path_buf(), session_id.clone(), true)
                 .await
