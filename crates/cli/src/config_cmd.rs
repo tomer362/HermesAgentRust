@@ -1312,6 +1312,24 @@ fn render_personality_prompt(value: &Value) -> String {
     personality_prompt_text(value)
 }
 
+/// Upstream `normalize_personality_name`: `str(value or "").strip().lower()` with neutral
+/// spellings mapped to `""`. Non-string YAML scalars/containers normalize like Python's `str`.
+fn normalize_personality_name(value: Option<&Value>) -> String {
+    let name = match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::Bool(false)) => String::new(),
+        Some(Value::Bool(true)) => "true".to_owned(),
+        Some(Value::Number(number)) if number.as_f64() == Some(0.0) => String::new(),
+        Some(Value::String(text)) => text.trim().to_lowercase(),
+        Some(other) => other.to_string().trim().to_lowercase(),
+    };
+    if matches!(name.as_str(), "none" | "default" | "neutral") {
+        String::new()
+    } else {
+        name
+    }
+}
+
 /// Upstream `available_personalities`: built-ins overlaid by root `personalities` then
 /// `agent.personalities`, rendered to prompt text.
 fn available_personality_prompts(config: &Value) -> Vec<String> {
@@ -2505,8 +2523,16 @@ fn migrate(root: &Path) -> Result<()> {
     let current = version.map(coerce_config_version).unwrap_or(0);
 
     let missing_env = missing_optional_env(root)?;
+    let missing_required = crate::config_interactive::missing_required_env(
+        root,
+        crate::config_interactive::REQUIRED_ENV_VARS,
+    );
     let missing = missing_config_fields(&raw)?;
-    if missing_env.is_empty() && missing.is_empty() && current >= latest {
+    if missing_env.is_empty()
+        && missing_required.is_empty()
+        && missing.is_empty()
+        && current >= latest
+    {
         println!("\u{2713} Configuration is up to date!");
         println!();
         return Ok(());
@@ -2519,6 +2545,15 @@ fn migrate(root: &Path) -> Result<()> {
             "\n  {} new config option(s) will be added with defaults",
             missing.len()
         );
+    }
+    if !missing_required.is_empty() {
+        println!(
+            "\n  \u{26a0}\u{fe0f}  {} required API key(s) missing:",
+            missing_required.len()
+        );
+        for var in &missing_required {
+            println!("     \u{2022} {}", var.name);
+        }
     }
     let optional_missing: Vec<_> = missing_env
         .iter()
@@ -3192,11 +3227,9 @@ fn migrate(root: &Path) -> Result<()> {
             let old_name = doc::get_path(&user, "display.personality")
                 .ok()
                 .flatten()
-                .and_then(Value::as_str)
-                .map(|personality| personality.trim().to_lowercase())
-                .filter(|personality| {
-                    !personality.is_empty()
-                        && !matches!(personality.as_str(), "none" | "default" | "neutral")
+                .and_then(|personality| {
+                    let name = normalize_personality_name(Some(personality));
+                    (!name.is_empty()).then_some(name)
                 });
             let mut scrubbed_text = false;
             if old_name.is_some() {
@@ -4758,6 +4791,87 @@ mod missing_paths_tests {
         assert!(
             missing.iter().any(|path| path == "moa.default_preset"),
             "{missing:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod personality_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_personality_name_mirrors_neutral_and_scalar_rules() {
+        assert_eq!(normalize_personality_name(None), "");
+        assert_eq!(normalize_personality_name(Some(&Value::Null)), "");
+        for neutral in [
+            json!(""),
+            json!(" none "),
+            json!("DEFAULT"),
+            json!("neutral"),
+            json!(false),
+            json!(0),
+            json!(0.0),
+        ] {
+            assert_eq!(normalize_personality_name(Some(&neutral)), "", "{neutral}");
+        }
+        assert_eq!(
+            normalize_personality_name(Some(&json!("  Mentor "))),
+            "mentor"
+        );
+        assert_eq!(normalize_personality_name(Some(&json!(true))), "true");
+        assert_eq!(normalize_personality_name(Some(&json!(7))), "7");
+    }
+
+    #[test]
+    fn render_personality_prompt_handles_strings_lists_and_structured_entries() {
+        assert_eq!(
+            render_personality_prompt(&json!("  Be useful.  ")),
+            "Be useful."
+        );
+        assert_eq!(
+            render_personality_prompt(&json!(["  line one  ", "", "line two"])),
+            "line one\nline two"
+        );
+        assert_eq!(
+            render_personality_prompt(&json!({
+                "system_prompt": "  Base prompt.  ",
+                "tone": "warm",
+                "style": "short"
+            })),
+            "Base prompt.\nTone: warm\nStyle: short"
+        );
+    }
+
+    #[test]
+    fn available_personality_catalog_overlays_root_then_agent_entries() {
+        let config = json!({
+            "personalities": {
+                "  Concise ": {"system_prompt": "Root concise"},
+                "Mentor": "Root mentor",
+                "none": "ignored neutral"
+            },
+            "agent": {
+                "personalities": {
+                    "concise": {"system_prompt": "Agent concise", "tone": "calm"},
+                    "Mentor": "Agent mentor"
+                }
+            }
+        });
+        let prompts = available_personality_prompts(&config);
+        assert_eq!(prompts.len(), BUILTIN_PERSONALITIES.len() + 1);
+        assert!(
+            prompts
+                .iter()
+                .any(|prompt| prompt == "Agent concise\nTone: calm")
+        );
+        assert!(prompts.iter().any(|prompt| prompt == "Agent mentor"));
+        assert!(!prompts.iter().any(|prompt| prompt == "Root mentor"));
+        assert!(!prompts.iter().any(|prompt| prompt == "Root concise"));
+        assert!(
+            !prompts
+                .iter()
+                .any(|prompt| prompt.contains("ignored neutral"))
         );
     }
 }

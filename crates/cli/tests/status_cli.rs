@@ -225,3 +225,173 @@ fn irc_google_chat_and_ntfy_env_platforms_are_reported() {
         "{text}"
     );
 }
+
+#[test]
+fn full_status_reports_local_nous_tool_gateway_state_without_secrets() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    let mut config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    config.push_str("web:\n  backend: nous\n");
+    std::fs::write(profile.join("config.yaml"), config).unwrap();
+    std::fs::write(
+        profile.join("auth.json"),
+        r#"{"providers":{"nous":{"access_token":"nous-secret-token"}}}"#,
+    )
+    .unwrap();
+
+    let output = cli(&state, &["status", "--full"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("◆ Nous Tool Gateway"), "{text}");
+    assert!(text.contains("logged in"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Managed tools:") && line.ends_with("web")),
+        "{text}"
+    );
+    assert!(
+        text.contains("not probed (run `hermes status --deep`)"),
+        "{text}"
+    );
+    assert!(!text.contains("nous-secret-token"), "{text}");
+}
+
+fn spawn_status_loopback(
+    replies: Vec<(u16, &'static str)>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, body) in replies {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return requests;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept loopback request: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 2048];
+            loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+                if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            requests.push(String::from_utf8_lossy(&raw).into_owned());
+            let response = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        requests
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[test]
+fn deep_status_uses_bounded_loopback_probes_for_nous_openrouter_and_platforms() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    let (base, handle) = spawn_status_loopback(vec![
+        (200, r#"{"data":[]}"#),
+        (200, r#"{"paid_service_access":true}"#),
+        (200, r#"{"ok":true,"result":{"username":"deep_bot"}}"#),
+    ]);
+    let mut config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    config.push_str("web:\n  backend: nous\n");
+    std::fs::write(profile.join("config.yaml"), config).unwrap();
+    std::fs::write(
+        profile.join(".env"),
+        format!(
+            "OPENROUTER_API_KEY=sk-or-v1-deep-secret\n\
+             HERMES_STATUS_OPENROUTER_URL={base}/openrouter/models\n\
+             TOOL_GATEWAY_USER_TOKEN=gateway-secret-token\n\
+             HERMES_PORTAL_BASE_URL={base}/portal\n\
+             TELEGRAM_BOT_TOKEN=123:telegram-deep-secret\n\
+             TELEGRAM_BASE_URL={base}/bot\n"
+        ),
+    )
+    .unwrap();
+
+    let output = cli(&state, &["status", "--deep"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("◆ Deep checks"), "{text}");
+    assert!(
+        text.contains("OpenRouter:") && text.contains("reachable"),
+        "{text}"
+    );
+    assert!(text.contains("◆ Platform Connections"), "{text}");
+    assert!(
+        text.contains("telegram:") && text.contains("connected (@deep_bot)"),
+        "{text}"
+    );
+    assert!(text.contains("◆ Nous Tool Gateway"), "{text}");
+    assert!(text.contains("gateway token configured"), "{text}");
+    assert!(
+        text.contains("available (Nous Portal entitlement verified)"),
+        "{text}"
+    );
+    for secret in [
+        "sk-or-v1-deep-secret",
+        "gateway-secret-token",
+        "telegram-deep-secret",
+    ] {
+        assert!(!text.contains(secret), "{text}");
+    }
+
+    let requests = handle.join().unwrap();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(
+        requests[0].starts_with("GET /openrouter/models HTTP/1.1"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-or-v1-deep-secret"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[1].starts_with("GET /portal/api/oauth/account HTTP/1.1"),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[2].starts_with("GET /bot123:telegram-deep-secret/getMe HTTP/1.1"),
+        "{}",
+        requests[2]
+    );
+}

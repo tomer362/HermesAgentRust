@@ -84,6 +84,7 @@ mod sessions_import;
 mod sessions_repair_prompts;
 mod sessions_retitle;
 mod setup_cmd;
+mod setup_terminal;
 mod skills_hub_cmd;
 mod skills_opt;
 mod skills_tap;
@@ -92,6 +93,7 @@ mod skin_cmd;
 mod slash;
 mod slash_registry;
 mod status_cmd;
+mod status_probes;
 mod tools_cmd;
 mod tools_ui;
 mod trace_export;
@@ -2220,27 +2222,25 @@ fn main() -> Result<()> {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
-    // Completion needs no profile, but names profiles under the selected (or default) state dir.
-    if let Action::Completion { shell } = &cli.action {
-        let root = cli.state_dir.clone().unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default()
-                .join(".hermes")
-        });
-        println!("{}", completion::script(*shell, &root.join("profiles")));
-        return Ok(());
-    }
     let root = match cli.state_dir.clone() {
         Some(root) => root,
-        None if matches!(cli.action, Action::Verify { .. } | Action::Update { .. }) => {
+        None if matches!(&cli.action, Action::Completion { .. }) => {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default();
+            home.join(".hermes")
+        }
+        None if matches!(&cli.action, Action::Verify { .. } | Action::Update { .. }) => {
             std::env::temp_dir()
         }
         None => anyhow::bail!("set --state-dir or HERMES_RUST_HOME"),
     };
-    let profiles_dir = root.join("profiles");
 
+    // `Profiles::at` resolves a selected profile directory (`<state>/profiles/<name>`) back to
+    // its state root, so every command (including completion) works from either launch form.
     let profiles = Profiles::at(root)?;
+    let profiles_dir = profiles.state_root().join("profiles");
 
     match cli.action {
         Action::Chat {
