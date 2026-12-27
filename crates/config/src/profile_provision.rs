@@ -25,11 +25,11 @@ pub struct ProvisionOptions {
     pub keep_skills: Vec<String>,
 }
 
-/// What [`apply_provisioning`] did and what it skipped.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 type McpValidator = dyn Fn(&str, &Value) -> Vec<String>;
 type ModelValidator = dyn Fn(&str, &str) -> Result<(), String>;
 
+/// What [`apply_provisioning`] did and what it skipped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProvisionReport {
     pub model_set: bool,
     pub model_error: Option<String>,
