@@ -3,8 +3,8 @@
 //! Ports upstream `hermes_cli/logs.py`: the known log names, last-N tailing (chunked for files
 //! over 1 MiB), level/session/since/component filters with unstamped continuation lines, a live
 //! follow loop, and the directory listing. CLI chat, cron and tick turns append to `agent.log`
-//! with size-based rotation from `logging.max_size_mb`/`logging.backup_count`; update and handoff
-//! logs are read from the Hermes home instead.
+//! with size-based rotation; the gateway appends structured lifecycle lines to `gateway.log`
+//! (`crates/gateway/src/logging.rs`); update and handoff logs are read from the Hermes home.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};

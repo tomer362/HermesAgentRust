@@ -860,6 +860,81 @@ enum GatewayAction {
         #[arg(short = 'l', long)]
         full: bool,
     },
+    /// Install the gateway service (launchd/systemd/Windows Scheduled Task/s6 slot).
+    Install {
+        /// Reinstall an existing service definition.
+        #[arg(long)]
+        force: bool,
+        /// Install a system-scope systemd unit (requires root).
+        #[arg(long)]
+        system: bool,
+        /// Print the plan without writing files or running commands.
+        #[arg(long)]
+        dry_run: bool,
+        /// Install without starting the service.
+        #[arg(long)]
+        no_start_now: bool,
+        /// Install without enabling login/boot startup.
+        #[arg(long)]
+        no_start_on_login: bool,
+        /// Setup/installer step: install only with recorded consent or explicit options.
+        #[arg(long)]
+        if_missing: bool,
+        /// Override the detected service backend (used by dry-run/plan tests).
+        #[arg(long, value_parser = ["systemd", "launchd", "windows", "s6"])]
+        backend: Option<String>,
+        /// User for a system-scope systemd unit.
+        #[arg(long)]
+        run_as_user: Option<String>,
+        /// Emit the plan/outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Uninstall the gateway service definition.
+    Uninstall {
+        /// Remove a system-scope systemd unit.
+        #[arg(long)]
+        system: bool,
+        /// Print the plan without removing files or running commands.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, value_parser = ["systemd", "launchd", "windows", "s6"])]
+        backend: Option<String>,
+        /// Emit the plan/outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or record gateway service setup state.
+    Setup {
+        /// Install the gateway service and record consent.
+        #[arg(long)]
+        install: bool,
+        /// Record that setup declined service installation.
+        #[arg(long, conflicts_with = "install")]
+        decline: bool,
+        /// Start an already-installed gateway service.
+        #[arg(long, conflicts_with_all = ["install", "decline"])]
+        start: bool,
+        /// With --install/--start: print the plan without applying it.
+        #[arg(long)]
+        dry_run: bool,
+        /// With --install: reinstall an existing definition.
+        #[arg(long)]
+        force: bool,
+        /// With --install: do not start the service.
+        #[arg(long)]
+        no_start_now: bool,
+        /// Use system-scope systemd.
+        #[arg(long)]
+        system: bool,
+        #[arg(long, value_parser = ["systemd", "launchd", "windows", "s6"])]
+        backend: Option<String>,
+        #[arg(long)]
+        run_as_user: Option<String>,
+        /// Emit status/plan/outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3147,6 +3222,106 @@ async fn run() -> Result<()> {
                 }
                 Some(GatewayAction::Stop) => {
                     let code = gateway_status::stop(&root).await?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::Install {
+                    force,
+                    system,
+                    dry_run,
+                    no_start_now,
+                    no_start_on_login,
+                    if_missing,
+                    backend,
+                    run_as_user,
+                    json,
+                }) => {
+                    let backend = backend
+                        .as_deref()
+                        .and_then(gateway_service::paths::ServiceBackend::parse);
+                    let profile_name = gateway::selected_profile_name(&root);
+                    let code = gateway_service::cli::run_install(
+                        &root,
+                        profiles.state_root(),
+                        profile_name.as_deref(),
+                        &gateway_service::cli::InstallCommand {
+                            force,
+                            system,
+                            dry_run,
+                            no_start_now,
+                            no_start_on_login,
+                            if_missing,
+                            backend,
+                            run_as_user,
+                            json,
+                        },
+                        &gateway_service::cli::real_runner(),
+                    )?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::Uninstall {
+                    system,
+                    dry_run,
+                    backend,
+                    json,
+                }) => {
+                    let backend = backend
+                        .as_deref()
+                        .and_then(gateway_service::paths::ServiceBackend::parse);
+                    let profile_name = gateway::selected_profile_name(&root);
+                    let code = gateway_service::cli::run_uninstall(
+                        &root,
+                        profiles.state_root(),
+                        profile_name.as_deref(),
+                        &gateway_service::cli::UninstallCommand {
+                            system,
+                            dry_run,
+                            backend,
+                            json,
+                        },
+                        &gateway_service::cli::real_runner(),
+                    )?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::Setup {
+                    install,
+                    decline,
+                    start,
+                    dry_run,
+                    force,
+                    no_start_now,
+                    system,
+                    backend,
+                    run_as_user,
+                    json,
+                }) => {
+                    let backend = backend
+                        .as_deref()
+                        .and_then(gateway_service::paths::ServiceBackend::parse);
+                    let profile_name = gateway::selected_profile_name(&root);
+                    let code = gateway_service::cli::run_setup(
+                        &root,
+                        profiles.state_root(),
+                        profile_name.as_deref(),
+                        &gateway_service::cli::SetupCommand {
+                            install,
+                            decline,
+                            start,
+                            dry_run,
+                            force,
+                            no_start_now,
+                            system,
+                            backend,
+                            run_as_user,
+                            json,
+                        },
+                        &gateway_service::cli::real_runner(),
+                    )?;
                     if code != 0 {
                         std::process::exit(code);
                     }
