@@ -1708,6 +1708,7 @@ async fn execute(
         &state.profile_root,
         &state.processes,
         &state.reviews,
+        state.memory_turn_context(),
         session,
         Some(setup),
         &turn,

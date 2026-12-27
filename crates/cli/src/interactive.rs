@@ -491,6 +491,8 @@ struct Repl {
     last_reply_at: Option<std::time::SystemTime>,
     /// Optional plugin host for plugin-registered slash commands.
     plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
+    /// Plugin auxiliary-task registrations for read-time defaults/`inherit_from` resolution.
+    plugin_tasks: Vec<hermes_config::auxiliary_task::PluginAuxiliaryTask>,
     /// External memory provider manager for session-boundary hooks and shutdown.
     memory_manager: Option<Arc<std::sync::Mutex<hermes_tools::memory_provider::MemoryManager>>>,
     /// Live background subagent registry for `/agents` and notice draining.
@@ -1220,6 +1222,15 @@ impl Repl {
         )
     }
 
+    fn auxiliary_task_client(&self, task: &str) -> AuxiliaryTaskClient {
+        AuxiliaryTaskClient::new(
+            self.root.clone(),
+            Some(self.session.id().as_str().to_owned()),
+            task,
+        )
+        .with_plugin_tasks(self.plugin_tasks.clone())
+    }
+
     fn next_idle_wakeup(&self) -> Option<IdleWake> {
         poll_idle(
             self.session.id().as_str(),
@@ -1267,8 +1278,7 @@ impl Repl {
     /// Evaluate the goal judge/gates and finish a `/loop` wakeup after a committed turn.
     async fn post_turn_automation(&mut self, response: &str) -> Result<Option<String>> {
         let session_id = self.session.id().as_str().to_owned();
-        let judge =
-            AuxiliaryTaskClient::new(self.root.clone(), Some(session_id.clone()), "goal_judge");
+        let judge = self.auxiliary_task_client("goal_judge");
         let active_delegations = self
             .subagents
             .as_ref()
@@ -2569,11 +2579,7 @@ impl Repl {
                     .and_then(|state| state.get("goal").and_then(serde_json::Value::as_str))
                     .map(str::to_owned);
                 let (headline, contract) = if other == "draft" {
-                    let client = AuxiliaryTaskClient::new(
-                        self.root.clone(),
-                        Some(self.session.id().as_str().to_owned()),
-                        "goal_judge",
-                    );
+                    let client = self.auxiliary_task_client("goal_judge");
                     let contract = match client
                         .complete(
                             Some(hermes_runtime::goal::DRAFT_CONTRACT_SYSTEM_PROMPT),
@@ -5675,6 +5681,10 @@ pub async fn run(setup: Setup) -> Result<()> {
         },
         timeout,
     };
+    let plugin_tasks = match &plugin_host {
+        Some(host) => host.auxiliary_task_registrations().await,
+        None => Vec::new(),
+    };
     let mut repl = Repl {
         root,
         session,
@@ -5703,6 +5713,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         pending_picker: None,
         last_reply_at: None,
         plugin_host,
+        plugin_tasks,
         memory_manager,
         subagents,
         checkpoints,

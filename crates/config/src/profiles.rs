@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::NamedTempFile;
@@ -31,6 +32,7 @@ pub fn normalize_name(name: &str) -> Result<String> {
 pub struct Profiles {
     pub(crate) root: PathBuf,
     pub(crate) pinned: Option<String>,
+    pub(crate) lifecycle_hook: Option<Arc<dyn crate::profile_memory_config::ProfileLifecycleHook>>,
 }
 
 pub struct ProfileShowDetails {
@@ -43,6 +45,38 @@ pub struct ProfileShowDetails {
 impl Profiles {
     pub fn state_root(&self) -> &Path {
         &self.root
+    }
+
+    /// Attach a best-effort provider lifecycle observer (called after publish/rename).
+    pub fn with_lifecycle_hook(
+        mut self,
+        hook: Arc<dyn crate::profile_memory_config::ProfileLifecycleHook>,
+    ) -> Self {
+        self.lifecycle_hook = Some(hook);
+        self
+    }
+
+    pub(crate) fn notify_profile_created(&self, profile_name: &str, profile_dir: &Path) {
+        let Some(hook) = self.lifecycle_hook.as_ref() else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook.on_profile_created(profile_name, profile_dir);
+        }));
+    }
+
+    pub(crate) fn notify_profile_renamed(
+        &self,
+        old_name: &str,
+        new_name: &str,
+        profile_dir: &Path,
+    ) {
+        let Some(hook) = self.lifecycle_hook.as_ref() else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook.on_profile_renamed(old_name, new_name, profile_dir);
+        }));
     }
 
     /// The sticky active profile name (`default` when no marker is present).
@@ -71,11 +105,13 @@ impl Profiles {
                     root.to_path_buf()
                 },
                 pinned: Some(name),
+                lifecycle_hook: None,
             });
         }
         Ok(Self {
             root: launch,
             pinned: None,
+            lifecycle_hook: None,
         })
     }
 

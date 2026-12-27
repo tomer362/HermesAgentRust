@@ -14,6 +14,48 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::memory_provider::{is_core_memory_provider, is_valid_provider_name};
+use crate::secret_scope::ProfileSecretScope;
+
+/// Best-effort observer wired into profile create/rename by hosts that own a provider registry.
+/// Implementations must never fail or panic the create/rename they observe.
+pub trait ProfileLifecycleHook: Send + Sync {
+    fn on_profile_created(&self, profile_name: &str, profile_dir: &Path);
+    fn on_profile_renamed(&self, old_name: &str, new_name: &str, profile_dir: &Path);
+}
+
+/// True when the profile's raw config or the administrator-managed overlay names a non-core
+/// `memory.provider` (a `${VAR}` selector counts). This is the cheap pre-check that keeps the
+/// common no-provider create/rename free of secret hydration and provider instantiation.
+pub fn names_external_provider(profile_dir: &Path) -> bool {
+    let managed = Value::Object(crate::managed::load_managed_config());
+    for config in [load_config_document(profile_dir), Some(managed)]
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = config
+            .get("memory")
+            .and_then(|memory| memory.get("provider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        if !is_core_memory_provider(Some(name)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the profile's effective `memory.provider` after applying the managed overlay and
+/// expanding `${VAR}` refs through *scope* (the profile's own hydrated secrets).
+pub fn effective_active_provider(profile_dir: &Path, scope: &ProfileSecretScope) -> Option<String> {
+    let mut config = load_config_document(profile_dir)?;
+    crate::managed::apply_managed_overlay(&mut config);
+    let expanded = crate::credentials::expand_env_refs(&config, |name| scope.get(name));
+    active_memory_provider(Some(&expanded))
+}
 
 /// The external `memory.provider` named in a parsed `config.yaml`, or `None` for the built-in
 /// store or an unsafe name.
@@ -194,5 +236,101 @@ mod tests {
         assert_eq!(cloned_memory_provider(profile), Some("honcho".to_owned()));
         fs::write(profile.join("config.yaml"), "memory: [unclosed\n").unwrap();
         assert_eq!(cloned_memory_provider(profile), None);
+    }
+
+    #[test]
+    fn names_external_provider_handles_literals_env_refs_and_core_sentinels() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path();
+        assert!(!names_external_provider(profile));
+        for (document, expected) in [
+            ("memory:\n  provider: \"\"\n", false),
+            ("memory:\n  provider: builtin\n", false),
+            ("memory:\n  provider: none\n", false),
+            ("memory:\n  provider: ${PROBE_MEMORY_PROVIDER}\n", true),
+            ("memory:\n  provider: honcho\n", true),
+            ("memory: [unclosed\n", false),
+        ] {
+            fs::write(profile.join("config.yaml"), document).unwrap();
+            assert_eq!(names_external_provider(profile), expected, "{document:?}");
+        }
+    }
+
+    #[test]
+    fn effective_provider_expands_env_refs_from_the_profile_scope() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path();
+        fs::write(
+            profile.join("config.yaml"),
+            "memory:\n  provider: ${PROBE_MEMORY_PROVIDER}\n",
+        )
+        .unwrap();
+        fs::write(profile.join(".env"), "PROBE_MEMORY_PROVIDER=recorder\n").unwrap();
+        let scope = ProfileSecretScope::hydrate(profile);
+        assert_eq!(
+            effective_active_provider(profile, &scope),
+            Some("recorder".to_owned())
+        );
+        // Without the profile secret the unresolved ref is not a valid provider name.
+        fs::write(profile.join(".env"), "").unwrap();
+        let empty = ProfileSecretScope::hydrate(profile);
+        assert_eq!(effective_active_provider(profile, &empty), None);
+        // A resolved core sentinel selects the built-in store.
+        fs::write(profile.join(".env"), "PROBE_MEMORY_PROVIDER=builtin\n").unwrap();
+        let builtin = ProfileSecretScope::hydrate(profile);
+        assert_eq!(effective_active_provider(profile, &builtin), None);
+    }
+
+    #[test]
+    fn lifecycle_hook_runs_after_create_and_rename_and_never_fails_them() {
+        use std::sync::{Arc, Mutex};
+
+        struct Shared(Arc<Mutex<Vec<String>>>);
+        impl ProfileLifecycleHook for Shared {
+            fn on_profile_created(&self, profile_name: &str, profile_dir: &Path) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("created:{profile_name}:{}", profile_dir.display()));
+            }
+            fn on_profile_renamed(&self, old_name: &str, new_name: &str, profile_dir: &Path) {
+                self.0.lock().unwrap().push(format!(
+                    "renamed:{old_name}:{new_name}:{}",
+                    profile_dir.display()
+                ));
+            }
+        }
+        struct Panics;
+        impl ProfileLifecycleHook for Panics {
+            fn on_profile_created(&self, _profile_name: &str, _profile_dir: &Path) {
+                panic!("hook boom");
+            }
+            fn on_profile_renamed(&self, _old_name: &str, _new_name: &str, _profile_dir: &Path) {
+                panic!("hook boom");
+            }
+        }
+        let state = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let profiles = crate::profiles::Profiles::at(state.path().to_path_buf())
+            .unwrap()
+            .with_lifecycle_hook(Arc::new(Shared(Arc::clone(&events))));
+        let created = profiles.create("work").unwrap();
+        let renamed = profiles.rename("work", "job").unwrap();
+        let recorded_events = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded_events,
+            vec![
+                format!("created:work:{}", created.display()),
+                format!("renamed:work:job:{}", renamed.display()),
+            ]
+        );
+        assert!(!created.exists() && renamed.is_dir());
+
+        let panicking = crate::profiles::Profiles::at(state.path().to_path_buf())
+            .unwrap()
+            .with_lifecycle_hook(Arc::new(Panics));
+        let one = panicking.create("one").unwrap();
+        let two = panicking.rename("one", "two").unwrap();
+        assert!(!one.exists() && two.is_dir());
     }
 }

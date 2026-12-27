@@ -412,3 +412,19 @@ fn the_review_may_not_delete_skills_or_patch_one_it_has_not_loaded() {
     let written = std::fs::read_to_string(state.path().join("skills/existing/SKILL.md")).unwrap();
     assert!(written.contains("new text") && !written.contains("old text"));
 }
+
+#[test]
+fn background_review_task_max_tokens_reaches_the_wire() {
+    let (address, task) = server(vec![completion("hello"), completion("Nothing to save.")]);
+    let state = tempdir().unwrap();
+    config(
+        state.path(),
+        address,
+        "memory:\n  nudge_interval: 1\nskills:\n  creation_nudge_interval: 0\nauxiliary:\n  background_review:\n    max_tokens: 222\n",
+    );
+    session(state.path(), "Hi\n");
+    let seen = task.join().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1]["model"], "main-model");
+    assert_eq!(seen[1]["max_tokens"], 222);
+}
