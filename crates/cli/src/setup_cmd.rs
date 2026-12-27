@@ -1,9 +1,11 @@
-//! Bounded `hermes setup` wizard surface: `model`, `agent`, `telemetry` sections, `--portal`
-//! one-shot Nous setup, `--reset` with a pre-setup backup and non-interactive guidance.
+//! Bounded `hermes setup` wizard surface: `model`, `agent`, `telemetry`, `terminal` and `tools`
+//! sections, `--portal` one-shot Nous setup, `--reset` with a pre-setup backup and
+//! non-interactive guidance.
 //!
-//! Mirrors the ports of `hermes_cli/setup.py` that are backed by the configuration crate and the
-//! interactive model picker. Sections whose subsystems are not ported yet (`tts`, `terminal`,
-//! `gateway`, `tools`) fail with an explicit message instead of silently doing nothing.
+//! Mirrors the ports of `hermes_cli/setup.py` that are backed by the configuration crate, the
+//! interactive model picker, the terminal backend wizard and the numbered tools UI. Sections
+//! whose subsystems are not ported yet (`tts`, `gateway`) fail with an explicit message instead
+//! of silently doing nothing.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -185,7 +187,21 @@ async fn run_section(root: &Path, section: &str, console: &mut Console<'_>) -> R
             console.line("Shared Metrics configuration complete!");
             Ok(())
         }
-        "tts" | "terminal" | "gateway" | "tools" => {
+        "terminal" => {
+            print_header(console, "Terminal Backend");
+            crate::setup_terminal::run(root, console).await?;
+            console.blank();
+            console.line("Terminal Backend configuration complete!");
+            Ok(())
+        }
+        "tools" => {
+            print_header(console, "Tools");
+            crate::tools_ui::run_with_console(root, console)?;
+            console.blank();
+            console.line("Tools configuration complete!");
+            Ok(())
+        }
+        "tts" | "gateway" => {
             bail!("hermes setup {section} is not ported yet")
         }
         other => bail!(

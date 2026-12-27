@@ -35,6 +35,17 @@ pub fn run(root: &Path) -> Result<()> {
     run_with_io(root, &mut input, &mut output, tty)
 }
 
+/// Run the numbered UI on an existing [`crate::prompt::Console`] (used by `hermes setup tools`
+/// so configured stdout/stdin capture and scripted prompts stay on one stream).
+pub(crate) fn run_with_console(
+    root: &Path,
+    console: &mut crate::prompt::Console<'_>,
+) -> Result<()> {
+    let tty = console.is_tty();
+    let (input, output) = console.split();
+    run_with_io(root, input, output, tty)
+}
+
 /// Injectable entry point used by tests and hosts with their own terminal streams.
 pub(crate) fn run_with_io(
     root: &Path,
@@ -862,5 +873,24 @@ mod tests {
         assert!(config.contains("provider: mistral"), "{config}");
         let env = std::fs::read_to_string(root.join(".env")).unwrap();
         assert!(env.contains("MISTRAL_API_KEY=mistral-secret"), "{env}");
+    }
+
+    #[test]
+    fn console_adapter_shares_scripted_input_and_captured_output() {
+        let (_dir, root) = fixture("# keep\nmodel:\n  default: x\n");
+        let mut output = Vec::new();
+        {
+            let mut console = crate::prompt::Console::from_parts(
+                Box::new(Cursor::new(b"1\n3\ns\n5\n".as_slice())),
+                Box::new(&mut output),
+            );
+            run_with_console(&root, &mut console).unwrap();
+        }
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Hermes Tool Configuration"), "{text}");
+        assert!(text.contains("+ file"), "{text}");
+        let config = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+        assert!(config.contains("# keep"), "{config}");
+        assert!(config.contains("file"), "{config}");
     }
 }
