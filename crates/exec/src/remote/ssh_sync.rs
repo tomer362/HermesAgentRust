@@ -413,7 +413,7 @@ impl FileSyncManager {
             }
         }
         let mut last_error = String::new();
-        for attempt in 0..SYNC_BACK_MAX_RETRIES {
+        for (attempt, backoff) in SYNC_BACK_BACKOFF_SECONDS.into_iter().enumerate() {
             match self.sync_back_once().await {
                 Ok(applied) => return Ok(applied),
                 Err(error) => {
@@ -424,9 +424,7 @@ impl FileSyncManager {
                     }
                     last_error = error;
                     if attempt + 1 < SYNC_BACK_MAX_RETRIES {
-                        self.transport
-                            .sleep(SYNC_BACK_BACKOFF_SECONDS[attempt])
-                            .await;
+                        self.transport.sleep(backoff).await;
                     }
                 }
             }

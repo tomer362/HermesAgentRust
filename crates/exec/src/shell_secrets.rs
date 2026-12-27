@@ -93,27 +93,27 @@ fn any_case(glob: &str) -> String {
     let mut out = String::new();
     let mut index = 0;
     while index < chars.len() {
-        if chars[index] == '[' {
-            if let Some(close) = chars[index + 1..].iter().position(|ch| *ch == ']') {
-                let close = index + 1 + close;
-                let mut seen = Vec::new();
-                for ch in &chars[index + 1..close] {
-                    if ch.is_ascii_alphabetic() {
-                        for variant in [ch.to_ascii_uppercase(), ch.to_ascii_lowercase()] {
-                            if !seen.contains(&variant) {
-                                seen.push(variant);
-                            }
+        if chars[index] == '['
+            && let Some(close) = chars[index + 1..].iter().position(|ch| *ch == ']')
+        {
+            let close = index + 1 + close;
+            let mut seen = Vec::new();
+            for ch in &chars[index + 1..close] {
+                if ch.is_ascii_alphabetic() {
+                    for variant in [ch.to_ascii_uppercase(), ch.to_ascii_lowercase()] {
+                        if !seen.contains(&variant) {
+                            seen.push(variant);
                         }
-                    } else if !seen.contains(ch) {
-                        seen.push(*ch);
                     }
+                } else if !seen.contains(ch) {
+                    seen.push(*ch);
                 }
-                out.push('[');
-                out.extend(seen);
-                out.push(']');
-                index = close + 1;
-                continue;
             }
+            out.push('[');
+            out.extend(seen);
+            out.push(']');
+            index = close + 1;
+            continue;
         }
         let ch = chars[index];
         if ch.is_ascii_alphabetic() {
@@ -204,9 +204,11 @@ pub fn parse_records(data: &[u8]) -> Option<BTreeMap<String, String>> {
 }
 
 /// Per-snapshot secret declarations, keyed by dump generation.
+type SecretSnapshotQueue = VecDeque<(String, BTreeMap<String, String>)>;
+
 #[derive(Default)]
 pub struct SecretHandoff {
-    by_snapshot: Mutex<HashMap<String, VecDeque<(String, BTreeMap<String, String>)>>>,
+    by_snapshot: Mutex<HashMap<String, SecretSnapshotQueue>>,
     names: Mutex<Vec<String>>,
 }
 

@@ -55,11 +55,7 @@ pub fn open_output_log(log: &Path) -> io::Result<File> {
     if let Some(parent) = log.parent() {
         ensure_output_dir(parent)?;
     }
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .append(true)
-        .open(log)?;
+    let file = OpenOptions::new().create(true).append(true).open(log)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -118,10 +114,9 @@ pub fn prune_output_logs(directory: &Path, now_secs: f64) -> usize {
             }
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("log")
             && !exit_path(&path).exists()
+            && fs::remove_file(&path).is_ok()
         {
-            if fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
+            removed += 1;
         }
     }
     removed
