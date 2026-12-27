@@ -4371,6 +4371,7 @@ mod depth_tests {
         assert_eq!(drained[0].0["chat_id"], "42");
         assert_eq!(drained[0].0["thread_id"], "7");
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn file_backed_output_log_captures_output_and_writes_checkpoint_field() {
         let dir = tempfile::tempdir().unwrap();
