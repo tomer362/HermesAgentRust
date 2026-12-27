@@ -163,19 +163,21 @@ impl Binding {
         }
     }
 
-    /// Recover from a refused request: a 401 on a refreshable OAuth credential refreshes it
-    /// once (`refreshed` tracks that per request); otherwise the credential is marked and the
-    /// pool rotates. Returns the key to retry with, or `None` to give up.
+    /// Recover from a refused request: a 401 (or an OAuth-refreshable 403 such as xAI's
+    /// `bad-credentials`) on a refreshable credential refreshes it once (`refreshed` tracks that
+    /// per request); otherwise the credential is marked and the pool rotates. Returns the key
+    /// to retry with, or `None` to give up.
     pub async fn recover(
         &mut self,
         status: u16,
         message: &str,
         refreshed: &mut bool,
     ) -> Option<String> {
-        if !rotates_on(status) {
+        let auth_refusal = crate::auxiliary_recovery::is_refreshable_auth_error(status, message);
+        if !rotates_on(status) && !auth_refusal {
             return None;
         }
-        if status == 401 && !*refreshed && oauth::can_refresh(&self.current) {
+        if auth_refusal && !*refreshed && oauth::can_refresh(&self.current) {
             *refreshed = true;
             let before = self.current.id.clone();
             if let Some(key) = self.refresh().await {
