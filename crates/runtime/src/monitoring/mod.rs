@@ -9,6 +9,7 @@ pub mod emitter;
 pub mod events;
 pub mod health;
 pub mod otlp;
+pub mod otlp_http;
 pub mod redaction;
 
 pub use emitter::{
@@ -32,6 +33,7 @@ pub use otlp::{
     parse_monitoring_config, resolve_headers, runtime_resource_attributes, safe_instance_id,
     safe_resource_attributes, signal_endpoint, span_attributes, start_streaming,
 };
+pub use otlp_http::{EnvProvider, OtlpHttpClient, OtlpHttpExporter};
 pub use redaction::{
     EMPTY_REDACTION, REDACTION_UNAVAILABLE, redact_bounded, redact_for_export, redact_scalar,
 };

@@ -47,44 +47,20 @@ fn bounded_value(value: &Value) -> Value {
     }
 }
 
-fn rotate_if_needed(path: &Path, pending_bytes: u64) {
-    let Ok(metadata) = fs::metadata(path) else {
-        return;
-    };
-    if metadata.len().saturating_add(pending_bytes) < MAX_BYTES {
-        return;
-    }
-    for index in (1..BACKUP_COUNT).rev() {
-        let source = path.with_file_name(format!(
-            "{}.{index}",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("dashboard-auth.log")
-        ));
-        let destination = path.with_file_name(format!(
-            "{}.{}",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("dashboard-auth.log"),
-            index + 1
-        ));
-        if source.exists() {
-            let _ = fs::rename(&source, &destination);
-        }
-    }
-    let backup = path.with_file_name(format!(
-        "{}.1",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("dashboard-auth.log")
-    ));
-    let _ = fs::rename(path, backup);
-}
-
 /// Append one audit event; `fields` are bounded and token-like keys are dropped.
 pub(super) fn log(root: &Path, event: &str, fields: &[(&str, Value)]) {
+    log_with_limits(root, event, fields, MAX_BYTES, BACKUP_COUNT);
+}
+
+fn log_with_limits(
+    root: &Path,
+    event: &str,
+    fields: &[(&str, Value)],
+    max_bytes: u64,
+    backup_count: usize,
+) {
     let mut entry = Map::new();
-    entry.insert("ts".to_owned(), json!(chrono::Local::now().to_rfc3339()));
+    entry.insert("ts".to_owned(), json!(chrono::Utc::now().to_rfc3339()));
     entry.insert("event".to_owned(), json!(event));
     for (key, value) in fields {
         if REDACTED_FIELDS
@@ -109,10 +85,36 @@ pub(super) fn log(root: &Path, event: &str, fields: &[(&str, Value)]) {
     {
         return;
     }
-    rotate_if_needed(&path, line.len() as u64);
+    rotate_if_needed_with(&path, line.len() as u64, max_bytes, backup_count);
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = file.write_all(line.as_bytes());
     }
+}
+
+fn rotate_if_needed_with(path: &Path, pending_bytes: u64, max_bytes: u64, backup_count: usize) {
+    let Ok(metadata) = fs::metadata(path) else {
+        return;
+    };
+    if metadata.len().saturating_add(pending_bytes) < max_bytes {
+        return;
+    }
+    if backup_count == 0 {
+        let _ = fs::write(path, b"");
+        return;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("dashboard-auth.log");
+    for index in (1..backup_count).rev() {
+        let source = path.with_file_name(format!("{file_name}.{index}"));
+        let destination = path.with_file_name(format!("{file_name}.{}", index + 1));
+        if source.exists() {
+            let _ = fs::rename(&source, &destination);
+        }
+    }
+    let backup = path.with_file_name(format!("{file_name}.1"));
+    let _ = fs::rename(path, backup);
 }
 
 #[cfg(test)]
@@ -122,7 +124,7 @@ mod tests {
     #[test]
     fn audit_redacts_tokens_truncates_and_rotates() {
         let dir = tempfile::tempdir().unwrap();
-        let long = "x".repeat(MAX_FIELD_LENGTH + 50);
+        let long = format!("value\"\n{}", "x".repeat(MAX_FIELD_LENGTH + 50));
         log(
             dir.path(),
             "login_failure",
@@ -131,6 +133,9 @@ mod tests {
                 ("Authorization", json!("Bearer secret")),
                 ("detail", json!(long)),
                 ("nested", json!({"ticket": "t", "reason": "ok"})),
+                ("values", json!([long])),
+                ("attempts", json!(3)),
+                ("allowed", json!(false)),
             ],
         );
         let path = dir.path().join("logs").join("dashboard-auth.log");
@@ -139,10 +144,59 @@ mod tests {
         assert!(raw.contains("...[truncated]"));
         assert!(!raw.contains("rt-secret"));
         assert!(!raw.contains("Bearer secret"));
+        let line: Value = serde_json::from_str(raw.trim()).unwrap();
+        assert!(
+            line["ts"]
+                .as_str()
+                .is_some_and(|ts| chrono::DateTime::parse_from_rfc3339(ts).is_ok())
+        );
+        assert_eq!(line["attempts"], 3);
+        assert_eq!(line["allowed"], false);
+        let bounded_detail = line["detail"].as_str().unwrap();
+        assert!(bounded_detail.chars().count() <= MAX_FIELD_LENGTH);
+        assert!(bounded_detail.ends_with(TRUNCATION_MARKER));
+        assert!(
+            line["values"][0]
+                .as_str()
+                .is_some_and(|value| value.ends_with(TRUNCATION_MARKER))
+        );
         // Rotation renames a full log to `.1` and starts a fresh file.
         std::fs::write(&path, vec![b'x'; MAX_BYTES as usize]).unwrap();
         log(dir.path(), "after_rotation", &[("reason", json!("ok"))]);
         assert!(path.metadata().unwrap().len() < 4096);
         assert!(path.with_file_name("dashboard-auth.log.1").exists());
+    }
+
+    #[test]
+    fn pending_write_crossing_cap_rotates_before_appending_and_keeps_three_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("logs").join("dashboard-auth.log");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![b'x'; 190]).unwrap();
+        log_with_limits(root, "login_start", &[("provider", json!("nous"))], 200, 3);
+        assert_eq!(
+            fs::read(path.with_file_name("dashboard-auth.log.1")).unwrap(),
+            vec![b'x'; 190]
+        );
+        assert!(fs::metadata(&path).unwrap().len() < 200);
+
+        for index in 0..500 {
+            log_with_limits(
+                root,
+                "login_start",
+                &[("provider", json!("x".repeat(50))), ("i", json!(index))],
+                2000,
+                3,
+            );
+        }
+        for index in 1..=3 {
+            assert!(
+                path.with_file_name(format!("dashboard-auth.log.{index}"))
+                    .exists()
+            );
+        }
+        assert!(!path.with_file_name("dashboard-auth.log.4").exists());
+        assert!(fs::metadata(&path).unwrap().len() < 2000);
     }
 }

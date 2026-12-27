@@ -62,6 +62,8 @@ pub(crate) const HOOKS: [&str; 37] = [
 pub(crate) struct ValidationReport {
     pub checks: Vec<(String, bool, String)>,
     pub warnings: Vec<String>,
+    /// Plugin-host readiness; informational, never fails admission.
+    pub isolation: Option<hermes_tools::plugins::IsolationReport>,
 }
 
 impl ValidationReport {
@@ -720,6 +722,10 @@ fn validate_dir_inner(dir: &Path, probe: bool) -> ValidationReport {
                         ),
                     );
                     check_manifest(&manifest, dir, &mut report, probe);
+                    report.isolation = Some(hermes_tools::plugins::audit_plugin_dir(
+                        dir,
+                        Some(&manifest),
+                    ));
                 }
                 Some(_) => report.add(
                     "manifest",
@@ -751,7 +757,7 @@ pub(crate) fn validate(path: &str, json: bool) -> Result<bool> {
                 "ok": ok,
                 "checks": rows,
                 "warnings": report.warnings,
-                "isolation": null,
+                "isolation": report.isolation,
             }))?
         );
     } else {
@@ -769,6 +775,20 @@ pub(crate) fn validate(path: &str, json: bool) -> Result<bool> {
         }
         for warning in &report.warnings {
             println!("\u{26a0} {warning}");
+        }
+        if let Some(isolation) = &report.isolation {
+            println!(
+                "{} Isolation — {}",
+                if isolation.host_ready {
+                    "\u{25c6}"
+                } else {
+                    "\u{25c7}"
+                },
+                isolation.summary()
+            );
+            for note in &isolation.notes {
+                println!("  \u{00b7} {note}");
+            }
         }
         println!();
         println!(

@@ -31,6 +31,7 @@
 //! full LLM/state/delegation facades, event-bus emit/subscribe and the remote Git/catalog package
 //! manager remain recorded gaps in `GAPS.md`.
 pub mod host;
+pub mod isolation;
 pub mod manifest;
 pub mod worker;
 
@@ -43,6 +44,7 @@ pub use host::{
     PluginRuntimeOptions, PluginSkillRegistration, PluginSystemPromptSection, PluginTool,
     PluginToolRegistration, is_builtin_tool_name,
 };
+pub use isolation::{IsolationReport, IsolationVerdict, audit_plugin_dir};
 pub use manifest::{
     PluginDependency, PluginDiscoveryOptions, PluginManifest, ValidationCheck, ValidationReport,
     dedupe_manifests, discover_entrypoint_manifests, discover_plugins,

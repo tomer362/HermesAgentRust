@@ -21,6 +21,7 @@ pub(crate) static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
         r"exa_[A-Za-z0-9]{10,}|gsk_[A-Za-z0-9]{10,}|syt_[A-Za-z0-9]{10,}|",
         r"retaindb_[A-Za-z0-9]{10,}|hsk-[A-Za-z0-9]{10,}|mem0_[A-Za-z0-9]{10,}|brv_[A-Za-z0-9]{10,}|",
         r"xai-[A-Za-z0-9]{30,}|ntn_[A-Za-z0-9]{10,}|fw[-_][A-Za-z0-9]{30,}|fpk_[A-Za-z0-9]{30,}|",
+        r"SG\.(?:[A-Za-z0-9_-]{22,}\.[A-Za-z0-9_-]{10,}|[A-Za-z0-9_-]{22,})|",
         r"(?:glpat|gloas|gldt|glcbt|glptt|glft|glimt|glagent|glsoat|glffct|glwt)-[A-Za-z0-9_-]{10,}|",
         r"glrtr?-[A-Za-z0-9_.-]{10,}|GR1348941[A-Za-z0-9_-]{10,}|",
         r"glsa_[A-Za-z0-9]{10,}(?:_[A-Fa-f0-9]{8})?|glc_eyJ[A-Za-z0-9+/]{29,}={0,3}|pk-lf-[A-Za-z0-9-]{8,}"
@@ -73,6 +74,7 @@ const LABELS: &[&str] = &[
     "fw-",
     "fw_",
     "fpk_",
+    "SG.",
     "glpat-",
     "gloas-",
     "gldt-",
@@ -139,6 +141,27 @@ pub fn mask(line: &str) -> Cow<'_, str> {
     mask_contiguous(line)
 }
 
+fn is_sg_code_lookalike(token: &str, next: Option<u8>) -> bool {
+    let Some(body) = token.strip_prefix("SG.") else {
+        return false;
+    };
+    // Three-part keys always mask; only a bare key id is checked against code shapes
+    // (``SG.rebound_binding_fields(``, snake_case/UPPER_SNAKE identifiers).
+    if body.contains('.') {
+        return false;
+    }
+    if next == Some(b'(') {
+        return true;
+    }
+    let all_lower = body
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    let all_upper = body
+        .bytes()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+    all_lower || all_upper
+}
+
 fn mask_contiguous(line: &str) -> Cow<'_, str> {
     let bytes = line.as_bytes();
     let mut output = None::<String>;
@@ -153,6 +176,7 @@ fn mask_contiguous(line: &str) -> Cow<'_, str> {
             || bytes
                 .get(found.end())
                 .is_some_and(u8::is_ascii_alphanumeric)
+            || is_sg_code_lookalike(token, bytes.get(found.end()).copied())
             || matches!(left, Some(b'-' | b'_'))
                 && !["GOCSPX-", "ya29.", "1//0"]
                     .iter()

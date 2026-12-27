@@ -408,6 +408,17 @@ fn plugins_catalog_live_loopback_validate_and_doctor() {
         "1.0.0",
         "provides_hooks: [pre_tool_call]\n",
     );
+    let good_validate = cli(
+        &state,
+        &["plugins", "validate", good.to_str().unwrap(), "--json"],
+    );
+    assert!(good_validate.status.success(), "{}", stdout(&good_validate));
+    let good_report: Value = serde_json::from_str(&stdout(&good_validate)).unwrap();
+    assert_eq!(good_report["isolation"]["verdict"], "host", "{good_report}");
+    assert_eq!(
+        good_report["isolation"]["host_ready"], true,
+        "{good_report}"
+    );
     let doctor = cli(
         &state,
         &["plugins", "doctor", good.to_str().unwrap(), "--ci"],
