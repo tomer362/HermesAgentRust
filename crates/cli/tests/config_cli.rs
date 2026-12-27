@@ -1075,6 +1075,63 @@ fn migrate_resets_the_saved_personality() {
 }
 
 #[test]
+fn migrate_scrubs_user_personality_catalog_text_and_keeps_manual_prompts() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(
+        profile.join("config.yaml"),
+        "_config_version: 33\ndisplay:\n  personality: '  Mentor '\npersonalities:\n  Mentor: Root mentor\nagent:\n  personalities:\n    Mentor:\n      system_prompt: Agent mentor\n      tone: calm\n  system_prompt: \"Agent mentor\\nTone: calm\"\n",
+    )
+    .unwrap();
+    let output = cli(&state, &["migrate"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("Personality reset to none (was 'mentor')"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Removed personality text from agent.system_prompt"),
+        "{text}"
+    );
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["display"]["personality"], "");
+    assert_eq!(config["agent"]["system_prompt"], "");
+
+    // Root-level definitions are part of the catalog too, but any other manual text stays.
+    std::fs::write(
+        profile.join("config.yaml"),
+        "_config_version: 33\npersonalities:\n  RootOnly: Root prompt\nagent:\n  system_prompt: Root prompt\n",
+    )
+    .unwrap();
+    let root = cli(&state, &["migrate"]);
+    assert!(root.status.success(), "{}", stderr(&root));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["agent"]["system_prompt"], "");
+
+    std::fs::write(
+        profile.join("config.yaml"),
+        "_config_version: 33\npersonalities:\n  RootOnly: Root prompt\nagent:\n  system_prompt: Manual prompt\n",
+    )
+    .unwrap();
+    let manual = cli(&state, &["migrate"]);
+    assert!(manual.status.success(), "{}", stderr(&manual));
+    assert!(!stdout(&manual).contains("Removed personality text"));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["agent"]["system_prompt"], "Manual prompt");
+}
+
+#[test]
 fn migrate_creates_the_curator_logs_directory() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");

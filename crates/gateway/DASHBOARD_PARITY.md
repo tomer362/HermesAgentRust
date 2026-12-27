@@ -455,13 +455,18 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   refresh or live pricing/usage fetchers (cache/config/manual refresh only), no dynamic
   plugin auxiliary tasks, no MoA interactive CLI configure or privacy-filter runtime, no
   live-session model hot-swap side effects (saved defaults apply to new sessions; per-session
-  locks use `/api/sessions/{id}/model`), and no analytics/custom-provider CRUD routes. See
+  locks use `/api/sessions/{id}/model`). This slice adds `/api/analytics/models` capability/
+  tool-call/folding consistency, provider OAuth/token status and injected device-code flow
+  routes, custom-endpoint CRUD/validate/activate/delete routes, `/api/model/set` main switch
+  normalization + catalog probing, dynamic host-isolation plugin auxiliary tasks, and
+  persisted top-level reasoning/service-tier session lock options. See
   `docs/parity/MODEL_CATALOG_DEPTH_PARITY.md`.
 - **Config / env write limits**: `PUT /api/config` does not support raw YAML
   editing/replacement, credential mirror rotation or secret lifecycle sync with
-  `auth.json` credential pools/`config.yaml` mirrors after env set/delete, custom
-  endpoint CRUD/validate, provider OAuth, or dashboard font/theme/plugin
-  persistence. `POST /api/env/reveal` audits to `dashboard-auth.log` rather than an
+  `auth.json` credential pools/`config.yaml` mirrors after env set/delete, or
+  dashboard font/theme/plugin persistence. Custom endpoint CRUD/validate and
+  provider OAuth/token status routes are ported as the bounded slices in
+  `docs/parity/MODEL_CATALOG_DEPTH_PARITY.md`. `POST /api/env/reveal` audits to `dashboard-auth.log` rather than an
   app log. `/api/env` catalog provider metadata is simplified (provider grouping/
   category metadata are not derived from the unified catalog), and `GET /api/env`
   keeps its existing layered/process resolution behavior for redacted presence
@@ -485,10 +490,11 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `--fix` actions or advisory ack mutation); backup/import/hooks/checkpoint
   prune routes are not ported. `/api/logs` is a bounded tail viewer (no follow,
   no arbitrary directory listing, no root-home `desktop.log` beyond profile
-  locations); logs and insights are served for the listener's profile only (no
-  `?profile=` sibling scope). Insights daily usage series, per-task auxiliary
-  cost breakdown, per-call route attribution and model capability metadata are
-  not ported (`daily`/`by_task` are empty). Git reads do not implement managed
+  locations); logs and insights/analytics are served for the listener's profile only
+  (no `?profile=` sibling scope). Insights daily usage series, per-task auxiliary
+  cost breakdown, per-call route attribution, tool-call attribution and model
+  capability metadata are ported; `/api/analytics/models` and `/api/analytics/usage`
+  share the folded report. Git reads do not implement managed
   file boundary policies, `gh auth`/ship-info/PR routes, or any mutation
   (stage/unstage/revert/commit/push/worktree/branch switch); `git` filter
   discovery hardening is simplified.
@@ -523,7 +529,8 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `GET/PUT /api/memory/providers/{name}/config`), and
   `POST /api/memory/providers/{name}/setup` reports bounded readiness/dependency
   status without executing setup commands; provider code loading, dependency
-  installs and OAuth routes remain gaps (see `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
+  installs and memory-provider plugin OAuth/login hooks remain gaps (the generic
+  curated provider OAuth routes are ported; see `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
   `/api/cron/fire` is allowlisted as public on the
   dashboard surface; the gateway API server owns the real NAS-JWT-authenticated
   handler (see `API_SERVER_PARITY.md`), and dashboard cron UI/forwarders are

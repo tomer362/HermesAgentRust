@@ -64,6 +64,18 @@ fn env_value(root: &Path, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Upstream `get_missing_env_vars(required_only=True)`: required variables that are unset.
+pub(crate) fn missing_required_env(
+    root: &Path,
+    required: &[RequiredEnvVar],
+) -> Vec<RequiredEnvVar> {
+    required
+        .iter()
+        .copied()
+        .filter(|var| env_value(root, var.name).is_none())
+        .collect()
+}
+
 /// Prompt for missing required env variables (`_prompt_and_save_env` loop). Returns the saved
 /// variable names and the number of skipped prompts via `warnings`.
 pub(crate) fn prompt_required_env(
@@ -71,11 +83,7 @@ pub(crate) fn prompt_required_env(
     required: &[RequiredEnvVar],
     console: &mut Console<'_>,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let missing: Vec<RequiredEnvVar> = required
-        .iter()
-        .copied()
-        .filter(|var| env_value(root, var.name).is_none())
-        .collect();
+    let missing = missing_required_env(root, required);
     if missing.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -181,7 +189,17 @@ pub(crate) fn offer_new_optional_env_vars(
         } else {
             prompt
         };
-        if let Some(value) = console.ask(&format!("  {prompt} (Enter to skip): "))
+        let secret = info
+            .get("password")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ask = format!("  {prompt} (Enter to skip): ");
+        let answer = if secret {
+            console.ask_secret(&ask)
+        } else {
+            console.ask(&ask)
+        };
+        if let Some(value) = answer
             && !value.is_empty()
         {
             crate::config_cmd::set_env_value(root, name, &value)?;
@@ -436,6 +454,41 @@ mod tests {
     }
 
     #[test]
+    fn optional_env_offer_saves_secret_without_echoing_it() {
+        let profile = profile();
+        std::fs::write(
+            profile.path().join(".env"),
+            "BROWSERBASE_API_KEY=x\nBROWSERBASE_PROJECT_ID=x\nFAL_KEY=x\n",
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        {
+            let mut console = Console::from_parts(
+                Box::new(Cursor::new(b"y\nsk-firecrawl-secret\n".as_slice())),
+                Box::new(&mut output),
+            );
+            offer_new_optional_env_vars(profile.path(), 2, 3, &mut console).unwrap();
+        }
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains("1 new optional key(s) in this update:"),
+            "{text}"
+        );
+        assert!(text.contains("FIRECRAWL_API_KEY"), "{text}");
+        assert!(
+            text.contains("Firecrawl API key (Enter to skip): "),
+            "{text}"
+        );
+        assert!(text.contains("Saved FIRECRAWL_API_KEY"), "{text}");
+        assert!(!text.contains("sk-firecrawl-secret"), "{text}");
+        let env_text = std::fs::read_to_string(profile.path().join(".env")).unwrap();
+        assert!(
+            env_text.contains("FIRECRAWL_API_KEY=sk-firecrawl-secret"),
+            "{env_text}"
+        );
+    }
+
+    #[test]
     fn required_env_prompt_saves_answers_and_records_skips() {
         let profile = profile();
         let required = [
@@ -454,6 +507,7 @@ mod tests {
                 url: None,
             },
         ];
+        assert_eq!(missing_required_env(profile.path(), &required).len(), 2);
         let mut output = Vec::new();
         {
             let mut console = Console::from_parts(
@@ -465,6 +519,7 @@ mod tests {
             assert_eq!(saved, ["TEST_API_KEY"]);
             assert_eq!(warnings, ["Skipped OTHER_KEY - some features may not work"]);
         }
+        assert_eq!(missing_required_env(profile.path(), &required).len(), 1);
         let text = String::from_utf8(output).unwrap();
         assert!(
             text.contains("Get your key at: https://example.test/keys"),

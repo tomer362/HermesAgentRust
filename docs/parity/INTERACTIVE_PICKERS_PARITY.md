@@ -72,14 +72,20 @@ configuration surfaces on top of the existing non-interactive commands and confi
 ### Config migration and setup flows (`crates/cli/src/config_interactive.rs`, `setup_cmd.rs`)
 
 - `hermes config migrate` now runs the interactive required-env prompt path (upstream
-  `REQUIRED_ENV_VARS` is empty), the new-optional-env offer, and the skill-settings offer
-  (`skills.config.<key>`, prompt/default/fallback warning) through the injectable console.
+  `REQUIRED_ENV_VARS` is empty, `missing_required_env` shares the unset lookup with the prompt
+  loop), the new-optional-env offer (password-marked entries use masked prompts) and the
+  skill-settings offer (`skills.config.<key>`, prompt/default/fallback warning) through the
+  injectable console.
 - Bounded `hermes setup` command: parser matches upstream flags (`section` choices,
   `--non-interactive`, `--reset`, `--reconfigure`, `--quick`, `--portal`). Implemented sections:
   `model` (shared `hermes model` flow), `agent` (max iterations, tool progress, compression
-  threshold), `telemetry` (shared-metrics consent), `--portal` one-shot Nous login + model pick,
-  `--reset` with pre-setup backup, non-interactive guidance. `tts`, `terminal`, `gateway` and
-  `tools` fail with an explicit not-ported error.
+  threshold), `telemetry` (shared-metrics consent), `terminal` (`setup_terminal.rs`: local,
+  Docker/Podman with egress firewall prompt, Modal credentials, Daytona key, SSH target with
+  optional bounded connection test, Vercel Sandbox image/persistence/resources/auth and
+  `.vercel/project.json` defaults, all writing comment-preserving config and profile `.env`
+  values), `tools` (delegates to the numbered `tools_ui` on the same console stream), `--portal`
+  one-shot Nous login + model pick, `--reset` with pre-setup backup, non-interactive guidance.
+  `tts` and `gateway` still fail with an explicit not-ported error.
 
 ## Tests
 
@@ -89,10 +95,12 @@ configuration surfaces on top of the existing non-interactive commands and confi
   models, excluded providers and logged-out OAuth, loopback Nous device-code login flags and
   persistence, MoA configure (preserve extras/enabled, add named preset, missing providers),
   fallback add (duplicates/primary/custom model/custom endpoint reload), config migrate optional
-  env and skill prompts, setup model/agent/telemetry/reset/non-interactive/errors, and the
-  `model --json` non-interactive surface.
-- Unit tests in `prompt.rs`, `model_setup.rs`, `config_interactive.rs`, `setup_cmd.rs` exercise
-  injected `Console` input/output without global stdio or sleeps.
+  env and skill prompts, setup model/agent/telemetry/terminal/tools/reset/non-interactive/errors,
+  and the `model --json` non-interactive surface.
+- Unit tests in `prompt.rs`, `model_setup.rs`, `config_interactive.rs`, `setup_cmd.rs`,
+  `setup_terminal.rs` (backend prompts, env/config writes, secret non-echo, SSH binary override,
+  Vercel project discovery) and `tools_ui.rs` (console stream adapter) exercise injected
+  `Console` input/output without global stdio or sleeps.
 
 ## Remaining gaps
 
@@ -103,5 +111,7 @@ configuration surfaces on top of the existing non-interactive commands and confi
 - Codex CLI ambient-login detection/import during `hermes model`, Anthropic OAuth/Claude Code
   submenu, Auxiliary-model config menu (`aux-config`), model pricing columns/sale chrome, Portal
   free/paid tier partitioning, and live `/v1/models` probing for custom endpoints remain open.
-- `hermes setup tts|terminal|gateway|tools` and the full setup summary/Tool Gateway opt-in remain
-  open.
+- `hermes setup tts|gateway` and the full setup summary/Tool Gateway opt-in remain open.
+- `hermes setup terminal` does not install Python SDK extras or offer Modal managed-subscription
+  mode; plugin-registered terminal backends are not listed. Vercel's existing Vercel access token
+  is kept when the secret prompt is left blank rather than shown as a default.

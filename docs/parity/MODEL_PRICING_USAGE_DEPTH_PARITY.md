@@ -82,9 +82,11 @@ durable per-call accounting behavior are preserved.
 - `hermes_sqlite::usage_analytics_report` adds the dashboard analytics reads: local-day
   daily series, per-call route attribution (`task=''`) with auxiliary rows folded into
   matching `(model, provider)` pairs (aux-only models get their own row), per-task
-  summary and sessions-aggregate fallback for older stores. `GET /api/analytics/usage` and
+  summary, tool-call attribution by route (by-model fallback), zero-usage session-only row
+  folding and sessions-aggregate fallback for older stores. `GET /api/analytics/usage` and
   `GET /api/analytics/models` now return daily series, per-task breakdown, route providers,
-  actual cost and auxiliary-model rows instead of empty placeholders.
+  actual cost and auxiliary-model rows instead of empty placeholders; model cards also
+  resolve models.dev capability metadata and totals count distinct merged model names.
 - Gateway and CLI durable accounting share the same per-call path and now both persist
   provider actual cost (covered by loopback CLI and gateway tests).
 
@@ -124,7 +126,8 @@ durable per-call accounting behavior are preserved.
   folding, task summary, source filtering and sessions fallback.
 - `crates/cli/tests/usage_accounting.rs` / `gateway_usage.rs`: loopback provider actual
   cost persisted on session and breakdown rows; gateway cumulative totals and rate limits.
-- `crates/gateway/src/api_server/dashboard/ops_tests.rs`: updated analytics payloads.
+- `crates/gateway/src/api_server/dashboard/ops_tests.rs`: updated analytics payloads plus
+  model folding/tool-call/capability metadata assertions.
 - Existing runtime, provider, sqlite, tools, CLI model/usage/compaction and gateway suite
   tests remain green.
 

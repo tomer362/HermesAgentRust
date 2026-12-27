@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hermes_config::auxiliary_task::{PluginAuxiliaryTask, build_plugin_auxiliary_task};
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
 use hermes_config::profile_config;
@@ -370,6 +371,7 @@ struct AppliedRegistrations {
     skills: Vec<PluginSkillRegistration>,
     middleware: BTreeSet<String>,
     providers: Vec<PluginProviderRegistration>,
+    auxiliary_tasks: Vec<PluginAuxiliaryTask>,
     sections: Vec<PluginSystemPromptSection>,
 }
 
@@ -381,6 +383,7 @@ struct LoadedPlugin {
     skills: Vec<PluginSkillRegistration>,
     middleware: BTreeSet<String>,
     providers: Vec<PluginProviderRegistration>,
+    auxiliary_tasks: Vec<PluginAuxiliaryTask>,
     sections: Vec<PluginSystemPromptSection>,
     loaded: bool,
     load_failed: bool,
@@ -735,6 +738,7 @@ impl PluginHost {
                     skills: Vec::new(),
                     middleware: BTreeSet::new(),
                     providers: Vec::new(),
+                    auxiliary_tasks: Vec::new(),
                     sections: Vec::new(),
                     loaded: false,
                     load_failed: false,
@@ -773,6 +777,7 @@ impl PluginHost {
                     plugin.skills = applied.skills;
                     plugin.middleware = applied.middleware;
                     plugin.providers = applied.providers;
+                    plugin.auxiliary_tasks = applied.auxiliary_tasks;
                     plugin.sections = applied.sections;
                     plugin.loaded = true;
                 }
@@ -852,6 +857,7 @@ impl PluginHost {
                             plugin.skills = applied.skills;
                             plugin.middleware = applied.middleware;
                             plugin.providers = applied.providers;
+                            plugin.auxiliary_tasks = applied.auxiliary_tasks;
                             plugin.sections = applied.sections;
                         }
                     }
@@ -917,6 +923,7 @@ impl PluginHost {
         let commands = self.apply_commands(manifest, response).await;
         let skills = self.apply_skills(manifest, response).await;
         let providers = self.apply_providers(manifest, response).await;
+        let auxiliary_tasks = self.apply_auxiliary_tasks(manifest, response).await;
         let sections = self.apply_sections(manifest, response).await;
         AppliedRegistrations {
             tools,
@@ -925,8 +932,88 @@ impl PluginHost {
             skills,
             middleware,
             providers,
+            auxiliary_tasks,
             sections,
         }
+    }
+
+    async fn apply_auxiliary_tasks(
+        &self,
+        manifest: &PluginManifest,
+        response: &Value,
+    ) -> Vec<PluginAuxiliaryTask> {
+        let plugin_key = manifest.key.clone();
+        let Some(items) = response.get("auxiliary_tasks").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut registered: BTreeMap<String, PluginAuxiliaryTask> = {
+            let state = self.state.lock().await;
+            let mut map = BTreeMap::new();
+            for (key, plugin) in &state.plugins {
+                if key == &plugin_key {
+                    continue;
+                }
+                for task in &plugin.auxiliary_tasks {
+                    map.insert(task.key.clone(), task.clone());
+                }
+            }
+            map
+        };
+        let mut tasks = Vec::new();
+        for item in items {
+            let key = item
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let display_name = item
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .chars()
+                .take(128)
+                .collect::<String>();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .chars()
+                .take(1_000)
+                .collect::<String>();
+            let defaults = item.get("defaults").and_then(Value::as_object).cloned();
+            let inherit_from = item
+                .get("inherit_from")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let display_name = if display_name.is_empty() {
+                key.clone()
+            } else {
+                display_name
+            };
+            match build_plugin_auxiliary_task(
+                &manifest.name,
+                &plugin_key,
+                &key,
+                &display_name,
+                &description,
+                defaults,
+                inherit_from,
+                &registered,
+            ) {
+                Ok(task) => {
+                    registered.insert(task.key.clone(), task.clone());
+                    tasks.push(task);
+                }
+                Err(message) => {
+                    self.push_diagnostic(Some(&plugin_key), DiagnosticLevel::Warning, message)
+                }
+            }
+        }
+        tasks
     }
 
     async fn apply_commands(
@@ -1736,6 +1823,22 @@ impl PluginHost {
             }
         }
         providers
+    }
+
+    /// Auxiliary tasks registered by loaded plugins, sorted by key (`get_plugin_auxiliary_tasks`).
+    pub async fn auxiliary_task_registrations(&self) -> Vec<PluginAuxiliaryTask> {
+        let state = self.state.lock().await;
+        let mut tasks = Vec::new();
+        for key in &state.order {
+            if let Some(plugin) = state.plugins.get(key)
+                && plugin.loaded
+                && !plugin.load_failed
+            {
+                tasks.extend(plugin.auxiliary_tasks.iter().cloned());
+            }
+        }
+        tasks.sort_by(|left, right| left.key.cmp(&right.key));
+        tasks
     }
 
     /// System prompt sections registered by loaded plugins, in load order.

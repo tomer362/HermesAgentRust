@@ -719,6 +719,41 @@ fn setup_sections_configure_model_agent_and_telemetry() {
 }
 
 #[test]
+fn setup_terminal_and_tools_sections_run_the_interactive_wizards() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(
+        &state,
+        "model:\n  provider: deepseek\n  default: deepseek-flash\n",
+        "",
+    );
+    let terminal = hermes_in(&state, &["setup", "terminal"], "2\nn\n");
+    let text = ok(&terminal);
+    assert!(text.contains("Select terminal backend:"), "{text}");
+    assert!(
+        text.contains("Terminal Backend configuration complete!"),
+        "{text}"
+    );
+    let stored = config(&profile);
+    assert_eq!(stored["terminal"]["backend"], "docker");
+    assert!(env_text(&profile).contains("TERMINAL_ENV=docker"));
+
+    // Configure CLI -> toggle file -> save -> Done.
+    let tools = hermes_in(&state, &["setup", "tools"], "1\n3\ns\n5\n");
+    let text = ok(&tools);
+    assert!(text.contains("Hermes Tool Configuration"), "{text}");
+    assert!(text.contains("Tools configuration complete!"), "{text}");
+    let stored = config(&profile);
+    let cli_toolsets = stored["platform_toolsets"]["cli"].as_array().unwrap();
+    assert!(
+        cli_toolsets
+            .iter()
+            .any(|name| name.as_str() == Some("file")),
+        "{stored}"
+    );
+}
+
+#[test]
 fn setup_noninteractive_reset_and_unsupported_sections() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");

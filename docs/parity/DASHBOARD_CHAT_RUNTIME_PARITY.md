@@ -35,6 +35,9 @@ maintaining a second, shallower SSE stack.
     `POST /api/sessions/{id}/model` or `require_model_lock:true`, are reused when a later
     turn omits explicit route fields, and reject missing-model locks
     (`missing_model`) or non-routable global fallbacks (`model_lock_unavailable`).
+    Top-level `reasoning_effort`/`reasoning`/`service_tier`/`fast` fallbacks on the lock
+    route are normalized into the persisted lock `model_options` so later turns retain
+    the same reasoning and service-tier overrides.
 - **Approval and clarify SSE cards**: streamed turns emit upstream-shaped
   `approval.request` / `clarify.request` events carrying `run_id`, `request_id`,
   choices/question metadata and the shared listener run scope. The embedded UI renders
@@ -68,7 +71,8 @@ maintaining a second, shallower SSE stack.
 
 - `crates/gateway/src/api_server/dashboard/chat_runtime_tests.rs`:
   - buffered dashboard chat exercising route alias, provider/model/reasoning/service-tier
-    overrides, persisted lock reuse, model-lock endpoint validation and idempotent replay;
+    overrides, persisted lock reuse (including top-level reasoning/service-tier/fast
+    fallbacks normalized into the lock), model-lock endpoint validation and idempotent replay;
   - loopback SSE approval card + `POST /v1/runs/{id}/approval` dashboard auth / CSRF
     refusal, durable status/events/transcript after completion and restart, and stream
     idempotency replay;
