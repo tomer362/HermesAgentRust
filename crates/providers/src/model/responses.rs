@@ -371,6 +371,9 @@ impl Responses {
         let mut body = self.summary_body(wire)?;
         let summary_model = self.request_model(self.summary_model_name(route));
         body["model"] = json!(summary_model);
+        if let Some(cap) = self.output_tokens_cap {
+            body["max_output_tokens"] = json!(cap);
+        }
         super::record_request_trace(
             &self.request_trace,
             "codex_responses",

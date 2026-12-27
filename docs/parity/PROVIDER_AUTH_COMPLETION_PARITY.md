@@ -83,6 +83,14 @@ loopback servers or temp credential stores.
 - `hermes model` picks the stored inference URL for those providers when no env override exists.
 - `providers::finish` leaves the transport's ambient key alone when an OAuth route has no inline
   key and no pool binding supplied one.
+- Auxiliary task calls (`crates/providers/src/auxiliary_client.rs`) resolve stored OAuth
+  singletons/pools through `pool::Binding`; an expiring token refreshes before the request and a
+  401 refreshes/rotates as before. `pool::Binding::recover` now also recognizes xAI's refreshable
+  403 `unauthenticated:bad-credentials` response (`auxiliary_recovery::is_refreshable_auth_error`)
+  so stored/pooled `xai-oauth` tokens refresh and retry the same route before a configured
+  auxiliary fallback chain runs, with rotated grants written through to `auth.json`. Covered by
+  loopback tests in `crates/providers/src/auxiliary_client.rs` (Nous 401 refresh-and-retry; xAI
+  403 pool-binding refresh).
 
 ## Tests
 

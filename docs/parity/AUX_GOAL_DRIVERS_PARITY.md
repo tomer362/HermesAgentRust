@@ -30,24 +30,51 @@ fixture paths intact.
 
 - `crates/config/src/auxiliary_config.rs` parses any `auxiliary.<task>` block into
   `AuxiliaryTaskSettings`: the task-owned route (`provider` non-`auto`, `base_url`/`api_key`,
-  native overrides) plus `model`, `timeout`, `max_tokens`, `reasoning_effort`, `extra_body`
-  and `enabled`. `parse_task_settings` reads raw documents; `task_settings_for_profile` layers
-  the shipped defaults (`auxiliary.goal_judge.timeout: 60`), expands env references and resolves
-  profile vault secret references (`${secret:...}` / `${vault:...}`).
+  native overrides, `api_mode`/`transport`) plus `model`, `timeout`, `max_tokens`,
+  `reasoning_effort`, `extra_body`, `enabled`, ordered `fallback_chain` entries (each a complete
+  route with its own optional `timeout`) and clamped `auxiliary.transient_retries` (0..=6).
+  `parse_task_settings` reads raw documents; `task_settings_for_profile` layers the shipped
+  defaults (`auxiliary.goal_judge.timeout: 60`), expands env references and resolves profile
+  vault secret references (`${secret:...}` / `${vault:...}`).
+  `parse_task_settings_with_plugins` / `task_settings_for_profile_with_plugins` layer
+  plugin-registered task defaults and read-time `inherit_from` resolution
+  (`hermes_config::auxiliary_task::auxiliary_task_config`) into the same settings shape.
 - `crates/config/src/automation.rs` parses `goals.max_turns` and `loops.{min_interval_seconds,
   max_ticks,self_paced_floor_seconds,self_paced_ceiling_seconds}` with upstream defaults and
   floors.
 - `crates/providers/src/auxiliary_client.rs` adds `AuxiliaryTaskClient` / `call_task_text`, a
   production one-shot task caller used for the goal judge (`goal_judge` task), `/loop --until`
-  and `/goal draft`, and available to other auxiliary task callers. It:
+  and `/goal draft`, MCP sampling and other auxiliary task callers. It:
   - resolves a task-owned route through the existing `providers::auxiliary::resolve_for_native`
     seam, so named custom providers (`key_cmd`, TLS, `extra_body`, session affinity), OAuth
     providers (`nous`, `openai-codex`, `xai-oauth`, `qwen-oauth`, `minimax-oauth`), builtin
     credential pools and provider environment keys keep their existing behaviour;
   - falls back to the profile's main route with `auxiliary.<task>.model` as the model override;
   - applies `AUXILIARY_<TASK>_API_KEY` as the task key when no task key is set, plus task
-    `extra_body` and `reasoning_effort` (inheriting main reasoning when absent);
-  - bounds the request with `auxiliary.<task>.timeout` (default 30 s when unset) and returns the
+    `extra_body`, `reasoning_effort` (inheriting main reasoning when absent) and output caps:
+    `complete_chat` uses `request.max_tokens` over `auxiliary.<task>.max_tokens`, and `complete`
+    sends `auxiliary.<task>.max_tokens` (the goal judge task defaults to upstream's 4096-token
+    verdict budget when unset) through `ChatModel`'s per-call output cap on all wire adapters;
+  - accepts `with_plugin_tasks(...)` so plugin-registered task defaults and `inherit_from` routes
+    resolve at call time through the plugin-aware settings path; CLI interactive chat loads the
+    registrations from its `PluginHost`, and `RpcServer` exposes `with_plugin_tasks` for its
+    embedder/host;
+  - tries `auxiliary.<task>.fallback_chain` entries in order after a failed primary route (also
+    rescuing a primary route that cannot resolve), using each entry's complete route and own
+    timeout, recording usage under the successful fallback's model/provider, and preserving the
+    primary error when the chain is exhausted or the failure is a request-shape rejection;
+  - runs a bounded same-provider transient retry/backoff ladder from
+    `crates/providers/src/auxiliary_recovery.rs`: typed transport/HTTP failure classification,
+    exponential 1s→2s→4s→8s delays (`auxiliary.transient_retries`, default 2, clamped 0..=6), one
+    same-credential retry for per-key 429s, and no retry once the per-candidate deadline is spent
+    (the call timeout remains the outer bound); `complete`/`complete_chat` in-flight attempts
+    are all bounded by the explicit or task timeout;
+  - relies on the credential-pool binding for OAuth token refresh on auxiliary calls: expiring
+    tokens refresh before the request and 401 responses refresh/rotate; `Binding::recover` now
+    also treats xAI's refreshable 403 `unauthenticated:bad-credentials` as an auth referral so
+    stored/pooled `xai-oauth` tokens refresh and retry the same route (persisting the rotated
+    grant through the existing write-through), before falling through to `fallback_chain`;
+  - bounds each request with `auxiliary.<task>.timeout` (default 30 s when unset) and returns the
     visible text from the reply. It implements `runtime::goal::AsyncGoalJudge` for hosts.
 - `crates/runtime/src/lib.rs` exposes `complete_text` (one-shot reply collection with a bounded
   event channel), shared by the production client and testable without a turn loop.
@@ -74,6 +101,28 @@ fixture paths intact.
   `GoalManager::evaluate_after_turn_async` (shared gate/verdict/pause/budget tail with the
   existing sync method), `GoalManager::take_parked_resume`, `DRAFT_CONTRACT_SYSTEM_PROMPT`,
   `draft_contract_prompt` and `parse_drafted_contract`.
+
+### Compaction, background review and vision callers
+
+- `crates/providers/src/auxiliary.rs` (`apply_for_native` / task settings) and
+  `crates/providers/src/model.rs` wire compaction task settings into the summary route: task
+  `max_tokens`, `extra_body`, `reasoning_effort`, the compression timeout (upstream 300 s floor)
+  and ordered `fallback_chain` candidates (each with its own timeout). `ChatModel` holds the
+  candidate list in attempt order, tries the next eligible candidate on access/transport/status
+  failures, keeps the existing main-model retry when the configured summary fails, and bills the
+  successful candidate's model/provider/base URL. Summary requests now carry the configured output
+  cap on chat-completions (`max_tokens`/`max_completion_tokens`), Anthropic Messages
+  (`max_tokens`), Responses (`max_output_tokens`), Bedrock Converse (`inferenceConfig.maxTokens`)
+  and Gemini (`generationConfig.maxOutputTokens`).
+- `crates/gateway/src/background_review.rs` reads `auxiliary.background_review` settings
+  (`max_tokens`, `extra_body`, `reasoning_effort`, `timeout`) for the review fork on both its own
+  route and the main route. `runtime::Model::max_output_tokens` records the configured base cap
+  so `run_turn` preserves it across turn iterations while the truncation ladder still boosts and
+  restores it.
+- `crates/config/src/media.rs` parses `auxiliary.vision.max_tokens` and
+  `crates/tools/src/vision_analyze.rs` forwards it on the OpenAI-compatible (`max_tokens` /
+  `max_completion_tokens`), Anthropic (`max_tokens`, default 4096 preserved when unset) and
+  Gemini (`generationConfig.maxOutputTokens`) request shapes.
 
 ### CLI (`hermes-cli`)
 
@@ -120,10 +169,23 @@ fixture paths intact.
   `/heartbeat` command surface, idle driver goal deferral/barrier lift/loop/heartbeat priority.
 - `crates/runtime/tests/goal_controller.rs`: async judge evaluation through gates, parked
   barrier resume, draft prompt/reply parsing.
-- `crates/config` unit tests for task settings/secret refs and goals/loops settings.
+- `crates/config` unit tests for task settings/secret refs, fallback-chain parsing,
+  `transient_retries` clamping, plugin task defaults/`inherit_from` settings and goals/loops
+  settings.
+- `crates/providers/src/auxiliary_recovery.rs` unit tests for the retry policy/backoff schedule,
+  failure classification and refreshable-auth detection.
 - `crates/providers/src/auxiliary_client.rs` tests against loopback axum servers: named custom
-  route with `key_cmd` + `extra_body`, builtin provider credential-pool lease, and main-route
-  fallback with a task model override.
+  route with `key_cmd` + `extra_body`, builtin provider credential-pool lease, main-route
+  fallback with a task model override, task/per-call `max_tokens` on the wire (including the
+  goal judge 4096 default and settings override), `fallback_chain` multi-hop resolution/usage
+  attribution/unavailable-primary rescue/request-rejection stop, transient 5xx retry ladder
+  (zero-delay policy, no sleeps), plugin task defaults + read-time inheritance, stored OAuth
+  token 401 refresh-and-retry, and xAI 403 `bad-credentials` pool-binding refresh.
+- `crates/cli/tests/compaction.rs`: fallback-chain candidate selection, per-entry route/API key,
+  task `max_tokens` on both the primary and fallback wire requests, and fallback usage billing.
+- `crates/cli/tests/background_review.rs`: task `max_tokens` reaching the review request.
+- `crates/tools/tests/media_tools.rs`: `auxiliary.vision.max_tokens` on OpenAI, Anthropic and
+  Gemini vision request shapes.
 - `crates/cli/tests/automation_drivers.rs` (scripted fixture main model + loopback judge
   server): `/loop` idle tick + `--times` completion, `/loop` controls + goal deferral note,
   `/heartbeat` controls + resumed due-tick driver, goal auto-continuation with judge/gates/
@@ -136,15 +198,34 @@ fixture paths intact.
 
 ## Parity notes and gaps
 
-- `auxiliary.<task>.max_tokens` is parsed and exposed in settings, but the port's `ChatModel`
-  has no per-call output-cap override wired through every wire adapter, so it is not yet sent
-  on the request. `reasoning_effort`, `extra_body`, timeout and task key env are applied.
-- The production auxiliary client covers the task route resolver and main-route fallback; it
-  does not port upstream's configured `fallback_chain`, transient-retry loop, plugin-registered
-  task defaults/inheritance, fast-model catalog choice, or OAuth token refresh (the existing
-  resolver's OAuth state/pool behaviour is unchanged). The main-route fallback builds through
-  the auxiliary resolver (provider/base_url/model/custom/pooling) and does not replicate every
-  runtime main-route feature (session source, cache tier/boundaries, runtime `default_headers`).
+- `auxiliary.<task>.max_tokens` now reaches the wire for one-shot auxiliary calls, compaction
+  summaries, background review and vision. It is not applied to main-agent turn requests unless
+  a caller configures a base cap; there is no per-task max-token cap on `model.max_tokens` turns.
+- The production auxiliary client covers the task route resolver, main-route fallback, configured
+  `fallback_chain`, bounded transient retry/backoff, plugin-registered task settings and OAuth
+  token refresh through the credential-pool binding. It still does not port upstream's fast-model
+  catalog choice, scheduled/unhealthy-provider quarantine cache, Nous paid-entitlement probe,
+  model-catalog self-heal, parameter-strip recovery rungs (temperature/structured output/reasoning
+  /max_tokens rejection retries), stream negotiation recovery, or the full main-route fallback
+  walk (discovery chain). The main-route fallback builds through the auxiliary resolver
+  (provider/base_url/model/custom/pooling) and does not replicate every runtime main-route
+  feature (session source, cache tier/boundaries, runtime `default_headers`). Transient retries
+  stop once the per-candidate deadline is consumed (upstream can spend another timeout window on
+  a non-critical task); timeout-class adapter failures rely on that deadline rather than a
+  separate critical-path list.
+- Compaction wires task `fallback_chain` when `auxiliary.compression` names its own endpoint;
+  when provider is `auto` the main-route summary model stays on the existing distinct-summary /
+  main-model-retry path without a task fallback chain, and compaction does not run same-provider
+  transient retries (the existing single main-model retry is preserved).
+- Background review and vision read task `max_tokens` (and background review `extra_body`,
+  `reasoning_effort`, `timeout`) but do not yet run the auxiliary client's `fallback_chain`,
+  transient-retry ladder or OAuth refresh rungs; vision still uses its own provider wire
+  implementation rather than `ChatModel`.
+- Plugin task registrations reach `AuxiliaryTaskClient` through `with_plugin_tasks`; CLI
+  interactive chat loads them from its plugin host, while RPC/gateway/background-review hosts
+  require an embedder to call `RpcServer::with_plugin_tasks` (their default empty registry keeps
+  built-in behavior). Plugin task registration still requires the external host-isolation plugin
+  worker.
 - The goal judge system prompt remains the port's existing concise prompt. Judge parse and
   transport failure auto-pause thresholds are unchanged; the async production path counts a
   missing/unreachable judge config as a transport failure and fails open until the threshold.
@@ -172,6 +253,7 @@ Added:
 - `crates/config/src/auxiliary_config.rs`
 - `crates/config/src/automation.rs`
 - `crates/providers/src/auxiliary_client.rs`
+- `crates/providers/src/auxiliary_recovery.rs`
 - `crates/runtime/src/automation.rs`
 - `crates/runtime/src/loops.rs`
 - `crates/runtime/tests/loops.rs`
@@ -179,12 +261,18 @@ Added:
 - `crates/rpc/tests/automation_drivers.rs`
 - `docs/parity/AUX_GOAL_DRIVERS_PARITY.md`
 
-Modified: `crates/config/src/lib.rs`, `crates/runtime/src/lib.rs`,
-`crates/runtime/src/goal.rs`, `crates/runtime/src/heartbeat.rs`,
-`crates/providers/src/lib.rs`, `crates/cli/src/slash.rs`,
-`crates/cli/src/slash_registry.rs`, `crates/cli/src/interactive.rs`,
-`crates/cli/src/main.rs`, `crates/rpc/src/commands.rs`, `crates/rpc/src/server.rs`,
-`crates/rpc/tests/method_coverage.rs`, `crates/runtime/tests/goal_controller.rs`,
-`docs/parity/GOALS_TOOL_COERCION_PARITY.md`.
+Modified: `crates/config/src/lib.rs`, `crates/config/src/media.rs`,
+`crates/runtime/src/lib.rs`, `crates/runtime/src/goal.rs`,
+`crates/runtime/src/heartbeat.rs`, `crates/providers/src/lib.rs`,
+`crates/providers/src/auxiliary.rs`, `crates/providers/src/model.rs`,
+`crates/providers/src/model/{anthropic,bedrock,gemini,responses}.rs`,
+`crates/providers/src/pool/binding.rs`, `crates/gateway/src/background_review.rs`,
+`crates/tools/src/vision_analyze.rs`, `crates/tools/tests/media_tools.rs`,
+`crates/cli/src/slash.rs`, `crates/cli/src/slash_registry.rs`,
+`crates/cli/src/interactive.rs`, `crates/cli/src/main.rs`, `crates/cli/tests/compaction.rs`,
+`crates/cli/tests/background_review.rs`, `crates/rpc/src/commands.rs`,
+`crates/rpc/src/server.rs`, `crates/rpc/tests/method_coverage.rs`,
+`crates/runtime/tests/goal_controller.rs`, `docs/parity/GOALS_TOOL_COERCION_PARITY.md`,
+`docs/parity/PROVIDER_AUTH_COMPLETION_PARITY.md`, `docs/parity/MEDIA_SPEECH_PARITY.md`.
 
 Moved/deleted: none at repository level.
