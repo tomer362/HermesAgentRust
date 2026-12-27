@@ -116,19 +116,27 @@ hermes cron daemon --enable-scheduler-daemon --confirm-python-scheduler-stopped 
   side effects; daemon shutdown token is checked between passes, during sleeps, and inside
   script/model execution.
 - **Parallel workers / boundedness**: due jobs execute through a bounded async worker stream
-  (`--max-parallel-jobs` > `HERMES_CRON_MAX_PARALLEL` > `cron.max_parallel_jobs` > unbounded,
-  always capped by `--max-jobs-per-tick` with an atomic dispatch budget and an in-process
-  `(profile, job)` in-flight guard). Results are emitted in job order regardless of completion
-  order. One pass runs per tick with `--max-iterations`, `--script-timeout-seconds`, and a
-  profile daemon lock. Deterministic fake clock with `--now` advances by `--interval-seconds`
-  instead of sleeping.
+  (`--max-parallel-jobs` > `HERMES_CRON_MAX_PARALLEL` > `cron.max_parallel_jobs` [number or
+  numeric string] > unbounded, always capped by `--max-jobs-per-tick` with an atomic dispatch
+  budget and an in-process `(profile, job)` in-flight guard). Invalid `HERMES_CRON_MAX_PARALLEL`
+  logs a `cron.scheduler` warning in `agent.log`. Results are emitted in job order regardless of
+  completion order. One pass runs per tick with `--max-iterations`, script timeout resolved as
+  `--script-timeout-seconds` > `HERMES_CRON_SCRIPT_TIMEOUT` > `cron.script_timeout_seconds` >
+  3600s, and a profile daemon lock. Run archives honor `cron.output_retention` (default 50,
+  non-positive disables pruning; `monitor_last_output.txt` is never pruned). Deterministic fake
+  clock with `--now` advances by `--interval-seconds` instead of sleeping.
 - **Gateway cron ticker / lifecycle guards**: `hermes gateway run` spawns
-  `gateway::cron_ticker` over the same scheduler + live sender bridge. The loop schedules against
-  deadlines (re-baselining after overruns), skips while ESTOP/`drain_requested` or another ticker
-  holds the profile lock, isolates tick errors/panics, drains the durable delivery queue through
-  the normal pass, writes bounded `cron/ticker_heartbeat`, `ticker_last_success` and
+  `gateway::cron_ticker::spawn_profiles` over the same scheduler + live sender bridge, enumerating
+  `default` + named profiles with identity markers plus the selected launch home every cycle,
+  skipping deleted homes and profiles owned by another live gateway (`profile_gate_allows`), with
+  per-profile locks/ESTOP/markers/agent.log and isolated failures. The loop schedules against
+  deadlines (re-baselining after overruns), applies upstream EMFILE/ENFILE exponential backoff
+  (capped at 15 minutes), writes bounded `cron/ticker_heartbeat`, `ticker_last_success` and
   `ticker_last_error` markers, and `hermes cron status` reports heartbeat/success ages, writer
-  liveness and the last error.
+  liveness and the last error. A multi-profile queue watch fires queue-only handoff drains
+  (`CronTick::drain` → `drain_delivery_handoff`) for profiles whose `deliveries.db`/WAL changed
+  between scheduled ticks without re-anchoring the tick deadline; the scheduled pass still drains
+  and evaluates due jobs.
 
 ## Tests
 
@@ -175,10 +183,12 @@ hermes cron daemon --enable-scheduler-daemon --confirm-python-scheduler-stopped 
   admission, mirror-to-session delivery, room targets, warning-notification suppression policy,
   or adapter reconnect-only queueing. With no configured profile platform the refusal sender
   (`outbound delivery is disabled`) still records failures in the ledger.
-- Delivery queue handoff is drained in-process by the next daemon or gateway tick (no separate
-  gateway drain process or in-memory active-delivery set beyond same-process fencing), ledger
-  retries carry text only (attachments are not re-queued after a failed send), and message
-  formatting/wrapping defaults to raw unless `cron.wrap_response` is explicitly configured.
+- Delivery queue handoff is drained in-process: each daemon/gateway pass drains pending rows, and
+  the gateway multi-profile queue watch runs a queue-only `drain_delivery_handoff` between ticks
+  for changed profiles (no detached worker/drain process). Ledger retries carry text only
+  (attachments are not re-queued after a failed send; a later retry success does not re-mark a
+  failure incident alerted), and message formatting/wrapping defaults to raw unless
+  `cron.wrap_response` is explicitly configured.
 - `deliver=inbox` files the run session marker only (no Desktop/Web Inbox RPC list/continuation);
   `bot-chat` targets and `all` with no configured home fail closed as recorded delivery errors /
   `not_configured`.
@@ -206,7 +216,8 @@ hermes cron daemon --enable-scheduler-daemon --confirm-python-scheduler-stopped 
   `canonical_completions` written by scheduler runs, so a crash before `record_run` cannot rewrite
   the job record (the execution still settles).
 - No detached/restart-safe worker process, canonical gateway admission or provider multiplex
-  liveness; the gateway ticker is single-profile over the selected profile and dispatches through
-  the same bounded in-process scheduler (no cross-profile multiplex enumeration or stale-code
-  yield gate), though parallel worker execution is bounded per pass.
+  liveness; the gateway ticker enumerates and ticks every local profile with per-profile gates and
+  markers, but there is no Desktop dashboard ticker fallback, no published multiplexer
+  `served_profiles` ownership roster (gate is the profile's own `gateway.pid`) and no
+  stale-code yield gate; dispatch stays in-process.
 - `cron run` cancellation reason plumbing for job records remains generic (`cancelled`).
