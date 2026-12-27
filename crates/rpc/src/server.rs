@@ -587,6 +587,7 @@ impl RpcServer {
             "commands.catalog" => self.commands_catalog(params).await?,
             "command.resolve" => self.command_resolve(params)?,
             "complete.slash" => self.complete_slash(params).await?,
+            "complete.path" => self.complete_path(params)?,
             "command.dispatch" => self.command_dispatch(params, peer).await?,
             "slash.exec" => self.slash_exec(params, peer).await?,
             "clarify.lock" => self.clarify_lock(params)?,
@@ -2413,6 +2414,35 @@ impl RpcServer {
             .unwrap_or_default();
         let skills = self.skill_pairs().await?;
         Ok(slash_commands::completions(text, &skills))
+    }
+
+    fn complete_path(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let word = params
+            .get("word")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut root = {
+            let cwd = param_string(params, "cwd");
+            if !cwd.is_empty() {
+                Some(PathBuf::from(cwd))
+            } else {
+                None
+            }
+        };
+        if root.is_none() {
+            let session_id = param_string(params, "session_id");
+            if !session_id.is_empty()
+                && let Some(session) = self.live_session(&session_id)
+            {
+                let cwd = lock(&session.state).cwd.clone();
+                if !cwd.trim().is_empty() {
+                    root = Some(PathBuf::from(cwd));
+                }
+            }
+        }
+        let root = root.unwrap_or_else(|| PathBuf::from(default_cwd()));
+        let items = crate::completion::complete_path_items(word, &root);
+        Ok(json!({ "items": items }))
     }
 
     async fn command_dispatch(
@@ -5108,6 +5138,35 @@ impl RpcServer {
                 "key": "busy",
                 "value": self.busy_input_mode().await,
             })),
+            "theme" => {
+                let raw = self.profile_display_config_value("tui_theme").await;
+                let configured = raw
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .is_some_and(|value| matches!(value.as_str(), "auto" | "light" | "dark"));
+                let value = raw
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| matches!(value.as_str(), "auto" | "light" | "dark"))
+                    .unwrap_or_else(|| "auto".to_owned());
+                Ok(json!({
+                    "key": "theme",
+                    "value": value,
+                    "configured": configured,
+                }))
+            }
+            "auto_resume_recent" => {
+                let value = self
+                    .profile_display_config_value("tui_auto_resume_recent")
+                    .await
+                    .is_some_and(|value| truthy(&value));
+                Ok(json!({
+                    "key": "auto_resume_recent",
+                    "value": value,
+                }))
+            }
             other => Err(RpcError::new(
                 TEXT_REQUIRED,
                 format!("unknown config key: {other}"),
@@ -5311,6 +5370,41 @@ impl RpcServer {
                     )
                 })?;
                 Ok(json!({"key": "busy", "value": raw, "scope": "global"}))
+            }
+            "theme" => {
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if !matches!(raw.as_str(), "auto" | "light" | "dark") {
+                    return Err(RpcError::new(
+                        TEXT_REQUIRED,
+                        format!(
+                            "unknown theme value: {} (use auto|light|dark)",
+                            value.as_str().unwrap_or_default()
+                        ),
+                    ));
+                }
+                let root = self.inner.profile_root.clone();
+                let mode = raw.clone();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_config_value(
+                        &root,
+                        "display",
+                        "tui_theme",
+                        &mode,
+                    )
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("write config failed: {error}"),
+                    )
+                })?;
+                Ok(json!({"key": "theme", "value": raw, "scope": "global"}))
             }
             other => Err(RpcError::new(
                 TEXT_REQUIRED,
@@ -5616,6 +5710,22 @@ impl RpcServer {
         })
         .await
         .unwrap_or_else(|_| "interrupt".to_owned())
+    }
+
+    async fn profile_display_config_value(&self, key: &str) -> Option<Value> {
+        let root = self.inner.profile_root.clone();
+        let path = format!("display.{key}");
+        tokio::task::spawn_blocking(move || {
+            let raw = hermes_config::profile_config::read_config(&root).ok()?;
+            let merged = hermes_config::document::merged_config(&raw).ok()?;
+            hermes_config::document::get_path(&merged, &path)
+                .ok()
+                .flatten()
+                .cloned()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     fn next_queued_turn(
@@ -7538,6 +7648,7 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "commands.catalog" => Some(&["session_id", "profile"]),
         "command.resolve" => Some(&["name", "profile"]),
         "complete.slash" => Some(&["text", "session_id", "profile"]),
+        "complete.path" => Some(&["word", "cwd", "session_id", "profile"]),
         "command.dispatch" => Some(&["name", "arg", "session_id", "profile"]),
         "slash.exec" => Some(&["session_id", "command", "profile", "ask_owner"]),
         "config.set" => Some(&[

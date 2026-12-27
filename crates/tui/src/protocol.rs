@@ -299,6 +299,268 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionRow> {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WaitBarrier {
+    pub kind: String,
+    pub target: Option<String>,
+    pub until_at: Option<f64>,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GoalSnapshot {
+    pub title: String,
+    pub status: String,
+    pub turns_used: u64,
+    pub max_turns: u64,
+    pub subgoals: Vec<String>,
+    pub gate_count: usize,
+    pub paused_reason: Option<String>,
+    pub wait_barrier: Option<WaitBarrier>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoopSnapshot {
+    pub prompt: String,
+    pub status: String,
+    pub mode: String,
+    pub interval_seconds: u64,
+    pub times: Option<u64>,
+    pub ticks_fired: u64,
+    pub next_due_at: f64,
+    pub awaiting_response: bool,
+    pub deferred_by_goal: bool,
+    pub paused_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlSnapshot {
+    pub goal: Option<GoalSnapshot>,
+    pub loop_: Option<LoopSnapshot>,
+    pub revision: String,
+    pub updated_at: f64,
+}
+
+impl ControlSnapshot {
+    pub fn goal_line(&self) -> Option<String> {
+        let goal = self.goal.as_ref()?;
+        if goal.status != "active" && goal.status != "paused" {
+            return None;
+        }
+        let subgoal_count = goal.subgoals.len();
+        let mut detail = format!("{}/{} turns", goal.turns_used, goal.max_turns);
+        if subgoal_count > 0 {
+            detail.push_str(&format!(
+                " · {subgoal_count} subgoal{}",
+                if subgoal_count == 1 { "" } else { "s" }
+            ));
+        }
+        if goal.gate_count > 0 {
+            detail.push_str(&format!(
+                " · {} gate{}",
+                goal.gate_count,
+                if goal.gate_count == 1 { "" } else { "s" }
+            ));
+        }
+        if goal.status == "active"
+            && let Some(barrier) = &goal.wait_barrier
+        {
+            let until = match barrier.kind.as_str() {
+                "until" => "until due".to_owned(),
+                other => match barrier.target.as_deref() {
+                    Some(target) if !target.is_empty() => format!("on {other} {target}"),
+                    _ => format!("on {other}"),
+                },
+            };
+            let mut text = format!("⏳ goal parked · {until}");
+            if !barrier.reason.trim().is_empty() {
+                text.push_str(&format!(" · {}", barrier.reason.trim()));
+            }
+            text.push_str(&format!(" · {detail}"));
+            return Some(text);
+        }
+        if goal.status == "paused" {
+            let reason = goal
+                .paused_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .map(|reason| format!("{reason} · "))
+                .unwrap_or_default();
+            return Some(format!("⏸ goal paused · {reason}{detail}"));
+        }
+        Some(format!("⊙ goal · {detail}"))
+    }
+
+    pub fn loop_line(&self) -> Option<String> {
+        let loop_state = self.loop_.as_ref()?;
+        if loop_state.status != "active" && loop_state.status != "paused" {
+            return None;
+        }
+        let runs = match loop_state.times {
+            Some(times) => format!("{}/{} runs", loop_state.ticks_fired, times),
+            None => format!(
+                "{} run{}",
+                loop_state.ticks_fired,
+                if loop_state.ticks_fired == 1 { "" } else { "s" }
+            ),
+        };
+        if loop_state.status == "paused" {
+            let reason = loop_state
+                .paused_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .map(|reason| format!("{reason} · "))
+                .unwrap_or_default();
+            return Some(format!("⏸ loop paused · {reason}{runs}"));
+        }
+        let cadence = if loop_state.mode == "self_paced" {
+            "self-paced".to_owned()
+        } else {
+            let seconds = loop_state.interval_seconds;
+            let every = if seconds > 0 && seconds % 3600 == 0 {
+                format!("{}h", seconds / 3600)
+            } else if seconds > 0 && seconds % 60 == 0 {
+                format!("{}m", seconds / 60)
+            } else {
+                format!("{seconds}s")
+            };
+            format!("every {every}")
+        };
+        let when = if loop_state.awaiting_response {
+            "running now"
+        } else if loop_state.deferred_by_goal {
+            "deferred to the goal"
+        } else {
+            "scheduled"
+        };
+        Some(format!("↻ loop · {cadence} · {runs} · {when}"))
+    }
+}
+
+pub fn parse_control_snapshot(value: &Value) -> ControlSnapshot {
+    let control = value.get("control").unwrap_or(value);
+    let goal = control
+        .get("goal")
+        .filter(|goal| goal.is_object())
+        .map(|goal| GoalSnapshot {
+            title: string_field(goal, "title"),
+            status: string_field(goal, "status"),
+            turns_used: u64_field(goal, "turns_used"),
+            max_turns: goal.get("max_turns").and_then(Value::as_u64).unwrap_or(20),
+            subgoals: goal
+                .get("subgoals")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| match row {
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            gate_count: goal
+                .get("gates")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            paused_reason: goal
+                .get("paused_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            wait_barrier: goal
+                .get("wait_barrier")
+                .filter(|barrier| barrier.is_object())
+                .map(|barrier| WaitBarrier {
+                    kind: string_field(barrier, "type"),
+                    target: match barrier.get("target") {
+                        Some(Value::String(text)) => Some(text.clone()),
+                        Some(Value::Number(number)) => Some(number.to_string()),
+                        _ => None,
+                    },
+                    until_at: barrier.get("until_at").and_then(Value::as_f64),
+                    reason: string_field(barrier, "reason"),
+                }),
+        });
+    let loop_ = control
+        .get("loop")
+        .filter(|loop_state| loop_state.is_object())
+        .map(|loop_state| LoopSnapshot {
+            prompt: string_field(loop_state, "prompt"),
+            status: string_field(loop_state, "status"),
+            mode: string_field(loop_state, "mode"),
+            interval_seconds: u64_field(loop_state, "interval_seconds"),
+            times: loop_state.get("times").and_then(Value::as_u64),
+            ticks_fired: u64_field(loop_state, "ticks_fired"),
+            next_due_at: loop_state
+                .get("next_due_at")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            awaiting_response: loop_state
+                .get("awaiting_response")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            deferred_by_goal: loop_state
+                .get("deferred_by_goal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            paused_reason: loop_state
+                .get("paused_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
+    ControlSnapshot {
+        goal,
+        loop_,
+        revision: string_field(control, "revision"),
+        updated_at: control
+            .get("updated_at")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentEntry {
+    pub id: String,
+    pub goal: String,
+    pub status: String,
+    pub model: String,
+}
+
+impl SubagentEntry {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "running" | "queued" | "dispatched" | "finalizing"
+        )
+    }
+}
+
+pub fn parse_subagent_list(value: &Value) -> Vec<SubagentEntry> {
+    value
+        .get("subagents")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = string_field(row, "subagent_id");
+                    if id.trim().is_empty() {
+                        return None;
+                    }
+                    Some(SubagentEntry {
+                        id,
+                        goal: string_field(row, "goal"),
+                        status: string_field(row, "status"),
+                        model: string_field(row, "model"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolTrace {
     pub tool_id: String,
@@ -381,6 +643,17 @@ pub enum GatewayEvent {
         seq: Option<u64>,
         info: SessionInfo,
     },
+    ControlUpdate {
+        session_id: Option<String>,
+        seq: Option<u64>,
+        control: ControlSnapshot,
+    },
+    StatusUpdate {
+        session_id: Option<String>,
+        seq: Option<u64>,
+        kind: String,
+        text: String,
+    },
     Unknown {
         session_id: Option<String>,
         seq: Option<u64>,
@@ -400,6 +673,8 @@ impl GatewayEvent {
             | Self::MessageComplete { session_id, .. }
             | Self::RequestCancel { session_id, .. }
             | Self::SessionInfo { session_id, .. }
+            | Self::ControlUpdate { session_id, .. }
+            | Self::StatusUpdate { session_id, .. }
             | Self::Unknown { session_id, .. } => session_id.as_deref(),
         }
     }
@@ -415,6 +690,8 @@ impl GatewayEvent {
             | Self::MessageComplete { seq, .. }
             | Self::RequestCancel { seq, .. }
             | Self::SessionInfo { seq, .. }
+            | Self::ControlUpdate { seq, .. }
+            | Self::StatusUpdate { seq, .. }
             | Self::Unknown { seq, .. } => *seq,
         }
     }
@@ -520,6 +797,17 @@ pub fn parse_event_params(params: &Value) -> Option<GatewayEvent> {
                 info: SessionInfo::from_value(info_value),
             }
         }
+        "session.control.update" => GatewayEvent::ControlUpdate {
+            session_id,
+            seq,
+            control: parse_control_snapshot(payload),
+        },
+        "status.update" => GatewayEvent::StatusUpdate {
+            session_id,
+            seq,
+            kind: string_field(payload, "kind"),
+            text: string_field(payload, "text"),
+        },
         other => GatewayEvent::Unknown {
             session_id,
             seq,
@@ -628,6 +916,70 @@ impl ApprovalPrompt {
             "deny" => "Deny",
             other => other,
         }
+    }
+}
+
+impl ClarifyPrompt {
+    /// Render one answer as the transcript shows it: multi-select JSON arrays
+    /// become comma-joined choices and a blank answer is a skip.
+    pub fn answer_text(question: &ClarifyQuestion, answer: Option<&String>) -> String {
+        let Some(answer) = answer
+            .map(|answer| answer.trim())
+            .filter(|answer| !answer.is_empty())
+        else {
+            return "(skipped)".to_owned();
+        };
+        if question.multi_select
+            && let Ok(Value::Array(values)) = serde_json::from_str::<Value>(answer)
+        {
+            let joined: Vec<String> = values
+                .into_iter()
+                .filter_map(|value| match value {
+                    Value::String(text) => Some(text),
+                    other => Some(other.to_string()),
+                })
+                .collect();
+            if !joined.is_empty() {
+                return joined.join(", ");
+            }
+        }
+        answer.to_owned()
+    }
+
+    pub fn settled_text(&self, answers: &BTreeMap<String, String>) -> String {
+        self.questions
+            .iter()
+            .map(|question| {
+                format!(
+                    "{} → {}",
+                    question.question,
+                    Self::answer_text(question, answers.get(&question.qid))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn abandoned_text(&self, answers: &BTreeMap<String, String>, reason: &str) -> String {
+        let rows: Vec<String> = self
+            .questions
+            .iter()
+            .map(|question| {
+                match answers
+                    .get(&question.qid)
+                    .map(|answer| answer.trim())
+                    .filter(|answer| !answer.is_empty())
+                {
+                    Some(_) => format!(
+                        "✓ {} → {}",
+                        question.question,
+                        Self::answer_text(question, answers.get(&question.qid))
+                    ),
+                    None => format!("· {} (no answer)", question.question),
+                }
+            })
+            .collect();
+        format!("{} ({reason})", rows.join(" · "))
     }
 }
 

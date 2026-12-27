@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod catalog;
 pub mod client;
 pub mod clipboard;
 pub mod markdown;
@@ -23,11 +24,12 @@ pub mod transport;
 pub mod ui;
 
 pub use app::{
-    App, AppOptions, ConnectionState, Effect, LocalAction, ModelOptionRow, ModelPickerState,
-    PanelState, PendingPrompt, PickerEditor, PromptKind, RecoveryPlan, RequestTag, Role,
-    SessionPickerState, SlashCommandDef, StreamingTurn, TranscriptEntry, TranscriptSearchState,
-    plan_gateway_recovery,
+    App, AppOptions, ApprovalDecision, ConnectionState, Effect, LocalAction, ModelOptionRow,
+    ModelPickerState, PaletteRow, PanelState, PendingPrompt, PickerEditor, PromptKind,
+    RecoveryPlan, RequestTag, Role, SessionPickerState, SlashCommandDef, StreamingTurn,
+    TranscriptEntry, TranscriptSearchState, plan_gateway_recovery,
 };
+pub use catalog::{CompletionItem, PaletteAliases, PaletteEntry, PaletteSource, SlashCatalog};
 pub use client::{ClientIncoming, RpcClient, RpcConnection, spawn_client};
 pub use marker::write_active_session_file;
 pub use sidecar::SidecarPublisher;

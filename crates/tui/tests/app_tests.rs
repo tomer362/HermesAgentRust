@@ -2164,3 +2164,797 @@ fn slash_palette_ranking_aliases_and_descriptions_cover_new_commands() {
     assert!(rendered.contains("search the transcript"), "{rendered}");
     assert!(rendered.contains("/keys"), "{rendered}");
 }
+
+fn request_for_method(effects: &[Effect], method: &str) -> Option<(RequestTag, Value)> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::Request {
+            tag,
+            method: requested,
+            params,
+        } if requested == method => Some((tag.clone(), params.clone())),
+        _ => None,
+    })
+}
+
+fn request_by_tag(
+    effects: &[Effect],
+    predicate: impl Fn(&RequestTag) -> bool,
+) -> Option<(RequestTag, Value)> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::Request { tag, params, .. } if predicate(tag) => {
+            Some((tag.clone(), params.clone()))
+        }
+        _ => None,
+    })
+}
+
+fn boot_app_with_clarify_lock() -> App {
+    let mut app = App::with_options(hermes_tui::AppOptions::interactive());
+    let effects = app.on_connected(1_000);
+    let caps_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ClientCapabilities,
+                ..
+            } => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("capabilities tag");
+    app.on_response(
+        caps_tag,
+        Ok(json!({
+            "server_requests": ["approval", "clarify"],
+            "canonical_clarify_batch": true,
+            "client_activity": false
+        })),
+    );
+    let create_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::CreateSession { .. },
+                ..
+            } => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("create tag");
+    app.on_response(
+        create_tag,
+        Ok(json!({
+            "session_id": "sess-1234567890abcdef",
+            "message_count": 0,
+            "messages": [],
+            "info": {
+                "model": "fake-model",
+                "provider": "fixture",
+                "cwd": "/tmp/project",
+                "title": "Test Chat"
+            }
+        })),
+    );
+    assert!(app.clarify_lock_supported);
+    app
+}
+
+#[test]
+fn dynamic_catalog_completion_palette_and_slash_fallbacks() {
+    let mut app = boot_app();
+    let sid = app.session_id.clone().unwrap();
+    let effects = app.on_response(
+        RequestTag::Catalog {
+            session_id: Some(sid.clone()),
+        },
+        Ok(json!({
+            "pairs": [
+                ["/status", "Show status"],
+                ["/deploy", "Deploy app"],
+                ["/demo-skill", "Demo skill"]
+            ],
+            "canon": {
+                "/status": "/status",
+                "/dep": "/deploy",
+                "/demo-skill": "/demo-skill"
+            },
+            "commands": {
+                "/status": {"slash_exec": true},
+                "/deploy": {"slash_exec": true},
+                "/demo-skill": {"slash_exec": true}
+            },
+            "skills": {"/demo-skill": {"usage": 0, "origin": "local"}},
+            "skill_count": 1,
+            "warning": ""
+        })),
+    );
+    assert!(effects.is_empty());
+    app.set_input("/dep");
+    let matches = app.palette_matches();
+    assert!(
+        matches.iter().any(|entry| entry.name == "deploy"
+            && entry.source == hermes_tui::PaletteSource::Catalog
+            && entry.aliases.contains(&"dep")),
+        "{matches:?}"
+    );
+    let rendered = render_app_to_string(&app, 100, 20);
+    assert!(rendered.contains("/deploy"), "{rendered}");
+    assert!(rendered.contains("Deploy app"), "{rendered}");
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.input, "/deploy");
+
+    app.set_input("/demo");
+    assert!(app.palette_matches().iter().any(|entry| {
+        entry.name == "demo-skill" && entry.source == hermes_tui::PaletteSource::Skill
+    }));
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.input, "/demo-skill");
+
+    // complete.slash command-name items merge into the palette when the catalog lacks them.
+    app.slash_catalog = None;
+    app.set_input("");
+    let mut effects = Vec::new();
+    for ch in "/pla".chars() {
+        effects = app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let (slash_tag, params) =
+        request_for_method(&effects, "complete.slash").expect("complete.slash request");
+    assert_eq!(params["text"], "/pla");
+    app.on_response(
+        slash_tag,
+        Ok(json!({
+            "items": [{"text": "platforms", "display": "/platforms", "meta": "Manage platforms", "kind": "command"}],
+            "replace_from": 1
+        })),
+    );
+    assert!(
+        app.palette_matches()
+            .iter()
+            .any(|entry| entry.name == "platforms")
+    );
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.input, "/platforms");
+
+    // Argument completions use complete.slash replace_from and replace the token on Tab.
+    app.set_input("");
+    for ch in "/cron ".chars() {
+        effects = app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let (arg_tag, _) =
+        request_for_method(&effects, "complete.slash").expect("argument complete.slash");
+    app.on_response(
+        arg_tag,
+        Ok(json!({
+            "items": [{"text": "add", "display": "add", "meta": "add a scheduled task"}],
+            "replace_from": 6
+        })),
+    );
+    let rendered = render_app_to_string(&app, 100, 20);
+    assert!(rendered.contains("add a scheduled task"), "{rendered}");
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.input, "/cron add");
+
+    // Path completions route from a trailing path-like token.
+    app.set_input("");
+    for ch in "open src/fi".chars() {
+        effects = app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let (path_tag, params) =
+        request_for_method(&effects, "complete.path").expect("complete.path request");
+    assert_eq!(params["word"], "src/fi");
+    assert_eq!(params["cwd"], "/tmp/project");
+    assert_eq!(params["session_id"], sid);
+    app.on_response(
+        path_tag,
+        Ok(json!({
+            "items": [{"text": "src/file.rs", "display": "file.rs", "meta": "file"}]
+        })),
+    );
+    let rendered = render_app_to_string(&app, 100, 20);
+    assert!(rendered.contains("file.rs"), "{rendered}");
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.input, "open src/file.rs");
+    // A stale completion response for old input is ignored.
+    app.on_response(
+        RequestTag::CompletePath {
+            input: "open src/fi".to_owned(),
+            replace_from: 5,
+        },
+        Ok(json!({"items": [{"text": "src/stale.rs"}]})),
+    );
+    assert!(app.completions.is_empty());
+
+    // slash.exec -> command.dispatch fallback for upstream's not-mine refusal.
+    app.set_input("/snapshot restore 1");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (slash_tag, _) = request_for_method(&effects, "slash.exec").expect("slash.exec");
+    let effects = app.on_response(
+        slash_tag,
+        Err(RpcError::new(
+            4018,
+            "use command.dispatch for /snapshot restore",
+        )),
+    );
+    let (dispatch_tag, params) =
+        request_for_method(&effects, "command.dispatch").expect("command.dispatch fallback");
+    assert_eq!(params["name"], "snapshot");
+    assert_eq!(params["arg"], "restore 1");
+    assert_eq!(params["session_id"], sid);
+    let effects = app.on_response(
+        dispatch_tag,
+        Ok(json!({"type": "exec", "output": "Snapshot restored"})),
+    );
+    assert!(effects.is_empty());
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Snapshot restored"))
+    );
+}
+
+#[test]
+fn approval_paging_tell_then_deny_history_and_smart_deny_copy() {
+    let mut app = boot_app();
+    let sid = "sess-1234567890abcdef";
+    let command = [
+        "echo step 1",
+        "echo step 2",
+        "echo step 3",
+        "echo step 4",
+        "echo step 5",
+        "echo step 6",
+        "echo step 7",
+        "echo step 8",
+        "echo step 9",
+        "echo step 10",
+        "rm -rf ~/important",
+    ]
+    .join("\n");
+    assert!(
+        app.on_server_request(
+            json!("srq-approval-long"),
+            "approval",
+            &json!({
+                "session_id": sid,
+                "description": "recursive delete",
+                "command": command,
+                "allow_permanent": true
+            })
+        )
+        .is_empty()
+    );
+    let first = render_app_to_string(&app, 90, 40);
+    assert!(first.contains("lines 1–10 of 11"), "{first}");
+    assert!(
+        first.contains("press v to see the rest before choosing"),
+        "{first}"
+    );
+    assert!(!first.contains("rm -rf ~/important"), "{first}");
+    assert!(first.contains("tell Hermes"), "{first}");
+    assert!(
+        app.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE))
+            .is_empty()
+    );
+    let second = render_app_to_string(&app, 90, 40);
+    assert!(second.contains("rm -rf ~/important"), "{second}");
+    assert!(second.contains("lines 11–11 of 11 (end)"), "{second}");
+    assert!(!app.prompts.is_empty());
+
+    // 5 selects "No, and tell Hermes…"; Esc backs out without answering.
+    assert!(
+        app.handle_key(key(KeyCode::Char('5'), KeyModifiers::NONE))
+            .is_empty()
+    );
+    assert!(matches!(
+        app.visible_prompt().map(|prompt| &prompt.kind),
+        Some(hermes_tui::PromptKind::Approval(approval)) if approval.telling
+    ));
+    type_text(&mut app, "use insert");
+    assert!(render_app_to_string(&app, 90, 40).contains("> use insert"));
+    assert!(
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .is_empty()
+    );
+    assert!(matches!(
+        app.visible_prompt().map(|prompt| &prompt.kind),
+        Some(hermes_tui::PromptKind::Approval(approval)) if !approval.telling
+    ));
+
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    type_text(&mut app, "use replace");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (tell_tag, params) =
+        request_for_method(&effects, "session.steer").expect("steer effect for tell");
+    assert_eq!(params["session_id"], sid);
+    assert_eq!(params["text"], "use replace");
+    assert!(matches!(
+        tell_tag,
+        RequestTag::ApprovalTell { ref prompt_id, .. } if prompt_id == &json!("srq-approval-long")
+    ));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Respond { .. }))
+    );
+    assert_eq!(app.prompts.len(), 1);
+
+    let effects = app.on_response(tell_tag, Ok(json!({"status": "queued"})));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Respond { id, result }
+            if id == &json!("srq-approval-long") && result["choice"] == "deny"
+    )));
+    assert!(app.prompts.is_empty());
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Steer queued: use replace"))
+    );
+    assert_eq!(
+        app.approval_history
+            .back()
+            .map(|decision| decision.choice.as_str()),
+        Some("deny")
+    );
+
+    // A rejected steer keeps the instruction as the next prompt, then denies.
+    app.on_server_request(
+        json!("srq-approval-tell-reject"),
+        "approval",
+        &json!({"session_id": sid, "description": "danger", "command": "rm -rf build"}),
+    );
+    app.handle_key(key(KeyCode::Char('5'), KeyModifiers::NONE));
+    type_text(&mut app, "do X instead");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (tell_tag, _) = request_for_method(&effects, "session.steer").expect("steer");
+    let effects = app.on_response(tell_tag, Ok(json!({"status": "rejected"})));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Respond { id, result }
+            if id == &json!("srq-approval-tell-reject") && result["choice"] == "deny"
+    )));
+    assert_eq!(app.queued.back().map(String::as_str), Some("do X instead"));
+
+    // Smart-denied prompts show explanatory copy and only once/deny + tell.
+    app.on_server_request(
+        json!("srq-approval-smart"),
+        "approval",
+        &json!({
+            "session_id": sid,
+            "description": "blocked",
+            "command": "rm -rf /",
+            "smart_denied": true,
+            "choices": ["once", "deny"]
+        }),
+    );
+    let rendered = render_app_to_string(&app, 90, 30);
+    assert!(
+        rendered.contains("Smart approval blocked this command"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Always allow"), "{rendered}");
+    assert!(rendered.contains("tell Hermes"), "{rendered}");
+    let effects = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Respond { id, result }
+            if id == &json!("srq-approval-smart") && result["choice"] == "deny"
+    )));
+    assert!(app.approval_history.len() >= 3);
+    app.set_input("/approvals history");
+    assert!(
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .is_empty()
+    );
+    let history = app
+        .transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.text.contains("Approval decisions"))
+        .expect("approval history transcript");
+    assert!(history.text.contains("Deny"), "{}", history.text);
+    assert!(history.text.contains("rm -rf /"), "{}", history.text);
+
+    // Non-history /approvals arguments still fall through to slash.exec.
+    app.set_input("/approvals smart");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (tag, params) = request_for_method(&effects, "slash.exec").expect("slash.exec");
+    assert_eq!(params["command"], "approvals smart");
+    assert!(matches!(tag, RequestTag::SlashExec { .. }));
+}
+
+#[test]
+fn clarify_progressive_lock_fallback_expiry_and_timeout_transcript() {
+    let mut app = boot_app_with_clarify_lock();
+    let sid = "sess-1234567890abcdef";
+    let params = json!({
+        "session_id": sid,
+        "questions": [
+            {"qid": "q1", "question": "Pick a color", "choices": ["red", "blue"]},
+            {"qid": "q2", "question": "Why?"}
+        ]
+    });
+    assert!(
+        app.on_server_request(json!("srq-clarify-lock"), "clarify", &params)
+            .is_empty()
+    );
+    let effects = app.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
+    let (lock_tag, lock_params) =
+        request_for_method(&effects, "clarify.lock").expect("clarify.lock effect");
+    assert_eq!(lock_params["request_id"], "srq-clarify-lock");
+    assert_eq!(lock_params["question_id"], "q1");
+    assert_eq!(lock_params["answer"], "blue");
+    assert!(matches!(lock_tag, RequestTag::ClarifyLock { .. }));
+    assert_eq!(app.prompts.len(), 1);
+    assert!(matches!(
+        app.visible_prompt().map(|prompt| &prompt.kind),
+        Some(hermes_tui::PromptKind::Clarify(clarify)) if clarify.lock_in_flight
+    ));
+    let effects = app.on_response(lock_tag, Ok(json!({"status": "ok", "remaining": ["q2"]})));
+    assert!(effects.is_empty());
+    assert_eq!(app.prompts.len(), 1);
+    assert!(render_app_to_string(&app, 90, 30).contains("Why?"));
+    type_text(&mut app, "because");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (lock_tag, lock_params) =
+        request_for_method(&effects, "clarify.lock").expect("second clarify.lock effect");
+    assert_eq!(lock_params["question_id"], "q2");
+    assert_eq!(lock_params["answer"], "because");
+    let effects = app.on_response(lock_tag, Ok(json!({"status": "ok", "remaining": []})));
+    assert!(effects.is_empty());
+    assert!(app.prompts.is_empty());
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Pick a color → blue"))
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Why? → because"))
+    );
+
+    // Expired locks close the form with an abandoned-style line.
+    app.on_server_request(
+        json!("srq-clarify-expired"),
+        "clarify",
+        &json!({
+            "session_id": sid,
+            "questions": [{"qid": "q1", "question": "Pick", "choices": ["a", "b"]}]
+        }),
+    );
+    let effects = app.handle_key(key(KeyCode::Char('1'), KeyModifiers::NONE));
+    let (lock_tag, _) = request_for_method(&effects, "clarify.lock").expect("lock");
+    app.on_response(lock_tag, Ok(json!({"status": "expired"})));
+    assert!(app.prompts.is_empty());
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Pick") && entry.text.contains("(expired)"))
+    );
+
+    // Older gateways without clarify.lock fall back to one final response.
+    app.on_server_request(
+        json!("srq-clarify-fallback"),
+        "clarify",
+        &json!({
+            "session_id": sid,
+            "questions": [{"qid": "q1", "question": "Pick", "choices": ["a", "b"]}]
+        }),
+    );
+    let effects = app.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
+    let (lock_tag, _) = request_for_method(&effects, "clarify.lock").expect("lock");
+    let effects = app.on_response(lock_tag, Err(RpcError::new(-32601, "unknown method")));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Respond { id, result }
+            if id == &json!("srq-clarify-fallback")
+                && result["answers"]["q1"] == "b"
+                && result["outcome"] == "submitted"
+    )));
+    assert!(app.prompts.is_empty());
+    assert!(!app.clarify_lock_supported);
+
+    // Cancel and timeout persist abandoned-form transcript lines.
+    app.on_server_request(
+        json!("srq-clarify-cancel"),
+        "clarify",
+        &json!({
+            "session_id": sid,
+            "questions": [{"qid": "q1", "question": "Confirm?", "choices": ["yes", "no"]}]
+        }),
+    );
+    let effects = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Respond { id, result }
+            if id == &json!("srq-clarify-cancel") && result["outcome"] == "cancelled"
+    )));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Confirm? (no answer) (cancelled)"))
+    );
+
+    app.on_server_request(
+        json!("srq-clarify-timeout"),
+        "clarify",
+        &json!({
+            "session_id": sid,
+            "questions": [
+                {"qid": "q1", "question": "Colour?", "choices": ["red", "blue"]},
+                {"qid": "q2", "question": "Size?", "choices": ["S", "L"]}
+            ]
+        }),
+    );
+    app.on_event_params(&event(
+        "request.cancel",
+        sid,
+        1,
+        json!({"id": "srq-clarify-timeout", "method": "clarify", "reason": "timeout"}),
+    ));
+    assert!(app.prompts.is_empty());
+    let timed_out = app
+        .transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.text.contains("(timed out)"))
+        .expect("timed-out clarify transcript");
+    assert!(
+        timed_out.text.contains("Colour? (no answer)"),
+        "{}",
+        timed_out.text
+    );
+    assert!(
+        timed_out.text.contains("Size? (no answer)"),
+        "{}",
+        timed_out.text
+    );
+}
+
+#[test]
+fn recent_auto_resume_and_theme_config_sync() {
+    let mut config_app = App::with_options(hermes_tui::AppOptions {
+        auto_resume_recent: None,
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let effects = config_app.on_connected(1_000);
+    let (config_tag, params) =
+        request_by_tag(&effects, |tag| matches!(tag, RequestTag::AutoResumeConfig))
+            .expect("auto-resume config probe");
+    assert!(matches!(config_tag, RequestTag::AutoResumeConfig));
+    assert_eq!(params["key"], "auto_resume_recent");
+    let effects = config_app.on_response(config_tag, Ok(json!({"value": true})));
+    let (recent_tag, _) =
+        request_for_method(&effects, "session.most_recent").expect("most_recent probe");
+    assert!(matches!(
+        recent_tag,
+        RequestTag::MostRecent { startup: true }
+    ));
+    let effects = config_app.on_response(
+        recent_tag,
+        Ok(json!({"session_id": "recent-session-1234", "title": "Recent"})),
+    );
+    let (resume_tag, params) =
+        request_for_method(&effects, "session.resume").expect("resume most recent");
+    assert_eq!(params["session_id"], "recent-session-1234");
+    assert!(matches!(
+        resume_tag,
+        RequestTag::ResumeSession { ref target, .. } if target == "recent-session-1234"
+    ));
+
+    let mut fallback = App::with_options(hermes_tui::AppOptions {
+        auto_resume_recent: None,
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let effects = fallback.on_connected(1_000);
+    let (config_tag, _) =
+        request_by_tag(&effects, |tag| matches!(tag, RequestTag::AutoResumeConfig)).unwrap();
+    let effects = fallback.on_response(config_tag, Ok(json!({"value": false})));
+    assert!(request_for_method(&effects, "session.create").is_some());
+
+    let mut opted_in = App::with_options(hermes_tui::AppOptions {
+        auto_resume_recent: Some(true),
+        initial_title: Some("Ignored unless fallback".to_owned()),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let effects = opted_in.on_connected(1_000);
+    let (recent_tag, _) = request_for_method(&effects, "session.most_recent").unwrap();
+    let effects = opted_in.on_response(recent_tag, Ok(json!({"session_id": null})));
+    let (create_tag, create_params) =
+        request_for_method(&effects, "session.create").expect("fallback create");
+    assert_eq!(create_params["title"], "Ignored unless fallback");
+    assert!(matches!(
+        create_tag,
+        RequestTag::CreateSession {
+            announce: false,
+            ..
+        }
+    ));
+
+    let mut app = boot_app();
+    app.set_input("/recent");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (recent_tag, _) = request_for_method(&effects, "session.most_recent").expect("/recent");
+    assert!(matches!(
+        recent_tag,
+        RequestTag::MostRecent { startup: false }
+    ));
+    let effects = app.on_response(recent_tag, Ok(json!({"session_id": null})));
+    assert!(effects.is_empty());
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("No recent session"))
+    );
+
+    // Config theme sync applies display.tui_theme unless an env pin owns the theme.
+    let dir = tempfile::tempdir().unwrap();
+    let mut themed = App::with_options(hermes_tui::AppOptions {
+        state_dir: Some(dir.path().to_path_buf()),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let effects = themed.on_connected(1_000);
+    let (theme_tag, params) =
+        request_by_tag(&effects, |tag| matches!(tag, RequestTag::ConfigGetTheme)).unwrap();
+    assert!(matches!(theme_tag, RequestTag::ConfigGetTheme));
+    assert_eq!(params["key"], "theme");
+    let effects = themed.on_response(
+        theme_tag,
+        Ok(json!({"key": "theme", "value": "light", "configured": true})),
+    );
+    assert_eq!(themed.theme.name, hermes_tui::ThemeName::Light);
+    let saved = saved_state_effect(&effects).expect("theme sync persisted");
+    assert_eq!(saved.theme.as_deref(), Some("light"));
+    themed.set_input("/theme dark");
+    let effects = themed.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(saved_state_effect(&effects).is_some());
+    let (set_tag, params) =
+        request_for_method(&effects, "config.set").expect("theme config.set sync");
+    assert!(matches!(set_tag, RequestTag::ConfigSetTheme { ref theme } if theme == "dark"));
+    assert_eq!(params["key"], "theme");
+    assert_eq!(params["value"], "dark");
+    let effects = themed.on_response(set_tag, Err(RpcError::new(5007, "config locked")));
+    assert!(effects.is_empty());
+    assert!(
+        themed
+            .transcript
+            .iter()
+            .any(|entry| entry.text.contains("Theme config sync failed"))
+    );
+
+    let mut pinned = App::with_options(hermes_tui::AppOptions {
+        initial_theme: Some(hermes_tui::ThemeName::Dark),
+        theme_env_pinned: true,
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let effects = pinned.on_connected(1_000);
+    let (theme_tag, _) =
+        request_by_tag(&effects, |tag| matches!(tag, RequestTag::ConfigGetTheme)).unwrap();
+    let effects = pinned.on_response(
+        theme_tag,
+        Ok(json!({"key": "theme", "value": "light", "configured": true})),
+    );
+    assert_eq!(pinned.theme.name, hermes_tui::ThemeName::Dark);
+    assert!(effects.is_empty());
+
+    let mut unset = App::with_options(hermes_tui::AppOptions {
+        initial_state: {
+            let mut state = hermes_tui::TuiState::new();
+            state.set_theme(hermes_tui::ThemeName::Light);
+            state
+        },
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let effects = unset.on_connected(1_000);
+    let (theme_tag, _) =
+        request_by_tag(&effects, |tag| matches!(tag, RequestTag::ConfigGetTheme)).unwrap();
+    let effects = unset.on_response(
+        theme_tag,
+        Ok(json!({"key": "theme", "value": "auto", "configured": false})),
+    );
+    assert_eq!(unset.theme.name, hermes_tui::ThemeName::Light);
+    assert!(effects.is_empty());
+}
+
+#[test]
+fn goal_loop_and_subagent_indicators_render_and_update() {
+    let mut app = boot_app();
+    let sid = app.session_id.clone().unwrap();
+    let effects = app.on_response(
+        RequestTag::ControlRead {
+            session_id: sid.clone(),
+        },
+        Ok(json!({
+            "control": {
+                "goal": {
+                    "title": "Ship depth",
+                    "status": "active",
+                    "turns_used": 3,
+                    "max_turns": 20,
+                    "subgoals": ["one", "two"],
+                    "gates": ["true"],
+                    "revision": "rev"
+                },
+                "loop": {
+                    "prompt": "check build",
+                    "status": "active",
+                    "mode": "interval",
+                    "interval_seconds": 3600,
+                    "times": 5,
+                    "ticks_fired": 2,
+                    "next_due_at": 0.0,
+                    "awaiting_response": false,
+                    "deferred_by_goal": false
+                },
+                "revision": "rev",
+                "updated_at": 1.0
+            }
+        })),
+    );
+    assert!(effects.is_empty());
+    let rendered = render_app_to_string(&app, 150, 24);
+    assert!(rendered.contains("⊙ goal"), "{rendered}");
+    assert!(rendered.contains("3/20 turns"), "{rendered}");
+    assert!(rendered.contains("2 subgoals"), "{rendered}");
+    assert!(rendered.contains("↻ loop"), "{rendered}");
+    assert!(rendered.contains("every 1h"), "{rendered}");
+    assert!(rendered.contains("2/5 runs"), "{rendered}");
+
+    app.on_event_params(&event(
+        "session.control.update",
+        &sid,
+        1,
+        json!({
+            "control": {
+                "goal": {
+                    "title": "Ship depth",
+                    "status": "paused",
+                    "turns_used": 3,
+                    "max_turns": 20,
+                    "subgoals": [],
+                    "paused_reason": "user-paused"
+                },
+                "loop": {
+                    "status": "paused",
+                    "paused_reason": "waiting",
+                    "interval_seconds": 60,
+                    "times": null,
+                    "ticks_fired": 1
+                },
+                "revision": "rev2"
+            }
+        }),
+    ));
+    let rendered = render_app_to_string(&app, 150, 24);
+    assert!(rendered.contains("⏸ goal paused"), "{rendered}");
+    assert!(rendered.contains("user-paused"), "{rendered}");
+    assert!(rendered.contains("⏸ loop paused"), "{rendered}");
+
+    let effects = app.on_response(
+        RequestTag::SubagentList {
+            session_id: sid.clone(),
+        },
+        Ok(json!({
+            "subagents": [
+                {"subagent_id": "sub-1", "goal": "A", "status": "running", "model": "m"},
+                {"subagent_id": "sub-2", "goal": "B", "status": "completed", "model": "m"}
+            ]
+        })),
+    );
+    assert!(effects.is_empty());
+    let rendered = render_app_to_string(&app, 150, 24);
+    assert!(rendered.contains("1/2 agents"), "{rendered}");
+
+    app.on_event_params(&event(
+        "status.update",
+        &sid,
+        2,
+        json!({"kind": "goal", "text": "⏸ Goal paused — turn was interrupted."}),
+    ));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Goal paused"))
+    );
+    let rendered = render_app_to_string(&app, 150, 24);
+    assert!(rendered.contains("Goal paused"), "{rendered}");
+}
