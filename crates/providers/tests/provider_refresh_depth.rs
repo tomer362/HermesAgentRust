@@ -57,15 +57,12 @@ fn not_modified_reply() -> HttpReply {
     }
 }
 
+type CapturedHeaders = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
+type ScriptedHttp = (String, CapturedHeaders, JoinHandle<()>);
+
 /// Minimal loopback HTTP server for blocking clients: one scripted reply per request, capturing
 /// lowercased request headers in arrival order.
-fn scripted_http(
-    replies: Vec<HttpReply>,
-) -> (
-    String,
-    Arc<Mutex<Vec<BTreeMap<String, String>>>>,
-    JoinHandle<()>,
-) {
+fn scripted_http(replies: Vec<HttpReply>) -> ScriptedHttp {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -728,7 +725,7 @@ fn usage_warmer_persists_provider_and_account_slots_with_throttle_and_fake_clock
             .used_percent,
         Some(66.0)
     );
-    assert!(!warmer.refresh_entries_async(&[req_one.clone()]));
+    assert!(!warmer.refresh_entries_async(std::slice::from_ref(&req_one)));
 
     // Missing api_key entries are skipped without starting a worker.
     fake.advance(USAGE_REFRESH_AFTER_SECONDS + 1.0);
@@ -776,9 +773,11 @@ fn usage_warmer_persists_provider_and_account_slots_with_throttle_and_fake_clock
     assert!(!cache_text.contains("tok-secret-1"));
 }
 
+type SeenRequests = Mutex<Vec<(String, Vec<(String, String)>)>>;
+
 struct FakeUsageJsonSource {
     responses: BTreeMap<String, Value>,
-    seen: Mutex<Vec<(String, Vec<(String, String)>)>>,
+    seen: SeenRequests,
 }
 
 impl UsageJsonSource for FakeUsageJsonSource {
