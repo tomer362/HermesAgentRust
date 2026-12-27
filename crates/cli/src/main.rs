@@ -2887,6 +2887,7 @@ async fn run() -> Result<()> {
                     memory_manager: memory_manager.clone(),
                     subagents: interactive_subagents,
                     mcp_context: Some(Arc::clone(&mcp_context)),
+                    mcp_selection: Some(mcp_selection.clone()),
                 })
                 .await?;
             } else {

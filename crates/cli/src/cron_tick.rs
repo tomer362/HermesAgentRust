@@ -51,6 +51,7 @@ struct Ctx {
     profile_zone: Option<Tz>,
     ttl: i64,
     config: ModelConfig,
+    config_source: String,
     fixture: Option<PathBuf>,
     claims: SqliteCronClaims,
 }
@@ -222,6 +223,41 @@ fn complete(job: &mut Map<String, Value>) {
     job.insert("next_run_at".into(), Value::Null);
 }
 
+/// Build the one-off tick tool set: profile MCP servers admitted by `platform_toolsets.cron`
+/// (with upstream's `no_mcp`/named-server merge rules) are layered onto the prompt-only cron
+/// tools; a broken server warns once on stderr and never fails the job.
+async fn build_cron_tools(root: &Path, config_source: &str) -> Result<Tools> {
+    let configured = hermes_tools::mcp::load_servers(root);
+    let platform = hermes_config::toolsets::platform_toolsets(config_source, "cron").map_err(
+        |error| {
+            anyhow::anyhow!(
+                "Cron toolset resolution failed, so this run was refused rather than given every tool. Check `platform_toolsets.cron` in config.yaml (`hermes cron doctor`): {error}"
+            )
+        },
+    )?;
+    let no_mcp = |names: &[String]| names.iter().any(|name| name.trim() == "no_mcp");
+    let selection = match platform {
+        Some(names) if names.is_empty() => {
+            hermes_tools::mcp::McpSelection::Configured(Some(Vec::new()))
+        }
+        Some(names) if no_mcp(&names) => {
+            hermes_tools::mcp::McpSelection::Configured(Some(vec!["no_mcp".to_owned()]))
+        }
+        Some(names) => {
+            let merged = crate::cron_scheduler::merge_mcp_names(&names, &configured);
+            hermes_tools::mcp::McpSelection::Configured(Some(merged))
+        }
+        None => hermes_tools::mcp::McpSelection::Configured(None),
+    };
+    let mcp = hermes_tools::mcp::session_tools(root, &selection).await;
+    for problem in &mcp.problems {
+        eprintln!("warning: {problem}");
+    }
+    Ok(Tools::new(false, &[], None, root)
+        .with_mcp_tools(mcp.tools)
+        .in_cron())
+}
+
 /// Scan the store once. Returns one human-readable line per notable event.
 pub async fn tick(
     root: PathBuf,
@@ -229,7 +265,8 @@ pub async fn tick(
     fixture: Option<PathBuf>,
     ttl: i64,
 ) -> Result<Vec<String>> {
-    let config = ModelConfig::parse_for_profile(&root, &profiles::read_config(&root)?)
+    let config_source = profiles::read_config(&root)?;
+    let config = ModelConfig::parse_for_profile(&root, &config_source)
         .context("read profile model settings")?;
     let profile_zone = config
         .timezone
@@ -250,6 +287,7 @@ pub async fn tick(
         profile_zone,
         ttl,
         config,
+        config_source,
         fixture,
     };
     let mut lines = Vec::new();
@@ -514,7 +552,7 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
     };
 
     // Build the model before claiming so a configuration error leaves nothing to recover.
-    let mut tools = Tools::new(false, &[], None, &ctx.root).in_cron();
+    let mut tools = build_cron_tools(&ctx.root, &ctx.config_source).await?;
     let mut model = build_model(&ctx.root, &ctx.config, &mut tools, ctx.fixture.as_deref())?;
     let Some(claim) = ctx
         .claims
@@ -744,7 +782,8 @@ pub async fn run_manual(
     ttl: i64,
     reference: &str,
 ) -> Result<ManualRun> {
-    let config = ModelConfig::parse_for_profile(&root, &profiles::read_config(&root)?)
+    let config_source = profiles::read_config(&root)?;
+    let config = ModelConfig::parse_for_profile(&root, &config_source)
         .context("read profile model settings")?;
     let profile_zone = config
         .timezone
@@ -803,6 +842,7 @@ pub async fn run_manual(
         profile_zone,
         ttl,
         config,
+        config_source,
         fixture,
     };
     let spec = spec(&ctx, &object)?;
@@ -831,7 +871,7 @@ pub async fn run_manual(
         );
     }
 
-    let mut tools = Tools::new(false, &[], None, &root).in_cron();
+    let mut tools = build_cron_tools(&root, &ctx.config_source).await?;
     let mut model = build_model(&root, &ctx.config, &mut tools, ctx.fixture.as_deref())?;
     let occurrence = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
     let Some(claim) = ctx

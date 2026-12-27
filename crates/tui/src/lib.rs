@@ -16,6 +16,7 @@ pub mod clipboard;
 pub mod markdown;
 pub mod marker;
 pub mod math;
+pub mod mcp_interactive;
 pub mod protocol;
 pub mod sidecar;
 pub mod state;
@@ -32,6 +33,7 @@ pub use app::{
 pub use catalog::{CompletionItem, PaletteAliases, PaletteEntry, PaletteSource, SlashCatalog};
 pub use client::{ClientIncoming, RpcClient, RpcConnection, spawn_client};
 pub use marker::write_active_session_file;
+pub use mcp_interactive::{McpInteractiveRequest, McpInteractiveUi, parse_pending_requests};
 pub use sidecar::SidecarPublisher;
 pub use state::TuiState;
 pub use theme::{Theme, ThemeName};

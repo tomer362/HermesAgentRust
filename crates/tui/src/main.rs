@@ -517,6 +517,7 @@ async fn main() -> anyhow::Result<()> {
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_heartbeat = Instant::now();
+    let mut last_mcp_poll = Instant::now() - Duration::from_millis(750);
 
     loop {
         tokio::select! {
@@ -621,6 +622,20 @@ async fn main() -> anyhow::Result<()> {
                         tokio::spawn(async move {
                             let _ = active.request("gateway.ping", json!({})).await;
                         });
+                    }
+                }
+                if last_mcp_poll.elapsed() >= Duration::from_millis(750) {
+                    last_mcp_poll = Instant::now();
+                    let effects = app.poll_mcp_interactive();
+                    if !effects.is_empty() {
+                        let ctx = EffectCtx {
+                            client: client.clone(),
+                            conn_id: current_conn,
+                            tx: tx.clone(),
+                            connector: Arc::clone(&connector),
+                            next_conn_id: Arc::clone(&next_conn_id),
+                        };
+                        dispatch_effects(effects, &ctx);
                     }
                 }
             }

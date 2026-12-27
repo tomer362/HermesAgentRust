@@ -402,6 +402,8 @@ pub struct Setup {
     pub subagents: Option<Arc<BackgroundSubagentRegistry>>,
     /// Shared MCP interactive context for server-initiated sampling/elicitation prompts.
     pub mcp_context: Option<Arc<hermes_tools::mcp::SessionInteractiveContext>>,
+    /// Selection used to re-poll shared MCP connections before each turn (live refresh).
+    pub mcp_selection: Option<hermes_tools::mcp::McpSelection>,
 }
 
 /// Slash command output goes to stdout like upstream's `print`, or to stderr under
@@ -478,6 +480,9 @@ struct Repl {
     prompt_cache: Option<hermes_providers::prompt_cache_lifecycle::PromptCacheHost>,
     /// `/model --once`: the reviewer's main route to put back with `restore`.
     review_restore: Option<crate::background_review::MainRoute>,
+    /// MCP interactive context/selection re-polled before each turn.
+    mcp_context: Option<Arc<hermes_tools::mcp::SessionInteractiveContext>>,
+    mcp_selection: Option<hermes_tools::mcp::McpSelection>,
     /// Bare `/resume` arms a one-shot numbered picker over these rows.
     pending_resume: Option<Vec<SessionListingEntry>>,
     /// Bare `/model` (or `/model --refresh`) arms a one-shot line picker.
@@ -1363,9 +1368,34 @@ impl Repl {
         }
     }
 
+    /// Re-poll shared MCP connections before a turn so `notifications/tools/list_changed`
+    /// refreshes and slow-starting servers join the next model request without a restart.
+    async fn refresh_mcp_tools(&mut self) -> Result<()> {
+        let Some(selection) = self.mcp_selection.clone() else {
+            return Ok(());
+        };
+        let mcp = hermes_tools::mcp::session_tools_with_context(
+            &self.root,
+            &selection,
+            self.mcp_context.clone(),
+        )
+        .await;
+        for problem in &mcp.problems {
+            eprintln!("warning: {problem}");
+        }
+        if self.tools.inner.replace_mcp_tools(mcp.tools) {
+            self.model
+                .set_tool_definitions(self.tools.inner.definitions()?);
+        }
+        Ok(())
+    }
+
     /// Run one model turn for `text` and apply post-turn state (cache clock, review, title).
     async fn execute_single_turn(&mut self, text: &str) -> Result<Option<String>> {
         if let Err(error) = self.refresh_prompt_if_requested().await {
+            eprintln!("Error: {error:#}");
+        }
+        if let Err(error) = self.refresh_mcp_tools().await {
             eprintln!("Error: {error:#}");
         }
         self.model.set_api_note(self.pending_note.take());
@@ -5601,6 +5631,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         memory_manager,
         subagents,
         mcp_context,
+        mcp_selection,
     } = setup;
     let timeout = hermes_tools::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
@@ -5666,6 +5697,8 @@ pub async fn run(setup: Setup) -> Result<()> {
         reviewer,
         prompt_cache,
         review_restore: None,
+        mcp_context,
+        mcp_selection,
         pending_resume: None,
         pending_picker: None,
         last_reply_at: None,

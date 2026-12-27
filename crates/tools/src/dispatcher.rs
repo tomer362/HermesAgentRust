@@ -1382,6 +1382,71 @@ impl Tools {
         self
     }
 
+    /// Atomically replace all attached MCP tools after a live `list_changed` refresh while
+    /// preserving built-in/plugin tools and their name ownership. Returns whether the MCP tool
+    /// set (names or schemas/definitions) changed so callers can refresh model tool arrays.
+    pub fn replace_mcp_tools(
+        &mut self,
+        tools: impl IntoIterator<Item = crate::mcp::McpTool>,
+    ) -> bool {
+        let before: Vec<Value> = self
+            .tools
+            .iter()
+            .filter_map(|tool| match tool {
+                Tool::Mcp(mcp) => Some(mcp.schema()),
+                _ => None,
+            })
+            .collect();
+        let old_names: HashSet<String> = self
+            .tools
+            .iter()
+            .filter_map(|tool| match tool {
+                Tool::Mcp(mcp) => Some(mcp.name().to_owned()),
+                _ => None,
+            })
+            .collect();
+        self.tools.retain(|tool| !matches!(tool, Tool::Mcp(_)));
+        let mut taken: HashSet<String> = self
+            .tools
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        let mut added = Vec::new();
+        for tool in tools {
+            if !taken.insert(tool.name().to_owned()) {
+                continue;
+            }
+            added.push(Tool::Mcp(Arc::new(tool)));
+        }
+        self.tools.extend(added);
+        let after: Vec<Value> = self
+            .tools
+            .iter()
+            .filter_map(|tool| match tool {
+                Tool::Mcp(mcp) => Some(mcp.schema()),
+                _ => None,
+            })
+            .collect();
+        let changed = before != after;
+        if changed && let Some(wire) = self.wire_definitions.take() {
+            let mut merged: Vec<Value> = wire
+                .into_iter()
+                .filter(|definition| {
+                    tool_definition_name(definition).is_none_or(|name| !old_names.contains(name))
+                })
+                .collect();
+            for tool in &self.tools {
+                if matches!(tool, Tool::Mcp(_))
+                    && let Ok(definition) = tool.definition()
+                {
+                    merged.push(definition);
+                }
+            }
+            self.wire_definitions = Some(merged);
+        }
+        changed
+    }
+
     /// The attached MCP tools, for handing to delegated children.
     pub fn mcp_tools(&self) -> Vec<crate::mcp::McpTool> {
         self.tools

@@ -2013,7 +2013,7 @@ fn record_missed_lines(
 /// allowlist. `no_mcp` suppresses every server (stripped from the native list); naming any MCP
 /// server by bare or `mcp-` spelling keeps the allowlist narrow (including configured-but-disabled
 /// servers, which stay off and never widen); otherwise every enabled server joins.
-fn merge_mcp_names(
+pub(crate) fn merge_mcp_names(
     per_job: &[String],
     configured: &std::collections::BTreeMap<String, hermes_tools::mcp::ServerConfig>,
 ) -> Vec<String> {
