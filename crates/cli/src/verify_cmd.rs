@@ -1157,6 +1157,37 @@ pub fn run(args: VerifyArgs) -> i32 {
         args.skip_start,
         args.port,
     );
+    // Record the completed run in the verification ledger (fail-silent, never changes exit code).
+    if let Ok(profile) = std::env::var("HERMES_HOME") {
+        let partial = args.skip_start || !args.phases.is_empty();
+        let mut tails: Vec<String> = result
+            .phases
+            .iter()
+            .filter(|phase| !phase.output_tail.trim().is_empty())
+            .map(|phase| {
+                format!(
+                    "[{}] {}\n{}",
+                    phase.phase, phase.command, phase.output_tail
+                )
+            })
+            .collect();
+        if let Some(readiness) = &result.readiness {
+            tails.push(format!(
+                "[start] {} -> {}",
+                recipe.start.as_deref().unwrap_or_default(),
+                readiness_status(readiness)
+            ));
+        }
+        let session_id = std::env::var("HERMES_SESSION_ID").unwrap_or_default();
+        let _ = hermes_sqlite::verification_evidence::record_verify_run(
+            Path::new(&profile),
+            &root,
+            &session_id,
+            result.ok(),
+            if partial { "targeted" } else { "full" },
+            &tails.join("\n"),
+        );
+    }
     if args.json {
         let mut payload = result.to_dict();
         if let Some(object) = payload.as_object_mut() {

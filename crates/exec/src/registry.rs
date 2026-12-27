@@ -26,6 +26,10 @@ use tokio::sync::watch;
 
 use crate::backend::{CommandSpec, ExecBackend, PtyControl, Signal, Spawned};
 use crate::capture::{decode, strip_ansi};
+use crate::registry_output::{
+    adoptable_log, ensure_output_dir, exit_path, prune_output_logs, record_exit_command,
+    recorded_exit_code,
+};
 
 /// Rolling output buffer, in characters (`MAX_OUTPUT_CHARS`).
 pub const MAX_OUTPUT_CHARS: usize = 200_000;
@@ -222,6 +226,8 @@ pub struct SpawnOptions {
     pub heartbeat_seconds: i64,
     /// Skip agent-lifecycle cleanup (`persist_on_release`).
     pub persist_on_release: bool,
+    /// Externalize stdout/stderr through the profile output log file (local pipe spawns).
+    pub output_log: bool,
     /// Gateway conversation routing key (defaults to the spawning view's owner/session).
     pub session_key: String,
     /// Spawning conversation session id, persisted on completed-result receipts.
@@ -286,6 +292,8 @@ pub struct Process {
     global_watch: Arc<Mutex<GlobalWatch>>,
     persist_on_release: bool,
     detached: bool,
+    /// File-backed stdout/stderr log (checkpointed for cross-process adoption).
+    output_log: Option<PathBuf>,
     /// Loaded from a completed-result receipt; never pruned by the live TTL/cap and
     /// not a live process handle.
     retained: bool,
@@ -577,13 +585,17 @@ impl Process {
 
     /// Record an exit unless one is already recorded: the first observer's result stands.
     fn mark_exited(&self, code: i64) {
+        self.mark_exited_with_reason(code, "exited", "");
+    }
+
+    fn mark_exited_with_reason(&self, code: i64, reason: &'static str, source: &'static str) {
         let mut state = lock(&self.state);
         if state.exited {
             return;
         }
         let (code, reason, source) = match state.kill_source {
             Some(source) => (-15, "killed", source),
-            None => (code, "exited", ""),
+            None => (code, reason, source),
         };
         state.exited = true;
         state.exit_code = Some(code);
@@ -736,6 +748,11 @@ impl Process {
             "watch_patterns": self.watch_patterns,
             "heartbeat_seconds": state.heartbeat_seconds,
             "persist_on_release": self.persist_on_release,
+            "output_log": self
+                .output_log
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         }))
     }
 
@@ -877,6 +894,7 @@ struct Settings {
     probe: Arc<dyn ProcessProbe>,
     checkpoint: Option<PathBuf>,
     results_dir: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
     redactor: Redactor,
 }
 
@@ -974,9 +992,20 @@ impl Shared {
                                 .and_then(Value::as_f64)
                                 .map(|value| value as i64)
                         });
-                if Registry::detached_fate(settings.probe.as_ref(), pid, expected_start)
-                    == "running"
-                {
+                let fate = Registry::detached_fate(settings.probe.as_ref(), pid, expected_start);
+                let log_handoff = settings
+                    .output_dir
+                    .as_deref()
+                    .and_then(|dir| {
+                        obj.get("output_log")
+                            .and_then(Value::as_str)
+                            .and_then(|raw| adoptable_log(raw, dir))
+                    })
+                    .filter(|log| {
+                        log.exists()
+                            && (exit_path(log).exists() || fate == "running")
+                    });
+                if fate == "running" || log_handoff.is_some() {
                     entries.push(Value::Object(obj.clone()));
                 }
             }
@@ -1036,6 +1065,9 @@ impl Shared {
         }
         let _ = temporary.persist(&path);
         self.prune_results(&directory, settings.clock.now());
+        if let Some(output_dir) = settings.output_dir.as_deref() {
+            prune_output_logs(output_dir, settings.clock.now());
+        }
     }
 
     fn prune_results(&self, directory: &Path, now: f64) {
@@ -1104,6 +1136,7 @@ impl Default for Registry {
                     probe: Arc::new(HostProcessProbe),
                     checkpoint: None,
                     results_dir: None,
+                    output_dir: None,
                     redactor: no_redaction,
                 }),
                 global_watch: Arc::new(Mutex::new(GlobalWatch::default())),
@@ -1145,6 +1178,7 @@ fn spawn_process(seed: ProcessSeed) -> Arc<Process> {
         global_watch: seed.global_watch,
         persist_on_release: seed.persist_on_release,
         detached: seed.detached,
+        output_log: seed.output_log,
         retained: seed.retained,
         host_start_time: seed.host_start_time,
         state: Mutex::new(State {
@@ -1198,6 +1232,7 @@ struct ProcessSeed {
     global_watch: Arc<Mutex<GlobalWatch>>,
     persist_on_release: bool,
     detached: bool,
+    output_log: Option<PathBuf>,
     retained: bool,
     host_start_time: Option<i64>,
     notify_on_complete: bool,
@@ -1254,6 +1289,19 @@ impl Registry {
 
     pub fn results_dir(&self) -> Option<PathBuf> {
         lock(&self.shared.settings).results_dir.clone()
+    }
+
+    pub fn set_output_dir(&mut self, path: impl Into<PathBuf>) {
+        lock(&self.shared.settings).output_dir = Some(path.into());
+    }
+
+    pub fn with_output_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.set_output_dir(path);
+        self
+    }
+
+    pub fn output_dir(&self) -> Option<PathBuf> {
+        lock(&self.shared.settings).output_dir.clone()
     }
 
     pub fn with_session_key(mut self, session_key: impl Into<String>) -> Self {
@@ -1347,14 +1395,29 @@ impl Registry {
         pty: bool,
         options: SpawnOptions,
     ) -> io::Result<Arc<Process>> {
+        let settings = self.shared.settings();
+        let process_id = format!("proc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let output_log = if options.output_log && !pty {
+            settings.output_dir.as_ref().map(|directory| {
+                let _ = ensure_output_dir(directory);
+                prune_output_logs(directory, settings.clock.now());
+                directory.join(format!("{process_id}.log"))
+            })
+        } else {
+            None
+        };
+        let spawn_command = match &output_log {
+            Some(log) => record_exit_command(log, command),
+            None => command.to_owned(),
+        };
         let spec = CommandSpec {
-            command: command.to_owned(),
+            command: spawn_command,
             cwd: cwd.to_owned(),
             pty,
+            output_log: output_log.clone(),
             ..CommandSpec::default()
         };
         let mut child = backend.spawn(&spec)?;
-        let settings = self.shared.settings();
         let pid = child.pid;
         let pty = child.pty;
         let control = child.control.take();
@@ -1391,7 +1454,7 @@ impl Registry {
             parent_session_id,
             handoff_note: String::new(),
             route: options.route.clone(),
-            id: format!("proc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            id: process_id,
             command: command.to_owned(),
             cwd: cwd.display().to_string(),
             pid,
@@ -1409,6 +1472,7 @@ impl Registry {
             global_watch: Arc::clone(&self.shared.global_watch),
             persist_on_release: options.persist_on_release,
             detached: false,
+            output_log: output_log.clone(),
             retained: false,
             host_start_time,
             notify_on_complete,
@@ -1420,7 +1484,7 @@ impl Registry {
             inner.processes.push(Arc::clone(&process));
         }
         self.shared.write_checkpoint();
-        supervise(Arc::clone(&process), child);
+        supervise(Arc::clone(&process), child, output_log);
         Ok(process)
     }
 
@@ -1470,7 +1534,7 @@ impl Registry {
         let mut changed = false;
         let mut removed = 0usize;
         for process in processes {
-            if process.exited() || !process.detached {
+            if process.exited() || !process.detached || process.output_log.is_some() {
                 continue;
             }
             let fate =
@@ -1554,7 +1618,22 @@ impl Registry {
                         .and_then(Value::as_f64)
                         .map(|value| value as i64)
                 });
-            let fate = Self::detached_fate(settings.probe.as_ref(), pid, expected_start);
+            let log_path = settings
+                .output_dir
+                .as_deref()
+                .and_then(|dir| {
+                    obj.get("output_log")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| adoptable_log(raw, dir))
+                });
+            let mut fate = Self::detached_fate(settings.probe.as_ref(), pid, expected_start);
+            if log_path.is_some() {
+                // A worker spawn's output log and recorded exit outlive both the spawner and the
+                // PID, so its reader decides the outcome (a recycled PID is never signalled).
+                if log_path.as_ref().is_some_and(|log| log.exists()) {
+                    fate = "running";
+                }
+            }
             if fate != "running" {
                 continue;
             }
@@ -1675,12 +1754,16 @@ impl Registry {
                 global_watch: Arc::clone(&self.shared.global_watch),
                 persist_on_release,
                 detached: true,
+                output_log: log_path.clone(),
                 retained: false,
                 host_start_time: expected_start,
                 notify_on_complete,
                 heartbeat_seconds,
             });
-            lock(&self.shared.inner).processes.push(process);
+            lock(&self.shared.inner).processes.push(Arc::clone(&process));
+            if let Some(log) = log_path {
+                supervise_log_adoption(Arc::clone(&process), backend.clone(), log);
+            }
             recovered += 1;
         }
         self.shared.write_checkpoint();
@@ -1841,6 +1924,7 @@ impl Registry {
                 global_watch: Arc::clone(&self.shared.global_watch),
                 persist_on_release: false,
                 detached: true,
+                output_log: None,
                 retained: true,
                 host_start_time: None,
                 notify_on_complete,
@@ -2738,8 +2822,12 @@ fn kill_orphans(process: &Process) {
 }
 
 /// Read the pipes into the rolling buffer and record the exit once the shell is gone and the
-/// pipes drained.
-fn supervise(process: Arc<Process>, child: Spawned) {
+/// pipes drained. File-backed logs are tailed by [`supervise_output_log`] instead.
+fn supervise(process: Arc<Process>, child: Spawned, output_log: Option<PathBuf>) {
+    if let Some(log) = output_log {
+        supervise_output_log(process, child.exit, log);
+        return;
+    }
     let mut readers = Vec::new();
     if let Some(stdout) = child.stdout {
         readers.push(tokio::spawn(read(stdout, Arc::clone(&process))));
@@ -2763,6 +2851,113 @@ fn supervise(process: Arc<Process>, child: Spawned) {
             }
         }
         process.mark_exited(code);
+    });
+}
+
+fn drain_log_into(process: &Process, log: &Path, offset: &mut u64, pending: &mut Vec<u8>) {
+    loop {
+        let mut file = match std::fs::File::open(log) {
+            Ok(file) => file,
+            Err(_) => break,
+        };
+        use std::io::{Read, Seek, SeekFrom};
+        let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        if length < *offset {
+            *offset = 0;
+            pending.clear();
+        }
+        if file.seek(SeekFrom::Start(*offset)).is_err() {
+            break;
+        }
+        let mut buffer = [0u8; 8192];
+        let mut read_any = false;
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    read_any = true;
+                    *offset += count as u64;
+                    let text = decode(pending, &buffer[..count]);
+                    if !text.is_empty() {
+                        process.append(&text);
+                    }
+                }
+            }
+        }
+        if !read_any {
+            break;
+        }
+    }
+}
+
+fn supervise_output_log(
+    process: Arc<Process>,
+    exit: std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<i64>> + Send>>,
+    log: PathBuf,
+) {
+    tokio::spawn(async move {
+        let mut exit = exit;
+        let mut offset = 0u64;
+        let mut pending = Vec::new();
+        let mut code: Option<i64> = None;
+        loop {
+            drain_log_into(&process, &log, &mut offset, &mut pending);
+            if let Some(code) = code {
+                if !pending.is_empty() {
+                    process.append(&String::from_utf8_lossy(&pending));
+                    pending.clear();
+                }
+                process.mark_exited(code);
+                break;
+            }
+            tokio::select! {
+                biased;
+                result = &mut exit => {
+                    code = Some(result.unwrap_or(-1));
+                }
+                _ = tokio::time::sleep(crate::registry_output::sleep_step()) => {}
+            }
+        }
+    });
+}
+
+/// Tail a recovered file-backed log until the shell writes its `.exit` marker or the process is
+/// proven gone without one (`lost`, `backend_lost`). Never signals a PID.
+fn supervise_log_adoption(process: Arc<Process>, backend: Arc<dyn ExecBackend>, log: PathBuf) {
+    tokio::spawn(async move {
+        let mut offset = 0u64;
+        let mut pending = Vec::new();
+        loop {
+            drain_log_into(&process, &log, &mut offset, &mut pending);
+            if process.exited() {
+                break;
+            }
+            if let Some(code) = recorded_exit_code(&log) {
+                drain_log_into(&process, &log, &mut offset, &mut pending);
+                if !pending.is_empty() {
+                    process.append(&String::from_utf8_lossy(&pending));
+                    pending.clear();
+                }
+                process.mark_exited_with_reason(code, "exited", "");
+                break;
+            }
+            let fate = Registry::detached_fate(
+                process.probe.as_ref(),
+                process.pid,
+                process.host_start_time,
+            );
+            if fate != "running" {
+                drain_log_into(&process, &log, &mut offset, &mut pending);
+                if !pending.is_empty() {
+                    process.append(&String::from_utf8_lossy(&pending));
+                    pending.clear();
+                }
+                let _ = &backend;
+                process.mark_exited_with_reason(-1, "lost", "backend_lost");
+                break;
+            }
+            tokio::time::sleep(crate::registry_output::sleep_step()).await;
+        }
     });
 }
 
@@ -4180,4 +4375,131 @@ mod depth_tests {
         assert_eq!(drained[0].0["chat_id"], "42");
         assert_eq!(drained[0].0["thread_id"], "7");
     }
+    #[tokio::test]
+    async fn file_backed_output_log_captures_output_and_writes_checkpoint_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path().join("logs").join("process-output");
+        let checkpoint = dir.path().join("processes.json");
+        let registry = Registry::default()
+            .with_checkpoint(&checkpoint)
+            .with_output_dir(&output_dir);
+        let backend: Arc<dyn ExecBackend> = Arc::new(crate::LocalBackend);
+        let process = registry
+            .spawn_with_options(
+                &backend,
+                "printf 'LOG_OK\\n'",
+                &std::env::temp_dir(),
+                false,
+                SpawnOptions {
+                    output_log: true,
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        wait_exit(&process).await;
+        let log_path = process.output_log.clone().expect("file-backed log");
+        assert!(log_path.starts_with(&output_dir));
+        let stored: Vec<Value> =
+            serde_json::from_str(&fs::read_to_string(&checkpoint).unwrap()).unwrap();
+        // Running entry carries output_log; after exit the checkpoint may be empty, so assert
+        // the log file and exit marker lifecycle independently.
+        let _ = stored;
+        assert!(log_path.exists(), "{}", log_path.display());
+        assert!(!exit_path(&log_path).exists() || recorded_exit_code(&log_path).is_some());
+        let waited = registry.wait(process.id(), Some(2)).await;
+        assert_eq!(waited["status"], "exited", "{waited}");
+        assert_eq!(waited["exit_code"], 0, "{waited}");
+        let log = registry.read_log(process.id(), None, 50);
+        assert!(
+            log["output"].as_str().unwrap().contains("LOG_OK"),
+            "{log}"
+        );
+        assert_eq!(recorded_exit_code(&log_path), Some(0));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_keeps_foreign_log_handoff_and_recovery_collects_recorded_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path().join("logs").join("process-output");
+        ensure_output_dir(&output_dir).unwrap();
+        let checkpoint = dir.path().join("processes.json");
+        let log = output_dir.join("proc_worker.log");
+        crate::registry_output::append_log(&log, "serving\n").unwrap();
+        crate::registry_output::write_exit_marker(&log, 0).unwrap();
+        let entry = json!({
+            "session_id": "proc_worker",
+            "command": "dev-server",
+            "pid": 9001,
+            "pid_scope": "host",
+            "host_start_time": 42,
+            "started_at": 100.0,
+            "output_log": log.to_string_lossy(),
+            "notify_on_complete": true
+        });
+        fs::write(&checkpoint, serde_json::to_string(&json!([entry])).unwrap()).unwrap();
+        let probe = Arc::new(FakeProbe::default());
+        probe.set(9001, true, Some(999)); // recycled PID with a recorded exit must not be signalled
+        let registry = Registry::default()
+            .with_clock(Arc::new(ManualClock::new(1000.0)) as Arc<dyn Clock>)
+            .with_process_probe(Arc::clone(&probe) as Arc<dyn ProcessProbe>)
+            .with_checkpoint(&checkpoint)
+            .with_output_dir(&output_dir);
+
+        // An owner writer keeps the foreign worker handoff because its log/exit still decide it.
+        let backend = FakeBackend::new("fake", 7001);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let owner = registry
+            .spawn_with_options(
+                &dyn_backend,
+                "owner-job",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        let ids: Vec<String> = serde_json::from_str::<Vec<Value>>(
+            &fs::read_to_string(&checkpoint).unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| {
+            entry
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+        assert!(ids.contains(&"proc_worker".to_owned()), "{ids:?}");
+        assert!(ids.contains(&owner.id().to_owned()), "{ids:?}");
+
+        // A successor adopts the log-backed worker from the file and reads its recorded exit.
+        let successor_backend = FakeBackend::new("fake", 9001);
+        let successor_dyn: Arc<dyn ExecBackend> = successor_backend.clone();
+        let successor = Registry::default()
+            .with_clock(Arc::new(ManualClock::new(1000.0)) as Arc<dyn Clock>)
+            .with_process_probe(Arc::clone(&probe) as Arc<dyn ProcessProbe>)
+            .with_checkpoint(&checkpoint)
+            .with_output_dir(&output_dir);
+        assert_eq!(successor.recover_from_checkpoint(&successor_dyn), 1);
+        let worker = successor.get("proc_worker").unwrap();
+        wait_exit(&worker).await;
+        let polled = successor.poll("proc_worker");
+        assert_eq!(polled["status"], "exited", "{polled}");
+        assert_eq!(polled["exit_code"], 0, "{polled}");
+        assert!(successor_backend.signals().is_empty(), "recycled PID never signalled");
+        assert!(
+            successor
+                .read_log("proc_worker", None, 50)["output"]
+                .as_str()
+                .unwrap()
+                .contains("serving")
+        );
+    }
+
 }

@@ -7,6 +7,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::shell_secrets::{
+    GEN_PREFIX, SecretHandoff, parse_records, secret_dump_function, secret_markers,
+    split_secret_marker,
+};
 
 /// POSIX single-quote escaping (`shlex.quote`).
 pub fn shell_quote(text: &str) -> String {
@@ -45,6 +51,12 @@ pub struct ShellState {
     persist_env: bool,
     init_files: Vec<String>,
     ready: AtomicBool,
+    /// In-memory secret declarations, keyed by snapshot generation.
+    secrets: Arc<SecretHandoff>,
+    /// Generation of the command whose output has not been parsed yet.
+    pending_generation: Mutex<Option<String>>,
+    /// Keep the snapshot file on drop (disk-durable across restarts).
+    durable: bool,
 }
 
 /// Resolve the shell init files sourced before the local login-shell bootstrap
@@ -199,7 +211,52 @@ impl ShellState {
             persist_env,
             init_files: Vec::new(),
             ready: AtomicBool::new(false),
+            secrets: Arc::new(SecretHandoff::new()),
+            pending_generation: Mutex::new(None),
+            durable: false,
         }
+    }
+
+    /// Keep this snapshot on disk across host restarts and resume from an existing file.
+    pub fn with_durable(mut self, durable: bool) -> Self {
+        self.durable = durable;
+        if durable && Path::new(&self.snapshot_path).is_file() {
+            self.ready.store(true, Ordering::Relaxed);
+        }
+        self
+    }
+
+    pub fn is_durable(&self) -> bool {
+        self.durable
+    }
+
+    /// Names that must travel through the in-memory secret handoff (profile `.env` keys).
+    pub fn with_secret_names<I, S>(self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.secrets.add_names(names);
+        self
+    }
+
+    pub fn secret_handoff(&self) -> Arc<SecretHandoff> {
+        Arc::clone(&self.secrets)
+    }
+
+    fn set_pending_generation(&self, generation: String) {
+        *self
+            .pending_generation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(generation);
+    }
+
+    fn secret_dump(&self) -> String {
+        let (start, end) = secret_markers(&self.session_id);
+        format!(
+            "{}\n__hermes_secret_dump",
+            secret_dump_function(&self.secrets.names(), &start, &end)
+        )
     }
 
     /// Login-shell init files sourced before the snapshot bootstrap (local sessions).
@@ -258,13 +315,19 @@ impl ShellState {
         let tmp = shell_quote(&format!("{}{}", self.snapshot_path, SNAP_TMP_SUFFIX));
         let cwd_q = quote_cwd_for_cd(cwd);
         let marker = self.cwd_marker();
+        let generation = self.secrets.new_generation();
+        let generation_q = shell_quote(&generation);
+        self.set_pending_generation(generation);
+        let secret_fn = self.secret_dump();
         let script = format!(
             "umask 077\n\
              __hermes_snap_tmp=$(mktemp {tmp}) || exit 1\n\
+             builtin printf '{GEN_PREFIX}%s\\n' {generation_q} >| \"$__hermes_snap_tmp\"\n\
+             {secret_fn}\n\
              {{ ( unset ${{!HERMES_SESSION_*}} ${{!HERMES_CRON_AUTO_DELIVER_*}} AI_AGENT HERMES_AGENT \
              HERMES_DELEGATED_CHILD_CONTEXT HERMES_CRON_SESSION ${{!HERMES_RPC_*}} HERMES_KERNEL_DIR \
              HERMES_UI_SESSION_ID 2>/dev/null; builtin export -n SHELLOPTS BASHOPTS 2>/dev/null; \
-             export -p; ) || true; }} >| \"$__hermes_snap_tmp\"\n\
+             export -p; ) || true; }} >> \"$__hermes_snap_tmp\"\n\
              __hermes_fns=$(declare -F | awk '{{print $3}}' | grep -vE '^_[^_]') || true\n\
              [ -n \"$__hermes_fns\" ] && declare -f $__hermes_fns >> \"$__hermes_snap_tmp\" 2>/dev/null || true\n\
              alias -p >> \"$__hermes_snap_tmp\"\n\
@@ -278,8 +341,21 @@ impl ShellState {
         prepend_shell_init(&script, &self.init_files)
     }
 
-    /// Per-command bash script: source snapshot, cd, run, re-dump env, emit control lines.
-    pub fn wrap_command(&self, command: &str, cwd: &str, cwd_fallback: bool) -> String {
+    /// Per-command bash script: source snapshot, restore secrets from stdin, cd, run, re-dump env,
+    /// emit control lines. Returns `(script, secret_stdin)` to pass as the command's stdin.
+    pub fn prepare_wrapped_command(
+        &self,
+        command: &str,
+        cwd: &str,
+        cwd_fallback: bool,
+    ) -> (String, Option<String>) {
+        let restore = if self.is_ready() {
+            self.secrets.restore_payload(&self.snapshot_path)
+        } else {
+            None
+        };
+        let generation = self.secrets.new_generation();
+        self.set_pending_generation(generation.clone());
         let snap = self.quoted_snapshot();
         let tmp = shell_quote(&format!("{}{}", self.snapshot_path, SNAP_TMP_SUFFIX));
         let cwd_q = quote_cwd_for_cd(cwd);
@@ -298,6 +374,11 @@ impl ShellState {
         let mut parts: Vec<String> = Vec::new();
         if self.is_ready() {
             parts.push(format!("source {snap} >/dev/null 2>&1 || true"));
+        }
+        if restore.is_some() {
+            parts.push(
+                "IFS= builtin read -r -d '' __hermes_d <&0 || :; builtin eval \"${__hermes_d-}\"; builtin unset __hermes_d".to_owned(),
+            );
         }
         parts.push(
             "export AI_AGENT=\"${AI_AGENT:-hermes-agent}\" HERMES_AGENT=\"${HERMES_AGENT:-true}\""
@@ -320,7 +401,7 @@ impl ShellState {
         parts.push("__hermes_ec=$?".to_owned());
         parts.push("umask 077".to_owned());
         if self.is_ready() && self.persist_env {
-            let dump = self.export_dump_script("\"$__hermes_snap_tmp\"");
+            let dump = self.export_dump_script("\"$__hermes_snap_tmp\"", &generation);
             parts.push(format!(
                 "__hermes_snap_tmp=$(mktemp {tmp}) && {{ {dump} && mv -f \"$__hermes_snap_tmp\" {snap}; }} 2>/dev/null || rm -f \"$__hermes_snap_tmp\" 2>/dev/null || true"
             ));
@@ -332,22 +413,47 @@ impl ShellState {
         }
         parts.push(format!("printf '\\n{marker}%s{marker}\\n' \"$(pwd -P)\""));
         parts.push("exit $__hermes_ec".to_owned());
-        parts.join("\n")
+        (parts.join("\n"), restore)
     }
 
-    fn export_dump_script(&self, target: &str) -> String {
+    /// Per-command bash script: source snapshot, cd, run, re-dump env, emit control lines.
+    pub fn wrap_command(&self, command: &str, cwd: &str, cwd_fallback: bool) -> String {
+        self.prepare_wrapped_command(command, cwd, cwd_fallback).0
+    }
+
+    fn export_dump_script(&self, target: &str, generation: &str) -> String {
+        let generation_q = shell_quote(generation);
+        let secret_fn = self.secret_dump();
         format!(
-            "{{ ( unset ${{!HERMES_SESSION_*}} ${{!HERMES_CRON_AUTO_DELIVER_*}} AI_AGENT HERMES_AGENT \
+            "builtin printf '{GEN_PREFIX}%s\\n' {generation_q} >| {target}\n\
+             {secret_fn}\n\
+             {{ ( unset ${{!HERMES_SESSION_*}} ${{!HERMES_CRON_AUTO_DELIVER_*}} AI_AGENT HERMES_AGENT \
              HERMES_DELEGATED_CHILD_CONTEXT HERMES_CRON_SESSION ${{!HERMES_RPC_*}} HERMES_KERNEL_DIR \
              HERMES_UI_SESSION_ID 2>/dev/null; builtin export -n SHELLOPTS BASHOPTS 2>/dev/null; \
-             export -p; ) || true; }} >| {target}"
+             export -p; ) || true; }} >> {target}"
         )
     }
 
     /// Parse and strip the wrapper's cwd / pipeline-status control lines from command output.
     pub fn parse_output(&self, output: &str) -> ParsedOutput {
+        let generation = self
+            .pending_generation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let (start_marker, end_marker) = secret_markers(&self.session_id);
+        let mut text = output.to_owned();
+        if let Some((payload, cleaned)) = split_secret_marker(&text, &start_marker, &end_marker) {
+            text = cleaned;
+            if let (Some(payload), Some(generation)) = (payload, generation)
+                && let Some(declarations) = parse_records(payload.as_bytes())
+            {
+                self.secrets
+                    .record(&self.snapshot_path, &generation, declarations);
+            }
+        }
         let mut parsed = ParsedOutput {
-            output: output.to_owned(),
+            output: text,
             ..ParsedOutput::default()
         };
         let pipe_marker = self.pipe_marker();
@@ -528,6 +634,146 @@ mod tests {
         assert!(!snapshot.contains("foreign-session"));
         assert!(!snapshot.contains("secret-rpc"));
         assert!(snapshot.contains("KEEP_ME"));
+    }
+
+    fn run_bash(script: &str, env: &[(&str, &str)], stdin: Option<&str>) -> std::process::Output {
+        use std::io::Write;
+        let mut command = std::process::Command::new("bash");
+        command
+            .arg("-c")
+            .arg(script)
+            .envs(env.iter().copied())
+            .stdin(if stdin.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if let Some(data) = stdin
+            && let Some(mut pipe) = child.stdin.take()
+        {
+            pipe.write_all(data.as_bytes()).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn secret_exports_never_reach_snapshot_and_restore_through_stdin_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("snap.sh");
+        let state = ShellState::new("sec", snap.to_string_lossy(), true)
+            .with_secret_names(["ODD_CUSTOM_NAME"]);
+        let work = dir.path().to_string_lossy().into_owned();
+        let bootstrap = state.bootstrap_script(&work);
+        let out = run_bash(
+            &bootstrap,
+            &[
+                ("PORTAL_CLIENT_SECRET", "SYNTH-dotenv"),
+                ("ODD_CUSTOM_NAME", "SYNTH-dotenv-custom"),
+                ("KEEP_ME", "ordinary"),
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = state.parse_output(&String::from_utf8_lossy(&out.stdout));
+        assert!(parsed.output.trim().is_empty(), "{:?}", parsed.output);
+        let snapshot = std::fs::read_to_string(&snap).unwrap();
+        assert!(!snapshot.contains("SYNTH"), "{snapshot}");
+        assert!(snapshot.contains("KEEP_ME"), "{snapshot}");
+        assert!(snapshot.starts_with(GEN_PREFIX), "{snapshot}");
+
+        state.mark_ready();
+        let export = "export CAROL_CLIENT_SECRET='SYNTH-a b' github_token=SYNTH-lower \
+            GitHub_Token=SYNTH-mixed SESSION_COOKIE=SYNTH-cookie \
+            slack_webhook_url=https://hooks/SYNTH-hook DATABASE_URL=postgres://u:SYNTH-pw@db/app \
+            MULTI_TOKEN=$'SYNTH-l1\\nSYNTH-l2'; readonly RO_TOKEN=SYNTH-ro; export RO_TOKEN; \
+            declare -ax API_TOKEN=(SYNTH-one 'SYNTH two'); unset ODD_CUSTOM_NAME";
+        let (script, stdin) = state.prepare_wrapped_command(export, &work, false);
+        let out = run_bash(&script, &[], stdin.as_deref());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = state.parse_output(&String::from_utf8_lossy(&out.stdout));
+        assert!(parsed.output.is_empty(), "{:?}", parsed.output);
+        let snapshot = std::fs::read_to_string(&snap).unwrap();
+        assert!(!snapshot.contains("SYNTH"), "{snapshot}");
+        assert!(snapshot.contains("KEEP_ME"), "{snapshot}");
+        // Re-introducing a name the session once held stays secret.
+        let (script, stdin) = state.prepare_wrapped_command(
+            "export ODD_CUSTOM_NAME=SYNTH-reintroduced",
+            &work,
+            false,
+        );
+        let out = run_bash(&script, &[], stdin.as_deref());
+        assert!(out.status.success());
+        let _ = state.parse_output(&String::from_utf8_lossy(&out.stdout));
+        assert!(!std::fs::read_to_string(&snap).unwrap().contains("SYNTH"));
+
+        let (script, stdin) = state.prepare_wrapped_command(
+            "printf '%s|%s|%s|%s|%s|%s|%s' \"$RO_TOKEN\" \"$ODD_CUSTOM_NAME\" \"${#API_TOKEN[@]}\" \"${API_TOKEN[1]}\" \"$CAROL_CLIENT_SECRET\" \"$PORTAL_CLIENT_SECRET\" \"$KEEP_ME\"",
+            &work,
+            false,
+        );
+        let out = run_bash(&script, &[], stdin.as_deref());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let parsed = state.parse_output(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(
+            parsed.output.trim(),
+            "SYNTH-ro|SYNTH-reintroduced|2|SYNTH two|SYNTH-a b|SYNTH-dotenv|ordinary"
+        );
+        assert!(!std::fs::read_to_string(&snap).unwrap().contains("SYNTH"));
+
+        // A secret larger than the cwd marker window still travels through stdin, not env/disk.
+        let (script, stdin) = state.prepare_wrapped_command(
+            "export BIG_TOKEN=\"$(head -c 80000 /dev/zero | tr '\\0' '\"')\"",
+            &work,
+            false,
+        );
+        let out = run_bash(&script, &[], stdin.as_deref());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let _ = state.parse_output(&String::from_utf8_lossy(&out.stdout));
+        assert!(!std::fs::read_to_string(&snap).unwrap().contains("BIG_TOKEN"));
+        let (script, stdin) =
+            state.prepare_wrapped_command("printf '%s' \"${#BIG_TOKEN}\"", &work, false);
+        let out = run_bash(&script, &[], stdin.as_deref());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let parsed = state.parse_output(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(parsed.output.trim(), "80000");
+    }
+
+    #[test]
+    fn durable_snapshot_survives_drop_and_reopens_for_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("durable.sh");
+        let work = dir.path().to_string_lossy().into_owned();
+        let state = ShellState::new("dur1", snap.to_string_lossy(), true).with_durable(true);
+        let bootstrap = state.bootstrap_script(&work);
+        let out = run_bash(&bootstrap, &[("KEEP_ME", "ordinary")], None);
+        assert!(out.status.success());
+        state.mark_ready();
+        let (script, stdin) =
+            state.prepare_wrapped_command("export DURABLE_VAR=kept-across-restart", &work, false);
+        let out = run_bash(&script, &[], stdin.as_deref());
+        assert!(out.status.success());
+        let _ = state.parse_output(&String::from_utf8_lossy(&out.stdout));
+        assert!(snap.is_file());
+        // Simulate a fresh host process: a new ShellState on the same path is ready and sources it.
+        let restarted = ShellState::new("dur2", snap.to_string_lossy(), true).with_durable(true);
+        assert!(restarted.is_ready());
+        let (script, stdin) =
+            restarted.prepare_wrapped_command("printf '%s' \"$DURABLE_VAR\"", &work, false);
+        let out = run_bash(&script, &[], stdin.as_deref());
+        assert!(out.status.success());
+        let parsed = restarted.parse_output(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(parsed.output, "kept-across-restart");
     }
 
     #[test]

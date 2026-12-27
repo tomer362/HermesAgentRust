@@ -124,7 +124,8 @@ impl Registry {
     pub fn for_profile(profile: &Path) -> Self {
         let inner = hermes_exec::Registry::with_redactor(redact)
             .with_checkpoint(profile.join("processes.json"))
-            .with_results_dir(profile.join("logs").join("process-results"));
+            .with_results_dir(profile.join("logs").join("process-results"))
+            .with_output_dir(profile.join("logs").join("process-output"));
         let registry = Self::from_inner(
             inner,
             Some(profile.to_path_buf()),
@@ -146,7 +147,8 @@ impl Registry {
     pub fn with_profile(profile: &Path) -> Self {
         let inner = hermes_exec::Registry::with_redactor(redact)
             .with_checkpoint(profile.join("processes.json"))
-            .with_results_dir(profile.join("logs").join("process-results"));
+            .with_results_dir(profile.join("logs").join("process-results"))
+            .with_output_dir(profile.join("logs").join("process-output"));
         Self::from_inner(
             inner,
             Some(profile.to_path_buf()),

@@ -6,6 +6,7 @@ pub mod daytona;
 pub mod modal;
 pub mod snapshots;
 pub mod ssh;
+pub mod ssh_sync;
 pub mod vercel;
 
 use std::io;
@@ -267,7 +268,7 @@ impl SandboxBackend {
             timeout: spec.timeout,
             login: spec.login,
             env: spec.env.clone(),
-            stdin_data: None,
+            stdin_data: spec.stdin_data.clone(),
         }
     }
 }

@@ -601,3 +601,183 @@ async fn sandbox_backend_spills_redacted_overflow_output() {
         "sandbox spill leaked credential"
     );
 }
+
+
+#[tokio::test]
+async fn shell_secret_handoff_keeps_secrets_out_of_snapshot_but_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join(".env"),
+        "ODD_CUSTOM_NAME=SYNTH-dotenv-custom\n",
+    )
+    .unwrap();
+    let terminal = terminal(&workspace, &profile);
+    terminal.use_session_scope("sess-secret");
+    let session = SessionId::try_from("sess-secret".to_owned()).unwrap();
+    let exported = run(
+        &terminal,
+        &session,
+        "sec1",
+        json!({"command": "export SECRET_TOKEN='SYNTH-secret' ODD_CUSTOM_NAME=SYNTH-dotenv-custom KEEP_ME=ordinary"}),
+    )
+    .await;
+    assert_eq!(exported["exit_code"], 0, "{exported}");
+    let seen = run(
+        &terminal,
+        &session,
+        "sec2",
+        json!({"command": "printf '%s|%s|%s' \"$SECRET_TOKEN\" \"$ODD_CUSTOM_NAME\" \"$KEEP_ME\""}),
+    )
+    .await;
+    assert_eq!(
+        seen["output"], "SYNTH-secret|SYNTH-dotenv-custom|ordinary",
+        "{seen}"
+    );
+    let snapshot_dir = profile.join("cache").join("terminal").join("shell-state");
+    let mut snapshot_text = String::new();
+    for entry in std::fs::read_dir(&snapshot_dir).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().ends_with(".sh") {
+            snapshot_text.push_str(&std::fs::read_to_string(entry.path()).unwrap());
+        }
+    }
+    assert!(!snapshot_text.contains("SYNTH"), "{snapshot_text}");
+    assert!(snapshot_text.contains("KEEP_ME"), "{snapshot_text}");
+}
+
+#[tokio::test]
+async fn durable_shell_snapshot_survives_terminal_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let first = terminal(&workspace, &profile);
+    first.use_session_scope("sess-durable");
+    let session = SessionId::try_from("sess-durable".to_owned()).unwrap();
+    let exported = run(
+        &first,
+        &session,
+        "d1",
+        json!({"command": "export DURABLE_EXPORT=kept-across-restart"}),
+    )
+    .await;
+    assert_eq!(exported["exit_code"], 0, "{exported}");
+    drop(first);
+    let rebuilt = terminal(&workspace, &profile);
+    rebuilt.use_session_scope("sess-durable");
+    let seen = run(
+        &rebuilt,
+        &session,
+        "d2",
+        json!({"command": "printf '%s' \"$DURABLE_EXPORT\""}),
+    )
+    .await;
+    assert_eq!(seen["output"], "kept-across-restart", "{seen}");
+}
+
+#[tokio::test]
+async fn degraded_mode_fail_returns_error_envelope_instead_of_warn() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "terminal:\n  backend: ssh\n  degraded_mode: fail\n",
+    )
+    .unwrap();
+    let terminal = terminal(&workspace, &profile);
+    let session = SessionId::try_from("sess-fail".to_owned()).unwrap();
+    let result = run(
+        &terminal,
+        &session,
+        "f1",
+        json!({"command": "echo hi"}),
+    )
+    .await;
+    assert_eq!(result["status"], "error", "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("Failed to execute command"),
+        "{result}"
+    );
+    assert!(result.get("retry_hint").is_none(), "{result}");
+}
+
+#[tokio::test]
+async fn verification_ledger_records_pipeline_evidence_and_persists_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(workspace.join("scripts")).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "agent:\n  verify_on_stop: true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("scripts").join("run_tests.sh"),
+        "printf 'ok\\n'\n",
+    )
+    .unwrap();
+    // A marker manifest keeps project detection rooted at the workspace.
+    std::fs::write(workspace.join("Makefile"), "test:\n\t@true\n").unwrap();
+    let terminal = terminal(&workspace, &profile);
+    terminal.use_session_scope("sess-verify");
+    let session = SessionId::try_from("sess-verify".to_owned()).unwrap();
+    let passed = run(
+        &terminal,
+        &session,
+        "v1",
+        json!({"command": "sh scripts/run_tests.sh | tail -1"}),
+    )
+    .await;
+    assert_eq!(passed["exit_code"], 0, "{passed}");
+    assert_eq!(passed["pipeline_status"], json!([0, 0]), "{passed}");
+    assert_eq!(
+        passed["verification_evidence"]["status"], "passed", "{passed}"
+    );
+    assert_eq!(
+        passed["verification_evidence"]["canonical_command"],
+        "scripts/run_tests.sh",
+        "{passed}"
+    );
+    assert!(profile.join("verification_evidence.db").is_file());
+    let status = hermes_sqlite::verification_evidence::verification_status(
+        &profile,
+        "sess-verify",
+        &workspace,
+    );
+    assert_eq!(status.status, "passed", "{status:?}");
+    assert_eq!(
+        status.evidence.unwrap()["canonical_command"],
+        "scripts/run_tests.sh"
+    );
+
+    // Leading verifier failure is attributed from the pipeline's own PIPESTATUS.
+    std::fs::write(
+        workspace.join("scripts").join("run_tests.sh"),
+        "exit 3\n",
+    )
+    .unwrap();
+    let failed = run(
+        &terminal,
+        &session,
+        "v2",
+        json!({"command": "sh scripts/run_tests.sh | tail -1"}),
+    )
+    .await;
+    assert_eq!(failed["exit_code"], 0, "{failed}");
+    assert_eq!(failed["pipeline_status"], json!([3, 0]), "{failed}");
+    assert_eq!(
+        failed["verification_evidence"]["status"], "failed", "{failed}"
+    );
+}
