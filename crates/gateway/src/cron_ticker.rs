@@ -9,7 +9,7 @@
 //! isolates tick failures/panics without killing the loop, and records liveness markers for
 //! `hermes cron status`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::io::Write as _;
@@ -27,12 +27,82 @@ pub const TICKER_HEARTBEAT_FILE: &str = "ticker_heartbeat";
 pub const TICKER_SUCCESS_FILE: &str = "ticker_last_success";
 pub const TICKER_ERROR_FILE: &str = "ticker_last_error";
 pub const DEFAULT_TICK_INTERVAL_SECONDS: u64 = 60;
+/// Cap for exponential tick backoff during fd exhaustion (EMFILE/ENFILE), matching upstream
+/// `cron/scheduler_provider.py::_EMFILE_BACKOFF_MAX_SECONDS`.
+pub const EMFILE_BACKOFF_MAX_SECONDS: f64 = 15.0 * 60.0;
+/// Housekeeping queue-watch poll cadence (upstream `DELIVERY_QUEUE_WATCH_SECONDS`).
+pub const DELIVERY_QUEUE_WATCH_SECONDS: f64 = 1.0;
 
 type TickFuture = Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send>>;
 
 /// One scheduler pass invoked by the ticker loop.
 pub trait CronTick: Send + Sync {
     fn tick(&self, now: DateTime<Utc>, shutdown: CancellationToken) -> TickFuture;
+
+    /// Queue-only handoff drain invoked by the housekeeping queue watch between scheduled ticks.
+    /// The default is a no-op so tickers that do not own a durable delivery queue need not
+    /// implement it; the real scheduler overrides it.
+    fn drain(&self, _now: DateTime<Utc>, _shutdown: CancellationToken) -> TickFuture {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// A profile home enumerator (`(name, home)` pairs). Live callables are re-run every cycle so a
+/// profile created or deleted while the gateway runs is picked up without a restart; entries
+/// whose home no longer exists on disk are filtered before ticking so a deleted profile is never
+/// resurrected.
+pub type ProfileHomes = Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>;
+/// Builds the scheduler pass for one profile home.
+pub type ProfileTickFactory = Arc<dyn Fn(&str, &Path) -> Arc<dyn CronTick> + Send + Sync>;
+/// Per-cycle profile gate (e.g. stand down for a home owned by another gateway process).
+pub type ProfileGate = Arc<dyn Fn(&str, &Path) -> bool + Send + Sync>;
+
+/// Keep only profile entries whose home directory still exists, preserving order and dropping
+/// duplicate homes (a `--profile` launch home can also appear in the served roster).
+pub fn existing_profile_homes(homes: Vec<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
+    let mut seen = HashSet::new();
+    homes
+        .into_iter()
+        .filter(|(_, home)| home.is_dir())
+        .filter(|(_, home)| {
+            let key = home.canonicalize().unwrap_or_else(|_| home.clone());
+            seen.insert(key)
+        })
+        .collect()
+}
+
+/// True unless ANOTHER live gateway process owns `profile_root` (`gateway.pid` alive and a
+/// different pid). A missing/junk record or probe failure fails open so cron keeps firing; this
+/// process's own record never stands itself down.
+pub fn profile_gate_allows(profile_root: &Path) -> bool {
+    !matches!(
+        hermes_config::gateway_pid::read(profile_root),
+        Some(record)
+            if record.pid != std::process::id() && hermes_config::gateway_pid::alive(&record)
+    )
+}
+
+/// Exponential backoff shared by ticker loops during fd exhaustion (`EMFILE`/`ENFILE`).
+pub fn backoff_wait_seconds(interval: f64, consecutive_failures: usize) -> f64 {
+    if consecutive_failures == 0 {
+        return interval;
+    }
+    let exponent = u32::try_from(consecutive_failures - 1)
+        .unwrap_or(u32::MAX)
+        .min(30);
+    (interval * 2_f64.powi(exponent as i32)).min(EMFILE_BACKOFF_MAX_SECONDS)
+}
+
+/// Whether an error is fd exhaustion (Linux/macOS/Windows wording).
+pub fn is_fd_exhaustion(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("too many open files")
+        || lower.contains("emfile")
+        || lower.contains("enfile")
+        || lower.contains("os error 24")
+        || lower.contains("os error 23")
+        || lower.contains("errno 24")
+        || lower.contains("errno 23")
 }
 
 fn now_epoch() -> f64 {
@@ -181,49 +251,74 @@ fn tick_held_reason(profile_root: &Path) -> Option<String> {
     None
 }
 
-/// Watch the profile's durable delivery queue file (and WAL) by stat stamps so a worker that
-/// enqueues a handoff between ticks triggers a drain promptly (upstream
-/// `gateway.run_delivery_queue_watch.DeliveryQueueWatch`).
+/// Watch the durable delivery queue file (and WAL) of one or more profile homes by stat stamps
+/// so a worker that enqueues a handoff between ticks triggers a drain promptly (upstream
+/// `gateway.run_delivery_queue_watch.DeliveryQueueWatch`). Multi-profile tickers watch every
+/// served profile and report only the roots whose stamps moved.
 pub struct DeliveryQueueWatch {
-    profile_root: PathBuf,
-    seen: Vec<(PathBuf, u64, u128)>,
+    roots: Vec<PathBuf>,
+    seen: BTreeMap<PathBuf, Vec<(PathBuf, u64, u128)>>,
 }
 
 impl DeliveryQueueWatch {
     pub fn new(profile_root: &Path) -> Self {
-        let mut watch = Self {
-            profile_root: profile_root.to_path_buf(),
-            seen: Vec::new(),
-        };
-        watch.seen = watch.stamp();
-        watch
+        Self::from_roots([profile_root.to_path_buf()])
     }
 
-    fn stamp(&self) -> Vec<(PathBuf, u64, u128)> {
-        let queue = self.profile_root.join("cron").join("deliveries.db");
-        [queue.clone(), queue.with_file_name("deliveries.db-wal")]
-            .into_iter()
-            .filter_map(|path| {
-                let metadata = fs::metadata(&path).ok()?;
-                let modified = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |duration| duration.as_nanos());
-                Some((path, metadata.len(), modified))
-            })
-            .collect()
-    }
-
-    /// True when the queue file or WAL moved since the last poll/drain.
-    pub fn changed(&mut self) -> bool {
-        let current = self.stamp();
-        if current == self.seen {
-            return false;
+    pub fn from_roots(roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut roots: Vec<PathBuf> = roots.into_iter().collect();
+        roots.dedup();
+        let mut seen = BTreeMap::new();
+        for root in &roots {
+            seen.insert(root.clone(), queue_stamp(root));
         }
-        self.seen = current;
-        true
+        Self { roots, seen }
     }
+
+    /// Re-resolve the served profile set once per scheduled tick; a new root with an existing
+    /// queue file reports changed on the next poll so its rows drain promptly.
+    pub fn refresh_roots(&mut self, roots: impl IntoIterator<Item = PathBuf>) {
+        let mut roots: Vec<PathBuf> = roots.into_iter().collect();
+        roots.dedup();
+        self.roots = roots;
+    }
+
+    /// Profile roots whose queue file or WAL moved since the last poll; marks the new stamps seen.
+    pub fn changed_roots(&mut self) -> Vec<PathBuf> {
+        let mut changed = Vec::new();
+        let mut next = BTreeMap::new();
+        for root in &self.roots {
+            let current = queue_stamp(root);
+            let previous = self.seen.get(root).cloned().unwrap_or_default();
+            if current != previous {
+                changed.push(root.clone());
+            }
+            next.insert(root.clone(), current);
+        }
+        self.seen = next;
+        changed
+    }
+
+    /// True when any watched queue file or WAL moved since the last poll/drain.
+    pub fn changed(&mut self) -> bool {
+        !self.changed_roots().is_empty()
+    }
+}
+
+fn queue_stamp(profile_root: &Path) -> Vec<(PathBuf, u64, u128)> {
+    let queue = profile_root.join("cron").join("deliveries.db");
+    [queue.clone(), queue.with_file_name("deliveries.db-wal")]
+        .into_iter()
+        .filter_map(|path| {
+            let metadata = fs::metadata(&path).ok()?;
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_nanos());
+            Some((path, metadata.len(), modified))
+        })
+        .collect()
 }
 
 fn log_agent(profile_root: &Path, level: &str, message: &str) {
@@ -272,14 +367,16 @@ impl Drop for TickerRegistration {
     }
 }
 
+/// Outcome of one profile pass: `Ok(true)` ticked cleanly, `Ok(false)` yielded (held/lock),
+/// `Err(error)` tick failure already recorded in that profile's error marker and agent.log.
 async fn run_pass(
     profile_root: &Path,
     shutdown: &CancellationToken,
     tick: &Arc<dyn CronTick>,
-) -> bool {
+) -> Result<bool, String> {
     if tick_held_reason(profile_root).is_some() {
         record_ticker_heartbeat(profile_root, false);
-        return false;
+        return Ok(false);
     }
     let Some(lock) = try_acquire_tick_lock(profile_root) else {
         log_agent(
@@ -288,7 +385,7 @@ async fn run_pass(
             "Tick skipped — another instance holds the lock",
         );
         record_ticker_heartbeat(profile_root, false);
-        return false;
+        return Ok(false);
     };
     let pass = std::panic::AssertUnwindSafe(tick.tick(Utc::now(), shutdown.clone()))
         .catch_unwind()
@@ -297,42 +394,96 @@ async fn run_pass(
         Ok(result) => result,
         Err(_) => Err("cron tick panicked".to_owned()),
     };
-    let success = match result {
+    let outcome = match result {
         Ok(lines) => {
             record_ticker_heartbeat(profile_root, true);
             clear_ticker_error(profile_root);
             for line in lines {
                 eprintln!("[gateway] cron: {line}");
             }
-            true
+            Ok(true)
         }
         Err(error) => {
             record_ticker_error(profile_root, &error);
             record_ticker_heartbeat(profile_root, false);
             log_agent(profile_root, "ERROR", &format!("Cron tick failed: {error}"));
-            false
+            Err(error)
         }
     };
     let _ = lock.unlock();
-    success
+    outcome
 }
 
-/// Spawn the guarded gateway cron ticker loop. The caller owns `shutdown`; dropping it cancels
-/// the loop between passes and interrupts the wait. A queue stamp change wakes a drain pass
-/// between scheduled ticks; the scheduled pass remains the fallback for anything stat misses.
+/// Queue-only handoff drain between scheduled ticks: no heartbeat/success/error marker updates
+/// (the next scheduled tick owns those), skipped while held or while another scheduler holds the
+/// profile lock. Failures are best-effort records in that profile's agent.log.
+async fn run_drain_pass(
+    profile_root: &Path,
+    shutdown: &CancellationToken,
+    tick: &Arc<dyn CronTick>,
+) {
+    if tick_held_reason(profile_root).is_some() {
+        return;
+    }
+    let Some(lock) = try_acquire_tick_lock(profile_root) else {
+        return;
+    };
+    let pass = std::panic::AssertUnwindSafe(tick.drain(Utc::now(), shutdown.clone()))
+        .catch_unwind()
+        .await;
+    match pass {
+        Ok(Ok(lines)) => {
+            for line in lines {
+                eprintln!("[gateway] cron: {line}");
+            }
+        }
+        Ok(Err(error)) => log_agent(
+            profile_root,
+            "ERROR",
+            &format!("Cron delivery queue drain failed: {error}"),
+        ),
+        Err(_) => log_agent(profile_root, "ERROR", "Cron delivery queue drain panicked"),
+    }
+    let _ = lock.unlock();
+}
+
+/// Spawn the guarded single-profile gateway cron ticker loop. The caller owns `shutdown`;
+/// dropping it cancels the loop between passes and interrupts the wait. Kept as the stable
+/// single-profile entry point; [`spawn_profiles`] adds live multi-profile enumeration and gates.
 pub fn spawn(
     profile_root: PathBuf,
     interval: Duration,
     shutdown: CancellationToken,
     tick: Arc<dyn CronTick>,
 ) -> JoinHandle<()> {
-    let Some(registration) = TickerRegistration::acquire(&profile_root) else {
+    let root = profile_root.clone();
+    let homes: ProfileHomes = Arc::new(move || vec![(String::new(), root.clone())]);
+    let tick_for: ProfileTickFactory = Arc::new(move |_, _| tick.clone());
+    let gate: ProfileGate = Arc::new(|_, _| true);
+    spawn_profiles(profile_root, homes, interval, shutdown, tick_for, gate)
+}
+
+/// Spawn the guarded multi-profile gateway cron ticker loop. Every cycle re-enumerates
+/// `profile_homes`, drops entries whose home no longer exists, applies `gate` per profile, and
+/// ticks each accepted profile under its own lock/ESTOP/drain guards and marker files. One
+/// profile's failure never cancels a healthy sibling. A queue stamp change on any served profile
+/// wakes a queue-only drain for that profile between scheduled ticks without re-anchoring the
+/// tick deadline. `scope_root` keys in-process duplicate-spawn protection for the whole loop.
+pub fn spawn_profiles(
+    scope_root: PathBuf,
+    profile_homes: ProfileHomes,
+    interval: Duration,
+    shutdown: CancellationToken,
+    tick_for: ProfileTickFactory,
+    gate: ProfileGate,
+) -> JoinHandle<()> {
+    let Some(registration) = TickerRegistration::acquire(&scope_root) else {
         log_agent(
-            &profile_root,
+            &scope_root,
             "INFO",
             &format!(
                 "Cron ticker already running for profile {}; duplicate spawn skipped",
-                profile_root.display()
+                scope_root.display()
             ),
         );
         return tokio::spawn(async move {
@@ -343,33 +494,91 @@ pub fn spawn(
         let _registration = registration;
         let interval_secs = interval.as_secs_f64().max(1.0);
         let mut deadline = now_epoch();
-        let mut queue_watch = DeliveryQueueWatch::new(&profile_root);
+        let mut queue_watch = DeliveryQueueWatch::from_roots(std::iter::empty());
+        let mut consecutive_failures = 0_usize;
         loop {
             if shutdown.is_cancelled() {
                 break;
             }
-            let _ = run_pass(&profile_root, &shutdown, &tick).await;
+            let enumerated =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| profile_homes()));
+            let homes = match enumerated {
+                Ok(homes) => existing_profile_homes(homes),
+                Err(_) => {
+                    log_agent(
+                        &scope_root,
+                        "ERROR",
+                        "Cron profile enumeration failed; skipping this cycle",
+                    );
+                    Vec::new()
+                }
+            };
+            let mut cycle_homes: Vec<(String, PathBuf)> = Vec::new();
+            for (name, home) in homes {
+                if !home.is_dir() {
+                    continue;
+                }
+                let allowed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    gate(&name, &home)
+                }))
+                .unwrap_or_else(|_| {
+                    log_agent(
+                        &scope_root,
+                        "WARNING",
+                        &format!(
+                            "Cron profile gate failed for profile {name}; ticking it this cycle"
+                        ),
+                    );
+                    true
+                });
+                if allowed {
+                    cycle_homes.push((name, home));
+                }
+            }
+            queue_watch.refresh_roots(cycle_homes.iter().map(|(_, home)| home.clone()));
+            let mut cycle_fd_exhaustion = false;
+            for (name, home) in &cycle_homes {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                let tick = tick_for(name, home);
+                if let Err(error) = run_pass(home, &shutdown, &tick).await
+                    && is_fd_exhaustion(&error)
+                {
+                    cycle_fd_exhaustion = true;
+                }
+            }
             if shutdown.is_cancelled() {
                 break;
             }
-            let (next_deadline, wait) = schedule_next(deadline, now_epoch(), interval_secs);
+            if cycle_fd_exhaustion {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+            } else {
+                consecutive_failures = 0;
+            }
+            let wait_for = backoff_wait_seconds(interval_secs, consecutive_failures);
+            let (next_deadline, wait) = schedule_next(deadline, now_epoch(), wait_for);
             deadline = next_deadline;
             let mut remaining = wait.max(0.01);
             while remaining > 0.0 {
-                let step = remaining.min(1.0);
+                let step = remaining.min(DELIVERY_QUEUE_WATCH_SECONDS);
                 tokio::select! {
                     () = shutdown.cancelled() => return,
                     () = tokio::time::sleep(Duration::from_secs_f64(step)) => {}
                 }
                 remaining -= step;
-                if queue_watch.changed() {
-                    // Queue handoff arrived between ticks: drain through a normal pass and
-                    // re-anchor the next scheduled tick from now.
-                    if !shutdown.is_cancelled() {
-                        let _ = run_pass(&profile_root, &shutdown, &tick).await;
+                let changed = queue_watch.changed_roots();
+                if changed.is_empty() || shutdown.is_cancelled() {
+                    continue;
+                }
+                for (name, home) in &cycle_homes {
+                    if shutdown.is_cancelled() {
+                        break;
                     }
-                    deadline = now_epoch() + interval_secs;
-                    break;
+                    if changed.iter().any(|root| root == home) {
+                        let tick = tick_for(name, home);
+                        run_drain_pass(home, &shutdown, &tick).await;
+                    }
                 }
             }
         }
@@ -392,6 +601,39 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let result = self
                 .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Box::pin(async move { result })
+        }
+    }
+
+    struct FakeDrainTick {
+        ticks: AtomicUsize,
+        drains: AtomicUsize,
+        drain_result: Mutex<Result<Vec<String>, String>>,
+    }
+
+    impl FakeDrainTick {
+        fn new() -> Self {
+            Self {
+                ticks: AtomicUsize::new(0),
+                drains: AtomicUsize::new(0),
+                drain_result: Mutex::new(Ok(Vec::new())),
+            }
+        }
+    }
+
+    impl CronTick for FakeDrainTick {
+        fn tick(&self, _now: DateTime<Utc>, _shutdown: CancellationToken) -> TickFuture {
+            self.ticks.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn drain(&self, _now: DateTime<Utc>, _shutdown: CancellationToken) -> TickFuture {
+            self.drains.fetch_add(1, Ordering::SeqCst);
+            let result = self
+                .drain_result
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
@@ -631,5 +873,238 @@ mod tests {
         assert_eq!(ticker_last_error(&root), None);
         shutdown.cancel();
         handle.await.unwrap();
+    }
+
+    #[test]
+    fn fd_exhaustion_backoff_doubles_and_caps() {
+        assert_eq!(backoff_wait_seconds(60.0, 0), 60.0);
+        assert_eq!(backoff_wait_seconds(60.0, 1), 60.0);
+        assert_eq!(backoff_wait_seconds(60.0, 2), 120.0);
+        assert_eq!(backoff_wait_seconds(60.0, 3), 240.0);
+        assert_eq!(backoff_wait_seconds(60.0, 20), EMFILE_BACKOFF_MAX_SECONDS);
+        assert!(is_fd_exhaustion("Too many open files (os error 24)"));
+        assert!(is_fd_exhaustion("EMFILE: no file descriptors"));
+        assert!(!is_fd_exhaustion("permission denied"));
+    }
+
+    #[test]
+    fn existing_homes_filter_deleted_and_gate_respects_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let deleted = dir.path().join("deleted");
+        fs::create_dir_all(&live).unwrap();
+        let homes = existing_profile_homes(vec![
+            ("live".to_owned(), live.clone()),
+            ("deleted".to_owned(), deleted.clone()),
+            ("live-again".to_owned(), live.clone()),
+        ]);
+        assert_eq!(homes.len(), 1);
+        assert_eq!(homes[0].0, "live");
+        assert!(!deleted.exists());
+
+        // Our own gateway.pid record never stands this process down.
+        hermes_config::gateway_pid::write(&live, std::process::id()).unwrap();
+        assert!(profile_gate_allows(&live));
+
+        // A different live gateway process owning a sibling profile stands it down.
+        #[cfg(unix)]
+        {
+            let other = dir.path().join("other");
+            fs::create_dir_all(&other).unwrap();
+            let foreign_pid = 1_u32;
+            if hermes_config::gateway_pid::is_alive(foreign_pid)
+                && foreign_pid != std::process::id()
+            {
+                let mut record = serde_json::json!({
+                    "pid": foreign_pid,
+                    "kind": "hermes-gateway",
+                });
+                if let Some(start) = hermes_config::gateway_pid::process_start_time(foreign_pid) {
+                    record["start_time"] = serde_json::json!(start);
+                }
+                fs::write(hermes_config::gateway_pid::path(&other), record.to_string()).unwrap();
+                assert!(!profile_gate_allows(&other));
+            }
+        }
+        // Missing/junk record fails open.
+        let unowned = dir.path().join("unowned");
+        fs::create_dir_all(&unowned).unwrap();
+        assert!(profile_gate_allows(&unowned));
+    }
+
+    #[test]
+    fn delivery_queue_watch_tracks_multiple_profiles_and_reports_changed_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        for root in [&first, &second] {
+            fs::create_dir_all(root.join("cron")).unwrap();
+        }
+        let mut watch = DeliveryQueueWatch::from_roots([first.clone(), second.clone()]);
+        assert!(!watch.changed());
+        fs::write(second.join("cron/deliveries.db"), b"queued").unwrap();
+        assert_eq!(watch.changed_roots(), vec![second.clone()]);
+        assert!(watch.changed_roots().is_empty());
+        fs::write(first.join("cron/deliveries.db-wal"), b"wal").unwrap();
+        assert_eq!(watch.changed_roots(), vec![first.clone()]);
+        // Refreshing roots to a newly served profile with a queue file reports it once.
+        let third = dir.path().join("third");
+        fs::create_dir_all(third.join("cron")).unwrap();
+        fs::write(third.join("cron/deliveries.db"), b"queued").unwrap();
+        watch.refresh_roots([first.clone(), second.clone(), third.clone()]);
+        assert_eq!(watch.changed_roots(), vec![third]);
+        assert!(watch.changed_roots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn multiprofile_ticker_ticks_existing_profiles_isolates_failures_and_honors_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = dir.path().join("scope");
+        let healthy = dir.path().join("profiles/healthy");
+        let failing = dir.path().join("profiles/failing");
+        let gated = dir.path().join("profiles/gated");
+        let deleted = dir.path().join("profiles/deleted");
+        for root in [&scope, &healthy, &failing, &gated] {
+            fs::create_dir_all(root).unwrap();
+        }
+        let healthy_tick = Arc::new(FakeTick {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Ok(vec!["healthy".to_owned()])),
+        });
+        let failing_tick = Arc::new(FakeTick {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Err("profile boom".to_owned())),
+        });
+        let gated_tick = Arc::new(FakeTick {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Ok(vec![])),
+        });
+        let homes: ProfileHomes = Arc::new({
+            let scope = scope.clone();
+            let healthy = healthy.clone();
+            let failing = failing.clone();
+            let gated = gated.clone();
+            let deleted = deleted.clone();
+            move || {
+                vec![
+                    ("default".to_owned(), scope.clone()),
+                    ("healthy".to_owned(), healthy.clone()),
+                    ("failing".to_owned(), failing.clone()),
+                    ("gated".to_owned(), gated.clone()),
+                    ("deleted".to_owned(), deleted.clone()),
+                ]
+            }
+        });
+        let tick_for: ProfileTickFactory = Arc::new({
+            let healthy = healthy.clone();
+            let failing = failing.clone();
+            let gated = gated.clone();
+            let healthy_tick = healthy_tick.clone();
+            let failing_tick = failing_tick.clone();
+            let gated_tick = gated_tick.clone();
+            move |name, home| {
+                if name == "healthy" && home == healthy {
+                    healthy_tick.clone()
+                } else if name == "failing" && home == failing {
+                    failing_tick.clone()
+                } else if name == "gated" && home == gated {
+                    gated_tick.clone()
+                } else {
+                    Arc::new(FakeTick {
+                        calls: AtomicUsize::new(0),
+                        result: Mutex::new(Ok(Vec::new())),
+                    })
+                }
+            }
+        });
+        let gate: ProfileGate = Arc::new(|name, _| name != "gated");
+        let shutdown = CancellationToken::new();
+        let handle = spawn_profiles(
+            scope.clone(),
+            homes,
+            Duration::from_secs(3600),
+            shutdown.clone(),
+            tick_for,
+            gate,
+        );
+        for _ in 0..1000 {
+            if healthy_tick.calls.load(Ordering::SeqCst) > 0
+                && failing_tick.calls.load(Ordering::SeqCst) > 0
+                && ticker_last_error(&failing).as_deref() == Some("profile boom")
+                && ticker_success_age(&healthy, now_epoch()).is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(healthy_tick.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(failing_tick.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gated_tick.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ticker_last_error(&healthy), None);
+        assert_eq!(ticker_last_error(&failing).as_deref(), Some("profile boom"));
+        assert_eq!(ticker_success_age(&failing, now_epoch()), None);
+        assert!(ticker_success_age(&healthy, now_epoch()).is_some());
+        assert!(!ticker_heartbeat_age(&gated, now_epoch()).is_some());
+        assert!(
+            !deleted.exists(),
+            "deleted profile home must not be recreated"
+        );
+        let log = fs::read_to_string(failing.join("logs").join("agent.log")).unwrap();
+        assert!(
+            log.contains("ERROR cron.scheduler: Cron tick failed: profile boom"),
+            "{log}"
+        );
+        shutdown.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_drain_pass_drains_without_touching_tick_markers_or_ticking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir_all(root.join("cron")).unwrap();
+        let fake = Arc::new(FakeDrainTick::new());
+        let drain_tick: Arc<dyn CronTick> = fake.clone();
+        let shutdown = CancellationToken::new();
+        run_drain_pass(&root, &shutdown, &drain_tick).await;
+        assert_eq!(fake.drains.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.ticks.load(Ordering::SeqCst), 0);
+        assert!(ticker_heartbeat_age(&root, now_epoch()).is_none());
+        assert!(ticker_success_age(&root, now_epoch()).is_none());
+
+        let log = fs::read_to_string(root.join("logs").join("agent.log"));
+        assert!(log.is_err() || !log.unwrap().contains("Cron tick failed"));
+
+        *fake
+            .drain_result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Err("drain transport failed".to_owned());
+        run_drain_pass(&root, &shutdown, &drain_tick).await;
+        assert_eq!(fake.drains.load(Ordering::SeqCst), 2);
+        let log = fs::read_to_string(root.join("logs").join("agent.log")).unwrap();
+        assert!(
+            log.contains(
+                "ERROR cron.scheduler: Cron delivery queue drain failed: drain transport failed"
+            ),
+            "{log}"
+        );
+
+        fs::write(root.join("ESTOP"), "").unwrap();
+        run_drain_pass(&root, &shutdown, &drain_tick).await;
+        assert_eq!(
+            fake.drains.load(Ordering::SeqCst),
+            2,
+            "ESTOP must hold the queue drain"
+        );
+        fs::remove_file(root.join("ESTOP")).unwrap();
+        let lock = try_acquire_tick_lock(&root).unwrap();
+        run_drain_pass(&root, &shutdown, &drain_tick).await;
+        assert_eq!(
+            fake.drains.load(Ordering::SeqCst),
+            2,
+            "a held profile lock must yield the drain"
+        );
+        drop(lock);
     }
 }

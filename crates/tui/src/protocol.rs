@@ -638,6 +638,13 @@ pub enum GatewayEvent {
         method: String,
         reason: String,
     },
+    McpProgress {
+        session_id: Option<String>,
+        seq: Option<u64>,
+        progress: f64,
+        total: Option<f64>,
+        message: Option<String>,
+    },
     SessionInfo {
         session_id: Option<String>,
         seq: Option<u64>,
@@ -672,6 +679,7 @@ impl GatewayEvent {
             | Self::ToolComplete { session_id, .. }
             | Self::MessageComplete { session_id, .. }
             | Self::RequestCancel { session_id, .. }
+            | Self::McpProgress { session_id, .. }
             | Self::SessionInfo { session_id, .. }
             | Self::ControlUpdate { session_id, .. }
             | Self::StatusUpdate { session_id, .. }
@@ -689,6 +697,7 @@ impl GatewayEvent {
             | Self::ToolComplete { seq, .. }
             | Self::MessageComplete { seq, .. }
             | Self::RequestCancel { seq, .. }
+            | Self::McpProgress { seq, .. }
             | Self::SessionInfo { seq, .. }
             | Self::ControlUpdate { seq, .. }
             | Self::StatusUpdate { seq, .. }
@@ -788,6 +797,25 @@ pub fn parse_event_params(params: &Value) -> Option<GatewayEvent> {
             id: payload.get("id").cloned().unwrap_or(Value::Null),
             method: string_field(payload, "method"),
             reason: string_field(payload, "reason"),
+        },
+        "mcp.progress" => GatewayEvent::McpProgress {
+            session_id,
+            seq,
+            progress: payload
+                .get("progress")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0),
+            total: payload
+                .get("total")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite()),
+            message: payload
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| truncate_chars(text, 160)),
         },
         "session.info" => {
             let info_value = payload.get("info").unwrap_or(payload);

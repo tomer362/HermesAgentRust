@@ -415,6 +415,126 @@ fn xls_document(strings: &[&str]) -> Vec<u8> {
     compound_file(&[("Workbook", stream)])
 }
 
+fn biff_record(out: &mut Vec<u8>, id: u16, body: &[u8]) {
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    out.extend_from_slice(body);
+}
+
+fn biff_boundsheet(name: &str, offset: u32, visible: bool) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&offset.to_le_bytes());
+    body.extend_from_slice(&[if visible { 0 } else { 1 }, 0]); // visibility, worksheet
+    body.push(name.len() as u8);
+    body.push(0); // compressed unicode name
+    body.extend_from_slice(name.as_bytes());
+    let mut out = Vec::new();
+    biff_record(&mut out, 0x0085, &body);
+    out
+}
+
+fn biff_labelsst(out: &mut Vec<u8>, row: u16, col: u16, index: u32) {
+    let mut body = Vec::new();
+    body.extend_from_slice(&row.to_le_bytes());
+    body.extend_from_slice(&col.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&index.to_le_bytes());
+    biff_record(out, 0x00fd, &body);
+}
+
+fn biff_number(out: &mut Vec<u8>, row: u16, col: u16, value: f64) {
+    let mut body = Vec::new();
+    body.extend_from_slice(&row.to_le_bytes());
+    body.extend_from_slice(&col.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&value.to_bits().to_le_bytes());
+    biff_record(out, 0x0203, &body);
+}
+
+fn biff_rk(out: &mut Vec<u8>, row: u16, col: u16, value: i32) {
+    let mut body = Vec::new();
+    body.extend_from_slice(&row.to_le_bytes());
+    body.extend_from_slice(&col.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let raw = ((value as u32) << 2) | 0x02;
+    body.extend_from_slice(&raw.to_le_bytes());
+    biff_record(out, 0x027e, &body);
+}
+
+fn xls_sheet_grid_document() -> Vec<u8> {
+    let strings = ["Name", "Score", "Alice", "Bob", "Secret"];
+    let mut sst = Vec::new();
+    sst.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    sst.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    for text in strings {
+        sst.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        sst.push(0);
+        sst.extend_from_slice(text.as_bytes());
+    }
+    let mut sst_record = Vec::new();
+    biff_record(&mut sst_record, 0x00fc, &sst);
+    let data_boundsheet = biff_boundsheet("Data", 0, true);
+    let hidden_boundsheet = biff_boundsheet("Hidden", 0, false);
+    let globals_bof_len = 8usize;
+    let globals_eof_len = 4usize;
+    let data_start = globals_bof_len
+        + data_boundsheet.len()
+        + hidden_boundsheet.len()
+        + sst_record.len()
+        + globals_eof_len;
+    let mut data_sheet = Vec::new();
+    biff_record(&mut data_sheet, 0x0809, &[0x00, 0x06, 0x10, 0x00]);
+    biff_labelsst(&mut data_sheet, 0, 0, 0);
+    biff_labelsst(&mut data_sheet, 0, 1, 1);
+    biff_labelsst(&mut data_sheet, 1, 0, 2);
+    biff_number(&mut data_sheet, 1, 1, 95.0);
+    biff_labelsst(&mut data_sheet, 2, 0, 3);
+    biff_rk(&mut data_sheet, 2, 1, 88);
+    biff_record(&mut data_sheet, 0x000a, &[]);
+    let hidden_start = data_start + data_sheet.len();
+
+    let mut stream = Vec::new();
+    biff_record(&mut stream, 0x0809, &[0x00, 0x06, 0x05, 0x00]);
+    stream.extend_from_slice(&biff_boundsheet("Data", data_start as u32, true));
+    stream.extend_from_slice(&biff_boundsheet("Hidden", hidden_start as u32, false));
+    stream.extend_from_slice(&sst_record);
+    biff_record(&mut stream, 0x000a, &[]);
+    assert_eq!(stream.len(), data_start);
+    stream.extend_from_slice(&data_sheet);
+    assert_eq!(stream.len(), hidden_start);
+    biff_record(&mut stream, 0x0809, &[0x00, 0x06, 0x10, 0x00]);
+    biff_labelsst(&mut stream, 0, 0, 4);
+    biff_record(&mut stream, 0x000a, &[]);
+    stream.resize(4096, 0);
+    compound_file(&[("Workbook", stream)])
+}
+
+fn pdf_table_image_document(token: &str) -> Vec<u8> {
+    let content = format!(
+        "BT /F1 10 Tf 1 0 0 1 72 720 Tm (Name) Tj 1 0 0 1 200 720 Tm (Secret) Tj \
+         1 0 0 1 72 700 Tm (Alice) Tj 1 0 0 1 200 700 Tm ({token}) Tj ET q /Im1 Do Q"
+    );
+    let mut data = Vec::new();
+    data.extend_from_slice(b"%PDF-1.4\n");
+    data.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+    data.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+    data.extend_from_slice(
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >> endobj\n",
+    );
+    data.extend_from_slice(
+        format!(
+            "4 0 obj << /Length {} >> stream\n{}\nendstream endobj\n",
+            content.len(),
+            content
+        )
+        .as_bytes(),
+    );
+    data.extend_from_slice(
+        b"5 0 obj << /Type /XObject /Subtype /Image /Width 640 /Height 480 /Length 0 >> stream\n\nendstream endobj\n%%EOF\n",
+    );
+    data
+}
+
 struct FakeConverter;
 impl DocumentConverter for FakeConverter {
     fn name(&self) -> &str {
@@ -463,6 +583,12 @@ async fn extracts_pdf_text_layers_metadata_and_redaction() {
     assert!(error.contains("Not a valid PDF"), "{error}");
     assert_eq!(malformed["conversion"]["converter"], "unavailable");
     assert_eq!(malformed["conversion"]["offline"], true);
+    assert!(
+        malformed["conversion"]["notices"]
+            .as_array()
+            .is_some_and(|notices| !notices.is_empty()),
+        "{malformed}"
+    );
 
     let encrypted = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\ntrailer << /Root 1 0 R /Encrypt 3 0 R >>\n";
     let error = extract_document_bytes(encrypted, "secret.pdf").unwrap_err();
@@ -620,6 +746,15 @@ fn converter_seam_and_unavailable_legacy_errors_are_offline_and_clear() {
     assert_eq!(converted.text, "converted xlsb: payload\n");
     assert_eq!(converted.metadata.converter, "fake-anydoc");
     assert!(!converted.metadata.offline);
+    assert!(
+        converted
+            .metadata
+            .notices
+            .iter()
+            .any(|notice| notice.contains("online capability")),
+        "{:?}",
+        converted.metadata.notices
+    );
     let converted_pdf = extract_document(b"%PDF-1.4\n", "fake.pdf", Some(&FakeConverter)).unwrap();
     assert_eq!(converted_pdf.text, "converted pdf: %PDF-1.4\n");
     assert_eq!(converted_pdf.metadata.converter, "fake-anydoc");
@@ -635,6 +770,12 @@ async fn read_file_surfaces_unavailable_converter_metadata() {
     assert!(error.contains("optional anydoc converter"), "{error}");
     assert_eq!(result["conversion"]["converter"], "unavailable");
     assert_eq!(result["conversion"]["offline"], true);
+    assert!(
+        result["conversion"]["notices"]
+            .as_array()
+            .is_some_and(|notices| !notices.is_empty()),
+        "{result}"
+    );
 }
 
 #[tokio::test]
@@ -857,4 +998,189 @@ async fn write_file_still_refuses_binary_documents_and_new_pdf_is_allowed() {
     .unwrap();
     let result: Value = serde_json::from_str(&pdf).unwrap();
     assert!(result.get("error").is_none(), "{result}");
+}
+
+#[tokio::test]
+async fn pdf_tables_images_notices_and_redaction_are_bounded() {
+    let fixture = fixture();
+    let token = "ghp_Ab1cAb1cAb1cAb1cAb1c";
+    std::fs::write(
+        fixture.project.join("table.pdf"),
+        pdf_table_image_document(token),
+    )
+    .unwrap();
+    let result = read(&fixture.workspace, "table.pdf").await;
+    assert_eq!(result["extracted_document"], true, "{result}");
+    let content = result["content"].as_str().unwrap();
+    assert!(content.contains("| Name | Secret |"), "{content}");
+    assert!(content.contains("| Alice |"), "{content}");
+    assert!(!content.contains(token), "{content}");
+    assert!(content.contains("«redacted:ghp_…»"), "{content}");
+    assert!(content.contains("[Image: 640x480]"), "{content}");
+    assert_eq!(result["conversion"]["tables"], 1);
+    assert_eq!(result["conversion"]["images"], 1);
+    assert_eq!(result["conversion"]["offline"], true);
+    let notices = result["conversion"]["notices"].as_array().unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.as_str().unwrap().contains("image")),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.as_str().unwrap().contains("table")),
+        "{notices:?}"
+    );
+
+    let found = search(
+        &fixture.workspace,
+        json!({"pattern": "ghp_", "file_glob": "*.pdf"}),
+        true,
+    )
+    .await;
+    assert_eq!(found["total_count"], 1, "{found}");
+    assert_eq!(found["documents_searched"], 1, "{found}");
+    let matches = found["matches"].as_array().unwrap();
+    assert!(!matches[0]["content"].as_str().unwrap().contains(token));
+    assert!(
+        matches[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("«redacted:ghp_…»")
+    );
+}
+
+#[tokio::test]
+async fn odf_rtf_epub_and_xls_depth_preserves_bounds_and_metadata() {
+    let fixture = fixture();
+    let content = br#"<?xml version="1.0"?>
+<office:document-content xmlns:office="u" xmlns:text="u" xmlns:table="u">
+<office:body><office:text>
+<text:p>Intro<text:note><text:note-body><text:p>Hidden note</text:p></text:note-body></text:note></text:p>
+<table:table table:name="Grid">
+<table:table-row>
+<table:table-cell table:number-columns-repeated="2"><text:p>A</text:p></table:table-cell>
+<table:covered-table-cell/>
+<table:table-cell><text:p>C</text:p></table:table-cell>
+</table:table-row>
+<table:table-row table:number-rows-repeated="2">
+<table:table-cell><text:p>Row</text:p></table:table-cell>
+<table:table-cell><text:p>X</text:p></table:table-cell>
+</table:table-row>
+</table:table>
+</office:text></office:body></office:document-content>"#;
+    std::fs::write(
+        fixture.project.join("grid.odt"),
+        stored_zip(&[("content.xml", content)]),
+    )
+    .unwrap();
+    let result = read(&fixture.workspace, "grid.odt").await;
+    let text = result["content"].as_str().unwrap();
+    assert!(text.contains("# ── Table: Grid ──"), "{text}");
+    assert!(text.contains("A\tA\t\tC"), "{text}");
+    assert_eq!(text.matches("Row\tX").count(), 2, "{text}");
+    assert!(!text.contains("Hidden note"), "{text}");
+    assert_eq!(result["conversion"]["tables"], 1);
+
+    let rtf = "{\\rtf1\\ansi\\ansicpg1251\\deff0 \\'c0\\page \\u-10179?\\u-8704? \\_ End}";
+    std::fs::write(fixture.project.join("code.rtf"), rtf.as_bytes()).unwrap();
+    let result = read(&fixture.workspace, "code.rtf").await;
+    let text = result["content"].as_str().unwrap();
+    assert!(text.contains('А'), "{text}");
+    assert!(text.contains('\u{1f600}'), "{text}");
+    assert!(text.contains('\u{2011}'), "{text}");
+    assert!(text.contains("End"), "{text}");
+
+    let container = br#"<?xml version="1.0"?>
+<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let opf = br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+<manifest>
+<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+<item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+</manifest>
+<spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"#;
+    let ch1 = br#"<?xml version="1.0"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello <img src="x.png" alt="Figure One"/> world</p></body></html>"#;
+    let ch2 = b"<?xml version=\"1.0\"?><html><body><p>Broken &lt;b&gt; &amp; text";
+    std::fs::write(
+        fixture.project.join("figures.epub"),
+        stored_zip(&[
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/ch1.xhtml", ch1),
+            ("OEBPS/ch2.xhtml", ch2),
+        ]),
+    )
+    .unwrap();
+    let result = read(&fixture.workspace, "figures.epub").await;
+    let text = result["content"].as_str().unwrap();
+    assert!(text.contains("[Image: Figure One]"), "{text}");
+    assert!(text.contains("Broken <b> & text"), "{text}");
+
+    std::fs::write(fixture.project.join("grid.xls"), xls_sheet_grid_document()).unwrap();
+    let result = read(&fixture.workspace, "grid.xls").await;
+    let text = result["content"].as_str().unwrap();
+    assert!(text.contains("# ── Sheet: Data ──"), "{text}");
+    assert!(text.contains("Name\tScore"), "{text}");
+    assert!(text.contains("Alice\t95"), "{text}");
+    assert!(text.contains("Bob\t88"), "{text}");
+    assert!(!text.contains("Hidden"), "{text}");
+    assert!(!text.contains("Secret"), "{text}");
+    assert_eq!(result["conversion"]["tables"], 1);
+
+    let doc = doc_document("Before \u{13}HYPERLINK \"x\"\u{14}Shown\u{15} after");
+    std::fs::write(fixture.project.join("field.doc"), doc).unwrap();
+    let result = read(&fixture.workspace, "field.doc").await;
+    let text = result["content"].as_str().unwrap();
+    assert!(text.contains("Before Shown after"), "{text}");
+    assert!(!text.contains("HYPERLINK"), "{text}");
+}
+
+#[tokio::test]
+async fn search_reports_document_extraction_counts_skips_and_programmatic_counts() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.project.join("good.rtf"),
+        rtf_document("Quarterly document needle"),
+    )
+    .unwrap();
+    std::fs::write(fixture.project.join("broken.pdf"), b"not a pdf").unwrap();
+    let result = search(
+        &fixture.workspace,
+        json!({"pattern": "Quarterly", "target": "content"}),
+        false,
+    )
+    .await;
+    assert_eq!(result["total_count"], 1, "{result}");
+    assert_eq!(result["documents_searched"], 1, "{result}");
+    assert_eq!(result["documents_skipped"], 1, "{result}");
+    let warning = result["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("could not be extracted offline"),
+        "{warning}"
+    );
+    assert!(warning.contains("no network conversion"), "{warning}");
+
+    let count = search(
+        &fixture.workspace,
+        json!({"pattern": "Quarterly", "output_mode": "count"}),
+        true,
+    )
+    .await;
+    assert_eq!(count["documents_searched"], 1, "{count}");
+    assert!(count["counts"].is_object(), "{count}");
+    let none = search(
+        &fixture.workspace,
+        json!({"pattern": "no_such_symbol", "output_mode": "count"}),
+        true,
+    )
+    .await;
+    assert_eq!(none["counts"], json!({}), "{none}");
+    assert_eq!(none["total_count"], 0, "{none}");
 }

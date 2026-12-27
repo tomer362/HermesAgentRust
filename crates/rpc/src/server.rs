@@ -269,13 +269,19 @@ impl DispatchOutcome {
 
 impl RpcServer {
     pub fn new(profile_root: PathBuf, runner: Arc<dyn TurnRunner>) -> Self {
-        Self::new_with_subagent_slot(profile_root, runner, Arc::new(Mutex::new(None)))
+        Self::new_with_parts(
+            profile_root,
+            runner,
+            Arc::new(Mutex::new(None)),
+            hermes_tools::mcp::HostInteractiveRegistry::new(),
+        )
     }
 
-    fn new_with_subagent_slot(
+    fn new_with_parts(
         profile_root: PathBuf,
         runner: Arc<dyn TurnRunner>,
         subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
+        mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
     ) -> Self {
         let inner = Arc::new(Inner {
             profile_root,
@@ -287,7 +293,7 @@ impl RpcServer {
             next_peer_id: AtomicU64::new(1),
             requests: ServerRequestRegistry::default(),
             mcp_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
-            mcp_host: hermes_tools::mcp::HostInteractiveRegistry::new(),
+            mcp_host,
             subagents,
             groups_broadcast_counter: AtomicU64::new(1),
         });
@@ -319,21 +325,25 @@ impl RpcServer {
 
     pub fn with_profile_backend(profile_root: PathBuf) -> Self {
         let slot = Arc::new(Mutex::new(None));
+        let mcp_host = hermes_tools::mcp::HostInteractiveRegistry::new();
         let runner = Arc::new(
             ProfileBackend::new(profile_root.clone())
+                .with_mcp_host(Arc::clone(&mcp_host))
                 .with_subagent_registry_slot(Arc::clone(&slot)),
         );
-        Self::new_with_subagent_slot(profile_root, runner, slot)
+        Self::new_with_parts(profile_root, runner, slot, mcp_host)
     }
 
     pub fn with_fixture(profile_root: PathBuf, fixture: PathBuf) -> Self {
         let slot = Arc::new(Mutex::new(None));
+        let mcp_host = hermes_tools::mcp::HostInteractiveRegistry::new();
         let runner = Arc::new(
             ProfileBackend::new(profile_root.clone())
                 .with_fixture(fixture)
+                .with_mcp_host(Arc::clone(&mcp_host))
                 .with_subagent_registry_slot(Arc::clone(&slot)),
         );
-        Self::new_with_subagent_slot(profile_root, runner, slot)
+        Self::new_with_parts(profile_root, runner, slot, mcp_host)
     }
 
     /// Inject a background subagent registry (tests/embeddings). Keeps the built-in
@@ -6910,6 +6920,21 @@ impl PromptClient for RpcPromptClient {
                 .map(str::to_owned),
             _ => None,
         }
+    }
+
+    fn mcp_progress(&self, update: &hermes_tools::mcp::ProgressUpdate) {
+        let mut payload = json!({
+            "progress": update.progress,
+            "token": update.token,
+        });
+        if let Some(total) = update.total {
+            payload["total"] = json!(total);
+        }
+        if let Some(message) = &update.message {
+            payload["message"] = json!(message);
+        }
+        self.server
+            .emit(&self.session_id, "mcp.progress", Some(payload));
     }
 }
 

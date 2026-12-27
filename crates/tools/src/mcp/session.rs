@@ -13,8 +13,12 @@ use hermes_config::schema::Config;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
-use super::client::McpClient;
+use super::client::{ClientOptions, McpClient};
 use super::config::{ServerConfig, try_load_servers};
+use super::interactive_session::{
+    CallContextSlot, ContextProgressHandler, SessionElicitationHandler, SessionInteractiveContext,
+    SessionSamplingHandler,
+};
 use super::registry::{McpServerConnection, McpTool};
 use crate::profile_config::read_config;
 
@@ -104,14 +108,40 @@ struct Slot {
 }
 
 impl Slot {
-    fn connect(name: &str, config: &ServerConfig) -> Self {
+    fn connect(profile: &Path, name: &str, config: &ServerConfig) -> Self {
         let (sender, state) = watch::channel(State::Connecting);
         let (name, server) = (name.to_owned(), config.clone());
+        let profile = profile.to_path_buf();
         let task = tokio::spawn(async move {
-            let next = match McpServerConnection::connect(&name, &server).await {
-                Ok(connection) => State::Ready(connection.client(), connection.into_tools()),
-                Err(error) => State::Failed(error.model_message(), Instant::now()),
+            let call_context = CallContextSlot::new();
+            let mut options = ClientOptions {
+                call_context: Some(Arc::clone(&call_context)),
+                progress: Some(Arc::new(ContextProgressHandler::new(Arc::clone(
+                    &call_context,
+                )))),
+                ..ClientOptions::default()
             };
+            if server.sampling.enabled {
+                options.sampling = Some(Arc::new(SessionSamplingHandler::new(
+                    name.clone(),
+                    profile.clone(),
+                    server.sampling.clone(),
+                    Arc::clone(&call_context),
+                )));
+            }
+            if server.elicitation.enabled {
+                options.elicitation = Some(Arc::new(SessionElicitationHandler::new(
+                    name.clone(),
+                    profile,
+                    server.elicitation.clone(),
+                    Arc::clone(&call_context),
+                )));
+            }
+            let next =
+                match McpServerConnection::connect_with_options(&name, &server, options).await {
+                    Ok(connection) => State::Ready(connection.client(), connection.into_tools()),
+                    Err(error) => State::Failed(error.model_message(), Instant::now()),
+                };
             let _ = sender.send(next);
         });
         Self {
@@ -159,6 +189,16 @@ pub fn shutdown_sessions() {
 /// `mcp_discovery_timeout` once a turn has already waited for it. A slow server keeps
 /// connecting and joins a later turn; a failed one never fails the session.
 pub async fn session_tools(profile: &Path, selection: &McpSelection) -> SessionTools {
+    session_tools_with_context(profile, selection, None).await
+}
+
+/// Connect the selected servers and bind the returned tools to one turn/session's interactive
+/// context so server-initiated sampling/elicitation/approval prompts route to its surfaces.
+pub async fn session_tools_with_context(
+    profile: &Path,
+    selection: &McpSelection,
+    context: Option<Arc<SessionInteractiveContext>>,
+) -> SessionTools {
     let configured = match try_load_servers(profile) {
         Ok(configured) => configured,
         Err(error) => {
@@ -193,7 +233,7 @@ pub async fn session_tools(profile: &Path, selection: &McpSelection) -> SessionT
             let key = (profile.to_owned(), name.clone());
             let config = &configured[name];
             if !slots.get(&key).is_some_and(|slot| slot.usable(config)) {
-                slots.insert(key.clone(), Slot::connect(name, config));
+                slots.insert(key.clone(), Slot::connect(profile, name, config));
             }
             let slot = slots.get_mut(&key).expect("slot was just ensured");
             pending.push((slot.state.clone(), slot.waited));
@@ -220,7 +260,13 @@ pub async fn session_tools(profile: &Path, selection: &McpSelection) -> SessionT
     for (name, (state, _)) in names.iter().zip(&pending) {
         let problem = match &*state.borrow() {
             State::Ready(_, tools) => {
-                session.tools.extend(tools.iter().cloned());
+                for tool in tools {
+                    let tool = match &context {
+                        Some(context) => tool.clone().with_call_context(Arc::clone(context)),
+                        None => tool.clone(),
+                    };
+                    session.tools.push(tool);
+                }
                 continue;
             }
             State::Failed(error, _) => format!("MCP server '{name}' is unavailable: {error}"),

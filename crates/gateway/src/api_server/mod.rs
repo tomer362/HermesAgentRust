@@ -1502,7 +1502,8 @@ impl ToolDispatcher for GatewayTools {
             return ApprovalDecision::Approved;
         }
         let Some(profile) = self.inner.profile_for_approval(call) else {
-            return ApprovalDecision::Unavailable;
+            // MCP/plugin/memory tools carry their own approval gate in the inner tool set.
+            return self.inner.approve_external(session, call).await;
         };
         // Upstream checks yolo and `approvals.mode: off` before it prompts anyone.
         if hermes_tools::write_file::bypasses_prompt(profile).await {
@@ -1610,6 +1611,34 @@ async fn prepare_gateway_turn_with_surfaces(
             stream.run_id.clone(),
             clarify::timeout_for(profile_root),
             stream.events.clone(),
+        )));
+    }
+    let mcp_context = hermes_tools::mcp::SessionInteractiveContext::new();
+    if let Some(clarify) = surfaces.clarify.as_ref() {
+        mcp_context.set_clarify(Arc::clone(clarify));
+    }
+    if let Some(approval) = surfaces.approval.as_ref() {
+        mcp_context.set_approval(Arc::clone(approval));
+    }
+    if let Some(stream) = stream.as_ref() {
+        let events = stream.events.clone();
+        let run_id = stream.run_id.clone();
+        mcp_context.set_progress(Arc::new(hermes_tools::mcp::FnProgressHandler(
+            move |update: &hermes_tools::mcp::ProgressUpdate| {
+                let mut payload = json!({
+                    "event": "hermes.mcp.progress",
+                    "type": "hermes.mcp.progress",
+                    "run_id": run_id,
+                    "progress": update.progress,
+                });
+                if let Some(total) = update.total {
+                    payload["total"] = json!(total);
+                }
+                if let Some(message) = &update.message {
+                    payload["message"] = json!(message);
+                }
+                let _ = events.send(payload);
+            },
         )));
     }
     let config_source = profiles::read_config(profile_root)?;
@@ -1740,11 +1769,12 @@ async fn prepare_gateway_turn_with_surfaces(
         .context("model.default is required for the gateway")?;
     let served_model = model_name.clone();
     let tools_source = profiles::read_config(profile_root)?;
-    let mcp = hermes_tools::mcp::session_tools(
+    let mcp = hermes_tools::mcp::session_tools_with_context(
         profile_root,
         &hermes_tools::mcp::McpSelection::Configured(
             platform_toolsets(&tools_source, platform).context("read selected profile toolsets")?,
         ),
+        Some(Arc::clone(&mcp_context)),
     )
     .await;
     for problem in &mcp.problems {
@@ -1834,6 +1864,7 @@ async fn prepare_gateway_turn_with_surfaces(
         }
     };
     let session_id = session.id().to_string();
+    mcp_context.set_session_id(&session_id);
     let process_session_key = surfaces
         .process_session_key
         .clone()
@@ -2055,6 +2086,7 @@ async fn prepare_gateway_turn_with_surfaces(
                 .clone()
                 .expect("an approval surface is present when approval_timeout is set")
         };
+        mcp_context.set_approval(Arc::clone(&prompt));
         let grants = hermes_sqlite::SqliteApprovalGrants::open(profile_root.to_path_buf())
             .await
             .map_err(anyhow::Error::from_boxed)

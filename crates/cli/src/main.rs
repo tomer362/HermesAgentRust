@@ -114,9 +114,10 @@ mod verify_cmd;
 mod webhook_cmd;
 mod worktree_cmd;
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -1079,9 +1080,10 @@ enum CronAction {
         /// Seconds after which an unfinished claim is considered stale.
         #[arg(long, default_value_t = cron_tick::DEFAULT_CLAIM_TTL_SECONDS)]
         claim_ttl_seconds: i64,
-        /// Per-script execution timeout in seconds.
-        #[arg(long, default_value_t = cron_scheduler::DEFAULT_SCRIPT_TIMEOUT_SECONDS)]
-        script_timeout_seconds: u64,
+        /// Per-script execution timeout in seconds (overrides HERMES_CRON_SCRIPT_TIMEOUT and
+        /// cron.script_timeout_seconds; defaults to 3600).
+        #[arg(long)]
+        script_timeout_seconds: Option<u64>,
         /// Maximum due jobs dispatched in one pass.
         #[arg(long, default_value_t = cron_scheduler::DEFAULT_MAX_JOBS_PER_TICK)]
         max_jobs_per_tick: usize,
@@ -2422,7 +2424,13 @@ async fn run() -> Result<()> {
                     );
                 }
             }
-            let mcp = hermes_tools::mcp::session_tools(&root, &mcp_selection).await;
+            let mcp_context = hermes_tools::mcp::SessionInteractiveContext::new();
+            let mcp = hermes_tools::mcp::session_tools_with_context(
+                &root,
+                &mcp_selection,
+                Some(Arc::clone(&mcp_context)),
+            )
+            .await;
             for problem in &mcp.problems {
                 eprintln!("warning: {problem}");
             }
@@ -2489,6 +2497,7 @@ async fn run() -> Result<()> {
             };
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
+            mcp_context.set_session_id(id.as_str());
             let _skill_lifecycle_observer = plugin_host
                 .as_ref()
                 .map(|host| crate::plugin_lifecycle::subscribe_skill_lifecycle(Arc::clone(host)));
@@ -2876,6 +2885,7 @@ async fn run() -> Result<()> {
                     prompt_cache: Some(prompt_cache),
                     memory_manager: memory_manager.clone(),
                     subagents: interactive_subagents,
+                    mcp_context: Some(Arc::clone(&mcp_context)),
                 })
                 .await?;
             } else {
@@ -3334,13 +3344,45 @@ async fn run() -> Result<()> {
                     let profile_name = gateway::selected_profile_name(&root);
                     let config_source = profiles::read_config(&root).unwrap_or_default();
                     let ticker_shutdown = tokio_util::sync::CancellationToken::new();
-                    let ticker = hermes_gateway::cron_ticker::spawn(
-                        root.clone(),
+                    let state_root = profiles.state_root().to_path_buf();
+                    let launch_name = profile_name.clone().unwrap_or_else(|| "default".to_owned());
+                    let launch_root = root.clone();
+                    let homes_state = state_root.clone();
+                    let homes: hermes_gateway::cron_ticker::ProfileHomes = Arc::new(move || {
+                        cron_scheduler::enumerate_profile_homes(
+                            &homes_state,
+                            &launch_name,
+                            &launch_root,
+                        )
+                    });
+                    let tickers: Arc<
+                        Mutex<HashMap<PathBuf, Arc<dyn hermes_gateway::cron_ticker::CronTick>>>,
+                    > = Arc::new(Mutex::new(HashMap::new()));
+                    let tick_for: hermes_gateway::cron_ticker::ProfileTickFactory =
+                        Arc::new(move |_name, profile| {
+                            let mut cache = tickers
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            cache
+                                .entry(profile.to_path_buf())
+                                .or_insert_with(|| {
+                                    Arc::new(cron_scheduler::GatewayTicker::for_profile(
+                                        profile.to_path_buf(),
+                                    ))
+                                })
+                                .clone()
+                        });
+                    let gate: hermes_gateway::cron_ticker::ProfileGate =
+                        Arc::new(|_name, profile| {
+                            hermes_gateway::cron_ticker::profile_gate_allows(profile)
+                        });
+                    let ticker = hermes_gateway::cron_ticker::spawn_profiles(
+                        state_root,
+                        homes,
                         cron_scheduler::resolve_gateway_ticker_interval(&root, &config_source),
                         ticker_shutdown.clone(),
-                        std::sync::Arc::new(cron_scheduler::GatewayTicker::for_profile(
-                            root.clone(),
-                        )),
+                        tick_for,
+                        gate,
                     );
                     // Gateway boot plugin update-check cadence (clock-gated; a failed or
                     // in-flight check never blocks startup or applies anything by default).
@@ -3608,10 +3650,16 @@ async fn run() -> Result<()> {
                     ),
                     None => None,
                 };
+                let config_source = profiles::read_config(&root).unwrap_or_default();
+                let script_timeout = cron_scheduler::resolve_script_timeout_seconds(
+                    &root,
+                    &config_source,
+                    script_timeout_seconds,
+                );
                 let mut config = cron_scheduler::SchedulerConfig::new(root.clone())
                     .with_fixture(fixture)
                     .with_claim_ttl_seconds(claim_ttl_seconds)
-                    .with_script_timeout(Duration::from_secs(script_timeout_seconds.max(1)))
+                    .with_script_timeout(Duration::from_secs(script_timeout))
                     .with_max_jobs_per_tick(max_jobs_per_tick)
                     .with_max_parallel(max_parallel_jobs);
                 match hermes_gateway::serve::configured_messenger(&root) {

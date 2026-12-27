@@ -597,6 +597,12 @@ pub fn validate_elicitation_content(
 #[async_trait]
 pub trait SamplingHandler: Send + Sync {
     async fn create_message(&self, request: SamplingRequest) -> Result<SamplingResponse, McpError>;
+
+    /// Client-advertised `capabilities.sampling` object. Defaults to `{}`; handlers that expose
+    /// opt-in sub-capabilities (such as `tools`) override this.
+    fn sampling_capability(&self) -> Value {
+        json!({})
+    }
 }
 
 #[async_trait]

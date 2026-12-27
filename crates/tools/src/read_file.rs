@@ -202,11 +202,7 @@ fn read_sync(
                             "error": format!(
                                 "Cannot read '{raw_path}' ({ext}): document extraction failed — {error}. Use terminal utilities to inspect or convert the file."
                             ),
-                            "conversion": {
-                                "format": ext.trim_start_matches('.'),
-                                "converter": "unavailable",
-                                "offline": true,
-                            }
+                            "conversion": unavailable_conversion(&ext, "Offline document extraction failed; no network conversion was attempted.")
                         })
                         .to_string());
                     }
@@ -228,7 +224,8 @@ fn read_sync(
                         "error": format!(
                             "Cannot read '{raw_path}' ({ext}): document extraction failed — File is too large (limit is {} bytes). Use terminal utilities to inspect or convert the file.",
                             crate::documents::comma_number(MAX_DOCUMENT_BYTES)
-                        )
+                        ),
+                        "conversion": unavailable_conversion(&ext, "Document exceeds the bounded extraction size limit; no conversion was attempted.")
                     })
                     .to_string());
                 }
@@ -437,13 +434,17 @@ fn missing_or_error(
                             programmatic,
                         );
                     }
-                    Err(extraction) if documents::is_binary_document_path(&variant_raw) => {
+                    Err(extraction)
+                        if documents::is_binary_document_path(&variant_raw)
+                            || documents::is_converter_only_document(&variant_raw) =>
+                    {
                         let ext = extension(&variant_raw);
                         return Ok(json!({
                             "error": format!(
                                 "Cannot read '{variant_raw}' ({ext}): document extraction failed — {extraction}. Use terminal utilities to inspect or convert the file."
                             ),
                             "hint": note,
+                            "conversion": unavailable_conversion(&ext, "Offline document extraction failed; no network conversion was attempted.")
                         })
                         .to_string());
                     }
@@ -547,6 +548,15 @@ fn render_extracted(
         }
     }
     Ok(result.to_string())
+}
+
+fn unavailable_conversion(ext: &str, notice: &str) -> serde_json::Value {
+    json!({
+        "format": ext.trim_start_matches('.'),
+        "converter": "unavailable",
+        "offline": true,
+        "notices": [notice],
+    })
 }
 
 fn strip_read_gutter(content: &str) -> String {
@@ -841,7 +851,7 @@ fn binary(mut page: Page, bytes: &[u8]) -> Page {
 pub fn definition() -> serde_json::Value {
     serde_json::json!({
         "name": "read_file",
-        "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract offline to readable text: .ipynb, Office (.docx/.docm/.xlsx/.xlsm/.pptx/.pptm/.ppsx/.ppsm and legacy .doc/.xls/.ppt/.pps/.pot), PDF (text layer), OpenDocument (.odt/.ods/.odp), RTF, EPUB, SQLite (.db/.sqlite/.sqlite3: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+        "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract offline to readable text: .ipynb, Office (.docx/.docm/.xlsx/.xlsm/.pptx/.pptm/.ppsx/.ppsm and legacy .doc/.xls/.ppt/.pps/.pot), PDF (text layer with layout/table reconstruction and image placeholders), OpenDocument (.odt/.ods/.odp), RTF, EPUB, SQLite (.db/.sqlite/.sqlite3: schema, row counts, first rows). Extraction results include a conversion metadata object with format, converter, offline flag, bounds, and notices. Cannot read images/binary — use vision_analyze for images.",
         "parameters": {
             "type": "object",
             "properties": {
