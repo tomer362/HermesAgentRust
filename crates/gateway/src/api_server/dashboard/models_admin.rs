@@ -22,7 +22,9 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use hermes_config::auxiliary_task::{DASHBOARD_AUX_TASK_SLOTS, is_dashboard_aux_task};
+use hermes_config::auxiliary_task::{
+    DASHBOARD_AUX_TASK_SLOTS, PluginAuxiliaryTask, auxiliary_task_config, is_dashboard_aux_task,
+};
 use hermes_config::document;
 use hermes_config::moa::{normalize_moa_config, validate_moa_payload};
 use hermes_config::model::ModelConfig;
@@ -30,9 +32,10 @@ use hermes_config::profile_config::read_config;
 use hermes_providers::capabilities::EFFORT_LADDER;
 use hermes_providers::pool::{Pool, Strategy};
 use hermes_providers::{
-    catalog, catalog_manifest, catalog_metadata, context_lengths, live_pricing, models_dev,
-    pricing, usage_windows,
+    catalog, catalog_manifest, catalog_metadata, context_lengths, live_catalog, live_pricing,
+    model_normalize, models_dev, pricing, usage_windows,
 };
+use hermes_tools::plugins::PluginHost;
 use serde_json::{Map, Value, json};
 
 use super::super::GatewayState;
@@ -720,6 +723,67 @@ pub(super) async fn recommended_default(
     }))
 }
 
+/// Discover plugin-registered auxiliary tasks for the profile. Only the external worker
+/// (`plugins.isolation: host` with enabled plugins) can execute Python registrations in this
+/// port; discovery failure is fail-soft so built-in slots always keep working.
+async fn discover_plugin_aux_tasks(root: &Path) -> Vec<PluginAuxiliaryTask> {
+    let raw = read_config(root).unwrap_or_default();
+    let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
+    let host_mode = config
+        .get("plugins")
+        .and_then(|plugins| plugins.get("isolation"))
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("host"));
+    let enabled = config
+        .get("plugins")
+        .and_then(|plugins| plugins.get("enabled"))
+        .and_then(Value::as_array)
+        .is_some_and(|enabled| !enabled.is_empty());
+    if !host_mode || !enabled {
+        return Vec::new();
+    }
+    match PluginHost::load_profile(root).await {
+        Ok(host) => {
+            let tasks = host.auxiliary_task_registrations().await;
+            host.shutdown().await;
+            tasks
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+fn auxiliary_slot_row(slot: &str, slot_cfg: Option<&Map<String, Value>>) -> Value {
+    let provider = slot_cfg
+        .and_then(|cfg| cfg.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("auto");
+    let model = slot_cfg
+        .and_then(|cfg| cfg.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let base_url = slot_cfg
+        .and_then(|cfg| cfg.get("base_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let reasoning_effort = slot_cfg
+        .and_then(|cfg| cfg.get("reasoning_effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty());
+    json!({
+        "task": slot,
+        "provider": provider,
+        "model": model,
+        "base_url": base_url,
+        "reasoning_effort": reasoning_effort,
+        "local_endpoint": catalog_metadata::is_local_server(base_url, provider),
+    })
+}
+
 /// `GET /api/model/auxiliary`.
 pub(super) async fn get_auxiliary(State(state): State<GatewayState>) -> Json<Value> {
     let root = state.profile_root.as_path();
@@ -729,38 +793,67 @@ pub(super) async fn get_auxiliary(State(state): State<GatewayState>) -> Json<Val
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let plugin_tasks = discover_plugin_aux_tasks(root).await;
+    let registered: std::collections::BTreeMap<String, PluginAuxiliaryTask> = plugin_tasks
+        .iter()
+        .map(|task| (task.key.clone(), task.clone()))
+        .collect();
     let mut tasks = Vec::new();
     for slot in DASHBOARD_AUX_TASK_SLOTS {
-        let slot_cfg = aux.get(slot).and_then(Value::as_object);
-        let provider = slot_cfg
-            .and_then(|cfg| cfg.get("provider"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("auto");
-        let model = slot_cfg
-            .and_then(|cfg| cfg.get("model"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let base_url = slot_cfg
-            .and_then(|cfg| cfg.get("base_url"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let reasoning_effort = slot_cfg
-            .and_then(|cfg| cfg.get("reasoning_effort"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|effort| !effort.is_empty());
-        tasks.push(json!({
-            "task": slot,
-            "provider": provider,
-            "model": model,
-            "base_url": base_url,
-            "reasoning_effort": reasoning_effort,
-            "local_endpoint": catalog_metadata::is_local_server(base_url, provider),
-        }));
+        tasks.push(auxiliary_slot_row(
+            slot,
+            aux.get(slot).and_then(Value::as_object),
+        ));
+    }
+    for task in &plugin_tasks {
+        let mut row = auxiliary_slot_row(&task.key, aux.get(&task.key).and_then(Value::as_object));
+        if let Some(object) = row.as_object_mut() {
+            object.insert(
+                "label".to_owned(),
+                Value::String(if task.display_name.is_empty() {
+                    task.key.clone()
+                } else {
+                    task.display_name.clone()
+                }),
+            );
+            object.insert("hint".to_owned(), Value::String(task.description.clone()));
+            object.insert(
+                "plugin".to_owned(),
+                Value::String(if task.plugin_key.is_empty() {
+                    task.plugin.clone()
+                } else {
+                    task.plugin_key.clone()
+                }),
+            );
+            object.insert(
+                "inherit_from".to_owned(),
+                task.inherit_from.clone().map_or(Value::Null, Value::String),
+            );
+            if task
+                .inherit_from
+                .as_deref()
+                .is_some_and(|base| !base.is_empty())
+            {
+                let effective = auxiliary_task_config(&task.key, &config, &registered);
+                let field = |name: &str| {
+                    effective
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned()
+                };
+                object.insert(
+                    "effective".to_owned(),
+                    json!({
+                        "provider": field("provider"),
+                        "model": field("model"),
+                        "base_url": field("base_url"),
+                    }),
+                );
+            }
+        }
+        tasks.push(row);
     }
     let (model, provider, _, _) = model_fields(&config);
     Json(json!({
@@ -864,7 +957,17 @@ fn unset_slot_fields(updated: &mut String, slot: &str, fields: &[&str]) -> Resul
 fn apply_auxiliary_assignment(
     root: &Path,
     body: &Map<String, Value>,
+    plugin_tasks: &[PluginAuxiliaryTask],
 ) -> Result<Value, (StatusCode, String)> {
+    let mut all_slots: Vec<String> = DASHBOARD_AUX_TASK_SLOTS
+        .iter()
+        .map(|slot| (*slot).to_owned())
+        .collect();
+    for task in plugin_tasks {
+        if !all_slots.contains(&task.key) {
+            all_slots.push(task.key.clone());
+        }
+    }
     let task = body
         .get("task")
         .and_then(Value::as_str)
@@ -874,7 +977,7 @@ fn apply_auxiliary_assignment(
         let raw = read_config(root)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
         let mut updated = raw;
-        for slot in DASHBOARD_AUX_TASK_SLOTS {
+        for slot in &all_slots {
             set_slot_field(&mut updated, slot, "provider", "auto")
                 .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
             set_slot_field(&mut updated, slot, "model", "")
@@ -938,12 +1041,14 @@ fn apply_auxiliary_assignment(
     let effort =
         reasoning_effort_value(body).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let targets: Vec<String> = if task.is_empty() {
-        DASHBOARD_AUX_TASK_SLOTS
-            .iter()
-            .map(|slot| (*slot).to_owned())
-            .collect()
+        all_slots.clone()
     } else if is_dashboard_aux_task(&task) {
         vec![task]
+    } else if let Some(plugin_task) = plugin_tasks
+        .iter()
+        .find(|entry| entry.key.eq_ignore_ascii_case(&task))
+    {
+        vec![plugin_task.key.clone()]
     } else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1034,7 +1139,20 @@ fn apply_auxiliary_assignment(
     Ok(Value::Object(result))
 }
 
-fn stale_aux_pins(config: &Value, new_provider: &str) -> Vec<Value> {
+fn stale_aux_pins(
+    config: &Value,
+    new_provider: &str,
+    plugin_tasks: &[PluginAuxiliaryTask],
+) -> Vec<Value> {
+    let mut slots: Vec<String> = DASHBOARD_AUX_TASK_SLOTS
+        .iter()
+        .map(|slot| (*slot).to_owned())
+        .collect();
+    for task in plugin_tasks {
+        if !slots.contains(&task.key) {
+            slots.push(task.key.clone());
+        }
+    }
     let aux = config
         .get("auxiliary")
         .and_then(Value::as_object)
@@ -1042,8 +1160,8 @@ fn stale_aux_pins(config: &Value, new_provider: &str) -> Vec<Value> {
         .unwrap_or_default();
     let new_provider = new_provider.trim().to_ascii_lowercase();
     let mut stale = Vec::new();
-    for slot in DASHBOARD_AUX_TASK_SLOTS {
-        let Some(slot_cfg) = aux.get(slot).and_then(Value::as_object) else {
+    for slot in &slots {
+        let Some(slot_cfg) = aux.get(slot.as_str()).and_then(Value::as_object) else {
             continue;
         };
         let provider = slot_cfg
@@ -1076,6 +1194,189 @@ fn stale_aux_pins(config: &Value, new_provider: &str) -> Vec<Value> {
         }));
     }
     stale
+}
+
+#[derive(Clone, Debug, Default)]
+struct MainAssignment {
+    provider: String,
+    model: String,
+    base_url: String,
+    explicit_custom: bool,
+    declared_custom: bool,
+}
+
+fn known_provider_name(canonical: &str) -> bool {
+    catalog::canonical_provider(canonical).is_some()
+        || hermes_providers::provider_data::provider_data(canonical).is_some()
+        || hermes_providers::registry::route_profile(canonical).is_some()
+        || hermes_providers::registry::profile(canonical).is_some()
+}
+
+fn openrouter_credentials_present(root: &Path) -> bool {
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    profile_env
+        .resolve("OPENROUTER_API_KEY", |variable| {
+            std::env::var(variable).ok()
+        })
+        .is_some_and(|value| !value.trim().is_empty())
+        || credential_present("OPENROUTER_API_KEY")
+        || provider_has_pool(root, "openrouter")
+        || provider_has_oauth_credential(root, "openrouter")
+}
+
+/// Normalize a main-slot (`provider`, `model`) pick before validation/persistence
+/// (`model_assignment.normalize_main_model_assignment`): declared custom providers resolve first
+/// and keep their model verbatim; a bare explicit `custom`/`local` endpoint keeps its submitted
+/// URL; a vendor-prefixed slug on an unknown provider keeps the current aggregator or resolves to
+/// OpenRouter only when its credential exists; known providers get model-format normalization.
+fn normalize_main_assignment(
+    root: &Path,
+    config: &Value,
+    model_config: &ModelConfig,
+    provider: &str,
+    model: &str,
+    base_url: &str,
+) -> MainAssignment {
+    let provider_in = provider.trim().to_owned();
+    let model_in = model.trim().to_owned();
+    let base_url_in = base_url.trim().trim_end_matches('/').to_owned();
+    let lower = provider_in.to_ascii_lowercase();
+    if matches!(lower.as_str(), "custom" | "local") && !base_url_in.is_empty() {
+        return MainAssignment {
+            provider: provider_in,
+            model: model_in,
+            base_url: base_url_in,
+            explicit_custom: true,
+            declared_custom: false,
+        };
+    }
+    let builtin = hermes_providers::registry::is_builtin_name(
+        &hermes_config::providers::normalize_name(&provider_in),
+    );
+    let declared = hermes_providers::custom::find(&model_config.custom_providers, &provider_in)
+        .or_else(|| {
+            (lower == "custom" && base_url_in.is_empty())
+                .then(|| model_config.custom_providers.entries.first())
+                .flatten()
+        });
+    let _ = builtin;
+    if let Some(entry) = declared {
+        let provider_out = entry.provider_key.clone().unwrap_or_else(|| {
+            format!(
+                "custom:{}",
+                hermes_config::providers::normalize_name(&entry.name)
+            )
+        });
+        let base_url_out = if base_url_in.is_empty() {
+            entry.base_url.trim().trim_end_matches('/').to_owned()
+        } else {
+            base_url_in
+        };
+        return MainAssignment {
+            provider: provider_out,
+            model: model_in,
+            base_url: base_url_out,
+            explicit_custom: false,
+            declared_custom: true,
+        };
+    }
+    let mut provider_out = provider_in.clone();
+    let mut model_out = model_in.clone();
+    let mut canonical = catalog::normalize_provider(&provider_out);
+    let is_custom_slug = canonical == "custom" || canonical.starts_with("custom:");
+    if !known_provider_name(&canonical) && !is_custom_slug && model_out.contains('/') {
+        let current_provider = config
+            .get("model")
+            .and_then(|model| model.get("provider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let current_canonical = catalog::normalize_provider(&current_provider);
+        if !current_provider.is_empty()
+            && catalog::AGGREGATOR_PROVIDERS.contains(&current_canonical.as_str())
+        {
+            provider_out = current_provider;
+            canonical = current_canonical;
+        } else if openrouter_credentials_present(root) {
+            provider_out = "openrouter".to_owned();
+            canonical = "openrouter".to_owned();
+        }
+    }
+    if !canonical.starts_with("custom") && known_provider_name(&canonical) && !is_custom_slug {
+        let normalized = model_normalize::normalize_model_for_provider(&model_out, &canonical);
+        if !normalized.trim().is_empty() {
+            model_out = normalized;
+        }
+    }
+    MainAssignment {
+        provider: provider_out,
+        model: model_out,
+        base_url: base_url_in,
+        explicit_custom: false,
+        declared_custom: false,
+    }
+}
+
+fn catalog_probe_base_loopback(base_url: &str) -> bool {
+    let lower = base_url.to_ascii_lowercase();
+    lower.contains("127.0.0.1") || lower.contains("localhost") || lower.contains("[::1]")
+}
+
+async fn validate_main_catalog(
+    state: &GatewayState,
+    provider: &str,
+    model: &str,
+    assignment: &MainAssignment,
+) -> Result<(), String> {
+    if assignment.explicit_custom || assignment.declared_custom {
+        return Ok(());
+    }
+    let canonical = catalog::normalize_provider(provider);
+    if matches!(
+        canonical.as_str(),
+        "openai-codex" | "moa" | "custom" | "local" | "ollama" | "lmstudio"
+    ) || canonical.starts_with("custom:")
+        || !hermes_providers::provider_data::supports_model_listing(&canonical)
+    {
+        return Ok(());
+    }
+    let (resolved_base, _key, _) =
+        live_catalog::catalog_credentials(&state.profile_root, &canonical);
+    let base = if !assignment.base_url.is_empty() {
+        assignment.base_url.as_str()
+    } else {
+        resolved_base.as_str()
+    };
+    if !catalog_probe_base_loopback(base) && !state.dashboard.model_listing_probe_injected() {
+        return Ok(());
+    }
+    let probe = state.dashboard.model_listing_probe();
+    let result = live_catalog::provider_model_ids_with_probe(
+        &state.profile_root,
+        &canonical,
+        false,
+        probe.as_ref(),
+    )
+    .await;
+    let live_backed = result.source == live_catalog::CatalogSource::Live
+        || (result.source == live_catalog::CatalogSource::Cache && !result.fallback);
+    if live_backed && !result.models.is_empty() {
+        let variant_base = if canonical == "openrouter" {
+            model.split(':').next().unwrap_or(model)
+        } else {
+            model
+        };
+        let found = result.models.iter().any(|candidate| {
+            candidate.eq_ignore_ascii_case(model) || candidate.eq_ignore_ascii_case(variant_base)
+        });
+        if !found {
+            return Err(format!(
+                "Model `{model}` was not found in this provider's model listing."
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `POST /api/model/set` (main + auxiliary scopes).
@@ -1111,11 +1412,13 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
             "api_key updates are not supported; set credentials in the profile .env",
         );
     }
+    let plugin_tasks = discover_plugin_aux_tasks(&state.profile_root).await;
     let root = state.profile_root.clone();
     if scope == "auxiliary" {
+        let plugin_tasks_for_write = plugin_tasks.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _guard = state_write_lock();
-            apply_auxiliary_assignment(&root, &body)
+            apply_auxiliary_assignment(&root, &body, &plugin_tasks_for_write)
         })
         .await;
         return match result {
@@ -1127,31 +1430,81 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
             ),
         };
     }
-    let model = body
+    let raw_model = body
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default()
         .to_owned();
-    if model.is_empty() || model.chars().count() > MAX_MODEL_NAME_CHARS || has_control(&model) {
+    if raw_model.is_empty()
+        || raw_model.chars().count() > MAX_MODEL_NAME_CHARS
+        || has_control(&raw_model)
+    {
         return json_error(StatusCode::BAD_REQUEST, "model is required");
     }
-    let provider = body
+    let raw_provider = body
         .get("provider")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default()
         .to_owned();
-    if provider.chars().count() > MAX_PROVIDER_CHARS || has_control(&provider) {
+    if raw_provider.chars().count() > MAX_PROVIDER_CHARS || has_control(&raw_provider) {
         return json_error(StatusCode::BAD_REQUEST, "provider is invalid or too long");
     }
-    let base_url = body
+    let raw_base_url = body
         .get("base_url")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default()
         .to_owned();
-    if let Err(message) = validate_base_url(&base_url) {
+    if let Err(message) = validate_base_url(&raw_base_url) {
+        return json_error(StatusCode::BAD_REQUEST, message);
+    }
+    let merged = merged_config_for(&state.profile_root);
+    let model_config = read_config(&state.profile_root)
+        .ok()
+        .map(|raw| ModelConfig::parse_for_profile(&state.profile_root, &raw).unwrap_or_default())
+        .unwrap_or_default();
+    let assignment = normalize_main_assignment(
+        &state.profile_root,
+        &merged,
+        &model_config,
+        &raw_provider,
+        &raw_model,
+        &raw_base_url,
+    );
+    let model = assignment.model.clone();
+    let provider = assignment.provider.clone();
+    let base_url = assignment.base_url.clone();
+    if model.is_empty() || model.chars().count() > MAX_MODEL_NAME_CHARS || has_control(&model) {
+        return json_error(StatusCode::BAD_REQUEST, "model is required");
+    }
+    if provider.chars().count() > MAX_PROVIDER_CHARS || has_control(&provider) {
+        return json_error(StatusCode::BAD_REQUEST, "provider is invalid or too long");
+    }
+    let self_hosted = assignment.explicit_custom
+        || assignment.declared_custom
+        || matches!(
+            provider.to_ascii_lowercase().as_str(),
+            "custom" | "local" | "ollama" | "lmstudio" | "llamacpp"
+        )
+        || provider.to_ascii_lowercase().starts_with("custom:")
+        || !base_url.is_empty();
+    if model.chars().any(char::is_whitespace) && !self_hosted {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Model names cannot contain spaces.",
+        );
+    }
+    if catalog::is_known_non_chat_model(&model) && !self_hosted {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{model}` is a generation model and cannot be used for chat. Pick a chat model, or use image generation for image models."
+            ),
+        );
+    }
+    if let Err(message) = validate_main_catalog(&state, &provider, &model, &assignment).await {
         return json_error(StatusCode::BAD_REQUEST, message);
     }
     let confirm_expensive = body
@@ -1276,7 +1629,7 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
             } else {
                 provider.clone()
             };
-            let stale_aux = stale_aux_pins(&config, &new_provider);
+            let stale_aux = stale_aux_pins(&config, &new_provider, &plugin_tasks);
             Json(json!({
                 "ok": true,
                 "scope": "main",

@@ -7,12 +7,15 @@
 //! per-call route attribution with auxiliary-usage folding and per-task cost breakdown;
 //! corrupt/unavailable stores answer a structured 503 `state_db_corrupt` instead of a traceback.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use hermes_config::document;
+use hermes_config::profile_config::read_config;
+use hermes_providers::models_dev;
 use hermes_sqlite::{
     DailyUsage, InsightsModel, InsightsOverview, InsightsReport, InsightsSkill, InsightsTool,
     UsageAnalyticsReport, UsageRouteRow, insights_report, usage_analytics_report,
@@ -128,9 +131,46 @@ fn route_json(row: &UsageRouteRow) -> Value {
         "actual_cost": row.actual_cost,
         "sessions": row.sessions,
         "api_calls": row.api_calls,
+        "tool_calls": row.tool_calls,
         "last_used_at": row.last_used_at,
         "avg_tokens_per_session": row.avg_tokens_per_session,
     })
+}
+
+/// models.dev capabilities for the model cards (`analytics._model_capabilities`): the
+/// upstream six-field shape, or `{}` when unknown.
+async fn model_capabilities(
+    root: std::path::PathBuf,
+    rows: Vec<(String, String)>,
+) -> BTreeMap<(String, String), Value> {
+    let result = tokio::task::spawn_blocking(move || {
+        let raw = read_config(&root).unwrap_or_default();
+        let config = document::merged_config_for_profile(&root, &raw).unwrap_or_else(|_| json!({}));
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        let registry = models_dev::load_models_dev_from_config(&root, &config, now, false);
+        let mut capabilities = BTreeMap::new();
+        for (model, provider) in rows {
+            let value =
+                models_dev::get_model_capabilities(&registry, &provider, &model, Some(&config))
+                    .map_or_else(
+                        || json!({}),
+                        |caps| {
+                            json!({
+                                "supports_tools": caps.supports_tools,
+                                "supports_vision": caps.supports_vision,
+                                "supports_reasoning": caps.supports_reasoning,
+                                "context_window": caps.context_window,
+                                "max_output_tokens": caps.max_output_tokens,
+                                "model_family": caps.model_family,
+                            })
+                        },
+                    );
+            capabilities.insert((model, provider), value);
+        }
+        capabilities
+    })
+    .await;
+    result.unwrap_or_default()
 }
 
 async fn report_for(
@@ -289,7 +329,7 @@ pub(super) async fn get_usage_analytics(
                 "estimated_cost": report.overview.estimated_cost,
                 "actual_cost": report.overview.actual_cost,
                 "total_tokens": report.overview.total_tokens,
-                "distinct_models": analytics.by_model.len(),
+                "distinct_models": analytics.by_model.iter().map(|row| row.model.as_str()).collect::<std::collections::BTreeSet<_>>().len(),
             });
             Json(json!({
                 "daily": analytics.daily.iter().map(daily_json).collect::<Vec<_>>(),
@@ -332,25 +372,45 @@ pub(super) async fn get_models_analytics(
     };
     match report_for(state.profile_root.clone(), &query).await {
         Ok(report) => {
+            let capability_pairs: Vec<(String, String)> = analytics
+                .by_model
+                .iter()
+                .map(|row| (row.model.clone(), row.billing_provider.clone()))
+                .collect();
+            let capabilities =
+                model_capabilities(state.profile_root.clone(), capability_pairs).await;
             let models: Vec<Value> = analytics
                 .by_model
                 .iter()
                 .map(|row| {
                     let mut value = route_json(row);
-                    value["capabilities"] = json!({});
+                    value["capabilities"] = capabilities
+                        .get(&(row.model.clone(), row.billing_provider.clone()))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
                     value
                 })
                 .collect();
+            let distinct_models = analytics
+                .by_model
+                .iter()
+                .map(|row| row.model.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
             let totals = json!({
                 "total_sessions": report.overview.total_sessions,
+                "total_messages": report.overview.total_messages,
+                "total_tool_calls": report.overview.total_tool_calls,
                 "input_tokens": report.overview.total_input_tokens,
                 "output_tokens": report.overview.total_output_tokens,
                 "cache_read_tokens": report.overview.total_cache_read_tokens,
+                "cache_write_tokens": report.overview.total_cache_write_tokens,
                 "reasoning_tokens": report.models.iter().map(|model| model.reasoning_tokens).sum::<u64>(),
                 "estimated_cost": report.overview.estimated_cost,
                 "actual_cost": report.overview.actual_cost,
                 "total_tokens": report.overview.total_tokens,
-                "distinct_models": analytics.by_model.len(),
+                "total_api_calls": report.models.iter().map(|model| model.api_calls).sum::<u64>(),
+                "distinct_models": distinct_models,
             });
             Json(json!({
                 "models": models,

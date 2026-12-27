@@ -38,6 +38,7 @@ pub struct UsageRouteRow {
     pub actual_cost: f64,
     pub sessions: u64,
     pub api_calls: u64,
+    pub tool_calls: u64,
     pub last_used_at: Option<f64>,
     pub avg_tokens_per_session: f64,
 }
@@ -128,6 +129,131 @@ fn cutoff(days: u32) -> f64 {
         - f64::from(days).max(0.0) * 86_400.0
 }
 
+fn has_usage(row: &UsageRouteRow) -> bool {
+    row.input_tokens != 0
+        || row.output_tokens != 0
+        || row.cache_read_tokens != 0
+        || row.cache_write_tokens != 0
+        || row.reasoning_tokens != 0
+        || row.estimated_cost != 0.0
+        || row.actual_cost != 0.0
+        || row.api_calls != 0
+        || row.tool_calls != 0
+}
+
+/// Fold model rows that carry no billing_provider and no usage into the single accounted
+/// provider row for that model (`analytics._fold_session_only_rows`).
+fn fold_session_only_rows(raw_rows: Vec<UsageRouteRow>) -> Vec<UsageRouteRow> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: BTreeMap<String, Vec<UsageRouteRow>> = BTreeMap::new();
+    for row in raw_rows {
+        let model = row.model.clone();
+        if !grouped.contains_key(&model) {
+            order.push(model.clone());
+        }
+        grouped.entry(model).or_default().push(row);
+    }
+    let mut rows = Vec::new();
+    for model in order {
+        let Some(model_rows) = grouped.remove(&model) else {
+            continue;
+        };
+        let provider_indexes: Vec<usize> = model_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.billing_provider.is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        if provider_indexes.len() != 1 {
+            rows.extend(model_rows);
+            continue;
+        }
+        let target_index = provider_indexes[0];
+        let mut target = model_rows[target_index].clone();
+        let mut kept = Vec::new();
+        for (index, row) in model_rows.into_iter().enumerate() {
+            if index == target_index {
+                continue;
+            }
+            if row.billing_provider.is_empty() && !has_usage(&row) {
+                target.sessions += row.sessions;
+                target.last_used_at = match (target.last_used_at, row.last_used_at) {
+                    (Some(left), Some(right)) => Some(left.max(right)),
+                    (left, right) => left.or(right),
+                };
+                let total_tokens = target.input_tokens + target.output_tokens;
+                target.avg_tokens_per_session = if target.sessions == 0 {
+                    0.0
+                } else {
+                    total_tokens as f64 / target.sessions as f64
+                };
+            } else {
+                kept.push(row);
+            }
+        }
+        rows.push(target);
+        rows.extend(kept);
+    }
+    rows
+}
+
+fn load_tool_calls_by_route(
+    connection: &Connection,
+    metadata_columns: &HashSet<String>,
+    cutoff: f64,
+    source: Option<&str>,
+) -> Result<Vec<(String, String, u64)>, AdapterError> {
+    if !metadata_columns.contains("tool_call_count") || !metadata_columns.contains("model") {
+        return Ok(Vec::new());
+    }
+    let provider = if metadata_columns.contains("billing_provider") {
+        "sm.billing_provider"
+    } else {
+        "''"
+    };
+    let src = source_expr(metadata_columns, "sm");
+    let sql = format!(
+        "SELECT COALESCE(sm.model, ''), COALESCE({provider}, ''), \
+         COALESCE(SUM(COALESCE(sm.tool_call_count, 0)), 0) \
+         FROM session_metadata sm \
+         WHERE sm.started_at > ?1 AND (?2 IS NULL OR {src} = ?2) \
+           AND sm.model IS NOT NULL AND sm.model != '' \
+         GROUP BY sm.model, {provider}"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(params![cutoff, source], |row| {
+        let model: String = row.get(0)?;
+        let provider: String = row.get(1)?;
+        let calls: Cell = row.get(2)?;
+        Ok((model, provider, cell_u64(&calls)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn attach_tool_calls(rows: &mut [UsageRouteRow], tool_calls: &[(String, String, u64)]) {
+    if rows.is_empty() || tool_calls.is_empty() {
+        return;
+    }
+    let mut index: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    let mut by_model: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (position, row) in rows.iter().enumerate() {
+        index
+            .entry((row.model.clone(), row.billing_provider.clone()))
+            .or_insert(position);
+        by_model.entry(row.model.clone()).or_insert(position);
+    }
+    for (model, provider, calls) in tool_calls {
+        let target = index
+            .get(&(model.clone(), provider.clone()))
+            .copied()
+            .or_else(|| by_model.get(model).copied());
+        if let Some(position) = target {
+            rows[position].tool_calls = rows[position].tool_calls.saturating_add(*calls);
+        }
+    }
+}
+
 pub fn usage_analytics_report(
     root: &Path,
     days: u32,
@@ -204,6 +330,9 @@ pub fn usage_analytics_report(
                 entry.models.push(model_name);
             }
         }
+        let tool_calls = load_tool_calls_by_route(&connection, &metadata_columns, cutoff, source)?;
+        attach_tool_calls(&mut by_model, &tool_calls);
+        by_model = fold_session_only_rows(by_model);
         for row in &mut by_model {
             let tokens = row.input_tokens + row.output_tokens;
             row.avg_tokens_per_session = if row.sessions == 0 {
@@ -216,6 +345,7 @@ pub fn usage_analytics_report(
             (right.input_tokens + right.output_tokens)
                 .cmp(&(left.input_tokens + left.output_tokens))
                 .then_with(|| left.model.cmp(&right.model))
+                .then_with(|| left.billing_provider.cmp(&right.billing_provider))
         });
         let mut by_task: Vec<AuxTaskUsage> = by_task_map.into_values().collect();
         by_task.sort_by(|left, right| {
@@ -230,6 +360,9 @@ pub fn usage_analytics_report(
     // The sessions aggregate is the legacy fallback when no per-call rows exist in the window.
     if by_model.is_empty() {
         by_model = load_session_route_rows(&connection, &metadata_columns, cutoff, source)?;
+        let tool_calls = load_tool_calls_by_route(&connection, &metadata_columns, cutoff, source)?;
+        attach_tool_calls(&mut by_model, &tool_calls);
+        by_model = fold_session_only_rows(by_model);
     }
     Ok(UsageAnalyticsReport {
         daily,
@@ -443,6 +576,7 @@ fn load_route_rows(
             actual_cost: cell_f64(&cell(8)?),
             sessions: cell_u64(&cell(9)?),
             api_calls: cell_u64(&cell(10)?),
+            tool_calls: 0,
             last_used_at: coerce_epoch(&cell(11)?),
             avg_tokens_per_session: 0.0,
         })
@@ -504,6 +638,7 @@ fn load_session_route_rows(
             actual_cost: cell_f64(&cell(8)?),
             sessions,
             api_calls: cell_u64(&cell(10)?),
+            tool_calls: 0,
             last_used_at: coerce_epoch(&cell(11)?),
             avg_tokens_per_session: if sessions == 0 {
                 0.0
