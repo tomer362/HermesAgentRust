@@ -108,15 +108,14 @@ fn resolve_search_dir(root: &Path, dir_part: &str) -> PathBuf {
     if let Some(rest) = dir_part
         .strip_prefix("~/")
         .or_else(|| dir_part.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
     {
-        if let Some(home) = home_dir() {
-            return lexical_normalize(&home.join(rest));
-        }
+        return lexical_normalize(&home.join(rest));
     }
-    if dir_part == "~" || dir_part == "~/" || dir_part == "~\\" {
-        if let Some(home) = home_dir() {
-            return home;
-        }
+    if (dir_part == "~" || dir_part == "~/" || dir_part == "~\\")
+        && let Some(home) = home_dir()
+    {
+        return home;
     }
     let candidate = Path::new(dir_part);
     if candidate.is_absolute() {
