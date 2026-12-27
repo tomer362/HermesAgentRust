@@ -1,0 +1,258 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use hermes_rpc::RpcServer;
+use hermes_rpc::transport::serve_stdio;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+
+struct Wire {
+    reader: BufReader<ReadHalf<DuplexStream>>,
+    writer: WriteHalf<DuplexStream>,
+    next_id: u64,
+}
+
+impl Wire {
+    async fn connect(server: RpcServer) -> Self {
+        let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        tokio::spawn(async move {
+            let _ = serve_stdio(server, server_read, server_write).await;
+        });
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let mut wire = Self {
+            reader: BufReader::new(client_read),
+            writer: client_write,
+            next_id: 1,
+        };
+        let ready = wire.read_frame().await;
+        assert_eq!(ready["params"]["type"], "gateway.ready");
+        wire
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.writer
+            .write_all(format!("{}\n", serde_json::to_string(&frame).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        self.writer.flush().await.unwrap();
+        loop {
+            let frame = self.read_frame().await;
+            if frame.get("id").and_then(Value::as_u64) == Some(id) {
+                return frame;
+            }
+        }
+    }
+
+    async fn result(&mut self, method: &str, params: Value) -> Value {
+        let frame = self.request(method, params).await;
+        assert!(frame.get("error").is_none(), "{method} failed: {frame}");
+        frame["result"].clone()
+    }
+
+    async fn error(&mut self, method: &str, params: Value) -> Value {
+        let frame = self.request(method, params).await;
+        frame
+            .get("error")
+            .cloned()
+            .unwrap_or_else(|| panic!("{method} unexpectedly succeeded: {frame}"))
+    }
+
+    async fn read_frame(&mut self) -> Value {
+        loop {
+            let mut line = String::new();
+            let read =
+                tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
+                    .await
+                    .expect("timed out waiting for frame")
+                    .expect("read frame");
+            assert!(read > 0, "server closed before a frame arrived");
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            return serde_json::from_str(line).expect("valid frame json");
+        }
+    }
+
+    async fn wait_completion(&mut self) -> Value {
+        loop {
+            let frame = self.read_frame().await;
+            if frame.get("method").and_then(Value::as_str) == Some("event")
+                && frame["params"]["type"] == "message.complete"
+            {
+                return frame["params"]["payload"].clone();
+            }
+        }
+    }
+}
+
+fn write_fixture(dir: &tempfile::TempDir) -> PathBuf {
+    let path = dir.path().join("fixture.json");
+    std::fs::write(
+        &path,
+        r#"[{"reply": {"type": "text", "chunks": ["Hello"]}}]"#,
+    )
+    .expect("write fixture");
+    path
+}
+
+#[tokio::test]
+async fn complete_path_lists_workspace_context_and_absolute_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(workspace.join("src/nested")).unwrap();
+    std::fs::write(workspace.join("src/file.txt"), "x").unwrap();
+    std::fs::write(workspace.join("readme.md"), "readme").unwrap();
+    let fixture = write_fixture(&dir);
+    let server = RpcServer::with_fixture(root, fixture);
+    let mut wire = Wire::connect(server).await;
+
+    let created = wire
+        .result(
+            "session.create",
+            json!({"title": "Complete", "cwd": workspace.to_string_lossy()}),
+        )
+        .await;
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    let relative = wire
+        .result("complete.path", json!({"word": "src/", "session_id": sid}))
+        .await;
+    let items = relative["items"].as_array().unwrap();
+    let texts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert!(texts.contains(&"src/file.txt"), "{relative}");
+    assert!(texts.contains(&"src/nested/"), "{relative}");
+
+    let prefix = wire
+        .result(
+            "complete.path",
+            json!({"word": "re", "cwd": workspace.to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(prefix["items"][0]["text"], "readme.md");
+    assert_eq!(prefix["items"][0]["meta"], "");
+
+    let context = wire
+        .result(
+            "complete.path",
+            json!({"word": "@folder:", "cwd": workspace.to_string_lossy()}),
+        )
+        .await;
+    assert!(
+        context["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| { item["text"] == "@folder:src/" && item["meta"] == "dir" })
+    );
+
+    let directives = wire.result("complete.path", json!({"word": "@"})).await;
+    assert!(
+        directives["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "@file:")
+    );
+
+    let absolute_word = format!(
+        "{}/file",
+        workspace.join("src").to_string_lossy().replace('\\', "/")
+    );
+    let absolute = wire
+        .result("complete.path", json!({"word": absolute_word}))
+        .await;
+    assert!(absolute["items"].as_array().unwrap().iter().any(|item| {
+        item["text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("src/file.txt"))
+    }));
+
+    let missing = wire
+        .result("complete.path", json!({"word": "does-not-exist/"}))
+        .await;
+    assert_eq!(missing["items"], json!([]));
+
+    let extra = wire
+        .error("complete.path", json!({"word": "x", "bogus": true}))
+        .await;
+    assert_eq!(extra["code"], 4000);
+}
+
+#[tokio::test]
+async fn config_theme_auto_resume_and_most_recent_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = write_fixture(&dir);
+    let server = RpcServer::with_fixture(root.clone(), fixture);
+    let mut wire = Wire::connect(server).await;
+
+    let theme = wire.result("config.get", json!({"key": "theme"})).await;
+    assert_eq!(theme["value"], "auto");
+    assert_eq!(theme["configured"], false);
+
+    let set = wire
+        .result("config.set", json!({"key": "theme", "value": "light"}))
+        .await;
+    assert_eq!(set["value"], "light");
+    assert_eq!(set["scope"], "global");
+    let theme = wire.result("config.get", json!({"key": "theme"})).await;
+    assert_eq!(theme["value"], "light");
+    assert_eq!(theme["configured"], true);
+
+    let invalid = wire
+        .error("config.set", json!({"key": "theme", "value": "neon"}))
+        .await;
+    assert_eq!(invalid["code"], 4002);
+
+    let auto_resume = wire
+        .result("config.get", json!({"key": "auto_resume_recent"}))
+        .await;
+    assert_eq!(auto_resume["value"], false);
+    std::fs::write(
+        root.join("config.yaml"),
+        "display:\n  tui_auto_resume_recent: true\n",
+    )
+    .unwrap();
+    let auto_resume = wire
+        .result("config.get", json!({"key": "auto_resume_recent"}))
+        .await;
+    assert_eq!(auto_resume["value"], true);
+
+    let created = wire
+        .result("session.create", json!({"title": "Recent One"}))
+        .await;
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let submitted = wire
+        .result("prompt.submit", json!({"session_id": sid, "text": "hello"}))
+        .await;
+    assert_eq!(submitted["status"], "streaming");
+    let completion = wire.wait_completion().await;
+    assert_eq!(completion["text"], "Hello");
+    let recent = wire.result("session.most_recent", json!({})).await;
+    assert_eq!(recent["session_id"], sid);
+    assert_eq!(recent["title"], "Recent One");
+    let closed = wire
+        .result("session.close", json!({"session_id": sid}))
+        .await;
+    assert_eq!(closed["closed"], true);
+    let recent = wire.result("session.most_recent", json!({})).await;
+    assert_eq!(recent["session_id"], sid);
+    let resumed = wire
+        .result("session.resume", json!({"session_id": sid}))
+        .await;
+    assert_eq!(resumed["info"]["title"], "Recent One");
+}

@@ -13,17 +13,24 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hermes_rpc::RpcError;
 use serde_json::{Map, Value, json};
 
+use crate::catalog::{
+    CompletionItem, CompletionRequest, PaletteAliases, PaletteEntry, PaletteSource, SlashCatalog,
+    apply_completion, byte_offset_for_char_index, completion_request_for_input,
+    parse_completion_result,
+};
 use crate::protocol::{
-    ApprovalPrompt, ClarifyPrompt, ClarifyQuestion, EventsSinceResult, GatewayEvent, SessionInfo,
-    SessionRow, ToolStatus, ToolTrace, UsageSummary, ValuePrompt, compact_args, parse_event_params,
-    parse_events_since, parse_open_requests, parse_server_request, parse_session_create_result,
-    parse_session_history, parse_session_list, parse_session_snapshot, truncate_chars,
+    ApprovalPrompt, ClarifyPrompt, ClarifyQuestion, ControlSnapshot, EventsSinceResult,
+    GatewayEvent, SessionInfo, SessionRow, SubagentEntry, ToolStatus, ToolTrace, UsageSummary,
+    ValuePrompt, compact_args, parse_control_snapshot, parse_event_params, parse_events_since,
+    parse_open_requests, parse_server_request, parse_session_create_result, parse_session_history,
+    parse_session_list, parse_session_snapshot, parse_subagent_list, truncate_chars,
 };
 use crate::state::{self, TuiState, UNBOUND_QUEUE_KEY};
 use crate::theme::{Theme, ThemeName};
 
 pub const RECOVERY_LIMIT: usize = 3;
 pub const RECOVERY_WINDOW_MS: u64 = 60_000;
+pub const APPROVAL_HISTORY_LIMIT: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashCommandDef {
@@ -63,6 +70,12 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         aliases: &["sessions"],
         args_hint: "[id|prefix]",
         description: "pick or resume a stored session",
+    },
+    SlashCommandDef {
+        name: "recent",
+        aliases: &["continue"],
+        args_hint: "",
+        description: "continue the latest stored session",
     },
     SlashCommandDef {
         name: "status",
@@ -483,6 +496,30 @@ impl ModelPickerState {
 pub struct ApprovalUi {
     pub prompt: ApprovalPrompt,
     pub selected: usize,
+    pub page: usize,
+    pub telling: bool,
+    pub instruction: String,
+    pub tell_in_flight: bool,
+}
+
+impl ApprovalUi {
+    /// Gateway choices plus the local "No, and tell Hermes…" row wherever
+    /// Deny is offered (upstream `approvalRows`).
+    pub fn rows(&self) -> Vec<String> {
+        let mut rows = self.prompt.choices.clone();
+        if rows.iter().any(|choice| choice == "deny") && !rows.iter().any(|choice| choice == "tell")
+        {
+            rows.push("tell".to_owned());
+        }
+        rows
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalDecision {
+    pub command: String,
+    pub description: String,
+    pub choice: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -494,6 +531,14 @@ pub struct ClarifyUi {
     pub custom: String,
     pub picked: Vec<String>,
     pub answers: BTreeMap<String, String>,
+    pub last_lock: Option<(String, String)>,
+    pub lock_in_flight: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteRow {
+    Entry(PaletteEntry),
+    Item(CompletionItem),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -598,6 +643,11 @@ pub enum RequestTag {
         session_id: String,
         command: String,
     },
+    CommandDispatch {
+        session_id: String,
+        name: String,
+        arg: String,
+    },
     ShellExec {
         session_id: String,
         command: String,
@@ -612,6 +662,42 @@ pub enum RequestTag {
         session_id: String,
         text: String,
         requeue_on_reject: bool,
+    },
+    Catalog {
+        session_id: Option<String>,
+    },
+    CompleteSlash {
+        input: String,
+        replace_from: usize,
+        skills_only: bool,
+    },
+    CompletePath {
+        input: String,
+        replace_from: usize,
+    },
+    ConfigGetTheme,
+    ConfigSetTheme {
+        theme: String,
+    },
+    AutoResumeConfig,
+    MostRecent {
+        startup: bool,
+    },
+    ControlRead {
+        session_id: String,
+    },
+    SubagentList {
+        session_id: String,
+    },
+    ApprovalTell {
+        session_id: String,
+        prompt_id: Value,
+        text: String,
+    },
+    ClarifyLock {
+        prompt_id: Value,
+        question_id: String,
+        answer: String,
     },
 }
 
@@ -668,6 +754,11 @@ pub struct AppOptions {
     pub initial_state: TuiState,
     pub initial_theme: Option<ThemeName>,
     pub state_dir: Option<PathBuf>,
+    pub theme_env_pinned: bool,
+    /// `Some(true)` resumes the most recent stored session at startup, `Some(false)`
+    /// creates a fresh session, and `None` asks the gateway's
+    /// `display.tui_auto_resume_recent` config first (upstream opt-in default).
+    pub auto_resume_recent: Option<bool>,
 }
 
 impl AppOptions {
@@ -680,6 +771,8 @@ impl AppOptions {
             initial_state: TuiState::default(),
             initial_theme: None,
             state_dir: None,
+            theme_env_pinned: false,
+            auto_resume_recent: Some(false),
         }
     }
 }
@@ -710,6 +803,18 @@ pub struct App {
     pub palette_selected: usize,
     pub recovery_attempts: Vec<u64>,
     pub recovery_target: Option<String>,
+    pub slash_catalog: Option<SlashCatalog>,
+    pub completions: Vec<CompletionItem>,
+    pub completion_replace_from: usize,
+    pub control: Option<ControlSnapshot>,
+    pub subagents: Vec<SubagentEntry>,
+    pub approval_history: VecDeque<ApprovalDecision>,
+    pub clarify_lock_supported: bool,
+    theme_sync_available: bool,
+    theme_env_pinned: bool,
+    auto_resume_recent: Option<bool>,
+    completion_input_seen: String,
+    completion_dirty: bool,
     state_dir: Option<PathBuf>,
     auto_create: bool,
     initial_title: Option<String>,
@@ -763,6 +868,18 @@ impl App {
             palette_selected: 0,
             recovery_attempts: Vec::new(),
             recovery_target: None,
+            slash_catalog: None,
+            completions: Vec::new(),
+            completion_replace_from: 0,
+            control: None,
+            subagents: Vec::new(),
+            approval_history: VecDeque::new(),
+            clarify_lock_supported: false,
+            theme_sync_available: false,
+            theme_env_pinned: options.theme_env_pinned,
+            auto_resume_recent: options.auto_resume_recent,
+            completion_input_seen: String::new(),
+            completion_dirty: false,
             state_dir: options
                 .state_dir
                 .filter(|path| !path.as_os_str().is_empty()),
@@ -882,6 +999,9 @@ impl App {
         self.cursor = self.input.chars().count();
         self.palette_selected = 0;
         self.history_pos = None;
+        self.completions.clear();
+        self.completion_input_seen.clear();
+        self.completion_replace_from = 0;
     }
 
     fn push_assistant_entry(&mut self, text: String, tools: Vec<ToolTrace>, reasoning: String) {
@@ -926,43 +1046,165 @@ impl App {
             .and_then(|idx| self.prompts.get(idx))
     }
 
-    /// Slash palette matches for the current input when it is a single-line
-    /// `/command` prefix (no whitespace yet).
-    pub fn palette_matches(&self) -> Vec<&'static SlashCommandDef> {
+    pub fn is_command_name_position(&self) -> bool {
         let trimmed = self.input.trim_start();
         if !trimmed.starts_with('/') || trimmed.contains('\n') {
+            return false;
+        }
+        !trimmed[1..].chars().any(char::is_whitespace)
+    }
+
+    /// Slash palette matches for the current input when it is a single-line
+    /// `/command` prefix (no whitespace yet), merging local commands, the
+    /// gateway's `commands.catalog` (non-shadowed backend commands + skills)
+    /// and `complete.slash` command-name items.
+    pub fn palette_matches(&self) -> Vec<PaletteEntry> {
+        if !self.is_command_name_position() {
             return Vec::new();
         }
-        let rest = &trimmed[1..];
-        if rest.chars().any(char::is_whitespace) {
-            return Vec::new();
+        let trimmed = self.input.trim_start();
+        let prefix = trimmed[1..].to_ascii_lowercase();
+        let mut entries: Vec<PaletteEntry> =
+            SLASH_COMMANDS.iter().map(PaletteEntry::from_def).collect();
+        let mut known: BTreeSet<String> = BTreeSet::new();
+        for entry in &entries {
+            known.insert(entry.name.to_ascii_lowercase());
+            for alias in entry.aliases.iter() {
+                known.insert(alias.to_ascii_lowercase());
+            }
         }
-        let prefix = rest.to_ascii_lowercase();
+        if let Some(catalog) = &self.slash_catalog {
+            for (key, description) in &catalog.pairs {
+                let bare = SlashCatalog::bare_key(key);
+                if bare.is_empty() || known.contains(&bare) || catalog.is_retired(&bare) {
+                    continue;
+                }
+                if catalog
+                    .command_for(&bare)
+                    .is_some_and(|command| !command.slash_exec)
+                {
+                    continue;
+                }
+                let aliases: Vec<String> = catalog
+                    .aliases_for(key)
+                    .into_iter()
+                    .filter(|alias| !known.contains(alias))
+                    .collect();
+                known.insert(bare.clone());
+                for alias in &aliases {
+                    known.insert(alias.clone());
+                }
+                let source = if catalog.is_skill(key, &bare) {
+                    PaletteSource::Skill
+                } else {
+                    PaletteSource::Catalog
+                };
+                entries.push(PaletteEntry {
+                    name: bare,
+                    aliases: PaletteAliases::new(aliases),
+                    args_hint: String::new(),
+                    description: description.clone(),
+                    source,
+                });
+            }
+            // Tolerate gateways whose catalog lists skills only in `skills`.
+            for key in catalog.skills.keys() {
+                let bare = SlashCatalog::bare_key(key);
+                if bare.is_empty() || known.contains(&bare) || catalog.is_retired(&bare) {
+                    continue;
+                }
+                known.insert(bare.clone());
+                entries.push(PaletteEntry {
+                    name: bare,
+                    aliases: PaletteAliases::default(),
+                    args_hint: String::new(),
+                    description: "Skill".to_owned(),
+                    source: PaletteSource::Skill,
+                });
+            }
+        }
+        for item in &self.completions {
+            let raw = if !item.text.trim().is_empty() {
+                item.text.trim()
+            } else {
+                item.display.trim()
+            };
+            let raw = raw.trim_start_matches('/').trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let key = raw.to_ascii_lowercase();
+            if known.contains(&key) {
+                continue;
+            }
+            known.insert(key);
+            let description = if !item.meta.trim().is_empty() {
+                item.meta.clone()
+            } else if item.is_skill() {
+                "skill".to_owned()
+            } else {
+                String::new()
+            };
+            entries.push(PaletteEntry {
+                name: raw.to_owned(),
+                aliases: PaletteAliases::default(),
+                args_hint: String::new(),
+                description,
+                source: if item.is_skill() {
+                    PaletteSource::Skill
+                } else {
+                    PaletteSource::Catalog
+                },
+            });
+        }
         if prefix.is_empty() {
-            return SLASH_COMMANDS.iter().collect();
+            return entries;
         }
-        let mut ranked: Vec<(u8, usize, usize, &'static SlashCommandDef)> = SLASH_COMMANDS
-            .iter()
+        let mut ranked: Vec<(u8, usize, usize, PaletteEntry)> = entries
+            .into_iter()
             .enumerate()
-            .filter_map(|(index, command)| {
-                let (rank, score) = slash_match_rank(command, &prefix)?;
-                Some((rank, score, index, command))
+            .filter_map(|(index, entry)| {
+                let (rank, score) = slash_match_rank(&entry, &prefix)?;
+                Some((rank, score, index, entry))
             })
             .collect();
         ranked.sort_by_key(|(rank, score, index, _)| (*rank, *score, *index));
-        ranked
-            .into_iter()
-            .map(|(_, _, _, command)| command)
-            .collect()
+        ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
     }
 
-    pub fn palette_selected_command(&self) -> Option<&'static SlashCommandDef> {
+    pub fn palette_selected_entry(&self) -> Option<PaletteEntry> {
         let matches = self.palette_matches();
         if matches.is_empty() {
             return None;
         }
         let index = self.palette_selected.min(matches.len() - 1);
-        Some(matches[index])
+        matches.into_iter().nth(index)
+    }
+
+    /// The rows the palette overlay renders and navigates: command entries at
+    /// the `/command` position, or remote `complete.slash`/`complete.path`
+    /// items for argument, inline-skill and path completion.
+    pub fn palette_rows(&self) -> Vec<PaletteRow> {
+        if self.is_command_name_position() {
+            return self
+                .palette_matches()
+                .into_iter()
+                .map(PaletteRow::Entry)
+                .collect();
+        }
+        self.completions
+            .iter()
+            .cloned()
+            .map(PaletteRow::Item)
+            .collect()
+    }
+
+    fn selected_completion_item(&self) -> Option<CompletionItem> {
+        if self.completions.is_empty() || self.is_command_name_position() {
+            return None;
+        }
+        let index = self.palette_selected.min(self.completions.len() - 1);
+        self.completions.get(index).cloned()
     }
 
     pub fn on_connected(&mut self, _now_ms: u64) -> Vec<Effect> {
@@ -981,22 +1223,81 @@ impl App {
                 }
             }),
         }];
+        effects.push(Effect::Request {
+            tag: RequestTag::ConfigGetTheme,
+            method: "config.get".to_owned(),
+            params: json!({ "key": "theme" }),
+        });
         if let Some(target) = self.pending_resume.take() {
             effects.push(self.resume_effect(target, false, true));
         } else if let Some(session_id) = self.session_id.clone() {
             effects.push(self.resume_effect(session_id, true, false));
         } else if self.auto_create {
-            let title = self.initial_title.take();
-            effects.push(Effect::Request {
-                tag: RequestTag::CreateSession {
-                    title: title.clone(),
-                    announce: false,
-                },
-                method: "session.create".to_owned(),
-                params: self.create_params(title.as_deref()),
-            });
+            match self.auto_resume_recent {
+                Some(true) => effects.push(self.most_recent_effect(true)),
+                Some(false) => effects.push(self.create_session_effect(false)),
+                None => effects.push(Effect::Request {
+                    tag: RequestTag::AutoResumeConfig,
+                    method: "config.get".to_owned(),
+                    params: json!({ "key": "auto_resume_recent" }),
+                }),
+            }
         }
         effects
+    }
+
+    fn create_session_effect(&mut self, announce: bool) -> Effect {
+        let title = self.initial_title.take();
+        Effect::Request {
+            tag: RequestTag::CreateSession {
+                title: title.clone(),
+                announce,
+            },
+            method: "session.create".to_owned(),
+            params: self.create_params(title.as_deref()),
+        }
+    }
+
+    fn most_recent_effect(&self, startup: bool) -> Effect {
+        Effect::Request {
+            tag: RequestTag::MostRecent { startup },
+            method: "session.most_recent".to_owned(),
+            params: json!({}),
+        }
+    }
+
+    fn catalog_effect(&self, session_id: Option<&str>) -> Effect {
+        let mut params = Map::new();
+        if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+            params.insert("session_id".to_owned(), json!(session_id));
+        }
+        Effect::Request {
+            tag: RequestTag::Catalog {
+                session_id: session_id.map(str::to_owned),
+            },
+            method: "commands.catalog".to_owned(),
+            params: Value::Object(params),
+        }
+    }
+
+    fn control_read_effect(session_id: &str) -> Effect {
+        Effect::Request {
+            tag: RequestTag::ControlRead {
+                session_id: session_id.to_owned(),
+            },
+            method: "session.control.read".to_owned(),
+            params: json!({ "session_id": session_id }),
+        }
+    }
+
+    fn subagent_list_effect(session_id: &str) -> Effect {
+        Effect::Request {
+            tag: RequestTag::SubagentList {
+                session_id: session_id.to_owned(),
+            },
+            method: "subagent.list".to_owned(),
+            params: json!({ "session_id": session_id }),
+        }
     }
 
     fn create_params(&self, title: Option<&str>) -> Value {
@@ -1036,7 +1337,15 @@ impl App {
 
     pub fn on_disconnected(&mut self, reason: &str, now_ms: u64) -> Vec<Effect> {
         if !self.prompts.is_empty() {
-            self.prompts.clear();
+            let removed = std::mem::take(&mut self.prompts);
+            for prompt in removed {
+                if let PromptKind::Clarify(clarify) = &prompt.kind {
+                    let text = clarify
+                        .prompt
+                        .abandoned_text(&clarify.answers, "disconnected");
+                    self.append_system(text);
+                }
+            }
             self.append_system("Connection lost; dismissed pending prompt(s).");
         }
         self.schedule_recovery(reason, now_ms)
@@ -1117,11 +1426,23 @@ impl App {
             id, method, reason, ..
         } = event
         {
-            let before = self.prompts.len();
-            self.prompts.retain(|prompt| prompt.id != id);
-            if self.prompts.len() != before {
+            if let Some(index) = self.prompts.iter().position(|prompt| prompt.id == id) {
+                let removed = self.prompts.remove(index);
                 self.set_notice(format!("Prompt cancelled: {} ({})", method, reason));
-                self.append_system(format!("Prompt cancelled: {method} ({reason})"));
+                if let PromptKind::Clarify(clarify) = &removed.kind {
+                    let reason_label = match reason.as_str() {
+                        "timeout" | "timed_out" => "timed out",
+                        "cancelled" | "canceled" => "cancelled",
+                        "" => "cancelled",
+                        other => other,
+                    };
+                    let text = clarify
+                        .prompt
+                        .abandoned_text(&clarify.answers, reason_label);
+                    self.append_system(text);
+                } else {
+                    self.append_system(format!("Prompt cancelled: {method} ({reason})"));
+                }
             }
             return Vec::new();
         }
@@ -1195,6 +1516,7 @@ impl App {
                 blocked,
                 ..
             } => {
+                self.flush_abandoned_clarify("timed out");
                 let streaming = self.streaming.get_or_insert_with(StreamingTurn::default);
                 let status = if blocked {
                     ToolStatus::Blocked
@@ -1229,7 +1551,10 @@ impl App {
                 recoverable,
                 response_previewed,
                 ..
-            } => self.complete_turn(text, usage, &status, error, recoverable, response_previewed),
+            } => {
+                self.flush_abandoned_clarify("timed out");
+                self.complete_turn(text, usage, &status, error, recoverable, response_previewed)
+            }
             GatewayEvent::RequestCancel { .. } => Vec::new(),
             GatewayEvent::McpProgress {
                 progress,
@@ -1251,7 +1576,38 @@ impl App {
                 self.merge_session_info(info);
                 Vec::new()
             }
+            GatewayEvent::ControlUpdate { control, .. } => {
+                self.control = Some(control);
+                Vec::new()
+            }
+            GatewayEvent::StatusUpdate { kind, text, .. } => {
+                if !text.trim().is_empty() {
+                    let _ = kind;
+                    self.set_notice(text.clone());
+                    self.append_system(text);
+                }
+                Vec::new()
+            }
             GatewayEvent::Unknown { .. } => Vec::new(),
+        }
+    }
+
+    fn flush_abandoned_clarify(&mut self, reason: &str) {
+        let Some(index) = self.prompts.iter().position(|prompt| {
+            (prompt.session_id.is_none()
+                || self.session_id.is_none()
+                || prompt.session_id == self.session_id)
+                && matches!(&prompt.kind, PromptKind::Clarify(clarify) if !clarify.lock_in_flight)
+        }) else {
+            return;
+        };
+        let removed = self.prompts.remove(index);
+        if let PromptKind::Clarify(clarify) = &removed.kind {
+            let text = clarify.prompt.abandoned_text(&clarify.answers, reason);
+            self.append_system(text);
+        }
+        if self.notice.is_some() {
+            self.notice = None;
         }
     }
 
@@ -1368,6 +1724,10 @@ impl App {
                     kind: PromptKind::Approval(ApprovalUi {
                         prompt,
                         selected: 0,
+                        page: 0,
+                        telling: false,
+                        instruction: String::new(),
+                        tell_in_flight: false,
                     }),
                 });
                 Vec::new()
@@ -1401,7 +1761,13 @@ impl App {
     pub fn on_response(&mut self, tag: RequestTag, result: Result<Value, RpcError>) -> Vec<Effect> {
         match tag {
             RequestTag::ClientCapabilities => match result {
-                Ok(_) => Vec::new(),
+                Ok(value) => {
+                    self.clarify_lock_supported = value
+                        .get("canonical_clarify_batch")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Vec::new()
+                }
                 Err(error) => {
                     self.set_notice(format!("client.capabilities failed: {error}"));
                     Vec::new()
@@ -1659,80 +2025,54 @@ impl App {
                     return Vec::new();
                 }
                 match result {
-                    Ok(value) => {
-                        let branch_session = value
-                            .get("branched_session_id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.trim().is_empty())
-                            .map(str::to_owned);
-                        let mut effects = match value.get("type").and_then(Value::as_str) {
-                            Some("prefill") => {
-                                if let Some(message) = value
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .filter(|text| !text.trim().is_empty())
-                                {
-                                    self.set_input(message.to_owned());
-                                }
-                                let notice = value
-                                    .get("notice")
-                                    .and_then(Value::as_str)
-                                    .filter(|text| !text.trim().is_empty())
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| {
-                                        "↶ Undid one turn — edit and resubmit, or send a new message."
-                                            .to_owned()
-                                    });
-                                self.append_system(notice.clone());
-                                self.set_notice(notice);
-                                Vec::new()
-                            }
-                            Some("send") => {
-                                let notice = value
-                                    .get("notice")
-                                    .and_then(Value::as_str)
-                                    .filter(|text| !text.trim().is_empty())
-                                    .map(str::to_owned);
-                                if let Some(notice) = notice.clone() {
-                                    self.append_system(notice.clone());
-                                    self.set_notice(notice);
-                                }
-                                if let Some(message) = value
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .filter(|text| !text.trim().is_empty())
-                                {
-                                    self.submit_prompt(message.to_owned())
-                                } else {
-                                    Vec::new()
-                                }
-                            }
-                            _ => {
-                                let output = value
-                                    .get("output")
-                                    .and_then(Value::as_str)
-                                    .filter(|text| !text.trim().is_empty())
-                                    .unwrap_or("(no output)");
-                                self.append_system(output.to_owned());
-                                if let Some(warning) = value
-                                    .get("warning")
-                                    .and_then(Value::as_str)
-                                    .filter(|text| !text.trim().is_empty())
-                                {
-                                    self.append_system(format!("Warning: {warning}"));
-                                }
-                                Vec::new()
-                            }
-                        };
-                        if let Some(child) = branch_session {
-                            self.set_notice("Switching to branch…");
-                            effects.push(self.resume_effect(child, false, true));
+                    Ok(value) => self.apply_slash_payload(&value),
+                    Err(error) if should_fallback_to_dispatch(&error) => {
+                        let body = command.trim_start_matches('/');
+                        let mut parts = body.splitn(2, char::is_whitespace);
+                        let name = parts.next().unwrap_or_default().trim().to_owned();
+                        let arg = parts.next().unwrap_or_default().trim().to_owned();
+                        if name.is_empty() {
+                            self.append_error(format!("/{command} failed: {error}"));
+                            self.set_notice(format!("/{command} not available on this backend"));
+                            return Vec::new();
                         }
-                        effects
+                        let mut params = Map::new();
+                        params.insert("name".to_owned(), json!(name));
+                        params.insert("arg".to_owned(), json!(arg));
+                        if !session_id.is_empty() {
+                            params.insert("session_id".to_owned(), json!(session_id));
+                        }
+                        vec![Effect::Request {
+                            tag: RequestTag::CommandDispatch {
+                                session_id,
+                                name,
+                                arg,
+                            },
+                            method: "command.dispatch".to_owned(),
+                            params: Value::Object(params),
+                        }]
                     }
                     Err(error) => {
                         self.append_error(format!("/{command} failed: {error}"));
                         self.set_notice(format!("/{command} not available on this backend"));
+                        Vec::new()
+                    }
+                }
+            }
+            RequestTag::CommandDispatch {
+                session_id,
+                name,
+                arg,
+            } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                let _ = arg;
+                match result {
+                    Ok(value) => self.apply_slash_payload(&value),
+                    Err(error) => {
+                        self.append_error(format!("/{name} failed: {error}"));
+                        self.set_notice(format!("/{name} not available on this backend"));
                         Vec::new()
                     }
                 }
@@ -1877,6 +2217,303 @@ impl App {
                     }
                 }
             }
+            RequestTag::ApprovalTell {
+                session_id,
+                prompt_id,
+                text,
+            } => {
+                let Some(index) = self
+                    .prompts
+                    .iter()
+                    .position(|prompt| prompt.id == prompt_id)
+                else {
+                    return Vec::new();
+                };
+                let removed = self.prompts.remove(index);
+                self.record_approval_decision(&removed, "deny");
+                let _ = &session_id;
+                let mut effects = Vec::new();
+                match result {
+                    Ok(value) => {
+                        let status = value
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("queued");
+                        if matches!(status, "queued" | "redirected" | "steered") {
+                            self.append_system(format!(
+                                "Steer {}: {}",
+                                if status == "queued" { "queued" } else { "sent" },
+                                truncate_chars(&text, 80)
+                            ));
+                            self.set_notice("Steer sent; approval denied");
+                        } else {
+                            self.queued.push_back(text.clone());
+                            self.append_system(
+                                "Steer rejected; instruction kept in queue. Approval denied.",
+                            );
+                            self.set_notice(format!(
+                                "Queued instruction ({} queued); approval denied",
+                                self.queued.len()
+                            ));
+                            effects.extend(self.queue_save_effects());
+                        }
+                    }
+                    Err(error) => {
+                        self.queued.push_back(text.clone());
+                        self.append_error(format!("session.steer failed: {error}"));
+                        self.append_system(
+                            "Steer failed; instruction kept in queue. Approval denied.",
+                        );
+                        self.set_notice(format!(
+                            "Queued instruction ({} queued); approval denied",
+                            self.queued.len()
+                        ));
+                        effects.extend(self.queue_save_effects());
+                    }
+                }
+                effects.push(Effect::Respond {
+                    id: prompt_id,
+                    result: json!({"choice": "deny"}),
+                });
+                effects
+            }
+            RequestTag::ClarifyLock {
+                prompt_id,
+                question_id,
+                answer,
+            } => {
+                let Some(index) = self
+                    .prompts
+                    .iter()
+                    .position(|prompt| prompt.id == prompt_id)
+                else {
+                    return Vec::new();
+                };
+                if let PromptKind::Clarify(clarify) = &mut self.prompts[index].kind {
+                    clarify.lock_in_flight = false;
+                }
+                let _ = (&question_id, &answer);
+                match result {
+                    Ok(value) => {
+                        let status = value
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if status == "expired" {
+                            let removed = self.prompts.remove(index);
+                            if let PromptKind::Clarify(clarify) = &removed.kind {
+                                let text =
+                                    clarify.prompt.abandoned_text(&clarify.answers, "expired");
+                                self.append_system(text);
+                            }
+                            self.set_notice("Clarify request expired");
+                            return Vec::new();
+                        }
+                        let remaining = value
+                            .get("remaining")
+                            .and_then(Value::as_array)
+                            .map_or(0, Vec::len);
+                        if remaining == 0 {
+                            let removed = self.prompts.remove(index);
+                            if let PromptKind::Clarify(clarify) = &removed.kind {
+                                let text = clarify.prompt.settled_text(&clarify.answers);
+                                self.append_system(text);
+                            }
+                            self.set_notice("Clarify submitted");
+                        } else {
+                            self.set_notice(format!("Clarify saved · {remaining} remaining"));
+                        }
+                        Vec::new()
+                    }
+                    Err(error) if error.code == -32601 => {
+                        self.clarify_lock_supported = false;
+                        let removed = self.prompts.remove(index);
+                        let result = match &removed.kind {
+                            PromptKind::Clarify(clarify) => clarify.submitted_value(),
+                            _ => json!({"answers": {}, "outcome": "cancelled"}),
+                        };
+                        self.notice = None;
+                        vec![Effect::Respond {
+                            id: removed.id,
+                            result,
+                        }]
+                    }
+                    Err(error) => {
+                        self.append_error(format!("clarify.lock failed: {error}"));
+                        self.set_notice("Clarify answer not saved");
+                        Vec::new()
+                    }
+                }
+            }
+            RequestTag::Catalog { session_id } => match result {
+                Ok(value) => {
+                    if session_id
+                        .as_deref()
+                        .is_some_and(|session_id| self.session_id.as_deref() != Some(session_id))
+                    {
+                        return Vec::new();
+                    }
+                    let catalog = SlashCatalog::from_value(&value);
+                    if !catalog.warning.trim().is_empty() {
+                        self.set_notice(format!(
+                            "Catalog: {}",
+                            truncate_chars(catalog.warning.trim(), 120)
+                        ));
+                    }
+                    self.slash_catalog = Some(catalog);
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            },
+            RequestTag::CompleteSlash {
+                input,
+                replace_from,
+                skills_only,
+            } => {
+                if self.input != input {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(value) => {
+                        let parsed = parse_completion_result(&value);
+                        let mut items = parsed.items;
+                        if skills_only {
+                            items.retain(|item| item.is_skill());
+                        }
+                        items.truncate(30);
+                        self.completions = items;
+                        self.completion_replace_from = if skills_only {
+                            replace_from
+                        } else {
+                            parsed
+                                .replace_from
+                                .map(|chars| byte_offset_for_char_index(&input, chars))
+                                .unwrap_or(replace_from)
+                        };
+                        self.palette_selected = 0;
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        self.completions.clear();
+                        Vec::new()
+                    }
+                }
+            }
+            RequestTag::CompletePath {
+                input,
+                replace_from,
+            } => {
+                if self.input != input {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(value) => {
+                        let parsed = parse_completion_result(&value);
+                        self.completions = parsed.items;
+                        self.completions.truncate(30);
+                        self.completion_replace_from = replace_from;
+                        self.palette_selected = 0;
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        self.completions.clear();
+                        Vec::new()
+                    }
+                }
+            }
+            RequestTag::ConfigGetTheme => match result {
+                Ok(value) => {
+                    self.theme_sync_available = true;
+                    let value_word = value
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| "auto".to_owned());
+                    let configured = value
+                        .get("configured")
+                        .and_then(Value::as_bool)
+                        .unwrap_or_else(|| {
+                            matches!(
+                                value_word.trim().to_ascii_lowercase().as_str(),
+                                "light" | "dark"
+                            )
+                        });
+                    if configured
+                        && !self.theme_env_pinned
+                        && let Some(name) = ThemeName::parse(&value_word)
+                    {
+                        self.theme = Theme::from_name(name);
+                        self.persisted_state.set_theme(name);
+                        return self.save_state_effects();
+                    }
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            },
+            RequestTag::ConfigSetTheme { theme } => match result {
+                Ok(_) => {
+                    self.set_notice(format!("Theme synced: {theme}"));
+                    Vec::new()
+                }
+                Err(error) => {
+                    self.append_system(format!("Theme config sync failed: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::AutoResumeConfig => match result {
+                Ok(value) if value.get("value").and_then(Value::as_bool).unwrap_or(false) => {
+                    vec![self.most_recent_effect(true)]
+                }
+                _ => vec![self.create_session_effect(false)],
+            },
+            RequestTag::MostRecent { startup } => {
+                let target = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| value.get("session_id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|session_id| !session_id.is_empty())
+                    .map(str::to_owned);
+                if let Some(target) = target {
+                    self.set_notice(format!(
+                        "Resuming most recent session {}…",
+                        short_id(&target)
+                    ));
+                    vec![self.resume_effect(target, false, true)]
+                } else if startup {
+                    vec![self.create_session_effect(false)]
+                } else {
+                    match result {
+                        Ok(_) => {
+                            self.append_system("No recent session to resume.");
+                            self.set_notice("No recent session");
+                        }
+                        Err(error) => {
+                            self.append_error(format!("session.most_recent failed: {error}"));
+                            self.set_notice("Recent session lookup failed");
+                        }
+                    }
+                    Vec::new()
+                }
+            }
+            RequestTag::ControlRead { session_id } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                if let Ok(value) = result {
+                    self.control = Some(parse_control_snapshot(&value));
+                }
+                Vec::new()
+            }
+            RequestTag::SubagentList { session_id } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                if let Ok(value) = result {
+                    self.subagents = parse_subagent_list(&value);
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -1905,6 +2542,9 @@ impl App {
         self.overlay = None;
         self.panel = None;
         self.recovery_attempts.clear();
+        self.control = None;
+        self.subagents.clear();
+        self.approval_history.clear();
         if announce {
             self.append_system(format!("Started session {}", short_id(&created.session_id)));
         }
@@ -1916,7 +2556,13 @@ impl App {
         } else {
             self.set_notice("Session ready");
         }
-        self.save_state_effects()
+        let mut effects = vec![
+            self.catalog_effect(Some(&created.session_id)),
+            Self::control_read_effect(&created.session_id),
+            Self::subagent_list_effect(&created.session_id),
+        ];
+        effects.extend(self.save_state_effects());
+        effects
     }
 
     fn apply_resume(&mut self, value: &Value, recover: bool, announce: bool) -> Vec<Effect> {
@@ -1956,6 +2602,9 @@ impl App {
                     "last_seen": self.last_seq,
                 }),
             });
+            effects.push(self.catalog_effect(Some(&sid)));
+            effects.push(Self::control_read_effect(&sid));
+            effects.push(Self::subagent_list_effect(&sid));
             return effects;
         }
         let sid = snapshot.session_id.clone();
@@ -1970,6 +2619,9 @@ impl App {
         self.last_seq = 0;
         self.recovery_attempts.clear();
         self.focused_entry = None;
+        self.control = None;
+        self.subagents.clear();
+        self.approval_history.clear();
         let restored = self.restore_queue_for(&sid);
         if announce {
             let title = self
@@ -1998,6 +2650,9 @@ impl App {
             method: "session.events.since".to_owned(),
             params: json!({ "session_id": sid, "last_seen": 0 }),
         });
+        effects.push(self.catalog_effect(Some(&sid)));
+        effects.push(Self::control_read_effect(&sid));
+        effects.push(Self::subagent_list_effect(&sid));
         effects.extend(self.save_state_effects());
         effects
     }
@@ -2144,25 +2799,223 @@ impl App {
         if self.overlay.is_some() {
             return self.handle_picker_key(key);
         }
-        self.handle_chat_key(key)
+        let effects = self.handle_chat_key(key);
+        if self.completion_dirty {
+            self.completion_dirty = false;
+            let mut effects = effects;
+            effects.extend(self.refresh_completion_effects());
+            effects
+        } else {
+            effects
+        }
+    }
+
+    fn refresh_completion_effects(&mut self) -> Vec<Effect> {
+        if self.input == self.completion_input_seen {
+            return Vec::new();
+        }
+        self.completion_input_seen = self.input.clone();
+        self.completions.clear();
+        self.completion_replace_from = 0;
+        self.palette_selected = 0;
+        let Some(request) = completion_request_for_input(&self.input) else {
+            return Vec::new();
+        };
+        let session_id = self.session_id.clone();
+        let cwd = if !self.session_info.cwd.trim().is_empty() {
+            Some(self.session_info.cwd.clone())
+        } else {
+            self.initial_cwd.clone()
+        };
+        let params = request.params(session_id.as_deref(), cwd.as_deref());
+        let method = request.method().to_owned();
+        let input = self.input.clone();
+        let tag = match request {
+            CompletionRequest::Slash {
+                replace_from,
+                skills_only,
+                ..
+            } => RequestTag::CompleteSlash {
+                input,
+                replace_from,
+                skills_only,
+            },
+            CompletionRequest::Path { replace_from, .. } => RequestTag::CompletePath {
+                input,
+                replace_from,
+            },
+        };
+        vec![Effect::Request {
+            tag,
+            method,
+            params,
+        }]
     }
 
     fn handle_prompt_key(&mut self, index: usize, key: KeyEvent) -> Vec<Effect> {
-        let reply = match &mut self.prompts[index].kind {
-            PromptKind::Approval(approval) => approval.handle_key(&key),
-            PromptKind::Clarify(clarify) => clarify.handle_key(&key),
-            PromptKind::Value(value_prompt) => value_prompt.handle_key(&key),
-        };
-        match reply {
-            Some(result) => {
+        if matches!(self.prompts[index].kind, PromptKind::Approval(_)) {
+            let action = match &mut self.prompts[index].kind {
+                PromptKind::Approval(approval) => approval.handle_key(&key),
+                _ => ApprovalAction::None,
+            };
+            match action {
+                ApprovalAction::None => Vec::new(),
+                ApprovalAction::Respond(result) => {
+                    let choice = result
+                        .get("choice")
+                        .and_then(Value::as_str)
+                        .unwrap_or("deny")
+                        .to_owned();
+                    let removed = self.prompts.remove(index);
+                    self.record_approval_decision(&removed, &choice);
+                    self.notice = None;
+                    vec![Effect::Respond {
+                        id: removed.id,
+                        result,
+                    }]
+                }
+                ApprovalAction::Tell(text) => {
+                    let session_id = self.prompts[index]
+                        .session_id
+                        .clone()
+                        .or_else(|| self.session_id.clone())
+                        .unwrap_or_default();
+                    if session_id.is_empty() {
+                        let removed = self.prompts.remove(index);
+                        self.record_approval_decision(&removed, "deny");
+                        return vec![Effect::Respond {
+                            id: removed.id,
+                            result: json!({"choice": "deny"}),
+                        }];
+                    }
+                    if let PromptKind::Approval(approval) = &mut self.prompts[index].kind {
+                        approval.tell_in_flight = true;
+                        approval.telling = false;
+                        approval.instruction.clear();
+                    }
+                    self.set_notice("Steering instruction; denial follows…");
+                    let prompt_id = self.prompts[index].id.clone();
+                    vec![Effect::Request {
+                        tag: RequestTag::ApprovalTell {
+                            session_id: session_id.clone(),
+                            prompt_id,
+                            text: text.clone(),
+                        },
+                        method: "session.steer".to_owned(),
+                        params: json!({ "session_id": session_id, "text": text }),
+                    }]
+                }
+            }
+        } else if matches!(self.prompts[index].kind, PromptKind::Clarify(_))
+            && self.clarify_lock_supported
+            && self.prompts[index].id.as_str().is_some()
+        {
+            let prompt_id = self.prompts[index].id.clone();
+            if let PromptKind::Clarify(clarify) = &self.prompts[index].kind
+                && clarify.lock_in_flight
+            {
+                return Vec::new();
+            }
+            let (result, pending_lock) = match &mut self.prompts[index].kind {
+                PromptKind::Clarify(clarify) => {
+                    let result = clarify.handle_key(&key);
+                    (result, clarify.last_lock.take())
+                }
+                _ => (None, None),
+            };
+            let is_cancel = result.as_ref().is_some_and(|value| {
+                value.get("outcome").and_then(Value::as_str) == Some("cancelled")
+            });
+            if is_cancel {
                 let removed = self.prompts.remove(index);
+                if let PromptKind::Clarify(clarify) = &removed.kind {
+                    let text = clarify.prompt.abandoned_text(&clarify.answers, "cancelled");
+                    self.append_system(text);
+                }
                 self.notice = None;
-                vec![Effect::Respond {
+                return vec![Effect::Respond {
+                    id: removed.id,
+                    result: result.unwrap_or_else(ClarifyUi::cancel_value),
+                }];
+            }
+            if let Some((question_id, answer)) = pending_lock {
+                if let PromptKind::Clarify(clarify) = &mut self.prompts[index].kind {
+                    clarify.lock_in_flight = true;
+                }
+                self.set_notice("Saving clarify answer…");
+                let params = json!({
+                    "request_id": prompt_id,
+                    "question_id": question_id,
+                    "answer": if answer.trim().is_empty() { Value::Null } else { json!(answer.clone()) },
+                });
+                return vec![Effect::Request {
+                    tag: RequestTag::ClarifyLock {
+                        prompt_id,
+                        question_id,
+                        answer,
+                    },
+                    method: "clarify.lock".to_owned(),
+                    params,
+                }];
+            }
+            if let Some(result) = result {
+                let removed = self.prompts.remove(index);
+                if let PromptKind::Clarify(clarify) = &removed.kind {
+                    if result.get("outcome").and_then(Value::as_str) == Some("cancelled") {
+                        let text = clarify.prompt.abandoned_text(&clarify.answers, "cancelled");
+                        self.append_system(text);
+                    } else {
+                        let text = clarify.prompt.settled_text(&clarify.answers);
+                        self.append_system(text);
+                    }
+                }
+                self.notice = None;
+                return vec![Effect::Respond {
                     id: removed.id,
                     result,
-                }]
+                }];
             }
-            None => Vec::new(),
+            Vec::new()
+        } else {
+            let reply = match &mut self.prompts[index].kind {
+                PromptKind::Clarify(clarify) => clarify.handle_key(&key),
+                PromptKind::Value(value_prompt) => value_prompt.handle_key(&key),
+                PromptKind::Approval(_) => None,
+            };
+            match reply {
+                Some(result) => {
+                    let removed = self.prompts.remove(index);
+                    if let PromptKind::Clarify(clarify) = &removed.kind {
+                        if result.get("outcome").and_then(Value::as_str) == Some("cancelled") {
+                            let text = clarify.prompt.abandoned_text(&clarify.answers, "cancelled");
+                            self.append_system(text);
+                        } else {
+                            let text = clarify.prompt.settled_text(&clarify.answers);
+                            self.append_system(text);
+                        }
+                    }
+                    self.notice = None;
+                    vec![Effect::Respond {
+                        id: removed.id,
+                        result,
+                    }]
+                }
+                None => Vec::new(),
+            }
+        }
+    }
+
+    fn record_approval_decision(&mut self, prompt: &PendingPrompt, choice: &str) {
+        let PromptKind::Approval(approval) = &prompt.kind else {
+            return;
+        };
+        self.approval_history.push_back(ApprovalDecision {
+            command: truncate_chars(&approval.prompt.display_detail(), 120),
+            description: approval.prompt.description.clone(),
+            choice: choice.to_owned(),
+        });
+        while self.approval_history.len() > APPROVAL_HISTORY_LIMIT {
+            self.approval_history.pop_front();
         }
     }
 
@@ -2704,6 +3557,116 @@ impl App {
         self.append_system(lines.join("\n"));
     }
 
+    fn apply_slash_payload(&mut self, value: &Value) -> Vec<Effect> {
+        let branch_session = value
+            .get("branched_session_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned);
+        let mut effects = match value.get("type").and_then(Value::as_str) {
+            Some("prefill") => {
+                if let Some(message) = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    self.set_input(message.to_owned());
+                }
+                let notice = value
+                    .get("notice")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        "↶ Undid one turn — edit and resubmit, or send a new message.".to_owned()
+                    });
+                self.append_system(notice.clone());
+                self.set_notice(notice);
+                Vec::new()
+            }
+            Some("send") => {
+                let notice = value
+                    .get("notice")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned);
+                if let Some(notice) = notice.clone() {
+                    self.append_system(notice.clone());
+                    self.set_notice(notice);
+                }
+                if let Some(message) = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    self.submit_prompt(message.to_owned())
+                } else {
+                    Vec::new()
+                }
+            }
+            Some("notice") => {
+                let notice = value
+                    .get("notice")
+                    .or_else(|| value.get("message"))
+                    .or_else(|| value.get("output"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("(no output)");
+                self.append_system(notice.to_owned());
+                self.set_notice(notice.to_owned());
+                Vec::new()
+            }
+            _ => {
+                let output = value
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("(no output)");
+                self.append_system(output.to_owned());
+                if let Some(warning) = value
+                    .get("warning")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    self.append_system(format!("Warning: {warning}"));
+                }
+                Vec::new()
+            }
+        };
+        if let Some(child) = branch_session {
+            self.set_notice("Switching to branch…");
+            effects.push(self.resume_effect(child, false, true));
+        }
+        effects
+    }
+
+    fn print_approval_history(&mut self) {
+        if self.approval_history.is_empty() {
+            self.append_system("No approval decisions in this session.");
+            return;
+        }
+        let mut lines = vec![format!(
+            "Approval decisions ({}):",
+            self.approval_history.len()
+        )];
+        for (index, decision) in self.approval_history.iter().enumerate() {
+            let label = crate::protocol::ApprovalPrompt::choice_label(&decision.choice);
+            let mut line = format!(
+                "  {}. {label} — {}",
+                index + 1,
+                truncate_chars(&decision.command, 100)
+            );
+            if !decision.description.trim().is_empty()
+                && decision.description.trim() != decision.command.trim()
+            {
+                line.push_str(" · ");
+                line.push_str(&truncate_chars(decision.description.trim(), 60));
+            }
+            lines.push(line);
+        }
+        self.append_system(lines.join("\n"));
+    }
+
     fn queue_index(token: &str, len: usize) -> Option<usize> {
         token
             .parse::<usize>()
@@ -2996,8 +3959,8 @@ impl App {
             }
             KeyCode::Tab => self.apply_palette_completion(),
             KeyCode::BackTab => {
-                if !self.palette_matches().is_empty() {
-                    let len = self.palette_matches().len();
+                let len = self.palette_rows().len();
+                if len > 0 {
                     self.palette_selected = if self.palette_selected == 0 {
                         len - 1
                     } else {
@@ -3007,7 +3970,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::Up => {
-                if !self.palette_matches().is_empty() {
+                if !self.palette_rows().is_empty() {
                     if self.palette_selected > 0 {
                         self.palette_selected -= 1;
                     }
@@ -3018,8 +3981,8 @@ impl App {
                 }
             }
             KeyCode::Down => {
-                if !self.palette_matches().is_empty() {
-                    let len = self.palette_matches().len();
+                let len = self.palette_rows().len();
+                if len > 0 {
                     if self.palette_selected + 1 < len {
                         self.palette_selected += 1;
                     }
@@ -3101,29 +4064,49 @@ impl App {
     }
 
     fn palette_enter_applies_completion(&self) -> bool {
-        let matches = self.palette_matches();
-        if matches.is_empty() {
+        if self.is_command_name_position() {
+            let matches = self.palette_matches();
+            if matches.is_empty() {
+                return false;
+            }
+            let trimmed = self.input.trim();
+            let token = trimmed.trim_start_matches('/').to_ascii_lowercase();
+            if token.is_empty() {
+                return true;
+            }
+            return !matches.iter().any(|entry| {
+                entry.name.eq_ignore_ascii_case(&token)
+                    || entry
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(&token))
+            });
+        }
+        let Some(item) = self.selected_completion_item() else {
             return false;
-        }
-        let trimmed = self.input.trim();
-        let token = trimmed.trim_start_matches('/').to_ascii_lowercase();
-        if token.is_empty() {
-            return true;
-        }
-        !matches.iter().any(|command| {
-            command.name == token || command.aliases.iter().any(|alias| *alias == token)
-        })
+        };
+        let next = apply_completion(&self.input, self.completion_replace_from, &item.text);
+        next != self.input && next.trim_end() != self.input.trim_end()
     }
 
     fn apply_palette_completion(&mut self) -> Vec<Effect> {
-        let Some(command) = self.palette_selected_command() else {
+        if self.is_command_name_position() {
+            let Some(entry) = self.palette_selected_entry() else {
+                return Vec::new();
+            };
+            let mut text = format!("/{}", entry.name);
+            if !entry.args_hint.is_empty() {
+                text.push(' ');
+            }
+            self.set_input(text);
+            self.notice = None;
+            return Vec::new();
+        }
+        let Some(item) = self.selected_completion_item() else {
             return Vec::new();
         };
-        let mut text = format!("/{}", command.name);
-        if !command.args_hint.is_empty() {
-            text.push(' ');
-        }
-        self.set_input(text);
+        let next = apply_completion(&self.input, self.completion_replace_from, &item.text);
+        self.set_input(next);
         self.notice = None;
         Vec::new()
     }
@@ -3186,6 +4169,18 @@ impl App {
                     self.notice = Some(format!("Resuming {}…", short_id(&args)));
                     vec![self.resume_effect(args, false, true)]
                 }
+            }
+            "recent" | "continue" => {
+                if !args.is_empty() {
+                    self.append_system("Usage: /recent");
+                    return Vec::new();
+                }
+                self.set_notice("Looking up most recent session…");
+                vec![self.most_recent_effect(false)]
+            }
+            "approvals" if args.eq_ignore_ascii_case("history") => {
+                self.print_approval_history();
+                Vec::new()
             }
             "status" => {
                 let Some(session_id) = self.session_id.clone() else {
@@ -3261,9 +4256,20 @@ impl App {
                         self.persisted_state.set_theme(name);
                         let label = self.theme.name.label();
                         let resolved = self.theme.resolved.label();
+                        let mode = name.label().to_owned();
                         self.set_notice(format!("Theme: {label}"));
                         self.append_system(format!("Theme set to {label} ({resolved})."));
-                        self.save_state_effects()
+                        let mut effects = self.save_state_effects();
+                        if self.theme_sync_available {
+                            effects.push(Effect::Request {
+                                tag: RequestTag::ConfigSetTheme {
+                                    theme: mode.clone(),
+                                },
+                                method: "config.set".to_owned(),
+                                params: json!({ "key": "theme", "value": mode }),
+                            });
+                        }
+                        effects
                     }
                     None => {
                         self.append_system("Usage: /theme [dark|light|auto]");
@@ -3368,6 +4374,7 @@ impl App {
         let byte = byte_index(&self.input, self.cursor);
         self.input.insert(byte, ch);
         self.cursor += 1;
+        self.completion_dirty = true;
         self.on_input_changed();
     }
 
@@ -3375,6 +4382,7 @@ impl App {
         let byte = byte_index(&self.input, self.cursor);
         self.input.insert(byte, '\n');
         self.cursor += 1;
+        self.completion_dirty = true;
         self.on_input_changed();
     }
 
@@ -3386,6 +4394,7 @@ impl App {
         let end = byte_index(&self.input, self.cursor);
         self.input.replace_range(start..end, "");
         self.cursor -= 1;
+        self.completion_dirty = true;
         self.on_input_changed();
     }
 
@@ -3397,6 +4406,7 @@ impl App {
         let start = byte_index(&self.input, self.cursor);
         let end = byte_index(&self.input, self.cursor + 1);
         self.input.replace_range(start..end, "");
+        self.completion_dirty = true;
         self.on_input_changed();
     }
 
@@ -3409,6 +4419,7 @@ impl App {
         let end = byte_index(&self.input, self.cursor);
         self.input.replace_range(start..end, "");
         self.cursor = target;
+        self.completion_dirty = true;
         self.on_input_changed();
     }
 
@@ -3451,12 +4462,53 @@ impl App {
     }
 }
 
+enum ApprovalAction {
+    None,
+    Respond(Value),
+    Tell(String),
+}
+
 impl ApprovalUi {
-    fn handle_key(&mut self, key: &KeyEvent) -> Option<Value> {
+    fn start_telling(&mut self, selected: usize) {
+        self.selected = selected;
+        self.telling = true;
+        self.instruction.clear();
+    }
+
+    fn handle_key(&mut self, key: &KeyEvent) -> ApprovalAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
-            return Some(self.deny_value());
+        if self.telling {
+            if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
+                self.telling = false;
+                self.instruction.clear();
+                return ApprovalAction::None;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    let text = self.instruction.trim().to_owned();
+                    self.telling = false;
+                    self.instruction.clear();
+                    return if text.is_empty() {
+                        ApprovalAction::None
+                    } else {
+                        ApprovalAction::Tell(text)
+                    };
+                }
+                KeyCode::Backspace => {
+                    self.instruction.pop();
+                    return ApprovalAction::None;
+                }
+                KeyCode::Char(ch) if !ctrl => {
+                    self.instruction.push(ch);
+                    return ApprovalAction::None;
+                }
+                _ => return ApprovalAction::None,
+            }
         }
+        if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
+            return ApprovalAction::Respond(self.deny_value());
+        }
+        let rows = self.rows();
         match key.code {
             KeyCode::Up => {
                 if self.selected > 0 {
@@ -3464,40 +4516,65 @@ impl ApprovalUi {
                 }
             }
             KeyCode::Down => {
-                let last = self.prompt.choices.len().saturating_sub(1);
+                let last = rows.len().saturating_sub(1);
                 if self.selected < last {
                     self.selected += 1;
                 }
             }
-            KeyCode::Char(digit @ '1'..='9') => {
+            KeyCode::Char('v' | 'V') if !ctrl => {
+                self.page = self.page.saturating_add(1);
+            }
+            KeyCode::Char(digit @ '1'..='9') if !ctrl => {
                 let index = digit as usize - '1' as usize;
-                if let Some(choice) = self.prompt.choices.get(index) {
-                    return Some(json!({ "choice": choice }));
+                if let Some(choice) = rows.get(index) {
+                    if choice == "tell" {
+                        self.start_telling(index);
+                    } else {
+                        return ApprovalAction::Respond(json!({ "choice": choice }));
+                    }
                 }
             }
-            KeyCode::Char(ch) if !ctrl => {
-                let wanted = match ch.to_ascii_lowercase() {
-                    'o' => Some("once"),
-                    's' => Some("session"),
-                    'a' => Some("always"),
-                    'd' => Some("deny"),
-                    _ => None,
-                };
-                if let Some(wanted) = wanted
-                    && self.prompt.choices.iter().any(|choice| choice == wanted)
-                {
-                    return Some(json!({ "choice": wanted }));
+            KeyCode::Char(ch) if !ctrl => match ch.to_ascii_lowercase() {
+                'o' => {
+                    if let Some(index) = rows.iter().position(|choice| choice == "once") {
+                        return ApprovalAction::Respond(json!({ "choice": rows[index].clone() }));
+                    }
                 }
-            }
+                's' => {
+                    if let Some(index) = rows.iter().position(|choice| choice == "session") {
+                        return ApprovalAction::Respond(json!({ "choice": rows[index].clone() }));
+                    }
+                }
+                'a' => {
+                    if let Some(index) = rows.iter().position(|choice| choice == "always") {
+                        return ApprovalAction::Respond(json!({ "choice": rows[index].clone() }));
+                    }
+                }
+                'd' => {
+                    if let Some(index) = rows.iter().position(|choice| choice == "deny") {
+                        return ApprovalAction::Respond(json!({ "choice": rows[index].clone() }));
+                    }
+                }
+                't' => {
+                    if let Some(index) = rows.iter().position(|choice| choice == "tell") {
+                        self.start_telling(index);
+                    }
+                }
+                _ => {}
+            },
             KeyCode::Enter => {
-                if let Some(choice) = self.prompt.choices.get(self.selected) {
-                    return Some(json!({ "choice": choice }));
+                if let Some(choice) = rows.get(self.selected) {
+                    if choice == "tell" {
+                        self.start_telling(self.selected);
+                        return ApprovalAction::None;
+                    }
+                    return ApprovalAction::Respond(json!({ "choice": choice }));
                 }
-                return Some(self.deny_value());
+                return ApprovalAction::Respond(self.deny_value());
             }
             _ => {}
         }
-        None
+        ApprovalAction::None
     }
 
     fn deny_value(&self) -> Value {
@@ -3536,14 +4613,16 @@ impl ClarifyUi {
             custom,
             picked: Vec::new(),
             answers,
+            last_lock: None,
+            lock_in_flight: false,
         }
     }
 
-    fn cancel_value() -> Value {
+    pub(crate) fn cancel_value() -> Value {
         json!({ "answers": Value::Null, "outcome": "cancelled" })
     }
 
-    fn submitted_value(&self) -> Value {
+    pub(crate) fn submitted_value(&self) -> Value {
         let mut answers = Map::new();
         for question in &self.prompt.questions {
             let value = self.answers.get(&question.qid).cloned().unwrap_or_default();
@@ -3693,7 +4772,8 @@ impl ClarifyUi {
             return Some(self.submitted_value());
         };
         let qid = question.qid.clone();
-        self.answers.insert(qid, value);
+        self.answers.insert(qid.clone(), value.clone());
+        self.last_lock = Some((qid, value));
         let next = (0..self.prompt.questions.len())
             .map(|offset| (self.active + 1 + offset) % self.prompt.questions.len())
             .find(|index| {
@@ -3881,30 +4961,40 @@ fn markdown_transcript(
     out
 }
 
-fn slash_match_rank(command: &SlashCommandDef, prefix: &str) -> Option<(u8, usize)> {
-    if command.name == prefix {
+fn should_fallback_to_dispatch(error: &RpcError) -> bool {
+    if error.code != 4018 {
+        return false;
+    }
+    let message = error.message.as_str();
+    message.starts_with("skill command: use command.dispatch for /")
+        || message.starts_with("use command.dispatch for /snapshot restore")
+}
+
+fn slash_match_rank(command: &PaletteEntry, prefix: &str) -> Option<(u8, usize)> {
+    let name = command.name.to_ascii_lowercase();
+    let aliases: Vec<String> = command
+        .aliases
+        .iter()
+        .map(|alias| alias.to_ascii_lowercase())
+        .collect();
+    if name == prefix {
         return Some((0, 0));
     }
-    if command.aliases.contains(&prefix) {
+    if aliases.iter().any(|alias| alias == prefix) {
         return Some((1, 0));
     }
-    if command.name.starts_with(prefix) {
+    if name.starts_with(prefix) {
         return Some((2, 0));
     }
-    if let Some(alias) = command
-        .aliases
-        .iter()
-        .find(|alias| alias.starts_with(prefix))
-    {
+    if let Some(alias) = aliases.iter().find(|alias| alias.starts_with(prefix)) {
         return Some((3, alias.len().saturating_sub(prefix.len())));
     }
-    if let Some(position) = command.name.find(prefix) {
+    if let Some(position) = name.find(prefix) {
         return Some((4, position));
     }
-    if let Some((position, _)) = command
-        .aliases
+    if let Some((position, _)) = aliases
         .iter()
-        .find_map(|alias| alias.find(prefix).map(|position| (position, *alias)))
+        .find_map(|alias| alias.find(prefix).map(|position| (position, alias)))
     {
         return Some((5, position));
     }
@@ -3912,11 +5002,10 @@ fn slash_match_rank(command: &SlashCommandDef, prefix: &str) -> Option<(u8, usiz
     if let Some(position) = description.find(prefix) {
         return Some((6, position));
     }
-    if let Some(score) = subsequence_score(command.name, prefix) {
+    if let Some(score) = subsequence_score(&name, prefix) {
         return Some((7, score));
     }
-    command
-        .aliases
+    aliases
         .iter()
         .find_map(|alias| subsequence_score(alias, prefix).map(|score| (7, score + 100)))
 }

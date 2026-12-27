@@ -19,7 +19,7 @@
 //! `config.show`, `profiles.list`, `model.options`, `tools.list`,
 //! `toolsets.list`, `skills.manage` (list/inspect), `skills.reload`,
 //! `commands.catalog`, `command.resolve`, `command.dispatch`,
-//! `complete.slash`, `slash.exec`, `session.events.since`,
+//! `complete.slash`, `complete.path`, `slash.exec`, `session.events.since`,
 //! `session.events.stats`, `prompt.submit` (streaming
 //! `message.start`/`message.delta`/`tool.*`/`message.complete` events) and
 //! server→client request routing (`approval`, `clarify`, `sudo`, `secret`,
@@ -34,6 +34,7 @@
 
 pub mod backend;
 pub mod commands;
+pub mod completion;
 pub mod groups;
 pub mod groups_discussion;
 mod mcp;
