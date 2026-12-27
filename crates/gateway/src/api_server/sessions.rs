@@ -1563,6 +1563,7 @@ async fn chat_inner(
     let root = state.profile_root.clone();
     let processes = Arc::clone(&state.processes);
     let reviews = Arc::clone(&state.reviews);
+    let memory = state.memory_turn_context();
     let turn_route = context.turn_route.clone();
     let runtime = context.runtime.clone();
     let session_key_response = context.session_key.clone();
@@ -1575,6 +1576,7 @@ async fn chat_inner(
             &root,
             &processes,
             &reviews,
+            memory,
             &turn,
             RequestedSession::Explicit(session_id_value),
             turn_route.as_ref(),
@@ -1834,6 +1836,7 @@ async fn chat_stream_inner(
             &state_for_task.profile_root,
             &state_for_task.processes,
             &state_for_task.reviews,
+            state_for_task.memory_turn_context(),
             RequestedSession::Explicit(session_id_parsed),
             Some(setup),
             &turn,

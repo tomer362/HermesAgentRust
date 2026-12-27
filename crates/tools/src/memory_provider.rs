@@ -24,6 +24,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use hermes_config::memory_provider::{
     MemoryProviderConfig, ProviderConfigSchema, ProviderField, ProviderStatusRow,
 };
+use hermes_config::profile_memory_config;
+use hermes_config::secret_scope::{ProfileSecretScope, with_secret_scope};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -212,11 +214,23 @@ pub trait MemoryProvider: Send {
     }
 
     fn write_config_fields(&mut self, _values: &Value, _hermes_home: &Path) -> Result<(), String> {
-        Err(format!(
-            "memory provider {} declares storage=provider but cannot write it",
-            self.name()
-        ))
+        Err(config_write_unimplemented_message(self.name()))
     }
+
+    /// Profile lifecycle hook: the profile selected this provider and was just created (a clone
+    /// carries `memory.provider`). Secrets are bound to the profile's own `.env`/secret sources
+    /// via [`hermes_config::secret_scope`] for the duration of the call.
+    fn on_profile_created(&mut self, _profile_name: &str, _hermes_home: &Path) {}
+
+    /// Profile lifecycle hook: the profile selecting this provider was renamed; `hermes_home`
+    /// is the new directory.
+    fn on_profile_renamed(&mut self, _old_name: &str, _new_name: &str, _hermes_home: &Path) {}
+}
+
+/// Error text returned by the base `write_config_fields` implementation (upstream
+/// `NotImplementedError`), mapped to HTTP 501 by the dashboard.
+pub fn config_write_unimplemented_message(name: &str) -> String {
+    format!("memory provider {name} declares storage=provider but cannot write it")
 }
 
 /// Provider-agnostic query rewrite seam; a host can inject an auxiliary LLM rewrite or a
@@ -1086,8 +1100,69 @@ impl MemoryProviderRegistry {
         self.factories.keys().map(String::as_str).collect()
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.factories.contains_key(name)
+    }
+
     pub fn create(&self, name: &str) -> Option<Result<Box<dyn MemoryProvider>, String>> {
         self.factories.get(name).map(|factory| factory())
+    }
+
+    fn lifecycle_provider(
+        &self,
+        profile_dir: &Path,
+    ) -> Option<(String, Box<dyn MemoryProvider>, ProfileSecretScope)> {
+        if !profile_memory_config::names_external_provider(profile_dir) {
+            return None;
+        }
+        // Hydrate the target profile's secret sources and bind its scope before resolving the
+        // effective config (which may expand `${VAR}` through that scope) and loading the provider.
+        let scope = ProfileSecretScope::hydrate(profile_dir);
+        let name = profile_memory_config::effective_active_provider(profile_dir, &scope)?;
+        let factory = self.factories.get(&name)?;
+        let provider = match factory() {
+            Ok(provider) => provider,
+            Err(error) => {
+                eprintln!(
+                    "warning: memory provider '{name}' lifecycle hook failed to load for {}: {error}",
+                    profile_dir.display()
+                );
+                return None;
+            }
+        };
+        Some((name, provider, scope))
+    }
+
+    /// Run `on_profile_created` for the provider selected by `profile_dir`, with the profile's
+    /// own secret scope bound. Best-effort: no provider selected/registered or a failing/panicking
+    /// hook returns `None`/is swallowed and never fails profile creation.
+    pub fn notify_profile_created(&self, profile_dir: &Path, profile_name: &str) -> Option<String> {
+        let (name, mut provider, scope) = self.lifecycle_provider(profile_dir)?;
+        let profile_dir = profile_dir.to_path_buf();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_secret_scope(scope, || {
+                provider.on_profile_created(profile_name, &profile_dir);
+            });
+        }));
+        Some(name)
+    }
+
+    /// Run `on_profile_renamed` for the provider selected by the renamed profile's new directory,
+    /// with the profile's own secret scope bound. Best-effort like `notify_profile_created`.
+    pub fn notify_profile_renamed(
+        &self,
+        profile_dir: &Path,
+        old_name: &str,
+        new_name: &str,
+    ) -> Option<String> {
+        let (name, mut provider, scope) = self.lifecycle_provider(profile_dir)?;
+        let profile_dir = profile_dir.to_path_buf();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_secret_scope(scope, || {
+                provider.on_profile_renamed(old_name, new_name, &profile_dir);
+            });
+        }));
+        Some(name)
     }
 
     /// Resolve `memory.provider` from `profile`, check availability, register and initialize
@@ -1144,6 +1219,31 @@ impl MemoryProviderRegistry {
         platform: &str,
     ) -> Result<Option<Arc<Mutex<MemoryManager>>>, String> {
         self.manager_for_profile(profile, session_id, platform)
+    }
+}
+
+/// Adapter wiring a [`MemoryProviderRegistry`] into profile create/rename hooks
+/// ([`hermes_config::profile_memory_config::ProfileLifecycleHook`]).
+#[derive(Clone, Default)]
+pub struct RegistryProfileLifecycleHook {
+    registry: MemoryProviderRegistry,
+}
+
+impl RegistryProfileLifecycleHook {
+    pub fn new(registry: MemoryProviderRegistry) -> Self {
+        Self { registry }
+    }
+}
+
+impl profile_memory_config::ProfileLifecycleHook for RegistryProfileLifecycleHook {
+    fn on_profile_created(&self, profile_name: &str, profile_dir: &Path) {
+        self.registry
+            .notify_profile_created(profile_dir, profile_name);
+    }
+
+    fn on_profile_renamed(&self, old_name: &str, new_name: &str, profile_dir: &Path) {
+        self.registry
+            .notify_profile_renamed(profile_dir, old_name, new_name);
     }
 }
 

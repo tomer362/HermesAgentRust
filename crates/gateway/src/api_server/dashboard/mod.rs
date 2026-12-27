@@ -27,6 +27,7 @@ use hermes_sqlite::{
     SessionFilters, SessionTargetLookup, get_session_api, list_sessions, lookup_session_target,
     session_messages_api, session_stats,
 };
+use hermes_tools::memory_provider::MemoryProviderRegistry;
 use hermes_tools::registry::{self, TOOLSETS};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -48,6 +49,7 @@ mod git;
 mod insights;
 mod logs;
 mod memory;
+mod memory_runtime;
 mod models_admin;
 mod oidc;
 mod ops;
@@ -211,6 +213,13 @@ pub(super) struct DashboardState {
     actions: actions::ActionStore,
     oauth_sessions: Mutex<HashMap<String, OAuthSession>>,
     oauth_driver: Mutex<Arc<dyn providers_admin::ProviderOAuthFlow>>,
+    /// Native/injected memory providers; storage=provider writers and legacy get_config_schema
+    /// panels resolve providers through this registry.
+    memory_registry: Mutex<MemoryProviderRegistry>,
+    /// Injectable runner for provider setup external dependency commands.
+    memory_setup_runner: Mutex<Arc<dyn memory_runtime::MemorySetupRunner>>,
+    /// Injectable provider OAuth status/start seam.
+    memory_oauth_driver: Mutex<Arc<dyn memory_runtime::MemoryProviderOAuthFlow>>,
     model_listing_probe: Mutex<Arc<dyn hermes_providers::live_catalog::ModelListingProbe>>,
     model_listing_probe_injected: AtomicBool,
     gateway_restart: Mutex<Arc<dyn webhooks::GatewayRestartLauncher>>,
@@ -276,6 +285,9 @@ impl DashboardState {
             actions: actions::ActionStore::default(),
             oauth_sessions: Mutex::default(),
             oauth_driver: Mutex::new(Arc::new(providers_admin::DefaultOAuthFlow)),
+            memory_registry: Mutex::default(),
+            memory_setup_runner: Mutex::new(Arc::new(memory_runtime::DefaultMemorySetupRunner)),
+            memory_oauth_driver: Mutex::new(Arc::new(memory_runtime::DefaultMemoryOAuthFlow)),
             model_listing_probe: Mutex::new(Arc::new(
                 hermes_providers::live_catalog::HttpModelListingProbe,
             )),
@@ -358,6 +370,61 @@ impl DashboardState {
     ) {
         *self
             .oauth_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = driver;
+    }
+
+    pub(in crate::api_server) fn memory_registry(&self) -> MemoryProviderRegistry {
+        self.memory_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server) fn set_memory_registry(&self, registry: MemoryProviderRegistry) {
+        *self
+            .memory_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = registry;
+    }
+
+    pub(in crate::api_server) fn memory_setup_runner(
+        &self,
+    ) -> Arc<dyn memory_runtime::MemorySetupRunner> {
+        self.memory_setup_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server) fn set_memory_setup_runner(
+        &self,
+        runner: Arc<dyn memory_runtime::MemorySetupRunner>,
+    ) {
+        *self
+            .memory_setup_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runner;
+    }
+
+    pub(in crate::api_server) fn memory_oauth_driver(
+        &self,
+    ) -> Arc<dyn memory_runtime::MemoryProviderOAuthFlow> {
+        self.memory_oauth_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server) fn set_memory_oauth_driver(
+        &self,
+        driver: Arc<dyn memory_runtime::MemoryProviderOAuthFlow>,
+    ) {
+        *self
+            .memory_oauth_driver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = driver;
     }
@@ -1848,6 +1915,14 @@ pub(super) fn router(state: GatewayState) -> Router {
             "/api/memory/providers/{name}/config",
             get(memory::get_provider_config).put(memory::put_provider_config),
         )
+        .route(
+            "/api/memory/providers/{name}/oauth/status",
+            get(memory::provider_oauth_status),
+        )
+        .route(
+            "/api/memory/providers/{name}/oauth/start",
+            post(memory::provider_oauth_start),
+        )
         .route("/api/chat/workspaces", get(workspaces::get_chat_workspaces))
         .route("/api/auth/providers", get(auth_providers))
         .route("/api/auth/me", get(auth_me))
@@ -2371,7 +2446,12 @@ async fn config_defaults() -> Json<Value> {
     Json(document::defaults().clone())
 }
 
-async fn config_schema() -> Json<Value> {
+async fn config_schema(State(state): State<GatewayState>) -> Json<Value> {
+    let root = state.profile_root.clone();
+    let memory_options =
+        tokio::task::spawn_blocking(move || memory::memory_provider_schema_options(&root))
+            .await
+            .unwrap_or_else(|_| vec![String::new()]);
     let mut fields = Map::new();
     for key in hermes_config::schema::KEYS {
         let default = document::get_path(document::defaults(), key)
@@ -2379,14 +2459,17 @@ async fn config_schema() -> Json<Value> {
             .flatten()
             .cloned()
             .unwrap_or(Value::Null);
-        fields.insert(
-            (*key).to_owned(),
-            json!({
-                "key": key,
-                "default": default,
-                "type": default_type_name(&default),
-            }),
-        );
+        let mut field = json!({
+            "key": key,
+            "default": default,
+            "type": default_type_name(&default),
+        });
+        if *key == "memory.provider" {
+            field["type"] = json!("select");
+            field["description"] = json!("Memory provider plugin");
+            field["options"] = json!(memory_options);
+        }
+        fields.insert((*key).to_owned(), field);
     }
     Json(json!({
         "fields": fields,
@@ -2925,6 +3008,9 @@ mod admin_tests;
 
 #[cfg(test)]
 mod chat_runtime_tests;
+
+#[cfg(test)]
+mod memory_tests;
 
 #[cfg(test)]
 mod models_admin_tests;
