@@ -887,6 +887,7 @@ impl RpcServer {
         } else {
             "idle"
         };
+        let todo_state = hermes_tools::todo::snapshot_from_history(&state.messages);
         json!({
             "session_id": session.id,
             "resumed": resumed,
@@ -903,18 +904,21 @@ impl RpcServer {
             "status": status,
             "pending_approval": pending_approval,
             "open_requests": open_requests,
+            "todo_state": todo_state,
         })
     }
 
     fn session_create_result(&self, session: &LiveSession) -> Value {
         let state = lock(&session.state).clone();
         let projected = project_messages(&state.messages);
+        let todo_state = hermes_tools::todo::snapshot_from_history(&state.messages);
         json!({
             "session_id": session.id,
             "stored_session_id": session.id,
             "message_count": projected.len(),
             "messages": projected,
             "info": self.session_info(&session.id, &state),
+            "todo_state": todo_state,
         })
     }
 
@@ -1622,7 +1626,7 @@ impl RpcServer {
             "api_calls": calls,
             "last_prompt_tokens": 0,
             "context_tokens": breakdown.context_used,
-            "context_length": context_length,
+            "context_length": policy.context_length,
             "config_context_length": context_length,
             "context_source": breakdown.context_source.as_str(),
             "context_used": breakdown.context_used,
@@ -6239,6 +6243,27 @@ impl RpcServer {
         }
     }
 
+    /// Attach the bounded context gauge fields to `message.complete` so clients
+    /// update their footer without a separate poll after every turn.
+    async fn attach_context_fields(&self, session_id: &str, payload: &mut Value) {
+        let params = Map::from_iter([("session_id".to_owned(), json!(session_id))]);
+        let Ok(stats) = self.session_stats(&params).await else {
+            return;
+        };
+        for key in [
+            "context_used",
+            "context_length",
+            "context_percent",
+            "context_estimated",
+            "total_tokens",
+            "api_calls",
+        ] {
+            if let Some(value) = stats.get(key).filter(|value| !value.is_null()) {
+                payload[key] = value.clone();
+            }
+        }
+    }
+
     async fn run_streaming_turn(
         self,
         session: Arc<LiveSession>,
@@ -6645,6 +6670,7 @@ impl RpcServer {
                     usage = outcome_usage;
                 }
                 let model_label = if model.is_empty() { route.model } else { model };
+                let todo_update;
                 {
                     let mut state = lock(&session.state);
                     state.running = false;
@@ -6665,6 +6691,10 @@ impl RpcServer {
                             });
                         }
                     }
+                    todo_update = hermes_tools::todo::snapshot_from_history(&state.messages);
+                }
+                if let Some(todo) = todo_update {
+                    self.emit(&sid, "todo.updated", Some(todo));
                 }
                 let mut payload = json!({
                     "text": response.clone(),
@@ -6674,6 +6704,7 @@ impl RpcServer {
                 if streamed {
                     payload["response_previewed"] = json!(true);
                 }
+                self.attach_context_fields(&sid, &mut payload).await;
                 self.emit(&sid, "message.complete", Some(payload));
                 TurnEnd::Completed(response)
             }
@@ -6689,6 +6720,7 @@ impl RpcServer {
                 } else {
                     message.clone()
                 };
+                let todo_update;
                 {
                     let mut state = lock(&session.state);
                     state.running = false;
@@ -6703,6 +6735,10 @@ impl RpcServer {
                             content: prompt_text,
                         });
                     }
+                    todo_update = hermes_tools::todo::snapshot_from_history(&state.messages);
+                }
+                if let Some(todo) = todo_update {
+                    self.emit(&sid, "todo.updated", Some(todo));
                 }
                 let mut payload = json!({
                     "text": payload_text,
@@ -6713,6 +6749,7 @@ impl RpcServer {
                     payload["error"] = json!(message);
                     payload["recoverable"] = json!(true);
                 }
+                self.attach_context_fields(&sid, &mut payload).await;
                 self.emit(&sid, "message.complete", Some(payload));
                 if cancelled {
                     TurnEnd::Cancelled
