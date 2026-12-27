@@ -20,6 +20,12 @@ enum ContentMode {
     Count,
 }
 
+#[derive(Clone, Copy, Default)]
+struct DocumentStats {
+    searched: usize,
+    skipped: usize,
+}
+
 pub(super) struct ContentQuery {
     pattern: String,
     regex: Regex,
@@ -113,7 +119,8 @@ impl ContentQuery {
         let mut files = Vec::new();
         let mut counts = BTreeMap::new();
         let mut rows = Vec::new();
-        let skipped_files = self.walk_text(workspace, root, cancel, |path, text| {
+        let mut stats = DocumentStats::default();
+        let skipped_files = self.walk_text(workspace, root, cancel, &mut stats, |path, text| {
             if matches!(self.mode, ContentMode::Lines) {
                 if self.multiline {
                     let blocked = private_key_lines(text);
@@ -220,7 +227,7 @@ impl ContentQuery {
             ordered.sort_by(|(left_path, left), (right_path, right)| {
                 right.cmp(left).then_with(|| left_path.cmp(right_path))
             });
-            if !ordered.is_empty() || offset == 0 && !skipped_files {
+            if programmatic || !ordered.is_empty() || offset == 0 && !skipped_files {
                 let ordered: serde_json::Map<String, Value> = ordered
                     .into_iter()
                     .map(|(path, count)| (path.to_string_lossy().into_owned(), json!(count)))
@@ -228,18 +235,33 @@ impl ContentQuery {
                 result["counts"] = Value::Object(ordered);
             }
         }
+        let mut warnings = Vec::new();
         if self.multiline {
-            result["warning"] = json!(
+            warnings.push(
                 "Pattern contains \\n — multiline mode (-U) was enabled automatically so the regex can match across line boundaries."
+                    .to_owned(),
             );
         }
         if skipped_files {
-            result["warning"] =
-                json!("Some files were too large or unavailable in this workspace.");
+            warnings.push("Some files were too large or unavailable in this workspace.".to_owned());
+        }
+        if stats.searched > 0 {
+            result["documents_searched"] = json!(stats.searched);
+        }
+        if stats.skipped > 0 {
+            result["documents_skipped"] = json!(stats.skipped);
+            warnings.push(format!(
+                "{} recognized document(s) could not be extracted offline and were skipped (encrypted, malformed, or converter-only); no network conversion was attempted.",
+                stats.skipped
+            ));
+        }
+        if !warnings.is_empty() {
+            result["warning"] = json!(warnings.join(" "));
         }
         if total == 0
             && !skipped_files
             && offset == 0
+            && result.get("warning").is_none()
             && let Some(hint) = self.zero_match_hint(workspace, root, cancel)
         {
             result["warning"] = json!(hint);
@@ -339,14 +361,22 @@ impl ContentQuery {
     ) -> (usize, Vec<PathBuf>) {
         let mut total = 0usize;
         let mut files = Vec::new();
-        let _ = self.walk_text_including_hidden(workspace, root, hidden, cancel, |path, text| {
-            let count = regex.find_iter(text).count();
-            if count > 0 {
-                total += count;
-                files.push(path.to_owned());
-            }
-            Ok(true)
-        });
+        let mut stats = DocumentStats::default();
+        let _ = self.walk_text_including_hidden(
+            workspace,
+            root,
+            hidden,
+            cancel,
+            &mut stats,
+            |path, text| {
+                let count = regex.find_iter(text).count();
+                if count > 0 {
+                    total += count;
+                    files.push(path.to_owned());
+                }
+                Ok(true)
+            },
+        );
         (total, files)
     }
 
@@ -373,13 +403,21 @@ impl ContentQuery {
             visible.len()
         );
         let mut everywhere: BTreeMap<PathBuf, usize> = BTreeMap::new();
-        let _ = self.walk_text_including_hidden(workspace, root, true, cancel, |path, text| {
-            let count = self.regex.find_iter(text).count();
-            if count > 0 {
-                everywhere.insert(path.to_owned(), count);
-            }
-            Ok(true)
-        });
+        let mut stats = DocumentStats::default();
+        let _ = self.walk_text_including_hidden(
+            workspace,
+            root,
+            true,
+            cancel,
+            &mut stats,
+            |path, text| {
+                let count = self.regex.find_iter(text).count();
+                if count > 0 {
+                    everywhere.insert(path.to_owned(), count);
+                }
+                Ok(true)
+            },
+        );
         let skipped: Vec<PathBuf> = everywhere
             .keys()
             .filter(|path| !visible.contains(*path))
@@ -409,6 +447,7 @@ impl ContentQuery {
         root: &Path,
         include_hidden: bool,
         cancel: &CancellationToken,
+        stats: &mut DocumentStats,
         mut visit: impl FnMut(&Path, &str) -> io::Result<bool>,
     ) -> io::Result<()> {
         use cap_fs_ext::DirExt;
@@ -421,7 +460,7 @@ impl ContentQuery {
             match workspace.search_root(root)? {
                 crate::workspace::SearchRoot::File { parent, name } => {
                     if self.accepts_hidden(&name.to_string_lossy(), &display) {
-                        self.visit_file(&parent, &name, &display, cancel, &mut visit)?;
+                        self.visit_file(&parent, &name, &display, cancel, stats, &mut visit)?;
                     }
                 }
                 crate::workspace::SearchRoot::Directory(directory) => {
@@ -455,7 +494,14 @@ impl ContentQuery {
                             } else if entry_type.is_file()
                                 && self.accepts_hidden(&name_text, &child_path)
                             {
-                                self.visit_file(&handle, &name, &child_path, cancel, &mut visit)?;
+                                self.visit_file(
+                                    &handle,
+                                    &name,
+                                    &child_path,
+                                    cancel,
+                                    stats,
+                                    &mut visit,
+                                )?;
                             }
                         }
                     }
@@ -470,9 +516,13 @@ impl ContentQuery {
                 return Ok(true);
             }
             let mut local_skipped = false;
-            if let Some(text) =
-                read_searchable_text(entry.parent, entry.name, entry.path, &mut local_skipped)?
-            {
+            if let Some(text) = read_searchable_text(
+                entry.parent,
+                entry.name,
+                entry.path,
+                &mut local_skipped,
+                stats,
+            )? {
                 visit(entry.path, &text)?;
             }
             skipped |= local_skipped;
@@ -488,11 +538,12 @@ impl ContentQuery {
         name: &std::ffi::OsStr,
         path: &Path,
         cancel: &CancellationToken,
+        stats: &mut DocumentStats,
         visit: &mut impl FnMut(&Path, &str) -> io::Result<bool>,
     ) -> io::Result<()> {
         check_cancelled(cancel)?;
         let mut skipped = false;
-        if let Some(text) = read_searchable_text(parent, name, path, &mut skipped)? {
+        if let Some(text) = read_searchable_text(parent, name, path, &mut skipped, stats)? {
             visit(path, &text)?;
         }
         Ok(())
@@ -550,6 +601,7 @@ impl ContentQuery {
         workspace: &Workspace,
         root: &Path,
         cancel: &CancellationToken,
+        stats: &mut DocumentStats,
         mut visit: impl FnMut(&Path, &str) -> io::Result<bool>,
     ) -> io::Result<bool> {
         let mut skipped_files = false;
@@ -557,9 +609,13 @@ impl ContentQuery {
             if entry.is_directory || !self.accepts(&entry) {
                 return Ok(true);
             }
-            if let Some(text) =
-                read_searchable_text(entry.parent, entry.name, entry.path, &mut skipped_files)?
-            {
+            if let Some(text) = read_searchable_text(
+                entry.parent,
+                entry.name,
+                entry.path,
+                &mut skipped_files,
+                stats,
+            )? {
                 visit(entry.path, &text)?;
             }
             Ok(true)
@@ -585,6 +641,7 @@ fn read_searchable_text(
     name: &std::ffi::OsStr,
     path: &Path,
     skipped: &mut bool,
+    stats: &mut DocumentStats,
 ) -> io::Result<Option<String>> {
     let path_text = path.to_string_lossy();
     let is_document = crate::documents::is_convertible_document(&path_text);
@@ -603,12 +660,24 @@ fn read_searchable_text(
             ) =>
         {
             *skipped = true;
+            if is_document && error.kind() == io::ErrorKind::FileTooLarge {
+                stats.skipped += 1;
+            }
             return Ok(None);
         }
         Err(error) => return Err(error),
     };
     if is_document {
-        return Ok(crate::documents::extract_document_bytes(&bytes, &path_text).ok());
+        return match crate::documents::extract_document_bytes(&bytes, &path_text) {
+            Ok(text) => {
+                stats.searched += 1;
+                Ok(Some(text))
+            }
+            Err(_) => {
+                stats.skipped += 1;
+                Ok(None)
+            }
+        };
     }
     if bytes.contains(&0) {
         return Ok(None);

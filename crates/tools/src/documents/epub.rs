@@ -10,6 +10,12 @@ use super::{
 const MAX_EPUB_CHAPTERS: usize = 500;
 const MAX_EPUB_CHARS: usize = 8 * 1024 * 1024;
 
+pub(super) struct EpubExtraction {
+    pub text: String,
+    pub chapters: usize,
+    pub truncated: bool,
+}
+
 fn find_element<'a>(element: &'a Element, local: &str) -> Option<&'a Element> {
     if element.local() == local {
         return Some(element);
@@ -66,6 +72,21 @@ fn collapse_whitespace(text: &str) -> String {
     out
 }
 
+fn image_placeholder(element: &Element) -> Option<String> {
+    let alt = element
+        .attr("alt")
+        .or_else(|| element.attr("title"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match alt {
+        Some(alt) => {
+            let shortened: String = alt.chars().take(200).collect();
+            Some(format!("[Image: {shortened}]"))
+        }
+        None => Some("[Image]".to_owned()),
+    }
+}
+
 fn xhtml_walk(element: &Element, out: &mut String) {
     match element.local() {
         "head" | "script" | "style" | "svg" | "title" => return,
@@ -73,19 +94,29 @@ fn xhtml_walk(element: &Element, out: &mut String) {
             out.push('\n');
             return;
         }
+        "hr" => {
+            out.push('\n');
+            return;
+        }
+        "img" => {
+            if let Some(placeholder) = image_placeholder(element) {
+                out.push_str(&placeholder);
+            }
+            return;
+        }
         "td" | "th" => {
             for child in &element.children {
                 if let Node::Element(child) = child {
                     xhtml_walk(child, out);
                 } else if let Node::Text(text) = child {
-                    out.push_str(&decode_entities(text));
+                    out.push_str(text);
                 }
             }
             out.push('\t');
             return;
         }
         "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "tr" | "blockquote"
-        | "section" | "article" | "pre" => {
+        | "section" | "article" | "pre" | "figcaption" | "dt" | "dd" => {
             out.push('\n');
             for child in &element.children {
                 match child {
@@ -141,12 +172,16 @@ fn chapter_text(source: &[u8]) -> String {
     if let Ok(root) = parse_xml(stripped.as_bytes(), "chapter") {
         let mut out = String::new();
         xhtml_walk(&root, &mut out);
-        return normalize_extracted(&out);
+        let normalized = normalize_extracted(&out);
+        return normalized.chars().take(MAX_EPUB_CHARS).collect();
     }
-    normalize_extracted(&strip_markup_fallback(&decode_entities(stripped)))
+    // Strip tags before decoding entities so escaped markup (&lt;p&gt;) stays
+    // visible as text rather than being dropped as markup.
+    let fallback = normalize_extracted(&decode_entities(&strip_markup_fallback(stripped)));
+    fallback.chars().take(MAX_EPUB_CHARS).collect()
 }
 
-pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
+pub(super) fn extract(data: &[u8]) -> Result<EpubExtraction, ExtractionError> {
     let archive = ZipArchive::open(data, "EPUB")?;
     let container = archive.read("META-INF/container.xml", "EPUB").ok();
     let mut opf_path = None;
@@ -213,7 +248,8 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
     };
     let mut rendered = Vec::new();
     let mut chars = 0usize;
-    let mut truncated = false;
+    let mut truncated = chapters.len() > MAX_EPUB_CHAPTERS;
+    let mut extracted_chapters = 0usize;
     for (index, href) in chapters.iter().take(MAX_EPUB_CHAPTERS).enumerate() {
         let path = join_href(&base_dir, href);
         let Ok(bytes) = archive.read(&path, "EPUB") else {
@@ -223,12 +259,18 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
         if text.is_empty() {
             continue;
         }
+        extracted_chapters += 1;
         let block = format!("# ── Chapter {} ──\n{text}", index + 1);
-        chars += block.chars().count() + 2;
-        if chars > MAX_EPUB_CHARS {
+        let remaining = MAX_EPUB_CHARS.saturating_sub(chars);
+        if block.chars().count() > remaining {
+            if remaining > 0 {
+                let partial: String = block.chars().take(remaining).collect();
+                rendered.push(partial);
+            }
             truncated = true;
             break;
         }
+        chars += block.chars().count() + 2;
         rendered.push(block);
     }
     if rendered.is_empty() {
@@ -239,5 +281,9 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
         text.push_str("\n\n… [EPUB extraction truncated at the bounded output limit]");
     }
     text.push('\n');
-    Ok(text)
+    Ok(EpubExtraction {
+        text,
+        chapters: extracted_chapters,
+        truncated,
+    })
 }
