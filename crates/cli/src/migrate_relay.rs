@@ -483,11 +483,12 @@ mod tests {
             env.contains("# migrated to relay-plugins.toml: HERMES_NEMO_RELAY_ATOF_ENABLED=1"),
             "{env}"
         );
-        assert!(
-            env.contains(&format!(
-                "{RELAY_PLUGINS_CONFIG_ENV}={}",
-                home.join(RELAY_PLUGINS_TOML_NAME).display()
-            )),
+        let expected_toml = home.join(RELAY_PLUGINS_TOML_NAME);
+        let expected_toml = expected_toml.to_string_lossy().into_owned();
+        let (_, parsed_env) = read_env_lines(&home.join(".env")).unwrap();
+        assert_eq!(
+            parsed_env.get(RELAY_PLUGINS_CONFIG_ENV),
+            Some(&expected_toml),
             "{env}"
         );
         let again = migrate_profile_relay_env(home).unwrap();
