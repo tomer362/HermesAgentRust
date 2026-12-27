@@ -4,6 +4,14 @@
 
 use super::{ExtractionError, extraction_error};
 
+mod xls;
+
+pub(super) struct LegacyExtraction {
+    pub text: String,
+    pub sheets: Option<usize>,
+    pub truncated: bool,
+}
+
 const CFB_MAGIC: &[u8; 8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 const MAX_REGULAR_SECTOR: u32 = 0xffff_fffa;
 const END_OF_CHAIN: u32 = 0xffff_fffe;
@@ -305,12 +313,36 @@ impl<'a> CompoundFile<'a> {
     }
 }
 
-fn normalize_office_text(text: &str) -> String {
+fn normalize_office_text(text: &str) -> (String, bool) {
     let mut out = String::new();
     let mut chars = 0usize;
+    let mut truncated = false;
+    // Word stores field instructions between 0x13/0x14 and their cached
+    // display result between 0x14/0x15; omit the instruction text.
+    let mut fields: Vec<bool> = Vec::new();
     for character in text.chars() {
+        match character {
+            '\u{0013}' => {
+                fields.push(true);
+                continue;
+            }
+            '\u{0014}' => {
+                if let Some(instruction) = fields.last_mut() {
+                    *instruction = false;
+                }
+                continue;
+            }
+            '\u{0015}' => {
+                fields.pop();
+                continue;
+            }
+            _ => {}
+        }
+        if fields.iter().any(|instruction| *instruction) {
+            continue;
+        }
         if chars >= MAX_OUTPUT_CHARS {
-            out.push_str("\n… [extraction truncated at the bounded output limit]");
+            truncated = true;
             break;
         }
         let mapped = match character {
@@ -323,6 +355,9 @@ fn normalize_office_text(text: &str) -> String {
         out.push(mapped);
         chars += 1;
     }
+    if truncated {
+        out.push_str("\n… [extraction truncated at the bounded output limit]");
+    }
     let mut lines: Vec<&str> = out.lines().map(str::trim_end).collect();
     while lines.first().is_some_and(|line| line.trim().is_empty()) {
         lines.remove(0);
@@ -332,10 +367,10 @@ fn normalize_office_text(text: &str) -> String {
     }
     let mut result = lines.join("\n");
     result.push('\n');
-    result
+    (result, truncated)
 }
 
-fn extract_doc(data: &[u8]) -> Result<String, ExtractionError> {
+fn extract_doc(data: &[u8]) -> Result<(String, bool), ExtractionError> {
     let compound = CompoundFile::open(data)?;
     let word = compound
         .read_stream("WordDocument")?
@@ -457,25 +492,25 @@ fn extract_doc(data: &[u8]) -> Result<String, ExtractionError> {
             _ => position += 1,
         }
     }
-    let normalized = normalize_office_text(&text);
+    let (normalized, truncated) = normalize_office_text(&text);
     if normalized.trim().is_empty() {
         return Err(extraction_error("DOC contains no extractable text"));
     }
-    Ok(normalized)
+    Ok((normalized, truncated))
 }
 
-fn extract_ppt(data: &[u8]) -> Result<String, ExtractionError> {
+fn extract_ppt(data: &[u8]) -> Result<(String, bool), ExtractionError> {
     let compound = CompoundFile::open(data)?;
     let stream = compound
         .read_stream("PowerPoint Document")?
         .ok_or_else(|| extraction_error("Not a valid PPT: missing PowerPoint Document stream"))?;
     let mut text = String::new();
     parse_ppt_records(&stream, 0, stream.len(), 0, &mut text);
-    let normalized = normalize_office_text(&text);
+    let (normalized, truncated) = normalize_office_text(&text);
     if normalized.trim().is_empty() {
         return Err(extraction_error("PPT contains no extractable text"));
     }
-    Ok(normalized)
+    Ok((normalized, truncated))
 }
 
 fn parse_ppt_records(data: &[u8], start: usize, end: usize, depth: usize, out: &mut String) {
@@ -516,150 +551,43 @@ fn text_push(out: &mut String, text: &str) {
     out.push_str(text);
 }
 
-fn extract_xls(data: &[u8]) -> Result<String, ExtractionError> {
+fn extract_xls(data: &[u8]) -> Result<LegacyExtraction, ExtractionError> {
     let compound = CompoundFile::open(data)?;
     let stream = compound
         .read_stream("Workbook")?
         .or(compound.read_stream("Book")?)
         .ok_or_else(|| extraction_error("Not a valid XLS: missing Workbook stream"))?;
-    let mut records = Vec::new();
-    let mut position = 0usize;
-    while position + 4 <= stream.len() {
-        let id = u16_at(&stream, position).unwrap_or(0);
-        let length = u16_at(&stream, position + 2).unwrap_or(0) as usize;
-        let body_start = position + 4;
-        let Some(body_end) = body_start
-            .checked_add(length)
-            .filter(|end| *end <= stream.len())
-        else {
-            break;
-        };
-        records.push((id, &stream[body_start..body_end]));
-        position = body_end;
-    }
-    let mut strings = Vec::new();
-    for (index, (id, body)) in records.iter().enumerate() {
-        if *id == 0x00fc {
-            let mut joined = body.to_vec();
-            let mut next = index + 1;
-            while next < records.len() && records[next].0 == 0x003c {
-                joined.extend_from_slice(records[next].1);
-                next += 1;
-            }
-            strings.extend(parse_sst(&joined));
-        } else if *id == 0x0204 {
-            if let Some(text) = parse_biff8_label(body) {
-                strings.push(text);
-            }
-        } else if *id == 0x0203
-            && let Some(value) = u64_at(body, 6).map(f64::from_bits)
-        {
-            strings.push(format_number(value));
-        }
-    }
-    let mut out = String::new();
-    for value in strings {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(trimmed);
-    }
-    let normalized = normalize_office_text(&out);
+    let extracted = xls::extract(&stream)?;
+    let (normalized, truncated) = normalize_office_text(&extracted.text);
     if normalized.trim().is_empty() {
         return Err(extraction_error("XLS contains no extractable text"));
     }
-    Ok(normalized)
+    Ok(LegacyExtraction {
+        text: normalized,
+        sheets: (extracted.sheets > 0).then_some(extracted.sheets),
+        truncated,
+    })
 }
 
-fn format_number(value: f64) -> String {
-    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{}", value as i64)
-    } else if value.is_finite() {
-        format!("{value}")
-    } else {
-        String::new()
-    }
-}
-
-fn parse_biff8_label(body: &[u8]) -> Option<String> {
-    // BIFF8 LABEL: row(2), col(2), xf(2), cch(2), grbit(1), chars.
-    let cch = u16_at(body, 6)? as usize;
-    let flags = *body.get(8)?;
-    let (bytes_start, wide) = (9usize, flags & 1 != 0);
-    if wide {
-        let bytes = body.get(bytes_start..bytes_start.checked_add(cch * 2)?)?;
-        Some(utf16le(bytes))
-    } else {
-        let bytes = body.get(bytes_start..bytes_start.checked_add(cch)?)?;
-        Some(bytes.iter().map(|byte| cp1252(*byte)).collect())
-    }
-}
-
-fn parse_sst(body: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    if body.len() < 8 {
-        return out;
-    }
-    let unique = u32_at(body, 4).unwrap_or(0) as usize;
-    let mut position = 8usize;
-    for _ in 0..unique.min(100_000) {
-        if position + 3 > body.len() {
-            break;
-        }
-        let cch = u16_at(body, position).unwrap_or(0) as usize;
-        let flags = body[position + 2];
-        position += 3;
-        let wide = flags & 0x01 != 0;
-        let rich = flags & 0x08 != 0;
-        let extended = flags & 0x04 != 0;
-        let mut rich_runs = 0usize;
-        if rich {
-            let Some(count) = u16_at(body, position) else {
-                break;
-            };
-            rich_runs = count as usize;
-            position += 2;
-        }
-        let mut extended_bytes = 0usize;
-        if extended {
-            let Some(count) = u32_at(body, position) else {
-                break;
-            };
-            extended_bytes = count as usize;
-            position += 4;
-        }
-        let byte_count = if wide { cch.saturating_mul(2) } else { cch };
-        let Some(end) = position
-            .checked_add(byte_count)
-            .filter(|end| *end <= body.len())
-        else {
-            break;
-        };
-        let text = if wide {
-            utf16le(&body[position..end])
-        } else {
-            body[position..end]
-                .iter()
-                .map(|byte| cp1252(*byte))
-                .collect()
-        };
-        position = end;
-        let skip = rich_runs.saturating_mul(4).saturating_add(extended_bytes);
-        position = position.saturating_add(skip).min(body.len());
-        out.push(text);
-    }
-    out
-}
-
-pub(super) fn extract(data: &[u8], extension: &str) -> Result<String, ExtractionError> {
+pub(super) fn extract(data: &[u8], extension: &str) -> Result<LegacyExtraction, ExtractionError> {
     match extension {
-        ".doc" => extract_doc(data),
+        ".doc" => {
+            let (text, truncated) = extract_doc(data)?;
+            Ok(LegacyExtraction {
+                text,
+                sheets: None,
+                truncated,
+            })
+        }
         ".xls" => extract_xls(data),
-        ".ppt" | ".pps" | ".pot" => extract_ppt(data),
+        ".ppt" | ".pps" | ".pot" => {
+            let (text, truncated) = extract_ppt(data)?;
+            Ok(LegacyExtraction {
+                text,
+                sheets: None,
+                truncated,
+            })
+        }
         _ => Err(extraction_error("Unsupported legacy Office document type")),
     }
 }

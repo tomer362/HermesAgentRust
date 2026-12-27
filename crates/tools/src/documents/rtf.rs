@@ -5,6 +5,11 @@ use super::{ExtractionError, extraction_error};
 
 const MAX_RTF_CHARS: usize = 8 * 1024 * 1024;
 
+pub(super) struct RtfExtraction {
+    pub text: String,
+    pub truncated: bool,
+}
+
 const SKIP_DESTINATIONS: &[&str] = &[
     "fonttbl",
     "colortbl",
@@ -35,6 +40,9 @@ const SKIP_DESTINATIONS: &[&str] = &[
     "revtbl",
     "bkmkstart",
     "bkmkend",
+    "annotation",
+    "comment",
+    "comments",
 ];
 
 #[derive(Clone)]
@@ -76,6 +84,20 @@ fn cp1252(byte: u8) -> char {
     }
 }
 
+fn decode_ansi(byte: u8, codepage: u16) -> char {
+    match codepage {
+        1251 => match byte {
+            0x80..=0x9f => cp1252(byte),
+            0xa8 => '\u{0401}',
+            0xb8 => '\u{0451}',
+            0xc0..=0xdf => char::from_u32(0x0410 + u32::from(byte - 0xc0)).unwrap_or('\u{fffd}'),
+            0xe0..=0xff => char::from_u32(0x0430 + u32::from(byte - 0xe0)).unwrap_or('\u{fffd}'),
+            other => char::from(other),
+        },
+        _ => cp1252(byte),
+    }
+}
+
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -85,7 +107,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
+pub(super) fn extract(data: &[u8]) -> Result<RtfExtraction, ExtractionError> {
     if !data.starts_with(b"{\\rtf") {
         return Err(extraction_error(
             "Not a valid RTF document: missing {\\rtf header",
@@ -94,6 +116,8 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
     let mut out = String::new();
     let mut stack = vec![Group { uc: 1, skip: false }];
     let mut fallback_skip = 0usize;
+    let mut codepage = 1252u16;
+    let mut pending_high_surrogate: Option<u16> = None;
     let mut index = 0usize;
     let mut output_truncated = false;
     let mut out_chars = 0usize;
@@ -150,6 +174,16 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
                         index += 1;
                     }
                     b'-' => index += 1,
+                    b'_' => {
+                        if !state.skip {
+                            if fallback_skip > 0 {
+                                fallback_skip -= 1;
+                            } else {
+                                push_char(&mut out, '\u{2011}', &mut output_truncated);
+                            }
+                        }
+                        index += 1;
+                    }
                     b'*' => {
                         if let Some(group) = stack.last_mut() {
                             group.skip = true;
@@ -169,7 +203,7 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
                                 } else {
                                     push_char(
                                         &mut out,
-                                        cp1252(hi * 16 + lo),
+                                        decode_ansi(hi * 16 + lo, codepage),
                                         &mut output_truncated,
                                     );
                                 }
@@ -221,6 +255,12 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
                             }
                             continue;
                         }
+                        if word == "ansicpg" {
+                            codepage = parameter
+                                .and_then(|value| u16::try_from(value).ok())
+                                .unwrap_or(1252);
+                            continue;
+                        }
                         if word == "bin" {
                             let count = parameter.unwrap_or(0).max(0) as usize;
                             index = index.saturating_add(count).min(data.len());
@@ -231,18 +271,39 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
                         }
                         if word == "u" {
                             let raw = parameter.unwrap_or(0);
-                            let code = if raw < 0 {
-                                (raw + 65536) as u32
+                            let unit = if raw < 0 {
+                                (raw + 65536) as u32 as u16
                             } else {
-                                raw as u32
+                                raw as u32 as u16
                             };
-                            let c = char::from_u32(code).unwrap_or('\u{fffd}');
-                            push_char(&mut out, c, &mut output_truncated);
+                            if (0xd800..=0xdbff).contains(&unit) {
+                                pending_high_surrogate = Some(unit);
+                            } else if (0xdc00..=0xdfff).contains(&unit) {
+                                if let Some(high) = pending_high_surrogate.take() {
+                                    let code = 0x1_0000
+                                        + ((u32::from(high - 0xd800)) << 10)
+                                        + u32::from(unit - 0xdc00);
+                                    push_char(
+                                        &mut out,
+                                        char::from_u32(code).unwrap_or('\u{fffd}'),
+                                        &mut output_truncated,
+                                    );
+                                } else {
+                                    push_char(&mut out, '\u{fffd}', &mut output_truncated);
+                                }
+                            } else {
+                                pending_high_surrogate = None;
+                                push_char(
+                                    &mut out,
+                                    char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}'),
+                                    &mut output_truncated,
+                                );
+                            }
                             fallback_skip = state.uc;
                             continue;
                         }
                         match word.as_str() {
-                            "par" | "line" | "sect" => {
+                            "par" | "line" | "sect" | "page" => {
                                 if fallback_skip > 0 {
                                     fallback_skip -= 1;
                                 } else {
@@ -260,6 +321,9 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
                             "ldblquote" => push_char(&mut out, '\u{201c}', &mut output_truncated),
                             "rdblquote" => push_char(&mut out, '\u{201d}', &mut output_truncated),
                             "bullet" => push_char(&mut out, '\u{2022}', &mut output_truncated),
+                            "enspace" => push_char(&mut out, '\u{2002}', &mut output_truncated),
+                            "emspace" => push_char(&mut out, '\u{2003}', &mut output_truncated),
+                            "qmspace" => push_char(&mut out, '\u{2005}', &mut output_truncated),
                             _ => {}
                         }
                     }
@@ -273,7 +337,7 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
                     } else if byte < 0x80 {
                         push_char(&mut out, byte as char, &mut output_truncated);
                     } else {
-                        push_char(&mut out, cp1252(byte), &mut output_truncated);
+                        push_char(&mut out, decode_ansi(byte, codepage), &mut output_truncated);
                     }
                 }
                 index += 1;
@@ -289,7 +353,10 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
         result.push_str("\n… [RTF extraction truncated at the bounded output limit]");
     }
     result.push('\n');
-    Ok(result)
+    Ok(RtfExtraction {
+        text: result,
+        truncated: output_truncated,
+    })
 }
 
 #[cfg(test)]
@@ -300,7 +367,7 @@ mod tests {
     fn extracts_plain_and_formatted_rtf_groups() {
         let rtf =
             br"{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}}\fs24 {\b Bold title}\par plain body\par}";
-        let text = extract(rtf).unwrap();
+        let text = extract(rtf).unwrap().text;
         assert_eq!(text, "Bold title\nplain body\n");
         assert!(!text.contains("Arial"));
     }
@@ -309,7 +376,7 @@ mod tests {
     fn decodes_hex_unicode_and_skips_fields_instruction() {
         let rtf =
             r#"{\rtf1{\field{\*\fldinst HYPERLINK \"x\"}{\fldrslt link}} \'e9 \u8364?}"#.as_bytes();
-        let text = extract(rtf).unwrap();
+        let text = extract(rtf).unwrap().text;
         assert!(text.contains("link"), "{text}");
         assert!(!text.contains("HYPERLINK"), "{text}");
         assert!(text.contains("é"), "{text}");

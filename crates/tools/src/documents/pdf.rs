@@ -1,21 +1,27 @@
 //! Pure-Rust PDF text-layer extraction.
 //!
 //! The parser is deliberately bounded and tolerant: object scan + object
-//! streams, page tree traversal, Flate/ASCIIHex/ASCII85/RunLength stream
-//! filters, font `ToUnicode` CMaps, simple content-stream text operators,
-//! scanned-page coverage warnings, and page/output caps. It performs no
-//! network or process access.
+//! streams, page tree traversal, Flate/LZW/ASCIIHex/ASCII85/RunLength stream
+//! filters with PNG/TIFF predictors, font `ToUnicode` CMaps, positioned text
+//! layout and Markdown table reconstruction, form XObject recursion, image
+//! placeholders, scanned-page coverage warnings, and page/output caps. It
+//! performs no network or process access.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod cmap;
+mod content;
+mod filters;
+mod layout;
 
-use flate2::read::ZlibDecoder;
-use std::io::Read;
+use std::collections::BTreeMap;
+
+use cmap::{FontDecoder, parse_cmap};
+use filters::PredictorConfig;
 
 use super::{ExtractionError, comma_number, extraction_error, shell_quote};
 
 const MAX_PDF_PAGES: usize = 2_000;
 const MAX_PDF_OUTPUT_CHARS: usize = 8 * 1024 * 1024;
-const MAX_DECODED_STREAM_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_DECODED_STREAM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PDF_DEPTH: usize = 64;
 const PDF_EMPTY_PAGE_CHARS: usize = 20;
 const PDF_COVERAGE_MIN_EMPTY: usize = 2;
@@ -29,6 +35,8 @@ pub(super) struct PdfExtraction {
     pub pages: usize,
     pub empty_pages: usize,
     pub truncated: bool,
+    pub images: usize,
+    pub tables: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -577,8 +585,16 @@ fn parse_objects(data: &[u8]) -> BTreeMap<u32, PdfObject> {
         let Some(dict) = object.value.as_dict() else {
             continue;
         };
-        let count = dict.get("N").and_then(Value::as_number).unwrap_or(0.0) as usize;
-        let first = dict.get("First").and_then(Value::as_number).unwrap_or(0.0) as usize;
+        let count = dict
+            .get("N")
+            .and_then(|value| resolve(&objects, value))
+            .and_then(Value::as_number)
+            .unwrap_or(0.0) as usize;
+        let first = dict
+            .get("First")
+            .and_then(|value| resolve(&objects, value))
+            .and_then(Value::as_number)
+            .unwrap_or(0.0) as usize;
         if first > decoded.len() || count > 100_000 {
             continue;
         }
@@ -633,77 +649,28 @@ fn resolve_dict<'a>(
     resolve(objects, value)?.as_dict()
 }
 
-fn ascii85_decode(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut group = [0u32; 5];
-    let mut count = 0usize;
-    for &byte in data {
-        if is_whitespace(byte) {
-            continue;
-        }
-        if byte == b'~' {
-            break;
-        }
-        if byte == b'z' && count == 0 {
-            out.extend_from_slice(&[0, 0, 0, 0]);
-            continue;
-        }
-        if !(b'!'..=b'u').contains(&byte) {
-            continue;
-        }
-        group[count] = u32::from(byte - b'!');
-        count += 1;
-        if count == 5 {
-            let mut value = 0u64;
-            for digit in group {
-                value = value * 85 + u64::from(digit);
-            }
-            for shift in [24, 16, 8, 0] {
-                out.push((value >> shift) as u8);
-            }
-            count = 0;
-        }
+fn predictor_config(
+    objects: &BTreeMap<u32, PdfObject>,
+    dict: Option<&BTreeMap<String, Value>>,
+) -> PredictorConfig {
+    let Some(dict) = dict else {
+        return PredictorConfig::default();
+    };
+    let number = |key: &str, default: usize| {
+        dict.get(key)
+            .and_then(|value| resolve(objects, value))
+            .and_then(Value::as_number)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|value| value as usize)
+            .unwrap_or(default)
+    };
+    PredictorConfig {
+        predictor: number("Predictor", 1),
+        colors: number("Colors", 1),
+        bits: number("BitsPerComponent", 8),
+        columns: number("Columns", 1),
+        early_change: number("EarlyChange", 1) != 0,
     }
-    if count > 0 {
-        let original = count;
-        for slot in group.iter_mut().skip(count) {
-            *slot = 84;
-        }
-        let mut value = 0u64;
-        for digit in group {
-            value = value * 85 + u64::from(digit);
-        }
-        for shift in [24, 16, 8, 0].into_iter().take(original - 1) {
-            out.push((value >> shift) as u8);
-        }
-    }
-    out
-}
-
-fn run_length_decode(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < data.len() {
-        let length = data[index];
-        index += 1;
-        if length == 128 {
-            break;
-        }
-        if length < 128 {
-            let count = length as usize + 1;
-            let end = (index + count).min(data.len());
-            out.extend_from_slice(&data[index..end]);
-            index = end;
-        } else {
-            let count = 257 - length as usize;
-            let Some(&byte) = data.get(index) else {
-                break;
-            };
-            index += 1;
-            out.extend(std::iter::repeat_n(byte, count));
-        }
-    }
-    out
 }
 
 fn decode_stream(objects: &BTreeMap<u32, PdfObject>, object: &PdfObject) -> Option<Vec<u8>> {
@@ -725,331 +692,42 @@ fn decode_stream(objects: &BTreeMap<u32, PdfObject>, object: &PdfObject) -> Opti
             _ => return None,
         },
     }
+    let decode_parms = dict.get("DecodeParms");
     let mut current = raw.clone();
-    for filter in filters {
-        match filter.as_str() {
+    let limit = MAX_DECODED_STREAM_BYTES;
+    for (index, filter) in filters.iter().enumerate() {
+        let parm_dict = match decode_parms.and_then(|value| resolve(objects, value)) {
+            Some(Value::Array(items)) => items
+                .get(index)
+                .and_then(|item| resolve_dict(objects, item)),
+            Some(Value::Dict(_)) if index == 0 => {
+                decode_parms.and_then(|value| resolve_dict(objects, value))
+            }
+            _ => None,
+        };
+        let config = predictor_config(objects, parm_dict);
+        current = match filter.as_str() {
             "FlateDecode" | "Fl" => {
-                let mut decoder = ZlibDecoder::new(current.as_slice());
-                let mut decoded = Vec::new();
-                let mut limited = (&mut decoder).take(MAX_DECODED_STREAM_BYTES as u64 + 1);
-                limited.read_to_end(&mut decoded).ok()?;
-                if decoded.len() > MAX_DECODED_STREAM_BYTES {
-                    decoded.truncate(MAX_DECODED_STREAM_BYTES);
-                }
-                current = decoded;
+                let decoded = filters::flate_decode(&current, limit)?;
+                filters::apply_predictor(decoded, config, limit)?
+            }
+            "LZWDecode" | "LZW" => {
+                let decoded = filters::lzw_decode(&current, config.early_change, limit)?;
+                filters::apply_predictor(decoded, config, limit)?
             }
             "ASCIIHexDecode" | "AHx" => {
                 let end = current
                     .iter()
                     .position(|byte| *byte == b'>')
                     .unwrap_or(current.len());
-                current = decode_hex(&current[..end]);
+                decode_hex(&current[..end])
             }
-            "ASCII85Decode" | "A85" => current = ascii85_decode(&current),
-            "RunLengthDecode" | "RL" => current = run_length_decode(&current),
+            "ASCII85Decode" | "A85" => filters::ascii85_decode(&current),
+            "RunLengthDecode" | "RL" => filters::run_length_decode(&current, limit),
             _ => return None,
-        }
+        };
     }
     Some(current)
-}
-
-fn decode_utf16be(bytes: &[u8]) -> String {
-    if bytes.len() < 2 {
-        return String::new();
-    }
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_be_bytes(*pair))
-        .collect();
-    char::decode_utf16(units)
-        .map(|character| character.unwrap_or('\u{fffd}'))
-        .collect()
-}
-
-#[derive(Default)]
-struct CMap {
-    map: BTreeMap<Vec<u8>, String>,
-    lengths: Vec<usize>,
-}
-
-fn parse_cmap(data: &[u8]) -> CMap {
-    let text = String::from_utf8_lossy(data);
-    let tokens = tokenize_cmap(&text);
-    let mut cmap = CMap::default();
-    let mut index = 0usize;
-    while index < tokens.len() {
-        match tokens[index].as_str() {
-            "beginbfchar" => {
-                index += 1;
-                while index < tokens.len() && tokens[index] != "endbfchar" {
-                    let src = parse_hex_token(&tokens[index]);
-                    index += 1;
-                    if index >= tokens.len() || tokens[index] == "endbfchar" {
-                        break;
-                    }
-                    let dst = parse_hex_token(&tokens[index]);
-                    index += 1;
-                    if let (Some(src), Some(dst)) = (src, dst) {
-                        cmap.map.insert(src, decode_utf16be(&dst));
-                    }
-                }
-            }
-            "beginbfrange" => {
-                index += 1;
-                while index < tokens.len() && tokens[index] != "endbfrange" {
-                    let start = parse_hex_token(&tokens[index]);
-                    index += 1;
-                    let end = tokens.get(index).and_then(|token| parse_hex_token(token));
-                    index += 1;
-                    let Some(start) = start else {
-                        continue;
-                    };
-                    let Some(end) = end else {
-                        continue;
-                    };
-                    if tokens.get(index).map(String::as_str) == Some("[") {
-                        index += 1;
-                        let mut code = bytes_to_u32(&start);
-                        let last = bytes_to_u32(&end);
-                        while index < tokens.len()
-                            && tokens[index] != "]"
-                            && tokens[index] != "endbfrange"
-                        {
-                            if let Some(dst) = parse_hex_token(&tokens[index])
-                                && code <= last
-                            {
-                                cmap.map
-                                    .insert(u32_to_bytes(code, start.len()), decode_utf16be(&dst));
-                                code += 1;
-                            }
-                            index += 1;
-                        }
-                        if tokens.get(index).map(String::as_str) == Some("]") {
-                            index += 1;
-                        }
-                    } else if let Some(dst) =
-                        tokens.get(index).and_then(|token| parse_hex_token(token))
-                    {
-                        index += 1;
-                        let start_code = bytes_to_u32(&start);
-                        let end_code = bytes_to_u32(&end);
-                        if end_code >= start_code && end_code - start_code <= 65_535 {
-                            let width = start.len().max(1);
-                            let mut dst_bytes = dst;
-                            for code in start_code..=end_code {
-                                cmap.map
-                                    .insert(u32_to_bytes(code, width), decode_utf16be(&dst_bytes));
-                                increment_bytes(&mut dst_bytes);
-                            }
-                        }
-                    }
-                }
-            }
-            "begincodespacerange" => {
-                index += 1;
-                while index < tokens.len() && tokens[index] != "endcodespacerange" {
-                    if let Some(start) = parse_hex_token(&tokens[index])
-                        && !cmap.lengths.contains(&start.len())
-                    {
-                        cmap.lengths.push(start.len());
-                    }
-                    index += 1;
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    let mut lengths: BTreeSet<usize> = cmap.map.keys().map(Vec::len).collect();
-    for length in cmap.lengths.drain(..) {
-        lengths.insert(length);
-    }
-    cmap.lengths = lengths.into_iter().rev().collect();
-    cmap
-}
-
-fn tokenize_cmap(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if is_whitespace(byte) {
-            index += 1;
-            continue;
-        }
-        if byte == b'%' {
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if byte == b'<' {
-            let start = index;
-            index += 1;
-            while index < bytes.len() && bytes[index] != b'>' {
-                index += 1;
-            }
-            if index < bytes.len() {
-                index += 1;
-            }
-            tokens.push(text[start..index].to_owned());
-            continue;
-        }
-        if byte == b'[' || byte == b']' {
-            tokens.push((byte as char).to_string());
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < bytes.len()
-            && !is_whitespace(bytes[index])
-            && !matches!(bytes[index], b'<' | b'>' | b'[' | b']')
-        {
-            index += 1;
-        }
-        if start < index {
-            tokens.push(text[start..index].to_owned());
-        } else {
-            index += 1;
-        }
-    }
-    tokens
-}
-
-fn parse_hex_token(token: &str) -> Option<Vec<u8>> {
-    let inner = token.strip_prefix('<')?.strip_suffix('>')?;
-    Some(decode_hex(inner.as_bytes()))
-}
-
-fn bytes_to_u32(bytes: &[u8]) -> u32 {
-    let mut value = 0u32;
-    for byte in bytes.iter().take(4) {
-        value = (value << 8) | u32::from(*byte);
-    }
-    value
-}
-
-fn u32_to_bytes(value: u32, width: usize) -> Vec<u8> {
-    let width = width.clamp(1, 4);
-    let mut out = Vec::with_capacity(width);
-    for shift in (0..width).rev() {
-        out.push((value >> (shift * 8)) as u8);
-    }
-    out
-}
-
-fn increment_bytes(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut().rev() {
-        if *byte == 0xff {
-            *byte = 0;
-        } else {
-            *byte += 1;
-            return;
-        }
-    }
-}
-
-fn cp1252(byte: u8) -> char {
-    match byte {
-        0x80 => '\u{20ac}',
-        0x82 => '\u{201a}',
-        0x83 => '\u{0192}',
-        0x84 => '\u{201e}',
-        0x85 => '\u{2026}',
-        0x86 => '\u{2020}',
-        0x87 => '\u{2021}',
-        0x88 => '\u{02c6}',
-        0x89 => '\u{2030}',
-        0x8a => '\u{0160}',
-        0x8b => '\u{2039}',
-        0x8c => '\u{0152}',
-        0x8e => '\u{017d}',
-        0x91 => '\u{2018}',
-        0x92 => '\u{2019}',
-        0x93 => '\u{201c}',
-        0x94 => '\u{201d}',
-        0x95 => '\u{2022}',
-        0x96 => '\u{2013}',
-        0x97 => '\u{2014}',
-        0x98 => '\u{02dc}',
-        0x99 => '\u{2122}',
-        0x9a => '\u{0161}',
-        0x9b => '\u{203a}',
-        0x9c => '\u{0153}',
-        0x9e => '\u{017e}',
-        0x9f => '\u{0178}',
-        other => char::from(other),
-    }
-}
-
-fn default_decode(bytes: &[u8], two_byte: bool) -> String {
-    let mut out = String::new();
-    if two_byte {
-        for pair in bytes.as_chunks::<2>().0 {
-            let value = u16::from_be_bytes(*pair);
-            if value == 0 {
-                continue;
-            }
-            if let Some(character) = char::from_u32(u32::from(value)) {
-                out.push(character);
-            }
-        }
-    } else {
-        for &byte in bytes {
-            if byte == 0 || byte < 0x09 || (byte > 0x0d && byte < 0x20) {
-                continue;
-            }
-            out.push(cp1252(byte));
-        }
-    }
-    out
-}
-
-fn decode_text(bytes: &[u8], cmap: Option<&CMap>, two_byte: bool) -> String {
-    if let Some(cmap) = cmap {
-        if cmap.map.is_empty() {
-            return default_decode(bytes, two_byte);
-        }
-        let mut out = String::new();
-        let mut index = 0usize;
-        while index < bytes.len() {
-            let mut matched = false;
-            for &length in &cmap.lengths {
-                if index + length > bytes.len() {
-                    continue;
-                }
-                if let Some(text) = cmap.map.get(&bytes[index..index + length]) {
-                    out.push_str(text);
-                    index += length;
-                    matched = true;
-                    break;
-                }
-            }
-            if matched {
-                continue;
-            }
-            let fallback = if two_byte { 2 } else { 1 };
-            let end = (index + fallback).min(bytes.len());
-            out.push_str(&default_decode(&bytes[index..end], two_byte));
-            index = end;
-        }
-        return out;
-    }
-    default_decode(bytes, two_byte)
-}
-
-struct FontDecoder {
-    cmap: Option<CMap>,
-    two_byte: bool,
-}
-
-impl FontDecoder {
-    fn decode(&self, bytes: &[u8]) -> String {
-        decode_text(bytes, self.cmap.as_ref(), self.two_byte)
-    }
 }
 
 fn parse_page_fonts(
@@ -1077,356 +755,15 @@ fn parse_page_fonts(
             == Some("Type0");
         let cmap = font
             .get("ToUnicode")
-            .and_then(|value| match resolve(objects, value) {
-                Some(Value::Ref(number)) => objects.get(number),
+            .and_then(|value| match value {
+                Value::Ref(number) => objects.get(number),
                 _ => None,
             })
             .and_then(|object| decode_stream(objects, object))
             .map(|data| parse_cmap(&data));
-        fonts.insert(name.clone(), FontDecoder { cmap, two_byte });
+        fonts.insert(name.clone(), FontDecoder::new(cmap, two_byte));
     }
     fonts
-}
-
-#[derive(Clone, Debug)]
-enum ContentToken {
-    Number(f64),
-    String(Vec<u8>),
-    Name(String),
-    Array(Vec<ContentToken>),
-    Operator(String),
-}
-
-struct ContentParser<'a> {
-    data: &'a [u8],
-    position: usize,
-}
-
-impl<'a> ContentParser<'a> {
-    fn skip_ws(&mut self) {
-        loop {
-            while self
-                .data
-                .get(self.position)
-                .is_some_and(|byte| is_whitespace(*byte))
-            {
-                self.position += 1;
-            }
-            if self.data.get(self.position) == Some(&b'%') {
-                while let Some(byte) = self.data.get(self.position) {
-                    self.position += 1;
-                    if *byte == b'\n' || *byte == b'\r' {
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn next_token(&mut self, depth: usize) -> Option<ContentToken> {
-        if depth > MAX_PDF_DEPTH {
-            return None;
-        }
-        self.skip_ws();
-        let byte = *self.data.get(self.position)?;
-        match byte {
-            b'(' => {
-                let mut parser = PdfParser::new(self.data, self.position);
-                let value = parser.parse_literal_string()?;
-                self.position = parser.position;
-                match value {
-                    Value::String(bytes) => Some(ContentToken::String(bytes)),
-                    _ => None,
-                }
-            }
-            b'<' if self.data.get(self.position..self.position + 2) == Some(b"<<") => {
-                // Inline dictionary operand: skip it as an operator-less value.
-                self.position += 2;
-                let mut depth_guard = 1usize;
-                while self.position < self.data.len() && depth_guard > 0 {
-                    if self.data[self.position..].starts_with(b"<<") {
-                        depth_guard += 1;
-                        self.position += 2;
-                    } else if self.data[self.position..].starts_with(b">>") {
-                        depth_guard -= 1;
-                        self.position += 2;
-                    } else {
-                        self.position += 1;
-                    }
-                }
-                Some(ContentToken::Array(Vec::new()))
-            }
-            b'<' => {
-                self.position += 1;
-                let start = self.position;
-                while let Some(&next) = self.data.get(self.position) {
-                    self.position += 1;
-                    if next == b'>' {
-                        return Some(ContentToken::String(decode_hex(
-                            &self.data[start..self.position - 1],
-                        )));
-                    }
-                }
-                Some(ContentToken::String(decode_hex(
-                    &self.data[start..self.position],
-                )))
-            }
-            b'[' => {
-                self.position += 1;
-                let mut items = Vec::new();
-                loop {
-                    self.skip_ws();
-                    match self.data.get(self.position) {
-                        Some(b']') => {
-                            self.position += 1;
-                            break;
-                        }
-                        None => break,
-                        _ => {
-                            if items.len() > 100_000 {
-                                return None;
-                            }
-                            items.push(self.next_token(depth + 1)?);
-                        }
-                    }
-                }
-                Some(ContentToken::Array(items))
-            }
-            b'/' => {
-                self.position += 1;
-                let start = self.position;
-                while let Some(&next) = self.data.get(self.position) {
-                    if is_whitespace(next) || is_delimiter(next) {
-                        break;
-                    }
-                    self.position += 1;
-                }
-                Some(ContentToken::Name(decode_name(
-                    &self.data[start..self.position],
-                )))
-            }
-            b']' | b')' | b'>' | b'{' | b'}' => {
-                self.position += 1;
-                Some(ContentToken::Operator((byte as char).to_string()))
-            }
-            _ => {
-                let start = self.position;
-                while let Some(&next) = self.data.get(self.position) {
-                    if is_whitespace(next) || is_delimiter(next) {
-                        break;
-                    }
-                    self.position += 1;
-                }
-                if start == self.position {
-                    self.position += 1;
-                    return None;
-                }
-                let token = std::str::from_utf8(&self.data[start..self.position]).ok()?;
-                if let Ok(number) = token.parse::<f64>() {
-                    return Some(ContentToken::Number(number));
-                }
-                Some(ContentToken::Operator(token.to_owned()))
-            }
-        }
-    }
-}
-
-struct PageTextBuilder {
-    text: String,
-    chars: usize,
-    current_font: String,
-    line_y: Option<f64>,
-    line_x: Option<f64>,
-    has_text: bool,
-}
-
-impl PageTextBuilder {
-    fn new() -> Self {
-        Self {
-            text: String::new(),
-            chars: 0,
-            current_font: String::new(),
-            line_y: None,
-            line_x: None,
-            has_text: false,
-        }
-    }
-
-    fn push_str(&mut self, value: &str, max_remaining: usize) {
-        if self.chars >= max_remaining {
-            return;
-        }
-        let available = max_remaining - self.chars;
-        let mut count = 0usize;
-        for character in value.chars() {
-            if count >= available {
-                break;
-            }
-            self.text.push(character);
-            count += 1;
-        }
-        self.chars += count;
-    }
-
-    fn newline(&mut self, max_remaining: usize) {
-        if self.has_text && !self.text.ends_with('\n') {
-            self.push_str("\n", max_remaining);
-        }
-    }
-
-    fn space(&mut self, max_remaining: usize) {
-        if self.has_text && !self.text.is_empty() && !self.text.ends_with([' ', '\n', '\t']) {
-            self.push_str(" ", max_remaining);
-        }
-    }
-
-    fn show(&mut self, bytes: &[u8], fonts: &BTreeMap<String, FontDecoder>, max_remaining: usize) {
-        let decoder = fonts.get(&self.current_font);
-        let decoded = match decoder {
-            Some(decoder) => decoder.decode(bytes),
-            None => default_decode(bytes, false),
-        };
-        if decoded.is_empty() {
-            return;
-        }
-        self.push_str(&decoded, max_remaining);
-        self.has_text = true;
-    }
-
-    fn into_text(mut self) -> String {
-        while self.text.ends_with([' ', '\n', '\t']) {
-            self.text.pop();
-        }
-        self.text
-    }
-}
-
-fn extract_content_text(
-    content: &[u8],
-    fonts: &BTreeMap<String, FontDecoder>,
-    max_remaining: usize,
-) -> String {
-    let mut parser = ContentParser {
-        data: content,
-        position: 0,
-    };
-    let mut operands: Vec<ContentToken> = Vec::new();
-    let mut builder = PageTextBuilder::new();
-    while let Some(token) = parser.next_token(0) {
-        match token {
-            ContentToken::Operator(operator) => {
-                match operator.as_str() {
-                    "BT" => {
-                        builder.line_y = None;
-                        builder.line_x = None;
-                    }
-                    "ET" => {
-                        if builder.has_text && !builder.text.ends_with('\n') {
-                            builder.push_str("\n", max_remaining);
-                        }
-                    }
-                    "Tf" => {
-                        if let Some(ContentToken::Name(name)) = operands
-                            .iter()
-                            .rev()
-                            .find(|operand| matches!(operand, ContentToken::Name(_)))
-                        {
-                            builder.current_font = name.clone();
-                        }
-                    }
-                    "Tj" | "'" | "\"" => {
-                        if operator == "'" || operator == "\"" {
-                            builder.newline(max_remaining);
-                        }
-                        if let Some(ContentToken::String(bytes)) = operands
-                            .iter()
-                            .rev()
-                            .find(|operand| matches!(operand, ContentToken::String(_)))
-                        {
-                            builder.show(bytes, fonts, max_remaining);
-                        }
-                    }
-                    "TJ" => {
-                        if let Some(ContentToken::Array(items)) = operands.last() {
-                            for item in items {
-                                match item {
-                                    ContentToken::String(bytes) => {
-                                        builder.show(bytes, fonts, max_remaining);
-                                    }
-                                    ContentToken::Number(offset) if *offset <= -150.0 => {
-                                        builder.space(max_remaining);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    "Td" | "TD" => {
-                        let numbers: Vec<f64> = operands
-                            .iter()
-                            .filter_map(|operand| match operand {
-                                ContentToken::Number(value) => Some(*value),
-                                _ => None,
-                            })
-                            .collect();
-                        if numbers.len() >= 2 {
-                            let tx = numbers[numbers.len() - 2];
-                            let ty = numbers[numbers.len() - 1];
-                            if ty.abs() > 0.5 {
-                                builder.newline(max_remaining);
-                            } else if tx > 1.0 {
-                                builder.space(max_remaining);
-                            }
-                            builder.line_y = Some(ty);
-                            builder.line_x = Some(tx);
-                        }
-                    }
-                    "Tm" => {
-                        let numbers: Vec<f64> = operands
-                            .iter()
-                            .filter_map(|operand| match operand {
-                                ContentToken::Number(value) => Some(*value),
-                                _ => None,
-                            })
-                            .collect();
-                        if numbers.len() >= 6 {
-                            let x = numbers[numbers.len() - 2];
-                            let y = numbers[numbers.len() - 1];
-                            let new_line = builder
-                                .line_y
-                                .is_some_and(|previous| (previous - y).abs() > 0.5);
-                            if new_line {
-                                builder.newline(max_remaining);
-                            } else if builder.line_x.is_some_and(|previous| x - previous > 1.0) {
-                                builder.space(max_remaining);
-                            }
-                            builder.line_x = Some(x);
-                            builder.line_y = Some(y);
-                        }
-                    }
-                    "T*" => builder.newline(max_remaining),
-                    "BI" => {
-                        // Skip inline image data through the EI marker.
-                        if let Some(id) = find_token(parser.data, b"ID", parser.position) {
-                            let mut cursor = (id + 2).min(parser.data.len());
-                            if let Some(ei) = find_token(parser.data, b"EI", cursor) {
-                                cursor = ei + 2;
-                            } else {
-                                cursor = parser.data.len();
-                            }
-                            parser.position = cursor;
-                        }
-                    }
-                    _ => {}
-                }
-                operands.clear();
-            }
-            other => operands.push(other),
-        }
-    }
-    builder.into_text()
 }
 
 fn page_contents(objects: &BTreeMap<u32, PdfObject>, value: Option<&Value>) -> Vec<u8> {
@@ -1595,7 +932,10 @@ fn gap_map(counts: &[usize], texts: &[String], empty: &[usize]) -> String {
         let mut label = String::new();
         for previous in (0..a.saturating_sub(1)).rev() {
             if counts.get(previous).copied().unwrap_or(0) >= PDF_EMPTY_PAGE_CHARS {
-                let snippet: String = texts[previous]
+                let snippet: String = texts
+                    .get(previous)
+                    .map(String::as_str)
+                    .unwrap_or("")
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ")
@@ -1625,15 +965,13 @@ fn gap_map(counts: &[usize], texts: &[String], empty: &[usize]) -> String {
     lines.join("\n")
 }
 
-fn coverage_note(display_path: &str, texts: &[String]) -> (String, usize) {
-    if texts.len() < 2 {
-        let blank = texts.iter().filter(|text| text.trim().is_empty()).count();
+fn coverage_note(display_path: &str, pages: &[content::PageExtraction]) -> (String, usize) {
+    if pages.len() < 2 {
+        let blank = pages.iter().filter(|page| page.text_chars == 0).count();
         return (String::new(), blank);
     }
-    let counts: Vec<usize> = texts
-        .iter()
-        .map(|text| text.trim().chars().count())
-        .collect();
+    let counts: Vec<usize> = pages.iter().map(|page| page.text_chars).collect();
+    let texts: Vec<String> = pages.iter().map(|page| page.text.clone()).collect();
     let empty: Vec<usize> = counts
         .iter()
         .enumerate()
@@ -1654,7 +992,7 @@ even where section headers appear with empty bodies. Unreadable gaps, each label
 Decide which gaps you actually need — do NOT OCR or render everything. For the gaps that matter, render just that range with \
 `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` and inspect each image with the vision_analyze tool, \
 or use the ocr-and-documents skill (marker-pdf) for bulk OCR of large ranges.]\n",
-        gap_map(&counts, texts, &empty)
+        gap_map(&counts, &texts, &empty)
     );
     (note, n_empty)
 }
@@ -1676,20 +1014,25 @@ pub(super) fn extract(data: &[u8], display_path: &str) -> Result<PdfExtraction, 
     if pages.is_empty() {
         return Err(extraction_error("Not a valid PDF: no page objects found"));
     }
-    let mut page_texts = Vec::new();
+    let mut page_texts: Vec<content::PageExtraction> = Vec::new();
     let mut used_chars = 0usize;
     let mut output_truncated = false;
+    let mut total_images = 0usize;
+    let mut total_tables = 0usize;
     for page in &pages {
         if used_chars >= MAX_PDF_OUTPUT_CHARS {
             output_truncated = true;
             break;
         }
-        let fonts = parse_page_fonts(&objects, page.resources.as_ref());
         let content = page_contents(&objects, page.contents.as_ref());
         let remaining = MAX_PDF_OUTPUT_CHARS.saturating_sub(used_chars);
-        let text = extract_content_text(&content, &fonts, remaining);
-        used_chars = used_chars.saturating_add(text.chars().count());
-        page_texts.push(text);
+        let extraction =
+            content::extract_page_text(&content, &objects, page.resources.as_ref(), remaining);
+        used_chars = used_chars.saturating_add(extraction.text.chars().count());
+        total_images = total_images.saturating_add(extraction.images);
+        total_tables = total_tables.saturating_add(extraction.tables);
+        output_truncated |= extraction.truncated;
+        page_texts.push(extraction);
     }
     if page_texts.is_empty() {
         return Err(extraction_error("PDF contains no extractable text"));
@@ -1698,7 +1041,9 @@ pub(super) fn extract(data: &[u8], display_path: &str) -> Result<PdfExtraction, 
     let total_pages = total_pages.max(extracted_pages);
     let truncated = output_truncated || total_pages > extracted_pages;
     let (note, empty_pages) = coverage_note(display_path, &page_texts);
-    let all_empty = page_texts.iter().all(|text| text.trim().is_empty());
+    let all_empty = page_texts
+        .iter()
+        .all(|page| page.text_chars == 0 || page.text.trim().is_empty());
     if all_empty {
         let page_list = if extracted_pages == 1 {
             "1".to_owned()
@@ -1706,16 +1051,33 @@ pub(super) fn extract(data: &[u8], display_path: &str) -> Result<PdfExtraction, 
             format!("1-{extracted_pages}")
         };
         let quoted = shell_quote(display_path);
-        let warning = format!(
+        let mut text = format!(
             "[NEEDS OCR: pages {page_list} of this PDF are scanned images with no text layer — their content is MISSING below. \
 If the missing pages matter: render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n"
         );
+        let mut body = String::new();
+        for page in &page_texts {
+            let trimmed = page.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(trimmed);
+        }
+        if !body.is_empty() {
+            text.push_str(&body);
+            text.push('\n');
+        }
         return Ok(PdfExtraction {
-            text: warning,
+            text,
             pages: total_pages,
             empty_pages,
             truncated,
+            images: total_images,
+            tables: total_tables,
         });
     }
     let mut text = String::new();
@@ -1730,7 +1092,7 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
     }
     let mut body = String::new();
     for page in &page_texts {
-        let trimmed = page.trim();
+        let trimmed = page.text.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -1754,6 +1116,8 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
         pages: total_pages,
         empty_pages,
         truncated,
+        images: total_images,
+        tables: total_tables,
     })
 }
 
@@ -1785,7 +1149,7 @@ mod tests {
 
     #[test]
     fn applies_to_unicode_cmap_and_tj_spacing() {
-        let cmap = b"begincmap\n1 begincodespacerange <00> <ff> endcodespacerange\n2 beginbfchar <41> <0041> <42> <0042> endbfchar\nendcmap\n";
+        let cmap = b"begincmap\n1 begincodespacerange <00> <ff> endcodespacerange\n2 beginbfchar <41> <03a9> <42> <0042> endbfchar\nendcmap\n";
         // Use stored (uncompressed) stream for the CMap and content.
         let mut data = Vec::new();
         data.extend_from_slice(b"%PDF-1.4\n");
@@ -1812,7 +1176,8 @@ mod tests {
         );
         data.extend_from_slice(b"%%EOF\n");
         let result = extract(&data, "font.pdf").unwrap();
-        assert!(result.text.contains("AB"), "{}", result.text);
+        assert!(result.text.contains("ΩB"), "{}", result.text);
+        assert!(result.text.contains("Ω B"), "{}", result.text);
     }
 
     #[test]
@@ -1822,5 +1187,202 @@ mod tests {
         let result = extract(&data, "scan.pdf").unwrap();
         assert!(result.text.contains("NEEDS OCR"), "{}", result.text);
         assert_eq!(result.empty_pages, 1);
+    }
+
+    fn png_up_encoded(data: &[u8], columns: usize) -> Vec<u8> {
+        let columns = columns.max(1);
+        let mut previous = vec![0u8; columns];
+        let mut out = Vec::new();
+        for chunk in data.chunks(columns) {
+            let mut row = chunk.to_vec();
+            row.resize(columns, 0);
+            out.push(2);
+            for index in 0..columns {
+                out.push(row[index].wrapping_sub(previous[index]));
+            }
+            previous = row;
+        }
+        out
+    }
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn decodes_png_predictor_streams() {
+        let content = b"BT /F1 12 Tf 72 720 Td (Predictor layout text) Tj ET";
+        let encoded = png_up_encoded(content, 8);
+        let compressed = zlib_compress(&encoded);
+        let mut data = Vec::new();
+        data.extend_from_slice(b"%PDF-1.4\n");
+        data.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        data.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        data.extend_from_slice(b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n");
+        data.extend_from_slice(
+            format!(
+                "4 0 obj << /Length {} /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 8 >> >> stream\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(&compressed);
+        data.extend_from_slice(b"\nendstream endobj\n%%EOF\n");
+        let result = extract(&data, "predictor.pdf").unwrap();
+        assert!(
+            result.text.contains("Predictor layout text"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn expands_predictor_encoded_object_streams() {
+        let catalog = b"<< /Type /Catalog /Pages 2 0 R >>";
+        let pages = b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+        let page = b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>";
+        let header = format!(
+            "1 0 2 {} 3 {} ",
+            catalog.len() + 1,
+            catalog.len() + pages.len() + 2
+        );
+        let mut payload = header.into_bytes();
+        payload.extend_from_slice(catalog);
+        payload.push(b'\n');
+        payload.extend_from_slice(pages);
+        payload.push(b'\n');
+        payload.extend_from_slice(page);
+        let first = payload.len() - catalog.len() - 1 - pages.len() - 1 - page.len();
+        let encoded = png_up_encoded(&payload, 16);
+        let compressed = zlib_compress(&encoded);
+        let mut data = Vec::new();
+        data.extend_from_slice(b"%PDF-1.5\n");
+        data.extend_from_slice(
+            format!(
+                "5 0 obj << /Type /ObjStm /N 3 /First {first} /Length {} /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 16 >> >> stream\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(&compressed);
+        data.extend_from_slice(b"\nendstream endobj\n");
+        let content = b"BT /F1 12 Tf 72 720 Td (Object stream text) Tj ET";
+        data.extend_from_slice(
+            format!(
+                "4 0 obj << /Length {} >> stream\n{}\nendstream endobj\n%%EOF\n",
+                content.len(),
+                String::from_utf8_lossy(content)
+            )
+            .as_bytes(),
+        );
+        let result = extract(&data, "objstm.pdf").unwrap();
+        assert!(
+            result.text.contains("Object stream text"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn reconstructs_positioned_table_rows_as_markdown() {
+        let content = "BT /F1 10 Tf \
+            1 0 0 1 72 720 Tm (Name) Tj \
+            1 0 0 1 200 720 Tm (Score) Tj \
+            1 0 0 1 320 720 Tm (Grade) Tj \
+            1 0 0 1 72 700 Tm (Alice) Tj \
+            1 0 0 1 200 700 Tm (95) Tj \
+            1 0 0 1 320 700 Tm (A) Tj \
+            1 0 0 1 72 680 Tm (Bob) Tj \
+            1 0 0 1 200 680 Tm (88) Tj \
+            1 0 0 1 320 680 Tm (B) Tj ET";
+        let data = pdf_with(content);
+        let result = extract(&data, "table.pdf").unwrap();
+        assert!(
+            result.text.contains("| Name | Score | Grade |"),
+            "{}",
+            result.text
+        );
+        assert!(
+            result.text.contains("| --- | --- | --- |"),
+            "{}",
+            result.text
+        );
+        assert!(
+            result.text.contains("| Alice | 95 | A |"),
+            "{}",
+            result.text
+        );
+        assert!(result.text.contains("| Bob | 88 | B |"), "{}", result.text);
+        assert_eq!(result.tables, 1);
+    }
+
+    #[test]
+    fn renders_form_xobjects_and_image_placeholders() {
+        let form_content = b"BT /F2 12 Tf 72 700 Td (Inside form) Tj ET";
+        let page_content = b"BT /F1 12 Tf 72 720 Td (Before) Tj ET q /Fm1 Do Q q /Im1 Do Q";
+        let mut data = Vec::new();
+        data.extend_from_slice(b"%PDF-1.4\n");
+        data.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        data.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        data.extend_from_slice(
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm1 5 0 R /Im1 6 0 R >> >> /Contents 4 0 R >> endobj\n",
+        );
+        data.extend_from_slice(
+            format!(
+                "4 0 obj << /Length {} >> stream\n{}\nendstream endobj\n",
+                page_content.len(),
+                String::from_utf8_lossy(page_content)
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(
+            format!(
+                "5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /Font << /F2 7 0 R >> >> /Length {} >> stream\n{}\nendstream endobj\n",
+                form_content.len(),
+                String::from_utf8_lossy(form_content)
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(
+            b"6 0 obj << /Type /XObject /Subtype /Image /Width 320 /Height 240 /Length 0 >> stream\n\nendstream endobj\n",
+        );
+        data.extend_from_slice(b"%%EOF\n");
+        let result = extract(&data, "form.pdf").unwrap();
+        assert!(result.text.contains("Before"), "{}", result.text);
+        assert!(result.text.contains("Inside form"), "{}", result.text);
+        assert!(result.text.contains("[Image: 320x240]"), "{}", result.text);
+        assert_eq!(result.images, 1);
+    }
+
+    #[test]
+    fn image_only_pages_still_flag_ocr_and_keep_placeholder() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"%PDF-1.4\n");
+        data.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        data.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        data.extend_from_slice(
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >> endobj\n",
+        );
+        let page_content = b"q /Im1 Do Q";
+        data.extend_from_slice(
+            format!(
+                "4 0 obj << /Length {} >> stream\n{}\nendstream endobj\n",
+                page_content.len(),
+                String::from_utf8_lossy(page_content)
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(
+            b"6 0 obj << /Type /XObject /Subtype /Image /Width 10 /Height 20 /Length 0 >> stream\n\nendstream endobj\n%%EOF\n",
+        );
+        let result = extract(&data, "scan.pdf").unwrap();
+        assert!(result.text.contains("NEEDS OCR"), "{}", result.text);
+        assert!(result.text.contains("[Image: 10x20]"), "{}", result.text);
+        assert_eq!(result.empty_pages, 1);
+        assert_eq!(result.images, 1);
     }
 }
