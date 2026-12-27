@@ -254,8 +254,12 @@ fn sha256_prefix(text: &str) -> String {
         .collect()
 }
 
-fn env_secret(name: &str) -> Option<String> {
-    hermes_config::credentials::secret(name)
+fn profile_env_secret(root: &Path, name: &str) -> Option<String> {
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    profile_env
+        .resolve(name, |variable| std::env::var(variable).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 /// Resolve a provider's catalog endpoint and credential for model discovery.
@@ -271,36 +275,40 @@ pub fn catalog_credentials(profile_root: &Path, provider: &str) -> (String, Stri
     if let Some(profile) = profile
         && let Some(url) = profile
             .route_base_url_env
-            .and_then(env_secret)
-            .or_else(|| profile.aux_base_url_env.and_then(env_secret))
+            .and_then(|name| profile_env_secret(profile_root, name))
+            .or_else(|| {
+                profile
+                    .aux_base_url_env
+                    .and_then(|name| profile_env_secret(profile_root, name))
+            })
     {
         base_url = url.trim_end_matches('/').to_owned();
     }
     match canonical.as_str() {
         "xai-oauth" => {
-            if let Some(url) =
-                env_secret("HERMES_XAI_BASE_URL").or_else(|| env_secret("XAI_BASE_URL"))
+            if let Some(url) = profile_env_secret(profile_root, "HERMES_XAI_BASE_URL")
+                .or_else(|| profile_env_secret(profile_root, "XAI_BASE_URL"))
             {
                 base_url = url.trim_end_matches('/').to_owned();
             }
         }
         "qwen-oauth" => {
-            if let Some(url) = env_secret("HERMES_QWEN_BASE_URL") {
+            if let Some(url) = profile_env_secret(profile_root, "HERMES_QWEN_BASE_URL") {
                 base_url = url.trim_end_matches('/').to_owned();
             }
         }
         "minimax-oauth" => {
-            if let Some(url) = env_secret("HERMES_MINIMAX_BASE_URL") {
+            if let Some(url) = profile_env_secret(profile_root, "HERMES_MINIMAX_BASE_URL") {
                 base_url = url.trim_end_matches('/').to_owned();
             }
         }
         "nous" => {
-            if let Some(url) = env_secret("NOUS_INFERENCE_BASE_URL") {
+            if let Some(url) = profile_env_secret(profile_root, "NOUS_INFERENCE_BASE_URL") {
                 base_url = url.trim_end_matches('/').to_owned();
             }
         }
         "openai-codex" => {
-            if let Some(url) = env_secret("HERMES_CODEX_BASE_URL") {
+            if let Some(url) = profile_env_secret(profile_root, "HERMES_CODEX_BASE_URL") {
                 base_url = url.trim_end_matches('/').to_owned();
             }
         }
@@ -315,6 +323,15 @@ pub fn catalog_credentials(profile_root: &Path, provider: &str) -> (String, Stri
     ) && let Some(entry) = pool.peek(crate::pool::now())
     {
         key = entry.runtime_key().trim().to_owned();
+        if let Some(url) = entry
+            .inference_base_url
+            .as_deref()
+            .or(entry.base_url.as_deref())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            base_url = url.trim_end_matches('/').to_owned();
+        }
     }
     // 2. Provider credentials in the flat auth store.
     if key.is_empty()
@@ -373,7 +390,7 @@ pub fn catalog_credentials(profile_root: &Path, provider: &str) -> (String, Stri
         }
         key = variables
             .into_iter()
-            .find_map(env_secret)
+            .find_map(|name| profile_env_secret(profile_root, name))
             .unwrap_or_default();
     }
     (base_url, key, canonical)

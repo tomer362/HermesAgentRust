@@ -652,6 +652,132 @@ async fn dashboard_insights_corrupt_store_returns_structured_503() {
 }
 
 #[tokio::test]
+async fn dashboard_models_analytics_folds_aux_attaches_tool_calls_and_capabilities() {
+    let (_dir, root) = test_root();
+    let now = now_secs();
+    std::fs::write(
+        root.join("models_dev_cache.json"),
+        json!({
+            "openai": {
+                "id": "openai",
+                "name": "OpenAI",
+                "models": {
+                    "main-model": {
+                        "id": "main-model",
+                        "name": "Main Model",
+                        "family": "fixture-family",
+                        "reasoning": true,
+                        "tool_call": true,
+                        "attachment": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "limit": {"context": 123456, "output": 4096}
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let session_id: SessionId = "session-analytics".parse().unwrap();
+    {
+        let mut session = SqliteSession::open(root.clone(), session_id.clone(), false)
+            .await
+            .unwrap();
+        session
+            .append(&[Message::User {
+                content: "hello".to_owned(),
+            }])
+            .await
+            .unwrap();
+    }
+    let connection = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();
+    connection
+        .execute(
+            "UPDATE session_metadata SET source = 'cli', model = 'main-model', \
+             billing_provider = 'openai-api', started_at = ?1, ended_at = ?1 + 60, \
+             input_tokens = 150, output_tokens = 15, api_call_count = 2, tool_call_count = 2, \
+             estimated_cost_usd = 0.5, cost_status = 'estimated', \
+             cost_source = 'official_docs_snapshot' WHERE session_id = 'session-analytics'",
+            params![now - 100.0],
+        )
+        .unwrap();
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO session_model_usage(session_id, model, billing_provider, task, \
+             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, \
+             estimated_cost_usd, actual_cost_usd, api_call_count, cost_status, cost_source, last_seen) \
+             VALUES
+             ('session-analytics', 'main-model', 'openai-api', '', 100, 10, 0, 0, 0, 0.4, 0, 1, 'estimated', 'official_docs_snapshot', {now}),
+             ('session-analytics', 'main-model', 'openai-api', 'vision', 50, 5, 0, 0, 0, 0.05, 0, 1, 'estimated', 'official_docs_snapshot', {now}),
+             ('session-analytics', 'aux-only-model', 'gemini', 'compression', 70, 7, 0, 0, 0, 0.02, 0, 1, 'estimated', 'official_docs_snapshot', {now});"
+        ))
+        .unwrap();
+    drop(connection);
+
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+
+    let models: Value = client
+        .get(format!("{base}/api/analytics/models?days=30"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = models["models"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{models}");
+    // One folded row per (model, provider): aux tasks on main-model fold into its pair and
+    // sort by token volume, with the aux-only model visible after it.
+    let main = rows
+        .iter()
+        .find(|row| row["model"] == "main-model")
+        .unwrap();
+    assert_eq!(main["provider"], "openai-api");
+    assert_eq!(main["input_tokens"], 150);
+    assert_eq!(main["output_tokens"], 15);
+    assert_eq!(main["sessions"], 1);
+    assert_eq!(main["tool_calls"], 2);
+    assert_eq!(main["capabilities"]["supports_tools"], true);
+    assert_eq!(main["capabilities"]["supports_vision"], true);
+    assert_eq!(main["capabilities"]["supports_reasoning"], true);
+    assert_eq!(main["capabilities"]["context_window"], 123456);
+    assert_eq!(main["capabilities"]["model_family"], "fixture-family");
+    let aux = rows
+        .iter()
+        .find(|row| row["model"] == "aux-only-model")
+        .unwrap();
+    assert_eq!(aux["provider"], "gemini");
+    assert_eq!(aux["input_tokens"], 70);
+    assert_eq!(aux["sessions"], 1);
+    assert_eq!(aux["tool_calls"], 0);
+    assert_eq!(aux["capabilities"], json!({}));
+    assert_eq!(models["totals"]["distinct_models"], 2);
+    assert_eq!(models["totals"]["total_sessions"], 1);
+    assert_eq!(models["totals"]["total_tool_calls"], 2);
+
+    let usage: Value = client
+        .get(format!("{base}/api/analytics/usage?days=30"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let main = usage["by_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model"] == "main-model")
+        .unwrap();
+    assert_eq!(main["tool_calls"], 2);
+    assert_eq!(main["input_tokens"], 150);
+    assert_eq!(usage["totals"]["distinct_models"], 2);
+    assert_eq!(usage["by_task"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn dashboard_git_safe_read_routes() {
     let (_dir, root) = test_root();
     let repo = _dir.path().join("repo");

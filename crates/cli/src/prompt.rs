@@ -7,7 +7,7 @@
 //! deterministic by owning an injectable reader/writer pair instead of touching global stdio.
 
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 
 /// One line-oriented console, backed by real stdio in the binary and by in-memory buffers in
 /// unit tests. Output is flushed at every prompt so scripted input never races a buffered write.
@@ -15,6 +15,7 @@ pub struct Console<'a> {
     input: Box<dyn BufRead + 'a>,
     output: Box<dyn Write + 'a>,
     pushback: Option<String>,
+    tty: bool,
 }
 
 impl Console<'static> {
@@ -24,6 +25,7 @@ impl Console<'static> {
             input: Box::new(BufReader::new(io::stdin())),
             output: Box::new(io::stdout()),
             pushback: None,
+            tty: io::stdin().is_terminal(),
         }
     }
 }
@@ -36,7 +38,19 @@ impl<'a> Console<'a> {
             input,
             output,
             pushback: None,
+            tty: false,
         }
+    }
+
+    /// Whether the backing input is an interactive terminal.
+    pub(crate) fn is_tty(&self) -> bool {
+        self.tty
+    }
+
+    /// Borrow the underlying reader/writer pair (used to delegate a prompt flow without
+    /// copying scripted input or captured output).
+    pub(crate) fn split(&mut self) -> (&mut dyn BufRead, &mut dyn Write) {
+        (&mut *self.input, &mut *self.output)
     }
 
     /// Return one already-read answer to the next read (used when a menu treats an input as

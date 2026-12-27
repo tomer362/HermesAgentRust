@@ -125,6 +125,71 @@ changed.
   (`browser_model_lock` persisted in `session_metadata.model_config`), unchanged and covered
   by existing tests.
 
+### Dashboard model/provider administration depth (this slice)
+
+- **`/api/analytics/models` + folding consistency** (`crates/sqlite/src/usage_analytics.rs`,
+  `crates/gateway/src/api_server/dashboard/insights.rs`): model cards now resolve the six-field
+  models.dev capability object from the profile's cached registry/config (or `{}` when unknown),
+  carry `tool_calls` attributed from session metadata by `(model, provider)` with a by-model
+  fallback, fold auxiliary rows into matching `(model, billing_provider)` cards (aux-only models
+  keep their own row), fold zero-usage session-only rows into the single accounted provider pair,
+  and sort deterministically by token volume. `totals.distinct_models` counts distinct model
+  names across the merged card set (same for `/api/analytics/usage`), and both routes share the
+  same `usage_analytics_report` folding.
+- **Provider OAuth/token status routes** (`dashboard/providers_admin.rs`): `GET
+  /api/providers/oauth` lists the curated OAuth/account cards with non-secret status
+  (`token_preview` truncated to the last six characters/JWT tail, `logged_in`, source/label,
+  expiry, refresh flag; pool/stored auth-store status; env-var guard), `DELETE
+  /api/providers/oauth/{id}` clears stored provider auth (Anthropic removes only Hermes-minted
+  OAuth pool rows, preserving API-key and Claude Code rows; external/inherited/env logins refuse
+  with hints), and `POST .../{id}/start` + `GET .../{id}/poll/{session_id}` + `DELETE
+  .../sessions/{session_id}` run bounded in-memory device-code sessions through an injectable
+  `ProviderOAuthFlow` seam (`DashboardState::set_oauth_driver`). The default driver implements
+  the Nous Portal device-code request/one-shot poll and persists the credential; tests inject a
+  deterministic fake flow. `submit` refuses (no in-dashboard PKCE minting) and the Nous handoff
+  read reports no handoff.
+- **Custom-provider CRUD/validation/normalization** (`dashboard/custom_providers_admin.rs`):
+  `GET/POST /api/providers/custom-endpoints`, `POST .../{id}/activate`, `DELETE .../{id}`,
+  `POST .../validate` and `POST /api/providers/validate`. List rows cover `providers:` entries
+  (including dotted/colon keys), legacy `custom_providers:` rows and bare direct-config custom
+  routes with normalized `api_mode` (`transport` alias), models/default, key display (never a
+  literal secret), current marking and source. Upsert validates name/base URL/model/api mode/
+  context length/models/details/API key, resolves exact stored keys before slug fallback,
+  promotes legacy rows, merges model maps with `canonical_model`/`reasoning_effort` alias
+  metadata and `agent.reasoning_overrides`, keeps literal API keys out of `config.yaml` by
+  writing `.env` behind `key_env`, supports blank-key clear (removing the variable only when no
+  other block reads it), refuses origin moves without a replacement key, and writes through the
+  comment-preserving editor under the profile write lock. Validate probes loopback/HTTP
+  `/models` then the selected transport route (`chat_completions`/`codex_responses`/
+  `anthropic_messages`) and returns `model_details`; `/api/providers/validate` probes local
+  endpoints and the known credential endpoints.
+- **`POST /api/model/set` main switch normalization + catalog probing** (`models_admin.rs`):
+  main assignments resolve declared custom providers first (filling `base_url`), keep explicit
+  bare `custom`/`local` submitted URLs verbatim, keep unresolved `custom:*` model ids verbatim,
+  map unknown vendor-prefixed slugs onto the current aggregator (or OpenRouter only when its
+  credential exists), normalize model ids through `model_normalize`, reject cloud whitespace ids
+  and generation-only models, and validate against the merged provider catalog. The injectable
+  `ModelListingProbe` seam (`DashboardState::set_model_listing_probe`, default
+  `HttpModelListingProbe`) runs for loopback/config-resolved endpoints and tests; cached live
+  rows are revalidated too and an unlisted live model returns 400 while static/cache fallbacks
+  accept. `live_catalog::catalog_credentials` now resolves profile `.env` layers and prefers a
+  pooled credential's recorded base URL.
+- **Dynamic plugin auxiliary tasks** (`crates/tools/src/plugins/{worker_entry.py,host.rs}`,
+  `models_admin.rs`): the external worker bridge accepts
+  `ctx.register_auxiliary_task(key, display_name, description, defaults, inherit_from)`, the host
+  validates registrations through `hermes_config::auxiliary_task::build_plugin_auxiliary_task`
+  (reserved/duplicate keys rejected as diagnostics, bad bases degrade) and exposes
+  `auxiliary_task_registrations()`. With `plugins.isolation: host` and enabled plugins,
+  `GET /api/model/auxiliary` appends plugin rows (`label`, `hint`, `plugin`, `inherit_from`,
+  resolved `effective` route for inheriting rows); `POST /api/model/set` auxiliary assignment,
+  broadcast, `__reset__` and main-switch `stale_aux` include plugin task keys. Discovery is
+  fail-soft and in-process/no-plugin profiles keep the built-in 11-slot behavior.
+- **Per-session reasoning/service-tier passthrough** (`crates/gateway/src/api_server/sessions.rs`):
+  `POST /api/sessions/{id}/model` and confirmed chat locks now normalize top-level
+  `reasoning_effort`/`reasoning`/`service_tier`/`fast` fallbacks into the persisted
+  `browser_model_lock.model_options` map, so later turns that omit route/options still receive
+  the locked effort and tier; existing nested `model_options` behavior is unchanged.
+
 ### Live provider probe seam (`crates/providers/src/live_catalog.rs`)
 
 - `ModelListingProbe` trait + `HttpModelListingProbe`; `provider_model_ids_with_probe`
@@ -158,7 +223,16 @@ changed.
   preset preservation.
 - `crates/gateway/src/api_server/dashboard/models_admin_tests.rs`: loopback dashboard tests
   for model info/options metadata, pool/limit/usage, auxiliary assignment/reset validation,
-  MoA GET/PUT validation/preservation and expensive/data-training confirmations.
+  MoA GET/PUT validation/preservation, expensive/data-training confirmations, OAuth status/
+  disconnect/injected fake device flow, custom-endpoint CRUD/validation/origin-move/loopback
+  transport probes, main-switch normalization/catalog probing with a fake `ModelListingProbe`,
+  and dynamic plugin auxiliary tasks through a real host-isolation worker plugin.
+- `crates/gateway/src/api_server/dashboard/ops_tests.rs`: `/api/analytics/models` folding,
+  aux-only rows, tool-call attribution, capability metadata and distinct-model totals.
+- `crates/gateway/src/api_server/dashboard/chat_runtime_tests.rs`: top-level reasoning/service
+  tier lock persistence and reuse on later turns.
+- `crates/tools/tests/plugins_host.rs`: worker `register_auxiliary_task` metadata, inheritance
+  base, defaults and reserved-key diagnostic.
 - `crates/cli/tests/model_cli.rs`: cached catalog/pricing/capability display in JSON and
   human output.
 - Existing provider/dashboard/CLI tests were kept green; no test uses sleeps or external
@@ -175,11 +249,18 @@ changed.
   [`MODEL_PRICING_USAGE_DEPTH_PARITY.md`](MODEL_PRICING_USAGE_DEPTH_PARITY.md).
 - Account usage windows are read from the profile cache file; the background per-provider
   fetchers and cache-warming threads are not ported (`hermes usage` remains the fetch path).
-- Plugin auxiliary task discovery is not dynamic in the dashboard; only the built-in slot
-  list is exposed. MoA interactive CLI `configure`, `save_traces`/trace runtime and
+- Plugin auxiliary task discovery is bounded to `plugins.isolation: host` with enabled plugins
+  (the external Python worker); `in_process` profiles do not execute Python registrations and
+  keep the built-in slots. MoA interactive CLI `configure`, `save_traces`/trace runtime and
   `privacy_filter` runtime behavior remain outside this module.
-- Per-session model locks do not add reasoning/service-tier hot-swap beyond the existing
-  `model_options` passthrough; live session recomputation remains with the runtime.
-- Dashboard model contract/state analytics routes (`/api/analytics/models`), provider OAuth,
-  custom-provider CRUD and full `/api/model/set` main switch normalization/catalog probing
-  remain recorded dashboard gaps.
+- Per-session locks persist reasoning/service-tier options, but live-session provider hot-swap
+  side effects and transport support beyond chat-completions/codex-responses remain runtime
+  boundaries.
+- Provider OAuth routes implement the curated catalog and Nous device-code flow only; xAI /
+  MiniMax / Codex start routes return guidance to the CLI, PKCE submit and the Nous guest
+  handoff poller remain unported, and `?profile=` sibling scoping is not added. Custom endpoint
+  live validation soft-accepts an unlisted model on a reachable custom `/models` list, bare
+  custom URL assignments do not auto-register a named endpoint row, and live `/api/model/set`
+  probing runs for loopback/config-resolved endpoints or injected probes by default rather
+  than dialing arbitrary cloud hosts. `/api/analytics/models` still has no `?profile=` sibling
+  scope.

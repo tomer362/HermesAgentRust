@@ -1,8 +1,10 @@
 //! `hermes status` — a one-screen component status with a full report.
 //!
 //! Mirrors the pinned upstream `hermes_cli/status.py` summary and the sections the port can
-//! back: environment, terminal, API keys, auth providers, platforms, cron, sessions, a gateway
-//! health probe and deep store checks. PID/lock liveness and network probes remain gaps.
+//! back: environment, terminal, API keys, auth providers, Nous Tool Gateway, platforms, cron,
+//! sessions, a gateway health probe and bounded deep probes (`status_probes`; see
+//! `docs/parity/STATUS_DEEP_PROBES_PARITY.md`). PID/lock liveness and plugin-registered
+//! platform/terminal probes remain gaps.
 
 use std::path::Path;
 
@@ -102,6 +104,16 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
     };
     kv("Platforms:", &platform_text);
     kv("Jobs:", &cron_summary(root));
+
+    // Network probes only run for `--deep`; `--full` derives the local Nous Tool Gateway state
+    // without touching the network. Both reuse the same configured-platform list as the summary.
+    let probe_report = if deep {
+        Some(crate::status_probes::deep_report(root, &config, &env, &platforms).await)
+    } else if full {
+        Some(crate::status_probes::local_report(root, &config, &env))
+    } else {
+        None
+    };
 
     if full || deep {
         println!();
@@ -223,6 +235,14 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
             }
         }
 
+        if let Some(report) = &probe_report {
+            println!();
+            println!("◆ Nous Tool Gateway");
+            kv("Nous Portal:", &report.nous_identity.rendered());
+            kv("Managed tools:", &report.nous_managed_tools);
+            kv("Tool Gateway:", &report.nous_gateway.rendered());
+        }
+
         println!();
         println!("◆ Cron");
         kv("Jobs:", &cron_summary(root));
@@ -261,36 +281,28 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
                 Ok(jobs) => kv("Cron store:", &format!("parses {} job(s)", jobs.len())),
                 Err(error) => kv("Cron store:", &format!("could not read: {error:#}")),
             }
-            match hermes_config::credentials::secret("OPENROUTER_API_KEY") {
-                Some(key) => {
-                    let client = reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(10))
-                        .build();
-                    match client {
-                        Ok(client) => match client
-                            .get("https://openrouter.ai/api/v1/models")
-                            .bearer_auth(key)
-                            .send()
-                            .await
-                        {
-                            Ok(response) if response.status().is_success() => {
-                                kv("OpenRouter:", "reachable")
-                            }
-                            Ok(response) => {
-                                kv("OpenRouter:", &format!("error ({})", response.status()))
-                            }
-                            Err(error) => kv("OpenRouter:", &format!("error: {error}")),
-                        },
-                        Err(error) => kv("OpenRouter:", &format!("error: {error}")),
-                    }
-                }
-                None => kv("OpenRouter:", "no key configured"),
-            }
+            let openrouter = probe_report
+                .as_ref()
+                .and_then(|report| report.openrouter.as_deref())
+                .unwrap_or("not probed");
+            kv("OpenRouter:", openrouter);
             let address = std::net::SocketAddr::from(([127, 0, 0, 1], 18789));
             let in_use =
                 std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))
                     .is_ok();
             kv("Port 18789:", if in_use { "in use" } else { "available" });
+
+            println!();
+            println!("◆ Platform Connections");
+            if let Some(report) = &probe_report {
+                if report.platforms.is_empty() {
+                    kv("Platforms:", "none configured");
+                } else {
+                    for row in &report.platforms {
+                        kv(&format!("{}:", row.label), &row.rendered());
+                    }
+                }
+            }
         }
     } else {
         println!("  Run 'hermes status --full' for every section");

@@ -12,19 +12,23 @@
 //! multi-server supervisor and the shared per-profile connections that CLI, gateway, RPC and
 //! cron sessions draw their tools from.
 
+pub mod audit;
 pub mod cache;
 pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod content;
+pub mod elicitation_form;
 pub mod events;
 pub mod host;
 pub mod inbound;
 pub mod interactive;
+pub mod interactive_session;
 pub mod oauth;
 pub mod oauth_session;
 pub mod protocol;
 pub mod registry;
+pub mod sampling;
 pub mod schema;
 pub mod security;
 pub mod session;
@@ -60,6 +64,10 @@ pub use content::{
     CallToolResult, MCP_MEDIA_MAX_B64_CHARS, MCP_MEDIA_MAX_BYTES, ValidatedMedia, base_media_mime,
     sanitize_error, tool_error_json, validate_media_block, validate_resource_blob,
 };
+pub use elicitation_form::{
+    ElicitationConfig, FieldKind, FormField, FormOutcome, MAX_CHOICES, MAX_QUESTIONS, MAX_REASKS,
+    ask_form, coerce_answer, parse_form,
+};
 pub use events::{
     EventConsentRequest, EventsConsentHandler, FnEventsConsent, callback_base, new_webhook_secret,
     refresh_due_at, refresh_server_subscriptions, refresh_sleep_seconds, route_name,
@@ -76,6 +84,10 @@ pub use interactive::{
     SamplingResponse, ScriptedSamplingHandler, ServerRequestHandler, format_elicitation_summary,
     safe_consent_content, validate_elicitation_content, validate_root_uri,
     validate_sampling_response,
+};
+pub use interactive_session::{
+    CallContextGuard, CallContextSlot, ContextProgressHandler, ElicitationMetrics,
+    SessionElicitationHandler, SessionInteractiveContext, SessionSamplingHandler,
 };
 pub use oauth::{
     AuthorizationPrompt, AuthorizationPromptFn, CIMD_CLIENT_METADATA_URL, CIMD_PORTS,
@@ -96,12 +108,20 @@ pub use protocol::{
     result_protocol_version,
 };
 pub use registry::{McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
+pub use sampling::{
+    AuxiliarySamplingBackend, ModelSamplingHandler, SamplingBackend, SamplingBackendReply,
+    SamplingBackendRequest, SamplingCallContext, SamplingConfig, SamplingLogLevel, SamplingMetrics,
+    SamplingToolCall, convert_sampling_messages,
+};
 pub use schema::{
     AdaptedTool, adapt_server_tools, adapt_tool, adapt_utility_tool, normalize_input_schema,
     utility_tool_specs,
 };
 pub use security::{validate_mcp_server_entry, validate_suspicious_mcp_server_entry};
-pub use session::{McpSelection, SessionTools, server_name, session_tools, shutdown_sessions};
+pub use session::{
+    McpSelection, SessionTools, server_name, session_tools, session_tools_with_context,
+    shutdown_sessions,
+};
 pub use supervisor::{
     MaintenanceAction, McpSupervisor, SupervisedServer, SupervisedServerSnapshot, SupervisorPolicy,
     SupervisorState, SupervisorTimers, SystemSupervisorTimers, supervised_from_client,

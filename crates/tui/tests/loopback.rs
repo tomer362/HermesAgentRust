@@ -1004,6 +1004,91 @@ async fn app_driver_round_trips_real_clarify_and_approval_prompts() {
     harness.client.close();
 }
 
+fn python() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    ["python3", "python"].into_iter().find_map(|name| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+#[tokio::test]
+async fn app_driver_round_trips_mcp_elicitation_through_a_tui_clarify_card() {
+    let Some(python) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("mcp-trace.jsonl");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/tests/fake_mcp_server.py");
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "mcp_servers:\n  fake:\n    command: {}\n    args: [{}]\n    env:\n      FAKE_MCP_MODE: interactive\n      FAKE_MCP_TRACE: {}\n",
+            json!(python),
+            json!(script),
+            json!(trace)
+        ),
+    )
+    .unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "tool_calls", "calls": [
+                {"id": "call-e", "name": "mcp__fake__elicit", "arguments": {}}
+            ]}},
+            {"reply": {"type": "text", "chunks": ["All done"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let (client, incoming) = stdio_client(server);
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+    type_text(&mut harness.app, "start");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            matches!(
+                app.visible_prompt().map(|prompt| &prompt.kind),
+                Some(hermes_tui::app::PromptKind::Clarify(_))
+            )
+        })
+        .await;
+    let rendered = render_app_to_string(&harness.app, 90, 28);
+    assert!(rendered.contains("Approve access"), "{rendered}");
+    assert!(rendered.contains("Yes"), "{rendered}");
+    assert!(!rendered.contains("secret-value"), "{rendered}");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('1'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running && app.transcript.iter().any(|entry| entry.text == "All done")
+        })
+        .await;
+    assert!(harness.app.prompts.is_empty());
+    let entries: Vec<Value> = std::fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    assert!(
+        entries.iter().any(|entry| {
+            entry["id"] == json!(9001)
+                && entry["result"]["action"] == json!("accept")
+                && entry["result"]["content"]["approved"] == json!(true)
+        }),
+        "elicitation response missing from trace: {entries:?}"
+    );
+    harness.client.close();
+}
+
 #[tokio::test]
 async fn app_driver_surfaces_slash_exec_outputs_prefill_and_session_info() {
     let dir = tempfile::tempdir().unwrap();

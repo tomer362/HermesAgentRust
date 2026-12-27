@@ -19,6 +19,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::config::{LifecycleConfig, ServerConfig};
 use super::content::{
@@ -31,6 +32,7 @@ use super::interactive::{
     SamplingRequest, ServerRequestHandler, validate_elicitation_content, validate_root_uri,
     validate_sampling_response,
 };
+use super::interactive_session::{CallContextGuard, CallContextSlot, SessionInteractiveContext};
 use super::protocol::{
     FrameTransport, ProtocolMode, STATELESS_PROTOCOL_VERSION, is_acceptable_discover_version,
     is_modern_handshake_rejection, is_supported_protocol_version, result_protocol_version,
@@ -61,6 +63,8 @@ pub struct ClientOptions {
     pub roots: Option<Arc<dyn RootsProvider>>,
     /// Optional progress callback receiving parsed `notifications/progress` updates.
     pub progress: Option<Arc<dyn ProgressHandler>>,
+    /// Shared per-connection slot used to bind each tool call's interactive session context.
+    pub call_context: Option<Arc<CallContextSlot>>,
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -73,6 +77,7 @@ impl std::fmt::Debug for ClientOptions {
             .field("server_requests", &self.server_requests.is_some())
             .field("roots", &self.roots.is_some())
             .field("progress", &self.progress.is_some())
+            .field("call_context", &self.call_context.is_some())
             .finish()
     }
 }
@@ -432,6 +437,7 @@ pub enum McpError {
         data: Option<Value>,
     },
     Closed(String),
+    Cancelled(String),
 }
 
 impl std::fmt::Display for McpError {
@@ -454,6 +460,7 @@ impl std::fmt::Display for McpError {
                 None => write!(formatter, "MCP error {code}: {message}"),
             },
             Self::Closed(message) => write!(formatter, "MCP connection closed: {message}"),
+            Self::Cancelled(message) => write!(formatter, "MCP request cancelled: {message}"),
         }
     }
 }
@@ -468,7 +475,9 @@ impl McpError {
             Self::Config(_) => true,
             Self::Rpc { code, .. } => *code != -32603,
             Self::Protocol(_) => true,
-            Self::Transport(_) | Self::Timeout { .. } | Self::Closed(_) => false,
+            Self::Transport(_) | Self::Timeout { .. } | Self::Closed(_) | Self::Cancelled(_) => {
+                false
+            }
         }
     }
 
@@ -1602,6 +1611,25 @@ impl McpClient {
         self.options.events_consent.clone()
     }
 
+    /// Bind one tool call's interactive context into the shared slot (restored on drop).
+    pub fn activate_call_context(
+        &self,
+        context: Arc<SessionInteractiveContext>,
+    ) -> Option<CallContextGuard> {
+        self.options
+            .call_context
+            .as_ref()
+            .map(|slot| slot.enter(Some(context)))
+    }
+
+    /// Unique progress token for one tool call.
+    pub fn fresh_progress_token(&self) -> Value {
+        json!(format!(
+            "hermes-progress-{}",
+            self.next_id.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
     pub fn initialize_result(&self) -> Option<&InitializeResult> {
         self.initialize_result.as_ref()
     }
@@ -1642,8 +1670,8 @@ impl McpClient {
             return Ok(result.clone());
         }
         let mut client_capabilities = Map::new();
-        if self.options.sampling.is_some() {
-            client_capabilities.insert("sampling".to_owned(), json!({}));
+        if let Some(sampling) = self.options.sampling.as_ref() {
+            client_capabilities.insert("sampling".to_owned(), sampling.sampling_capability());
         }
         if self.options.elicitation.is_some() {
             client_capabilities.insert("elicitation".to_owned(), json!({}));
@@ -1840,9 +1868,33 @@ impl McpClient {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, McpError> {
+        self.request_internal(method, params, timeout, None).await
+    }
+
+    async fn request_internal(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         if let Some(remote) = &self.remote {
-            let outcome = remote.request(id, method, params, timeout).await;
+            let outcome = match cancel {
+                Some(cancel) => {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            self.send_cancellation(id, "Request cancelled").await;
+                            return Err(McpError::Cancelled(format!(
+                                "request '{method}' was cancelled"
+                            )));
+                        }
+                        outcome = remote.request(id, method, params, timeout) => outcome,
+                    }
+                }
+                None => remote.request(id, method, params, timeout).await,
+            };
             if matches!(outcome, Err(McpError::Timeout { .. })) {
                 self.send_cancellation(id, "Request timed out").await;
             }
@@ -1902,7 +1954,26 @@ impl McpClient {
                 .await
                 .unwrap_or_else(|_| Err(self.closed_error("MCP server closed before responding")))
         };
-        match tokio::time::timeout(timeout, future).await {
+        let outcome = if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                outcome = tokio::time::timeout(timeout, future) => Some(outcome),
+            }
+        } else {
+            Some(tokio::time::timeout(timeout, future).await)
+        };
+        let Some(outcome) = outcome else {
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            self.send_cancellation(id, "Request cancelled").await;
+            return Err(McpError::Cancelled(format!(
+                "request '{method}' was cancelled"
+            )));
+        };
+        match outcome {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => {
                 self.pending
@@ -1961,6 +2032,20 @@ impl McpClient {
         timeout: Duration,
         progress_token: Value,
     ) -> Result<Value, McpError> {
+        self.request_with_progress_and_cancel(method, params, timeout, progress_token, None)
+            .await
+    }
+
+    /// Index a `_meta.progressToken` into `params` and send the request with optional
+    /// cancellation (sending `notifications/cancelled` when the token fires).
+    pub async fn request_with_progress_and_cancel(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        progress_token: Value,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, McpError> {
         if !progress_token.is_string() && !progress_token.is_number() {
             return Err(McpError::Config(
                 "progress token must be a string or number".to_owned(),
@@ -1984,7 +2069,7 @@ impl McpClient {
         };
         meta.insert("progressToken".to_owned(), progress_token);
         object.insert("_meta".to_owned(), Value::Object(meta));
-        self.request(method, Some(Value::Object(object)), timeout)
+        self.request_internal(method, Some(Value::Object(object)), timeout, cancel)
             .await
     }
 
@@ -1995,17 +2080,58 @@ impl McpClient {
         arguments: Value,
         progress_token: Value,
     ) -> Result<CallToolResult, McpError> {
+        self.call_tool_with_progress_and_cancel(tool_name, arguments, progress_token, None)
+            .await
+    }
+
+    /// Invoke a tool with progress notifications and optional turn cancellation.
+    pub async fn call_tool_with_progress_and_cancel(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        progress_token: Value,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<CallToolResult, McpError> {
         let arguments = if arguments.is_null() {
             json!({})
         } else {
             arguments
         };
         let result = self
-            .request_with_progress(
+            .request_with_progress_and_cancel(
                 "tools/call",
                 Some(json!({"name": tool_name, "arguments": arguments})),
                 self.tool_timeout,
                 progress_token,
+                cancel,
+            )
+            .await?;
+        if !result.is_object() {
+            return Err(McpError::Protocol(
+                "tools/call result was not a JSON object".to_owned(),
+            ));
+        }
+        Ok(CallToolResult::from_json(&result))
+    }
+
+    /// Invoke a tool with optional turn cancellation and no progress token.
+    pub async fn call_tool_with_cancel(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<CallToolResult, McpError> {
+        let arguments = if arguments.is_null() {
+            json!({})
+        } else {
+            arguments
+        };
+        let result = self
+            .request_internal(
+                "tools/call",
+                Some(json!({"name": tool_name, "arguments": arguments})),
+                self.tool_timeout,
+                cancel,
             )
             .await?;
         if !result.is_object() {

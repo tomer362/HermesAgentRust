@@ -19,13 +19,16 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, StreamExt};
 use hermes_tools::mcp::{
-    CallToolResult, ClientOptions, ElicitationResponse, FnElicitationHandler, FnProgressHandler,
-    FnRootsProvider, FnSamplingHandler, HostInteractiveRegistry, HostSamplingHandler,
-    InMemoryServer, InMemoryTransport, McpClient, McpError, McpRoot, OAuthConfig, OAuthToken,
-    SamplingRequest, SamplingResponse, ServerConfig, TokenStorage, validate_sampling_response,
+    CallContextSlot, CallToolResult, ClientOptions, ContextProgressHandler, ElicitationResponse,
+    FnElicitationHandler, FnProgressHandler, FnRootsProvider, FnSamplingHandler,
+    HostInteractiveRegistry, HostSamplingHandler, InMemoryServer, InMemoryTransport, ListedTool,
+    McpClient, McpError, McpRoot, McpTool, OAuthConfig, OAuthToken, SamplingRequest,
+    SamplingResponse, ServerConfig, SessionInteractiveContext, TokenStorage, ToolFilter, TrustTier,
+    adapt_server_tools, builtin_tool_names, validate_sampling_response,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
 
 fn spawn_router(app: Router) -> String {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1047,6 +1050,122 @@ async fn roots_list_fails_closed_without_provider() {
         .expect("server task did not finish")
         .unwrap();
     client.shutdown().await;
+}
+
+/* ----------------------------- Session call context hooks ----------------------------- */
+
+#[tokio::test]
+async fn call_context_binds_progress_and_cancel_for_shared_session_tools() {
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel_tx, mut cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (transport, server) = InMemoryTransport::pair();
+    let server_task = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move {
+            let init = recv_json(&server).await;
+            respond(
+                &server,
+                &init,
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "ctx-fake"}
+                }),
+            );
+            let initialized = recv_json(&server).await;
+            assert_eq!(initialized["method"], "notifications/initialized");
+            let call = recv_json(&server).await;
+            assert_eq!(call["method"], "tools/call");
+            assert_eq!(call["params"]["name"], "slow");
+            let token = call["params"]["_meta"]["progressToken"].clone();
+            assert!(token.is_string(), "missing progress token: {call}");
+            server.send_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": token,
+                    "progress": 1,
+                    "total": 2,
+                    "message": "stage token=secret-value"
+                }
+            }));
+            let cancelled = recv_json(&server).await;
+            assert_eq!(cancelled["method"], "notifications/cancelled");
+            assert_eq!(cancelled["params"]["requestId"], call["id"]);
+            assert!(
+                cancelled["params"]["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("cancelled")
+            );
+            let _ = cancel_tx.send(());
+            server.close();
+        }
+    });
+    let slot = CallContextSlot::new();
+    let options = ClientOptions {
+        call_context: Some(Arc::clone(&slot)),
+        progress: Some(Arc::new(ContextProgressHandler::new(Arc::clone(&slot)))),
+        ..Default::default()
+    };
+    let client = Arc::new(
+        McpClient::connect_with_transport("ctx", &mem_config(), transport, options)
+            .await
+            .unwrap(),
+    );
+    let context = SessionInteractiveContext::new();
+    context.set_progress(Arc::new(FnProgressHandler(move |update| {
+        let _ = progress_tx.send(update.clone());
+    })));
+    let listed = ListedTool {
+        name: "slow".to_owned(),
+        description: String::new(),
+        input_schema: None,
+        read_only_hint: false,
+        annotations: None,
+    };
+    let adapted = adapt_server_tools(
+        "ctx",
+        &[listed],
+        &ToolFilter::default(),
+        &builtin_tool_names(),
+    )
+    .remove(0);
+    let tool = McpTool::new(adapted, Arc::clone(&client), TrustTier::Full)
+        .with_call_context(Arc::clone(&context));
+    let cancel = CancellationToken::new();
+    let cancel_for_call = cancel.clone();
+    let tool_for_call = tool.clone();
+    let mut call_future = Box::pin(async move {
+        tool_for_call
+            .call_for_model_with_cancel(&json!({}), Some(cancel_for_call))
+            .await
+    });
+    let update = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            update = progress_rx.recv() => update,
+            result = &mut call_future => panic!("tool finished before progress: {result}"),
+        }
+    })
+    .await
+    .expect("timed out waiting for progress")
+    .expect("progress channel closed");
+    assert_eq!(update.progress, 1.0);
+    assert_eq!(update.total, Some(2.0));
+    assert_eq!(update.message.as_deref(), Some("stage [REDACTED]"));
+    // Simulate the runtime's cancellation select dropping the in-flight tool future. The
+    // dropped future's guard must still cancel the detached request and notify the server.
+    drop(call_future);
+    let _ = cancel;
+    tokio::time::timeout(Duration::from_secs(2), cancel_rx.recv())
+        .await
+        .expect("timed out waiting for cancellation notice")
+        .expect("cancel channel closed");
+    tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("server task did not finish")
+        .unwrap();
+    drop(tool);
 }
 
 /* ----------------------------- Host registry + in-memory server ----------------------------- */

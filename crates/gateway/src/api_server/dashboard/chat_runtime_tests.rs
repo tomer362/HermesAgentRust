@@ -835,3 +835,111 @@ async fn dashboard_stream_clarify_card_answer_and_asset_controls() {
         );
     }
 }
+
+#[tokio::test]
+async fn dashboard_session_model_lock_persists_top_level_reasoning_and_service_tier() {
+    let (_dir, root) = test_root();
+    let (base_url, requests) = scripted_provider(vec![
+        ScriptedReply::Text("first".to_owned()),
+        ScriptedReply::Text("second".to_owned()),
+    ])
+    .await;
+    write_config(&root, &base_url, "");
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = client();
+    let (status, created) = body(
+        client
+            .post(format!("{base}/api/sessions"))
+            .json(&json!({"id": "chat-top-opt", "source": "dashboard"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    // Top-level fallbacks on the model-lock route become part of the persisted lock options.
+    let (status, lock) = body(
+        client
+            .post(format!("{base}/api/sessions/chat-top-opt/model"))
+            .json(&json!({
+                "provider": "fixture",
+                "model": "locked-top",
+                "reasoning_effort": "high",
+                "service_tier": "priority"
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lock}");
+    assert_eq!(
+        lock["runtime"]["reasoning"],
+        json!({"enabled": true, "effort": "high"})
+    );
+    assert_eq!(lock["runtime"]["service_tier"], "priority");
+
+    let (status, response) = body(
+        client
+            .post(format!("{base}/api/sessions/chat-top-opt/chat"))
+            .json(&json!({"message": "uses lock"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["message"]["content"], "first");
+    assert_eq!(response["runtime"]["model"], "locked-top");
+    assert_eq!(
+        response["runtime"]["reasoning"],
+        json!({"enabled": true, "effort": "high"})
+    );
+    assert_eq!(response["runtime"]["service_tier"], "priority");
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["model"], "locked-top");
+        assert_eq!(recorded[0]["reasoning_effort"], "high");
+        assert_eq!(recorded[0]["service_tier"], "priority");
+    }
+
+    // `fast: true` and `reasoning_effort: none` normalize into the persisted lock too.
+    let (status, lock) = body(
+        client
+            .post(format!("{base}/api/sessions/chat-top-opt/model"))
+            .json(&json!({
+                "provider": "fixture",
+                "model": "locked-fast",
+                "reasoning_effort": "none",
+                "fast": true
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lock}");
+    assert_eq!(lock["runtime"]["reasoning"], json!({"enabled": false}));
+    assert_eq!(lock["runtime"]["service_tier"], "priority");
+    let (status, response) = body(
+        client
+            .post(format!("{base}/api/sessions/chat-top-opt/chat"))
+            .json(&json!({"message": "uses updated lock"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["runtime"]["model"], "locked-fast");
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1]["model"], "locked-fast");
+        assert_eq!(recorded[1]["reasoning_effort"], "none");
+        assert_eq!(recorded[1]["service_tier"], "priority");
+    }
+}

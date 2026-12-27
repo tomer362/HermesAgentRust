@@ -1231,6 +1231,22 @@ impl App {
                 ..
             } => self.complete_turn(text, usage, &status, error, recoverable, response_previewed),
             GatewayEvent::RequestCancel { .. } => Vec::new(),
+            GatewayEvent::McpProgress {
+                progress,
+                total,
+                message,
+                ..
+            } => {
+                if let Some(message) = message {
+                    self.set_notice(format!("MCP: {message}"));
+                } else if let Some(total) = total.filter(|total| *total > 0.0) {
+                    self.set_notice(format!(
+                        "MCP progress: {:.0}%",
+                        (progress / total * 100.0).clamp(0.0, 100.0)
+                    ));
+                }
+                Vec::new()
+            }
             GatewayEvent::SessionInfo { info, .. } => {
                 self.merge_session_info(info);
                 Vec::new()

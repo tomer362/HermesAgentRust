@@ -1186,3 +1186,46 @@ async fn in_process_mode_records_discovered_manifests_without_loading() {
     assert!(host.worker_pid().await.is_none());
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn plugin_auxiliary_task_registration_validates_and_reports_metadata() {
+    let config = host_state_config("host", &["aux_plugin"]);
+    let temp = write_profile(&config);
+    let init = r#"
+def register(ctx):
+    ctx.register_auxiliary_task(
+        "aux_side",
+        display_name="Side model",
+        description="side model for aux",
+        defaults={"timeout": 7},
+        inherit_from="compression",
+    )
+    ctx.register_auxiliary_task("aux_plain", display_name="Plain model", description="plain")
+    ctx.register_auxiliary_task("compression", display_name="Reserved")
+"#;
+    write_plugin(
+        temp.path(),
+        "aux_plugin",
+        "name: aux_plugin\nversion: 1.0.0\ndescription: aux plugin\n",
+        init,
+    );
+    let host = load_host(temp.path(), &config, default_options(temp.path(), &config)).await;
+    assert_eq!(host.loaded_plugins().await, ["aux_plugin"]);
+    let tasks = host.auxiliary_task_registrations().await;
+    let keys: Vec<&str> = tasks.iter().map(|task| task.key.as_str()).collect();
+    assert_eq!(keys, ["aux_plain", "aux_side"]);
+    let side = tasks.iter().find(|task| task.key == "aux_side").unwrap();
+    assert_eq!(side.display_name, "Side model");
+    assert_eq!(side.description, "side model for aux");
+    assert_eq!(side.inherit_from.as_deref(), Some("compression"));
+    assert_eq!(side.defaults["timeout"], 7);
+    assert_eq!(side.plugin_key, "aux_plugin");
+    assert!(
+        host.diagnostics()
+            .iter()
+            .any(|diag| diag.message.contains("reserved for a built-in task")),
+        "{:?}",
+        host.diagnostics()
+    );
+    host.shutdown().await;
+}

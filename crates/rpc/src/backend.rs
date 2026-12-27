@@ -77,6 +77,9 @@ pub trait PromptClient: Send + Sync {
     ) -> Option<String> {
         None
     }
+
+    /// Best-effort MCP `notifications/progress` relay for tools running inside a turn.
+    fn mcp_progress(&self, _update: &hermes_tools::mcp::ProgressUpdate) {}
 }
 
 pub struct TurnRunRequest {
@@ -149,6 +152,8 @@ pub struct ProfileBackend {
     /// `delegate_task` tool dispatches into.
     subagent_registry_slot: Option<Arc<std::sync::Mutex<Option<Arc<BackgroundSubagentRegistry>>>>>,
     subagent_runner: std::sync::Mutex<Option<Arc<HostBackgroundRunner>>>,
+    /// Shared host/UI registry for server-initiated MCP sampling/elicitation requests.
+    mcp_host: Option<Arc<hermes_tools::mcp::HostInteractiveRegistry>>,
 }
 
 impl ProfileBackend {
@@ -163,11 +168,20 @@ impl ProfileBackend {
             processes,
             subagent_registry_slot: None,
             subagent_runner: std::sync::Mutex::new(None),
+            mcp_host: None,
         }
     }
 
     pub fn with_fixture(mut self, fixture: PathBuf) -> Self {
         self.fixture = Some(fixture);
+        self
+    }
+
+    pub fn with_mcp_host(
+        mut self,
+        registry: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
+    ) -> Self {
+        self.mcp_host = Some(registry);
         self
     }
 
@@ -284,7 +298,12 @@ impl TurnRunner for ProfileBackend {
         events: mpsc::Sender<TurnEvent>,
         cancel: CancellationToken,
     ) -> std::result::Result<TurnOutcome, TurnFailure> {
-        let prepared = match self.prepare(&request).await {
+        let mcp_context = hermes_tools::mcp::SessionInteractiveContext::new();
+        mcp_context.set_session_id(request.session_id.as_str());
+        if let Some(host) = self.mcp_host.as_ref() {
+            mcp_context.set_host_registry(Arc::clone(host));
+        }
+        let prepared = match self.prepare(&request, &mcp_context).await {
             Ok(prepared) => prepared,
             Err(error) => return Err(TurnFailure::failed(format!("{error:#}"))),
         };
@@ -314,6 +333,7 @@ impl TurnRunner for ProfileBackend {
             ),
             Err(_) => SessionApprovals::new(request.session_id.clone(), approval_timeout),
         };
+        mcp_context.set_cancel(Some(cancel.clone()));
         let tools = ProfileTools {
             inner: tools,
             approvals,
@@ -380,15 +400,25 @@ struct Prepared {
     clarify_timeout: Option<Duration>,
 }
 
-struct ClientApprovalPrompt<'a> {
-    prompt: &'a Arc<dyn PromptClient>,
+struct ClientApprovalPrompt {
+    prompt: Arc<dyn PromptClient>,
     timeout: Duration,
 }
 
 #[async_trait]
-impl ApprovalPrompt for ClientApprovalPrompt<'_> {
+impl ApprovalPrompt for ClientApprovalPrompt {
     async fn ask(&self, session: &SessionId, request: &ApprovalRequest<'_>) -> PromptChoice {
         self.prompt.approval(session, request, self.timeout).await
+    }
+}
+
+struct ClientProgress {
+    prompt: Arc<dyn PromptClient>,
+}
+
+impl hermes_tools::mcp::ProgressHandler for ClientProgress {
+    fn on_progress(&self, update: &hermes_tools::mcp::ProgressUpdate) {
+        self.prompt.mcp_progress(update);
     }
 }
 
@@ -429,7 +459,7 @@ impl ToolDispatcher for ProfileTools {
         };
         if self.inner.is_terminal(call) {
             let adapter = ClientApprovalPrompt {
-                prompt,
+                prompt: Arc::clone(prompt),
                 timeout: self.timeout,
             };
             return self
@@ -454,7 +484,7 @@ impl ToolDispatcher for ProfileTools {
             return self.inner.approve_external(session, call).await;
         };
         let adapter = ClientApprovalPrompt {
-            prompt,
+            prompt: Arc::clone(prompt),
             timeout: self.timeout,
         };
         let question = ApprovalRequest {
@@ -489,7 +519,11 @@ impl ToolDispatcher for ProfileTools {
 }
 
 impl ProfileBackend {
-    async fn prepare(&self, request: &TurnRunRequest) -> Result<Prepared> {
+    async fn prepare(
+        &self,
+        request: &TurnRunRequest,
+        mcp_context: &Arc<hermes_tools::mcp::SessionInteractiveContext>,
+    ) -> Result<Prepared> {
         let root = self.profile_root.clone();
         let session =
             match SqliteSession::open(root.clone(), request.session_id.clone(), true).await {
@@ -598,9 +632,10 @@ impl ProfileBackend {
                 toolsets.push(Toolset::CODE_EXECUTION);
             }
         }
-        let mcp = hermes_tools::mcp::session_tools(
+        let mcp = hermes_tools::mcp::session_tools_with_context(
             &root,
             &hermes_tools::mcp::McpSelection::Configured(selected.clone()),
+            Some(Arc::clone(mcp_context)),
         )
         .await;
         for problem in &mcp.problems {
@@ -872,6 +907,19 @@ impl ProfileBackend {
             },
             ..ReliabilityPolicy::default()
         };
+        if let Some(prompt) = request.prompts.as_ref() {
+            mcp_context.set_clarify(Arc::new(ClientClarifyPrompt {
+                prompt: Arc::clone(prompt),
+                timeout: clarify_timeout,
+            }));
+            mcp_context.set_approval(Arc::new(ClientApprovalPrompt {
+                prompt: Arc::clone(prompt),
+                timeout: approval_timeout,
+            }));
+            mcp_context.set_progress(Arc::new(ClientProgress {
+                prompt: Arc::clone(prompt),
+            }));
+        }
         Ok(Prepared {
             session,
             model,

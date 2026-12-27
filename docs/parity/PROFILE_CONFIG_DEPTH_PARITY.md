@@ -34,6 +34,11 @@ Upstream pinned at `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10
 - CLI identity editing (`crates/cli/src/profile_cmd.rs`, `crates/cli/src/main.rs`):
   `hermes profile soul <name> [--text TEXT | --file PATH] [--agents]` reads or atomically
   replaces `SOUL.md` / `AGENTS.md`.
+- Shell completion profile directory (`crates/cli/src/main.rs`,
+  `crates/cli/src/completion.rs`, `crates/cli/tests/completion_cli.rs`) resolves the selected
+  state root (including when `--state-dir` points at a selected `profiles/<name>` directory,
+  `--profile` is passed, or `HERMES_RUST_HOME` supplies it) and completes profiles under
+  `<state-root>/profiles` instead of the hardcoded upstream default.
 
 ### Export / import archives
 
@@ -78,7 +83,11 @@ Upstream pinned at `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10
   preserving removal of administrator-pinned leaves).
 - `hermes config migrate`:
   - step 34 now scrubs `agent.system_prompt` when it verbatim-equals a rendered built-in or
-    user-defined personality prompt (in addition to resetting `display.personality`);
+    user-defined personality prompt (root `personalities` then `agent.personalities` overlay,
+    neutral aliases and scalar normalization mirrored from upstream) in addition to resetting
+    `display.personality`;
+  - interactive required-env prompts, new-optional-env offers (masked for password entries) and
+    skill-setting offers run through the injectable console (`config_interactive.rs`);
   - bulk writes drop managed-pinned leaves before persisting and print the upstream
     "managed setting(s) were not saved" note.
 - Dashboard `PUT /api/config` refuses updates to administrator-pinned keys with a 400 naming the
