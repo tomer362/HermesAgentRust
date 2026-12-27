@@ -207,6 +207,27 @@ impl VisionAnalyze {
         };
         let mut bytes = resolved.bytes;
         let mut mime = resolved.mime;
+        match mime.as_str() {
+            "image/bmp" | "image/x-icon" => {
+                if let Ok((image, _)) = image_codec::decode_image(&bytes)
+                    && let Ok(png) = image_codec::encode_png(&image)
+                {
+                    bytes = png;
+                    mime = "image/png".to_owned();
+                }
+            }
+            "image/heic" | "image/avif" | "image/tiff" | "image/svg+xml" => {
+                return error_envelope(
+                    "image",
+                    &format!(
+                        "Error analyzing image: {}",
+                        unsupported_image_format_guidance(&mime)
+                    ),
+                    None,
+                );
+            }
+            _ => {}
+        }
         let mut crop_offset: Option<CropOffset> = None;
         if let Some([x1, y1, x2, y2]) = region_values {
             let (image, _) = match image_codec::decode_image(&bytes) {
@@ -1082,6 +1103,15 @@ fn is_image_size_error(error: &str) -> bool {
     .any(|hint| lower.contains(hint))
 }
 
+fn unsupported_image_format_guidance(mime: &str) -> String {
+    match mime {
+        "image/heic" => "This is a HEIC/HEIF image (common for iPhone photos), which vision models cannot read directly, and no HEIF decoder is installed in this build. Convert the image to PNG/JPEG first and retry.".to_owned(),
+        "image/avif" => "This is an AVIF image, which vision models cannot read directly, and no AV1 decoder is installed in this build. Convert the image to PNG/JPEG first and retry.".to_owned(),
+        "image/svg+xml" => "This is an SVG, which vision models cannot read directly, and no SVG rasterizer is installed in this build. Convert the SVG to PNG first — e.g. open it in a browser and screenshot it — then re-run vision_analyze on the PNG.".to_owned(),
+        other => format!("Image format {other:?} is not supported by the vision API and could not be converted to PNG. Convert it to PNG or JPEG and try again."),
+    }
+}
+
 fn error_envelope(kind: &str, error: &str, model: Option<&str>) -> String {
     let error_msg = media::bounded_redacted(error);
     let lower = error_msg.to_ascii_lowercase();
@@ -1256,6 +1286,30 @@ mod tests {
         assert!(is_image_size_error(
             "Error analyzing image: HTTP 413 payload too large"
         ));
+    }
+
+    #[test]
+    fn unsupported_codec_guidance_names_the_missing_decoder() {
+        assert!(
+            unsupported_image_format_guidance("image/heic")
+                .to_lowercase()
+                .contains("heic")
+        );
+        assert!(
+            unsupported_image_format_guidance("image/avif")
+                .to_lowercase()
+                .contains("avif")
+        );
+        assert!(
+            unsupported_image_format_guidance("image/svg+xml")
+                .to_lowercase()
+                .contains("svg")
+        );
+        assert!(
+            unsupported_image_format_guidance("image/tiff")
+                .to_lowercase()
+                .contains("png or jpeg")
+        );
     }
 
     #[test]

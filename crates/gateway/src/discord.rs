@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -63,9 +64,10 @@ pub use commands::{
 pub use debounce::{BotTagDebounce, default_text_batch_delays, parse_delay_seconds};
 pub use forum::{DEFAULT_FORUM_TITLE, FORUM_CHANNEL_TYPE, derive_forum_thread_name};
 pub use interactions::{
-    approval_card, channel_keys_from_interaction, clarify_card, component_chat_context,
-    component_check_auth, interaction_channel_id, interaction_role_ids, interaction_user_id,
-    interaction_user_name, slash_authorization, slash_confirm_card,
+    AuthorizationRefresh, LiveAuth, LiveAuthCallback, approval_card, channel_keys_from_interaction,
+    clarify_card, component_chat_context, component_check_auth, interaction_channel_id,
+    interaction_role_ids, interaction_user_id, interaction_user_name, slash_authorization,
+    slash_confirm_card,
 };
 pub use liveness::{
     ConnectionHealth, LivenessConfig, WatchdogState, parse_liveness_f64, parse_liveness_u32,
@@ -510,6 +512,7 @@ pub struct DiscordPlatform {
     profile: Option<PathBuf>,
     media_policy: Option<MediaPolicy>,
     allow_private_urls: bool,
+    configured_proxy: Option<String>,
     allowed_users: Mutex<HashSet<String>>,
     allowed_roles: Mutex<HashSet<String>>,
     configured_allowed_users: HashSet<String>,
@@ -529,6 +532,12 @@ pub struct DiscordPlatform {
     pending_clarify: Mutex<HashMap<String, String>>,
     clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
     approval_sessions: Mutex<HashMap<String, String>>,
+    live_auth: Mutex<Option<LiveAuthCallback>>,
+    authorization_refresh: Mutex<Option<AuthorizationRefresh>>,
+    pending_reactions: Mutex<HashSet<(String, String)>>,
+    app_lock: Mutex<Option<crate::platform_lock::ScopedLockGuard>>,
+    lock_dir: Option<PathBuf>,
+    transcode_tools: Option<media::TranscodeTools>,
 }
 
 #[derive(Clone, Debug)]
@@ -1044,6 +1053,7 @@ impl DiscordPlatform {
             profile: None,
             media_policy: None,
             allow_private_urls: false,
+            configured_proxy: None,
             allowed_users: Mutex::new(HashSet::new()),
             allowed_roles: Mutex::new(HashSet::new()),
             configured_allowed_users: HashSet::new(),
@@ -1063,6 +1073,12 @@ impl DiscordPlatform {
             pending_clarify: Mutex::default(),
             clarify_registry: Mutex::default(),
             approval_sessions: Mutex::default(),
+            live_auth: Mutex::default(),
+            authorization_refresh: Mutex::default(),
+            pending_reactions: Mutex::default(),
+            app_lock: Mutex::default(),
+            lock_dir: None,
+            transcode_tools: None,
         })
     }
 
@@ -1085,6 +1101,66 @@ impl DiscordPlatform {
     pub fn with_allow_private_urls(mut self, allow: bool) -> Self {
         self.allow_private_urls = allow;
         self
+    }
+
+    /// Override the scoped lock directory (tests and explicit deployments).
+    #[must_use]
+    pub fn with_lock_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.lock_dir = Some(dir.into());
+        self
+    }
+
+    /// Register the live authorization probe used by component/slash interactions.
+    #[must_use]
+    pub fn with_live_auth(
+        mut self,
+        callback: impl Fn(&str) -> Option<bool> + Send + Sync + 'static,
+    ) -> Self {
+        self.live_auth = Mutex::new(Some(std::sync::Arc::new(callback)));
+        self
+    }
+
+    /// Register the pre-interaction authorization snapshot refresh callback.
+    #[must_use]
+    pub fn with_authorization_refresh(
+        mut self,
+        callback: impl Fn() -> (HashSet<String>, HashSet<String>) + Send + Sync + 'static,
+    ) -> Self {
+        self.authorization_refresh = Mutex::new(Some(std::sync::Arc::new(callback)));
+        self
+    }
+
+    /// Inject external transcode tools (tests and deterministic deployments).
+    #[must_use]
+    pub fn with_transcode_tools(mut self, tools: media::TranscodeTools) -> Self {
+        self.transcode_tools = Some(tools);
+        self
+    }
+
+    fn transcode_tools(&self) -> media::TranscodeTools {
+        self.transcode_tools
+            .clone()
+            .unwrap_or_else(media::TranscodeTools::discover)
+    }
+
+    fn refresh_authorization_snapshot(&self) {
+        let refresh = self
+            .authorization_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(refresh) = refresh else {
+            return;
+        };
+        let (users, roles) = refresh();
+        *self
+            .allowed_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = users;
+        *self
+            .allowed_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = roles;
     }
 
     /// Connect-time allowlist snapshot used by component/slash authorization helpers.
@@ -1122,12 +1198,14 @@ impl DiscordPlatform {
     /// Rebuild the HTTP client with an explicit YAML `platforms.discord.proxy_url`.
     #[must_use]
     pub fn with_proxy_url(mut self, configured: Option<&str>) -> Self {
-        if let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty())
-            && let Ok(client) = crate::proxy::client_builder("DISCORD_PROXY", Some(configured))
+        if let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty()) {
+            self.configured_proxy = Some(configured.to_owned());
+            if let Ok(client) = crate::proxy::client_builder("DISCORD_PROXY", Some(configured))
                 .connect_timeout(Duration::from_secs(10))
                 .build()
-        {
-            self.client = client;
+            {
+                self.client = client;
+            }
         }
         self
     }
@@ -1773,33 +1851,94 @@ impl DiscordPlatform {
 
     /// Add the in-progress reaction (👀) when reactions are enabled.
     pub async fn processing_started(&self, chat_id: &str, message_id: &str) -> bool {
-        self.react_inner(chat_id, message_id, REACTION_PENDING, false)
+        let ok = self
+            .react_inner(chat_id, message_id, REACTION_PENDING, false)
             .await
-            .success
+            .success;
+        if ok {
+            let mut pending = self
+                .pending_reactions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.len() >= MAX_DEDUP_IDS {
+                pending.clear();
+            }
+            pending.insert((chat_id.to_owned(), message_id.to_owned()));
+        }
+        ok
     }
 
-    /// Swap 👀 for ✅/❌ when the turn completes.
+    async fn remove_pending_reaction(&self, chat_id: &str, message_id: &str) {
+        // One bounded retry: a transient DELETE failure must not leave 👀 beside the final emoji.
+        for _ in 0..2 {
+            if self
+                .react_inner(chat_id, message_id, REACTION_PENDING, true)
+                .await
+                .success
+            {
+                return;
+            }
+        }
+    }
+
+    /// Best-effort removal of all processing lifecycle reactions (disconnect and error cleanup).
+    pub async fn cleanup_processing_reactions(&self, chat_id: &str, message_id: &str) -> bool {
+        self.pending_reactions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(chat_id.to_owned(), message_id.to_owned()));
+        let mut removed = false;
+        for emoji in [REACTION_PENDING, REACTION_SUCCESS, REACTION_FAILURE] {
+            removed |= self
+                .react_inner(chat_id, message_id, emoji, true)
+                .await
+                .success;
+        }
+        removed
+    }
+
+    /// Swap 👀 for ✅/❌ when the turn completes. Pending cleanup always runs first; if the final
+    /// reaction fails, lifecycle reactions are cleaned up instead of leaving a stuck 👀.
     pub async fn processing_completed(
         &self,
         chat_id: &str,
         message_id: &str,
         success: bool,
     ) -> bool {
-        let _ = self
-            .react_inner(chat_id, message_id, REACTION_PENDING, true)
-            .await;
-        self.react_inner(
-            chat_id,
-            message_id,
-            if success {
-                REACTION_SUCCESS
-            } else {
-                REACTION_FAILURE
-            },
-            false,
-        )
-        .await
-        .success
+        if !self.config.reactions {
+            return false;
+        }
+        self.pending_reactions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(chat_id.to_owned(), message_id.to_owned()));
+        self.remove_pending_reaction(chat_id, message_id).await;
+        let emoji = if success {
+            REACTION_SUCCESS
+        } else {
+            REACTION_FAILURE
+        };
+        let result = self.react_inner(chat_id, message_id, emoji, false).await;
+        if !result.success {
+            let _ = self.cleanup_processing_reactions(chat_id, message_id).await;
+            return false;
+        }
+        result.success
+    }
+
+    async fn cleanup_pending_reactions(&self) {
+        let pending: Vec<(String, String)> = {
+            let mut pending = self
+                .pending_reactions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.drain().collect()
+        };
+        for (chat_id, message_id) in pending {
+            let _ = self
+                .cleanup_processing_reactions(&chat_id, &message_id)
+                .await;
+        }
     }
 
     async fn edit_message_inner(
@@ -2058,6 +2197,9 @@ impl DiscordPlatform {
             max_bytes: self.config.max_attachment_bytes,
             require_slack_cdn: false,
             max_redirects: 3,
+            proxy_platform_env: Some("DISCORD_PROXY"),
+            configured_proxy: self.configured_proxy.clone(),
+            ..FetchPolicy::default()
         }
     }
 
@@ -2159,6 +2301,76 @@ impl DiscordPlatform {
         None
     }
 
+    /// Native Discord voice message (`flags=8192`) for Ogg/Opus audio (or ffmpeg-transcoded input),
+    /// including real stream duration and the waveform placeholder upstream sends. Returns `None`
+    /// when the bytes cannot become Ogg/Opus or the voice POST fails so the caller falls back to a
+    /// regular playable file attachment.
+    async fn try_send_voice_message(
+        &self,
+        target: &str,
+        bytes: &[u8],
+        extension: &str,
+        reply_to: Option<&str>,
+    ) -> Option<SendResult> {
+        let (ogg, duration) = match media::ogg_opus_duration(bytes) {
+            Some(duration) => (bytes.to_vec(), duration),
+            None => {
+                let tools = self.transcode_tools();
+                let converted = media::transcode_audio_bytes_to_ogg_opus_with_tools(
+                    &tools,
+                    bytes,
+                    extension,
+                    "48k",
+                    Duration::from_secs(30),
+                )?;
+                let duration = media::ogg_opus_duration(&converted)?;
+                (converted, duration)
+            }
+        };
+        let waveform = base64::engine::general_purpose::STANDARD.encode([128u8; 256]);
+        let mut payload = json!({
+            "flags": 8192,
+            "allowed_mentions": self.config.allowed_mentions.payload(),
+            "attachments": [{
+                "id": "0",
+                "filename": "voice-message.ogg",
+                "duration_secs": (duration * 100.0).round() / 100.0,
+                "waveform": waveform,
+            }],
+        });
+        if let Some(reply_to) = reply_to.filter(|value| !value.trim().is_empty()) {
+            payload["message_reference"] = json!({
+                "message_id": reply_to.trim(),
+                "fail_if_not_exists": false,
+            });
+        }
+        let part = reqwest::multipart::Part::bytes(ogg)
+            .file_name("voice-message.ogg")
+            .mime_str("audio/ogg")
+            .ok()?;
+        let form = reqwest::multipart::Form::new()
+            .text("payload_json", payload.to_string())
+            .part("files[0]", part);
+        let path = format!("channels/{target}/messages");
+        match self
+            .request_multipart(&path, form, Duration::from_secs(60))
+            .await
+        {
+            Ok(message) => {
+                let message_id = id_text(message.get("id"));
+                self.record_bot_thread(target);
+                Some(SendResult::ok(message_id))
+            }
+            Err(error) => {
+                eprintln!(
+                    "[discord] Voice message upload failed, falling back to file: {}",
+                    redact(&error.to_string(), self.token())
+                );
+                None
+            }
+        }
+    }
+
     /// Upload a media attachment natively (multipart `payload_json` + `files[0]`).
     pub async fn send_media_with(
         &self,
@@ -2249,6 +2461,19 @@ impl DiscordPlatform {
                 .await;
             self.record_send_outcome(reply_to, metadata, &result);
             return result;
+        }
+        if media_attachment.kind == MessageType::Voice {
+            let extension = Path::new(&default_name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("bin");
+            if let Some(result) = self
+                .try_send_voice_message(&target, &bytes, extension, reply_to)
+                .await
+            {
+                self.record_send_outcome(reply_to, metadata, &result);
+                return result;
+            }
         }
         let mut payload = json!({
             "content": caption.unwrap_or(""),
@@ -2441,6 +2666,9 @@ impl DiscordPlatform {
         let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
         let token = payload.get("token").and_then(Value::as_str).unwrap_or("");
         let kind = payload.get("type").and_then(Value::as_i64).unwrap_or(0);
+        if kind == 2 || kind == 3 {
+            self.refresh_authorization_snapshot();
+        }
         let allowed_users = self
             .allowed_users
             .lock()
@@ -2451,6 +2679,14 @@ impl DiscordPlatform {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let live_auth_callback = self
+            .live_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let live_auth: Option<LiveAuth<'_>> = live_auth_callback
+            .as_deref()
+            .map(|callback| callback as LiveAuth<'_>);
         if kind == 2 {
             let env = |name: &str| self.env_value(name);
             let allowed_channels: HashSet<String> =
@@ -2465,7 +2701,7 @@ impl DiscordPlatform {
                 &ignored_channels,
                 false,
                 &env,
-                None,
+                live_auth,
             ) {
                 let _ = self
                     .interaction_callback(
@@ -2499,7 +2735,14 @@ impl DiscordPlatform {
             return true;
         }
         let env = |name: &str| self.env_value(name);
-        if !component_check_auth(payload, &allowed_users, &allowed_roles, false, &env, None) {
+        if !component_check_auth(
+            payload,
+            &allowed_users,
+            &allowed_roles,
+            false,
+            &env,
+            live_auth,
+        ) {
             let _ = self
                 .interaction_callback(
                     id,
@@ -3537,57 +3780,104 @@ impl Platform for DiscordPlatform {
     }
 
     async fn connect(&self) -> Result<bool> {
-        let me = match self
-            .request(
-                reqwest::Method::GET,
-                "users/@me",
-                None,
-                Duration::from_secs(30),
-            )
-            .await
-        {
-            Ok(me) => me,
-            Err(error) if error.status == Some(401) => {
-                return Err(anyhow::Error::new(error).context("Discord rejected the bot token"));
-            }
-            Err(error) => return Err(anyhow::Error::new(error).context("Discord users/@me")),
-        };
-        let id = id_text(me.get("id")).context("Discord users/@me returned no user id")?;
-        let info = BotInfo {
-            id,
-            username: me
-                .get("username")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        };
-        *self
-            .bot
+        let lock_dir = self
+            .lock_dir
+            .clone()
+            .unwrap_or_else(crate::platform_lock::default_lock_dir);
+        let already_locked = self
+            .app_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info);
-        if self.gateway_url.is_none()
-            && let Ok(gateway) = self
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        let mut acquired_new_lock = false;
+        if !already_locked {
+            match crate::platform_lock::acquire_scoped_lock(
+                &lock_dir,
+                crate::platform_lock::DISCORD_BOT_TOKEN_SCOPE,
+                &self.token,
+                self.profile.as_deref(),
+            )? {
+                crate::platform_lock::LockOutcome::Acquired(guard) => {
+                    *self
+                        .app_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
+                    acquired_new_lock = true;
+                }
+                crate::platform_lock::LockOutcome::Conflict { message, .. } => {
+                    anyhow::bail!("Discord bot token is already in use: {message}");
+                }
+            }
+        }
+        let result: Result<()> = async {
+            let me = match self
                 .request(
                     reqwest::Method::GET,
-                    "gateway/bot",
+                    "users/@me",
                     None,
-                    Duration::from_secs(15),
+                    Duration::from_secs(30),
                 )
                 .await
-            && let Some(url) = gateway
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|url| !url.trim().is_empty())
-        {
+            {
+                Ok(me) => me,
+                Err(error) if error.status == Some(401) => {
+                    return Err(anyhow::Error::new(error).context("Discord rejected the bot token"));
+                }
+                Err(error) => return Err(anyhow::Error::new(error).context("Discord users/@me")),
+            };
+            let id = id_text(me.get("id")).context("Discord users/@me returned no user id")?;
+            let info = BotInfo {
+                id,
+                username: me
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
             *self
-                .resolved_gateway_url
+                .bot
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url.to_owned());
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info);
+            if self.gateway_url.is_none()
+                && let Ok(gateway) = self
+                    .request(
+                        reqwest::Method::GET,
+                        "gateway/bot",
+                        None,
+                        Duration::from_secs(15),
+                    )
+                    .await
+                && let Some(url) = gateway
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.trim().is_empty())
+            {
+                *self
+                    .resolved_gateway_url
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url.to_owned());
+            }
+            let _ = self.resolve_allowed_usernames().await;
+            Ok(())
         }
-        let _ = self.resolve_allowed_usernames().await;
+        .await;
+        if let Err(error) = result {
+            if acquired_new_lock {
+                self.app_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+            }
+            return Err(error);
+        }
         Ok(true)
     }
 
     async fn disconnect(&self) -> Result<()> {
+        self.cleanup_pending_reactions().await;
+        self.app_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         Ok(())
     }
 

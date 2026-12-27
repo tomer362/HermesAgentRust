@@ -97,8 +97,9 @@ Rust gateway while preserving the existing Discord/Slack/Telegram text behavior 
   cross-signing/key verification, approval/model/choice reaction prompts, catch-up replay windows,
   proxies, rich HTML/markdown rendering, room display-name resolution, and preserving named-group
   DM conflict rules.
-- Shared media: DNS-pinning against rebinding at connect time, magic-byte validation/transcoding,
-  Docker path translation, remote sandbox fetches, and connector download roots.
+- Shared media: remote sandbox fetches remain unported; DNS-pinning against rebinding at connect
+  time, magic-byte validation/transcoding, Docker path translation and connector download roots
+  are implemented in `docs/parity/PLATFORM_EXTENSIONS_GAPS.md` (platform/media follow-up slice).
 - Slash-confirm decisions are still recorded/finalized locally; clarify button taps resolve the
   live gateway clarify queue and approval cards/text replies resolve the shared gateway approval
   registry (see the gateway clarify slice below and `docs/parity/GATEWAY_APPROVAL_PARITY.md`).

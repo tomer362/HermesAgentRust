@@ -136,17 +136,107 @@ preserving existing text transport behavior.
 - Media unit tests: magic sniffing, HTML/HEIC cache rejection, BMP transcode, audio extension
   sniffing and connector-root policy trust.
 
-## Remaining gaps
+## Remaining gaps (after the follow-up depth slice below)
 
-- Discord: voice/Opus, bot-loop guard outer bound beyond the tag window, live interaction
-  authorization callback (snapshot/env reload only), reaction cleanup on errors, cross-process
-  Discord bot-token lock, archived-thread discovery during missed-message scan (cached active
-  threads are scanned), and full approval requester-binding/retirement lifecycle beyond the shared
-  gateway approval registry binding (`docs/parity/GATEWAY_APPROVAL_PARITY.md`).
-- Slack: stream-finalize word-boundary edge case, voice clips, full workspace-scoped caches for
-  every minor Web API surface (channel-team mapping covers key resolve/thread/send/edit/reaction/
-  upload/actions paths), and full `slack_tokens.json` metadata beyond token/team identity.
-- Shared media: DNS-pinning against rebinding at connect time, HEIC/AVIF/TIFF/SVG transcoding,
-  ffmpeg audio/voice transcoding, Docker path translation and remote sandbox fetches.
+- Discord: bot-loop guard outer bound beyond the tag window; full approval requester-binding/
+  retirement lifecycle beyond the shared gateway approval registry binding
+  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); private archived thread listing (only public
+  archived threads are discovered during missed-message scans); voice-channel playback/libopus
+  loading (voice-message upload + ffmpeg transcode seam are ported); interaction snapshot refresh
+  is host-provided rather than an automatic config-file watcher.
+- Slack: stream continuation after a rejected finalize posts a word-boundary tail as a fresh
+  message (stale preview cannot be deleted through the Web API); full `slack_tokens.json` metadata
+  beyond token/team identity; voice clips are classified and cached as audio (no separate native
+  Slack voice-note upload API).
+- Shared media: HEIC/AVIF/TIFF/SVG transcoding requires an external ffmpeg/rasterizer
+  (`rsvg-convert` or `inkscape`) and returns explicit guidance when absent; remote sandbox
+  fetches (SSH/Modal/Daytona/Vercel) are not ported.
+- Tools vision: HEIC/AVIF/TIFF/SVG are structurally validated and rejected with codec-specific
+  conversion guidance (no built-in HEIC/AVIF/TIFF/SVG decoder).
 - Approval and clarify interactions are bound to live gateway waiters
   (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); slash-confirm decisions remain local-only.
+
+---
+
+# Platform messaging and shared-media follow-up depth slice
+
+Bounded follow-up on branch `feat/platform-media-followups` closing the media/platform gaps
+above without changing existing transport, authz, streaming or recovery contracts.
+
+## Implemented
+
+### Shared media (`crates/gateway/src/media.rs`, `media/docker.rs`, `media/transcode.rs`, `crates/tools/src/media.rs`, `crates/tools/src/web/safety.rs`, `crates/gateway/src/proxy.rs`)
+- **Connect-time DNS pinning**: media downloads build a dedicated reqwest client whose resolver
+  validates every DNS answer at connect time (`safety::pinned_client_builder`) and rejects
+  metadata/private answers even when the pre-fetch URL check passed (DNS rebinding). Redirects
+  stay manual with per-hop validation, the bearer is still stripped on cross-origin generic
+  redirects, and platform proxy resolution (`proxy::apply_proxy`) is preserved. The URL pre-check
+  and resolver share an injectable lookup seam for deterministic loopback tests.
+- **Image validation/transcoding**: bounded ISO-BMFF `ftyp` brand scan (compatible AVIF/AV1 brands
+  win over generic HEIF brands; scan bounded by the declared box size), baseline TIFF IFD layout
+  validation, and safe-SVG validation (rejects scripts, event handlers, external references,
+  DOCTYPE/ENTITY, `foreignObject`, script URLs). Elided/unavailable decoders fail explicitly in
+  the cache writer before mislabeling bytes. HEIC/AVIF/TIFF go through bounded ffmpeg `-> PNG`
+  transcoding and SVG through `rsvg-convert`/`inkscape`; BMP/ICO keep the pure-Rust PNG path. All
+  tools are injectable (`MediaRunner`/`TranscodeTools`) and temp files are cleaned on success and
+  failure.
+- **ffmpeg audio/voice seam**: shared `transcode_audio_to_ogg_opus` / byte helper using upstream
+  voip-tuned libopus arguments, sidecar in-place repair, timeout, failure cleanup and 48 kHz Ogg
+  Opus granule duration parsing (`ogg_opus_duration`). Wired into Discord native voice messages
+  and Telegram voice uploads.
+- **Docker path translation**: `DockerMediaPaths` parses `terminal.*`/`DOCKER` config for
+  configured host->container volumes, auto-mounted `/root/.hermes/...` cache/staging mounts,
+  persistent per-profile/shared/workspace/legacy-session `/workspace` and `/root` sandbox roots
+  and optional mounted host cwd. Longest container-prefix wins; translated files must resolve
+  inside the host root; `/root/.hermes` credentials stay untranslated unless explicitly mounted.
+  `MediaPolicy::validate` applies translation before allowlist/denylist/recency checks, and the
+  existing connector download roots remain trusted.
+- **Tools media**: shared image sniffing/validation (`validate_image_data`, `validate_svg`,
+  `validate_tiff`) used by both tools and gateway; `vision_analyze` converts inline BMP/ICO to PNG
+  and fails HEIC/AVIF/TIFF/SVG early with codec-specific conversion guidance instead of sending a
+  provider-rejected media type.
+
+### Discord (`crates/gateway/src/discord.rs`, `discord/recovery.rs`, `discord/interactions.rs`, `platform_lock.rs`)
+- **Interaction auth refresh + live callback**: `with_authorization_refresh` reloads the
+  allowed-user/role snapshot before slash/component authorization; `with_live_auth` layers the
+  host's per-call probe over the snapshot (explicit `Some(false)` revokes even a snapshot-allowed
+  user).
+- **Reaction cleanup on errors**: pending 👀 reactions are tracked; removal is retried once on
+  transient failure, a failed final ✅/❌ cleans up all lifecycle reactions instead of leaving 👀,
+  and disconnect cleans any still-open pending reaction.
+- **Cross-process bot-token lock**: `platform_lock::DISCORD_BOT_TOKEN_SCOPE` keyed by the bot
+  token hash is acquired in `connect` (conflicts refuse before any API call), released on
+  disconnect or auth failure, and overridable via `with_lock_dir`.
+- **Archived-thread recovery**: missed-message scans discover public archived child threads
+  (`GET channels/{id}/threads/archived/public`), cache each thread's metadata before scanning its
+  history, and keep per-thread cursors/window floors (bounded to one discovery level).
+- **Voice/Opus messages**: `MessageType::Voice` posts Discord's native voice message
+  (`flags=8192`, `voice-message.ogg`, real stream duration, waveform) when bytes are already
+  Ogg/Opus or transcoded through the injectable ffmpeg seam; otherwise it falls back to a regular
+  playable file attachment.
+
+### Slack (`crates/gateway/src/slack.rs`, `slack/audio.rs`, `slack/model_picker.rs`, `slack/tests.rs`)
+- **Stream word-boundary edge**: expired-stream reopen backs the resume cut up to the previous
+  word boundary; a rejected finalize (`stopStream`/`chat.update` both fail) posts only the unseen
+  word-boundary tail as a continuation (or succeeds without duplicate when nothing is unseen),
+  never splitting a word or posting a second full copy; oversized tails use the same continuation.
+- **Voice clips**: voice-clip detection (`slack_audio` subtype / `audio_message*` name) and
+  audio-mime extension resolution ported; mislabeled `video/mp4` clips cache under `cache/audio`
+  with a container-matching STT extension (never the old `.ogg` fallback), expose `audio/*` MIME,
+  and route as `MessageType::Voice`.
+- **Workspace-scoped caches**: processed-timestamp dedup, assistant-thread metadata, last-thread
+  and status-start tracking, approval request/resolved keys, clarify resolved keys and model
+  picker lookups are all keyed with the workspace marker (the unscoped model-picker legacy key was
+  removed), preventing same-timestamp collisions across workspaces.
+
+## Tests
+- Media: connect-time DNS rebinding block (injected lookup returns public for pre-check then
+  loopback at connect; server accepts zero connections), pinned loopback control preserving Host,
+  Docker volume/cache/profile/shared/cwd/legacy translation + traversal/credential guards, AVIF
+  compatible-brand bounds, TIFF/SVG validation, fake-runner HEIC/TIFF/SVG transcode and cache
+  cleanup, Ogg/Opus duration parsing, voip ffmpeg args and failure cleanup.
+- Discord: live-auth/refresh callback allow/revoke for slash and components, reaction retry/final
+  failure/disconnect cleanup, token lock conflict/release/auth-failure, archived-thread scan
+  normalization, native Ogg/Opus voice message + transcode + fallback file.
+- Slack: word-boundary helper/expired reopen/rejected-finalize continuation, mislabeled voice clip
+  cache/MIME/routing, workspace-isolated caches; tools media/vision validation and guidance.
