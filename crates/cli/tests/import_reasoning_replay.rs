@@ -134,6 +134,27 @@ fn snapshot_with_sidecars(path: &Path) {
         .unwrap();
 }
 
+/// A snapshot whose first tool-calling turn was minted by a foreign Bedrock model (GPT issuer
+/// stamp) and whose final text turn was minted by Claude on Bedrock.
+fn snapshot_with_bedrock_issuers(path: &Path) {
+    snapshot(path);
+    let connection = Connection::open(path).unwrap();
+    let foreign = r#"[{"type":"thinking","thinking":"gpt deep","signature":"gpt-sig"},{"type":"redacted_thinking","data":"R1BGT1JFT0lHTg=="},{"type":"bedrock.native_assistant","model":"us.openai.gpt-6.1-sol"}]"#;
+    let claude = r#"[{"type":"thinking","thinking":"claude chain","signature":"claude-sig"},{"type":"bedrock.native_assistant","model":"us.anthropic.claude-opus-4-8-v1:0"}]"#;
+    connection
+        .execute(
+            "UPDATE messages SET reasoning_details = ?1 WHERE id = 2",
+            [foreign],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE messages SET reasoning_details = ?1 WHERE id = 4",
+            [claude],
+        )
+        .unwrap();
+}
+
 fn read_request(socket: &std::net::TcpStream) -> Value {
     let mut reader = BufReader::new(socket);
     let headers: Vec<_> = (&mut reader)
@@ -203,6 +224,8 @@ fn resumed_request_with(
         .env("HERMES_CHAT_COMPLETIONS_API_KEY", "test-only-key")
         .env("HERMES_ANTHROPIC_MESSAGES_API_KEY", "test-only-key")
         .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .env("AWS_BEARER_TOKEN_BEDROCK", "bedrock-api-key")
+        .env_remove("AWS_ACCESS_KEY_ID")
         .env_remove("ANTHROPIC_API_KEY")
         .arg("--state-dir")
         .arg(&state)
@@ -406,5 +429,39 @@ fn responses_replays_imported_codex_message_items_sidecar() {
             {"type":"message","role":"assistant","content":"Fine."},
             {"type":"message","role":"user","content":"Again"},
         ])
+    );
+}
+
+#[test]
+fn bedrock_converse_replays_imported_issuer_stamped_reasoning_by_issuer() {
+    let request = resumed_request_with(
+        snapshot_with_bedrock_issuers,
+        "bedrock_converse",
+        "global.anthropic.claude-opus-5-5",
+        "",
+        json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1}
+        }),
+    );
+    let rendered = request.to_string();
+    assert!(!rendered.contains("gpt deep"), "{rendered}");
+    assert!(!rendered.contains("gpt-sig"), "{rendered}");
+    assert!(!rendered.contains("R1BGT1JFT0lHTg"), "{rendered}");
+    assert!(rendered.contains("claude chain"), "{rendered}");
+    assert!(rendered.contains("claude-sig"), "{rendered}");
+    let messages = request["messages"].as_array().unwrap();
+    let stamped = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    assert!(
+        stamped["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|block| block["toolUse"].is_object()),
+        "{stamped}"
     );
 }

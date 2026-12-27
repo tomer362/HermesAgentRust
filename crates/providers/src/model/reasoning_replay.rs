@@ -29,6 +29,36 @@ fn field<'a>(carrier: Option<&'a Value>, key: &str) -> Option<&'a str> {
     carrier?.get(key)?.as_str()
 }
 
+/// Upstream `CONVERSE_ISSUER_TYPE`: a Bedrock Converse assistant turn stores the model that
+/// minted its reasoning in `reasoning_details` so another family never receives its sealed blobs.
+const CONVERSE_ISSUER_TYPE: &str = "bedrock.native_assistant";
+
+fn converse_issuer(reasoning: &[Value]) -> Option<&str> {
+    for item in reasoning {
+        if item.get("type").and_then(Value::as_str) == Some(CONVERSE_ISSUER_TYPE) {
+            return item.get("model").and_then(Value::as_str);
+        }
+        if let Some(details) = item.get("reasoning_details").and_then(Value::as_array) {
+            for detail in details {
+                if detail.get("type").and_then(Value::as_str) == Some(CONVERSE_ISSUER_TYPE) {
+                    return detail.get("model").and_then(Value::as_str);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `reasoning_minted_outside_claude`: an application-profile ARN that could not be resolved is
+/// unknown rather than foreign; every other non-Claude model stamp is foreign to Claude.
+fn reasoning_minted_outside_claude(issuer: &str) -> bool {
+    let trimmed = issuer.trim().to_ascii_lowercase();
+    if trimmed.starts_with("arn:") {
+        return false;
+    }
+    !trimmed.contains("claude")
+}
+
 /// `_replayable_reasoning_text`: a non-blank `reasoning_content` wins over `reasoning`.
 fn replayable_text(carrier: Option<&Value>) -> Option<&str> {
     ["reasoning_content", "reasoning"]
@@ -328,6 +358,9 @@ impl ThinkingReplay {
     /// `reasoning_content` with upstream's legacy pad.
     pub(super) fn blocks(&self, reasoning: &[Value], has_calls: bool) -> Vec<Value> {
         let carrier = carrier(reasoning);
+        if converse_issuer(reasoning).is_some_and(reasoning_minted_outside_claude) {
+            return Vec::new();
+        }
         let details: Vec<Value> = carrier
             .and_then(|c| c.get("reasoning_details"))
             .and_then(Value::as_array)
@@ -806,5 +839,52 @@ mod tests {
             messages[3]["content"],
             json!([{"type": "text", "text": "y"}])
         );
+    }
+    #[test]
+    fn foreign_bedrock_issuer_drops_thinking_for_claude_messages() {
+        let replay = ThinkingReplay::resolve(
+            &url("https://bedrock-runtime.us-east-1.amazonaws.com"),
+            "global.anthropic.claude-opus-5-5",
+        );
+        let carrier = |issuer: Option<&str>| {
+            let mut details = vec![json!({
+                "type": "thinking", "thinking": "sealed", "signature": "sig"
+            })];
+            if let Some(issuer) = issuer {
+                details.push(json!({"type": CONVERSE_ISSUER_TYPE, "model": issuer}));
+            }
+            vec![json!({
+                "type": IMPORTED_REASONING_TYPE,
+                "reasoning": "sealed",
+                "reasoning_content": "sealed",
+                "reasoning_details": details,
+            })]
+        };
+        assert!(
+            replay
+                .blocks(&carrier(Some("us.openai.gpt-6.1-sol")), false)
+                .is_empty()
+        );
+        assert_eq!(
+            replay
+                .blocks(&carrier(Some("us.anthropic.claude-sonnet-4-6")), false)
+                .len(),
+            1
+        );
+        assert_eq!(replay.blocks(&carrier(None), false).len(), 1);
+        let arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc";
+        assert_eq!(replay.blocks(&carrier(Some(arn)), false).len(), 1);
+        // Ordered content-block sidecars keep their stored order regardless of the stamp.
+        let mut nested = carrier(Some("us.openai.gpt-6.1-sol"));
+        if let Some(carrier) = nested.first_mut() {
+            carrier["anthropic_content_blocks"] = json!([
+                {"type": "thinking", "thinking": "sealed", "signature": "sig"},
+                {"type": "text", "text": "answer"}
+            ]);
+        }
+        let ordered = replay
+            .ordered_blocks(&nested, &[])
+            .expect("ordered sidecar");
+        assert_eq!(ordered.len(), 2);
     }
 }

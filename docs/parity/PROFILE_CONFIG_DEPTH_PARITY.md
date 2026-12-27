@@ -5,6 +5,8 @@ Upstream pinned at `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10
 `profiles_config.py`, `profile_cmd.py`, `profile_model_seed.py`,
 `hermes_cli/config.py`, `config_value_checks.py`, `config_migrations.py`,
 `hermes_cli/skin_cmd.py`, and `hermes_cli/web_routers/profiles.py`.
+See also `SESSION_IMPORT_MIGRATION_DEPTH_PARITY.md` for profile identity rekey/purge, clone/import
+config migration, `--sync-imports`, Relay config migration, and profile transfer compatibility.
 
 ## Implemented
 
@@ -127,12 +129,12 @@ Upstream pinned at `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10
 
 ## Known gaps
 
-- Clone config migration (`profiles_config._migrate_profile_config_if_outdated`) is not invoked
-  from the config-crate create path; a cloned outdated `config.yaml` is copied as-is (existing
-  comments/multiplex stripping preserved) until the user runs `hermes config migrate`.
+- Clone/import config migration now runs through a hook installed by the CLI; library-only callers
+  constructing `Profiles` without a host process installing the hook still copy an outdated config
+  as-is (existing comments/multiplex stripping preserved).
 - Credential mirroring/auth sharing, channel stripping/`--clone-channels`, hub skill seeding,
-  MCP server seeding, model/`keep_skills` provisioning options and `--sync-imports` remain outside
-  this slice.
+  MCP server seeding and model/`keep_skills` provisioning options remain outside this slice.
+  `--sync-imports` now carries the import-agent sync manifest on config clones.
 - Dashboard profile model pinning (`PUT /api/profiles/{name}/model`), describe-auto, wrapper
   alias creation/removal on dashboard rename/import, setup-command/open-terminal, and live
   multiplexer hot-serving remain unported.
