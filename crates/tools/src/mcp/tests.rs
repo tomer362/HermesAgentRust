@@ -112,6 +112,73 @@ mcp_servers:
 }
 
 #[test]
+fn parses_sampling_and_elicitation_guardrails_with_safe_defaults() {
+    use super::sampling::SamplingLogLevel;
+
+    let servers = parse(
+        r#"
+mcp_servers:
+  defaults:
+    command: x
+  tuned:
+    command: x
+    sampling:
+      enabled: "false"
+      max_rpm: 3
+      timeout: 7.5
+      max_tokens_cap: 128
+      max_tool_rounds: 0
+      expose_client_tools: true
+      model: tuned-model
+      allowed_models: ["tuned-model", "other-${PORT}"]
+      log_level: warning
+    elicitation:
+      enabled: false
+      timeout: 12
+  clamped:
+    command: x
+    sampling:
+      max_rpm: 0
+      timeout: -5
+      max_tokens_cap: 0
+    elicitation:
+      timeout: "0"
+"#,
+    );
+    let defaults = &servers["defaults"];
+    assert!(defaults.sampling.enabled);
+    assert_eq!(defaults.sampling.max_rpm, 10);
+    assert_eq!(defaults.sampling.timeout.as_secs_f64(), 30.0);
+    assert_eq!(defaults.sampling.max_tokens_cap, 4096);
+    assert_eq!(defaults.sampling.max_tool_rounds, 5);
+    assert!(!defaults.sampling.expose_client_tools);
+    assert_eq!(defaults.sampling.model, None);
+    assert!(defaults.sampling.allowed_models.is_empty());
+    assert_eq!(defaults.sampling.log_level, SamplingLogLevel::Info);
+    assert!(defaults.elicitation.enabled);
+    assert_eq!(defaults.elicitation.timeout.as_secs(), 300);
+
+    let tuned = &servers["tuned"];
+    assert!(!tuned.sampling.enabled);
+    assert_eq!(tuned.sampling.max_rpm, 3);
+    assert_eq!(tuned.sampling.timeout.as_secs_f64(), 7.5);
+    assert_eq!(tuned.sampling.max_tokens_cap, 128);
+    assert_eq!(tuned.sampling.max_tool_rounds, 0);
+    assert!(tuned.sampling.expose_client_tools);
+    assert_eq!(tuned.sampling.model.as_deref(), Some("tuned-model"));
+    assert_eq!(tuned.sampling.allowed_models, ["tuned-model", "other-3000"]);
+    assert_eq!(tuned.sampling.log_level, SamplingLogLevel::Warning);
+    assert!(!tuned.elicitation.enabled);
+    assert_eq!(tuned.elicitation.timeout.as_secs(), 12);
+
+    let clamped = &servers["clamped"];
+    assert_eq!(clamped.sampling.max_rpm, 1);
+    assert_eq!(clamped.sampling.timeout.as_secs_f64(), 1.0);
+    assert_eq!(clamped.sampling.max_tokens_cap, 1);
+    assert_eq!(clamped.elicitation.timeout.as_secs(), 1);
+}
+
+#[test]
 fn parses_remote_transport_auth_tls_proxy_and_lifecycle_options() {
     let servers = parse(
         r#"

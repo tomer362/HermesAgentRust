@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,11 +10,11 @@ use hermes_rpc::backend::{RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, T
 use hermes_rpc::transport::{accept_websocket, serve_stdio};
 use serde_json::{Value, json};
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadHalf,
-    WriteHalf,
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+    ReadHalf, WriteHalf,
 };
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
@@ -777,4 +777,372 @@ async fn rpc_turns_call_configured_mcp_tools() {
         .filter(|message| message["method"] == "tools/call")
         .count();
     assert_eq!(calls, 1);
+}
+
+fn python_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    ["python3", "python"].into_iter().find_map(|name| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn interactive_mcp_config(trace: &Path, extra_env: &str) -> String {
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/tests/fake_mcp_server.py");
+    format!(
+        "mcp_servers:\n  fake:\n    command: {}\n    args: [{}]\n    env:\n      FAKE_MCP_MODE: interactive\n      FAKE_MCP_TRACE: {}\n{extra_env}",
+        json!(python_path().unwrap()),
+        json!(script),
+        json!(trace),
+    )
+}
+
+async fn loopback_model_server(reply: Value) -> (std::net::SocketAddr, oneshot::Receiver<Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "request ended early");
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
+        let length: usize = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        while bytes.len() < header_end + length {
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "request ended early");
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let body: Value = serde_json::from_slice(&bytes[header_end..]).unwrap();
+        let _ = tx.send(body);
+        let reply = reply.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    (address, rx)
+}
+
+fn trace_entries(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn rpc_mcp_elicitation_routes_through_clarify_server_request() {
+    let Some(_python) = python_path() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        interactive_mcp_config(&trace, ""),
+    )
+    .unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "tool_calls", "calls": [
+                {"id": "call-e", "name": "mcp__fake__elicit", "arguments": {}}
+            ]}},
+            {"reply": {"type": "text", "chunks": ["Done"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let mut wire = Wire::connect(server).await;
+    wire.capabilities().await;
+    let sid = wire.create_session(json!({})).await;
+    wire.request("prompt.submit", json!({"session_id": sid, "text": "go"}))
+        .await;
+    let request = wire.wait_for_request("clarify").await;
+    let request_id = request["id"].as_str().unwrap().to_owned();
+    assert_eq!(request["params"]["session_id"], sid);
+    let question = &request["params"]["questions"][0];
+    let text = question["question"].as_str().unwrap();
+    assert!(text.contains("Approve access"), "{text}");
+    assert!(!text.contains("secret-value"), "{text}");
+    assert_eq!(question["choices"], json!(["Yes", "No"]));
+    wire.write_frame(&json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {"answers": {"q0": "Yes"}, "outcome": "submitted"}
+    }))
+    .await;
+    let completion = wire.wait_for_event("message.complete").await;
+    assert_eq!(completion["params"]["payload"]["status"], "complete");
+    assert_eq!(completion["params"]["payload"]["text"], "Done");
+    let entries = trace_entries(&trace);
+    assert!(
+        entries.iter().any(|entry| {
+            entry["id"] == json!(9001)
+                && entry["result"]["action"] == json!("accept")
+                && entry["result"]["content"]["approved"] == json!(true)
+        }),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn rpc_mcp_elicitation_falls_back_to_host_registry_without_a_prompt_peer() {
+    let Some(_python) = python_path() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        interactive_mcp_config(&trace, ""),
+    )
+    .unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "tool_calls", "calls": [
+                {"id": "call-e", "name": "mcp__fake__elicit", "arguments": {}}
+            ]}},
+            {"reply": {"type": "text", "chunks": ["Done"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let host = server.mcp_host();
+    let mut wire = Wire::connect(server).await;
+    let sid = wire.create_session(json!({})).await;
+    wire.request("prompt.submit", json!({"session_id": sid, "text": "go"}))
+        .await;
+    assert!(
+        host.wait_for_pending(1, Duration::from_secs(5)).await,
+        "MCP elicitation never reached the host registry"
+    );
+    let pending = wire
+        .request("mcp.interactive.pending", json!({"server": "fake"}))
+        .await;
+    let entry = &pending["result"]["requests"][0];
+    assert_eq!(entry["method"], json!("elicitation/create"));
+    assert_eq!(entry["params"]["mode"], json!("form"));
+    assert!(
+        !entry["params"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("secret-value"),
+        "{entry}"
+    );
+    let id = entry["id"].as_str().unwrap().to_owned();
+    let responded = wire
+        .request(
+            "mcp.interactive.respond",
+            json!({"id": id, "result": {"action": "accept", "content": {"approved": true}}}),
+        )
+        .await;
+    assert_eq!(responded["result"]["ok"], json!(true));
+    let completion = wire.wait_for_event("message.complete").await;
+    assert_eq!(completion["params"]["payload"]["text"], "Done");
+    let entries = trace_entries(&trace);
+    assert!(
+        entries.iter().any(|entry| {
+            entry["id"] == json!(9001)
+                && entry["result"]["action"] == json!("accept")
+                && entry["result"]["content"]["approved"] == json!(true)
+        }),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn rpc_mcp_sampling_falls_back_to_host_registry_without_a_model_route() {
+    let Some(_python) = python_path() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        interactive_mcp_config(&trace, ""),
+    )
+    .unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "tool_calls", "calls": [
+                {"id": "call-s", "name": "mcp__fake__sample", "arguments": {}}
+            ]}},
+            {"reply": {"type": "text", "chunks": ["Done"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let host = server.mcp_host();
+    let mut wire = Wire::connect(server).await;
+    let sid = wire.create_session(json!({})).await;
+    wire.request("prompt.submit", json!({"session_id": sid, "text": "go"}))
+        .await;
+    assert!(
+        host.wait_for_pending(1, Duration::from_secs(5)).await,
+        "MCP sampling never reached the host registry"
+    );
+    let pending = wire
+        .request("mcp.interactive.pending", json!({"server": "fake"}))
+        .await;
+    let entry = &pending["result"]["requests"][0];
+    assert_eq!(entry["method"], json!("sampling/createMessage"));
+    assert_eq!(entry["params"]["systemPrompt"], json!("be nice"));
+    let id = entry["id"].as_str().unwrap().to_owned();
+    let responded = wire
+        .request(
+            "mcp.interactive.respond",
+            json!({
+                "id": id,
+                "result": {
+                    "role": "assistant",
+                    "content": {"type": "text", "text": "host sampled"},
+                    "model": "host-model",
+                    "stopReason": "endTurn"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(responded["result"]["ok"], json!(true));
+    let completion = wire.wait_for_event("message.complete").await;
+    assert_eq!(completion["params"]["payload"]["text"], "Done");
+    let entries = trace_entries(&trace);
+    assert!(
+        entries.iter().any(|entry| {
+            entry["id"] == json!(9000)
+                && entry["result"]["content"]["text"] == json!("host sampled")
+                && entry["result"]["model"] == json!("host-model")
+        }),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn rpc_mcp_sampling_uses_auxiliary_model_with_tools_and_records_usage() {
+    let Some(_python) = python_path() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    let reply = json!({
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call-weather",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": "{\"city\":\"Paris\"}"
+                    }
+                }]
+            }
+        }],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3}
+    });
+    let (address, model_request) = loopback_model_server(reply).await;
+    let config = format!(
+        "model:\n  provider: custom\n  base_url: http://{address}/v1\n  default: main-model\n{}",
+        interactive_mcp_config(&trace, "      FAKE_MCP_SAMPLE_TOOLS: \"1\"\n")
+    );
+    std::fs::write(dir.path().join("config.yaml"), config).unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "tool_calls", "calls": [
+                {"id": "call-s", "name": "mcp__fake__sample", "arguments": {}}
+            ]}},
+            {"reply": {"type": "text", "chunks": ["Done"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let mut wire = Wire::connect(server).await;
+    let sid = wire.create_session(json!({})).await;
+    wire.request("prompt.submit", json!({"session_id": sid, "text": "go"}))
+        .await;
+    let completion = wire.wait_for_event("message.complete").await;
+    assert_eq!(completion["params"]["payload"]["text"], "Done");
+    let body = tokio::time::timeout(Duration::from_secs(5), model_request)
+        .await
+        .expect("timed out waiting for sampling model request")
+        .unwrap();
+    assert_eq!(body["model"], json!("fake-model"), "{body}");
+    assert_eq!(body["max_tokens"], json!(50), "{body}");
+    assert!(body["messages"].to_string().contains("be nice"), "{body}");
+    assert!(
+        body["messages"].to_string().contains("hello <b>world</b>"),
+        "{body}"
+    );
+    assert_eq!(
+        body["tools"][0]["function"]["name"],
+        json!("get_weather"),
+        "{body}"
+    );
+    let entries = trace_entries(&trace);
+    assert!(
+        entries.iter().any(|entry| {
+            entry["id"] == json!(9000)
+                && entry["result"]["content"][0]["type"] == json!("tool_use")
+                && entry["result"]["content"][0]["name"] == json!("get_weather")
+                && entry["result"]["content"][0]["input"]["city"] == json!("Paris")
+        }),
+        "{entries:?}"
+    );
+    let session_id = hermes_contracts::SessionId::try_from(sid.clone()).unwrap();
+    let session = hermes_sqlite::SqliteSession::open(dir.path().to_path_buf(), session_id, true)
+        .await
+        .unwrap();
+    let rows = session.model_usage().await.unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.task == "mcp" && row.model == "fake-model"),
+        "missing auxiliary mcp usage row: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn rpc_mcp_progress_emits_bounded_session_events() {
+    let Some(_python) = python_path() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        interactive_mcp_config(&trace, ""),
+    )
+    .unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "tool_calls", "calls": [
+                {"id": "call-p", "name": "mcp__fake__progress", "arguments": {}}
+            ]}},
+            {"reply": {"type": "text", "chunks": ["Done"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let mut wire = Wire::connect(server).await;
+    wire.capabilities().await;
+    let sid = wire.create_session(json!({})).await;
+    wire.request("prompt.submit", json!({"session_id": sid, "text": "go"}))
+        .await;
+    let progress = wire.wait_for_event("mcp.progress").await;
+    assert_eq!(progress["params"]["session_id"], json!(sid));
+    let payload = &progress["params"]["payload"];
+    assert_eq!(payload["progress"], json!(1.0));
+    assert_eq!(payload["total"], json!(2.0));
+    assert_eq!(payload["message"], json!("stage one [REDACTED]"));
+    assert!(!payload.to_string().contains("secret-value"));
+    let completion = wire.wait_for_event("message.complete").await;
+    assert_eq!(completion["params"]["payload"]["text"], "Done");
 }

@@ -140,9 +140,10 @@ impl Recovery {
         Cow::Owned(full)
     }
 
-    /// The output cap override set by a truncated-tool-call retry.
+    /// The output cap for the next request: the first request carries the requested cap, and
+    /// a truncated-tool-call retry overrides it with the boosted cap.
     pub(super) fn max_tokens(&self) -> Option<u32> {
-        self.boosted
+        self.boosted.or(self.requested_cap)
     }
 
     /// Prefix a buffered reply with the fragments kept across continuations (streamed

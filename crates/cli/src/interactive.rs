@@ -71,6 +71,27 @@ struct StdinPrompt {
     lines: Lines,
 }
 
+/// Best-effort MCP `notifications/progress` printer for the line REPL. Messages arrive
+/// redacted/bounded from the MCP parser; progress notifications never enter the transcript.
+struct StdinProgress;
+
+impl hermes_tools::mcp::ProgressHandler for StdinProgress {
+    fn on_progress(&self, update: &hermes_tools::mcp::ProgressUpdate) {
+        let label = update.message.as_deref().map(str::to_owned).or_else(|| {
+            update.total.filter(|total| *total > 0.0).map(|total| {
+                format!(
+                    "{:.0}%",
+                    (update.progress / total * 100.0).clamp(0.0, 100.0)
+                )
+            })
+        });
+        let Some(label) = label else { return };
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "  \u{2026} {label}");
+        let _ = stdout.flush();
+    }
+}
+
 /// The plain-REPL `clarify` surface: numbered choices, an `Other` free-text path,
 /// multi-select tokens, and one line per question. EOF is a cancelled form.
 struct StdinClarifyPrompt {
@@ -333,7 +354,8 @@ impl InteractiveTools {
             return ApprovalDecision::Approved;
         }
         let Some(profile) = self.inner.profile_for_approval(call) else {
-            return ApprovalDecision::Unavailable;
+            // MCP/plugin/memory tools carry their own approval gate in the inner tool set.
+            return self.inner.approve_external(session, call).await;
         };
         // Upstream checks yolo and `approvals.mode: off` before it prompts anyone.
         if self.session_yolo.load(Ordering::Relaxed)
@@ -378,6 +400,8 @@ pub struct Setup {
     /// Live background subagent registry (interactive sessions support background dispatch
     /// and `/agents` controls; one-shot sessions keep the synchronous joined default).
     pub subagents: Option<Arc<BackgroundSubagentRegistry>>,
+    /// Shared MCP interactive context for server-initiated sampling/elicitation prompts.
+    pub mcp_context: Option<Arc<hermes_tools::mcp::SessionInteractiveContext>>,
 }
 
 /// Slash command output goes to stdout like upstream's `print`, or to stderr under
@@ -5576,6 +5600,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         prompt_cache,
         memory_manager,
         subagents,
+        mcp_context,
     } = setup;
     let timeout = hermes_tools::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
@@ -5585,6 +5610,16 @@ pub async fn run(setup: Setup) -> Result<()> {
             .context("open profile approval store")?,
     );
     let lines = spawn_reader();
+    if let Some(context) = &mcp_context {
+        context.set_session_id(session.id().as_str());
+        context.set_clarify(Arc::new(StdinClarifyPrompt {
+            lines: Arc::clone(&lines),
+        }));
+        context.set_approval(Arc::new(StdinPrompt {
+            lines: Arc::clone(&lines),
+        }));
+        context.set_progress(Arc::new(StdinProgress));
+    }
     let mut tools = tools.with_clarify_prompt(Arc::new(StdinClarifyPrompt {
         lines: Arc::clone(&lines),
     }));

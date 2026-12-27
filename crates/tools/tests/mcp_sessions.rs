@@ -42,6 +42,50 @@ async fn all(profile: &Path) -> SessionTools {
 }
 
 #[tokio::test]
+async fn session_connections_advertise_and_can_disable_interactive_capabilities() {
+    let Some(python) = python() else { return };
+    let profile = tempfile::tempdir().unwrap();
+    let trace = profile.path().join("caps-trace.jsonl");
+    let config_path = profile.path().join("config.yaml");
+    let config = server(&python, &trace, "interactive");
+    std::fs::write(&config_path, &config).unwrap();
+    let first = all(profile.path()).await;
+    assert!(!first.tools.is_empty(), "{:?}", first.problems);
+    let entries: Vec<Value> = std::fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let initializes: Vec<&Value> = entries
+        .iter()
+        .filter(|message| message["method"] == "initialize")
+        .collect();
+    assert_eq!(initializes.len(), 1);
+    let caps = &initializes[0]["params"]["capabilities"];
+    assert_eq!(caps["sampling"], json!({}));
+    assert_eq!(caps["elicitation"], json!({}));
+
+    let disabled =
+        config + "    sampling:\n      enabled: false\n    elicitation:\n      enabled: false\n";
+    std::fs::write(&config_path, disabled).unwrap();
+    let second = all(profile.path()).await;
+    assert!(!second.tools.is_empty(), "{:?}", second.problems);
+    let entries: Vec<Value> = std::fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let initializes: Vec<&Value> = entries
+        .iter()
+        .filter(|message| message["method"] == "initialize")
+        .collect();
+    assert_eq!(initializes.len(), 2);
+    let caps = &initializes[1]["params"]["capabilities"];
+    assert!(caps.get("sampling").is_none(), "{caps}");
+    assert!(caps.get("elicitation").is_none(), "{caps}");
+}
+
+#[tokio::test]
 async fn connections_are_reused_until_the_configuration_changes() {
     let Some(python) = python() else { return };
     let profile = tempfile::tempdir().unwrap();

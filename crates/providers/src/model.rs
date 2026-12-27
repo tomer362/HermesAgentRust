@@ -476,6 +476,7 @@ pub struct Completions {
     pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
     pub(super) native: NativeConfig,
+    pub(super) output_tokens_cap: Option<u32>,
 }
 
 impl Completions {
@@ -530,6 +531,7 @@ impl Completions {
             auxiliary: None,
             pool: None,
             native: NativeConfig::default(),
+            output_tokens_cap: None,
         })
     }
 
@@ -804,7 +806,7 @@ impl Completions {
         history: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
-        let mut recovery = Recovery::new(self.stream, None, None);
+        let mut recovery = Recovery::new(self.stream, self.output_tokens_cap, None);
         loop {
             let attempt = self
                 .attempt(&recovery.history(history), output, recovery.max_tokens())
@@ -1827,6 +1829,18 @@ impl Model for ChatModel {
             Self::Responses(model) => Some(model.billing_route()),
             Self::Bedrock(model) => Some(model.billing_route()),
             Self::Gemini(model) => Some(model.billing_route()),
+        }
+    }
+
+    fn set_max_output_tokens(&mut self, cap: Option<u64>) {
+        let cap = cap.and_then(|value| u32::try_from(value.max(1)).ok());
+        match self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.output_tokens_cap = cap,
+            Self::Messages(model) => model.output_tokens_cap = cap,
+            Self::Responses(model) => model.output_tokens_cap = cap,
+            Self::Bedrock(model) => model.output_tokens_cap = cap,
+            Self::Gemini(model) => model.output_tokens_cap = cap,
         }
     }
 }

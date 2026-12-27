@@ -65,6 +65,7 @@ pub struct Responses {
     pub(super) native_compaction_local_trigger: Option<u64>,
     pub(super) native_compaction_checkpoint_required: bool,
     pub(super) native_compaction_rejected: AtomicBool,
+    pub(super) output_tokens_cap: Option<u32>,
 }
 
 impl Responses {
@@ -163,6 +164,7 @@ impl Responses {
             native_compaction_local_trigger: None,
             native_compaction_checkpoint_required: false,
             native_compaction_rejected: AtomicBool::new(false),
+            output_tokens_cap: None,
         })
     }
 
@@ -738,6 +740,9 @@ impl Responses {
         }
         if let Some(payload) = native_payload {
             body["context_management"] = json!(payload);
+        }
+        if let Some(cap) = self.output_tokens_cap {
+            body["max_output_tokens"] = json!(cap);
         }
         if let Some(scope) = self.cache_scope.as_deref() {
             let scope = cache_scope_from_session_id(scope);

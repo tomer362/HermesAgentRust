@@ -226,6 +226,30 @@ pub async fn complete_text(
     Ok((text, usage))
 }
 
+/// Collect one assistant reply preserving the structured [`ModelReply`] (including tool calls,
+/// truncation and reasoning payloads), any streamed text, and provider-reported usage. Used by
+/// one-shot auxiliary/session callers such as MCP sampling.
+pub async fn complete_model_reply(
+    model: &mut (impl Model + ?Sized),
+    messages: &[Message],
+) -> Result<(ModelReply, String, Option<TokenUsage>), AdapterError> {
+    let (events, mut receiver) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+    let mut output = TextOutput {
+        events: &events,
+        response: String::new(),
+        prompt_tokens: None,
+        usage: None,
+        reasoning_emitted: false,
+    };
+    let reply = model.reply(messages, &mut output).await;
+    let streamed = output.response;
+    let usage = output.usage;
+    drop(events);
+    let _ = drain.await;
+    Ok((reply?, streamed, usage))
+}
+
 #[derive(Clone, Copy)]
 pub enum ToolEffect {
     /// Invocation can be safely repeated when no result was saved.

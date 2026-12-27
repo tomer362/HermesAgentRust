@@ -13,7 +13,9 @@ use super::client::{
 };
 use super::config::{ServerConfig, TrustTier};
 use super::content::tool_error_json;
+use super::interactive_session::SessionInteractiveContext;
 use super::schema::{AdaptedTool, adapt_server_tools, adapt_utility_tool};
+use tokio_util::sync::CancellationToken;
 
 /// Names owned by built-in tools (and aliases) that MCP tools may not shadow.
 pub fn builtin_tool_names() -> BTreeSet<String> {
@@ -39,6 +41,7 @@ pub struct McpTool {
     client: Arc<McpClient>,
     requires_approval: bool,
     invocation: McpToolInvocation,
+    call_context: Option<Arc<SessionInteractiveContext>>,
 }
 
 impl McpTool {
@@ -49,6 +52,7 @@ impl McpTool {
             client,
             requires_approval,
             invocation: McpToolInvocation::Native,
+            call_context: None,
         }
     }
 
@@ -64,6 +68,7 @@ impl McpTool {
             client,
             requires_approval,
             invocation: McpToolInvocation::Utility(kind),
+            call_context: None,
         }
     }
 
@@ -110,24 +115,135 @@ impl McpTool {
         self.adapted.definition()
     }
 
+    /// Bind the active turn/session interactive context used by server-initiated requests.
+    pub fn with_call_context(mut self, context: Arc<SessionInteractiveContext>) -> Self {
+        self.call_context = Some(context);
+        self
+    }
+
+    pub fn call_context(&self) -> Option<&Arc<SessionInteractiveContext>> {
+        self.call_context.as_ref()
+    }
+
     /// Call the raw MCP tool, returning the model-facing JSON string (errors become bounded
     /// `{"error": ...}` payloads, matching upstream's handler contract).
     pub async fn call_for_model(&self, arguments: &Value) -> String {
+        self.call_for_model_with_cancel(arguments, None).await
+    }
+
+    /// Call the raw MCP tool with the turn cancellation token: binds the call context for
+    /// server-initiated sampling/elicitation/progress, requests a progress token when the
+    /// context has a progress hook, and forwards cancellation to the client.
+    ///
+    /// The call runs in its own task so cancelling the outer turn future (the runtime's
+    /// `select!` drops `invoke`) still delivers `notifications/cancelled` to the server and
+    /// keeps the call context bound until the request is settled.
+    pub async fn call_for_model_with_cancel(
+        &self,
+        arguments: &Value,
+        cancel: Option<CancellationToken>,
+    ) -> String {
+        let task_cancel = cancel
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        let _cancel_on_drop = CancelTaskOnDrop(task_cancel.clone());
+        let task = self.clone();
+        let arguments = arguments.clone();
+        match tokio::spawn(async move {
+            task.call_for_model_owned(arguments, Some(task_cancel))
+                .await
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => tool_error_json("MCP call interrupted: request task failed"),
+        }
+    }
+
+    async fn call_for_model_owned(
+        self,
+        arguments: Value,
+        cancel: Option<CancellationToken>,
+    ) -> String {
+        let _context_guard = self
+            .call_context
+            .as_ref()
+            .and_then(|context| self.client.activate_call_context(Arc::clone(context)));
+        let _cancel_restore = CancelRestore {
+            context: self.call_context.clone(),
+            previous: self.call_context.as_ref().map(|context| {
+                let previous = context.cancel();
+                context.set_cancel(cancel.clone());
+                previous
+            }),
+        };
+        let cancelled_early = cancel.as_ref().is_some_and(CancellationToken::is_cancelled);
+        if cancelled_early {
+            return tool_error_json("MCP call interrupted: user cancelled the turn");
+        }
         match self.invocation {
             McpToolInvocation::Native => {
-                self.client
-                    .call_tool_rendered(
-                        &self.adapted.server_name,
-                        &self.adapted.raw_name,
-                        arguments.clone(),
-                    )
-                    .await
+                let progress = self
+                    .call_context
+                    .as_ref()
+                    .filter(|context| context.progress().is_some())
+                    .map(|_| self.client.fresh_progress_token());
+                let outcome = match progress {
+                    Some(token) => {
+                        self.client
+                            .call_tool_with_progress_and_cancel(
+                                &self.adapted.raw_name,
+                                arguments,
+                                token,
+                                cancel.as_ref(),
+                            )
+                            .await
+                    }
+                    None => {
+                        self.client
+                            .call_tool_with_cancel(
+                                &self.adapted.raw_name,
+                                arguments,
+                                cancel.as_ref(),
+                            )
+                            .await
+                    }
+                };
+                match outcome {
+                    Ok(result) => result.render_for_model(&self.adapted.server_name),
+                    Err(McpError::Cancelled(_)) => {
+                        tool_error_json("MCP call interrupted: user cancelled the turn")
+                    }
+                    Err(error) => tool_error_json(&error.model_message()),
+                }
             }
             McpToolInvocation::Utility(kind) => {
                 self.client
-                    .call_utility_rendered(&self.adapted.server_name, kind, arguments.clone())
+                    .call_utility_rendered(&self.adapted.server_name, kind, arguments)
                     .await
             }
+        }
+    }
+}
+
+struct CancelTaskOnDrop(CancellationToken);
+
+impl Drop for CancelTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct CancelRestore {
+    context: Option<Arc<SessionInteractiveContext>>,
+    previous: Option<Option<CancellationToken>>,
+}
+
+impl Drop for CancelRestore {
+    fn drop(&mut self) {
+        if let (Some(context), Some(previous)) = (self.context.as_ref(), self.previous.take()) {
+            context.set_cancel(previous);
         }
     }
 }

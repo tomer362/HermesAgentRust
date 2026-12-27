@@ -350,6 +350,77 @@ async fn streamed_turn_reports_tool_progress_then_the_final_text() {
 }
 
 #[tokio::test]
+async fn streamed_mcp_progress_and_elicitation_round_trip() {
+    let Some(python) = python() else { return };
+    let workspace = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let trace = state.path().join("mcp-trace.jsonl");
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tools/tests/fake_mcp_server.py");
+    let config_tail = format!(
+        "mcp_servers:\n  fake:\n    command: {}\n    args: [{}]\n    env:\n      FAKE_MCP_MODE: interactive\n      FAKE_MCP_TRACE: {}\n",
+        json!(python),
+        json!(script),
+        json!(trace),
+    );
+    let (address, task) = provider(vec![
+        stream_tool_call("call_1", "mcp__fake__progress", &json!({})),
+        stream_tool_call("call_2", "mcp__fake__elicit", &json!({})),
+        stream_text("Done"),
+    ])
+    .await;
+    let (_child, base) = start_gateway(
+        state.path(),
+        workspace.path(),
+        &config_tail,
+        MODES[0].name,
+        MODES[0].credential,
+        address,
+    );
+    let mut response = open_stream(&base).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let mut seen = String::new();
+    let progress = next_sse_event(&mut response, &mut seen, "hermes.mcp.progress").await;
+    assert_eq!(progress["message"], json!("stage one [REDACTED]"));
+    assert_eq!(progress["progress"], json!(1.0));
+    assert_eq!(progress["total"], json!(2.0));
+    assert!(!seen.contains("secret-value"), "{seen}");
+    let clarify = next_sse_event(&mut response, &mut seen, "clarify.request").await;
+    assert_eq!(clarify["event"], json!("clarify.request"));
+    assert_eq!(clarify["choices"], json!(["Yes", "No"]));
+    let question = clarify["question"].as_str().unwrap();
+    assert!(question.contains("Approve access"), "{question}");
+    assert!(!question.contains("secret-value"), "{question}");
+    let run_id = clarify["run_id"].as_str().unwrap();
+    let request_id = clarify["request_id"].as_str().unwrap();
+    let answered = client()
+        .post(format!("{base}/v1/runs/{run_id}/clarify"))
+        .bearer_auth(KEY)
+        .json(&json!({"request_id": request_id, "answer": "Yes"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), reqwest::StatusCode::OK);
+    read_to_end(&mut response, &mut seen).await;
+    assert!(seen.contains("\"content\":\"Done\""), "{seen}");
+    assert!(seen.contains("data: [DONE]"), "{seen}");
+    let trace_text = std::fs::read_to_string(&trace).unwrap_or_default();
+    let entries: Vec<Value> = trace_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    assert!(
+        entries.iter().any(|entry| {
+            entry["id"] == json!(9001)
+                && entry["result"]["action"] == json!("accept")
+                && entry["result"]["content"]["approved"] == json!(true)
+        }),
+        "elicitation response missing from trace: {trace_text}"
+    );
+    assert_eq!(task.await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn workspace_writes_follow_the_approval_settings_without_a_prompt() {
     for (config_tail, written) in [
         ("", false),
@@ -485,6 +556,36 @@ fn write_call(id: &str, path: &str) -> Reply {
         "write_file",
         &json!({"path": path, "content": "written"}),
     )
+}
+
+fn python() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    ["python3", "python"].into_iter().find_map(|name| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn find_sse_event(seen: &str, name: &str) -> Option<Value> {
+    let prefix = format!("event: {name}\ndata: ");
+    seen.split("\n\n").find_map(|frame| {
+        frame
+            .strip_prefix(&prefix)
+            .and_then(|data| serde_json::from_str::<Value>(data).ok())
+    })
+}
+
+async fn next_sse_event(response: &mut reqwest::Response, seen: &mut String, name: &str) -> Value {
+    loop {
+        if let Some(payload) = find_sse_event(seen, name) {
+            return payload;
+        }
+        match response.chunk().await.unwrap() {
+            Some(chunk) => seen.push_str(&String::from_utf8_lossy(&chunk)),
+            None => panic!("stream ended before {name}: {seen}"),
+        }
+    }
 }
 
 async fn open_stream(base: &str) -> reqwest::Response {
