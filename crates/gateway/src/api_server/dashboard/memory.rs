@@ -625,8 +625,7 @@ fn coerce_field(field: &ProviderField, raw: &Value) -> Result<Coerced, String> {
 }
 
 fn legacy_title(name: &str) -> String {
-    name.replace('_', " ")
-        .replace('-', " ")
+    name.replace(['_', '-'], " ")
         .split_whitespace()
         .map(|word| {
             let mut chars = word.chars();
