@@ -243,7 +243,7 @@ fn verify_records_workspace_evidence_when_ledger_enabled() {
         "[tool.pytest.ini_options]\n",
     )
     .unwrap();
-    let ok_command = if cfg!(windows) { "echo ok" } else { "echo ok" };
+    let ok_command = "echo ok";
     std::fs::write(
         project.join(".hermes/environment.json"),
         serde_json::json!({
