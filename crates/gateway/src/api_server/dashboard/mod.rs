@@ -42,6 +42,7 @@ mod audit;
 mod browser_admin;
 mod config_admin;
 mod console;
+mod custom_providers_admin;
 mod env;
 mod git;
 mod insights;
@@ -52,6 +53,7 @@ mod oidc;
 mod ops;
 mod plugins_admin;
 mod profiles_admin;
+mod providers_admin;
 mod pty;
 mod redact;
 mod scope;
@@ -170,6 +172,21 @@ struct WsConnectionRecord {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ClientAddr(pub(super) String);
 
+/// One in-memory dashboard OAuth device-code login session.
+#[derive(Clone, Debug)]
+pub(super) struct OAuthSession {
+    pub(super) session_id: String,
+    pub(super) provider: String,
+    pub(super) status: String,
+    pub(super) error_message: Option<String>,
+    pub(super) reason: Option<String>,
+    pub(super) account_email: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) created_at_epoch: f64,
+    pub(super) expires_at: f64,
+    pub(super) fields: Map<String, Value>,
+}
+
 pub(super) struct DashboardState {
     token: Arc<str>,
     explicit_token: bool,
@@ -192,6 +209,10 @@ pub(super) struct DashboardState {
     ws_connections: Mutex<HashMap<u64, WsConnectionRecord>>,
     next_ws_connection: AtomicU64,
     actions: actions::ActionStore,
+    oauth_sessions: Mutex<HashMap<String, OAuthSession>>,
+    oauth_driver: Mutex<Arc<dyn providers_admin::ProviderOAuthFlow>>,
+    model_listing_probe: Mutex<Arc<dyn hermes_providers::live_catalog::ModelListingProbe>>,
+    model_listing_probe_injected: AtomicBool,
 }
 
 impl DashboardState {
@@ -252,11 +273,69 @@ impl DashboardState {
             ws_connections: Mutex::default(),
             next_ws_connection: AtomicU64::new(1),
             actions: actions::ActionStore::default(),
+            oauth_sessions: Mutex::default(),
+            oauth_driver: Mutex::new(Arc::new(providers_admin::DefaultOAuthFlow)),
+            model_listing_probe: Mutex::new(Arc::new(
+                hermes_providers::live_catalog::HttpModelListingProbe,
+            )),
+            model_listing_probe_injected: AtomicBool::new(false),
         }
     }
 
     pub(in crate::api_server::dashboard) fn actions(&self) -> &actions::ActionStore {
         &self.actions
+    }
+
+    pub(in crate::api_server::dashboard) fn model_listing_probe(
+        &self,
+    ) -> Arc<dyn hermes_providers::live_catalog::ModelListingProbe> {
+        self.model_listing_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(in crate::api_server::dashboard) fn set_model_listing_probe(
+        &self,
+        probe: Arc<dyn hermes_providers::live_catalog::ModelListingProbe>,
+    ) {
+        *self
+            .model_listing_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+        self.model_listing_probe_injected
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub(in crate::api_server::dashboard) fn model_listing_probe_injected(&self) -> bool {
+        self.model_listing_probe_injected.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn oauth_sessions(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, OAuthSession>> {
+        self.oauth_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(in crate::api_server::dashboard) fn oauth_driver(
+        &self,
+    ) -> Arc<dyn providers_admin::ProviderOAuthFlow> {
+        self.oauth_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(in crate::api_server::dashboard) fn set_oauth_driver(
+        &self,
+        driver: Arc<dyn providers_admin::ProviderOAuthFlow>,
+    ) {
+        *self
+            .oauth_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = driver;
     }
 
     pub(in crate::api_server::dashboard) fn pty_registry(&self) -> &pty::PtyRegistry {
@@ -1758,6 +1837,8 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(insights::router())
         .merge(git::router())
         .merge(plugins_admin::router())
+        .merge(custom_providers_admin::router())
+        .merge(providers_admin::router())
         .with_state(state)
 }
 

@@ -80,6 +80,11 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   - `register_system_prompt_section(id, content, position, max_chars)` validates ids, position,
     and bounded content (32 sections / 8000 chars total); the CLI appends the rendered
     length-framed sections to a new session prompt.
+  - `register_auxiliary_task(key, display_name, description, defaults, inherit_from)` collects
+    plugin auxiliary task registrations in the worker `load` response; the host validates them
+    through `hermes_config::auxiliary_task::build_plugin_auxiliary_task` (reserved/duplicate keys
+    become diagnostics, bad bases degrade to no inheritance) and exposes
+    `PluginHost::auxiliary_task_registrations()` for the dashboard auxiliary-task routes.
 - **Tool registration policy and dispatcher bridge**: provider-safe names, built-in name/alias
   reservation with `override=True` + `tools.override` capability grant (or legacy
   `allow_tool_override: true`), optional per-plugin allowlist, duplicate/cross-plugin collision
@@ -151,8 +156,8 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   application to provider request bodies are host APIs without a native provider call site.
 - **Other PluginContext registration surfaces**: system prompt callable session-info evaluation
   (callables are evaluated at load with an empty mapping), session env resolvers, redaction
-  patterns, locales, event bus `emit`/`subscribe`, auxiliary tasks, object-taking provider
-  registrars (image/video/web/browser/TTS/STT/memory/context engine/delegation/secret source/
+  patterns, locales, event bus `emit`/`subscribe`, object-taking provider registrars
+  (image/video/web/browser/TTS/STT/memory/context engine/delegation/secret source/
   terminal env), dashboard APIs, CLI commands (`register_cli_command`), portable package
   skills/MCP adaptation, `register_automation_blueprint`.
 - **Hook integration coverage**: the native `run_turn` loop fires the documented pre/post tool,

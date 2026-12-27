@@ -142,6 +142,8 @@ class PluginState:
         self.skill_order: List[str] = []
         self.providers: Dict[str, Dict[str, Any]] = {}
         self.provider_order: List[str] = []
+        self.auxiliary_tasks: Dict[str, Dict[str, Any]] = {}
+        self.auxiliary_task_order: List[str] = []
         self.sections: Dict[str, Dict[str, Any]] = {}
         self.section_order: List[str] = []
         self.unload: List[Callable[[], Any]] = []
@@ -391,6 +393,41 @@ class RemotePluginContext:
         return Registration("provider", clean, dispose)
 
     register_model_provider = register_provider
+
+    def register_auxiliary_task(
+        self,
+        key: str,
+        *,
+        display_name: str = "",
+        description: str = "",
+        defaults: Optional[Dict[str, Any]] = None,
+        inherit_from: Optional[str] = None,
+    ) -> Registration:
+        if not isinstance(key, str) or not key or not all(ch.isalnum() or ch == "_" for ch in key):
+            raise self._refuse(f"auxiliary task with invalid key {key!r}")
+        if defaults is not None and not isinstance(defaults, dict):
+            raise self._refuse(f"auxiliary task {key!r} with non-mapping defaults")
+        if inherit_from is not None and not isinstance(inherit_from, str):
+            raise self._refuse(f"auxiliary task {key!r} with non-string inherit_from")
+        meta = {
+            "key": key,
+            "display_name": str(display_name or key),
+            "description": str(description or ""),
+            "defaults": _json_safe(dict(defaults or {})),
+            "inherit_from": inherit_from or None,
+        }
+        self._state.auxiliary_tasks[key] = meta
+        if key not in self._state.auxiliary_task_order:
+            self._state.auxiliary_task_order.append(key)
+
+        def dispose() -> None:
+            current = self._state.auxiliary_tasks.get(key)
+            if current is not None and current["display_name"] == meta["display_name"]:
+                self._state.auxiliary_tasks.pop(key, None)
+                if key in self._state.auxiliary_task_order:
+                    self._state.auxiliary_task_order.remove(key)
+
+        return Registration("auxiliary_task", key, dispose)
 
     def register_system_prompt_section(
         self,
@@ -748,6 +785,11 @@ class HostRuntime:
             "commands": [state.commands[name]["meta"] for name in state.command_order if name in state.commands],
             "skills": [state.skills[name] for name in state.skill_order if name in state.skills],
             "providers": [state.providers[name] for name in state.provider_order if name in state.providers],
+            "auxiliary_tasks": [
+                state.auxiliary_tasks[name]
+                for name in state.auxiliary_task_order
+                if name in state.auxiliary_tasks
+            ],
             "sections": [state.sections[name] for name in state.section_order if name in state.sections],
         }
 

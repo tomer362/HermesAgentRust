@@ -1,11 +1,15 @@
 //! Loopback tests for dashboard model catalog metadata, credential-pool/quota/usage summaries
 //! and main/auxiliary/MoA assignment persistence.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use hermes_providers::live_catalog::ModelListingProbe;
 use serde_json::{Value, json};
 
+use super::providers_admin::{OAuthFlowPoll, OAuthFlowStart, ProviderOAuthFlow};
 use super::tests::{
     ScriptedRunner, TOKEN, dashboard, no_redirect_client, spawn_gateway, test_root, test_state,
 };
@@ -679,4 +683,1203 @@ async fn model_options_refresh_merges_live_catalog_pricing_and_peeks_cache() {
         .find(|row| row["slug"] == "kilocode")
         .unwrap();
     assert_eq!(row["pricing"]["paid-model"]["input"], "$1.00");
+}
+
+struct FakeOAuthFlow {
+    starts: Mutex<Vec<String>>,
+    polls: AtomicUsize,
+}
+
+impl FakeOAuthFlow {
+    fn new() -> Self {
+        Self {
+            starts: Mutex::new(Vec::new()),
+            polls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl ProviderOAuthFlow for FakeOAuthFlow {
+    async fn start(
+        &self,
+        provider_id: &str,
+        _root: &std::path::Path,
+    ) -> Result<OAuthFlowStart, String> {
+        self.starts.lock().unwrap().push(provider_id.to_owned());
+        let mut fields = serde_json::Map::new();
+        fields.insert("device_code".to_owned(), json!("fake-device-code"));
+        Ok(OAuthFlowStart {
+            flow: "device_code".to_owned(),
+            user_code: "ABCD-1234".to_owned(),
+            verification_url: "https://portal.invalid/device".to_owned(),
+            expires_in: 600,
+            poll_interval: 1,
+            fields,
+        })
+    }
+
+    async fn poll(
+        &self,
+        _provider_id: &str,
+        _root: &std::path::Path,
+        _fields: &serde_json::Map<String, Value>,
+    ) -> Result<OAuthFlowPoll, String> {
+        if self.polls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(OAuthFlowPoll::Pending)
+        } else {
+            Ok(OAuthFlowPoll::Approved {
+                account_email: Some("user@example.test".to_owned()),
+                model: Some("hermes-4".to_owned()),
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn oauth_provider_routes_status_disconnect_and_injected_device_flow() {
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: main-model\n  provider: nous\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("auth.json"),
+        json!({
+            "version": 1,
+            "providers": {
+                "nous": {
+                    "access_token": "nous-access-token-abcdef123456",
+                    "refresh_token": "nous-refresh-secret-000",
+                    "inference_base_url": "https://inference.invalid/v1",
+                    "expires_at": "2030-01-01T00:00:00+00:00"
+                }
+            },
+            "credential_pool": {
+                "xai-oauth": [{
+                    "id": "x1",
+                    "label": "xai-primary",
+                    "auth_type": "oauth",
+                    "priority": 0,
+                    "source": "manual:device_code",
+                    "access_token": "xai-access-token-zyx987654",
+                    "refresh_token": "xai-refresh-secret",
+                    "expires_at": "2030-01-01T00:00:00+00:00"
+                }],
+                "anthropic": [
+                    {
+                        "id": "h1",
+                        "label": "anthropic-oauth-1",
+                        "auth_type": "oauth",
+                        "priority": 0,
+                        "source": "manual:hermes_pkce",
+                        "access_token": "sk-ant-oat01-hermes-secret-abcdef",
+                        "refresh_token": "anth-refresh",
+                        "expires_at_ms": 4102444800000_i64
+                    },
+                    {
+                        "id": "c1",
+                        "label": "claude_code",
+                        "auth_type": "oauth",
+                        "priority": 1,
+                        "source": "claude_code",
+                        "access_token": "sk-ant-oat01-cc-token",
+                        "refresh_token": "cc-refresh",
+                        "expires_at_ms": 4102444800000_i64
+                    },
+                    {
+                        "id": "k1",
+                        "label": "work-api-key",
+                        "auth_type": "api_key",
+                        "priority": 2,
+                        "source": "manual",
+                        "access_token": "sk-ant-api03-work-key"
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dash = dashboard(None);
+    let flow = Arc::new(FakeOAuthFlow::new());
+    dash.set_oauth_driver(flow.clone());
+    let state = test_state(&root, dash, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+    let anonymous = no_redirect_client();
+
+    assert_eq!(
+        anonymous
+            .get(format!("{base}/api/providers/oauth"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        anonymous
+            .delete(format!("{base}/api/providers/oauth/nous"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let listed: Value = client
+        .get(format!("{base}/api/providers/oauth"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cards = listed["providers"].as_array().unwrap();
+    assert_eq!(cards.len(), 7);
+    let by_id = |id: &str| {
+        cards
+            .iter()
+            .find(|card| card["id"] == id)
+            .unwrap_or_else(|| panic!("missing card {id}: {listed}"))
+    };
+    let nous = by_id("nous");
+    assert_eq!(nous["status"]["logged_in"], true);
+    assert_eq!(nous["status"]["token_preview"], "…123456");
+    assert_eq!(nous["disconnectable"], true);
+    let xai = by_id("xai-oauth");
+    assert_eq!(xai["status"]["logged_in"], true);
+    assert_eq!(xai["status"]["source"], "credential_pool");
+    assert_eq!(xai["status"]["token_preview"], "…987654");
+    let anthropic = by_id("anthropic");
+    assert_eq!(anthropic["status"]["logged_in"], true);
+    assert_eq!(anthropic["status"]["source"], "credential_pool");
+    assert_eq!(
+        anthropic["status"]["source_label"],
+        "Credential pool (anthropic-oauth-1)"
+    );
+    assert_eq!(anthropic["disconnectable"], true);
+    let qwen = by_id("qwen-oauth");
+    assert_eq!(qwen["flow"], "external");
+    assert_eq!(qwen["disconnectable"], false);
+    assert!(
+        qwen["disconnect_hint"]
+            .as_str()
+            .unwrap()
+            .contains("Managed")
+    );
+    let claude = by_id("claude-code");
+    assert_eq!(claude["flow"], "external");
+    assert_eq!(claude["disconnectable"], false);
+    assert!(claude["disconnect_command"].as_str().is_some());
+    let text = listed.to_string();
+    for secret in [
+        "nous-access-token-abcdef123456",
+        "nous-refresh-secret-000",
+        "xai-access-token-zyx987654",
+        "sk-ant-oat01-hermes-secret-abcdef",
+        "sk-ant-api03-work-key",
+    ] {
+        assert!(!text.contains(secret), "secret leaked: {secret}");
+    }
+
+    // Unknown providers and external-CLI cards refuse cleanly.
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/providers/oauth/no-such"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/providers/oauth/qwen-oauth"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/providers/oauth/anthropic/start"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Anthropic disconnect removes only the Hermes-minted OAuth row; API-key and Claude Code
+    // rows survive.
+    let disconnected = client
+        .delete(format!("{base}/api/providers/oauth/anthropic"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disconnected.status(), StatusCode::OK);
+    let document: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("auth.json")).unwrap()).unwrap();
+    let rows = document["credential_pool"]["anthropic"].as_array().unwrap();
+    let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+    assert_eq!(ids, ["c1", "k1"]);
+
+    // Injected device-code flow: start → pending → approved → cancel.
+    let started = client
+        .post(format!("{base}/api/providers/oauth/minimax-oauth/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    let started: Value = started.json().await.unwrap();
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["flow"], "device_code");
+    assert_eq!(started["user_code"], "ABCD-1234");
+    assert_eq!(started["verification_url"], "https://portal.invalid/device");
+    assert_eq!(started["expires_in"], 600);
+    assert_eq!(started["poll_interval"], 1);
+    assert_eq!(flow.starts.lock().unwrap().as_slice(), ["minimax-oauth"]);
+
+    let poll_url = format!("{base}/api/providers/oauth/minimax-oauth/poll/{session_id}");
+    let pending: Value = client
+        .get(&poll_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending["status"], "pending");
+    let approved: Value = client
+        .get(&poll_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["account_email"], "user@example.test");
+    assert_eq!(approved["model"], "hermes-4");
+    let mismatch = client
+        .get(format!(
+            "{base}/api/providers/oauth/xai-oauth/poll/{session_id}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    let submit = client
+        .post(format!("{base}/api/providers/oauth/minimax-oauth/submit"))
+        .json(&json!({"session_id": session_id, "code": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), StatusCode::BAD_REQUEST);
+    let cancel = client
+        .delete(format!("{base}/api/providers/oauth/sessions/{session_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel.status(), StatusCode::OK);
+    assert_eq!(
+        client
+            .get(format!(
+                "{base}/api/providers/oauth/minimax-oauth/poll/{session_id}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let unknown_start = client
+        .post(format!("{base}/api/providers/oauth/no-such/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_start.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn custom_endpoint_crud_validation_probe_and_origin_credentials() {
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        format!(
+            "# keep endpoint comment\nmodel:\n  default: legacy-model\n  provider: custom\n  base_url: http://127.0.0.1:9/legacy/v1\ncustom_providers:\n  - name: Legacy Box\n    base_url: http://127.0.0.1:9/legacy/v1\n    api_key: sk-legacy-secret-123\n    model: legacy-model\nproviders:\n  local-127.0.0.1:8283:\n    name: Local (127.0.0.1:8283)\n    base_url: http://127.0.0.1:8283/v1\n    model: Qwen.gguf\n    key_env: HERMES_CUSTOM_OLD_KEY\n    transport: responses\n    models:\n      Qwen.gguf: {{}}\n      extra-model: {{context_length: 4096}}\n"
+        ),
+    )
+    .unwrap();
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+
+    let listed: Value = client
+        .get(format!("{base}/api/providers/custom-endpoints"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let endpoints = listed["endpoints"].as_array().unwrap();
+    let dotted = endpoints
+        .iter()
+        .find(|row| row["id"] == "local-127.0.0.1:8283")
+        .unwrap();
+    assert_eq!(dotted["api_mode"], "codex_responses");
+    assert_eq!(dotted["models"], json!(["Qwen.gguf", "extra-model"]));
+    assert_eq!(dotted["has_api_key"], true);
+    assert_eq!(dotted["api_key_preview"], "${HERMES_CUSTOM_OLD_KEY}");
+    assert_eq!(dotted["source"], "providers");
+    let legacy = endpoints
+        .iter()
+        .find(|row| row["id"] == "legacy-box")
+        .unwrap();
+    assert_eq!(legacy["source"], "custom_providers");
+    assert_eq!(legacy["is_current"], true);
+    assert_eq!(legacy["has_api_key"], true);
+    assert_eq!(legacy["api_key_preview"], "«redacted-secret»");
+    assert!(!listed.to_string().contains("sk-legacy-secret-123"));
+
+    // Create with an alias detail, pinned transport, `.env` key indirection and default route.
+    let secret = "sk-new-custom-endpoint-secret-789";
+    let created = client
+        .post(format!("{base}/api/providers/custom-endpoints"))
+        .json(&json!({
+            "id": "custom-responses",
+            "name": "custom-responses",
+            "base_url": "https://responses-gateway.example.test/v1/",
+            "model": "gpt-5.6-sol-high",
+            "api_key": secret,
+            "api_mode": "codex_responses",
+            "make_default": true,
+            "models": ["gpt-5.6-sol", "gpt-5.6-sol-high"],
+            "model_details": [
+                {"id": "gpt-5.6-sol"},
+                {"id": "gpt-5.6-sol-high", "canonical_model": "gpt-5.6-sol", "reasoning_effort": "high"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let created: Value = created.json().await.unwrap();
+    assert_eq!(created["ok"], true);
+    assert_eq!(created["id"], "custom-responses");
+    let row = created["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "custom-responses")
+        .unwrap();
+    assert_eq!(row["api_mode"], "codex_responses");
+    assert_eq!(row["model"], "gpt-5.6-sol");
+    assert_eq!(row["is_current"], true);
+    assert!(
+        row["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model == "gpt-5.6-sol-high")
+    );
+    let key_env = row["api_key_preview"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("${")
+        .trim_end_matches('}')
+        .to_owned();
+    assert!(key_env.starts_with("HERMES_PROVIDER_"), "{key_env}");
+    let config_text = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(
+        config_text.contains("# keep endpoint comment"),
+        "{config_text}"
+    );
+    assert!(!config_text.contains(secret), "{config_text}");
+    assert!(config_text.contains(&key_env), "{config_text}");
+    let env_text = std::fs::read_to_string(root.join(".env")).unwrap();
+    assert!(env_text.contains(secret), "{env_text}");
+    let parsed = hermes_config::document::parse_document(&config_text).unwrap();
+    let entry = &parsed["providers"]["custom-responses"];
+    assert_eq!(entry["api_mode"], "codex_responses");
+    assert_eq!(entry["model"], "gpt-5.6-sol");
+    assert_eq!(entry["key_env"], key_env);
+    assert!(entry["models"]["gpt-5.6-sol-high"]["canonical_model"] == "gpt-5.6-sol");
+    assert_eq!(
+        entry["models"]["gpt-5.6-sol-high"]["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(parsed["model"]["provider"], "custom-responses");
+    assert_eq!(parsed["model"]["default"], "gpt-5.6-sol");
+    assert_eq!(
+        parsed["agent"]["reasoning_overrides"]["gpt-5.6-sol"],
+        "high"
+    );
+
+    // Older UI payload omitting api_mode keeps the pinned transport; "" clears it.
+    let edit = client
+        .post(format!("{base}/api/providers/custom-endpoints"))
+        .json(&json!({
+            "id": "custom-responses",
+            "name": "custom-responses",
+            "base_url": "https://responses-gateway.example.test/v1",
+            "model": "gpt-5.6-sol"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit.status(), StatusCode::OK);
+    let edit: Value = edit.json().await.unwrap();
+    let row = edit["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "custom-responses")
+        .unwrap();
+    assert_eq!(row["api_mode"], "codex_responses");
+    assert!(row["has_api_key"].as_bool().unwrap());
+    let cleared = client
+        .post(format!("{base}/api/providers/custom-endpoints"))
+        .json(&json!({
+            "id": "custom-responses",
+            "name": "custom-responses",
+            "base_url": "https://responses-gateway.example.test/v1",
+            "model": "gpt-5.6-sol",
+            "api_mode": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cleared: Value = cleared.json().await.unwrap();
+    let row = cleared["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "custom-responses")
+        .unwrap();
+    assert_eq!(row["api_mode"], "");
+    let parsed = hermes_config::document::parse_document(
+        &std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        parsed["providers"]["custom-responses"]
+            .get("api_mode")
+            .is_none()
+    );
+
+    // A non-default endpoint exercises origin-bound credential moves (its key variable is not
+    // mirrored into model.key_env, so clearing can remove it from `.env`).
+    let move_created = client
+        .post(format!("{base}/api/providers/custom-endpoints"))
+        .json(&json!({
+            "id": "custom-move",
+            "name": "custom-move",
+            "base_url": "https://llm.old.example.test/v1",
+            "model": "m",
+            "api_key": "sk-move-secret-123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(move_created.status(), StatusCode::OK);
+    let move_created: Value = move_created.json().await.unwrap();
+    let move_row = move_created["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "custom-move")
+        .unwrap();
+    let move_key_env = move_row["api_key_preview"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("${")
+        .trim_end_matches('}')
+        .to_owned();
+
+    // Moving origin with the key field omitted refuses and leaves both files byte-identical.
+    let before_config = std::fs::read(root.join("config.yaml")).unwrap();
+    let before_env = std::fs::read(root.join(".env")).unwrap();
+    let refused = client
+        .post(format!("{base}/api/providers/custom-endpoints"))
+        .json(&json!({
+            "id": "custom-move",
+            "name": "custom-move",
+            "base_url": "https://llm.new.example.test/v1",
+            "model": "m"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        refused.json::<Value>().await.unwrap()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("API key for the new address")
+    );
+    assert_eq!(
+        before_config,
+        std::fs::read(root.join("config.yaml")).unwrap()
+    );
+    assert_eq!(before_env, std::fs::read(root.join(".env")).unwrap());
+
+    // Same origin different path keeps the stored key pointer.
+    let same_origin = client
+        .post(format!("{base}/api/providers/custom-endpoints"))
+        .json(&json!({
+            "id": "custom-move",
+            "name": "custom-move",
+            "base_url": "https://llm.old.example.test/v2",
+            "model": "m"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_origin.status(), StatusCode::OK);
+    let parsed = hermes_config::document::parse_document(
+        &std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed["providers"]["custom-move"]["key_env"], move_key_env);
+
+    // New origin with an explicit blank key clears the pointer and removes the unused variable.
+    let moved = client
+        .post(format!("{base}/api/providers/custom-endpoints"))
+        .json(&json!({
+            "id": "custom-move",
+            "name": "custom-move",
+            "base_url": "https://llm.new.example.test/v1",
+            "model": "m",
+            "api_key": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), StatusCode::OK);
+    let parsed = hermes_config::document::parse_document(
+        &std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    let entry = &parsed["providers"]["custom-move"];
+    assert!(entry.get("key_env").is_none(), "{entry}");
+    assert!(entry.get("api_key").is_none(), "{entry}");
+    let env_text = std::fs::read_to_string(root.join(".env")).unwrap_or_default();
+    assert!(!env_text.contains(&move_key_env), "{env_text}");
+
+    // A new key at the new origin stores the new secret under the entry's variable.
+    let rekeyed = client
+        .post(format!("{base}/api/providers/custom-endpoints"))
+        .json(&json!({
+            "id": "custom-move",
+            "name": "custom-move",
+            "base_url": "https://llm.new.example.test/v1",
+            "model": "m",
+            "api_key": "sk-move-new-secret-456"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rekeyed.status(), StatusCode::OK);
+    let env_text = std::fs::read_to_string(root.join(".env")).unwrap_or_default();
+    assert!(env_text.contains("sk-move-new-secret-456"), "{env_text}");
+    let config_text = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(
+        !config_text.contains("sk-move-new-secret-456"),
+        "{config_text}"
+    );
+
+    // Validation failures never mutate config or .env.
+    let before_config = std::fs::read(root.join("config.yaml")).unwrap();
+    let before_env = std::fs::read(root.join(".env")).unwrap_or_default();
+    for payload in [
+        json!({"name": "", "base_url": "https://x.test/v1", "model": "m"}),
+        json!({"name": "x", "base_url": "", "model": "m"}),
+        json!({"name": "x", "base_url": "https://[::1/v1", "model": "m"}),
+        json!({"name": "x", "base_url": "https://x.test/v1", "model": "m", "api_mode": "bogus"}),
+        json!({"name": "x", "base_url": "https://x.test/v1", "model": "m", "context_length": 0}),
+        json!({"name": "x", "base_url": "https://x.test/v1", "model": "m", "models": [1]}),
+        json!({"name": "x", "base_url": "https://x.test/v1", "model": "m", "api_key": "«redacted-secret»"}),
+    ] {
+        let response = client
+            .post(format!("{base}/api/providers/custom-endpoints"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{payload}");
+    }
+    assert_eq!(
+        before_config,
+        std::fs::read(root.join("config.yaml")).unwrap()
+    );
+    assert_eq!(
+        before_env,
+        std::fs::read(root.join(".env")).unwrap_or_default()
+    );
+
+    // Legacy rows promote on activate and delete detaches the main model mirror.
+    let activated = client
+        .post(format!(
+            "{base}/api/providers/custom-endpoints/legacy-box/activate"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(activated.status(), StatusCode::OK);
+    let activated: Value = activated.json().await.unwrap();
+    assert_eq!(activated["provider"], "legacy-box");
+    let parsed = hermes_config::document::parse_document(
+        &std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert!(parsed["providers"]["legacy-box"]["base_url"] == "http://127.0.0.1:9/legacy/v1");
+    assert!(parsed.get("custom_providers").is_none());
+    assert_eq!(parsed["model"]["provider"], "legacy-box");
+    assert_eq!(parsed["model"]["base_url"], "http://127.0.0.1:9/legacy/v1");
+    let deleted = client
+        .delete(format!("{base}/api/providers/custom-endpoints/legacy-box"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let parsed = hermes_config::document::parse_document(
+        &std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert!(parsed["providers"].get("legacy-box").is_none());
+    assert!(parsed["model"].get("provider").is_none());
+    assert!(parsed["model"].get("base_url").is_none());
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/providers/custom-endpoints/nope"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn custom_endpoint_validate_probes_loopback_models_and_transport() {
+    use axum::Router;
+    use axum::routing::{get, post};
+
+    async fn models() -> axum::Json<Value> {
+        axum::Json(json!({
+            "data": [
+                {"id": "gpt-5.6-sol", "object": "model"},
+                {"id": "gpt-5.6-sol-high", "canonical_model": "gpt-5.6-sol", "reasoning_effort": "high"}
+            ]
+        }))
+    }
+    async fn chat_route() -> StatusCode {
+        StatusCode::NOT_FOUND
+    }
+    async fn responses_route() -> StatusCode {
+        StatusCode::BAD_REQUEST
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let app = Router::new()
+            .route("/v1/models", get(models))
+            .route("/v1/chat/completions", post(chat_route))
+            .route("/v1/responses", post(responses_route));
+        let _ = axum::serve(listener, app).await;
+    });
+    let (_dir, root) = test_root();
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+    let url = format!("http://{address}/v1");
+
+    let responses = client
+        .post(format!("{base}/api/providers/custom-endpoints/validate"))
+        .json(&json!({
+            "name": "x",
+            "base_url": url,
+            "model": "",
+            "api_mode": "codex_responses"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(responses["ok"], true, "{responses}");
+    assert_eq!(responses["transport_checked"], "codex_responses");
+    assert_eq!(
+        responses["models"],
+        json!(["gpt-5.6-sol", "gpt-5.6-sol-high"])
+    );
+    assert_eq!(
+        responses["model_details"][1]["canonical_model"],
+        "gpt-5.6-sol"
+    );
+    assert_eq!(responses["resolved_base_url"], url);
+
+    let chat = client
+        .post(format!("{base}/api/providers/custom-endpoints/validate"))
+        .json(&json!({
+            "name": "x",
+            "base_url": url,
+            "model": "",
+            "api_mode": "chat_completions"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(chat["ok"], false, "{chat}");
+    assert_eq!(chat["reachable"], true);
+    assert_eq!(chat["transport_checked"], "chat_completions");
+    assert!(
+        chat["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not serve the Chat Completions API")
+    );
+    assert_eq!(chat["models"], json!(["gpt-5.6-sol", "gpt-5.6-sol-high"]));
+
+    let local = client
+        .post(format!("{base}/api/providers/validate"))
+        .json(&json!({"key": "OPENAI_BASE_URL", "value": url}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(local["ok"], true, "{local}");
+    assert_eq!(local["models"][0], "gpt-5.6-sol");
+
+    let unknown = client
+        .post(format!("{base}/api/providers/validate"))
+        .json(&json!({"key": "SOME_PROVIDER_KEY", "value": "x"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(unknown["ok"], true);
+    assert_eq!(unknown["reachable"], false);
+    server.abort();
+}
+
+#[derive(Default)]
+struct FakeListingProbe {
+    calls: Mutex<Vec<String>>,
+    answer: Mutex<Vec<String>>,
+}
+
+impl FakeListingProbe {
+    fn set_answer(&self, models: Vec<&str>) {
+        *self.answer.lock().unwrap() = models.into_iter().map(str::to_owned).collect();
+    }
+}
+
+#[async_trait]
+impl ModelListingProbe for FakeListingProbe {
+    async fn fetch(
+        &self,
+        provider: &str,
+        base_url: &str,
+        api_key: &str,
+        _timeout_seconds: f64,
+    ) -> Result<Vec<String>, String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{provider}:{api_key}:{base_url}"));
+        Ok(self.answer.lock().unwrap().clone())
+    }
+}
+
+#[tokio::test]
+async fn main_model_set_normalizes_providers_and_probes_live_catalog() {
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "# main comment\nmodel:\n  default: old-model\n  provider: openrouter\nproviders:\n  myep:\n    name: myep\n    base_url: http://127.0.0.1:8283/v1\n    model: m\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".env"),
+        "DEEPSEEK_API_KEY=sk-deepseek-fixture\nDEEPSEEK_BASE_URL=http://127.0.0.1:9/v1\nOPENROUTER_API_KEY=sk-openrouter-fixture\n",
+    )
+    .unwrap();
+    let dash = dashboard(None);
+    let probe = Arc::new(FakeListingProbe::default());
+    probe.set_answer(vec!["live-one", "acme/model", "acme/other"]);
+    dash.set_model_listing_probe(probe.clone());
+    let state = test_state(&root, dash, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+
+    // Known native provider normalizes the model id through the provider table.
+    let native = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "anthropic",
+            "model": "anthropic/claude-opus-4.6",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(native.status(), StatusCode::OK);
+    let native: Value = native.json().await.unwrap();
+    assert_eq!(native["ok"], true);
+    assert_eq!(native["provider"], "anthropic");
+    assert_eq!(native["model"], "claude-opus-4-6");
+
+    // A stray vendor prefix keeps the current aggregator.
+    let reset_openrouter = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "openrouter",
+            "model": "acme/model",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_openrouter.status(), StatusCode::OK);
+    let stray = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "bogus-vendor",
+            "model": "acme/other",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stray.status(), StatusCode::OK);
+    let stray: Value = stray.json().await.unwrap();
+    assert_eq!(stray["provider"], "openrouter");
+    assert_eq!(stray["model"], "acme/other");
+    let written = hermes_config::document::parse_document(
+        &std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written["model"]["provider"], "openrouter");
+
+    // Unresolved named custom slug keeps its model verbatim (never rewritten to openrouter).
+    let named = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "custom:litellm",
+            "model": "ollama/glm-5.2",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let named: Value = named.json().await.unwrap();
+    assert_eq!(named["provider"], "custom:litellm");
+    assert_eq!(named["model"], "ollama/glm-5.2");
+
+    // Declared custom provider keeps its model and fills base_url from config.
+    let declared = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "myep",
+            "model": "ollama/glm-5.2",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(declared.status(), StatusCode::OK);
+    let declared: Value = declared.json().await.unwrap();
+    assert_eq!(declared["provider"], "myep");
+    assert_eq!(declared["model"], "ollama/glm-5.2");
+    assert_eq!(declared["base_url"], "http://127.0.0.1:8283/v1");
+    let written = hermes_config::document::parse_document(
+        &std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written["model"]["base_url"], "http://127.0.0.1:8283/v1");
+
+    // Explicit custom endpoint keeps the submitted URL and permits whitespace ids.
+    let explicit = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "custom",
+            "model": "Local Model",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let explicit: Value = explicit.json().await.unwrap();
+    assert_eq!(explicit["ok"], true);
+    assert_eq!(explicit["provider"], "custom");
+    assert_eq!(explicit["model"], "Local Model");
+    assert_eq!(explicit["base_url"], "http://127.0.0.1:1234/v1");
+
+    // Loopback provider live catalog probe: listed model persists; unknown model is rejected.
+    probe.set_answer(vec!["live-one"]);
+    let accepted = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "deepseek",
+            "model": "live-one",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let accepted: Value = accepted.json().await.unwrap();
+    assert_eq!(accepted["provider"], "deepseek");
+    assert_eq!(accepted["model"], "live-one");
+    assert!(
+        probe
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "deepseek:sk-deepseek-fixture:http://127.0.0.1:9/v1"),
+        "{:?}",
+        probe.calls.lock().unwrap()
+    );
+    let before = std::fs::read(root.join("config.yaml")).unwrap();
+    let rejected = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "deepseek",
+            "model": "ghost-model",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected: Value = rejected.json().await.unwrap();
+    assert!(
+        rejected["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not found in this provider's model listing"),
+        "{rejected}"
+    );
+    assert_eq!(before, std::fs::read(root.join("config.yaml")).unwrap());
+
+    // Generation-only models and whitespace ids on cloud providers are refused.
+    let generation = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "openai-api",
+            "model": "gpt-image-1",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(generation.status(), StatusCode::BAD_REQUEST);
+    let spaces = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "openai-api",
+            "model": "bad model name",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spaces.status(), StatusCode::BAD_REQUEST);
+}
+
+fn write_gateway_plugin(root: &std::path::Path, name: &str, register_call: &str) {
+    let dir = root.join("plugins").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        format!("name: {name}\nversion: 0.1.0\ndescription: {name} probe\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("__init__.py"),
+        format!("def register(ctx):\n    {register_call}\n"),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dynamic_plugin_auxiliary_tasks_listing_assignment_and_reset() {
+    let (_dir, root) = test_root();
+    write_gateway_plugin(
+        &root,
+        "side",
+        "ctx.register_auxiliary_task('side_task', display_name='Side model', description='side model for side', inherit_from='compression')",
+    );
+    write_gateway_plugin(
+        &root,
+        "alpha_plugin",
+        "ctx.register_auxiliary_task('alpha_task', display_name='Alpha side model', description='side model for alpha_plugin', defaults={'timeout': 7})",
+    );
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: main-model\n  provider: openrouter\nplugins:\n  isolation: host\n  enabled: [side, alpha_plugin]\n  entries:\n    side:\n      llm:\n        allow_task_override: true\nauxiliary:\n  compression:\n    provider: openrouter\n    model: vendor/model-a\n",
+    )
+    .unwrap();
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+
+    let listing: Value = client
+        .get(format!("{base}/api/model/auxiliary"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tasks = listing["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 13, "{listing}");
+    assert_eq!(tasks[0]["task"], "vision");
+    assert!(tasks[0].get("label").is_none());
+    let side = tasks.iter().find(|row| row["task"] == "side_task").unwrap();
+    assert_eq!(side["label"], "Side model");
+    assert_eq!(side["hint"], "side model for side");
+    assert_eq!(side["plugin"], "side");
+    assert_eq!(side["inherit_from"], "compression");
+    assert_eq!(side["provider"], "auto");
+    assert_eq!(
+        side["effective"],
+        json!({"provider": "openrouter", "model": "vendor/model-a", "base_url": ""})
+    );
+    let alpha = tasks
+        .iter()
+        .find(|row| row["task"] == "alpha_task")
+        .unwrap();
+    assert_eq!(alpha["label"], "Alpha side model");
+    assert_eq!(alpha["inherit_from"], Value::Null);
+    assert!(alpha.get("effective").is_none());
+
+    // Pinning a plugin task persists to config; broadcast + reset cover plugin keys too.
+    let pinned = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "auxiliary",
+            "task": "side_task",
+            "provider": "nous",
+            "model": "hermes-4"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pinned.status(), StatusCode::OK);
+    let pinned: Value = pinned.json().await.unwrap();
+    assert_eq!(pinned["tasks"], json!(["side_task"]));
+    let written = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(written.contains("side_task"), "{written}");
+    assert!(written.contains("hermes-4"), "{written}");
+
+    let unknown = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "auxiliary",
+            "task": "ghost_task",
+            "provider": "nous",
+            "model": "x"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+
+    let main = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({
+            "scope": "main",
+            "provider": "openai-api",
+            "model": "gpt-6.2-astra",
+            "confirm_expensive_model": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(main.status(), StatusCode::OK);
+    let main: Value = main.json().await.unwrap();
+    let stale = main["stale_aux"].as_array().unwrap();
+    assert!(
+        stale
+            .iter()
+            .any(|row| row["task"] == "side_task" && row["provider"] == "nous"),
+        "{main}"
+    );
+
+    let broadcast = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({"scope": "auxiliary", "provider": "nous", "model": "hermes-4"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(broadcast.status(), StatusCode::OK);
+    let broadcast: Value = broadcast.json().await.unwrap();
+    assert!(
+        broadcast["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task == "alpha_task")
+    );
+    let written = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(written.contains("alpha_task"), "{written}");
+
+    let reset = client
+        .post(format!("{base}/api/model/set"))
+        .json(&json!({"scope": "auxiliary", "task": "__reset__", "provider": "", "model": ""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), StatusCode::OK);
+    let written = hermes_config::document::parse_document(
+        &std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written["auxiliary"]["side_task"]["provider"], "auto");
+    assert_eq!(written["auxiliary"]["side_task"]["model"], "");
+    assert_eq!(written["auxiliary"]["alpha_task"]["provider"], "auto");
+
+    // In-process isolation cannot execute Python registrations; built-ins still work.
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: main-model\nplugins:\n  isolation: in_process\n  enabled: [side, alpha_plugin]\n",
+    )
+    .unwrap();
+    let fallback: Value = client
+        .get(format!("{base}/api/model/auxiliary"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fallback["tasks"].as_array().unwrap().len(), 11);
 }
