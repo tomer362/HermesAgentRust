@@ -1023,3 +1023,53 @@ fn daemon_logs_scheduler_monitor_and_redacted_failures_to_agent_log() {
         "agent.log must redact script output secrets: {log}"
     );
 }
+
+#[test]
+fn daemon_honors_output_retention_config_and_preserves_monitor_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(root.join("scripts/run.sh"), "echo run\n").unwrap();
+    let mut job = interval("j", 1, "2030-01-01T10:00:00+00:00");
+    job["name"] = json!("Retained");
+    job["no_agent"] = json!(true);
+    job["script"] = json!("run.sh");
+    job["prompt"] = json!("");
+    let _fixture = prepare(root, vec![job]);
+    fs::write(
+        root.join("config.yaml"),
+        "timezone: UTC\ncron:\n  output_retention: 2\n",
+    )
+    .unwrap();
+    let archives = root.join("cron/output/j");
+    fs::create_dir_all(&archives).unwrap();
+    fs::write(archives.join("monitor_last_output.txt"), "monitor snapshot").unwrap();
+    let out = assert_ok(&daemon(
+        root,
+        None,
+        "2030-01-01T10:00:00Z",
+        &["--max-iterations", "3"],
+    ));
+    assert!(
+        out.matches("j: ran").count() >= 2,
+        "expected repeated due runs: {out}"
+    );
+    let mut docs: Vec<String> = fs::read_dir(&archives)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .filter_map(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    docs.sort();
+    assert_eq!(docs.len(), 2, "{docs:?}");
+    assert!(docs.iter().all(|name| name.starts_with("2030-01-01_10-0")));
+    assert_eq!(
+        fs::read_to_string(archives.join("monitor_last_output.txt")).unwrap(),
+        "monitor snapshot"
+    );
+}
