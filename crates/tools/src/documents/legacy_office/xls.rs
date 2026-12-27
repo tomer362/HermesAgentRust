@@ -474,14 +474,14 @@ pub(super) fn extract(stream: &[u8]) -> Result<XlsExtraction, ExtractionError> {
                 next += 1;
             }
             ordered.extend(parse_sst(&joined));
-        } else if record.id == 0x0204 {
-            if let Some(text) = parse_biff8_label(record.body) {
-                ordered.push(text);
-            }
-        } else if record.id == 0x0203 {
-            if let Some(value) = parse_number(record.body) {
-                ordered.push(value);
-            }
+        } else if record.id == 0x0204
+            && let Some(text) = parse_biff8_label(record.body)
+        {
+            ordered.push(text);
+        } else if record.id == 0x0203
+            && let Some(value) = parse_number(record.body)
+        {
+            ordered.push(value);
         }
     }
     let mut out = String::new();

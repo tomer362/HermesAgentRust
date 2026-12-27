@@ -87,7 +87,7 @@ pub(super) fn lzw_decode(data: &[u8], early_change: bool, limit: usize) -> Optio
     let mut out = Vec::new();
 
     let mut read_code = |bits: usize| -> Option<u16> {
-        if bits < 1 || bits > 12 {
+        if !(1..=12).contains(&bits) {
             return None;
         }
         let total_bits = data.len().checked_mul(8)?;
