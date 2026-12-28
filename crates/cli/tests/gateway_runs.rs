@@ -1139,7 +1139,8 @@ async fn a_killed_gateway_leaves_its_keyed_run_interrupted_and_replayable() {
     running(&base, &run_id).await;
     // The status write is asynchronous; wait until the running row is durable before killing.
     let database = state.path().join("profiles/coder/sessions.sqlite3");
-    for _ in 0..100 {
+    let mut persisted = false;
+    for _ in 0..600 {
         if let Ok(connection) = rusqlite::Connection::open(&database)
             && let Ok(stored) = connection.query_row(
                 "SELECT status_json FROM run_idempotency WHERE run_id = ?1",
@@ -1148,10 +1149,12 @@ async fn a_killed_gateway_leaves_its_keyed_run_interrupted_and_replayable() {
             )
             && stored.contains("\"running\"")
         {
+            persisted = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(persisted, "running status did not persist before kill");
     // Kill the process mid-run: nothing gets a chance to settle the record.
     drop(child);
 
