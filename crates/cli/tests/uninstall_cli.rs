@@ -59,6 +59,18 @@ fn cli_home_env(state: &Path, arguments: &[&str], envs: &[(&str, &str)]) -> Outp
     command.output().unwrap()
 }
 
+fn mentions_path(text: &str, path: &Path) -> bool {
+    let mut candidates = vec![path.display().to_string()];
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        candidates.push(canonical.display().to_string());
+        let raw = canonical.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            candidates.push(stripped.to_owned());
+        }
+    }
+    candidates.iter().any(|candidate| text.contains(candidate))
+}
+
 fn cli_stdin(state: &Path, arguments: &[&str], input: &str) -> Output {
     let home = user_home(state);
     let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
@@ -446,15 +458,9 @@ fn keep_data_uninstall_removes_code_checkout_and_legacy_runtime_trees_only() {
     let dry = cli(&state, &["uninstall", "--dry-run"]);
     assert!(dry.status.success(), "{}", stderr(&dry));
     let text = stdout(&dry);
-    assert!(text.contains(&code.display().to_string()), "{text}");
-    assert!(
-        text.contains(&state.join("node").display().to_string()),
-        "{text}"
-    );
-    assert!(
-        text.contains(&state.join("bin/uv").display().to_string()),
-        "{text}"
-    );
+    assert!(mentions_path(&text, &code), "{text}");
+    assert!(mentions_path(&text, &state.join("node")), "{text}");
+    assert!(mentions_path(&text, &state.join("bin/uv")), "{text}");
     assert!(code.join("hermes_cli/__init__.py").is_file());
     assert!(state.join("node/bin/node").is_file());
     assert!(state.join("bin/uv").is_file());
@@ -606,11 +612,13 @@ fn gui_uninstall_and_summary_clean_artifacts_keep_agent_data_and_respect_keep_da
         std::fs::write(&path, "gui").unwrap();
     }
     let userdata = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Hermes")
+        home.join("Library")
+            .join("Application Support")
+            .join("Hermes")
     } else if cfg!(target_os = "windows") {
-        home.join("AppData/Roaming/Hermes")
+        home.join("AppData").join("Roaming").join("Hermes")
     } else {
-        home.join(".config/Hermes")
+        home.join(".config").join("Hermes")
     };
     std::fs::create_dir_all(&userdata).unwrap();
     std::fs::write(userdata.join("connections.json"), "{}").unwrap();
