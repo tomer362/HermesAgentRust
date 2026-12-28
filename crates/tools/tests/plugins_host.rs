@@ -1169,6 +1169,62 @@ def register(ctx):
 }
 
 #[tokio::test]
+async fn discovery_skips_foreign_harness_staging_dirs_and_prefers_project_plugins() {
+    let config = host_state_config("in_process", &[]);
+    let temp = write_profile(&config);
+    write_plugin(
+        temp.path(),
+        "shared",
+        "name: shared\nversion: 1.0.0\ndescription: User copy\n",
+        "def register(ctx):\n    pass\n",
+    );
+    for dir in [
+        ".claude-plugin",
+        ".install-abc",
+        ".update-def",
+        "__pycache__",
+    ] {
+        write_plugin(
+            temp.path(),
+            dir,
+            "name: hidden-plugin\nversion: 1.0.0\ndescription: Hidden\n",
+            "def register(ctx):\n    pass\n",
+        );
+    }
+    let project_dir = temp.path().join(".hermes").join("plugins");
+    let project_plugin = project_dir.join("shared");
+    fs::create_dir_all(&project_plugin).unwrap();
+    fs::write(
+        project_plugin.join("plugin.yaml"),
+        "name: shared\nversion: 2.0.0\ndescription: Project copy\n",
+    )
+    .unwrap();
+    fs::write(
+        project_plugin.join("__init__.py"),
+        "def register(ctx):\n    pass\n",
+    )
+    .unwrap();
+    let mut options = default_options(temp.path(), &config);
+    options.discovery.include_project = true;
+    options.discovery.project_dir = Some(project_dir);
+    let host = load_host(temp.path(), &config, options).await;
+    let discovered = host.discovered_plugins();
+    assert!(
+        discovered
+            .iter()
+            .all(|manifest| manifest.name != "hidden-plugin"),
+        "skipped dirs leaked into discovery: {discovered:?}"
+    );
+    let shared = discovered
+        .iter()
+        .find(|manifest| manifest.name == "shared")
+        .expect("project plugin discovered");
+    assert_eq!(shared.source, "project");
+    assert_eq!(shared.version, "2.0.0");
+    host.shutdown().await;
+}
+
+#[tokio::test]
 async fn in_process_mode_records_discovered_manifests_without_loading() {
     let config = host_state_config("in_process", &["demo-plugin"]);
     let temp = write_profile(&config);

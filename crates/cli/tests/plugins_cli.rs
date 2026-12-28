@@ -692,6 +692,74 @@ fn plugins_pack_export_pins_git_plugins_and_warns_on_local_ones() {
 }
 
 #[test]
+fn plugins_pack_export_uses_install_metadata_for_catalog_subdir_installs() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let dir = profile.join("plugins/meta-demo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        "name: meta-demo\nversion: 1.0.0\ndescription: Metadata plugin\n",
+    )
+    .unwrap();
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    std::fs::write(
+        profile.join("plugins/.install-metadata.json"),
+        serde_json::json!({
+            "meta-demo": {
+                "source": "https://github.com/owner/mono.git#plugins/meta",
+                "revision": sha,
+                "pinned": true,
+                "catalog": {"name": "meta-demo", "repo": "https://github.com/owner/mono.git", "tier": "verified", "pin": sha, "sha": sha}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = cli(&state, &["pack", "export"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(!text.contains("no Git provenance"), "{text}");
+    let yaml = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let doc = hermes_config::document::parse_document(&yaml).unwrap();
+    let plugin = &doc["plugins"][0];
+    assert_eq!(plugin["repo"], "owner/mono");
+    assert_eq!(plugin["ref"], sha);
+    assert_eq!(plugin["subdir"], "plugins/meta");
+}
+
+#[test]
+fn plugins_list_skips_foreign_harness_and_staging_plugin_dirs() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    for dir in [".claude-plugin", ".install-abc123", "__pycache__"] {
+        let nested = profile.join("plugins").join(dir);
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join("plugin.json"),
+            "{\"name\":\"hidden-one\",\"version\":\"1.0.0\"}\n",
+        )
+        .unwrap();
+    }
+    let output = cli(&state, &["list", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("No plugins installed.")
+            || serde_json::from_str::<serde_json::Value>(&text)
+                .is_ok_and(|rows| rows.as_array().is_some_and(Vec::is_empty)),
+        "hidden dirs should be skipped: {text}"
+    );
+    assert!(!text.contains("hidden-one"), "{text}");
+}
+
+#[test]
 fn plugins_pack_show_reviews_a_pack_and_rejects_invalid_entries() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");

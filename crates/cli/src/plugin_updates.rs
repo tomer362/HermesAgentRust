@@ -11,7 +11,9 @@ use crate::plugin_catalog;
 use crate::plugin_download::{MAX_FEED_BYTES, fetch_text, https_update_url};
 use crate::plugin_git;
 use crate::plugin_install;
-use crate::plugin_store::{catalog_block, read_install_metadata, read_manifest_value};
+use crate::plugin_store::{
+    catalog_block, modify_install_record, read_install_metadata, read_manifest_value,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CheckResult {
@@ -629,16 +631,16 @@ pub(crate) fn adopt(root: &Path, name: &str) -> Result<()> {
         bail!("Plugin '{name}' already has a provenance row.");
     }
     let revision = plugin_git::git_head_revision(&dir).unwrap_or_default();
-    let mut metadata = metadata;
-    metadata.insert(
-        dir_name.clone(),
-        serde_json::json!({
+    modify_install_record(root, &dir_name, |current| {
+        if current.is_some() {
+            bail!("Plugin '{name}' already has a provenance row.");
+        }
+        Ok(Some(serde_json::json!({
             "pinned": false,
             "revision": revision,
             "source": plugin_git::canonical_source(&origin_url, None),
-        }),
-    );
-    crate::plugin_store::write_install_metadata(root, &metadata)?;
+        })))
+    })?;
     let short = if revision.len() > 12 {
         &revision[..12]
     } else if revision.is_empty() {
@@ -654,7 +656,7 @@ pub(crate) fn adopt(root: &Path, name: &str) -> Result<()> {
 
 pub(crate) fn trust_update_url(root: &Path, name: &str) -> Result<()> {
     let (dir_name, dir, _manifest) = find_installed(root, name)?;
-    let mut metadata = read_install_metadata(root)?;
+    let metadata = read_install_metadata(root)?;
     let Some(row) = metadata.get(&dir_name).and_then(Value::as_object).cloned() else {
         bail!("Plugin '{name}' has no provenance row — nothing to trust. Reinstall it instead.");
     };
@@ -676,17 +678,22 @@ pub(crate) fn trust_update_url(root: &Path, name: &str) -> Result<()> {
         ),
         None => None,
     };
-    let mut updated = row;
-    match &normalized {
-        Some(url) => {
-            updated.insert("update_url".to_owned(), Value::String(url.clone()));
+    modify_install_record(root, &dir_name, |current| {
+        let Some(mut updated) = current.and_then(|value| value.as_object().cloned()) else {
+            bail!(
+                "Plugin '{name}' has no provenance row — nothing to trust. Reinstall it instead."
+            );
+        };
+        match &normalized {
+            Some(url) => {
+                updated.insert("update_url".to_owned(), Value::String(url.clone()));
+            }
+            None => {
+                updated.remove("update_url");
+            }
         }
-        None => {
-            updated.remove("update_url");
-        }
-    }
-    metadata.insert(dir_name.clone(), Value::Object(updated));
-    crate::plugin_store::write_install_metadata(root, &metadata)?;
+        Ok(Some(Value::Object(updated)))
+    })?;
     println!(
         "\u{2713} Trusted {name} update_url:\n  old: {}\n  new: {}",
         saved.as_deref().unwrap_or("(none)"),

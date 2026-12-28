@@ -187,6 +187,25 @@ impl PluginManifest {
     }
 }
 
+const FOREIGN_HARNESS_MANIFEST_DIRS: [&str; 5] = [
+    ".claude-plugin",
+    ".codex-plugin",
+    ".cursor-plugin",
+    ".devin-plugin",
+    ".kimi-plugin",
+];
+const STAGING_DIR_PREFIXES: [&str; 2] = [".install-", ".update-"];
+
+/// Directory names discovery never treats as plugins (mirrors upstream `is_skipped_plugin_dir`):
+/// dunder cache dirs, foreign-harness manifest folders and installer staging copies.
+pub fn is_skipped_plugin_dir(name: &str) -> bool {
+    (name.starts_with("__") && name.ends_with("__"))
+        || FOREIGN_HARNESS_MANIFEST_DIRS.contains(&name)
+        || STAGING_DIR_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
 /// Manifest file lookup, in upstream priority order.
 pub fn manifest_file(dir: &Path) -> Option<PathBuf> {
     MANIFESTS
@@ -448,6 +467,9 @@ fn scan_level(
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
+        if is_skipped_plugin_dir(dir_name) {
+            continue;
+        }
         if depth == 0 && skip.contains(&dir_name) {
             continue;
         }
