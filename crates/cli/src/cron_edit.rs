@@ -581,16 +581,7 @@ fn validate_mode(
 /// `_main_model_pin`, `jobs_model_pin.py:12`); `(None, None)` when no model is configured, in
 /// which case the job stays unpinned rather than failing.
 fn main_model_pin(root: &Path) -> Result<(Option<String>, Option<String>)> {
-    let config = ModelConfig::parse_for_profile(root, &crate::profiles::read_config(root)?)
-        .context("read profile model settings")?;
-    let model = clean(config.model.as_deref());
-    Ok(match model {
-        Some(model) => (
-            clean(config.provider.as_deref()).map(|provider| provider.to_lowercase()),
-            Some(model),
-        ),
-        None => (None, None),
-    })
+    hermes_config::cron_pin::main_model_pin(root).map_err(anyhow::Error::msg)
 }
 
 fn detail_lines(job: &serde_json::Map<String, Value>) {

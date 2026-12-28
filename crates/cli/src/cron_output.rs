@@ -42,6 +42,11 @@ fn job_name(job: &Map<String, Value>, job_id: &str) -> String {
         .to_owned()
 }
 
+fn normalize_newlines(text: &str) -> String {
+    // Upstream `_normalize_newlines`: CRLF/CR -> LF, matching what text-mode reads return.
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 fn is_silence_response(text: &str) -> bool {
     let is_token = |line: &str| {
         matches!(
@@ -70,6 +75,8 @@ pub fn render_run_document(
     status: Option<&str>,
 ) -> String {
     let name = job_name(job, job_id);
+    let prompt = normalize_newlines(prompt);
+    let response = normalize_newlines(response);
     let schedule = job
         .get("schedule_display")
         .or_else(|| job.get("schedule").and_then(|value| value.get("display")))
@@ -223,6 +230,8 @@ fn find_frame(document: &str, frame: &str, heading: &str, from: usize) -> Option
 /// Extract the reusable answer of a stored run document. `None` marks a silent/blank/truncated
 /// document so the reader falls through to an older archive.
 pub fn archive_answer(document: &str) -> Option<String> {
+    let document = normalize_newlines(document);
+    let document = document.as_str();
     let answer = if let Some((prompt_chars, prompt_start)) =
         find_frame(document, PROMPT_FRAME, PROMPT_HEADING, 0)
     {
@@ -254,6 +263,8 @@ pub fn archive_answer(document: &str) -> Option<String> {
 }
 
 fn silent_audit_header(document: &str) -> bool {
+    let document = normalize_newlines(document);
+    let document = document.as_str();
     if !document.starts_with("# Cron Job:") {
         return false;
     }
@@ -319,21 +330,21 @@ fn output_files_newest_first(dir: &Path) -> Vec<PathBuf> {
 fn latest_usable_archive(root: &Path, source_job_id: &str) -> Option<String> {
     let dir = output_dir(root, source_job_id)?;
     for file in output_files_newest_first(&dir) {
-        let document = match std::fs::read_to_string(&file) {
+        let document = std::fs::read_to_string(&file).map_err(|error| {
+            cron_log::log(
+                root,
+                "WARNING",
+                "cron.scheduler",
+                &format!("context_from: failed to read output for job {source_job_id:?}: {error}"),
+            );
+            error
+        });
+        let document = match document {
             Ok(document) => document,
-            Err(error) => {
-                cron_log::log(
-                    root,
-                    "WARNING",
-                    "cron.scheduler",
-                    &format!(
-                        "context_from: failed to read output for job {source_job_id:?}: {error}"
-                    ),
-                );
-                continue;
-            }
+            Err(_) => continue,
         };
-        let document = document.trim_start_matches('\u{feff}');
+        let document = normalize_newlines(document.trim_start_matches('\u{feff}'));
+        let document = document.as_str();
         if document.trim().is_empty() || silent_audit_header(document) {
             continue;
         }
@@ -521,6 +532,40 @@ mod tests {
     fn truncated_writer_frame_is_unusable() {
         let document = "# Cron Job: x\n\n**Prompt Characters:** 4\n## Prompt\n\nhi\n\n**Response Characters:** 4\n## Response\n\nbody";
         assert_eq!(archive_answer(document), None);
+    }
+
+    #[test]
+    fn crlf_archives_are_read_as_text_mode_newlines_and_written_normalized() {
+        let job = job(json!({}));
+        let document = "# Cron Job: x\r\n\r\n**Prompt Characters:** 2\r\n## Prompt\r\n\r\nhi\r\n\r\n**Response Characters:** 4\r\n## Response\r\n\r\nbody\r\n";
+        assert_eq!(archive_answer(document).as_deref(), Some("body"));
+        let rendered = render_run_document(
+            &job,
+            "job-a",
+            "line1\r\nline2",
+            "answer\rline",
+            "2030-01-01T10:00:00Z",
+            None,
+        );
+        assert!(!rendered.contains('\r'), "{rendered}");
+        assert_eq!(archive_answer(&rendered).as_deref(), Some("answer\nline"));
+        assert_eq!(rendered.matches("**Prompt Characters:** 11").count(), 1);
+    }
+
+    #[test]
+    fn crlf_silent_audit_header_is_detected_as_suppressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let output = root.join("cron/output/job-a");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(
+            output.join("2030-01-01_10-00-00.md"),
+            "# Cron Job: a\r\n\r\n**Status:** no_change (agent run suppressed)\r\n\r\n## Prompt\r\n\r\nhi\r\n\r\n## Response\r\n\r\nSKIP\r\n",
+        )
+        .unwrap();
+        let job = job(json!({"context_from": ["job-a"]}));
+        let (_, injected) = inject_context_from(root, "job-a", &job, "next".to_owned());
+        assert!(!injected);
     }
 
     #[test]

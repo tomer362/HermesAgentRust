@@ -63,6 +63,7 @@ pub fn status(root: &Path) -> Result<()> {
     }
     let now = chrono::Utc::now().timestamp() as f64
         + f64::from(chrono::Utc::now().timestamp_subsec_millis()) / 1000.0;
+    let mut last_error: Option<String> = None;
     if let Some(age) = hermes_gateway::cron_ticker::ticker_heartbeat_age(root, now) {
         let writer = if hermes_gateway::cron_ticker::ticker_heartbeat_writer_alive(root) {
             "writer alive"
@@ -79,13 +80,22 @@ pub fn status(root: &Path) -> Result<()> {
                 age
             ),
         }
-        if let Some(error) = hermes_gateway::cron_ticker::ticker_last_error(root) {
+        last_error = hermes_gateway::cron_ticker::ticker_last_error(root);
+    } else if hermes_gateway::cron_ticker::ticker_success_age(root, now).is_none() {
+        last_error = hermes_gateway::cron_ticker::ticker_last_error(root);
+    }
+    if let Some(error) = last_error {
+        if let Some((boot, disk)) = hermes_gateway::cron_ticker::stale_code_yield_labels(&error) {
+            println!(
+                "  ⚠ Gateway is running STALE code — its cron ticker yields every tick and fires NOTHING."
+            );
+            println!(
+                "  Booted on {boot}, checkout is now at {disk} (the code was updated under the running gateway)."
+            );
+            println!("  Restart it onto the new code: `hermes gateway restart`.");
+        } else {
             println!("  Last cron tick error: {error}");
         }
-    } else if hermes_gateway::cron_ticker::ticker_success_age(root, now).is_none()
-        && let Some(error) = hermes_gateway::cron_ticker::ticker_last_error(root)
-    {
-        println!("  Last cron tick error: {error}");
     }
     println!();
     print_summary(&jobs);

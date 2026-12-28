@@ -2588,6 +2588,26 @@ pub async fn tick(
     shutdown: &CancellationToken,
 ) -> Result<TickReport> {
     let mut report = TickReport::default();
+    // Stale-code yield gate (upstream `scheduler_tick._tick_admitted`): a process whose checkout
+    // moved under it must not dispatch mixed code while a fresher gateway owns the profile.
+    let profile_name = hermes_gateway::cron_ticker::profile_name_for_home(&config.root);
+    if let Some((boot, disk)) =
+        hermes_gateway::cron_ticker::stale_code_yield_for_profile(&profile_name, &config.root)
+    {
+        let line = format!(
+            "CronTickYielded: Cron tick yielded to a fresh gateway process (stale code: booted on {boot}, disk is at {disk})"
+        );
+        cron_log::log(
+            &config.root,
+            "ERROR",
+            "cron.scheduler",
+            &format!(
+                "Cron tick yielded: this process is running stale code (boot={boot} disk={disk}) and a fresher gateway owns the runtime lock — jobs will fire from that process. Restart this one to reclaim its ticks."
+            ),
+        );
+        report.lines.push(line);
+        return Ok(report);
+    }
     if hermes_config::estop::is_engaged(&config.root) {
         report.lines.push(
             hermes_config::estop::paused_reply(&config.root)
@@ -2728,12 +2748,23 @@ pub async fn drain_delivery_handoff(
     now: DateTime<Utc>,
     shutdown: &CancellationToken,
 ) -> Result<Vec<String>> {
+    drain_delivery_handoff_limited(config, now, shutdown, 20).await
+}
+
+/// Bounded queue-only drain with the caller's row limit (detached workers use the same
+/// existence gate and live sender bridge as the ticker housekeeping watch).
+pub async fn drain_delivery_handoff_limited(
+    config: &SchedulerConfig,
+    now: DateTime<Utc>,
+    shutdown: &CancellationToken,
+    limit: u32,
+) -> Result<Vec<String>> {
     let _ = shutdown;
     if !config.root.join("cron").join("deliveries.db").exists() {
         return Ok(Vec::new());
     }
     let ctx = open_ctx(config, now).await?;
-    Ok(drain_delivery_queue(&ctx, 20).await)
+    Ok(drain_delivery_queue(&ctx, limit.max(1)).await)
 }
 
 /// Upstream `_resolve_max_parallel_workers`: explicit config override > env
@@ -3152,10 +3183,18 @@ async fn job(
             });
             out.push(format!("{id}: monitor unchanged; agent run suppressed"));
         } else {
-            if let Some(state) = outcome.new_state {
-                update(ctx, id, |job| {
+            if let Some(state) = outcome.new_state
+                && let Err(error) = update(ctx, id, |job| {
                     job.insert("monitor_state".into(), state);
-                })?;
+                })
+            {
+                // Upstream `_persist_monitor_state`: a failed state write is logged and the run
+                // continues with the changed output; the snapshot already moved the state boundary.
+                ctx.log(
+                    "WARNING",
+                    "cron.monitor",
+                    &format!("Monitor: failed to persist state for {id:?}: {error}"),
+                );
             }
             monitor_context = outcome.context_block;
         }
@@ -4139,44 +4178,62 @@ pub fn resolve_script_timeout_seconds(
 
 /// Enumerate profile homes the gateway cron ticker serves: `default` plus every named profile
 /// with an identity marker under `<state_root>/profiles/`, augmented with the selected launch home
-/// (which may live outside the state root). Homes that do not exist on disk are omitted.
+/// (which may live outside the state root). Delegates to the shared gateway ticker roster helper.
 pub fn enumerate_profile_homes(
     state_root: &Path,
     launch_name: &str,
     launch_root: &Path,
 ) -> Vec<(String, PathBuf)> {
-    let mut homes: Vec<(String, PathBuf)> = Vec::new();
-    if let Ok(profiles) = profiles::Profiles::at(state_root.to_path_buf())
-        && let Ok(listing) = profiles.list(None)
-    {
-        for (name, _) in listing {
-            let home = if name == "default" {
-                state_root.to_path_buf()
-            } else {
-                state_root.join("profiles").join(&name)
-            };
-            if home.is_dir() {
-                homes.push((name, home));
-            }
-        }
+    hermes_gateway::cron_ticker::enumerate_profile_homes(state_root, launch_name, launch_root)
+}
+
+/// Desktop dashboard backend ticker fallback seam (upstream `_start_desktop_cron_ticker`): tick
+/// every local profile store like the multiplex gateway, standing down per tick for any profile
+/// covered by a live gateway's pid file or published `served_profiles` roster. Falls back to the
+/// backend's own home when enumeration yields nothing.
+#[allow(dead_code)]
+pub fn desktop_ticker_homes(
+    state_root: &Path,
+    own_name: &str,
+    own_root: &Path,
+) -> Vec<(String, PathBuf)> {
+    let homes = enumerate_profile_homes(state_root, own_name, own_root);
+    if homes.is_empty() {
+        vec![(own_name.to_owned(), own_root.to_path_buf())]
+    } else {
+        homes
     }
-    let launch_canonical = launch_root
-        .canonicalize()
-        .unwrap_or_else(|_| launch_root.to_path_buf());
-    if launch_root.is_dir()
-        && !homes.iter().any(|(_, home)| {
-            home.canonicalize().unwrap_or_else(|_| home.clone()) == launch_canonical
-        })
-    {
-        homes.push((launch_name.to_owned(), launch_root.to_path_buf()));
-    }
-    homes
-        .into_iter()
-        .map(|(name, home)| {
-            let canonical = home.canonicalize().unwrap_or(home);
-            (name, canonical)
-        })
-        .collect()
+}
+
+#[allow(dead_code)]
+pub fn desktop_ticker_gate() -> hermes_gateway::cron_ticker::ProfileGate {
+    Arc::new(|name, home| hermes_gateway::cron_ticker::profile_gate_allows_served(name, home))
+}
+
+/// Spawn the gated desktop/dashboard cron ticker fallback loop over the local profile roster.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn spawn_desktop_ticker_fallback(
+    state_root: PathBuf,
+    own_name: String,
+    own_root: PathBuf,
+    interval: Duration,
+    shutdown: CancellationToken,
+    tick_for: hermes_gateway::cron_ticker::ProfileTickFactory,
+    hooks: hermes_gateway::cron_ticker::TickerHooks,
+) -> tokio::task::JoinHandle<()> {
+    let homes_state = state_root.clone();
+    let homes_root = own_root.clone();
+    let homes: hermes_gateway::cron_ticker::ProfileHomes =
+        Arc::new(move || desktop_ticker_homes(&homes_state, &own_name, &homes_root));
+    hermes_gateway::cron_ticker::spawn_profiles_with_hooks(
+        state_root,
+        homes,
+        interval,
+        shutdown,
+        tick_for,
+        desktop_ticker_gate(),
+        hooks,
+    )
 }
 
 /// The gateway-hosted cron ticker pass used by `hermes gateway run`: same scheduler engine and
@@ -4186,21 +4243,29 @@ pub struct GatewayTicker {
     config: SchedulerConfig,
 }
 
+/// Build the scheduler configuration for a profile with its configured live platform messenger
+/// bridge (refusal sender when no platform adapters are configured).
+pub fn scheduler_config_for_profile(root: PathBuf) -> SchedulerConfig {
+    let mut config = SchedulerConfig::new(root.clone());
+    match hermes_gateway::serve::configured_messenger(&root) {
+        Ok(messenger) if !messenger.platform_ids().is_empty() => {
+            config = config.with_messenger(messenger);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!(
+                "warning: could not load gateway platform adapters for cron delivery: {error:#}"
+            );
+        }
+    }
+    config
+}
+
 impl GatewayTicker {
     pub fn for_profile(root: PathBuf) -> Self {
-        let mut config = SchedulerConfig::new(root.clone());
-        match hermes_gateway::serve::configured_messenger(&root) {
-            Ok(messenger) if !messenger.platform_ids().is_empty() => {
-                config = config.with_messenger(messenger);
-            }
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!(
-                    "warning: could not load gateway platform adapters for cron delivery: {error:#}"
-                );
-            }
+        Self {
+            config: scheduler_config_for_profile(root),
         }
-        Self { config }
     }
 }
 
@@ -5961,5 +6026,81 @@ mod tests {
             missing,
             hermes_gateway::webhook::cron::CronTriggerOutcome::NotFound
         );
+    }
+
+    struct DesktopFakeTick {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl hermes_gateway::cron_ticker::CronTick for DesktopFakeTick {
+        fn tick(
+            &self,
+            _now: DateTime<Utc>,
+            _shutdown: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::result::Result<Vec<String>, String>> + Send>,
+        > {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_ticker_fallback_seam_enumerates_and_ticks_local_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("home");
+        let coder = state.join("profiles/coder");
+        std::fs::create_dir_all(&coder).unwrap();
+        std::fs::write(state.join("config.yaml"), "").unwrap();
+        std::fs::write(coder.join("config.yaml"), "").unwrap();
+
+        let homes = desktop_ticker_homes(&state, "default", &state);
+        let names: Vec<&str> = homes.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["default", "coder"]);
+        let missing = dir.path().join("missing_home");
+        assert_eq!(
+            desktop_ticker_homes(&missing, "custom", &missing),
+            vec![("custom".to_owned(), missing)]
+        );
+
+        let default_calls = Arc::new(AtomicUsize::new(0));
+        let coder_calls = Arc::new(AtomicUsize::new(0));
+        let tick_for: hermes_gateway::cron_ticker::ProfileTickFactory = Arc::new({
+            let default_calls = default_calls.clone();
+            let coder_calls = coder_calls.clone();
+            let coder = coder.clone();
+            move |name, home| {
+                let calls = if name == "coder" || home == coder {
+                    coder_calls.clone()
+                } else {
+                    default_calls.clone()
+                };
+                Arc::new(DesktopFakeTick { calls })
+            }
+        });
+        let shutdown = CancellationToken::new();
+        let handle = spawn_desktop_ticker_fallback(
+            state.clone(),
+            "default".to_owned(),
+            state.clone(),
+            Duration::from_secs(3600),
+            shutdown.clone(),
+            tick_for,
+            hermes_gateway::cron_ticker::TickerHooks::default(),
+        );
+        for _ in 0..2000 {
+            if default_calls.load(std::sync::atomic::Ordering::SeqCst) > 0
+                && coder_calls.load(std::sync::atomic::Ordering::SeqCst) > 0
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(default_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(coder_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        shutdown.cancel();
+        handle.await.unwrap();
+        assert!(state.join("cron/ticker_heartbeat").is_file());
+        assert!(coder.join("cron/ticker_heartbeat").is_file());
     }
 }

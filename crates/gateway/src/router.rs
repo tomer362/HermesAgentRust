@@ -313,6 +313,11 @@ impl GatewayRouter {
         self.lifecycle.snapshot()
     }
 
+    /// Publish the served profile roster into the runtime status record.
+    pub fn publish_served_profiles(&self, profiles: Vec<String>) {
+        self.lifecycle.publish_served_profiles(profiles);
+    }
+
     pub fn pending_count(&self) -> usize {
         self.routes.pending_len()
     }

@@ -2,14 +2,18 @@
 //!
 //! Ports the security-relevant core of `cron/scheduler_script.py`: profile-confined script
 //! resolution, extension/interpreter dispatch, bounded timeout, cancellation, lossy output
-//! decoding, secret redaction and provider-env scrubbing. Process-tree escalation and managed
-//! Python store bootstraps are gaps documented in the scheduler parity notes.
+//! decoding, secret redaction and provider-env scrubbing. Managed-store POSIX installs run Python
+//! scripts on the selected dependency venv interpreter through the `-c` bootstrap with the
+//! lazy-install overlay and inherited Python path variables isolated. Process-tree escalation and
+//! the Windows managed-store overlay remain gaps documented in the scheduler parity notes.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -271,6 +275,306 @@ fn script_working_dir(path: &Path) -> PathBuf {
     {
         parent.to_path_buf()
     }
+}
+
+/// Upstream `scheduler_script._posix_cron_script_argv`: run a cron `.py` script on the selected
+/// dependency venv interpreter with the live checkout first while preserving `python script.py`
+/// semantics (`sys.argv`, `__main__`, `sys.path[0]`, `PYTHONSAFEPATH`). The bootstrap lives in
+/// `-c` so scripts that spawn foreign interpreters never inherit a `PYTHONPATH` pin.
+const POSIX_CRON_SCRIPT_BOOTSTRAP: &str = r#"import importlib.machinery, os, sys, types
+repo, script = sys.argv[1], sys.argv[2]
+sys.argv = [script] + sys.argv[3:]
+if sys.flags.safe_path:
+    sys.path.insert(0, repo)
+else:
+    sys.path[0:1] = [os.path.dirname(script), repo]
+main = types.ModuleType("__main__")
+main.__file__ = script
+main.__loader__ = importlib.machinery.SourceFileLoader("__main__", script)
+main.__cached__ = None
+main.__builtins__ = __builtins__
+sys.modules["__main__"] = main
+with open(script, "rb") as f:
+    code = compile(f.read(), script, "exec")
+exec(code, main.__dict__)
+"#;
+
+/// Managed-store env overlay disabling lazy source installs for the script's process tree
+/// (upstream `_posix_cron_script_argv`).
+const MANAGED_SCRIPT_ENV_OVERLAY: [(&str, &str); 1] = [("HERMES_DISABLE_LAZY_INSTALLS", "1")];
+
+fn managed_install_key(repo_root: &Path) -> String {
+    let canonical = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn managed_store_root(
+    repo_root: &Path,
+    dependency_root: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> PathBuf {
+    if let Some(runtime) = env("HERMES_RUNTIME_DIR")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(runtime);
+    }
+    let canonical = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    for directory in canonical.ancestors() {
+        let stamp = directory.join("install-stamp.json");
+        if !stamp.is_file() {
+            continue;
+        }
+        let runtime_dir = std::fs::read_to_string(&stamp)
+            .ok()
+            .map(|text| text.trim_start_matches('\u{feff}').to_owned())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| {
+                value
+                    .get("runtimeDir")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        return match runtime_dir {
+            Some(value) => {
+                let path = PathBuf::from(value);
+                if path.is_absolute() {
+                    path
+                } else {
+                    stamp.parent().unwrap_or(directory).join(path)
+                }
+            }
+            None => dependency_root.join("tools"),
+        };
+    }
+    dependency_root.join("tools")
+}
+
+fn store_python_from_root(store: &Path) -> Option<PathBuf> {
+    let source = std::fs::read_to_string(store.join("facts.json")).ok()?;
+    let facts: Value = serde_json::from_str(source.trim_start_matches('\u{feff}')).ok()?;
+    let entry = facts
+        .get("packages")
+        .and_then(|packages| packages.get("python"))
+        .and_then(|python| python.get("entry"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())?;
+    let relative = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "bin/python3"
+    };
+    let candidate = store.join(entry).join(relative);
+    candidate.is_file().then_some(candidate)
+}
+
+fn resolve_store_python(
+    repo_root: &Path,
+    dependency_root: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let store = managed_store_root(repo_root, dependency_root, env);
+    store_python_from_root(&store)
+}
+
+fn managed_install_state_dir(
+    repo_root: &Path,
+    dependency_root: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> PathBuf {
+    if let Some(named) = env("HERMES_INSTALL_STATE_DIR")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return named;
+    }
+    dependency_root
+        .join("installs")
+        .join(managed_install_key(repo_root))
+}
+
+fn committed_managed_venv(state: &Path) -> Result<Option<PathBuf>, String> {
+    let facts_path = state.join("facts.json");
+    if !facts_path.is_file() {
+        return Ok(None);
+    }
+    let source = std::fs::read_to_string(&facts_path).map_err(|_| {
+        format!(
+            "cannot read dependency environment: {}",
+            facts_path.display()
+        )
+    })?;
+    let facts: Value =
+        serde_json::from_str(source.trim_start_matches('\u{feff}')).map_err(|_| {
+            format!(
+                "cannot read dependency environment: {}",
+                facts_path.display()
+            )
+        })?;
+    let Some(value) = facts
+        .get("packages")
+        .and_then(|packages| packages.get("venv"))
+        .and_then(|venv| venv.get("environment"))
+    else {
+        return Ok(None);
+    };
+    let Some(value) = value.as_str() else {
+        return Err("invalid dependency environment path".to_owned());
+    };
+    let environment = PathBuf::from(value);
+    let environment = environment.canonicalize().map_err(|_| {
+        format!(
+            "dependency environment is missing or outside this install: {}",
+            environment.display()
+        )
+    })?;
+    let generations = state.join("environments").canonicalize().map_err(|_| {
+        format!(
+            "dependency environment is missing or outside this install: {}",
+            environment.display()
+        )
+    })?;
+    if !environment.starts_with(&generations) || !environment.join("pyvenv.cfg").is_file() {
+        return Err(format!(
+            "dependency environment is missing or outside this install: {}",
+            environment.display()
+        ));
+    }
+    Ok(Some(environment))
+}
+
+fn base_managed_venv(repo_root: &Path) -> PathBuf {
+    let canonical = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    for name in ["venv", ".venv"] {
+        let candidate = canonical.join(name);
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    canonical.join("venv")
+}
+
+fn selected_managed_venv(
+    repo_root: &Path,
+    dependency_root: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
+    let state = managed_install_state_dir(repo_root, dependency_root, env);
+    Ok(committed_managed_venv(&state)?.unwrap_or_else(|| base_managed_venv(repo_root)))
+}
+
+fn venv_python_path(venv: &Path, windows: bool) -> PathBuf {
+    if windows {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin").join("python")
+    }
+}
+
+fn resolve_script_project_root() -> PathBuf {
+    for key in ["HERMES_PROJECT_ROOT", "HERMES_INSTALL_ROOT"] {
+        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+            return PathBuf::from(value);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for directory in exe.ancestors().skip(1) {
+            if directory.join("install-stamp.json").is_file()
+                || directory.join("pyproject.toml").is_file()
+                || directory.join("pm").join("environments.py").is_file()
+            {
+                return directory.to_path_buf();
+            }
+        }
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+fn dependency_root_for_profile(root: &Path) -> PathBuf {
+    if root
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "profiles")
+    {
+        return root
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.to_path_buf());
+    }
+    root.to_path_buf()
+}
+
+/// Upstream `_posix_cron_script_argv`: `Ok(None)` when this install has no managed store.
+fn managed_posix_script_invocation(
+    repo_root: &Path,
+    dependency_root: &Path,
+    script: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<(Vec<String>, Vec<(String, String)>)>, String> {
+    if resolve_store_python(repo_root, dependency_root, env).is_none() {
+        return Ok(None);
+    }
+    let venv = selected_managed_venv(repo_root, dependency_root, env)?;
+    let python = venv_python_path(&venv, false);
+    if !python.is_file() {
+        return Err(format!(
+            "dependency environment interpreter is missing: {}",
+            python.display()
+        ));
+    }
+    let repo = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let argv = vec![
+        python.to_string_lossy().into_owned(),
+        "-c".to_owned(),
+        POSIX_CRON_SCRIPT_BOOTSTRAP.to_owned(),
+        repo.to_string_lossy().into_owned(),
+        script.to_string_lossy().into_owned(),
+    ];
+    let overlay = MANAGED_SCRIPT_ENV_OVERLAY
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    Ok(Some((argv, overlay)))
+}
+
+fn env_python_override(root: &Path) -> Option<String> {
+    let env = hermes_config::credentials::ProfileEnv::load(root);
+    for name in ["HERMES_MANAGED_PYTHON", "HERMES_PYTHON"] {
+        let Some(raw) = env
+            .resolve(name, |key| std::env::var(key).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if let Ok(validated) = validate_python_interpreter(&raw) {
+            return Some(validated);
+        }
+    }
+    None
 }
 
 fn python_name_ok(path: &Path) -> bool {
@@ -575,12 +879,41 @@ fn script_command(
     path: &Path,
     interpreter: Option<&str>,
 ) -> std::result::Result<Command, String> {
+    let repo_root = resolve_script_project_root();
+    let dependency_root = dependency_root_for_profile(root);
+    script_command_with_store(
+        root,
+        path,
+        interpreter,
+        &repo_root,
+        &dependency_root,
+        &|key| std::env::var(key).ok(),
+    )
+}
+
+fn managed_env_is_isolated(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "PYTHONPATH" | "PYTHONHOME" | "VIRTUAL_ENV"
+    )
+}
+
+fn script_command_with_store(
+    root: &Path,
+    path: &Path,
+    interpreter: Option<&str>,
+    repo_root: &Path,
+    dependency_root: &Path,
+    store_env: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<Command, String> {
     let declared_keys = config_declared_key_envs(root);
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let mut managed_isolation = false;
+    let mut overlay: Vec<(String, String)> = Vec::new();
     let mut command = if matches!(ext.as_str(), "sh" | "bash") {
         let mut command = Command::new(bash_executable());
         let script_arg = if cfg!(windows) {
@@ -599,16 +932,38 @@ fn script_command(
         };
         command.arg(script_arg);
         command
+    } else if interpreter.is_some_and(|value| !value.trim().is_empty()) {
+        let python = python_executable(root, interpreter)?;
+        let mut command = Command::new(python);
+        command.arg(path);
+        command
+    } else if env_python_override(root).is_none() && !cfg!(windows) {
+        match managed_posix_script_invocation(repo_root, dependency_root, path, store_env)? {
+            Some((argv, managed_overlay)) => {
+                managed_isolation = true;
+                overlay = managed_overlay;
+                let mut argv = argv.into_iter();
+                let executable = argv.next().unwrap_or_default();
+                let mut command = Command::new(executable);
+                command.args(argv);
+                command
+            }
+            None => {
+                let python = python_executable(root, interpreter)?;
+                let mut command = Command::new(python);
+                command.arg(path);
+                command
+            }
+        }
     } else {
         let python = python_executable(root, interpreter)?;
         let existing_pythonpath = std::env::var("PYTHONPATH").ok();
-        let (python, overlay) = if cfg!(windows) {
-            let (python, overlay) =
-                windows_python_invocation(&python, existing_pythonpath.as_deref());
-            (python, overlay)
+        let (python, windows_overlay) = if cfg!(windows) {
+            windows_python_invocation(&python, existing_pythonpath.as_deref())
         } else {
             (python, Vec::new())
         };
+        overlay = windows_overlay;
         let mut command = if cfg!(windows) && !overlay.is_empty() {
             let mut argv = windows_cron_bootstrap_argv(&python, &overlay, &path.to_string_lossy());
             let executable = argv.remove(0);
@@ -635,6 +990,9 @@ fn script_command(
     command.process_group(0);
     command.env_clear();
     for (key, value) in std::env::vars() {
+        if managed_isolation && managed_env_is_isolated(&key) {
+            continue;
+        }
         if !blocked_env(&key) && !declared_keys.contains(&key.to_ascii_uppercase()) {
             command.env(key, value);
         }
@@ -642,6 +1000,9 @@ fn script_command(
     // Bridge the owning profile home and apply its explicit `terminal.env_passthrough` overlay
     // from the profile dotenv scope (values are resolved per profile, never another profile's).
     command.env("HERMES_HOME", root);
+    for (key, value) in &overlay {
+        command.env(key, value);
+    }
     let profile_env = hermes_config::credentials::ProfileEnv::load(root);
     for name in passthrough_names(root) {
         if declared_keys.contains(&name.to_ascii_uppercase()) || blocked_env(&name) {
@@ -1151,6 +1512,180 @@ mod tests {
         .await;
         assert!(ok, "{output}");
         assert_eq!(output, "from-profile:unset:unset");
+    }
+
+    #[test]
+    fn managed_store_posix_bootstrap_uses_committed_venv_and_env_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let dependency = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        let script = dir.path().join("scripts/probe.py");
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "print('hi')\n").unwrap();
+
+        // No store facts: no managed invocation (existing profile/PATH selection stays in charge).
+        let none = managed_posix_script_invocation(&repo, &dependency, &script, &|_| None).unwrap();
+        assert!(none.is_none());
+
+        let store = dependency.join("tools");
+        std::fs::create_dir_all(store.join("python/bin")).unwrap();
+        std::fs::write(
+            store.join("facts.json"),
+            r#"{"packages":{"python":{"entry":"python"}}}"#,
+        )
+        .unwrap();
+        let store_python = store.join("python/bin/python3");
+        std::fs::write(&store_python, b"#!/bin/sh\n").unwrap();
+
+        // Managed store but no dependency venv interpreter yet -> explicit error, not fallback.
+        let missing =
+            managed_posix_script_invocation(&repo, &dependency, &script, &|_| None).unwrap_err();
+        assert!(
+            missing.contains("dependency environment interpreter is missing"),
+            "{missing}"
+        );
+
+        let state = dependency.join("installs").join(managed_install_key(&repo));
+        let generation = state.join("environments/gen-1");
+        std::fs::create_dir_all(generation.join("bin")).unwrap();
+        std::fs::write(generation.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let venv_python = generation.join("bin/python");
+        std::fs::write(&venv_python, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            state.join("facts.json"),
+            format!(
+                "{{\"packages\":{{\"venv\":{{\"environment\":\"{}\"}}}}}}",
+                generation.display()
+            ),
+        )
+        .unwrap();
+
+        let (argv, overlay) =
+            managed_posix_script_invocation(&repo, &dependency, &script, &|_| None)
+                .unwrap()
+                .expect("managed invocation");
+        assert_eq!(
+            argv[0],
+            venv_python.canonicalize().unwrap().to_string_lossy()
+        );
+        assert_eq!(argv[1], "-c");
+        assert!(argv[2].contains("importlib.machinery, os, sys, types"));
+        assert!(argv[2].contains("sys.flags.safe_path"));
+        assert!(argv[2].contains("SourceFileLoader(\"__main__\", script)"));
+        assert!(argv[2].contains("exec(code, main.__dict__)"));
+        assert_eq!(argv[3], repo.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(argv[4], script.to_string_lossy());
+        assert_eq!(
+            overlay,
+            vec![("HERMES_DISABLE_LAZY_INSTALLS".to_owned(), "1".to_owned())]
+        );
+
+        // The named launch-state directory overrides installs/<key>, and a legacy base venv works
+        // when no committed generation is recorded.
+        let named = dir.path().join("named-state");
+        let named_generation = named.join("environments/gen-2");
+        std::fs::create_dir_all(named_generation.join("bin")).unwrap();
+        std::fs::write(named_generation.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(named_generation.join("bin/python"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            named.join("facts.json"),
+            format!(
+                "{{\"packages\":{{\"venv\":{{\"environment\":\"{}\"}}}}}}",
+                named_generation.display()
+            ),
+        )
+        .unwrap();
+        let named_env = |key: &str| {
+            (key == "HERMES_INSTALL_STATE_DIR").then(|| named.to_string_lossy().into_owned())
+        };
+        let (named_argv, _) =
+            managed_posix_script_invocation(&repo, &dependency, &script, &named_env)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            named_argv[0],
+            named_generation
+                .join("bin/python")
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_store_script_command_applies_bootstrap_overlay_and_removes_inherited_python_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let dependency = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        let root = dir.path().join("profile");
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("config.yaml"), "").unwrap();
+        let script = root.join("scripts/probe.py");
+        std::fs::write(&script, "print('hi')\n").unwrap();
+
+        let store = dependency.join("tools");
+        std::fs::create_dir_all(store.join("python/bin")).unwrap();
+        std::fs::write(
+            store.join("facts.json"),
+            r#"{"packages":{"python":{"entry":"python"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(store.join("python/bin/python3"), b"#!/bin/sh\n").unwrap();
+        let state = dependency.join("installs").join(managed_install_key(&repo));
+        let generation = state.join("environments/gen-1");
+        std::fs::create_dir_all(generation.join("bin")).unwrap();
+        std::fs::write(generation.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let venv_python = generation.join("bin/python");
+        std::fs::write(&venv_python, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            state.join("facts.json"),
+            format!(
+                "{{\"packages\":{{\"venv\":{{\"environment\":\"{}\"}}}}}}",
+                generation.display()
+            ),
+        )
+        .unwrap();
+
+        let command =
+            script_command_with_store(&root, &script, None, &repo, &dependency, &|_| None).unwrap();
+        let command = command.as_std();
+        let program = command.get_program().to_string_lossy().into_owned();
+        assert_eq!(
+            program,
+            venv_python.canonicalize().unwrap().to_string_lossy()
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], "-c");
+        assert!(args[1].contains("sys.path[0:1]"));
+        assert_eq!(args[2], repo.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(args[3], script.to_string_lossy());
+        let envs: std::collections::HashMap<String, String> = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs.get("HERMES_DISABLE_LAZY_INSTALLS").map(String::as_str),
+            Some("1")
+        );
+        for removed in ["PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"] {
+            assert!(!envs.contains_key(removed), "{removed} survived: {envs:?}");
+            assert!(managed_env_is_isolated(removed));
+        }
+        assert_eq!(
+            envs.get("HERMES_HOME").map(String::as_str),
+            Some(root.to_string_lossy().as_ref())
+        );
     }
 
     #[tokio::test]
