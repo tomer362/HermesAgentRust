@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
@@ -830,6 +831,101 @@ pub fn snapshot_sqlite_file(source: &Path, destination: &Path) -> Result<()> {
     verify_sqlite_file(destination)
         .with_context(|| format!("verify SQLite snapshot of {}", source.display()))?;
     Ok(())
+}
+
+/// Remove the SQLite sidecar files beside `target` (never the main database).
+pub fn remove_sqlite_sidecars(target: &Path) -> Result<()> {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("SQLite target has no file name")?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = target.with_file_name(format!("{name}{suffix}"));
+        match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("remove SQLite sidecar {}", sidecar.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Restore a validated SQLite database file over `target` through SQLite's backup API.
+///
+/// Keeps the destination inode and WAL state coherent for any live reader/writer, then
+/// checkpoints the restored pages. If SQLite cannot open/backup the destination (for example a
+/// corrupt main file), falls back to removing the destination's stale sidecars and atomically
+/// replacing the file. The restored copy is always integrity-checked before returning.
+pub fn restore_sqlite_file(source: &Path, target: &Path, mode: Option<u32>) -> Result<()> {
+    verify_sqlite_file(source)
+        .with_context(|| format!("verify SQLite restore source {}", source.display()))?;
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let backup_result = (|| -> Result<()> {
+        let source_conn = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("open restore source {}", source.display()))?;
+        let mut target_conn = Connection::open(target)
+            .with_context(|| format!("open restore target {}", target.display()))?;
+        let _ = target_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        {
+            let backup = rusqlite::backup::Backup::new(&source_conn, &mut target_conn)
+                .context("start SQLite backup")?;
+            backup
+                .run_to_completion(256, Duration::from_millis(0), None)
+                .context("copy SQLite pages")?;
+        }
+        let _ = target_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        drop(target_conn);
+        drop(source_conn);
+        Ok(())
+    })();
+    if let Err(error) = backup_result {
+        let bytes = fs::read(source)
+            .with_context(|| format!("read SQLite restore source {}", source.display()))?;
+        remove_sqlite_sidecars(target)?;
+        atomic_write(target, &bytes, mode).with_context(|| {
+            format!(
+                "replace SQLite target {} after backup API failure: {error:#}",
+                target.display()
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(target, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    verify_sqlite_file(target)
+        .with_context(|| format!("verify restored SQLite database {}", target.display()))?;
+    Ok(())
+}
+
+/// Restore archived SQLite bytes into `target`, validating the staged copy first.
+pub fn restore_sqlite_bytes(target: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".hermes-restore.")
+        .suffix(".db")
+        .tempfile_in(parent)
+        .with_context(|| format!("stage SQLite restore for {}", target.display()))?;
+    staged
+        .write_all(bytes)
+        .context("write staged SQLite restore")?;
+    staged.as_file().sync_all()?;
+    verify_sqlite_file(staged.path()).context("verify archived SQLite database")?;
+    restore_sqlite_file(staged.path(), target, mode)
 }
 
 pub fn is_sqlite_name(path: &str) -> bool {

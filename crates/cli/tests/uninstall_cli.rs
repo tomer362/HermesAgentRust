@@ -13,30 +13,35 @@ fn user_home(state: &Path) -> std::path::PathBuf {
     home
 }
 
+fn cli_env(command: &mut Command, home: &Path) {
+    command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"));
+}
+
 fn cli(state: &Path, arguments: &[&str]) -> Output {
     let home = user_home(state);
-    Command::new(env!("CARGO_BIN_EXE_hermes"))
-        .arg("--state-dir")
-        .arg(state)
-        .args(arguments)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .output()
-        .unwrap()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command.arg("--state-dir").arg(state).args(arguments);
+    cli_env(&mut command, &home);
+    command.output().unwrap()
 }
 
 fn cli_profile(state: &Path, profile: &str, arguments: &[&str]) -> Output {
     let home = user_home(state);
-    Command::new(env!("CARGO_BIN_EXE_hermes"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
         .arg("--state-dir")
         .arg(state)
         .arg("--profile")
         .arg(profile)
-        .args(arguments)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .output()
-        .unwrap()
+        .args(arguments);
+    cli_env(&mut command, &home);
+    command.output().unwrap()
 }
 
 fn cli_default(state: &Path, arguments: &[&str]) -> Output {
@@ -46,12 +51,8 @@ fn cli_default(state: &Path, arguments: &[&str]) -> Output {
 fn cli_home_env(state: &Path, arguments: &[&str], envs: &[(&str, &str)]) -> Output {
     let home = user_home(state);
     let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
-    command
-        .arg("--state-dir")
-        .arg(state)
-        .args(arguments)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home);
+    command.arg("--state-dir").arg(state).args(arguments);
+    cli_env(&mut command, &home);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -60,17 +61,16 @@ fn cli_home_env(state: &Path, arguments: &[&str], envs: &[(&str, &str)]) -> Outp
 
 fn cli_stdin(state: &Path, arguments: &[&str], input: &str) -> Output {
     let home = user_home(state);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
         .arg("--state-dir")
         .arg(state)
         .args(arguments)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    cli_env(&mut command, &home);
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()
@@ -426,6 +426,302 @@ fn data_only_uninstall_leaves_global_cleanup_alone() {
     assert!(home.join(".local/bin/hermes").is_file());
     assert!(home.join(".cache/hermes/state").is_file());
     assert!(state.join("profiles/coder/config.yaml").is_file());
+}
+
+#[test]
+fn keep_data_uninstall_removes_code_checkout_and_legacy_runtime_trees_only() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed_home(&state);
+    let code = state.join("hermes-agent");
+    std::fs::create_dir_all(code.join(".git")).unwrap();
+    std::fs::create_dir_all(code.join("hermes_cli")).unwrap();
+    std::fs::write(code.join("hermes_cli/__init__.py"), "").unwrap();
+    std::fs::create_dir_all(state.join("node/bin")).unwrap();
+    std::fs::write(state.join("node/bin/node"), "node").unwrap();
+    std::fs::create_dir_all(state.join("bin")).unwrap();
+    std::fs::write(state.join("bin/uv"), "uv").unwrap();
+    std::fs::write(state.join("bin/my-script"), "#!/bin/sh\necho keep\n").unwrap();
+
+    let dry = cli(&state, &["uninstall", "--dry-run"]);
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    let text = stdout(&dry);
+    assert!(text.contains(&code.display().to_string()), "{text}");
+    assert!(
+        text.contains(&state.join("node").display().to_string()),
+        "{text}"
+    );
+    assert!(
+        text.contains(&state.join("bin/uv").display().to_string()),
+        "{text}"
+    );
+    assert!(code.join("hermes_cli/__init__.py").is_file());
+    assert!(state.join("node/bin/node").is_file());
+    assert!(state.join("bin/uv").is_file());
+
+    let keep = cli(&state, &["uninstall", "--yes"]);
+    assert!(keep.status.success(), "{}", stderr(&keep));
+    let text = stdout(&keep);
+    assert!(text.contains("Uninstall Complete!"), "{text}");
+    assert!(!code.exists());
+    assert!(!state.join("node").exists());
+    assert!(!state.join("bin/uv").exists());
+    assert!(state.join("bin/my-script").is_file());
+    assert!(state.join("config.yaml").is_file());
+    assert!(state.join(".env").is_file());
+    assert!(state.join("cron/jobs.json").is_file());
+    assert!(state.join("profiles/coder/config.yaml").is_file());
+}
+
+#[test]
+fn sealed_steward_refuses_code_removal_but_data_uninstall_is_allowed() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed_home(&state);
+    let code = state.join("hermes-agent");
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::write(
+        code.join("install-stamp.json"),
+        "{\"distribution\":\"docker\",\"updateMechanism\":\"external\"}",
+    )
+    .unwrap();
+    std::fs::write(code.join("frozen.txt"), "sealed").unwrap();
+
+    for arguments in [
+        vec!["uninstall", "--yes"],
+        vec!["uninstall", "--full", "--yes"],
+        vec!["uninstall", "--gui", "--yes"],
+    ] {
+        let refused = cli(&state, &arguments);
+        assert!(!refused.status.success(), "{arguments:?} should refuse");
+        let text = format!("{}{}", stdout(&refused), stderr(&refused));
+        assert!(text.contains("Docker image"), "{text}");
+        assert!(text.contains("hermes uninstall --data"), "{text}");
+        assert!(code.join("frozen.txt").is_file());
+        assert!(state.join("config.yaml").is_file());
+    }
+
+    let data = cli(&state, &["uninstall", "--data", "--yes"]);
+    assert!(data.status.success(), "{}", stderr(&data));
+    assert!(!state.join("config.yaml").exists());
+    assert!(state.join(".hermes-data-removed").is_file());
+    assert!(code.join("frozen.txt").is_file());
+
+    // An unstamped gitless tree is sealed under "unknown".
+    let temporary = TempDir::new().unwrap();
+    let unknown = temporary.path().join("home");
+    seed_home(&unknown);
+    std::fs::create_dir_all(unknown.join("hermes-agent")).unwrap();
+    std::fs::write(unknown.join("hermes-agent/keep.txt"), "x").unwrap();
+    let refused = cli(&unknown, &["uninstall", "--full", "--yes"]);
+    assert!(!refused.status.success());
+    let text = format!("{}{}", stdout(&refused), stderr(&refused));
+    assert!(text.contains("managed by unknown"), "{text}");
+    assert!(unknown.join("hermes-agent/keep.txt").is_file());
+}
+
+#[test]
+fn mode_compatibility_is_noninteractive_and_desktop_userdata_requires_data_mode() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed_home(&state);
+    let home = user_home(&state);
+    let userdata = temporary.path().join("desktop-variant");
+    std::fs::create_dir_all(&userdata).unwrap();
+    std::fs::write(userdata.join("preferences.json"), "{}").unwrap();
+
+    let conflict = cli(&state, &["uninstall", "--mode", "full", "--data", "--yes"]);
+    assert!(!conflict.status.success());
+    assert!(state.join("config.yaml").is_file());
+
+    let bad_mode = cli(&state, &["uninstall", "--mode", "bogus"]);
+    assert!(!bad_mode.status.success());
+
+    let bad_userdata = cli(
+        &state,
+        &[
+            "uninstall",
+            "--full",
+            "--desktop-userdata",
+            userdata.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert!(!bad_userdata.status.success());
+    assert!(userdata.join("preferences.json").is_file());
+
+    // --mode data is non-interactive (no stdin) and honors --desktop-userdata.
+    let data = cli(
+        &state,
+        &[
+            "uninstall",
+            "--mode",
+            "data",
+            "--desktop-userdata",
+            userdata.to_str().unwrap(),
+        ],
+    );
+    assert!(data.status.success(), "{}", stderr(&data));
+    assert!(!state.join("config.yaml").exists());
+    assert!(!state.join(".env").exists());
+    assert!(!userdata.exists());
+    assert!(state.join("profiles/coder/config.yaml").is_file());
+
+    // --mode full proceeds without a typed confirmation prompt (named profiles still require
+    // the explicit --remove-profiles opt-in).
+    let full = cli(
+        &state,
+        &["uninstall", "--mode", "full", "--remove-profiles"],
+    );
+    assert!(full.status.success(), "{}", stderr(&full));
+    assert!(
+        stdout(&full).contains("Uninstall Complete!"),
+        "{}",
+        stdout(&full)
+    );
+    assert!(!state.join("profiles/coder/config.yaml").exists());
+    assert!(home.exists());
+}
+
+#[test]
+fn gui_uninstall_and_summary_clean_artifacts_keep_agent_data_and_respect_keep_data() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed_home(&state);
+    let home = user_home(&state);
+    let code = state.join("hermes-agent");
+    std::fs::create_dir_all(code.join(".git")).unwrap();
+    std::fs::create_dir_all(code.join("hermes_cli")).unwrap();
+    std::fs::write(code.join("hermes_cli/__init__.py"), "# agent\n").unwrap();
+    std::fs::create_dir_all(code.join("node_modules/shared")).unwrap();
+    std::fs::write(code.join("node_modules/shared/index.js"), "shared").unwrap();
+    for path in [
+        code.join("apps/desktop/dist/index.html"),
+        code.join("apps/desktop/release/artifact"),
+        code.join("apps/desktop/node_modules/private.js"),
+        state.join("desktop-build-stamp.json"),
+        state.join("desktop-installed-apps.json"),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "gui").unwrap();
+    }
+    let userdata = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Hermes")
+    } else if cfg!(target_os = "windows") {
+        home.join("AppData/Roaming/Hermes")
+    } else {
+        home.join(".config/Hermes")
+    };
+    std::fs::create_dir_all(&userdata).unwrap();
+    std::fs::write(userdata.join("connections.json"), "{}").unwrap();
+
+    let summary = cli(&state, &["uninstall", "--gui-summary"]);
+    assert!(summary.status.success(), "{}", stderr(&summary));
+    let parsed: serde_json::Value = serde_json::from_str(stdout(&summary).trim()).unwrap();
+    assert_eq!(parsed["gui_installed"], serde_json::json!(true));
+    assert_eq!(parsed["userdata_exists"], serde_json::json!(true));
+    assert_eq!(parsed["steward"], serde_json::json!("git"));
+    assert_eq!(parsed["code_removal_allowed"], serde_json::json!(true));
+    assert_eq!(
+        parsed["userdata_dir"],
+        serde_json::json!(userdata.display().to_string())
+    );
+    assert!(
+        parsed["source_built_artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str().unwrap().contains("apps/desktop/dist")),
+        "{parsed}"
+    );
+
+    let dry = cli(&state, &["uninstall", "--gui", "--dry-run"]);
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    let text = stdout(&dry);
+    assert!(
+        text.contains("Dry run: no files or processes changed."),
+        "{text}"
+    );
+    assert!(!text.contains("Chat GUI Uninstalled!"), "{text}");
+    assert!(code.join("apps/desktop/dist/index.html").is_file());
+    assert!(userdata.join("connections.json").is_file());
+
+    let gui = cli(&state, &["uninstall", "--mode", "gui"]);
+    assert!(gui.status.success(), "{}", stderr(&gui));
+    assert!(
+        stdout(&gui).contains("Chat GUI Uninstalled!"),
+        "{}",
+        stdout(&gui)
+    );
+    assert!(!code.join("apps/desktop/dist").exists());
+    assert!(!code.join("apps/desktop/release").exists());
+    assert!(!code.join("apps/desktop/node_modules").exists());
+    assert!(!state.join("desktop-build-stamp.json").exists());
+    assert!(!state.join("desktop-installed-apps.json").exists());
+    assert!(!userdata.exists());
+    assert!(code.join("hermes_cli/__init__.py").is_file());
+    assert!(code.join("node_modules/shared/index.js").is_file());
+    assert!(state.join("config.yaml").is_file());
+    assert!(state.join(".env").is_file());
+
+    // Keep-data uninstall removes GUI artifacts/record but preserves desktop userData.
+    std::fs::create_dir_all(code.join("apps/desktop/dist")).unwrap();
+    std::fs::write(code.join("apps/desktop/dist/index.html"), "gui").unwrap();
+    std::fs::write(state.join("desktop-installed-apps.json"), "{}").unwrap();
+    std::fs::create_dir_all(&userdata).unwrap();
+    std::fs::write(userdata.join("connections.json"), "{}").unwrap();
+    let keep = cli(&state, &["uninstall", "--yes"]);
+    assert!(keep.status.success(), "{}", stderr(&keep));
+    assert!(!code.join("apps/desktop/dist").exists());
+    assert!(!state.join("desktop-installed-apps.json").exists());
+    assert!(userdata.join("connections.json").is_file());
+    assert!(state.join("config.yaml").is_file());
+
+    // Full uninstall removes userData too.
+    let full = cli(&state, &["uninstall", "--full", "--yes"]);
+    assert!(full.status.success(), "{}", stderr(&full));
+    assert!(!userdata.exists());
+}
+
+#[test]
+fn dashboard_launchd_jobs_are_swept_with_fake_runner() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed_home(&state);
+    let home = user_home(&state);
+    let launch_agents = home.join("Library/LaunchAgents");
+    std::fs::create_dir_all(&launch_agents).unwrap();
+    std::fs::write(
+        launch_agents.join("com.user.hermes-dashboard.plist"),
+        "<plist><dict><key>Label</key><string>com.user.hermes-dashboard</string>\
+         <key>ProgramArguments</key><array><string>/usr/local/bin/hermes</string>\
+         <string>dashboard</string></array></dict></plist>",
+    )
+    .unwrap();
+    std::fs::write(
+        launch_agents.join("com.user.keep.plist"),
+        "<plist><dict><key>Label</key><string>com.user.keep</string>\
+         <key>ProgramArguments</key><array><string>/usr/bin/say</string>\
+         <string>hi</string></array></dict></plist>",
+    )
+    .unwrap();
+    let runner_log = temporary.path().join("runner.log");
+    let log_env = runner_log.to_string_lossy().into_owned();
+    let full = cli_home_env(
+        &state,
+        &["uninstall", "--full", "--yes"],
+        &[("HERMES_FAKE_SERVICE_RUNNER", &log_env)],
+    );
+    assert!(full.status.success(), "{}", stderr(&full));
+    assert!(
+        !launch_agents
+            .join("com.user.hermes-dashboard.plist")
+            .exists()
+    );
+    assert!(launch_agents.join("com.user.keep.plist").exists());
+    let calls = std::fs::read_to_string(&runner_log).unwrap();
+    assert!(calls.contains("com.user.hermes-dashboard"), "{calls}");
+    assert!(calls.contains("launchctl bootout gui/"), "{calls}");
 }
 
 #[test]

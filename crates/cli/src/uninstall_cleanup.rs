@@ -1,6 +1,7 @@
 //! Uninstall cleanup for artifacts outside the profile home: shell rc PATH entries, wrapper
-//! scripts, node/npm/npx symlinks, profile alias wrappers, XDG cache/data directories and macOS
-//! Library app leftovers. Ports the bounded POSIX slice of upstream `hermes_cli/uninstall.py`.
+//! scripts, node/npm/npx symlinks, profile alias wrappers, XDG cache/data directories, macOS
+//! Library app leftovers and injectable Windows User PATH/env/launcher cleanup. Ports the bounded
+//! POSIX/Windows slice of upstream `hermes_cli/uninstall.py`.
 
 use std::fs;
 use std::io::Write;
@@ -8,7 +9,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::gateway_service::paths::TargetOs;
 use crate::profile_alias;
+use crate::uninstall_windows::{self, WindowsCleanupPlan};
+#[cfg(test)]
+use crate::windows_env::RegExeStore;
+use crate::windows_env::RegistryStore;
 
 /// Everything the cleanup pass would remove outside the selected home.
 #[derive(Debug, Default)]
@@ -19,6 +25,7 @@ pub struct CleanupPlan {
     pub profile_aliases: Vec<String>,
     pub removable: Vec<PathBuf>,
     pub preserved: Vec<PathBuf>,
+    pub windows: WindowsCleanupPlan,
 }
 
 impl CleanupPlan {
@@ -29,6 +36,7 @@ impl CleanupPlan {
             && self.profile_aliases.is_empty()
             && self.removable.is_empty()
             && self.preserved.is_empty()
+            && self.windows.is_empty()
     }
 }
 
@@ -220,12 +228,35 @@ fn profiles_to_remove(state_root: &Path, home: &Path, remove_profiles: bool) -> 
 }
 
 /// Build the cleanup plan for a non-data uninstall (`full` removes XDG data too).
+#[cfg(test)]
 pub fn plan(
     user_home: &Path,
     state_root: &Path,
     home: &Path,
     full: bool,
     remove_profiles: bool,
+) -> CleanupPlan {
+    plan_with(
+        user_home,
+        state_root,
+        home,
+        full,
+        remove_profiles,
+        TargetOs::detect(),
+        &RegExeStore,
+    )
+}
+
+/// Build the cleanup plan for an injected platform/registry (tests can plan Windows cleanup on
+/// any host with a fake registry store).
+pub fn plan_with(
+    user_home: &Path,
+    state_root: &Path,
+    home: &Path,
+    full: bool,
+    remove_profiles: bool,
+    platform: TargetOs,
+    registry: &dyn RegistryStore,
 ) -> CleanupPlan {
     let mut plan = CleanupPlan::default();
     for config in shell_config_candidates(user_home) {
@@ -246,6 +277,12 @@ pub fn plan(
     removable.extend(macos_library_leftovers(user_home));
     plan.removable = removable;
     plan.preserved = preserved;
+    if platform == TargetOs::Windows {
+        match uninstall_windows::plan(state_root, home, full, remove_profiles, platform, registry) {
+            Ok(windows) => plan.windows = windows,
+            Err(error) => println!("\u{26a0} Could not plan Windows cleanup: {error:#}"),
+        }
+    }
     plan
 }
 
@@ -281,7 +318,13 @@ fn remove_path_or_tree(path: &Path) -> bool {
 }
 
 /// Execute the cleanup plan, printing one line per removed artifact; returns removed count.
+#[cfg(test)]
 pub fn execute(plan: &CleanupPlan) -> usize {
+    execute_with(plan, TargetOs::detect(), &RegExeStore)
+}
+
+/// Execute with an injected platform/registry.
+pub fn execute_with(plan: &CleanupPlan, platform: TargetOs, registry: &dyn RegistryStore) -> usize {
     let mut removed = 0usize;
     for config in &plan.shell_configs {
         match fs::read_to_string(config) {
@@ -327,6 +370,7 @@ pub fn execute(plan: &CleanupPlan) -> usize {
             removed += 1;
         }
     }
+    removed += uninstall_windows::execute(&plan.windows, platform, registry);
     removed
 }
 
