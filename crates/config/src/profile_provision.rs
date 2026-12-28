@@ -25,8 +25,8 @@ pub struct ProvisionOptions {
     pub keep_skills: Vec<String>,
 }
 
-type McpValidator = dyn Fn(&str, &Value) -> Vec<String>;
-type ModelValidator = dyn Fn(&str, &str) -> Result<(), String>;
+type McpValidator<'a> = dyn Fn(&str, &Value) -> Vec<String> + 'a;
+type ModelValidator<'a> = dyn Fn(&str, &str) -> Result<(), String> + 'a;
 
 /// What [`apply_provisioning`] did and what it skipped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -174,7 +174,7 @@ pub fn normalize_mcp_server_create(
 pub fn write_profile_mcp_servers(
     profile_dir: &Path,
     servers: &[Value],
-    validate: Option<&McpValidator>,
+    validate: Option<&McpValidator<'_>>,
 ) -> ProvisionReport {
     let mut report = ProvisionReport::default();
     let mut pending: Vec<(String, Value, Option<String>)> = Vec::new();
@@ -406,8 +406,8 @@ pub fn disable_unselected_skills(profile_dir: &Path, keep: &[String]) -> Result<
 pub fn apply_provisioning(
     profile_dir: &Path,
     options: &ProvisionOptions,
-    validate_mcp: Option<&McpValidator>,
-    validate_model: Option<&ModelValidator>,
+    validate_mcp: Option<&McpValidator<'_>>,
+    validate_model: Option<&ModelValidator<'_>>,
 ) -> ProvisionReport {
     let mut report = ProvisionReport::default();
     let model = options.model.as_deref().map(str::trim).unwrap_or("");
