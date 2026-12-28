@@ -163,6 +163,90 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   writes atomically via the shared state writer; picker exports reuse the same
   markdown transcript serializer and local write path.
 
+### Subagent roster/dock, todo panel and rich chrome
+
+- `crates/tui/src/protocol.rs` parses richer `subagent.list` entries
+  (`parent_id`, `depth`, `delegation_id`, `started_at`, `tool_count`,
+  `last_tool`, `accepting_steer`, `child_session_id`, `live_transcript`,
+  `finished`, `completed_at`, `running_seconds`, `summary`), bounded
+  `subagent.tail` results, nested `todo_state`/`todo.updated` snapshots,
+  `tool.complete` todo payload fields, `session.usage` ticks and context gauge
+  fields (`ContextUsage`), plus clarification revisit-state helpers.
+- `crates/tui/src/app.rs` adds `PanelState::Agents` with roster selection,
+  transcript tail viewer (bounded loading/available/truncated state, PgUp/PgDn
+  scroll, `r` refresh), steer editor (`subagent.steer`), single (`x`) and
+  active-all (`X`) interrupt (`subagent.interrupt`), roster refresh (`r`) and
+  `/agents [dock|refresh|collapse|expand]`. Request tags send real
+  `subagent.list`/`tail`/`steer`/`interrupt` RPCs; responses refresh roster
+  state and notice/transcript feedback. The chat dock shows active/total
+  counts and up to three bounded rows (`Ctrl+R` collapse) with status glyphs,
+  unambiguous short ids, goal, model, tool count, last-tool/detail, elapsed
+  time and steer marker. `App::on_tick(now_ms)` drives 1.5 s roster and 5 s
+  stats polling deterministically.
+- Todo panel renders `Tasks (done/total)` with pending count, nested DFS rows
+  (`[x]`/`[>]`/`[ ]`/`[-]`), and `/todo [collapse|expand|status]`; it hydrates
+  from `todo_state` on create/resume, `todo.updated`, and `tool.complete`
+  payloads. Goal/loop bars render above the composer with titles/prompts and
+  `next in …` countdowns from `session.control.update` plus `App::on_tick`;
+  the footer adds a context bar/percentage/token gauge (`~` when estimated),
+  version, and a deterministic busy spinner/verb/elapsed indicator with an
+  activity ring recorded from `status.update`. `/statusbar [full|compact|off]`
+  persists the footer mode in `tui-state.json`.
+- `crates/rpc/src/server.rs` + `crates/tools/src/todo.rs`: `snapshot_from_history`
+  exposes the authoritative todo snapshot derived from stored/live message
+  history; `session.create`/`resume` attach `todo_state`; turn completion emits
+  `todo.updated` when a snapshot exists and copies bounded context gauge fields
+  onto `message.complete`; `session.stats` reports the effective policy
+  `context_length` (with `config_context_length` kept as configured).
+
+### Queue editor, paste chips, `$EDITOR` and clipboard fallback
+
+- `crates/tui/src/app.rs`: interactive queue editor (`↑/↓` cycle queued rows
+  into the composer with upstream `cycleQueue` direction, `Enter` updates and
+  resubmits/sends or keeps the edited row while busy, `Esc` cancels, `Ctrl+X`
+  removes), bounded three-row queue window with lead/tail cues and editing
+  marker, and persistence commits on edits/removes. Existing `/queue` slash
+  commands remain intact.
+- `crates/tui/src/paste.rs`: pure chip math ported from upstream
+  `pasteExpand.ts`/`pasteStore.ts` (edge preview + `[N lines]` labels,
+  collapse thresholds 5 lines / 2000 chars, expand chip under cursor, shift
+  span across edits, fold edited span back into a chip, refuse nested chips,
+  expand tokens left-to-right with same-label ordering, prune dropped tokens,
+  bounded token count/size). `App` handles bracketed paste (`Event::Paste` in
+  `main.rs`), `/paste`, `Ctrl+P` expand/collapse when a chip/span is present,
+  and expands chips on submit (including slash arguments).
+- `crates/tui/src/editor.rs`: `$VISUAL`/`$EDITOR` resolution (shell-tokenized,
+  PATH fallback `editor`/`nano`/`pico`/`vi`/`emacs`, `notepad.exe` on Windows,
+  `vi` floor), unique temp prompt file with unconditional cleanup, cancel on
+  non-zero exit. `Ctrl+G`/`Alt+G`/`/editor` emit `LocalAction::EditText`;
+  `main.rs` pauses input, suspends alternate screen/raw mode, runs the editor
+  and feeds the result back; unchanged drafts submit the edited text, changed
+  drafts queue it locally.
+- `crates/tui/src/clipboard.rs`: OSC 52 query/response builders and parser
+  (BEL/ST terminators, `c`/`p` selections, invalid payload rejection), tmux/
+  screen passthrough wrapping for queries and writes, `HERMES_TUI_FORCE_OSC52`,
+  SSH/MOSH remote-shell detection, and a generic native→OSC52 write fallback
+  ladder. `main.rs` wires `/copy` to OSC 52 fallback when native tools fail
+  (or forced) and `/paste` to native clipboard text or a bounded 500 ms OSC 52
+  terminal query on remote sessions; failures render system notices.
+- `crates/tui/src/dock.rs`: pure queue-window/agent-id/status-glyph/duration/
+  countdown/compact-number/context-bar/activity-spinner helpers shared by the
+  renderer and tests.
+
+### Approval paging and clarify card polish
+
+- Approval cards show command metadata (`kind`, `path`, `host`, `risk`)
+  alongside the command/tool headers; forward paging is `v`/`PgDn`, backward
+  `V`/`PgUp` (`Home`/`End` jump), with `page x/y` in the pager line while
+  preserving the 10-line window and existing `tell`/smart-deny/quick-pick/
+  history behavior.
+- Clarify cards render the full compact batch list (`✓` answered, `▸` active,
+  `·` pending) with locked answers and the active question's choices/Other
+  row; revisiting a question restores choice cursor, multi-select picks, or
+  staged Other text (`clarify_revisit_state`), and a multi-select Other submit
+  combines picks + custom text into a JSON array answer string. Progressive
+  `clarify.lock` and fallback/expiry/timeout behavior is unchanged.
+
 ## Tests
 
 - `crates/tui` unit tests: markdown tables/wrapping/math/tasks/footnotes/diff/
@@ -176,17 +260,25 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   dynamic catalog/CompleteSlash/CompletePath palette merging, the
   slash.exec→command.dispatch fallback, approval paging/tell-then-deny/history/
   smart-deny copy, progressive clarify lock/expiry/fallback/timeout
-  transcripts, recent-session auto-resume, theme config sync, and goal/loop/
-  subagent footer indicators.
+  transcripts, recent-session auto-resume, theme config sync, goal/loop/
+  subagent footer indicators, subagent roster/dock/tail/steer/interrupt
+  actions, todo panel/goal/loop bars/context gauge/activity/statusbar modes,
+  interactive queue editing, paste-chip expansion and `$EDITOR` effects, and
+  approval metadata/paging plus clarify revisit/multi-select polish.
 - `crates/tui/tests/loopback.rs`: app-driver picker search/rename/export/
   archive/unarchive/delete against a real loopback `hermes-rpc` fixture server,
   plus catalog/skill/path completion, config-driven recent resume and
-  `display.tui_theme` sync, progressive clarify and tell-then-deny approval.
+  `display.tui_theme` sync, progressive clarify and tell-then-deny approval,
+  live subagent roster/tail/steer/interrupt actions, and todo/context
+  projection from real RPC events.
 - `crates/rpc/tests/session_methods.rs`: stored-session title/history/archive
   and `include_archived` listing round-trip.
 - `crates/rpc/tests/tui_completion_config.rs`: bounded `complete.path`
   workspace/context/absolute listings and theme/auto-resume config plus
   `session.most_recent` round-trips.
+- `crates/rpc/tests/todo_projection.rs`: `todo_state` on create/resume,
+  `todo.updated` at turn completion, effective context fields on
+  `message.complete`, and `session.stats` context parity.
 
 ## Remaining gaps (explicitly bounded)
 
@@ -200,9 +292,10 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
 - Rich markdown beyond this subset: ANSI color passthrough, emoji presentation
   normalization, footnotes reflow, full inline image/kitty/sixel/terminal
   graphics, file/image attachments, clipboard images and startup images.
-- OSC 52 clipboard helpers are implemented/tested but not wired as a runtime
-  fallback when native clipboard tools fail; `/paste` and clipboard-image
-  attachment are still absent; `/save` JSON/HTML/redact formats are unported.
+- OSC 52 clipboard fallback is wired for `/copy` (when native tools fail or
+  `HERMES_TUI_FORCE_OSC52=1`) and `/paste` queries OSC 52 with a bounded
+  terminal response timeout; clipboard-image attachment and JSON/HTML/redact
+  `/save` formats remain unported.
 - Session picker does not switch among background live sessions/close live
   rows, show compression lineage, virtualize very large lists beyond the
   rendered window, or toggle hidden-session storage (`session.set_hidden`).
@@ -216,21 +309,24 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
 - Transcript search scans rendered transcript text only (not tool args or
   streaming deltas) and help/search panels are viewport-bounded without their
   own scrollbars; inline transcript selection/mouse copy remains unported.
-- Interactive queue editor keys/panel (`queuedMessages` window/editing cursor),
-  input-history editor, and server-queued `prompt.cancel` rows remain unported;
-  queue persistence covers the local client queue only.
+- Server-queued `prompt.cancel` rows and full server-side busy-admission
+  destination migration remain unported; queue persistence covers the local
+  client queue only.
 - CLI entry points were inspected for profile/state conventions; the TUI
   binary gains only `--auto-resume-recent` / `--no-auto-resume-recent` (plus
   `HERMES_TUI_AUTO_RESUME_RECENT`) for the recent-session resume toggle.
-- Goal/loop indicators are footer-only (no countdown timer tick or dedicated
-  bars), and subagent indicators are hydrated at session create/resume rather
-  than polling `subagent.list` after every turn; the todo panel awaits wire
-  fields from `tool.complete`/runtime events.
+- Activity chrome is a bounded braille/ASCII spinner + rotating verbs; upstream
+  kaomoji faces, battery/git-branch/MCP/update rich status rule, prompt-cache
+  timers and top/bottom statusbar placement remain unported. Todo updates
+  arrive at turn completion (`todo.updated`) and from `session.create`/`resume`
+  snapshots; per-tool live snapshots mid-turn await runtime `TurnEvent`
+  enrichment. Subagent polling uses the client ticker (1.5 s list / 5 s stats)
+  and pure tests call `App::on_tick(now_ms)` explicitly.
 
 ## Verification
 
 CI needs no real terminal: `cargo test -p hermes-tui` runs the deterministic
 `App`/`TestBackend` and loopback suites; `cargo test -p hermes-rpc --test
 session_methods --test method_coverage --test server_requests --test
-tui_completion_config` covers the RPC projections and new completion/config
-methods.
+todo_projection --test subagents --test tui_completion_config` covers the RPC projections, subagent RPC controls, todo
+projection and completion/config methods.

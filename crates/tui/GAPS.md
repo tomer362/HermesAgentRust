@@ -65,13 +65,27 @@ recovers a live session after a disconnect with a bounded reconnect budget.
 - **Queue / steer editing**: `/queue [list|add <text>|edit <N> <text>|remove
   <N>|move <from> <to>|clear|steer <N>]` inspects and edits the local queue;
   `/steer <message>` (and `/queue steer <N>`) sends `session.steer` while a
-  turn runs and falls back to local queueing when idle or rejected. The footer
-  keeps the queued count and queue commands report status/rows in the
-  transcript. Local queues are persisted per session in `tui-state.json` across
-  mutations/drains and restored when that session is resumed.
-- **Clipboard / export**: `/copy [N|all]` copies an assistant reply (or the
-  full markdown transcript) via native platform clipboard commands (fallback
-  ladder per OS, PowerShell base64 UTF-8 safe; read/OSC52 helpers exported);
+  turn runs and falls back to local queueing when idle or rejected. The queue
+  dock renders a bounded three-row window around the edited row, `↑/↓` cycle
+  through queued prompts (upstream `cycleQueue` direction), `Enter` updates and
+  sends/resubmits an edited row, `Esc` cancels the edit, and `Ctrl+X` removes
+  the edited row. The footer keeps the queued count and transcript notices
+  report mutations. Local queues are persisted per session in `tui-state.json`
+  across mutations/drains and restored when that session is resumed.
+- **Clipboard / export / paste**: `/copy [N|all]` copies an assistant reply (or
+  the full markdown transcript) via native platform clipboard commands
+  (fallback ladder per OS, PowerShell base64 UTF-8 safe) and falls back to an
+  OSC 52 escape sequence (tmux/screen passthrough aware) when native tools
+  fail or `HERMES_TUI_FORCE_OSC52=1` is set. `/paste` reads native clipboard
+  text (or queries OSC 52 with a bounded terminal response timeout on remote
+  shell sessions) and inserts it at the cursor; large multi-line pastes
+  collapse into `[[ … [N lines] … ]]` chips on bracketed paste or `/paste`,
+  `Ctrl+P` expands/collapses the chip under the cursor (or opens the slash
+  palette when no chip is present), edits inside an expanded span stay
+  attached, and submission expands every chip in order. `/editor` and
+  `Ctrl+G`/`Alt+G` edit the draft in `$VISUAL`/`$EDITOR` (shell-tokenized;
+  PATH fallback `editor`/`nano`/`pico`/`vi`/`emacs`, `notepad.exe` on Windows)
+  and submit the edited prompt or queue it if the draft changed meanwhile.
   `/export [path]` (alias `/save`) writes a markdown transcript atomically with
   parent directories created and `~` expansion to the given path or the
   session cwd/default filename. Picker `e` exports stored session history to
@@ -90,9 +104,12 @@ recovers a live session after a disconnect with a bounded reconnect budget.
 - **Composer**: multi-line input (`Shift+Enter`, `Alt+Enter`, `Ctrl+J`, or a
   trailing `\` + `Enter`), char-boundary cursor editing (`←/→`, word moves with
   `Ctrl`, `Home/End`, `Ctrl+A/E`, `Backspace/Delete`, `Ctrl+W/U/K`), input
-  history (`↑/↓` when no palette), `Ctrl+C` interrupt → clear draft → exit,
-  `Ctrl+D` exit, `Ctrl+L` new session, `Ctrl+F` search, `Ctrl+O` models,
-  `Ctrl+X` sessions, `Ctrl+P` slash palette, `Ctrl+Home/End` transcript
+  history (`↑/↓` when no palette and no queue edit), collapsed paste chips with
+  `Ctrl+P` expansion (bracketed paste and `/paste`), `Ctrl+G`/`Alt+G`
+  `$EDITOR`, `Ctrl+C` interrupt → clear draft → exit, `Ctrl+D` exit, `Ctrl+L`
+  new session, `Ctrl+F` search, `Ctrl+O` models, `Ctrl+X` sessions (or remove
+  a queued row while editing), `Ctrl+P` paste chip or slash palette,
+  `Ctrl+R` agents dock collapse/expand, `Ctrl+Home/End` transcript
   top/bottom.
 - **Busy behavior**: plain input submitted while a turn is running queues
   locally (footer count); the next prompt drains automatically after
@@ -101,8 +118,9 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   applies a non-exact prefix; footer hints) for `/help`, `/keys` (`/hotkeys`),
   `/search` (`/find`), `/new` (`/clear`, `/reset`), `/resume` (`/sessions`),
   `/recent` (`/continue`), `/status`, `/stop` (`/interrupt`), `/queue` (`/q`),
-  `/steer` (`/s`), `/models`, `/theme` (`/colors`), `/copy`, `/export`
-  (`/save`), `/quit` (`/exit`). Matching ranks exact name/alias, name/alias
+  `/steer` (`/s`), `/models`, `/theme` (`/colors`), `/copy`, `/paste`,
+  `/editor`, `/agents` (`/subagents`), `/todo` (`/tasks`), `/statusbar`,
+  `/export` (`/save`), `/quit` (`/exit`). Matching ranks exact name/alias, name/alias
   prefix, name/alias substring, description substring and fuzzy subsequence
   matches, shows aliases in palette rows and help. `commands.catalog` merges
   non-shadowed backend commands and skills (with canon aliases, retired names
@@ -116,12 +134,15 @@ recovers a live session after a disconnect with a bounded reconnect budget.
 - **Prompts (server→client requests)**: `approval` (choices from explicit
   `choices` / `allow_permanent` / `allow_session` / `smart_denied`, `↑/↓`,
   `1-N`, `o/s/a/d`/`t` quick keys, `Enter`, `Esc`/`Ctrl+C` deny), 10-line
-  command paging with `v`, "No, and tell Hermes…" steer-then-deny flow (steer
-  failure/rejection keeps the instruction queued, then denies), smart-deny
-  explanatory copy, and a bounded per-session decision history via
-  `/approvals history`; `clarify` (batch questions, numbered choices,
-  free-text "Other", multi-select via Space with JSON-array answer string,
-  prefilled reconnect `answers`, `Tab`/`Shift+Tab` question switching, `Esc`
+  command paging with `v`/`PgDn` forward and `V`/`PgUp` backward (page x/y
+  indicator), kind/path/host/risk metadata rows alongside the command,
+  "No, and tell Hermes…" steer-then-deny flow (steer failure/rejection keeps
+  the instruction queued, then denies), smart-deny explanatory copy, and a
+  bounded per-session decision history via `/approvals history`; `clarify`
+  (compact batch list with `✓`/`▸`/`·` markers and locked answers, numbered
+  choices, free-text "Other", multi-select via Space and typed Other combined
+  into a JSON-array answer string, prefilled reconnect `answers`, Tab/Shift+Tab
+  question switching that restores the choice/multi/Other cursor state, `Esc`
   cancel-all) sends progressive `clarify.lock` calls when
   `canonical_clarify_batch` is advertised (single final response fallback),
   renders settled/abandoned transcript lines and handles expired/timeout
@@ -142,21 +163,32 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   the recovery budget is exhausted. `open_requests` from
   `session.resume`/`session.events.since` are re-delivered to the prompt
   handler, deduplicated by request id.
-- **Status/footer**: connection state (connecting/connected/reconnecting
-  n/3/disconnected), session title or short id, model/provider, running/ready,
-  queued count, token total, notice/hints, modal prompt/picker/panel controls,
-  goal/loop indicators hydrated from `session.control.read` and
-  `session.control.update` (active/paused/parked goal turns/subgoals/gates,
-  loop cadence/runs), and `active/total agents` from `subagent.list`.
-  `status.update` events render as transcript/notice lines. The session picker
-  shows pinned/archived markers from richer `session.list` rows.
+- **Status/footer and rich chrome**: connection state
+  (connecting/connected/reconnecting n/3/disconnected), session title or short
+  id, model/provider/version, activity spinner/verb with elapsed time while a
+  turn runs, context gauge (`[bar] pct · used/max`, `~` estimated marker, fed by
+  `session.stats`, `message.complete` context fields and `session.usage`
+  events), queued count, token total, notice/hints, modal
+  prompt/picker/panel controls, `/statusbar [full|compact|off]` persisted in
+  `tui-state.json`, goal/loop indicators and one-row goal/loop bars with live
+  countdowns/titles/prompts hydrated from `session.control.read` and
+  `session.control.update`, `status.update` activity ring/transcript lines,
+  task checklist panel (`Tasks (done/total)` with nested DFS items and
+  `[x]`/`[>]`/`[ ]`/`[-]` glyphs, hydrated from `session.create`/`resume`
+  `todo_state`, `todo.updated`, and `tool.complete` todo snapshots, toggled by
+  `/todo`), subagent dock (`Ctrl+R` collapse, bounded rows with status glyph,
+  short id, goal, model, tools, elapsed, detail, steer marker), `/agents`
+  roster overlay with transcript tail, steer editor, single/all interrupt,
+  and refresh actions, and periodic `subagent.list`/`session.stats` polling via
+  the client ticker. The session picker shows pinned/archived markers from
+  richer `session.list` rows.
 
 ## Unported upstream UI features
 
 - Ink renderer internals: React reconciler, `Static` viewport, render caches,
-  mouse hit-testing/selection/clipboard/OSC52 runtime fallback, bracketed-paste
-  handling, hyperlinks, focus graph, resize coalescing, and terminal-keyboard
-  setup.
+  mouse hit-testing/selection/copy, hyperlinks, focus graph, resize coalescing,
+  and terminal-keyboard setup (bracketed-paste input and OSC 52 clipboard
+  copy/paste fallback are wired).
 - Full theming/skin pipeline (gateway `gateway.ready` skin colors/branding,
   OSC 10/11 probes, truecolor forcing), i18n catalogs and locale selection.
   `display.tui_theme` config sync and local `tui-state.json` persistence are
@@ -175,27 +207,26 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   argument/path/inline-skill completion are wired; `/help` remains the static
   local table. The local `/models` picker covers only the flat
   `model.options` -> `config.set model` path.
-- Subagent roster/dock (`subagent.list`/`tail`/`steer`/`interrupt` actions),
-  todo panel (wire fields absent), activity charms/verbs/faces/spinners, goal
-  bar, loop bar (footer indicators only), prompt cache timers, context gauge,
-  rich status rule (battery, git branch, MCP count, version/update badge),
-  statusbar modes.
-- Interactive queue editor keys/panel (editing is via `/queue` slash commands,
-  though local queues now persist/restore), input-history editor (`Ctrl+G`
-  `$EDITOR`), paste expansion, inline `{!cmd}` shell interpolation, `!cmd`
-  execution (client sends `shell.exec`, unported in `hermes-rpc`),
+- Agent activity charms/kaomoji faces (the bounded ASCII/braille spinner +
+  rotating verbs and goal/loop bars are wired), prompt-cache timers, rich
+  status rule extras (battery, git branch, MCP count, version/update badge),
+  statusbar top/bottom placement (modes are full/compact/off), server-queued
+  `prompt.cancel` rows, inline `{!cmd}` shell interpolation, `!cmd` execution
+  (client sends `shell.exec`, unported in `hermes-rpc`),
   destructive-command confirmations for slash commands, active-session
   switcher/background session cards, usage tick notifications, protocol-error
-  gateway diagnostics beyond the notice, session polling beyond startup
-  `/recent`/auto-resume, hidden-store toggle and compression-lineage grouping
-  in the picker.
+  gateway diagnostics beyond the notice, hidden-store toggle and
+  compression-lineage grouping in the picker. Live todo updates are emitted at
+  turn completion (`todo.updated`), not per tool call mid-turn.
 - Approval extras still absent: server-side approval queue coalescing, `/approve
   all` queue handling, durable decision history (client history is local per
-  session), and non-command approval kinds beyond the gateway payload.
-- Clarify extras still absent: clarify-specific tool-complete/result
+  session), and non-command approval kinds beyond the gateway payload. Command
+  metadata rows and forward/back page keys (`v`/`V`/`PgDn`/`PgUp`) are wired.
+- Clarify extras still absent: clarify-specific tool-complete/result trail
   presentation beyond settled/abandoned system lines, canonical shared-control
   one-card-per-question flow, and non-sequential parallel locks (the client
-  allows one in-flight lock at a time).
+  allows one in-flight lock at a time). Batch question status list, revisit
+  restore and multi-select Other answers are wired.
 - Prompt extras: `vault.save_login` (requires structured JSON answer) is
   declined `-32601`; desktop/window/preview/terminal/tour/theme/connection/
   setup server requests are declined `-32601`; secret/sudo batch variants and
@@ -204,9 +235,10 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   compression-lineage grouping, preview wrapping, large-list virtualization
   beyond the rendered window (1-9 quick pick and rendered window scroll are
   bounded), and canonical revision-fenced `session.mutate` delete.
-- Clipboard/export extras: OSC 52 runtime fallback when native tools fail
-  (builders are exported/tested only), `/paste`, clipboard-image attachment,
-  JSON/HTML `/save` formats and redaction flags.
+- Clipboard/export extras: clipboard-image attachment (`clipboard.paste`
+  server RPC and image tokens), JSON/HTML `/save` formats and redaction flags.
+  OSC 52 copy fallback and `/paste` text clipboard (including OSC 52 query)
+  are wired.
 
 ## Behavioral simplifications and deviations
 
@@ -241,11 +273,14 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   request. The client does not re-attach prompts/turns for the abandoned live
   session until it is explicitly resumed.
 - **Local queue**: queued messages are client-side, editable/reorderable via
-  `/queue`, persisted per session in `tui-state.json` and restored on resume;
-  they are sent one at a time after `message.complete`. `session.steer` is
-  best-effort (rejected/ended turns requeue locally); upstream's full pending
-  input destination migration and busy-admission redirect semantics are not
-  ported.
+  `/queue` and the interactive queue editor (`↑/↓` cycle, `Enter` update/send,
+  `Esc` cancel, `Ctrl+X` remove), persisted per session in `tui-state.json` and
+  restored on resume; they are sent one at a time after `message.complete`.
+  `session.steer` is best-effort (rejected/ended turns requeue locally);
+  upstream's full pending input destination migration and busy-admission
+  redirect semantics are not ported. Queue navigation intentionally follows
+  upstream's `cycleQueue` direction (`↑` advances toward later rows, `↓`
+  wraps backward), so `↓` after the first row wraps to the last.
 - **Slash commands** remain a local subset plus dynamic catalog/complete
   entries. The palette ranks command names/aliases by exact/prefix/substring/
   fuzzy match and descriptions by substring; `/re` can still match both
@@ -263,10 +298,17 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   scroll), shows at most five composer rows, and has no selection/copy. Cursor
   position is placed for the visible composer line.
 - **Prompt rendering** is text-first and viewport-bounded (prompt panel max 22
-  rows; approval commands page 10 wrapped lines at a time with `v`). Long
-  clarify question/answer text is clipped/wrapped within the panel.
-- **Status indicators** are compact footer spans (goal/loop/subagent);
-  goal/loop countdown timers and subagent polling/roster overlays are absent.
+  rows; approval commands page 10 wrapped lines at a time with `v`/`PgDn` and
+  backward with `V`/`PgUp`). Long clarify question/answer text is
+  clipped/wrapped within the panel; batch questions render as a compact list
+  with locked answers beside the active question.
+- **Status indicators**: dedicated goal/loop bars and todo/agents/queue docks
+  sit above the composer within a bounded height; the footer carries compact
+  spans plus the context gauge/activity spinner. The status bar supports
+  full/compact/off locally; top/bottom placement and upstream kaomoji/battery/
+  git/MCP chrome remain unported. Subagent polling runs on the 250 ms ticker
+  (1.5 s list interval, 5 s stats interval) and is suspendable in pure tests
+  via explicit `on_tick(now_ms)` calls.
 
 ## Protocol gaps inherited from / interacting with `hermes-rpc`
 
@@ -285,14 +327,16 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   mutate. The TUI uses the catalog/completion/config/control endpoints
   directly; local `/theme`, `/approvals`, `/goal`, `/loop`, `/cron` etc. still
   route through `slash.exec`.
-- `session.resume` snapshots do not carry `inflight`, `queued`,
-  `pending_approval`, `open_requests`, `todo_state` or auto-continue state;
-  `session.create` rejects seed messages and branching; busy `prompt.submit`
-  returns `4009`; `tool.start`/`tool.complete` carry only call id/name (no call
-  args, result previews, durations or todo snapshots; blocked results can carry
-  `{blocked:true}`); `gateway.ready` carries an empty skin and
-  `change_events: false`; WebSocket has no auth ticket/subprotocol negotiation
-  and no `connection.request`/hosted-room/canonical transport surface.
+- `session.resume` snapshots now carry `pending_approval`, `open_requests` and
+  a history-derived `todo_state`, but still omit `inflight`, `queued` and
+  auto-continue state; `session.create` rejects seed messages and branching;
+  busy `prompt.submit` returns `4009`; `tool.start`/`tool.complete` carry only
+  call id/name (no call args, result previews, durations or per-tool todo
+  snapshots; blocked results can carry `{blocked:true}`) while turn-completion
+  emits `todo.updated` and `message.complete` carries context gauge fields;
+  `gateway.ready` carries an empty skin and `change_events: false`; WebSocket
+  has no auth ticket/subprotocol negotiation and no
+  `connection.request`/hosted-room/canonical transport surface.
 - `session.status` returns the bounded text summary only; tool/skill/model
   inventories in `session.info` are empty/partial projections. `session.list`
   accepts `include_archived` and projects `pinned`/`archived`; `session.title`
@@ -314,15 +358,23 @@ tables/math/images/diff, theme/queue persistence and recovery, picker
 search/bulk/rename/archive/delete/export, transcript search/help panels and
 shortcuts, clipboard/export effects, palette ranking and the model picker,
 dynamic catalog/completion palette + dispatch fallback, approval
-paging/tell/history/smart-deny, progressive clarify lock/timeout transcripts,
-recent auto-resume, theme config sync, and goal/loop/subagent indicators);
-`crates/tui/tests/loopback.rs` exercises the real client loop and app driver
-against `hermes-rpc` servers over stdio duplex and WebSocket loopback,
+paging/metadata/tell/history/smart-deny, progressive clarify lock/timeout
+transcripts, recent auto-resume, theme config sync, subagent roster/tail/steer/
+interrupt panel and dock actions, todo panel/goal/loop bars/context gauge/
+activity spinner/statusbar modes, interactive queue editor, paste chips and
+`$EDITOR` effects, and clarify revisit/multi-select Other); new unit tests in
+`crates/tui/src/{dock,editor,paste,clipboard}.rs` cover deterministic
+formatting/window/editor resolution/paste span math and OSC 52 parsing/fallback
+ladder. `crates/tui/tests/loopback.rs` exercises the real client loop and app
+driver against `hermes-rpc` servers over stdio duplex and WebSocket loopback,
 including streaming text/tool events, session list/new/resume, catalog/path
 completion, config-driven recent resume/theme sync, progressive clarify and
 tell-then-deny approval, picker search/rename/export/archive/delete,
-server→client request responses, protocol noise, disconnect erroring and
-replay-based reconnect recovery. `crates/rpc/tests/tui_completion_config.rs`
-covers bounded `complete.path`, theme/auto-resume config and
-`session.most_recent`. See `docs/parity/TUI_RICH_DEPTH_PARITY.md` for the
-rich-depth parity details.
+server→client request responses, protocol noise, disconnect erroring,
+replay-based reconnect recovery, subagent roster/tail/steer/interrupt actions
+against a live registry; and todo/context projection.
+`crates/rpc/tests/tui_completion_config.rs` covers bounded `complete.path`,
+theme/auto-resume config and `session.most_recent`;
+`crates/rpc/tests/todo_projection.rs` covers history-derived `todo_state`,
+`todo.updated`, effective context fields and `session.stats` parity. See
+`docs/parity/TUI_RICH_DEPTH_PARITY.md` for the rich-depth parity details.
