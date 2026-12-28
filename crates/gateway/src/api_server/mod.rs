@@ -1237,6 +1237,8 @@ struct PreparedGatewayTurn {
     pending_notices: Vec<String>,
     /// Parks the session's provider manager back in the gateway cache when the turn drops.
     _memory_lease: Option<memory_sessions::MemorySessionLease>,
+    /// Keeps the plugin worker alive for this turn's plugin tools/skills.
+    _plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
 }
 
 impl PreparedGatewayTurn {
@@ -1818,8 +1820,10 @@ async fn prepare_gateway_turn_with_surfaces(
     for problem in &mcp.problems {
         eprintln!("warning: {problem}");
     }
-    let mut tools =
+    let tools =
         gateway_tools(profile_root, &tools_source, platform, &surfaces)?.with_mcp_tools(mcp.tools);
+    let (mut tools, plugin_host) =
+        hermes_tools::plugins::attach_profile_plugins(profile_root, platform, tools).await;
     if let Some(prompt) = surfaces.clarify.as_ref() {
         tools = tools.with_clarify_prompt(Arc::clone(prompt));
     }
@@ -2204,6 +2208,7 @@ async fn prepare_gateway_turn_with_surfaces(
         show_reasoning: config.display.show_for_platform(Some(platform)),
         pending_notices,
         _memory_lease: memory_lease,
+        _plugin_host: plugin_host,
     })
 }
 
@@ -3621,5 +3626,116 @@ mod tests {
             .await
             .expect("cancelled stream task is aborted within its cleanup deadline")
             .unwrap();
+    }
+    #[tokio::test]
+    async fn prepare_gateway_turn_loads_plugin_skills_and_platform_scoped_tools() {
+        use hermes_runtime::ToolDispatcher as _;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "model:\n  provider: custom\n  base_url: http://127.0.0.1:1/v1\n  default: test-model\nplatform_toolsets:\n  api_server: [skills]\nplugins:\n  isolation: host\n  enabled: [gateway-plugin]\n",
+        )
+        .unwrap();
+        let plugin = root.join("plugins/gateway-plugin");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.yaml"),
+            "name: gateway-plugin\nversion: 1.0.0\ndescription: gateway plugin fixture\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("SKILL.md"),
+            "---\nname: guide\ndescription: Gateway guide\n---\n# Guide\nBody.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("__init__.py"),
+            r#"
+import json
+from pathlib import Path
+
+def register(ctx):
+    def echo(args):
+        return json.dumps({"echo": args.get("text", "")})
+    ctx.register_tool(
+        name="gateway_platform_tool",
+        toolset="gateway_demo",
+        schema={
+            "name": "gateway_platform_tool",
+            "description": "Gateway platform tool",
+            "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+        },
+        handler=echo,
+        effect="read_only",
+        default_platforms=["api_server"],
+    )
+    ctx.register_tool(
+        name="gateway_other_platform_tool",
+        toolset="gateway_other",
+        schema={
+            "name": "gateway_other_platform_tool",
+            "description": "Gateway other platform tool",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        handler=echo,
+        effect="read_only",
+        default_platforms=["telegram"],
+    )
+    ctx.register_skill(
+        "guide",
+        Path(__file__).parent / "SKILL.md",
+        description="Gateway guide",
+        frontmatter={"name": "guide", "description": "Gateway guide"},
+    )
+"#,
+        )
+        .unwrap();
+        let processes = hermes_tools::terminal::background::Registry::for_profile(&root);
+        let reviews = super::GatewayReviews::default();
+        let memory = super::MemoryTurnContext {
+            sessions: None,
+            registry: None,
+        };
+        let turn = super::messages::ChatTurn {
+            system_prompt: None,
+            history: Vec::new(),
+            user_message: "hello".to_owned(),
+            first_user: "hello".to_owned(),
+        };
+        let prepared = super::prepare_gateway_turn_with_surfaces(
+            &root,
+            &processes,
+            &reviews,
+            memory,
+            super::RequestedSession::Implicit(hermes_contracts::SessionId::new_interactive()),
+            None,
+            &turn,
+            "api_server",
+            None,
+            super::TurnSurfaces::default(),
+        )
+        .await
+        .expect("prepare gateway turn");
+        assert!(prepared.tools.inner.has_tool("gateway_platform_tool"));
+        assert!(!prepared.tools.inner.has_tool("gateway_other_platform_tool"));
+        let listed = prepared
+            .tools
+            .inner
+            .invoke(
+                &hermes_contracts::ToolCall {
+                    id: "list-1".to_owned(),
+                    name: "skills_list".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(listed.contains("gateway-plugin:guide"), "{listed}");
+        if let Some(host) = prepared._plugin_host {
+            host.shutdown().await;
+        }
     }
 }

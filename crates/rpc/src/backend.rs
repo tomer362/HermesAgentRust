@@ -317,6 +317,7 @@ impl TurnRunner for ProfileBackend {
             route,
             approval_timeout,
             clarify_timeout,
+            _plugin_host,
         } = prepared;
         if let Some(prompt) = request.prompts.as_ref() {
             tools = tools.with_clarify_prompt(Arc::new(ClientClarifyPrompt {
@@ -398,6 +399,8 @@ struct Prepared {
     route: RouteInfo,
     approval_timeout: Duration,
     clarify_timeout: Option<Duration>,
+    /// Keeps the plugin worker alive while the turn's plugin tools/skills are in use.
+    _plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
 }
 
 struct ClientApprovalPrompt {
@@ -645,8 +648,10 @@ impl ProfileBackend {
         let process_view = self
             .processes
             .scoped_with_session(request.session_id.as_str(), request.session_id.as_str());
-        let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
+        let tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
             .with_mcp_tools(mcp.tools);
+        let (mut tools, plugin_host) =
+            hermes_tools::plugins::attach_profile_plugins(&root, &self.platform, tools).await;
         if let Some(manager) = hermes_tools::checkpoints::CheckpointManager::from_profile_config(
             &root,
             &raw_config,
@@ -933,6 +938,110 @@ impl ProfileBackend {
             },
             approval_timeout,
             clarify_timeout,
+            _plugin_host: plugin_host,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prepare_loads_plugin_skills_and_platform_scoped_tools() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "model:\n  provider: custom\n  base_url: http://127.0.0.1:1/v1\n  default: test-model\nplatform_toolsets:\n  api_server: [skills]\nplugins:\n  isolation: host\n  enabled: [rpc-plugin]\n",
+        )
+        .unwrap();
+        let plugin = root.join("plugins/rpc-plugin");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.yaml"),
+            "name: rpc-plugin\nversion: 1.0.0\ndescription: rpc plugin fixture\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("SKILL.md"),
+            "---\nname: guide\ndescription: RPC guide\n---\n# Guide\nBody.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("__init__.py"),
+            r#"
+from pathlib import Path
+
+def register(ctx):
+    def echo(args):
+        return "ok"
+    ctx.register_tool(
+        name="rpc_platform_tool",
+        toolset="rpc_demo",
+        schema={
+            "name": "rpc_platform_tool",
+            "description": "RPC platform tool",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        handler=echo,
+        effect="read_only",
+        default_platforms=["api_server"],
+    )
+    ctx.register_tool(
+        name="rpc_other_tool",
+        toolset="rpc_other",
+        schema={
+            "name": "rpc_other_tool",
+            "description": "RPC other tool",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        handler=echo,
+        effect="read_only",
+        default_platforms=["telegram"],
+    )
+    ctx.register_skill(
+        "guide",
+        Path(__file__).parent / "SKILL.md",
+        description="RPC guide",
+        frontmatter={"name": "guide", "description": "RPC guide"},
+    )
+"#,
+        )
+        .unwrap();
+        let backend = ProfileBackend::new(root.clone()).with_platform("api_server");
+        let request = TurnRunRequest {
+            session_id: SessionId::new_interactive(),
+            cwd: root.display().to_string(),
+            source: "tui".to_owned(),
+            title: None,
+            text: "hello".to_owned(),
+            model: None,
+            provider: None,
+            reasoning_effort: None,
+            steer: SteerQueue::default(),
+            prompts: None,
+        };
+        let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
+        let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert!(prepared.tools.has_tool("rpc_platform_tool"));
+        assert!(!prepared.tools.has_tool("rpc_other_tool"));
+        let listed = prepared
+            .tools
+            .invoke(
+                &hermes_contracts::ToolCall {
+                    id: "list-1".to_owned(),
+                    name: "skills_list".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(listed.contains("rpc-plugin:guide"), "{listed}");
+        if let Some(host) = prepared._plugin_host {
+            host.shutdown().await;
+        }
     }
 }

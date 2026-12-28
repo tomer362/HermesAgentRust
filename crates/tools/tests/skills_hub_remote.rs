@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use hermes_tools::skills_hub::cache::IndexCache;
+use hermes_tools::skills_hub::github_auth::GitHubAuth;
 use hermes_tools::skills_hub::hermes_index::HermesIndexSource;
 use hermes_tools::skills_hub::http::{
     HttpClient, HttpRequest, HttpResponse, HubClient, ReqwestHttp, encode_path,
@@ -1213,4 +1215,388 @@ fn support_path_extraction_ignores_glob_prose_and_rejects_traversal() {
         "references/my%20file.md"
     );
     let _ = HubSettings::default();
+}
+
+// ── Shared caches, ClawHub retry/backoff, GitHub auth chain and provenance depth ─────────────
+
+type ScriptedResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+struct ScriptedHttp {
+    responses: Mutex<std::collections::VecDeque<ScriptedResponse>>,
+    requests: Mutex<Vec<HttpRequest>>,
+    posts: Mutex<Vec<(HttpRequest, Vec<u8>)>>,
+}
+
+impl ScriptedHttp {
+    fn new(responses: Vec<ScriptedResponse>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+            posts: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn next(&self) -> HttpResponse {
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .map(|(status, headers, body)| HttpResponse {
+                status,
+                headers: headers
+                    .into_iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                    .collect(),
+                body,
+            })
+            .unwrap_or(HttpResponse {
+                status: 404,
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            })
+    }
+}
+
+impl HttpClient for ScriptedHttp {
+    fn get(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(self.next())
+    }
+
+    fn post(&self, request: &HttpRequest, body: &[u8]) -> Result<HttpResponse, String> {
+        self.posts
+            .lock()
+            .unwrap()
+            .push((request.clone(), body.to_vec()));
+        Ok(self.next())
+    }
+}
+
+fn scripted(status: u16, headers: &[(&str, &str)], body: Vec<u8>) -> ScriptedResponse {
+    (
+        status,
+        headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        body,
+    )
+}
+
+#[test]
+fn clawhub_lobehub_and_browse_sh_share_cross_process_disk_caches() {
+    let fixture = start_fixture();
+    let base = fixture.server.base();
+    let client = HubClient::new(Arc::new(ReqwestHttp::default())).with_allow_private(true);
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache_path = cache_dir.path().join("skills/.hub/index-cache");
+    let cache = || Some(IndexCache::with_default_ttl(&cache_path));
+
+    let clawhub_base = format!("{base}/clawhub");
+    let first = ClawHubSource::new(client.clone(), &clawhub_base).with_cache(cache());
+    let hits = first.search("calendar", 5);
+    assert_eq!(hits[0].identifier, "caldav-calendar");
+    assert!(cache_path.is_dir());
+    fixture.state.lock().unwrap().requests.clear();
+    // A fresh adapter instance (stand-in for a second process) hits the shared disk cache.
+    let second = ClawHubSource::new(client.clone(), &clawhub_base).with_cache(cache());
+    assert_eq!(
+        second.search("calendar", 5)[0].identifier,
+        "caldav-calendar"
+    );
+    assert!(
+        fixture.state.lock().unwrap().requests.is_empty(),
+        "clawhub search listing should be served from cache"
+    );
+    let first_catalog = first.search("", 10);
+    assert!(
+        first_catalog
+            .iter()
+            .any(|meta| meta.identifier == "page-skill")
+    );
+    fixture.state.lock().unwrap().requests.clear();
+    let second_catalog = ClawHubSource::new(client.clone(), &clawhub_base)
+        .with_cache(cache())
+        .search("", 10);
+    assert!(
+        second_catalog
+            .iter()
+            .any(|meta| meta.identifier == "page-skill")
+    );
+    assert!(
+        fixture.state.lock().unwrap().requests.is_empty(),
+        "clawhub complete catalog walk should be cached"
+    );
+
+    let lobehub_base = format!("{base}/lobehub");
+    let lobe_first = LobeHubSource::new(client.clone(), &lobehub_base).with_cache(cache());
+    assert!(lobe_first.fetch("lobehub/agent-one").is_some());
+    fixture.state.lock().unwrap().requests.clear();
+    let lobe_second = LobeHubSource::new(client.clone(), &lobehub_base).with_cache(cache());
+    assert!(lobe_second.fetch("lobehub/agent-one").is_some());
+    assert!(
+        fixture.state.lock().unwrap().requests.is_empty(),
+        "lobehub index/detail should be served from the shared cache"
+    );
+
+    let browse_base = format!("{base}/browse-sh");
+    let browse_first = BrowseShSource::new(client.clone(), &browse_base).with_cache(cache());
+    assert!(
+        browse_first
+            .fetch("browse-sh/airbnb.com/search-listings")
+            .is_some()
+    );
+    fixture.state.lock().unwrap().requests.clear();
+    let browse_second = BrowseShSource::new(client.clone(), &browse_base).with_cache(cache());
+    assert!(
+        browse_second
+            .fetch("browse-sh/airbnb.com/search-listings")
+            .is_some()
+    );
+    let remaining = fixture.state.lock().unwrap().requests.clone();
+    assert!(
+        remaining
+            .iter()
+            .all(|request| !request.target.contains("/api/skills")),
+        "browse.sh catalog/detail should be cached: {:?}",
+        remaining
+            .iter()
+            .map(|request| &request.target)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        remaining.len(),
+        1,
+        "only the SKILL.md content fetch remains"
+    );
+}
+
+#[test]
+fn clawhub_retry_after_backoff_honors_headers_with_injected_sleep() {
+    let sleeps = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&sleeps);
+    let http = ScriptedHttp::new(vec![
+        scripted(429, &[("Retry-After", "3")], Vec::new()),
+        scripted(
+            200,
+            &[],
+            json!({"skill": {"slug": "foo"}, "owner": {"handle": "alice"}})
+                .to_string()
+                .into_bytes(),
+        ),
+    ]);
+    let source = ClawHubSource::new(
+        HubClient::new(http.clone()).with_allow_private(true),
+        "https://93.184.216.34/api/v1",
+    )
+    .with_sleep(move |delay| recorder.lock().unwrap().push(delay));
+    let mut metas = vec![SkillMeta {
+        name: "foo".into(),
+        description: String::new(),
+        source: "clawhub".into(),
+        identifier: "foo".into(),
+        trust_level: "community".into(),
+        repo: None,
+        path: None,
+        tags: Vec::new(),
+        extra: Default::default(),
+    }];
+    assert_eq!(source.enrich_owners(&mut metas, None), 1);
+    assert_eq!(metas[0].extra["owner"], "alice");
+    assert_eq!(
+        *sleeps.lock().unwrap(),
+        vec![std::time::Duration::from_secs(3)]
+    );
+
+    // Download retries 429 with Retry-After capped at 15s (0s for "-1"); no sleep after the
+    // final attempt.
+    let sleeps = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&sleeps);
+    let http = ScriptedHttp::new(vec![
+        scripted(
+            200,
+            &[],
+            json!({"skill": {"slug": "foo"}, "latestVersion": {"version": "1.0"}})
+                .to_string()
+                .into_bytes(),
+        ),
+        scripted(429, &[("Retry-After", "-1")], Vec::new()),
+        scripted(429, &[("Retry-After", "1000")], Vec::new()),
+        scripted(429, &[("Retry-After", "invalid")], Vec::new()),
+        scripted(404, &[], Vec::new()),
+    ]);
+    let source = ClawHubSource::new(
+        HubClient::new(http.clone()).with_allow_private(true),
+        "https://93.184.216.34/api/v1",
+    )
+    .with_sleep(move |delay| recorder.lock().unwrap().push(delay));
+    assert!(source.fetch("foo").is_none());
+    assert_eq!(
+        *sleeps.lock().unwrap(),
+        vec![
+            std::time::Duration::from_secs(0),
+            std::time::Duration::from_secs(15)
+        ]
+    );
+    let download_hits = http
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.contains("/download"))
+        .count();
+    assert_eq!(download_hits, 3);
+}
+
+#[test]
+fn github_auth_falls_through_rejected_pat_to_gh_and_exchanges_app_token() {
+    let http = ScriptedHttp::new(vec![
+        scripted(401, &[], Vec::new()),
+        scripted(200, &[], b"---\nname: demo\ndescription: d\n---\n".to_vec()),
+    ]);
+    let client = HubClient::new(http.clone()).with_allow_private(true);
+    let auth = GitHubAuth::new(client.clone())
+        .with_pat_token(Some("pat-dead".into()))
+        .with_gh_cli(|| Some("gh-live".into()))
+        .with_app_credentials(None, None, None);
+    let source = GitHubSource::new(client.clone())
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(auth);
+    let content = source.read_skill_md("owner/repo/skill").unwrap();
+    assert!(content.contains("name: demo"));
+    let auth_headers: Vec<Option<String>> = http
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.headers.get("Authorization").cloned())
+        .collect();
+    assert_eq!(
+        auth_headers,
+        vec![
+            Some("token pat-dead".to_owned()),
+            Some("token gh-live".to_owned())
+        ]
+    );
+    assert_eq!(source.auth().rejected(), vec!["GITHUB_TOKEN/GH_TOKEN"]);
+    assert_eq!(source.auth().auth_method(), "gh-cli");
+
+    // GitHub App: JWT POST exchanges for an installation token used on the next API GET.
+    let key_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github_app_test_key.pem");
+    let http = ScriptedHttp::new(vec![
+        scripted(
+            201,
+            &[],
+            json!({"token": "app-live"}).to_string().into_bytes(),
+        ),
+        scripted(
+            200,
+            &[],
+            b"---\nname: appabledescription: d\n---\n".to_vec(),
+        ),
+    ]);
+    let client = HubClient::new(http.clone()).with_allow_private(true);
+    let auth = GitHubAuth::anonymous(client.clone()).with_app_credentials(
+        Some("42".into()),
+        Some(key_path),
+        Some("7".into()),
+    );
+    let source = GitHubSource::new(client)
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(auth.with_app_api_base("https://93.184.216.34/github"));
+    assert!(source.read_skill_md("owner/repo/skill").is_some());
+    {
+        let posts = http.posts.lock().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert!(
+            posts[0]
+                .0
+                .url
+                .ends_with("/app/installations/7/access_tokens"),
+            "{}",
+            posts[0].0.url
+        );
+        assert!(
+            posts[0]
+                .0
+                .headers
+                .get("Authorization")
+                .is_some_and(|header| header.starts_with("Bearer "))
+        );
+    }
+    let requests = http.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("Authorization").map(String::as_str),
+        Some("token app-live")
+    );
+    assert_eq!(source.auth().auth_method(), "github-app");
+}
+
+#[test]
+fn install_and_update_persist_source_url_and_audit_provenance() {
+    let fixture = start_fixture();
+    let (router, _base) = build_router(&fixture);
+    let profile_dir = tempfile::tempdir().unwrap();
+    let profile = profile_dir.path();
+    let (_, bundle) = parse_router_result(&router, "acme/skills/skills/demo", Some("github"));
+    assert!(
+        bundle.metadata["source_url"]
+            .as_str()
+            .unwrap()
+            .contains("github.com/acme/skills")
+    );
+    skills_hub::install_bundle(profile, &bundle, "", None, false).unwrap();
+    let entry = skills_hub::get_installed(profile, "demo").unwrap();
+    assert_eq!(entry["source_url"], entry["metadata"]["source_url"]);
+    assert!(
+        entry["source_url"]
+            .as_str()
+            .unwrap()
+            .contains(&"b".repeat(40))
+    );
+    let first_installed_at = entry["installed_at"].as_str().unwrap().to_owned();
+    let audit_text = std::fs::read_to_string(skills_hub::audit_log(profile)).unwrap();
+    let first_audit: Value = serde_json::from_str(audit_text.lines().last().unwrap()).unwrap();
+    assert_eq!(first_audit["action"], "INSTALL");
+    assert_eq!(first_audit["operation"], "install");
+    assert_eq!(first_audit["source_url"], entry["source_url"]);
+
+    fixture.state.lock().unwrap().version = 2;
+    let updated_bundle = router
+        .fetch("acme/skills/skills/demo", Some("github"))
+        .unwrap();
+    skills_hub::reinstall_bundle(profile, &updated_bundle, "", Some("demo")).unwrap();
+    let updated = skills_hub::get_installed(profile, "demo").unwrap();
+    assert!(
+        updated["source_url"]
+            .as_str()
+            .unwrap()
+            .contains(&"c".repeat(40))
+    );
+    assert_eq!(updated["installed_at"], first_installed_at);
+    assert_eq!(updated["metadata"]["source_revision"], "c".repeat(40));
+    let audit_text = std::fs::read_to_string(skills_hub::audit_log(profile)).unwrap();
+    let update_audit: Value = serde_json::from_str(audit_text.lines().last().unwrap()).unwrap();
+    assert_eq!(update_audit["action"], "INSTALL");
+    assert_eq!(update_audit["operation"], "update");
+    assert_eq!(update_audit["source_url"], updated["source_url"]);
+    assert!(
+        update_audit["previous_source_url"]
+            .as_str()
+            .unwrap()
+            .contains(&"b".repeat(40))
+    );
+
+    // ClawHub bundles carry a human source URL too and the lock/CLI provenance sees it.
+    let (_, claw) = parse_router_result(&router, "caldav-calendar", Some("clawhub"));
+    let claw_outcome = skills_hub::install_bundle(profile, &claw, "", None, false).unwrap();
+    assert!(
+        claw_outcome.source_url.contains("/skills/caldav-calendar"),
+        "{}",
+        claw_outcome.source_url
+    );
+    let claw_entry = skills_hub::get_installed(profile, "caldav-calendar").unwrap();
+    assert_eq!(claw_entry["source_url"], claw_outcome.source_url);
 }

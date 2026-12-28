@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use reqwest::Url;
 use serde_json::{Map, Value, json};
 
+use super::cache::IndexCache;
 use super::http::{HubClient, encode_path};
 use super::sources::{SkillBundle, SkillMeta, SkillSource, frontmatter_string, parse_frontmatter};
 use super::{validate_bundle_rel_path, validate_skill_name};
@@ -303,6 +304,7 @@ impl SkillSource for WellKnownSource {
                 "index_url": parsed.index_url,
                 "base_url": parsed.base_url,
                 "endpoint": parsed.skill_url,
+                "source_url": parsed.skill_url,
                 "files": files,
             }),
         })
@@ -319,6 +321,7 @@ pub struct LobeHubSource {
     client: HubClient,
     base_url: String,
     agents: Mutex<Option<Vec<Value>>>,
+    cache: Option<IndexCache>,
 }
 
 impl LobeHubSource {
@@ -330,7 +333,14 @@ impl LobeHubSource {
             client,
             base_url: base_url.trim_end_matches('/').to_owned(),
             agents: Mutex::new(None),
+            cache: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_cache(mut self, cache: Option<IndexCache>) -> Self {
+        self.cache = cache;
+        self
     }
 
     fn agent_id(identifier: &str) -> String {
@@ -354,7 +364,18 @@ impl LobeHubSource {
             return cached.clone();
         }
         let index_url = format!("{}/index.json", self.base_url);
-        let Some(data) = self.client.get_json(&index_url, &BTreeMap::new()) else {
+        let data = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.read_json("lobehub_index"))
+            .or_else(|| {
+                let data = self.client.get_json(&index_url, &BTreeMap::new())?;
+                if let Some(cache) = self.cache.as_ref() {
+                    cache.write_json("lobehub_index", &data);
+                }
+                Some(data)
+            });
+        let Some(data) = data else {
             return Vec::new();
         };
         let agents_value = match &data {
@@ -499,7 +520,18 @@ impl SkillSource for LobeHubSource {
             return None;
         }
         let url = format!("{}/{}.json", self.base_url, encode_path(&agent_id));
-        let agent_data = self.client.get_json(&url, &BTreeMap::new())?;
+        let cache_key = format!("lobehub_agent_v1_{agent_id}");
+        let agent_data = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.read_json(&cache_key))
+            .or_else(|| {
+                let data = self.client.get_json(&url, &BTreeMap::new())?;
+                if let Some(cache) = self.cache.as_ref() {
+                    cache.write_json(&cache_key, &data);
+                }
+                Some(data)
+            })?;
         if !agent_data.is_object() {
             return None;
         }
@@ -511,7 +543,7 @@ impl SkillSource for LobeHubSource {
             source: Self::SOURCE_ID.into(),
             identifier: format!("lobehub/{agent_id}"),
             trust_level: "community".into(),
-            metadata: json!({}),
+            metadata: json!({"source_url": url}),
         })
     }
 
@@ -526,6 +558,7 @@ pub struct BrowseShSource {
     client: HubClient,
     base_url: String,
     catalog: Mutex<Option<Vec<Value>>>,
+    cache: Option<IndexCache>,
 }
 
 impl BrowseShSource {
@@ -537,7 +570,14 @@ impl BrowseShSource {
             client,
             base_url: base_url.trim_end_matches('/').to_owned(),
             catalog: Mutex::new(None),
+            cache: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_cache(mut self, cache: Option<IndexCache>) -> Self {
+        self.cache = cache;
+        self
     }
 
     fn slug_from_identifier(identifier: &str) -> String {
@@ -555,7 +595,18 @@ impl BrowseShSource {
             return cached.clone();
         }
         let url = format!("{}/api/skills", self.base_url);
-        let Some(data) = self.client.get_json(&url, &BTreeMap::new()) else {
+        let data = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.read_json("browse_sh_catalog_v1"))
+            .or_else(|| {
+                let data = self.client.get_json(&url, &BTreeMap::new())?;
+                if let Some(cache) = self.cache.as_ref() {
+                    cache.write_json("browse_sh_catalog_v1", &data);
+                }
+                Some(data)
+            });
+        let Some(data) = data else {
             return Vec::new();
         };
         let skills = data
@@ -631,7 +682,30 @@ impl BrowseShSource {
 
     fn resolve_skill_md_url(&self, slug: &str, item: &Value) -> Option<String> {
         let detail_url = format!("{}/api/skills/{}", self.base_url, encode_path(slug));
-        if let Some(data) = self.client.get_json(&detail_url, &BTreeMap::new())
+        let cache_key = format!(
+            "browse_sh_detail_v1_{}",
+            slug.chars()
+                .map(
+                    |ch| if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                        ch
+                    } else {
+                        '_'
+                    }
+                )
+                .collect::<String>()
+        );
+        let detail = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.read_json(&cache_key))
+            .or_else(|| {
+                let data = self.client.get_json(&detail_url, &BTreeMap::new())?;
+                if let Some(cache) = self.cache.as_ref() {
+                    cache.write_json(&cache_key, &data);
+                }
+                Some(data)
+            });
+        if let Some(data) = detail
             && let Some(md_url) = string_field(&data, "skillMdUrl")
             && md_url.starts_with("http")
         {
@@ -692,6 +766,14 @@ impl SkillSource for BrowseShSource {
             .map(|meta| meta.name)
             .unwrap_or_else(|| slug.rsplit('/').next().unwrap_or(&slug).to_owned());
         let files = BTreeMap::from([("SKILL.md".to_owned(), content.into_bytes())]);
+        let source_url = {
+            let source = string_field(&item, "sourceUrl").unwrap_or_default();
+            if source.is_empty() {
+                md_url.clone()
+            } else {
+                source
+            }
+        };
         Some(SkillBundle {
             name,
             files,
@@ -701,7 +783,7 @@ impl SkillSource for BrowseShSource {
             metadata: json!({
                 "slug": slug,
                 "hostname": string_field(&item, "hostname").unwrap_or_default(),
-                "source_url": string_field(&item, "sourceUrl").unwrap_or_default(),
+                "source_url": source_url,
                 "skill_md_url": md_url,
             }),
         })

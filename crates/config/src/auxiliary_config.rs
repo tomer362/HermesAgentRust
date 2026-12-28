@@ -104,14 +104,37 @@ fn route_from_task(task: &Value) -> Option<AuxiliaryRoute> {
     })
 }
 
-/// Parse `auxiliary.<task>` from a raw `config.yaml`-shaped JSON value.
-pub fn settings_from_document(document: &Value, task: &str) -> AuxiliaryTaskSettings {
-    let Some(block) = document
+/// Effective `auxiliary.<task>` block. The curator slot also accepts the deprecated
+/// `curator.auxiliary.{provider,model,...}` block when `auxiliary.curator` does not name both a
+/// provider and model (upstream `agent/curator.py::_resolve_review_runtime`).
+fn task_block<'a>(document: &'a Value, task: &str) -> Option<&'a Value> {
+    let aux_block = document
         .get("auxiliary")
         .and_then(Value::as_object)
         .and_then(|auxiliary| auxiliary.get(task))
-        .filter(|block| block.is_object())
-    else {
+        .filter(|block| block.is_object());
+    if task == "curator" {
+        let has_task_route = aux_block.is_some_and(|block| {
+            text(block, "provider").is_some_and(|provider| !provider.eq_ignore_ascii_case("auto"))
+                && text(block, "model").is_some()
+        });
+        if !has_task_route
+            && let Some(legacy) = document
+                .get("curator")
+                .and_then(|curator| curator.get("auxiliary"))
+                .filter(|block| block.is_object())
+            && text(legacy, "provider").is_some()
+            && text(legacy, "model").is_some()
+        {
+            return Some(legacy);
+        }
+    }
+    aux_block
+}
+
+/// Parse `auxiliary.<task>` from a raw `config.yaml`-shaped JSON value.
+pub fn settings_from_document(document: &Value, task: &str) -> AuxiliaryTaskSettings {
+    let Some(block) = task_block(document, task) else {
         return AuxiliaryTaskSettings::default();
     };
     let model = text(block, "model").filter(|model| !model.eq_ignore_ascii_case("auto"));
@@ -206,5 +229,42 @@ mod tests {
         );
         // The merged defaults carry the shipped 60s timeout when the user does not set one.
         assert_eq!(settings.timeout_seconds, Some(60.0));
+    }
+    #[test]
+    fn curator_slot_prefers_auxiliary_block_then_legacy_then_main() {
+        let modern = parse_task_settings(
+            "curator:\n  auxiliary:\n    provider: legacy\n    model: legacy-model\nauxiliary:\n  curator:\n    provider: deepseek\n    model: curator-modern\n    timeout: 120\n",
+            "curator",
+        )
+        .unwrap();
+        assert_eq!(
+            modern.route.as_ref().unwrap().provider.as_deref(),
+            Some("deepseek")
+        );
+        assert_eq!(modern.model.as_deref(), Some("curator-modern"));
+
+        let legacy = parse_task_settings(
+            "curator:\n  auxiliary:\n    provider: legacy\n    model: legacy-model\n    timeout: 90\nauxiliary:\n  curator:\n    provider: auto\n    model: \"\"\n",
+            "curator",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.route.as_ref().unwrap().provider.as_deref(),
+            Some("legacy")
+        );
+        assert_eq!(
+            legacy.route.as_ref().unwrap().model.as_deref(),
+            Some("legacy-model")
+        );
+        assert_eq!(legacy.model.as_deref(), Some("legacy-model"));
+        assert_eq!(legacy.timeout_seconds, Some(90.0));
+
+        let main = parse_task_settings(
+            "curator:\n  auxiliary:\n    provider: legacy\n    model: \"\"\nauxiliary:\n  curator:\n    provider: auto\n",
+            "curator",
+        )
+        .unwrap();
+        assert!(main.route.is_none());
+        assert!(main.model.is_none());
     }
 }

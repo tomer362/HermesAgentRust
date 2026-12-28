@@ -45,6 +45,8 @@ pub struct AuxiliaryChatRequest {
 #[derive(Clone, Debug)]
 pub struct AuxiliaryChatReply {
     pub model: String,
+    /// Resolved provider label (route profile/provider name).
+    pub provider: String,
     pub text: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     /// `stop`, `tool_calls` or `length`.
@@ -180,6 +182,8 @@ impl AuxiliaryTaskClient {
         }
         if request.max_tokens.is_some() {
             model.set_max_output_tokens(request.max_tokens);
+        } else if settings.max_tokens.is_some() {
+            model.set_max_output_tokens(settings.max_tokens);
         }
         let model_name = model
             .name()
@@ -211,6 +215,7 @@ impl AuxiliaryTaskClient {
                         let text = join_streamed(streamed, chunks);
                         AuxiliaryChatReply {
                             model: model_name,
+                            provider: provider_label.clone(),
                             text: Some(text),
                             tool_calls: Vec::new(),
                             finish_reason: "stop".to_owned(),
@@ -219,6 +224,7 @@ impl AuxiliaryTaskClient {
                     }
                     ModelReply::ToolCalls { calls, content, .. } => AuxiliaryChatReply {
                         model: model_name,
+                        provider: provider_label.clone(),
                         text: content,
                         tool_calls: calls,
                         finish_reason: "tool_calls".to_owned(),
@@ -226,6 +232,7 @@ impl AuxiliaryTaskClient {
                     },
                     ModelReply::Truncated { text, .. } => AuxiliaryChatReply {
                         model: model_name,
+                        provider: provider_label.clone(),
                         text: Some(join_streamed(streamed, text)),
                         tool_calls: Vec::new(),
                         finish_reason: "length".to_owned(),

@@ -449,3 +449,283 @@ def register(ctx):
             .to_string()
     );
 }
+
+// ── Production curator runner loopback fixture ───────────────────────────────────────────────
+
+struct ChatFixture {
+    addr: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl ChatFixture {
+    fn start(script: Vec<Value>) -> Self {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_thread = Arc::clone(&requests);
+        let script = Arc::new(script);
+        let handle = std::thread::spawn(move || {
+            let mut index = 0usize;
+            for stream in listener.incoming() {
+                if stop_thread.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                while let Ok(read) = stream.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        break;
+                    }
+                }
+                let Some(header_end) = header_end else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&buffer[..header_end]).to_lowercase();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buffer.len() < header_end + content_length {
+                    let Ok(read) = stream.read(&mut chunk) else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+                let body = &buffer[header_end..buffer.len().min(header_end + content_length)];
+                if let Ok(value) = serde_json::from_slice::<Value>(body) {
+                    requests_thread.lock().unwrap().push(value);
+                }
+                let reply = script
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| json!({"choices": []}));
+                index += 1;
+                let response_body = json!({
+                    "choices": [{
+                        "finish_reason": if reply.get("tool_call").is_some() { "tool_calls" } else { "stop" },
+                        "message": reply.get("message").cloned().unwrap_or_else(|| json!({"role": "assistant", "content": "done"}))
+                    }],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+            requests,
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for ChatFixture {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn scripted_tool_call(id: &str, name: &str, arguments: Value) -> Value {
+    json!({
+        "tool_call": true,
+        "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}
+            }]
+        }
+    })
+}
+
+fn scripted_final(content: &str) -> Value {
+    json!({"message": {"role": "assistant", "content": content}})
+}
+
+#[test]
+fn curator_run_uses_auxiliary_curator_runner_and_dry_run_skips_mutations() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    write_skill(&profile, "alpha", "alpha");
+    write_skill(&profile, "beta", "beta");
+    assert!(hermes_tools::skill_usage::mark_agent_created(
+        &profile, "alpha"
+    ));
+    assert!(hermes_tools::skill_usage::mark_agent_created(
+        &profile, "beta"
+    ));
+
+    let fixture = ChatFixture::start(vec![
+        scripted_tool_call(
+            "c1",
+            "skill_manage",
+            json!({
+                "action": "create",
+                "name": "umbrella",
+                "content": "---\nname: umbrella\ndescription: Umbrella skill.\n---\n# Umbrella\n"
+            }),
+        ),
+        scripted_tool_call(
+            "c2",
+            "skill_manage",
+            json!({
+                "action": "delete",
+                "name": "alpha",
+                "absorbed_into": "umbrella"
+            }),
+        ),
+        scripted_tool_call(
+            "c3",
+            "skill_manage",
+            json!({
+                "action": "delete",
+                "name": "beta",
+                "absorbed_into": "umbrella"
+            }),
+        ),
+        scripted_final(
+            "Consolidated alpha and beta into umbrella.\n\n```yaml\nconsolidations:\n  - from: alpha\n    into: umbrella\n    reason: overlap\n  - from: beta\n    into: umbrella\n    reason: overlap\nprunings: []\n```",
+        ),
+    ]);
+    std::fs::write(
+        profile.join("config.yaml"),
+        format!(
+            "curator:\n  enabled: true\n  stale_after_days: 14\n  archive_after_days: 30\nmodel:\n  provider: custom\n  base_url: {}/v1\n  default: main-model\nauxiliary:\n  curator:\n    provider: custom\n    base_url: {}/v1\n    model: curator-test\n    timeout: 10\n",
+            fixture.base(),
+            fixture.base()
+        ),
+    )
+    .unwrap();
+
+    let run = cli(&state, &["curator", "run", "--consolidate"]);
+    assert!(
+        run.status.success(),
+        "stderr={} stdout={}",
+        String::from_utf8_lossy(&run.stderr),
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let text = stdout(&run);
+    assert!(
+        text.contains("llm: Consolidated alpha and beta into umbrella"),
+        "{text}"
+    );
+    assert!(profile.join("skills/umbrella/SKILL.md").is_file());
+    assert!(profile.join("skills/.archive/alpha/SKILL.md").is_file());
+    assert!(profile.join("skills/.archive/beta/SKILL.md").is_file());
+    assert!(!profile.join("skills/alpha").exists());
+    let report_dir = {
+        let state_value: Value = serde_json::from_str(
+            &std::fs::read_to_string(profile.join("skills/.curator_state")).unwrap(),
+        )
+        .unwrap();
+        state_value["last_report_path"].as_str().unwrap().to_owned()
+    };
+    let run_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(std::path::Path::new(&report_dir).join("run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(run_json["model"], "curator-test");
+    assert_eq!(run_json["provider"], "custom");
+    assert_eq!(run_json["tool_calls"].as_array().unwrap().len(), 3);
+    assert_eq!(run_json["consolidated"].as_array().unwrap().len(), 2);
+    assert_eq!(run_json["consolidated"][0]["into"], "umbrella");
+    {
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        let tools = requests[0]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, ["skills_list", "skill_view", "skill_manage"]);
+        assert_eq!(requests[0]["model"], "curator-test");
+        assert!(
+            requests[1]["messages"]
+                .to_string()
+                .contains("Skill 'umbrella' created.")
+        );
+    }
+
+    // Dry-run gets the banner, returns a report, and never mutates or bumps run_count.
+    write_skill(&profile, "gamma", "gamma");
+    assert!(hermes_tools::skill_usage::mark_agent_created(
+        &profile, "gamma"
+    ));
+    let before_state: Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.join("skills/.curator_state")).unwrap(),
+    )
+    .unwrap();
+    let dry_fixture = ChatFixture::start(vec![scripted_final("Dry run complete.")]);
+    std::fs::write(
+        profile.join("config.yaml"),
+        format!(
+            "curator:\n  enabled: true\nmodel:\n  provider: custom\n  base_url: {}/v1\n  default: main-model\nauxiliary:\n  curator:\n    provider: custom\n    base_url: {}/v1\n    model: curator-test\n    timeout: 10\n",
+            dry_fixture.base(),
+            dry_fixture.base()
+        ),
+    )
+    .unwrap();
+    let dry = cli(&state, &["curator", "run", "--dry-run", "--consolidate"]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_text = stdout(&dry);
+    assert!(dry_text.contains("DRY-RUN"), "{dry_text}");
+    assert!(profile.join("skills/gamma/SKILL.md").is_file());
+    assert!(profile.join("skills/umbrella/SKILL.md").is_file());
+    let after_state: Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.join("skills/.curator_state")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after_state["run_count"], before_state["run_count"]);
+    let dry_requests = dry_fixture.requests.lock().unwrap();
+    assert_eq!(dry_requests.len(), 1);
+    assert!(dry_requests[0]["messages"].to_string().contains("DRY-RUN"));
+    assert!(
+        dry_requests[0]["messages"]
+            .to_string()
+            .contains("UMBRELLA-BUILDING")
+    );
+}
