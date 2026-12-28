@@ -134,9 +134,7 @@ async fn lazy_server_registers_from_cache_without_spawning_then_connects_on_firs
     .unwrap();
     std::fs::write(
         cache_path(Some(fingerprint_profile.path())),
-        format!(
-            "{{\"lazy\":{{\"fingerprint\":\"stale\",\"tools\":[{{\"name\":\"ghost\",\"description\":\"ghost\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}"
-        ),
+        r#"{"lazy":{"fingerprint":"stale","tools":[{"name":"ghost","description":"ghost","inputSchema":{"type":"object"}}]}}"#,
     )
     .unwrap();
     let fallback = session_tools(fingerprint_profile.path(), &McpSelection::Configured(None)).await;
