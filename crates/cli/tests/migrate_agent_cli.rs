@@ -57,10 +57,11 @@ fn bare_migrate_detects_agents_and_reports_the_named_commands() {
     let found = cli(&state, &home, &["migrate"]);
     assert!(found.status.success(), "{}", stderr(&found));
     let text = stdout(&found);
+    let sep = std::path::MAIN_SEPARATOR;
     assert!(
-        text.contains(
-            "Found: Claude Code (~/.claude), Grok Bot (~/Downloads/grok-bot-export.json)"
-        ),
+        text.contains(&format!(
+            "Found: Claude Code (~{sep}.claude), Grok Bot (~{sep}Downloads{sep}grok-bot-export.json)"
+        )),
         "{text}"
     );
     assert!(
