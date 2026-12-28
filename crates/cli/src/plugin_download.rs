@@ -8,10 +8,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use flate2::read::GzDecoder;
 use serde_json::Value;
 
 pub(crate) const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
@@ -181,17 +183,42 @@ pub(crate) fn fetch_bytes(url: &str, label: &str, max_bytes: usize) -> Result<Ve
                 response.status.as_u16()
             );
         }
-        if response.body.len() > max_bytes {
+        let encoding = response
+            .encoding
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let body = match encoding.as_str() {
+            "" | "identity" => response.body,
+            "gzip" => decode_gzip_bounded(&response.body, max_bytes)
+                .with_context(|| format!("{label}: decode gzip response"))?,
+            other => bail!("{label}: unsupported content-encoding {other:?}"),
+        };
+        if body.len() > max_bytes {
             bail!("{label}: payload exceeds the {max_bytes} byte limit");
         }
-        return Ok(response.body);
+        return Ok(body);
     }
     bail!("{label}: too many redirects")
+}
+
+fn decode_gzip_bounded(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let decoder = GzDecoder::new(raw);
+    let mut limited = decoder.take(max_bytes as u64 + 1);
+    let mut body = Vec::new();
+    limited
+        .read_to_end(&mut body)
+        .context("inflate gzip payload")?;
+    if body.len() > max_bytes {
+        bail!("download expands past the bounded response size");
+    }
+    Ok(body)
 }
 
 struct HttpBody {
     status: reqwest::StatusCode,
     location: Option<String>,
+    encoding: Option<String>,
     body: Vec<u8>,
 }
 
@@ -212,7 +239,7 @@ fn http_get_once(url: &str, max_bytes: usize) -> Result<HttpBody> {
                     .context("build HTTP client")?;
                 let mut response = client
                     .get(&owned)
-                    .header("Accept-Encoding", "identity")
+                    .header("Accept-Encoding", "gzip, identity")
                     .send()
                     .await
                     .context("send HTTP request")?;
@@ -220,6 +247,11 @@ fn http_get_once(url: &str, max_bytes: usize) -> Result<HttpBody> {
                 let location = response
                     .headers()
                     .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let encoding = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_ENCODING)
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
                 let mut body = Vec::new();
@@ -232,6 +264,7 @@ fn http_get_once(url: &str, max_bytes: usize) -> Result<HttpBody> {
                 Ok(HttpBody {
                     status,
                     location,
+                    encoding,
                     body,
                 })
             })

@@ -17,9 +17,9 @@ use crate::plugin_git;
 use crate::plugin_scan::{format_scan_report, scan_plugin};
 use crate::plugin_store::{
     self, MAX_PLUGIN_BYTES, carry_user_files, catalog_block, collect_user_files,
-    copy_example_files, read_install_metadata, read_record, stage_archive_plugin,
-    stage_local_plugin, update_install_metadata, validate_install_manifest, write_catalog_sidecar,
-    write_install_metadata,
+    copy_example_files, modify_install_metadata, read_install_metadata, read_record,
+    stage_archive_plugin, stage_local_plugin, update_install_metadata, validate_install_manifest,
+    write_catalog_sidecar,
 };
 
 #[derive(Clone, Debug)]
@@ -123,6 +123,60 @@ fn normalize_exact_revision(reference: &str) -> Result<String> {
         bail!("--ref must be a full 40-character commit SHA.");
     }
     Ok(reference.to_ascii_lowercase())
+}
+
+/// Resolve `plugins.clone_timeout_seconds` (default 300, clamped to 3600). Invalid values warn
+/// and fall back so a typo cannot make clone timeouts unbounded.
+pub(crate) fn clone_timeout_seconds(root: &Path) -> u64 {
+    let value = crate::profiles::read_config(root)
+        .ok()
+        .and_then(|text| {
+            if text.trim().is_empty() {
+                return None;
+            }
+            doc::parse_document(&text).ok()
+        })
+        .and_then(|config| {
+            doc::get_path(&config, "plugins.clone_timeout_seconds")
+                .ok()
+                .flatten()
+                .cloned()
+        });
+    clone_timeout_from_value(value.as_ref())
+}
+
+fn clone_timeout_from_value(value: Option<&Value>) -> u64 {
+    match value {
+        None => plugin_git::DEFAULT_CLONE_TIMEOUT_SECONDS,
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(seconds) if seconds >= 1 => {
+                let seconds = seconds as u64;
+                if seconds > plugin_git::MAX_CLONE_TIMEOUT_SECONDS {
+                    eprintln!(
+                        "warning: plugins.clone_timeout_seconds exceeds {}s; clamping",
+                        plugin_git::MAX_CLONE_TIMEOUT_SECONDS
+                    );
+                    plugin_git::MAX_CLONE_TIMEOUT_SECONDS
+                } else {
+                    seconds
+                }
+            }
+            _ => {
+                eprintln!(
+                    "warning: plugins.clone_timeout_seconds must be a positive integer; using {}s",
+                    plugin_git::DEFAULT_CLONE_TIMEOUT_SECONDS
+                );
+                plugin_git::DEFAULT_CLONE_TIMEOUT_SECONDS
+            }
+        },
+        Some(_) => {
+            eprintln!(
+                "warning: plugins.clone_timeout_seconds must be a positive integer; using {}s",
+                plugin_git::DEFAULT_CLONE_TIMEOUT_SECONDS
+            );
+            plugin_git::DEFAULT_CLONE_TIMEOUT_SECONDS
+        }
+    }
 }
 
 pub(crate) fn check_removed_candidates(
@@ -270,7 +324,14 @@ fn stage_git_candidate(
     let temp_parent = plugins_dir.join(format!(".update-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir_all(&temp_parent).context("create git staging directory")?;
     let clone_root = temp_parent.join("plugin");
-    let actual = match plugin_git::clone_pinned(&clone_root, url, revision, subdir) {
+    let timeout = clone_timeout_seconds(root);
+    let actual = match plugin_git::clone_pinned(
+        &clone_root,
+        url,
+        revision,
+        subdir,
+        std::time::Duration::from_secs(timeout),
+    ) {
         Ok(actual) => actual,
         Err(error) => {
             plugin_store::remove_stage(&temp_parent);
@@ -1002,10 +1063,11 @@ fn publish_update(
         if old_target.exists() {
             let _ = fs::remove_dir_all(&old_target);
         }
-        let mut metadata = read_install_metadata(root).unwrap_or_default();
-        metadata.remove(old_name);
-        metadata.insert(new_name.to_owned(), record_value(record));
-        if let Err(error) = write_install_metadata(root, &metadata) {
+        if let Err(error) = modify_install_metadata(root, |metadata| {
+            metadata.remove(old_name);
+            metadata.insert(new_name.to_owned(), record_value(record));
+            Ok(true)
+        }) {
             eprintln!("warning: could not update plugin install metadata: {error:#}");
         }
         if moved_old_selection && let Err(error) = move_selection(root, old_name, new_name) {
@@ -1880,4 +1942,21 @@ fn update_from_feed(
         let _ = notes;
     }
     bail!("Update feed must select a commit or bundle artifact.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clone_timeout_from_value;
+    use serde_json::json;
+
+    #[test]
+    fn clone_timeout_config_defaults_clamps_and_rejects_invalid_values() {
+        assert_eq!(clone_timeout_from_value(None), 300);
+        assert_eq!(clone_timeout_from_value(Some(&json!(45))), 45);
+        assert_eq!(clone_timeout_from_value(Some(&json!(9999))), 3600);
+        assert_eq!(clone_timeout_from_value(Some(&json!(0))), 300);
+        assert_eq!(clone_timeout_from_value(Some(&json!(-5))), 300);
+        assert_eq!(clone_timeout_from_value(Some(&json!("slow"))), 300);
+        assert_eq!(clone_timeout_from_value(Some(&json!(true))), 300);
+    }
 }

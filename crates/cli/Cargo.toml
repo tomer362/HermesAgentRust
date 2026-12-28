@@ -39,6 +39,7 @@ subtle = "2.6"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
+toml = { version = "0.8.23", default-features = false, features = ["parse"] }
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]

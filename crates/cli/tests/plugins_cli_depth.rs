@@ -254,6 +254,38 @@ fn serve_body(body: String) -> String {
 }
 
 #[allow(dead_code)]
+fn serve_gzip(body: Vec<u8>) -> String {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            sender
+                .send(format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
+            let body = Arc::new(body);
+            let app = axum::Router::new().fallback(move || {
+                let body = body.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::OK,
+                        [
+                            (axum::http::header::CONTENT_TYPE, "application/json"),
+                            (axum::http::header::CONTENT_ENCODING, "gzip"),
+                        ],
+                        (*body).clone(),
+                    )
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    receiver.recv().unwrap()
+}
+
 fn serve_mutable(initial: String) -> (String, Arc<Mutex<String>>) {
     let state = Arc::new(Mutex::new(initial));
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1407,4 +1439,249 @@ fn plugins_update_all_plan_pack_install_and_partial_failure() {
     assert!(!partial_install.status.success());
     let text = stdout(&partial_install);
     assert!(text.contains("1 installed, 1 failed"), "{text}");
+}
+
+#[test]
+fn plugins_catalog_gzip_validation_fields_and_default_tier_gate() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let live = serde_json::json!({
+        "entries": [{
+            "name": "gzip-one",
+            "repo": "https://github.com/example/gzip-one.git",
+            "sha": sha,
+            "description": "Gzip catalog plugin",
+            "maintainer": "Example",
+            "tier": "official",
+            "category": "tools",
+            "version": "1.2.3",
+            "title": "Gzip One",
+            "image": "https://raw.githubusercontent.com/example/gzip-one/main/icon.png",
+            "screenshots": ["https://raw.githubusercontent.com/example/gzip-one/main/shot.png", "https://evil.example/x.png"],
+            "readme": false,
+            "onboarding": true,
+            "default": true,
+            "known_issues": ["requires local daemon"],
+            "capabilities": {"provides_tools": ["gzip_tool"]}
+        }],
+        "removed": []
+    })
+    .to_string();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, live.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let base = serve_gzip(compressed);
+    let catalog_url = format!("{base}/catalog.json");
+    let search = cli_env(
+        &state,
+        &["plugins", "search", "--json"],
+        &[("HERMES_PLUGIN_CATALOG_URL", &catalog_url)],
+    );
+    assert!(search.status.success(), "{}", stderr(&search));
+    let parsed: Value = serde_json::from_str(&stdout(&search)).unwrap();
+    let row = &parsed["results"][0];
+    assert_eq!(row["name"], "gzip-one");
+    assert_eq!(
+        row["image"],
+        "https://raw.githubusercontent.com/example/gzip-one/main/icon.png"
+    );
+    assert_eq!(row["screenshots"].as_array().unwrap().len(), 1);
+    assert_eq!(row["readme"], false);
+    assert_eq!(row["onboarding"], true);
+    assert_eq!(row["default"], true);
+    assert_eq!(row["known_issues"][0], "requires local daemon");
+
+    // Local catalog validation drops non-GitHub images/screenshots and community defaults.
+    write_file(
+        &profile.join("plugin-catalog/community-one.yaml"),
+        &format!(
+            "name: community-one\nrepo: https://github.com/example/community-one.git\nsha: {sha}\ntier: community\ncategory: tools\nversion: \"1.0.0\"\nimage: http://evil.example/icon.png\nscreenshots:\n  - https://raw.githubusercontent.com/example/community-one/main/a.png\n  - https://evil.example/b.png\ndefault: true\n"
+        ),
+    );
+    let local = cli(&state, &["plugins", "search", "community-one", "--json"]);
+    assert!(local.status.success(), "{}", stderr(&local));
+    let parsed: Value = serde_json::from_str(&stdout(&local)).unwrap();
+    let row = &parsed["results"][0];
+    assert_eq!(row["image"], "");
+    assert_eq!(row["screenshots"].as_array().unwrap().len(), 1);
+    assert_eq!(row["default"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn plugins_install_shallow_sparse_clone_and_clone_timeout_config_warning() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    write_file(
+        &profile.join("config.yaml"),
+        "plugins:\n  clone_timeout_seconds: 0\n",
+    );
+    let repo = temp.path().join("sparse-repo");
+    init_repo(&repo);
+    write_plugin(&repo.join("plugins/sub"), "sparse-demo", "1.0.0", "");
+    let _sha = commit_all(&repo, "v1");
+    let (wrapper, log) = fake_git_wrapper(temp.path());
+    let real_git = String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let repo_url = "https://github.com/example/sparse-demo.git";
+    let repo_uri = format!("file://{}", repo.display());
+    let install = cli_env(
+        &state,
+        &[
+            "plugins",
+            "install",
+            "https://github.com/example/sparse-demo.git/plugins/sub",
+            "--no-enable",
+        ],
+        &[
+            ("HERMES_PLUGIN_GIT", wrapper.to_str().unwrap()),
+            ("FAKE_REAL_GIT", &real_git),
+            ("FAKE_GIT_LOG", log.to_str().unwrap()),
+            ("FAKE_GIT_REWRITE_FROM", repo_url),
+            ("FAKE_GIT_REWRITE_TO", &repo_uri),
+        ],
+    );
+    assert!(install.status.success(), "{}", stderr(&install));
+    assert!(
+        stderr(&install).contains("plugins.clone_timeout_seconds must be a positive integer"),
+        "{}",
+        stderr(&install)
+    );
+    assert!(
+        fs::read_to_string(profile.join("plugins/sparse-demo/plugin.yaml"))
+            .unwrap()
+            .contains("name: sparse-demo")
+    );
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains("--depth 1"), "{log_text}");
+    assert!(log_text.contains("--filter=blob:none"), "{log_text}");
+    assert!(log_text.contains("--no-checkout"), "{log_text}");
+    assert!(
+        log_text.contains("config core.sparseCheckout true"),
+        "{log_text}"
+    );
+    assert!(log_text.contains("checkout --quiet HEAD"), "{log_text}");
+    // The installed tree is the subdirectory, not the full repo.
+    assert!(!profile.join("plugins/sparse-demo/plugins").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn plugins_doctor_python_requirements_probe_and_manifest_v2_diagnostics() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let _ = profile;
+    let plugin = temp.path().join("dep-doctor");
+    write_plugin(
+        &plugin,
+        "dep-doctor",
+        "1.0.0",
+        "python_dependencies:\n  - \"demo-missing>=1,<2\"\nrequires_plugins:\n  - id: other-plugin\n    version_range: \">=1\"\n  - version_range: \">=1\"\nconfig_schema:\n  weird:\n    type: bogus\n",
+    );
+    let script = temp.path().join("doctor-python.sh");
+    write_file(
+        &script,
+        r#"#!/bin/sh
+case "$4" in
+  HERMES_VALIDATE_JSON:) printf '%s\n' 'HERMES_VALIDATE_JSON:{"tools":[],"hooks":[]}' ;;
+  *) printf '%s\n' 'HERMES_PLUGIN_DEPS_JSON:{"missing":["demo-missing>=1,<2"]}' ;;
+esac
+"#,
+    );
+    let mut permissions = fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script, permissions).unwrap();
+    let missing = cli_env(
+        &state,
+        &["plugins", "doctor", plugin.to_str().unwrap(), "--ci"],
+        &[("HERMES_PLUGIN_PYTHON", script.to_str().unwrap())],
+    );
+    assert!(!missing.status.success());
+    let text = stdout(&missing);
+    assert!(
+        text.contains("Unsatisfied Python requirements in this runtime: demo-missing>=1,<2"),
+        "{text}"
+    );
+    assert!(text.contains("requires_plugins entry"), "{text}");
+    assert!(text.contains("version ranges are advisory"), "{text}");
+    assert!(text.contains("declares unknown type \"bogus\""), "{text}");
+
+    let satisfied_script = temp.path().join("doctor-python-ok.sh");
+    write_file(
+        &satisfied_script,
+        r#"#!/bin/sh
+case "$4" in
+  HERMES_VALIDATE_JSON:) printf '%s\n' 'HERMES_VALIDATE_JSON:{"tools":[],"hooks":[]}' ;;
+  *) printf '%s\n' 'HERMES_PLUGIN_DEPS_JSON:{"missing":[]}' ;;
+esac
+"#,
+    );
+    let mut permissions = fs::metadata(&satisfied_script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&satisfied_script, permissions).unwrap();
+    let satisfied = cli_env(
+        &state,
+        &["plugins", "doctor", plugin.to_str().unwrap(), "--ci"],
+        &[("HERMES_PLUGIN_PYTHON", satisfied_script.to_str().unwrap())],
+    );
+    assert!(
+        !satisfied.status.success(),
+        "unknown config schema type still fails"
+    );
+    assert!(
+        !stdout(&satisfied).contains("Unsatisfied Python requirements"),
+        "{}",
+        stdout(&satisfied)
+    );
+
+    // pyproject.toml [project].dependencies is the effective declaration when present.
+    let pyproject_plugin = temp.path().join("pyproject-doctor");
+    write_plugin(&pyproject_plugin, "pyproject-doctor", "1.0.0", "");
+    write_file(
+        &pyproject_plugin.join("pyproject.toml"),
+        "[project]\nname = \"pyproject-doctor\"\nversion = \"1.0.0\"\ndependencies = [\"demo-missing>=1,<2\"]\n",
+    );
+    let pyproject_check = cli_env(
+        &state,
+        &[
+            "plugins",
+            "doctor",
+            pyproject_plugin.to_str().unwrap(),
+            "--ci",
+        ],
+        &[("HERMES_PLUGIN_PYTHON", script.to_str().unwrap())],
+    );
+    assert!(!pyproject_check.status.success());
+    assert!(
+        stdout(&pyproject_check)
+            .contains("Unsatisfied Python requirements in this runtime: demo-missing>=1,<2"),
+        "{}",
+        stdout(&pyproject_check)
+    );
+    write_file(
+        &pyproject_plugin.join("pyproject.toml"),
+        "[project\nname = \"broken\"\n",
+    );
+    let broken_pyproject = cli(
+        &state,
+        &[
+            "plugins",
+            "doctor",
+            pyproject_plugin.to_str().unwrap(),
+            "--ci",
+        ],
+    );
+    assert!(!broken_pyproject.status.success());
+    assert!(
+        stdout(&broken_pyproject).contains("Invalid pyproject.toml"),
+        "{}",
+        stdout(&broken_pyproject)
+    );
 }

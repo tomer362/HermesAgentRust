@@ -315,6 +315,65 @@ except Exception as exc:
 emit(recorded)
 "##;
 
+const DEPS_SENTINEL: &str = "HERMES_PLUGIN_DEPS_JSON:";
+const DEPS_SCRIPT: &str = r##"
+import importlib.metadata
+import json
+import re
+import sys
+
+requirements = json.loads(sys.argv[1])
+
+try:
+    from packaging.requirements import Requirement
+except Exception:
+    Requirement = None
+
+
+def normalize(name):
+    return re.sub(r"[-_.]+", "-", str(name or "")).lower()
+
+
+def fallback_name(raw):
+    head = str(raw).split(";", 1)[0].strip()
+    match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", head)
+    return match.group(1) if match else ""
+
+
+missing = []
+for raw in requirements:
+    if Requirement is not None:
+        try:
+            req = Requirement(raw)
+            if req.marker is not None and not req.marker.evaluate():
+                continue
+            try:
+                version = importlib.metadata.version(req.name)
+            except importlib.metadata.PackageNotFoundError:
+                missing.append(raw)
+                continue
+            if req.specifier and not req.specifier.contains(version, prereleases=True):
+                missing.append(raw)
+            continue
+        except Exception:
+            pass
+    name = fallback_name(raw)
+    found = False
+    if name:
+        for dist in importlib.metadata.distributions():
+            try:
+                dist_name = dist.metadata.get("Name")
+            except Exception:
+                dist_name = None
+            if dist_name and normalize(dist_name) == normalize(name):
+                found = True
+                break
+    if not found:
+        missing.append(raw)
+
+print("HERMES_PLUGIN_DEPS_JSON:" + json.dumps({"missing": missing}), flush=True)
+"##;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HookCallbackInfo {
     pub hook: String,
@@ -426,6 +485,93 @@ fn read_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHan
         }
         out
     })
+}
+
+fn run_python_bounded(script: &str, args: &[String], label: &str) -> Result<String, String> {
+    let mut command = Command::new(python_executable());
+    command
+        .arg("-I")
+        .arg("-c")
+        .arg(script)
+        .args(args)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{label} could not start Python: {error}"))?;
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(read_bounded)
+        .ok_or_else(|| format!("{label} stdout unavailable"))?;
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(read_bounded)
+        .ok_or_else(|| format!("{label} stderr unavailable"))?;
+    let timeout = probe_timeout();
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{label} wait failed: {error}"));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if status.is_none() {
+        return Err(format!(
+            "{label} timed out after {}s",
+            timeout.as_secs_f64()
+        ));
+    }
+    let _ = stderr;
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+/// Check declared Python requirements against the runtime interpreter's installed distribution
+/// metadata (mirrors upstream `unsatisfied_python_requirements` without importing plugin code).
+/// Returns the requirements that are missing or whose version does not satisfy the specifier.
+pub(crate) fn unsatisfied_python_requirements(
+    requirements: &[String],
+) -> Result<Vec<String>, String> {
+    if requirements.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encoded = serde_json::to_string(requirements).map_err(|error| error.to_string())?;
+    let stdout = run_python_bounded(DEPS_SCRIPT, &[encoded], "Python dependency check")
+        .map_err(|error| error.to_string())?;
+    let line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(DEPS_SENTINEL))
+        .ok_or_else(|| "Python dependency check produced no result".to_owned())?;
+    let payload: Value = serde_json::from_str(line)
+        .map_err(|error| format!("Python dependency check returned invalid JSON: {error}"))?;
+    Ok(payload
+        .get("missing")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or(requirements.to_vec()))
 }
 
 /// Run the recording capability probe against `plugin_dir` in a scratch subprocess.
