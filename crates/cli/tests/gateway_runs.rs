@@ -1298,27 +1298,34 @@ async fn durable_run_events_replay_after_a_restart() {
         ._state
         .path()
         .join("profiles/coder/sessions.sqlite3");
-    for _ in 0..100 {
-        let connection = rusqlite::Connection::open(&database).unwrap();
-        let count: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM run_events WHERE run_id = ?1",
-                [&run_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        let stored: String = connection
-            .query_row(
-                "SELECT status_json FROM run_idempotency WHERE run_id = ?1",
-                [&run_id],
-                |row| row.get(0),
-            )
-            .unwrap_or_default();
-        if count >= 3 && stored.contains("\"completed\"") {
-            break;
+    let mut persisted = false;
+    for _ in 0..600 {
+        if let Ok(connection) = rusqlite::Connection::open(&database) {
+            let count: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM run_events WHERE run_id = ?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            let stored: String = connection
+                .query_row(
+                    "SELECT status_json FROM run_idempotency WHERE run_id = ?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or_default();
+            if count >= 3 && stored.contains("\"completed\"") {
+                persisted = true;
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(
+        persisted,
+        "run events/status did not persist before restart"
+    );
     let Gateway {
         workspace,
         _state,
