@@ -32,6 +32,7 @@ struct Window {
     used_percent: Option<f64>,
     reset_at: Option<DateTime<FixedOffset>>,
     detail: Option<String>,
+    scope: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +45,7 @@ struct Snapshot {
     windows: Vec<Window>,
     details: Vec<String>,
     unavailable_reason: Option<String>,
+    identity: Option<String>,
 }
 
 /// Why a fetch produced no snapshot (`on_error` in upstream).
@@ -70,7 +72,46 @@ fn snapshot(
         windows,
         details,
         unavailable_reason: None,
+        identity: None,
     }
+}
+
+/// Persist a successful `/usage` fetch into the profile cache (`remember_account_usage`), so a
+/// later model-picker open can show the gauge without waiting on (or repeating) the usage API.
+fn remember_snapshot(root: &Path, snapshot: &Snapshot) {
+    if snapshot.windows.is_empty() {
+        return;
+    }
+    let cached = hermes_providers::usage_windows::UsageSnapshot {
+        provider: snapshot.provider.clone(),
+        source: snapshot.source.to_owned(),
+        title: snapshot.title.clone(),
+        plan: snapshot.plan.clone(),
+        fetched_at: Some(snapshot.fetched_at.timestamp_millis() as f64 / 1000.0),
+        windows: snapshot
+            .windows
+            .iter()
+            .map(|window| hermes_providers::usage_windows::UsageWindow {
+                label: window.label.clone(),
+                used_percent: window.used_percent,
+                resets_at: window.reset_at.as_ref().map(isoformat),
+                scope: window.scope.to_owned(),
+                detail: window.detail.clone(),
+            })
+            .collect(),
+        details: snapshot.details.clone(),
+        unavailable_reason: snapshot.unavailable_reason.clone(),
+        identity: snapshot.identity.clone(),
+        plan_usage: None,
+    };
+    let provider = snapshot.provider.clone();
+    let identity = snapshot.identity.clone();
+    hermes_providers::usage_windows::update_usage_cache(root, |cache| {
+        cache.insert_provider(&provider, cached.clone());
+        if let Some(identity) = identity {
+            cache.insert_account(&provider, &identity, cached);
+        }
+    });
 }
 
 /// `resolve_requested_provider`: explicit, then `model.provider`, then `HERMES_INFERENCE_PROVIDER`.
@@ -129,6 +170,7 @@ pub async fn run(root: &Path, requested: Option<&str>, json_output: bool) -> Res
     } else {
         println!("{}", render_lines(&snapshot).join("\n"));
     }
+    remember_snapshot(root, &snapshot);
     Ok(0)
 }
 
@@ -316,6 +358,7 @@ fn usage_windows(
                 used_percent: Some(used),
                 reset_at: window.get(reset_key).and_then(parse_dt),
                 detail: None,
+                scope: "account",
             })
         })
         .collect()
@@ -556,6 +599,7 @@ async fn fetch_codex(root: &Path) -> Result<Option<Snapshot>, Failure> {
     }
     let mut result = snapshot("openai-codex", "usage_api", windows, details);
     result.plan = title_case_slug(payload.get("plan_type").and_then(Value::as_str));
+    result.identity = hermes_providers::usage_windows::fetch::codex_snapshot_identity(&token);
     Ok(Some(result))
 }
 
@@ -615,7 +659,7 @@ async fn fetch_anthropic(root: &Path) -> Result<Option<Snapshot>, Failure> {
     .map(|(name, value)| (name.to_owned(), value))
     .to_vec();
     let payload = get_json(&client(15)?, ANTHROPIC_USAGE_URL, &headers).await?;
-    let windows = usage_windows(
+    let mut windows = usage_windows(
         &payload,
         &[
             ("five_hour", "Current session"),
@@ -627,6 +671,11 @@ async fn fetch_anthropic(root: &Path) -> Result<Option<Snapshot>, Failure> {
         "resets_at",
         true,
     );
+    for window in &mut windows {
+        if matches!(window.label.as_str(), "Opus week" | "Sonnet week") {
+            window.scope = "model";
+        }
+    }
     let mut details = Vec::new();
     if let Some(extra) = payload.get("extra_usage")
         && extra.get("is_enabled").and_then(Value::as_bool) == Some(true)
@@ -710,6 +759,7 @@ async fn fetch_openrouter(root: &Path, config: &ModelConfig) -> Result<Option<Sn
             used_percent: Some((limit - remaining) / limit * 100.0),
             reset_at: None,
             detail: Some(parts.join(" \u{2022} ")),
+            scope: "account",
         });
     }
     if let Some(usage) = number(&key, "usage") {

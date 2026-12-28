@@ -31,14 +31,7 @@ fn fail(message: &str) -> ! {
 }
 
 fn bundled_dir() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("HERMES_BUNDLED_SKILLS") {
-        let path = PathBuf::from(path);
-        if path.is_dir() {
-            return Some(path);
-        }
-    }
-    let fallback = PathBuf::from("skills");
-    fallback.is_dir().then_some(fallback)
+    hermes_config::skills::bundled_skills_dir()
 }
 
 /// Search locally known skills: installed catalog (local/create/external) plus hub lock rows.
@@ -703,6 +696,9 @@ pub fn update(profile: &Path, name: Option<&str>, force: bool) -> Result<()> {
             Ok(outcome) => {
                 println!("{}", outcome.report.lines().last().unwrap_or("Installed"));
                 println!("Updated: {}", outcome.install_path);
+                if !outcome.source_url.is_empty() {
+                    println!("Source: {}", outcome.source_url);
+                }
             }
             Err(error) => {
                 println!("Not updated: {skill_name} — {error}");

@@ -13,10 +13,13 @@ pub mod app;
 pub mod catalog;
 pub mod client;
 pub mod clipboard;
+pub mod dock;
+pub mod editor;
 pub mod markdown;
 pub mod marker;
 pub mod math;
 pub mod mcp_interactive;
+pub mod paste;
 pub mod protocol;
 pub mod sidecar;
 pub mod state;
@@ -27,8 +30,8 @@ pub mod ui;
 pub use app::{
     App, AppOptions, ApprovalDecision, ConnectionState, Effect, LocalAction, ModelOptionRow,
     ModelPickerState, PaletteRow, PanelState, PendingPrompt, PickerEditor, PromptKind,
-    RecoveryPlan, RequestTag, Role, SessionPickerState, SlashCommandDef, StreamingTurn,
-    TranscriptEntry, TranscriptSearchState, plan_gateway_recovery,
+    RecoveryPlan, RequestTag, Role, SessionPickerState, SlashCommandDef, StatusBarMode,
+    StreamingTurn, TranscriptEntry, TranscriptSearchState, plan_gateway_recovery,
 };
 pub use catalog::{CompletionItem, PaletteAliases, PaletteEntry, PaletteSource, SlashCatalog};
 pub use client::{ClientIncoming, RpcClient, RpcConnection, spawn_client};

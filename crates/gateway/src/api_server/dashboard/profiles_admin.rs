@@ -36,6 +36,7 @@ use hermes_config::document;
 use hermes_config::profile_config::{SOUL_FILE, read_identity_text, write_identity_text};
 use hermes_config::profile_create::CreateOptions;
 use hermes_config::profile_meta::read_meta;
+use hermes_config::profile_provision::{self, ProvisionOptions};
 use hermes_config::profile_remove::{gateway_running, stop_gateway};
 use hermes_config::profile_transfer;
 use hermes_config::profiles::{Profiles, normalize_name};
@@ -207,6 +208,14 @@ pub(super) async fn create_profile(
         .get("clone_from_default")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let clone_channels = object
+        .get("clone_channels")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sync_imports = object
+        .get("sync_imports")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let no_skills = object
         .get("no_skills")
         .and_then(Value::as_bool)
@@ -215,6 +224,63 @@ pub(super) async fn create_profile(
         .get("description")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let soul = object
+        .get("soul")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let soul_set = soul.is_some();
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let provider = object
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let mcp_servers = match object.get("mcp_servers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) if items.iter().all(Value::is_object) => items.clone(),
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "mcp_servers must be a list of MCPServerCreate objects",
+            );
+        }
+    };
+    let keep_skills = match object.get("keep_skills") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "keep_skills must be a list of strings",
+            );
+        }
+    };
+    let hub_skills: Vec<String> = match object.get("hub_skills") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "hub_skills must be a list of strings",
+            );
+        }
+    };
     let dry_run = object
         .get("dry_run")
         .and_then(Value::as_bool)
@@ -234,6 +300,18 @@ pub(super) async fn create_profile(
         return json_error(
             StatusCode::BAD_REQUEST,
             "--no-skills is mutually exclusive with --clone / --clone-from / --clone-all (cloning explicitly copies skills from the source profile).",
+        );
+    }
+    if clone_channels && source_name.is_none() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "--clone-channels only applies to a clone (--clone, --clone-from or --clone-all).",
+        );
+    }
+    if sync_imports && source_name.is_none() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "--sync-imports requires --clone or --clone-from (there is no import manifest to carry over without a source profile).",
         );
     }
     let root = state.profile_root.clone();
@@ -284,26 +362,87 @@ pub(super) async fn create_profile(
                 "path": target.display().to_string(),
                 "clone_from": source_name,
                 "clone_all": source.is_some() && clone_all,
+                "clone_channels": clone_channels,
+                "sync_imports": sync_imports,
                 "no_skills": no_skills,
+                "model": model,
+                "provider": provider,
+                "soul_set": soul_set,
+                "mcp_server_count": mcp_servers.len(),
+                "keep_skills": keep_skills,
             }));
         }
+        let fresh = source.is_none();
         let _guard = state_write_lock();
         let options = CreateOptions {
             clone_from: source,
             clone_all,
+            clone_channels,
+            sync_imports,
+            soul,
             no_skills,
             description: description_for_write,
         };
         let path = profiles
             .create_with(&name_for_write, &options)
             .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+        let mut warnings: Vec<String> = Vec::new();
+        if fresh
+            && !no_skills
+            && let Some(bundled) = hermes_config::skills::bundled_skills_dir()
+        {
+            match hermes_tools::skills_sync::sync_skills(&path, &bundled, true) {
+                Ok(_) => {}
+                Err(error) => warnings.push(format!(
+                    "Skills could not be seeded. Run `{name_for_write} update` to retry. ({error})"
+                )),
+            }
+        }
+        let provision_options = ProvisionOptions {
+            model,
+            provider,
+            mcp_servers,
+            keep_skills,
+        };
+        let validate_mcp = |server: &str, entry: &Value| {
+            hermes_tools::mcp::security::validate_mcp_server_entry(server, entry)
+        };
+        let validate_model = |provider: &str, _model: &str| -> Result<(), String> {
+            if provider_known_for_create(&profiles, &path, provider) {
+                Ok(())
+            } else {
+                Err(format!("Unknown provider '{provider}'."))
+            }
+        };
+        let report = profile_provision::apply_provisioning(
+            &path,
+            &provision_options,
+            Some(&validate_mcp),
+            Some(&validate_model),
+        );
+        warnings.extend(report.warnings);
+        if !hub_skills.is_empty() {
+            warnings.push(format!(
+                "hub skill installs are not ported in this build; skipped {} identifier(s)",
+                hub_skills.len()
+            ));
+        }
         Ok(json!({
             "ok": true,
             "name": name_for_write,
             "path": path.display().to_string(),
             "clone_from": source_name,
             "clone_all": clone_all,
+            "clone_channels": clone_channels,
+            "sync_imports": sync_imports,
+            "soul_set": soul_set,
             "no_skills": no_skills,
+            "model_set": report.model_set,
+            "model_error": report.model_error.unwrap_or_default(),
+            "mcp_written": report.mcp_written,
+            "skills_disabled": report.skills_disabled,
+            "hub_installs": [],
+            "warnings": warnings,
         }))
     })
     .await;
@@ -315,6 +454,42 @@ pub(super) async fn create_profile(
             "Failed to create profile",
         ),
     }
+}
+
+fn provider_known_for_create(profiles: &Profiles, target: &Path, provider: &str) -> bool {
+    let trimmed = provider.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "auto" | "custom" | "local" | "moa"
+    ) {
+        return true;
+    }
+    let normalized = hermes_providers::catalog::normalize_provider(trimmed);
+    if hermes_providers::registry::profile(trimmed).is_some()
+        || hermes_providers::registry::route_profile(trimmed).is_some()
+        || hermes_providers::registry::profile(&normalized).is_some()
+        || hermes_providers::registry::route_profile(&normalized).is_some()
+    {
+        return true;
+    }
+    let builtin = hermes_providers::registry::is_builtin_name(
+        &hermes_config::providers::normalize_name(trimmed),
+    );
+    for root in [profiles.state_root().to_path_buf(), target.to_path_buf()] {
+        let Ok(raw) = hermes_config::profile_config::read_config(&root) else {
+            continue;
+        };
+        let Ok(config) = hermes_config::model::ModelConfig::parse(&raw) else {
+            continue;
+        };
+        if config.custom_providers.find(trimmed, builtin).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 fn profiles_for_state_root(profile_root: &Path) -> Result<Profiles, (StatusCode, String)> {
@@ -446,12 +621,15 @@ pub(super) async fn rename_profile(
         let new_dir = profiles
             .rename(&old_canon, &new_for_write)
             .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
-        let retargeted = profiles.retarget_active(&old_canon, &new_for_write);
         let new_canon = new_dir
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::to_owned)
             .unwrap_or_else(|| new_for_write.clone());
+        let _ =
+            hermes_sqlite::rekey_profile_identity(profiles.state_root(), &old_canon, &new_canon);
+        let _ = hermes_sqlite::rekey_profile_identity(&new_dir, &old_canon, &new_canon);
+        let retargeted = profiles.retarget_active(&old_canon, &new_for_write);
         Ok(json!({
             "ok": true,
             "name": new_canon,
@@ -843,6 +1021,7 @@ pub(super) async fn delete_profile(
         profiles
             .remove_dir(&dir)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+        let _ = hermes_sqlite::purge_profile_identity(profiles.state_root(), &canon);
         Ok(json!({
             "ok": true,
             "name": canon,

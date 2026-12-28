@@ -68,6 +68,15 @@ durable per-call accounting behavior are preserved.
   models.dev cache; dashboard `GET /api/model/options?refresh=1` fetches configured
   providers and non-refresh reads peek the process cache. Unconfigured non-loopback
   providers are never dialed.
+- Background prewarm/daily schedule (`PricingPrewarmer`,
+  `crates/providers/src/live_pricing.rs`): injectable `PricingCache`/`PricingJsonSource`/
+  `Clock`/`BackgroundWorker` seams; one live worker per profile + endpoint-scope set
+  (`hermes-picker-pricing-prewarm`), duplicate in-flight calls reuse it, endpoint rotation or
+  credential change starts a new scope, and warm cache hits do not re-fetch. Failed fetches
+  keep the 120 s failed-catalog TTL. `maybe_daily_prewarm` forces a refresh at most once per
+  24 h per profile (`DAILY_PRICING_REFRESH_SECONDS`), with the gateway catalog watcher running
+  it on its TTL cadence and dashboard non-refresh model-options reads starting the non-forced
+  prewarm through `DashboardState` (tests inject `ManualWorker`/fake source).
 
 ### Auxiliary usage and durable/gateway reporting
 
@@ -108,6 +117,9 @@ durable per-call accounting behavior are preserved.
 - `crates/providers/tests/model_pricing_depth.rs`: loopback OpenRouter/ Nous/ Kilo catalog
   fetches, cache hit, credential rotation, failed-fetch TTL and recovery, Nous TTL, sale
   chrome, Gateway/Novita/DeepInfra parsers.
+- `crates/providers/tests/provider_refresh_depth.rs`: pricing prewarm single-flight dedupe,
+  endpoint rotation scope, daily forced schedule, cache-hit no-refetch and failed-catalog TTL
+  with fake clock/source/worker; plus models.dev/manifest SWR and account-usage warmer tests.
 - `crates/providers/src/live_pricing.rs`: upstream endpoint URL shapes, parser sentinels,
   HTTPS/loopback-only validation.
 - `crates/providers/src/auxiliary_client.rs`: loopback goal-judge call records a
@@ -119,7 +131,10 @@ durable per-call accounting behavior are preserved.
 - `crates/cli/tests/model_cli.rs`: `hermes model --json --refresh` loopback live pricing
   overrides stale models.dev rows.
 - `crates/gateway/src/api_server/dashboard/models_admin_tests.rs`: dashboard refresh fetch
-  and cached-only peek with the loopback server stopped.
+  and cached-only peek with the loopback server stopped; non-refresh model options trigger
+  injected pricing/usage warmers off the request path and serve warmed usage windows.
+- `crates/cli/tests/usage_account.rs`: successful `hermes usage` fetches persist a non-secret
+  snapshot into the profile usage cache.
 - `crates/sqlite/tests/usage_migration.rs`: one-time seed preservation/zero-skip, marker
   one-time behavior, actual-cost delta/absolute accumulation.
 - `crates/sqlite/tests/usage_analytics.rs`: daily series, route attribution, auxiliary
@@ -137,9 +152,10 @@ durable per-call accounting behavior are preserved.
   arbitrary endpoint `/models` metadata pricing and models.dev fallback for direct
   first-party models absent from the snapshot remain `unknown` in session accounting (the
   picker/dashboard live catalog surfaces do show them).
-- Live pricing catalogs are process-cached and fetched on explicit refresh/loopback; the
-  upstream background prewarm single-flight, router disk mirror/warmer and org-policy
-  gating for Nous Portal are not ported.
+- Live pricing catalogs are process-cached with background prewarm and a once-per-day forced
+  refresh schedule; the router disk mirror and org-policy gating for Nous Portal (and a
+  cross-process pricing cache mirror) are not ported. Unconfigured non-loopback providers are
+  still never dialed.
 - Provider actual cost capture is limited to response usage fields (`usage.cost` /
   `usage.total_cost`); OpenRouter generation reconciliation, provider cost APIs and
   plugin/profile `get_usage_cost` hooks are not ported.

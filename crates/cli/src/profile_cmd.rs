@@ -12,6 +12,7 @@ use hermes_config::profile_config::{
 };
 use hermes_config::profile_create::CreateOptions;
 use hermes_config::profile_meta::{format_label, read_meta};
+use hermes_config::profile_provision;
 use hermes_config::profile_remove::{GatewayStop, gateway_running, stop_gateway};
 use hermes_config::profile_transfer;
 use serde_json::Value;
@@ -153,9 +154,85 @@ pub struct CreateArgs {
     pub clone: bool,
     pub clone_all: bool,
     pub clone_from: Option<String>,
+    pub clone_channels: bool,
+    pub sync_imports: bool,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub mcp_servers: Vec<String>,
+    pub keep_skills: Vec<String>,
     pub no_alias: bool,
     pub no_skills: bool,
     pub description: Option<String>,
+}
+
+fn parse_mcp_server_args(raw: &[String]) -> Result<Vec<Value>, String> {
+    let mut servers = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        let text = if let Some(path) = trimmed.strip_prefix('@') {
+            std::fs::read_to_string(path)
+                .map_err(|error| format!("read MCP server file {path}: {error}"))?
+        } else if trimmed.starts_with('{')
+            || trimmed.starts_with('[')
+            || !std::path::Path::new(trimmed).is_file()
+        {
+            trimmed.to_owned()
+        } else {
+            std::fs::read_to_string(trimmed)
+                .map_err(|error| format!("read MCP server file {trimmed}: {error}"))?
+        };
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("invalid --mcp-server JSON: {error}"))?;
+        match value {
+            Value::Object(_) => servers.push(value),
+            Value::Array(items) => {
+                for item in items {
+                    if !item.is_object() {
+                        return Err("--mcp-server JSON array entries must be objects".to_owned());
+                    }
+                    servers.push(item);
+                }
+            }
+            _ => return Err("--mcp-server requires a JSON object or array of objects".to_owned()),
+        }
+    }
+    Ok(servers)
+}
+
+fn provider_known(profiles: &Profiles, target: &Path, provider: &str) -> bool {
+    let trimmed = provider.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "auto" | "custom" | "local" | "moa"
+    ) {
+        return true;
+    }
+    let normalized = hermes_providers::catalog::normalize_provider(trimmed);
+    if hermes_providers::registry::profile(trimmed).is_some()
+        || hermes_providers::registry::route_profile(trimmed).is_some()
+        || hermes_providers::registry::profile(&normalized).is_some()
+        || hermes_providers::registry::route_profile(&normalized).is_some()
+    {
+        return true;
+    }
+    let builtin = hermes_providers::registry::is_builtin_name(
+        &hermes_config::providers::normalize_name(trimmed),
+    );
+    for root in [profiles.state_root().to_path_buf(), target.to_path_buf()] {
+        let Ok(raw) = hermes_config::profile_config::read_config(&root) else {
+            continue;
+        };
+        let Ok(config) = hermes_config::model::ModelConfig::parse(&raw) else {
+            continue;
+        };
+        if config.custom_providers.find(trimmed, builtin).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
@@ -168,6 +245,17 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
     }
     let clone_config = args.clone || args.clone_from.is_some();
     let cloned = clone_config || args.clone_all;
+    if args.clone_channels && !cloned {
+        die(
+            "Error: --clone-channels only applies to a clone (--clone, --clone-from or --clone-all).",
+            1,
+            false,
+        );
+    }
+    let mcp_servers = match parse_mcp_server_args(&args.mcp_servers) {
+        Ok(servers) => servers,
+        Err(message) => die(&format!("Error: {message}"), 1, false),
+    };
     let source: Option<(PathBuf, String)> = if cloned {
         let source_name = args.clone_from.clone();
         let dir = guard(profiles.select(source_name.as_deref().or(selected)));
@@ -181,13 +269,16 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
     let options = CreateOptions {
         clone_from: source.as_ref().map(|(dir, _)| dir.clone()),
         clone_all: args.clone_all,
+        clone_channels: args.clone_channels,
+        sync_imports: args.sync_imports,
+        soul: None,
         no_skills: args.no_skills,
         description: args.description.clone(),
     };
     let name = args.name.as_str();
     let path = guard(profiles.create_with(name, &options));
     println!("\nProfile '{name}' created at {}", path.display());
-    if let Some((_, label)) = &source {
+    if let Some((source_dir, label)) = &source {
         if args.clone_all {
             println!(
                 "Full copy from {label} (excluding session history, cron jobs, backups, and snapshots)."
@@ -195,10 +286,82 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
         } else {
             println!("Cloned config, .env, SOUL.md, and skills from {label}.");
         }
+        if args.clone_channels {
+            let shared =
+                hermes_config::profile_channels::shared_channel_credentials(&path, source_dir);
+            if !shared.is_empty() {
+                println!(
+                    "{}",
+                    hermes_config::profile_channels::shared_credential_warning(
+                        name, &shared, label
+                    )
+                );
+            }
+        } else {
+            let platforms =
+                hermes_config::profile_channels::channel_platforms_configured(source_dir);
+            let flag = if args.clone_all {
+                "--clone-all"
+            } else {
+                "--clone"
+            };
+            for line in
+                hermes_config::profile_channels::format_stripped_notice(name, &platforms, flag)
+            {
+                println!("{line}");
+            }
+        }
+        if args.sync_imports {
+            println!(
+                "Import sources carried over \u{2014} `hermes -p {name} import-agent --sync` keeps pulling the same Claude Code / Codex trees."
+            );
+        }
     } else if args.no_skills {
         println!(
             "No bundled skills seeded (--no-skills). Delete .no-bundled-skills in the profile to opt back in."
         );
+    } else if let Some(bundled) = hermes_config::skills::bundled_skills_dir() {
+        match hermes_tools::skills_sync::sync_skills(&path, &bundled, true) {
+            Ok(summary) if !summary.copied.is_empty() => {
+                println!("{} bundled skills synced.", summary.copied.len());
+            }
+            Ok(_) => {}
+            Err(error) => {
+                println!(
+                    "\u{26a0} Skills could not be seeded. Run `{name} update` to retry. ({error})"
+                );
+            }
+        }
+    }
+    let provision_options = profile_provision::ProvisionOptions {
+        model: args.model.clone(),
+        provider: args.provider.clone(),
+        mcp_servers,
+        keep_skills: args.keep_skills.clone(),
+    };
+    if provision_options != profile_provision::ProvisionOptions::default() {
+        let validate_mcp = |server_name: &str, entry: &Value| {
+            hermes_tools::mcp::security::validate_mcp_server_entry(server_name, entry)
+        };
+        let validate_model = |provider: &str, _model: &str| -> Result<(), String> {
+            if provider_known(profiles, &path, provider) {
+                Ok(())
+            } else {
+                Err(format!("Unknown provider '{provider}'."))
+            }
+        };
+        let report = profile_provision::apply_provisioning(
+            &path,
+            &provision_options,
+            Some(&validate_mcp),
+            Some(&validate_model),
+        );
+        if let Some(error) = &report.model_error {
+            println!("\u{26a0} Could not set model: {error}");
+        }
+        for warning in &report.warnings {
+            println!("\u{26a0} {warning}");
+        }
     }
     if cloned
         && !args.clone_all
@@ -402,6 +565,11 @@ pub fn rename(profiles: &Profiles, old_name: &str, new_name: &str) {
         .and_then(|name| name.to_str())
         .unwrap_or(new_name)
         .to_owned();
+    if let Err(error) = migrate_profile_identity(profiles, &old_canon, &new_canon) {
+        eprintln!(
+            "\u{26a0} Profile was renamed, but session/routing/kanban identity migration failed: {error}. Retry with `hermes profile migrate-identity {old_canon} {new_canon}`."
+        );
+    }
     println!("\u{2713} Renamed {old_canon} \u{2192} {new_canon}");
     // Wrapper: drop the old name's, create the new name's unless it collides.
     profile_alias::remove_wrapper_script(&old_canon);
@@ -420,6 +588,53 @@ pub fn rename(profiles: &Profiles, old_name: &str, new_name: &str) {
     }
     println!("\nProfile renamed: {old_name} \u{2192} {new_name}");
     println!("Path: {}\n", new_dir.display());
+}
+
+fn migrate_profile_identity(profiles: &Profiles, old: &str, new: &str) -> Result<()> {
+    hermes_sqlite::rekey_profile_identity(profiles.state_root(), old, new)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let new_dir = profiles.meta_dir(new)?;
+    let _ = hermes_sqlite::rekey_profile_identity(&new_dir, old, new);
+    Ok(())
+}
+
+pub fn migrate_identity(profiles: &Profiles, old_name: &str, new_name: &str) {
+    let old_canon = match hermes_config::profiles::normalize_name(old_name) {
+        Ok(name) => name,
+        Err(error) => die(&format!("Error: {error}"), 1, false),
+    };
+    let new_canon = match hermes_config::profiles::normalize_name(new_name) {
+        Ok(name) => name,
+        Err(error) => die(&format!("Error: {error}"), 1, false),
+    };
+    if old_canon == "default" || new_canon == "default" {
+        die(
+            "Error: Identity migration applies to named profiles only.",
+            1,
+            false,
+        );
+    }
+    let new_dir = match profiles.meta_dir(&new_canon) {
+        Ok(dir) if dir.is_dir() => dir,
+        _ => die(
+            &format!(
+                "Error: No profile named '{new_canon}'. See your profiles with: hermes profile list"
+            ),
+            1,
+            false,
+        ),
+    };
+    let counts =
+        match hermes_sqlite::rekey_profile_identity(profiles.state_root(), &old_canon, &new_canon)
+            .and_then(|root_counts| {
+                hermes_sqlite::rekey_profile_identity(&new_dir, &old_canon, &new_canon)
+                    .map(|profile_counts| (root_counts, profile_counts))
+            }) {
+            Ok(counts) => counts,
+            Err(error) => die(&format!("Error: {error}"), 1, false),
+        };
+    let _ = counts;
+    println!("\u{2713} Session/routing identity migrated");
 }
 
 fn report_stop(stop: GatewayStop) {
@@ -507,6 +722,7 @@ pub fn delete(profiles: &Profiles, name: &str, yes: bool) {
             die(&format!("Error: {error}"), 1, false);
         }
     }
+    let _ = hermes_sqlite::purge_profile_identity(profiles.state_root(), &canon);
     println!("\nProfile '{canon}' deleted.");
 }
 

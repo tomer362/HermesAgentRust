@@ -1448,13 +1448,13 @@ impl DockerBackend {
         workdir: &str,
         command: &str,
         env_names: &[String],
+        interactive: bool,
     ) -> Vec<String> {
-        let mut args = vec![
-            docker.to_string_lossy().into_owned(),
-            "exec".to_owned(),
-            "-w".to_owned(),
-            "/".to_owned(),
-        ];
+        let mut args = vec![docker.to_string_lossy().into_owned(), "exec".to_owned()];
+        if interactive {
+            args.push("-i".to_owned());
+        }
+        args.extend(["-w".to_owned(), "/".to_owned()]);
         for key in env_names {
             args.extend(["-e".to_owned(), key.clone()]);
         }
@@ -1480,10 +1480,18 @@ impl DockerBackend {
         env_values: &BTreeMap<String, String>,
         timeout: u64,
         spill_path: Option<PathBuf>,
+        stdin_data: Option<String>,
     ) -> io::Result<RawOutcome> {
         let env_names: Vec<String> = env_values.keys().cloned().collect();
-        let argv = self.exec_argv(docker, cid, workdir, command, &env_names);
-        run_exec_process(&argv, env_values, timeout, spill_path).await
+        let argv = self.exec_argv(
+            docker,
+            cid,
+            workdir,
+            command,
+            &env_names,
+            stdin_data.is_some(),
+        );
+        run_exec_process(&argv, env_values, timeout, spill_path, stdin_data).await
     }
 
     fn is_container_gone(output: &str) -> bool {
@@ -1581,11 +1589,19 @@ impl Drop for GroupKill {
     }
 }
 
-fn command_for(argv: &[String], env: &BTreeMap<String, String>) -> tokio::process::Command {
+fn command_for(
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    stdin_piped: bool,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(&argv[0]);
     command
         .args(&argv[1..])
-        .stdin(Stdio::null())
+        .stdin(if stdin_piped {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -1602,8 +1618,17 @@ async fn run_exec_process(
     env: &BTreeMap<String, String>,
     timeout: u64,
     spill_path: Option<PathBuf>,
+    stdin_data: Option<String>,
 ) -> io::Result<RawOutcome> {
-    let mut child = command_for(argv, env).spawn()?;
+    let mut child = command_for(argv, env, stdin_data.is_some()).spawn()?;
+    let writer = match (stdin_data, child.stdin.take()) {
+        (Some(data), Some(mut stdin)) => Some(tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(data.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        })),
+        _ => None,
+    };
     let group = GroupKill(child.id());
     let collector = Arc::new(Mutex::new(Collector::with_spill(spill_path)));
     let mut readers = Vec::new();
@@ -1634,6 +1659,9 @@ async fn run_exec_process(
         for reader in &readers {
             reader.abort();
         }
+    }
+    if let Some(writer) = writer {
+        let _ = writer.await;
     }
     let mut collector = collector
         .lock()
@@ -1701,6 +1729,7 @@ impl ExecBackend for DockerBackend {
                 &env_values,
                 spec.timeout,
                 spec.spill_path.clone(),
+                spec.stdin_data.clone(),
             )
             .await?;
         if outcome.exit_code != 0
@@ -1718,6 +1747,7 @@ impl ExecBackend for DockerBackend {
                     &env_values,
                     spec.timeout,
                     spec.spill_path.clone(),
+                    spec.stdin_data.clone(),
                 )
                 .await;
         }
@@ -1729,8 +1759,8 @@ impl ExecBackend for DockerBackend {
         let workdir = self.container_workdir(&spec.cwd);
         let env_values = self.resolved_env(&spec.env);
         let env_names: Vec<String> = env_values.keys().cloned().collect();
-        let argv = self.exec_argv(&docker, &cid, &workdir, &spec.command, &env_names);
-        let mut child = command_for(&argv, &env_values).spawn()?;
+        let argv = self.exec_argv(&docker, &cid, &workdir, &spec.command, &env_names, false);
+        let mut child = command_for(&argv, &env_values, false).spawn()?;
         let pid = child.id().unwrap_or(0);
         if pid != 0 {
             lock(&self.background_pids).insert(pid);
@@ -2286,6 +2316,8 @@ esac
             timeout: 5,
             login: false,
             spill_path: None,
+            stdin_data: None,
+            output_log: None,
         };
         let outcome = backend.run(&spec).await.unwrap();
         assert_eq!(outcome.exit_code, 0);
@@ -2396,6 +2428,8 @@ esac
             timeout: 5,
             login: false,
             spill_path: None,
+            stdin_data: None,
+            output_log: None,
         };
         backend.run(&spec).await.unwrap();
         let all = calls(&fake);
@@ -2447,6 +2481,8 @@ esac
                 timeout: 1,
                 login: false,
                 spill_path: None,
+                stdin_data: None,
+                output_log: None,
             })
             .await
             .unwrap();
@@ -2472,6 +2508,8 @@ esac
                 timeout: 0,
                 login: false,
                 spill_path: None,
+                stdin_data: None,
+                output_log: None,
             })
             .unwrap();
         assert_ne!(spawned.pid, 0);
@@ -2504,6 +2542,8 @@ esac
             timeout: 5,
             login: false,
             spill_path: None,
+            stdin_data: None,
+            output_log: None,
         };
         backend.run(&spec).await.unwrap();
         assert_eq!(backend.container_id().as_deref(), Some("container-123"));
@@ -2564,6 +2604,8 @@ esac
                 timeout: 5,
                 login: false,
                 spill_path: None,
+                stdin_data: None,
+                output_log: None,
             })
             .await
             .unwrap();
@@ -2597,6 +2639,8 @@ esac
             timeout: 5,
             login: false,
             spill_path: None,
+            stdin_data: None,
+            output_log: None,
         };
         backend.run(&spec).await.unwrap();
         let all = calls(&fake);
@@ -2687,6 +2731,8 @@ esac
                 timeout: 5,
                 login: false,
                 spill_path: None,
+                stdin_data: None,
+                output_log: None,
             })
             .await
             .unwrap();

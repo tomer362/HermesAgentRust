@@ -43,6 +43,14 @@ pub struct TerminalConfig {
     pub local_persistent: bool,
     pub degraded_mode: String,
     pub temp_dir: String,
+    /// CSS font family for the desktop app's terminal pane (upstream `terminal.font_family`).
+    pub font_family: String,
+    /// Seconds between SIGTERM and escalated SIGKILL for host process trees.
+    pub daemon_term_grace_seconds: f64,
+    /// Max seconds a one-shot CLI run lingers for notify-on-complete background jobs.
+    pub oneshot_completion_wait_seconds: f64,
+    /// Refuse to extract a remote sync-back archive larger than this (bytes).
+    pub sync_back_max_bytes: u64,
     pub env_passthrough: Vec<String>,
     pub shell_init_files: Vec<String>,
     pub auto_source_bashrc: bool,
@@ -90,6 +98,10 @@ impl Default for TerminalConfig {
             local_persistent: true,
             degraded_mode: "warn".into(),
             temp_dir: String::new(),
+            font_family: String::new(),
+            daemon_term_grace_seconds: 2.0,
+            oneshot_completion_wait_seconds: 600.0,
+            sync_back_max_bytes: 2 * 1024 * 1024 * 1024,
             env_passthrough: Vec::new(),
             shell_init_files: Vec::new(),
             auto_source_bashrc: true,
@@ -279,6 +291,33 @@ impl TerminalConfig {
                 .and_then(scalar_string)
             {
                 config.temp_dir = text.trim().to_owned();
+            }
+            if let Some(text) = field(section, "font_family")
+                .and_then(scalar)
+                .and_then(scalar_string)
+            {
+                config.font_family = text.trim().to_owned();
+            }
+            if let Some(number) = field(section, "daemon_term_grace_seconds")
+                .and_then(scalar)
+                .and_then(number_f64)
+                && number >= 0.0
+            {
+                config.daemon_term_grace_seconds = number;
+            }
+            if let Some(number) = field(section, "oneshot_completion_wait_seconds")
+                .and_then(scalar)
+                .and_then(number_f64)
+                && number >= 0.0
+            {
+                config.oneshot_completion_wait_seconds = number;
+            }
+            if let Some(number) = field(section, "sync_back_max_bytes")
+                .and_then(scalar)
+                .and_then(number_u64)
+                && number > 0
+            {
+                config.sync_back_max_bytes = number;
             }
             if let Some(node) = field(section, "env_passthrough")
                 && let Some(sequence) = node.as_sequence()
@@ -515,6 +554,13 @@ impl TerminalConfig {
             {
                 config.temp_dir = value.trim().to_owned();
             }
+            if !declared("sync_back_max_bytes")
+                && let Some(value) = get("TERMINAL_SYNC_BACK_MAX_BYTES")
+                && let Ok(number) = value.trim().parse::<u64>()
+                && number > 0
+            {
+                config.sync_back_max_bytes = number;
+            }
             if !declared("env_passthrough")
                 && let Some(value) = get("TERMINAL_ENV_PASSTHROUGH")
                 && let Ok(items) = serde_json::from_str::<Vec<String>>(&value)
@@ -700,12 +746,13 @@ fn truthy(node: &saphyr::Yaml<'_>) -> Option<bool> {
 }
 
 /// `terminal.<key>` -> env var read by terminal tools (upstream `TERMINAL_CONFIG_ENV_MAP`).
-const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 40] = [
+const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 41] = [
     ("backend", "TERMINAL_ENV"),
     ("modal_mode", "TERMINAL_MODAL_MODE"),
     ("degraded_mode", "TERMINAL_DEGRADED_MODE"),
     ("cwd", "TERMINAL_CWD"),
     ("temp_dir", "TERMINAL_TEMP_DIR"),
+    ("sync_back_max_bytes", "TERMINAL_SYNC_BACK_MAX_BYTES"),
     ("timeout", "TERMINAL_TIMEOUT"),
     ("lifetime_seconds", "TERMINAL_LIFETIME_SECONDS"),
     ("docker_image", "TERMINAL_DOCKER_IMAGE"),
@@ -1081,6 +1128,19 @@ mod tests {
         assert_eq!(config.container_memory as i64, schema.container_memory);
         assert_eq!(config.container_disk as i64, schema.container_disk);
         assert_eq!(config.container_persistent, schema.container_persistent);
+        assert_eq!(config.font_family, schema.font_family);
+        assert_eq!(
+            config.daemon_term_grace_seconds,
+            schema.daemon_term_grace_seconds
+        );
+        assert_eq!(
+            config.oneshot_completion_wait_seconds,
+            schema.oneshot_completion_wait_seconds
+        );
+        assert_eq!(
+            config.sync_back_max_bytes as i64,
+            schema.sync_back_max_bytes
+        );
     }
     #[test]
     fn bridges_config_values_and_reports_docker_image_pin_provenance() {
@@ -1143,7 +1203,7 @@ mod tests {
     #[test]
     fn reads_remote_backend_and_scope_settings() {
         let config = TerminalConfig::parse(
-            "terminal:\n  backend: ssh\n  ssh_host: box.example\n  ssh_user: dev\n  ssh_port: 2222\n  ssh_key: /keys/id\n  ssh_persistent: false\n  persistent_shell: false\n  degraded_mode: FAIL\n  temp_dir: /var/tmp/h\n  env_passthrough: [TOKEN, EMPTY]\n  shell_init_files: [/etc/profile.d/x.sh]\n  auto_source_bashrc: no\n  modal_mode: direct\n  modal_image: modal/img:1\n  daytona_image: day/img:2\n  vercel_runtime: node22\n  vercel_image: vercel/img:3\n",
+            "terminal:\n  backend: ssh\n  ssh_host: box.example\n  ssh_user: dev\n  ssh_port: 2222\n  ssh_key: /keys/id\n  ssh_persistent: false\n  persistent_shell: false\n  degraded_mode: FAIL\n  temp_dir: /var/tmp/h\n  env_passthrough: [TOKEN, EMPTY]\n  shell_init_files: [/etc/profile.d/x.sh]\n  auto_source_bashrc: no\n  font_family: 'JetBrains Mono'\n  daemon_term_grace_seconds: 4.5\n  oneshot_completion_wait_seconds: 30\n  sync_back_max_bytes: 12345\n  modal_mode: direct\n  modal_image: modal/img:1\n  daytona_image: day/img:2\n  vercel_runtime: node22\n  vercel_image: vercel/img:3\n",
         )
         .unwrap();
         assert_eq!(config.ssh_host, "box.example");
@@ -1157,6 +1217,10 @@ mod tests {
         assert_eq!(config.env_passthrough, vec!["TOKEN", "EMPTY"]);
         assert_eq!(config.shell_init_files, vec!["/etc/profile.d/x.sh"]);
         assert!(!config.auto_source_bashrc);
+        assert_eq!(config.font_family, "JetBrains Mono");
+        assert_eq!(config.daemon_term_grace_seconds, 4.5);
+        assert_eq!(config.oneshot_completion_wait_seconds, 30.0);
+        assert_eq!(config.sync_back_max_bytes, 12345);
         assert_eq!(config.modal_mode, "direct");
         assert_eq!(config.modal_image, "modal/img:1");
         assert_eq!(config.daytona_image, "day/img:2");

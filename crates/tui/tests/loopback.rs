@@ -1,14 +1,19 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hermes_contracts::{TokenUsage, TurnEvent};
+use hermes_contracts::{Message, TokenUsage, ToolCall, TurnEvent};
 use hermes_rpc::backend::{RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner};
 use hermes_rpc::transport::serve_websocket;
 use hermes_rpc::{RpcError, RpcServer, serve_stdio};
+use hermes_runtime::clock::FakeClock;
+use hermes_runtime::subagent::{
+    BackgroundDispatchOptions, BackgroundRunRequest, BackgroundSubagentRegistry,
+    BackgroundSubagentRunner, SubagentTask,
+};
 use hermes_tui::app::{App, Effect, LocalAction, RequestTag};
 use hermes_tui::client::ClientIncoming;
 use hermes_tui::protocol::{GatewayEvent, parse_event_params};
@@ -22,6 +27,7 @@ use tokio::io::{
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 fn write_fixture(dir: &tempfile::TempDir, steps: &str) -> PathBuf {
@@ -1733,5 +1739,360 @@ async fn app_driver_progressive_clarify_and_tell_then_deny_approval() {
         harness.app.transcript
     );
     assert!(!harness.app.approval_history.is_empty());
+    harness.client.close();
+}
+
+struct IdleRunner;
+
+#[async_trait]
+impl TurnRunner for IdleRunner {
+    async fn run(
+        &self,
+        _request: TurnRunRequest,
+        _events: mpsc::Sender<TurnEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<TurnOutcome, TurnFailure> {
+        Ok(TurnOutcome {
+            response: "ok".to_owned(),
+            usage: TokenUsage::default(),
+            model: "fake-model".to_owned(),
+            provider: "fake".to_owned(),
+            transcript: None,
+        })
+    }
+}
+
+fn subagent_task(goal: &str) -> SubagentTask {
+    SubagentTask {
+        goal: goal.to_owned(),
+        context: None,
+        output_schema: None,
+        images: Vec::new(),
+        group: None,
+    }
+}
+
+struct SteerOrCancelRunner {
+    started: watch::Sender<usize>,
+    observed: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl BackgroundSubagentRunner for SteerOrCancelRunner {
+    async fn run_child(&self, request: BackgroundRunRequest) -> Result<Value, String> {
+        request
+            .activity
+            .set_child_session_id(&format!("child-{}", request.subagent_id));
+        if request.resume.is_some() {
+            return Ok(json!({
+                "task_index": request.task_index,
+                "status": "completed",
+                "summary": format!("continued: {}", request.goal),
+                "exit_reason": "completed",
+                "model": "fake-model",
+            }));
+        }
+        self.started.send_modify(|count| *count += 1);
+        tokio::select! {
+            text = request.steer.wait_drained() => {
+                self.observed.lock().unwrap().push(text.clone());
+                Ok(json!({
+                    "task_index": request.task_index,
+                    "status": "completed",
+                    "summary": format!("steered: {text}"),
+                    "exit_reason": "completed",
+                    "model": "fake-model",
+                }))
+            }
+            _ = request.cancel.cancelled() => Ok(json!({
+                "task_index": request.task_index,
+                "status": "interrupted",
+                "summary": "Operation interrupted.",
+                "error": "Operation interrupted.",
+                "exit_reason": "interrupted",
+                "model": "fake-model",
+            })),
+        }
+    }
+}
+
+#[tokio::test]
+async fn app_driver_subagent_roster_tail_steer_and_interrupt_against_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = Arc::new(SteerOrCancelRunner {
+        started: watch::channel(0usize).0,
+        observed: Mutex::new(Vec::new()),
+    });
+    let registry = Arc::new(BackgroundSubagentRegistry::new(
+        Arc::clone(&runner) as Arc<dyn BackgroundSubagentRunner>,
+        Arc::new(FakeClock::new(100.0)),
+        dir.path().to_path_buf(),
+    ));
+    let server = RpcServer::new(dir.path().to_path_buf(), Arc::new(IdleRunner))
+        .with_subagent_registry(Arc::clone(&registry));
+    let (client, incoming) = stdio_client(server);
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+    let sid = harness.app.session_id.clone().unwrap();
+    let mut started = runner.started.subscribe();
+    let handle = registry
+        .dispatch(
+            Some(sid.clone()),
+            vec![subagent_task("inspect roster")],
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap();
+    let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        started.wait_for(|count| *count >= 1),
+    )
+    .await
+    .expect("subagent start timed out")
+    .expect("started watch");
+
+    type_text(&mut harness.app, "/agents");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            matches!(app.panel, Some(hermes_tui::PanelState::Agents(_)))
+                && app.subagents.iter().any(|agent| agent.id == id)
+        })
+        .await;
+    let panel = render_app_to_string(&harness.app, 120, 32);
+    assert!(panel.contains("Agents"), "{panel}");
+    assert!(panel.contains("inspect roster"), "{panel}");
+    assert!(panel.contains("steerable"), "{panel}");
+
+    // Enter loads the bounded transcript tail for the selected child.
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            matches!(
+                app.panel.as_ref(),
+                Some(hermes_tui::PanelState::Agents(panel))
+                    if panel
+                        .tail
+                        .as_ref()
+                        .is_some_and(|tail| tail.available && tail.text.contains("inspect roster"))
+            )
+        })
+        .await;
+    let tail = render_app_to_string(&harness.app, 120, 32);
+    assert!(tail.contains("Transcript"), "{tail}");
+    assert!(tail.contains("inspect roster"), "{tail}");
+    harness
+        .app
+        .handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // s + Enter steers the live child through subagent.steer.
+    harness
+        .app
+        .handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    type_text(&mut harness.app, "focus tests");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text.contains("Steer queued for agent"))
+                && matches!(
+                    app.panel.as_ref(),
+                    Some(hermes_tui::PanelState::Agents(panel)) if panel.steer.is_none()
+                )
+        })
+        .await;
+    let terminal = tokio::time::timeout(Duration::from_secs(5), registry.wait_for_terminal(&id))
+        .await
+        .expect("steered child completion timed out");
+    assert_eq!(terminal["summary"], json!("steered: focus tests"));
+
+    // Dispatch a second child and interrupt it from the panel with x.
+    let handle_two = registry
+        .dispatch(
+            Some(sid.clone()),
+            vec![subagent_task("cancel me")],
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap();
+    let id_two = handle_two["subagent_ids"][0].as_str().unwrap().to_owned();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        started.wait_for(|count| *count >= 2),
+    )
+    .await
+    .expect("second subagent start timed out")
+    .expect("started watch");
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.subagents.iter().any(|agent| agent.id == id_two)
+        })
+        .await;
+    for _ in 0..6 {
+        if harness
+            .app
+            .selected_subagent()
+            .is_some_and(|agent| agent.id == id_two)
+        {
+            break;
+        }
+        harness
+            .app
+            .handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        harness
+            .app
+            .selected_subagent()
+            .map(|agent| agent.id.as_str()),
+        Some(id_two.as_str())
+    );
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            matches!(
+                app.panel.as_ref(),
+                Some(hermes_tui::PanelState::Agents(panel))
+                    if panel
+                        .status
+                        .as_deref()
+                        .is_some_and(|status| status.contains("Interrupted agent"))
+            )
+        })
+        .await;
+    let terminal =
+        tokio::time::timeout(Duration::from_secs(5), registry.wait_for_terminal(&id_two))
+            .await
+            .expect("interrupted child completion timed out");
+    assert_eq!(terminal["status"], json!("interrupted"));
+    harness.client.close();
+}
+
+struct TodoRunner;
+
+#[async_trait]
+impl TurnRunner for TodoRunner {
+    fn route_info(&self) -> RouteInfo {
+        RouteInfo {
+            model: "fake-model".to_owned(),
+            provider: "fake".to_owned(),
+        }
+    }
+
+    async fn run(
+        &self,
+        request: TurnRunRequest,
+        _events: mpsc::Sender<TurnEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<TurnOutcome, TurnFailure> {
+        let result = json!({
+            "todos": [
+                {"id": "a", "content": "Finished task", "status": "completed"},
+                {"id": "b", "content": "Pending task", "status": "in_progress"}
+            ],
+            "revision": 1
+        })
+        .to_string();
+        Ok(TurnOutcome {
+            response: "Tasks ready".to_owned(),
+            usage: TokenUsage::default(),
+            model: "fake-model".to_owned(),
+            provider: "fake".to_owned(),
+            transcript: Some(vec![
+                Message::User {
+                    content: request.text,
+                },
+                Message::AssistantToolCalls {
+                    calls: vec![ToolCall {
+                        id: "call-todos".to_owned(),
+                        name: "todo_list".to_owned(),
+                        arguments: json!({"todos": [{"id": "a", "content": "Finished task", "status": "completed"}]}),
+                    }],
+                    content: None,
+                    reasoning: Vec::new(),
+                },
+                Message::Tool {
+                    tool_call_id: "call-todos".to_owned(),
+                    content: result,
+                    effect_disposition: None,
+                },
+                Message::Assistant {
+                    content: "Tasks ready".to_owned(),
+                    reasoning: Vec::new(),
+                },
+            ]),
+        })
+    }
+}
+
+#[tokio::test]
+async fn app_driver_todo_panel_and_context_fields_against_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = RpcServer::new(dir.path().to_path_buf(), Arc::new(TodoRunner));
+    let (client, incoming) = stdio_client(server);
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+
+    type_text(&mut harness.app, "plan tasks");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app.todos.is_some()
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text == "Tasks ready")
+        })
+        .await;
+    let rendered = render_app_to_string(&harness.app, 140, 32);
+    assert!(rendered.contains("Tasks (1/2)"), "{rendered}");
+    assert!(rendered.contains("[x] Finished task"), "{rendered}");
+    assert!(rendered.contains("[>] Pending task"), "{rendered}");
+    assert!(
+        harness
+            .app
+            .context
+            .as_ref()
+            .is_some_and(|context| context.max > 0),
+        "context fields should arrive with message.complete: {:?}",
+        harness.app.context
+    );
+    assert!(rendered.contains("256k"), "{rendered}");
+
+    type_text(&mut harness.app, "/todo status");
+    harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        harness.app.transcript.iter().any(|entry| entry
+            .text
+            .contains("Tasks (open): 1/2 completed · 1 pending")),
+        "{:?}",
+        harness.app.transcript
+    );
     harness.client.close();
 }

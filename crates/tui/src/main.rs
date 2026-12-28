@@ -9,6 +9,7 @@
 //!   server in-process over an stdio duplex (useful without a separate daemon).
 
 use std::future::Future;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use crossterm::cursor::Show;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -32,6 +33,7 @@ use hermes_tui::{
     ClientIncoming, ConnectionState, RpcClient, RpcConnection, SidecarPublisher, spawn_client,
     write_active_session_file,
 };
+use hermes_tui::{clipboard, editor};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use serde_json::{Value, json};
@@ -64,6 +66,12 @@ enum LoopMsg {
     },
     Terminal(Event),
     LocalNotice(String),
+    RunEditor {
+        initial: String,
+    },
+    ClipboardResult {
+        result: Result<String, String>,
+    },
     Quit,
 }
 
@@ -73,6 +81,99 @@ struct EffectCtx {
     tx: mpsc::UnboundedSender<LoopMsg>,
     connector: Connector,
     next_conn_id: Arc<AtomicU64>,
+    input_paused: Arc<AtomicBool>,
+}
+
+struct PausedGuard(Arc<AtomicBool>);
+
+impl PausedGuard {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for PausedGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn with_terminal_suspended<T>(run: impl FnOnce() -> T) -> T {
+    let _ = disable_raw_mode();
+    let mut stdout = std::io::stdout();
+    let _ = execute!(stdout, LeaveAlternateScreen, Show);
+    let result = run();
+    let _ = execute!(stdout, EnterAlternateScreen);
+    let _ = enable_raw_mode();
+    result
+}
+
+fn write_osc52_to_terminal(text: &str) -> Result<(), String> {
+    let (tmux, screen) = clipboard::multiplexer_env(|key| std::env::var(key).ok());
+    let sequence = clipboard::osc52_sequence_wrapped(text, tmux, screen);
+    let mut stdout = std::io::stdout();
+    stdout
+        .write_all(sequence.as_bytes())
+        .and_then(|_| stdout.flush())
+        .map_err(|error| error.to_string())
+}
+
+fn copy_to_clipboard(text: &str) -> Result<clipboard::ClipboardWriteOutcome, String> {
+    let force = clipboard::force_osc52_env(|key| std::env::var(key).ok());
+    clipboard::write_text_with_fallback(text, force, clipboard::write_text, write_osc52_to_terminal)
+}
+
+fn query_osc52_clipboard(timeout: Duration) -> Option<String> {
+    let (tmux, screen) = clipboard::multiplexer_env(|key| std::env::var(key).ok());
+    let query = clipboard::osc52_query_wrapped(tmux, screen);
+    let mut stdout = std::io::stdout();
+    stdout.write_all(query.as_bytes()).ok()?;
+    stdout.flush().ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    let mut stdin = std::io::stdin();
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match event::poll(remaining.min(Duration::from_millis(100))) {
+            Ok(true) => {
+                let mut byte = [0u8; 1];
+                match stdin.read(&mut byte) {
+                    Ok(1) => {
+                        bytes.push(byte[0]);
+                        if let Some(text) = clipboard::parse_osc52_response_bytes(&bytes) {
+                            return Some(text);
+                        }
+                        if bytes.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    }
+    clipboard::parse_osc52_response_bytes(&bytes)
+}
+
+fn read_clipboard_text() -> Result<String, String> {
+    let env = |key: &str| std::env::var(key).ok();
+    let remote = clipboard::remote_shell_env(env);
+    let native = clipboard::read_text();
+    if !remote
+        && let Some(text) = native.as_ref()
+        && clipboard::is_usable_clipboard_text(text)
+    {
+        return Ok(text.clone());
+    }
+    if let Some(text) = query_osc52_clipboard(Duration::from_millis(500))
+        && clipboard::is_usable_clipboard_text(&text)
+    {
+        return Ok(text);
+    }
+    native.ok_or_else(|| "no usable text on clipboard".to_owned())
 }
 
 fn dispatch_effects(effects: Vec<Effect>, ctx: &EffectCtx) {
@@ -133,24 +234,47 @@ fn dispatch_effects(effects: Vec<Effect>, ctx: &EffectCtx) {
                     continue;
                 }
                 let tx = ctx.tx.clone();
+                let input_paused = Arc::clone(&ctx.input_paused);
                 tokio::spawn(async move {
-                    let message = match action {
+                    match action {
                         LocalAction::CopyText { text } => {
-                            match tokio::task::spawn_blocking(move || {
-                                hermes_tui::clipboard::write_text(&text)
+                            let message =
+                                match tokio::task::spawn_blocking(move || copy_to_clipboard(&text))
+                                    .await
+                                {
+                                    Ok(Ok(clipboard::ClipboardWriteOutcome::Native)) => {
+                                        Some("Copied to clipboard.".to_owned())
+                                    }
+                                    Ok(Ok(clipboard::ClipboardWriteOutcome::Osc52)) => Some(
+                                        "Sent OSC52 copy sequence (terminal support required)."
+                                            .to_owned(),
+                                    ),
+                                    Ok(Err(error)) => Some(format!(
+                                        "Clipboard copy failed: {error} (use /export instead)"
+                                    )),
+                                    Err(error) => Some(format!("Clipboard copy failed: {error}")),
+                                };
+                            if let Some(message) = message {
+                                let _ = tx.send(LoopMsg::LocalNotice(message));
+                            }
+                        }
+                        LocalAction::ReadClipboard => {
+                            let result = tokio::task::spawn_blocking(move || {
+                                let _paused = PausedGuard::new(input_paused);
+                                read_clipboard_text()
                             })
                             .await
-                            {
-                                Ok(Ok(())) => Some("Copied to clipboard.".to_owned()),
-                                Ok(Err(error)) => Some(format!(
-                                    "Clipboard copy failed: {error} (use /export instead)"
-                                )),
-                                Err(error) => Some(format!("Clipboard copy failed: {error}")),
-                            }
+                            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")));
+                            let _ = tx.send(LoopMsg::ClipboardResult { result });
+                        }
+                        LocalAction::EditText { initial } => {
+                            // Run the editor synchronously in the main loop so
+                            // the ticker cannot repaint over the child process.
+                            let _ = tx.send(LoopMsg::RunEditor { initial });
                         }
                         LocalAction::WriteFile { path, content } => {
                             let target = path.clone();
-                            match tokio::task::spawn_blocking(move || {
+                            let message = match tokio::task::spawn_blocking(move || {
                                 state::write_text_file(std::path::Path::new(&path), &content)
                             })
                             .await
@@ -158,12 +282,12 @@ fn dispatch_effects(effects: Vec<Effect>, ctx: &EffectCtx) {
                                 Ok(Ok(())) => Some(format!("Exported transcript to {target}.")),
                                 Ok(Err(error)) => Some(format!("Export failed: {error}")),
                                 Err(error) => Some(format!("Export failed: {error}")),
+                            };
+                            if let Some(message) = message {
+                                let _ = tx.send(LoopMsg::LocalNotice(message));
                             }
                         }
-                        LocalAction::SaveState { .. } => None,
-                    };
-                    if let Some(message) = message {
-                        let _ = tx.send(LoopMsg::LocalNotice(message));
+                        LocalAction::SaveState { .. } => {}
                     }
                 });
             }
@@ -229,7 +353,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut stdout = std::io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen, Show);
+        let _ = execute!(stdout, LeaveAlternateScreen, DisableBracketedPaste, Show);
     }
 }
 
@@ -409,17 +533,24 @@ async fn main() -> anyhow::Result<()> {
     enable_raw_mode().context("enable terminal raw mode")?;
     let _guard = TerminalGuard;
     let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen).context("enter alternate screen")?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
+        .context("enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).context("create terminal")?;
     terminal.clear().context("clear terminal")?;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<LoopMsg>();
     let stop_input = Arc::new(AtomicBool::new(false));
+    let input_paused = Arc::new(AtomicBool::new(false));
     let input_tx = tx.clone();
     let input_stop = Arc::clone(&stop_input);
+    let input_pause = Arc::clone(&input_paused);
     let input_thread = std::thread::spawn(move || {
         while !input_stop.load(Ordering::Relaxed) {
+            if input_pause.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
             match event::poll(Duration::from_millis(50)) {
                 Ok(true) => match event::read() {
                     Ok(event) => {
@@ -499,6 +630,7 @@ async fn main() -> anyhow::Result<()> {
                 tx: tx.clone(),
                 connector: Arc::clone(&connector),
                 next_conn_id: Arc::clone(&next_conn_id),
+                input_paused: Arc::clone(&input_paused),
             };
             dispatch_effects(app.on_connected(now_ms()), &ctx);
         }
@@ -509,6 +641,7 @@ async fn main() -> anyhow::Result<()> {
                 tx: tx.clone(),
                 connector: Arc::clone(&connector),
                 next_conn_id: Arc::clone(&next_conn_id),
+                input_paused: Arc::clone(&input_paused),
             };
             dispatch_effects(app.on_connect_failed(&reason, now_ms()), &ctx);
         }
@@ -530,16 +663,50 @@ async fn main() -> anyhow::Result<()> {
                         app.set_notice(message);
                     }
                     LoopMsg::Terminal(event) => {
-                        if let Event::Key(key) = event {
-                            let ctx = EffectCtx {
-                                client: client.clone(),
-                                conn_id: current_conn,
-                                tx: tx.clone(),
-                                connector: Arc::clone(&connector),
-                                next_conn_id: Arc::clone(&next_conn_id),
-                            };
-                            dispatch_effects(app.handle_key(key), &ctx);
+                        let ctx = EffectCtx {
+                            client: client.clone(),
+                            conn_id: current_conn,
+                            tx: tx.clone(),
+                            connector: Arc::clone(&connector),
+                            next_conn_id: Arc::clone(&next_conn_id),
+                            input_paused: Arc::clone(&input_paused),
+                        };
+                        match event {
+                            Event::Key(key) => {
+                                dispatch_effects(app.handle_key(key), &ctx);
+                            }
+                            Event::Paste(text) => {
+                                dispatch_effects(app.handle_paste_text(&text), &ctx);
+                            }
+                            _ => {}
                         }
+                    }
+                    LoopMsg::RunEditor { initial } => {
+                        let result = {
+                            let _paused = PausedGuard::new(Arc::clone(&input_paused));
+                            with_terminal_suspended(|| editor::edit_text(&initial))
+                        };
+                        let ctx = EffectCtx {
+                            client: client.clone(),
+                            conn_id: current_conn,
+                            tx: tx.clone(),
+                            connector: Arc::clone(&connector),
+                            next_conn_id: Arc::clone(&next_conn_id),
+                            input_paused: Arc::clone(&input_paused),
+                        };
+                        let _ = terminal.clear();
+                        dispatch_effects(app.on_editor_result(&initial, result), &ctx);
+                    }
+                    LoopMsg::ClipboardResult { result } => {
+                        let ctx = EffectCtx {
+                            client: client.clone(),
+                            conn_id: current_conn,
+                            tx: tx.clone(),
+                            connector: Arc::clone(&connector),
+                            next_conn_id: Arc::clone(&next_conn_id),
+                            input_paused: Arc::clone(&input_paused),
+                        };
+                        dispatch_effects(app.on_clipboard_result(result), &ctx);
                     }
                     LoopMsg::Client { conn_id, incoming } => {
                         if conn_id != current_conn {
@@ -565,6 +732,7 @@ async fn main() -> anyhow::Result<()> {
                             tx: tx.clone(),
                             connector: Arc::clone(&connector),
                             next_conn_id: Arc::clone(&next_conn_id),
+                                input_paused: Arc::clone(&input_paused),
                         };
                         dispatch_effects(effects, &ctx);
                     }
@@ -578,6 +746,7 @@ async fn main() -> anyhow::Result<()> {
                             tx: tx.clone(),
                             connector: Arc::clone(&connector),
                             next_conn_id: Arc::clone(&next_conn_id),
+                                input_paused: Arc::clone(&input_paused),
                         };
                         dispatch_effects(app.on_response(tag, result), &ctx);
                     }
@@ -595,6 +764,7 @@ async fn main() -> anyhow::Result<()> {
                             tx: tx.clone(),
                             connector: Arc::clone(&connector),
                             next_conn_id: Arc::clone(&next_conn_id),
+                                input_paused: Arc::clone(&input_paused),
                         };
                         dispatch_effects(app.on_connected(now_ms()), &ctx);
                     }
@@ -608,12 +778,14 @@ async fn main() -> anyhow::Result<()> {
                             tx: tx.clone(),
                             connector: Arc::clone(&connector),
                             next_conn_id: Arc::clone(&next_conn_id),
+                                input_paused: Arc::clone(&input_paused),
                         };
                         dispatch_effects(app.on_reconnect_failed(&reason, now_ms()), &ctx);
                     }
                 }
             }
             _ = ticker.tick() => {
+                let now = now_ms();
                 if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                     last_heartbeat = Instant::now();
                     if matches!(app.connection, ConnectionState::Connected)
@@ -624,19 +796,21 @@ async fn main() -> anyhow::Result<()> {
                         });
                     }
                 }
+                let mut effects = app.on_tick(now);
                 if last_mcp_poll.elapsed() >= Duration::from_millis(750) {
                     last_mcp_poll = Instant::now();
-                    let effects = app.poll_mcp_interactive();
-                    if !effects.is_empty() {
-                        let ctx = EffectCtx {
-                            client: client.clone(),
-                            conn_id: current_conn,
-                            tx: tx.clone(),
-                            connector: Arc::clone(&connector),
-                            next_conn_id: Arc::clone(&next_conn_id),
-                        };
-                        dispatch_effects(effects, &ctx);
-                    }
+                    effects.extend(app.poll_mcp_interactive());
+                }
+                if !effects.is_empty() {
+                    let ctx = EffectCtx {
+                        client: client.clone(),
+                        conn_id: current_conn,
+                        tx: tx.clone(),
+                        connector: Arc::clone(&connector),
+                        next_conn_id: Arc::clone(&next_conn_id),
+                        input_paused: Arc::clone(&input_paused),
+                    };
+                    dispatch_effects(effects, &ctx);
                 }
             }
         }

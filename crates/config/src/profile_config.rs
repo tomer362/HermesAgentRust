@@ -3,8 +3,27 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail, ensure};
+
+/// Optional profile-config migration hook installed by the CLI (`config migrate`). A cloned or
+/// imported profile whose `config.yaml` predates the schema is migrated non-interactively before
+/// publication, mirroring upstream `profiles_config._migrate_profile_config_if_outdated`.
+type ConfigMigrator = fn(&Path);
+
+static PROFILE_CONFIG_MIGRATOR: OnceLock<ConfigMigrator> = OnceLock::new();
+
+pub fn install_profile_config_migrator(migrator: ConfigMigrator) {
+    let _ = PROFILE_CONFIG_MIGRATOR.set(migrator);
+}
+
+/// Run the installed migrator (if any) on *root*; callers suppress migration failures.
+pub fn migrate_profile_config_if_outdated(root: &Path) {
+    if let Some(migrate) = PROFILE_CONFIG_MIGRATOR.get() {
+        migrate(root);
+    }
+}
 
 pub const CONFIG_MARKER: &str = "config.yaml";
 pub const SOUL_FILE: &str = "SOUL.md";
@@ -292,6 +311,39 @@ pub fn read_config(root: &Path) -> Result<String> {
         Err(error) => return Err(error).context("inspect profile config"),
     }
     fs::read_to_string(&path).context("read profile config")
+}
+
+/// Persist `config.yaml` atomically while preserving the existing file's mode. Shared by profile
+/// provisioning helpers that edit the text through `document::set_text`.
+pub fn write_config_text(root: &Path, content: &str) -> Result<()> {
+    let path = root.join(CONFIG_MARKER);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        ensure!(
+            metadata.file_type().is_file(),
+            "profile config must be a regular file"
+        );
+    }
+    #[cfg(unix)]
+    let existing_mode = fs::metadata(&path).ok().map(|metadata| {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
+    });
+    let mut staged = tempfile::NamedTempFile::new_in(root).context("stage profile config")?;
+    staged
+        .write_all(content.as_bytes())
+        .context("write profile config")?;
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    staged
+        .persist(&path)
+        .map_err(|error| error.error)
+        .context("replace profile config")?;
+    Ok(())
 }
 
 /// Persist `approvals.mode` in the profile's `config.yaml` (`set_config_value`).

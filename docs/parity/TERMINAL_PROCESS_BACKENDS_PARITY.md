@@ -204,6 +204,62 @@ vendor SDK is bundled, no `unsafe` is used, and no `PORT_SPEC` was edited.
   when already inside the sandbox root. Explicit transient `workdir` still neither moves nor
   echoes the session cwd; local tests and Docker/SSH/PTY semantics are unchanged.
 
+### Extension: SSH sync, shell secrets, durable snapshots, output logs and verification ledger
+
+- **SSH remote home, scp and tar sync** (`crates/exec/src/remote/ssh.rs`, `crates/exec/src/remote/ssh_sync.rs`):
+  `SshBackend` detects/caches the remote home over SSH (`echo $HOME`, `/root` or `/home/<user>`
+  fallback), creates the remote `~/.hermes` tree, uploads files with `scp` (batched parent
+  `mkdir -p`), bulk-uploads through a tar archive piped to `tar xf - --no-overwrite-dir`, bulk-
+  downloads `~/.hermes` with `*.sock` exclusions while tolerating only `: socket ignored`
+  stderr lines on rc=2, and deletes with quoted `rm -f`. `FileSyncManager` is the bounded
+  host->remote change tracker (content-confirmed mtime/size keys, transactional rollback on
+  upload/delete failure) plus sync-back (download cap `terminal.sync_back_max_bytes` via default
+  2 GiB, safe tar extraction rejecting traversal/absolute/link entries, mapped/inferred host
+  paths, upload-only credential skip, retry with injected transport backoff and no retry on cap)
+  and stale `hermes-sync-back-*` temp cleanup with owner-PID/age rules. `SshBackend` exposes
+  these operations and `SyncTransport`; a manager can be attached for pre-command sync and
+  teardown sync-back.
+- **Shell secret in-memory handoff and durable snapshots** (`crates/exec/src/shell_secrets.rs`,
+  `crates/exec/src/shell_state.rs`, `crates/exec/src/{local,docker,remote/ssh}.rs`,
+  `crates/exec/Cargo.toml`): `CommandSpec.stdin_data` carries restore declarations to the shell
+  over stdin (local/SSH/Docker/sandbox), never argv/env/disk. The snapshot dump filters profile
+  `.env` names, names the session ever held, credential-shaped globs and URL-shaped values to a
+  bounded NUL-delimited stdout marker parsed into the per-snapshot generation store; the
+  snapshot's first line is `__hermes_sgen=<generation>`. Ordinary exports/functions/aliases stay
+  in the private snapshot; secret values remain available next command (including readonly
+  arrays and 80 KiB values). Local session snapshots are stored durably under
+  `<profile>/cache/terminal/shell-state/hermes-snap-<hash>.sh` (private, 0600 temp + atomic
+  rename, 7-day prune), reopened on a later host process for the same backend config and session
+  scope, and kept on drop; non-durable/remote snapshots keep the previous temp cleanup.
+- **Background process output-log lifecycle** (`crates/exec/src/registry_output.rs`,
+  `crates/exec/src/registry.rs`, `crates/exec/src/local.rs`,
+  `crates/tools/src/terminal/background.rs`): profile-bound local pipe background spawns write
+  stdout+stderr to a 0600 append log at `logs/process-output/<id>.log`; the wrapped command
+  records its exit status in `<id>.exit`. The registry tails the log, checkpoints `output_log`,
+  adopts log-backed entries after restart (collecting the recorded exit, or `lost`/`backend_lost`
+  when absent), skips PID liveness pruning for such adoptions, and never signals a recycled PID.
+  Checkpoint merges keep foreign log handoffs whose log and exit/liveness still decide an
+  outcome; exited logs are pruned after the 7-day result retention (or age when unexited). PTY
+  and non-local background spawns keep the existing pipe behavior.
+- **Persisted verification / `pipeline_status` ledger** (`crates/sqlite/src/verification_evidence.rs`,
+  `crates/tools/src/terminal.rs`, `crates/cli/src/verify_cmd.rs`): bounded SQLite ledger at
+  `<profile>/verification_evidence.db` (`meta`/`verification_events`/`verification_state`) gated
+  by `HERMES_VERIFY_ON_STOP` or `agent.verify_on_stop`. Classifies foreground terminal commands
+  against detected project verify commands (Node/Python/Make/script, interpreter/venv/wrapper
+  normalization, `pipeline_status` attribution for leading piped verifiers, masking operators
+  rejected, ad-hoc temp scripts when no canonical suite), records `verification_evidence`
+  summary on the terminal result, records `hermes verify` runs (partial scopes as `targeted`),
+  supports `mark_workspace_edited`, stale/shared-verify status, and bounded pruning (100 per
+  session/root, 30-day age, 10k unreferenced cap, referenced state rows preserved).
+- **Terminal default/config edges** (`crates/config/src/terminal.rs`, `crates/config/src/credentials.rs`,
+  `crates/cli/src/tools_cmd.rs`): `terminal.degraded_mode: fail` now returns the fatal error
+  envelope (`status: "error"`, `Failed to execute command: ...`) instead of the warn degraded
+  envelope; `TerminalConfig` parses `font_family`, `daemon_term_grace_seconds`,
+  `oneshot_completion_wait_seconds`, `sync_back_max_bytes` (and `TERMINAL_SYNC_BACK_MAX_BYTES`),
+  with `sync_back_max_bytes` wired into SSH sync-back and summary output showing degraded mode,
+  persistent-shell flags and sync cap. `ProfileEnv::names` exposes dotenv key names without
+  values for the secret filter.
+
 ## Deterministic tests
 
 All new tests avoid wall-clock sleeps for correctness; fake clocks/probes/backends/runners and
@@ -253,6 +309,22 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
   plus the preserved one-shot/PTY/background tests. `crates/cli/tests/{terminal,doctor_cli}.rs`,
   `crates/cli/src/tools_cmd.rs`: existing terminal/process behavior preserved; doctor diagnostic
   and `tools terminal` summary covered.
+- Extension validation: `crates/exec/src/shell_secrets.rs` (record parsing/closing marker,
+  generation-bound restore, large marker split preserving unterminated output),
+  `crates/exec/src/shell_state.rs` (secret exports absent from snapshot while readonly/arrays/
+  large values survive stdin handoff, durable snapshot reopen), `crates/exec/src/remote/ssh_sync.rs`
+  (fake transport upload/delete/rollback, sync-back apply/infer/upload-only skip/retry/backoff/
+  cap, tar safe extraction, stale temp cleanup), `crates/exec/src/remote/ssh.rs` (fake CLI
+  remote-home, scp, tar upload/download with socket-ignored tolerance, delete, fallback),
+  `crates/exec/src/registry_output.rs` (adoptable path, exit marker shell trap, pruning, log
+  delta truncation), `crates/exec/src/registry.rs` (file-backed local spawn capture/exit marker,
+  foreign log handoff preservation, recycled-PID log adoption with recorded exit),
+  `crates/sqlite/src/verification_evidence.rs` (pipeline classification/masking/wrappers/node
+  scripts, persisted staleness, disabled inert ledger, workspace verify clearing, per-session
+  cap), `crates/tools/tests/terminal.rs` (terminal secret snapshot leak check, durable shell
+  export across Terminal rebuild, `degraded_mode=fail` error envelope, terminal
+  `verification_evidence` + persisted status), `crates/cli/tests/verify_cli.rs` (`hermes verify`
+  ledger record), `crates/cli/src/tools_cmd.rs` (terminal summary config lines).
 
 ## Parity notes and documented gaps
 
@@ -261,28 +333,34 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
   sandbox was exercised; `resolve` defaults to an explicit unavailable runner until a host injects
   a runner. File sync (`FileSyncManager`, tar/scp/base64 sync-back), Modal client caching/flights,
   Daytona resume/list/start, Vercel retry/wait-for-running and remote sudo askpass are not ported.
-- **SSH fidelity**: the CLI shape, ControlMaster socket naming and cwd coercion are ported, but
-  socket-directory ownership/permission hardening (`$XDG_RUNTIME_DIR`/uid/fallback mkdtemp),
-  ControlMaster exit cleanup, scp/tar sync-back and remote home detection/profile snapshot sync
-  are simplified or absent. `map_cwd` still coerces the host workspace path rather than reading
-  `terminal.cwd` for every remote workdir.
+- **SSH fidelity**: the CLI shape, ControlMaster socket naming/cleanup, cwd coercion, remote-home
+  detection, scp upload, tar bulk upload/download sync-back and delete are ported with injectable
+  fake-CLI tests. The terminal tool still does not automatically enumerate profile credential/
+  skill files into a `FileSyncManager` (`SshBackend::file_sync_manager`/`set_sync_manager` are the
+  host seam for that); multi-user/profile snapshot sync beyond the remote `.hermes` tree and
+  Windows multiplex behavior are not exercised. `map_cwd` still coerces the host workspace path
+  rather than reading `terminal.cwd` for every remote workdir.
 - **Terminal policy/managed scope**: `terminal_scope` covers defaults, profile `.env`, launch
   overlay and profile config; administrator-managed terminal overlay, deferred policies and
   gateway per-turn scope installation are not wired (Terminal reads the profile directly unless
   a scope is explicitly bound). `degraded_mode=fail` is not yet distinguished from the default
   warn degraded envelope. `auto_source_bashrc`/`shell_init_files` parsing exists but is not
   consumed by the bootstrap script yet.
-- **Shell state**: bash-specific snapshot wrapper; secret exports are protected by file mode
-  0600 but upstream's in-memory secret fd handoff (keep credentials out of the snapshot file
-  entirely) and per-task delegation shell-state chains are not ported. Session cwd writeback is
-  process-local (shared across tool rebuilds/resumes inside one host, not persisted to disk) and
-  remote observation is stored in backend coordinates rather than mapped back onto host paths.
-  Pipeline status is parsed but not surfaced in the result/verification evidence. Local backend
-  remains Unix-only.
-- **Spill**: foreground spill is wired through local/Docker/SSH/sandbox `run`; background process
-  output logs/worker output-log handoff (`output_log` adoption) are not ported. Completed-result
-  receipts (`logs/process-results`, 7-day/64-cap) and checkpoint recovery edges are ported, with
-  receipt ownership limited to exact owner/parent/session-key matches (no SQLite compression
+- **Shell state**: bash-specific snapshot wrapper; secret exports now travel through the
+  in-memory generation handoff over command stdin and local snapshots are disk-durable per
+  profile/backend/session key. Remaining: per-task delegation shell-state chains, secret handoff
+  across process restarts (by design secrets are lost after restart while ordinary exports
+  persist), and session cwd writeback is still process-local (not persisted to disk). Pipeline
+  status is surfaced in the result and consumed by the verification ledger. Local backend remains
+  Unix-only.
+- **Spill / background output logs**: foreground spill is wired through local/Docker/SSH/sandbox
+  `run`; profile-bound local background pipe spawns externalize output to
+  `logs/process-output/<id>.log` with exit markers, checkpoint `output_log` adoption, foreign
+  handoff preservation and retention pruning. Remaining: worker-process detection for remote/
+  sandbox background spawns (those still use live pipes/log-delta polling only where already
+  implemented) and automatic pruning on a timer (pruning runs on spawn/completion). Completed-
+  result receipts (`logs/process-results`, 7-day/64-cap) and checkpoint recovery edges are ported,
+  with receipt ownership limited to exact owner/parent/session-key matches (no SQLite compression
   lineage resolution) and receipt redaction using the registry's redactor. Spill redaction runs
   at finalize (raw spill exists briefly with 0600 permissions), matching upstream's post-write
   redaction pass.
@@ -302,17 +380,25 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
 - **Cross-platform**: POSIX shell/SSH/fake-CLI tests are gated `cfg(unix)`; local PTY/shell
   execution remains Unix-only as before. Registry fakes, requirement probes, config scope,
   snapshots and hint logic are platform-neutral.
-- **Extension gaps**: real Cloud SDK/CLI adapters remain injectable seams only (the new
-  `prepare` lifecycle/retry/classification helpers are host-side contracts, not bundled vendor
-  clients); SSH sync-back/scp execution and remote-home detection remain absent; shell-secret
-  in-memory handoff and disk-durable shell snapshots across process restarts are not ported;
-  `pipeline_status` is surfaced in JSON but the separate verification-evidence SQLite ledger is
-  not ported; background process output-log file adoption remains absent.
+- **Extension gaps**: real Cloud SDK/CLI adapters remain injectable seams only (the `prepare`
+  lifecycle/retry/classification helpers are host-side contracts, not bundled vendor clients).
+  SSH sync-back/scp execution and remote-home detection are implemented as backend/manager seams
+  but not auto-wired to profile credential traversal. The verification ledger is persisted and
+  wired into terminal results and `hermes verify`, but file-tool writes do not yet call
+  `mark_workspace_edited` automatically (the function is exposed for hosts) and the verify-on-stop
+  turn nudge/continuation guard itself is not ported. `daemon_term_grace_seconds`,
+  `oneshot_completion_wait_seconds` and `font_family` are parsed config defaults only (not yet
+  consumed by process-kill/one-shot linger/UI). Pipeline/verification classification is a
+  bounded parser (not every shell construct upstream accepts).
 
 ## Added / moved / deleted files
 
 Added:
 - `crates/config/src/terminal_scope.rs`
+- `crates/exec/src/registry_output.rs`
+- `crates/exec/src/remote/ssh_sync.rs`
+- `crates/exec/src/shell_secrets.rs`
+- `crates/sqlite/src/verification_evidence.rs`
 - `crates/exec/src/remote/mod.rs`, `remote/ssh.rs`, `remote/modal.rs`, `remote/daytona.rs`,
   `remote/vercel.rs`, `remote/snapshots.rs`
 - `crates/exec/src/requirements.rs`
@@ -337,8 +423,12 @@ Modified (central edits kept narrow): `crates/config/src/{lib,terminal}.rs`,
 
 Moved/deleted: none.
 
-Extension pass added no new files, moved or deleted none; modified
-`crates/config/src/terminal.rs`, `crates/exec/src/{backend,capture,lib,requirements,shell_state}.rs`,
-`crates/exec/src/remote/{mod,daytona,ssh,vercel}.rs`,
-`crates/tools/src/terminal.rs`, `crates/tools/tests/terminal.rs`,
-`crates/cli/src/{doctor_cmd,tools_cmd}.rs`, `crates/cli/tests/doctor_cli.rs`, and this document.
+Follow-up pass added `crates/exec/src/registry_output.rs`,
+`crates/exec/src/remote/ssh_sync.rs`, `crates/exec/src/shell_secrets.rs`,
+`crates/sqlite/src/verification_evidence.rs`; moved/deleted none. Modified
+`Cargo.lock`, `crates/config/src/{credentials,terminal}.rs`,
+`crates/exec/Cargo.toml`, `crates/exec/src/{backend,docker,lib,local,registry,shell_state}.rs`,
+`crates/exec/src/remote/{mod,ssh}.rs`, `crates/sqlite/src/lib.rs`,
+`crates/tools/src/terminal.rs`, `crates/tools/src/terminal/background.rs`,
+`crates/tools/tests/terminal.rs`, `crates/cli/src/{tools_cmd,verify_cmd}.rs`,
+`crates/cli/tests/verify_cli.rs`, and this document. No `PORT_SPEC` files were edited.
