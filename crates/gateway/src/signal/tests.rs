@@ -34,6 +34,7 @@ struct FakeSignal {
     next_timestamp: AtomicI64,
     attachment_hits: AtomicU64,
     send_results: Mutex<VecDeque<Value>>,
+    sse_body: Mutex<String>,
 }
 
 impl FakeSignal {
@@ -180,6 +181,13 @@ async fn signal_server() -> (Arc<FakeSignal>, String) {
     let app = Router::new()
         .route("/api/v1/check", get(|| async { Json(json!({"ok": true})) }))
         .route("/api/v1/rpc", post(handler))
+        .route(
+            "/api/v1/events",
+            get(|State(fake): State<Arc<FakeSignal>>| async move {
+                let body = fake.sse_body.lock().unwrap().clone();
+                ([("content-type", "text/event-stream")], body).into_response()
+            }),
+        )
         .with_state(fake.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -682,4 +690,107 @@ async fn multiple_images_batch_chunks_at_signal_limit_and_skips_invalid() {
         )
         .await;
     assert!(!invalid.success);
+}
+
+#[test]
+fn config_parses_sse_mode_and_health_timings() {
+    let mut extra = BTreeMap::new();
+    extra.insert("http_url".into(), json!("http://localhost:8080"));
+    extra.insert("account".into(), json!("+15550000001"));
+    extra.insert("receive_mode".into(), json!("SSE"));
+    extra.insert("health_check_interval_ms".into(), json!(500));
+    extra.insert("health_stale_ms".into(), json!(9000));
+    extra.insert("sse_retry_initial_ms".into(), json!(25));
+    extra.insert("sse_retry_max_ms".into(), json!(10));
+    let parsed = SignalConfig::from_extra(&extra, &|_: &str| None);
+    assert_eq!(parsed.receive_mode, "sse");
+    assert_eq!(parsed.health_check_interval_ms, 500);
+    assert_eq!(parsed.health_stale_ms, 9000);
+    assert_eq!(parsed.sse_retry_initial_ms, 25);
+    // max is clamped up to the initial retry delay.
+    assert_eq!(parsed.sse_retry_max_ms, 25);
+    let default = SignalConfig::from_extra(&BTreeMap::new(), &|_: &str| None);
+    assert_eq!(default.receive_mode, "polling");
+    let invalid = SignalConfig::from_extra(
+        &BTreeMap::from([("receive_mode".to_owned(), json!("carrier-pigeon"))]),
+        &|_: &str| None,
+    );
+    assert_eq!(invalid.receive_mode, "polling");
+}
+
+#[tokio::test]
+async fn sse_listener_decodes_keepalive_and_dispatches_envelopes() {
+    let (fake, base) = signal_server().await;
+    let envelope = json!({"envelope": {
+        "sourceNumber": "+15551234567",
+        "sourceName": "Alice",
+        "timestamp": 1_700_000_010_000i64,
+        "dataMessage": {"timestamp": 1_700_000_010_000i64, "message": "over sse"},
+    }});
+    *fake.sse_body.lock().unwrap() = format!(
+        ": keepalive\n\ndata: {}\n\n",
+        serde_json::to_string(&envelope).unwrap()
+    );
+    let mut settings = config(&base);
+    settings.receive_mode = "sse".to_owned();
+    settings.health_check_interval_ms = 600_000;
+    settings.health_stale_ms = 600_000;
+    settings.sse_retry_initial_ms = 5;
+    settings.sse_retry_max_ms = 5;
+    let platform = Arc::new(
+        SignalPlatform::new(settings)
+            .unwrap()
+            .with_env(allow_all_env()),
+    );
+    assert!(platform.connect().await.unwrap());
+    let (sender, mut receiver) = mpsc::channel(4);
+    let shutdown = CancellationToken::new();
+    let task = {
+        let platform = Arc::clone(&platform);
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { platform.listen(sender, shutdown).await })
+    };
+    let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.text, "over sse");
+    assert_eq!(event.source.chat_id, "+15551234567");
+    assert_eq!(event.message_id.as_deref(), Some("1700000010000"));
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn inbound_attachment_failures_append_a_notice() {
+    let (fake, base) = signal_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let mut settings = config(&base);
+    settings.max_attachment_bytes = 1;
+    let platform = SignalPlatform::new(settings)
+        .unwrap()
+        .with_profile(profile.path())
+        .with_env(allow_all_env());
+    let event = platform
+        .normalize_envelope(&json!({"envelope": {
+            "sourceNumber": "+15551234567",
+            "timestamp": 1_700_000_020_000i64,
+            "dataMessage": {
+                "timestamp": 1_700_000_020_000i64,
+                "message": "",
+                "attachments": [{"id": "att1", "fileName": "report.pdf", "size": 12}],
+            }
+        }}))
+        .await
+        .expect("notice-only event");
+    assert_eq!(
+        event.text,
+        "[Signal attachment notice]\n- report.pdf: could not be downloaded"
+    );
+    assert!(event.media.is_empty());
+    assert!(fake.calls_named("getAttachment").is_empty());
 }

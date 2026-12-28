@@ -67,6 +67,14 @@ pub struct IrcConfig {
     pub allowed_users: Vec<String>,
     pub max_message_length: usize,
     pub connect_timeout_ms: u64,
+    /// Automatic reconnect loop after an unexpected disconnect (default true).
+    pub auto_reconnect: bool,
+    pub reconnect_initial_ms: u64,
+    pub reconnect_max_ms: u64,
+    /// Flood-protection delay between multi-chunk sends (default 300ms, upstream parity).
+    pub send_delay_ms: u64,
+    /// Settle delay between NickServ IDENTIFY and JOIN (default 0ms; upstream sleeps 2s).
+    pub nickserv_settle_ms: u64,
 }
 
 impl Default for IrcConfig {
@@ -82,6 +90,11 @@ impl Default for IrcConfig {
             allowed_users: Vec::new(),
             max_message_length: MAX_MESSAGE_LENGTH,
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+            auto_reconnect: true,
+            reconnect_initial_ms: 500,
+            reconnect_max_ms: 30_000,
+            send_delay_ms: 300,
+            nickserv_settle_ms: 0,
         }
     }
 }
@@ -181,6 +194,29 @@ impl IrcConfig {
                 .and_then(|raw| raw.parse::<u64>().ok())
                 .unwrap_or(defaults.connect_timeout_ms)
                 .max(1);
+        let numeric = |key: &str, env_name: &str, default: u64| {
+            extra_text(extra, key, env_name, env)
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(default)
+        };
+        let reconnect_initial_ms = numeric(
+            "reconnect_initial_ms",
+            "IRC_RECONNECT_INITIAL_MS",
+            defaults.reconnect_initial_ms,
+        )
+        .max(1);
+        let reconnect_max_ms = numeric(
+            "reconnect_max_ms",
+            "IRC_RECONNECT_MAX_MS",
+            defaults.reconnect_max_ms,
+        )
+        .max(reconnect_initial_ms);
+        let send_delay_ms = numeric("send_delay_ms", "IRC_SEND_DELAY_MS", defaults.send_delay_ms);
+        let nickserv_settle_ms = numeric(
+            "nickserv_settle_ms",
+            "IRC_NICKSERV_SETTLE_MS",
+            defaults.nickserv_settle_ms,
+        );
         Self {
             server: extra_text(extra, "server", "IRC_SERVER", env).unwrap_or_default(),
             port,
@@ -195,6 +231,17 @@ impl IrcConfig {
             allowed_users: extra_allow_set(extra, "allowed_users", "IRC_ALLOWED_USERS", env),
             max_message_length,
             connect_timeout_ms,
+            auto_reconnect: extra_bool(
+                extra,
+                "auto_reconnect",
+                "IRC_AUTO_RECONNECT",
+                defaults.auto_reconnect,
+                env,
+            ),
+            reconnect_initial_ms,
+            reconnect_max_ms,
+            send_delay_ms,
+            nickserv_settle_ms,
         }
     }
 
@@ -878,24 +925,28 @@ impl Platform for IrcPlatform {
                 ),
             )
             .await;
+            if self.inner.config.nickserv_settle_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.inner.config.nickserv_settle_ms))
+                    .await;
+            }
         }
-        for channel in self
+        let channels: Vec<&str> = self
             .inner
             .config
             .channel
             .split(',')
             .map(str::trim)
             .filter(|channel| !channel.is_empty())
+            .collect();
+        if !channels.is_empty()
+            && let Err(error) =
+                write_protocol_line(&mut write_half, &format!("JOIN {}", channels.join(","))).await
         {
-            if let Err(error) =
-                write_protocol_line(&mut write_half, &format!("JOIN {channel}")).await
-            {
-                return Ok(self.set_fatal(
-                    "join_failed",
-                    format!("IRC JOIN {channel} failed: {error}"),
-                    true,
-                ));
-            }
+            return Ok(self.set_fatal(
+                "join_failed",
+                format!("IRC JOIN {} failed: {error}", channels.join(",")),
+                true,
+            ));
         }
         *self.inner.writer.lock().await = Some(write_half);
         *self
@@ -946,50 +997,96 @@ impl Platform for IrcPlatform {
     }
 
     async fn listen(&self, inbound: InboundSender, shutdown: CancellationToken) -> Result<()> {
-        let reader = self
-            .reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(mut reader) = reader else {
-            bail!("IRC is not connected");
-        };
         let stop = CancellationToken::new();
         *self
             .stop
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop.clone());
-        loop {
-            let mut line = String::new();
-            let read = tokio::select! {
-                () = shutdown.cancelled() => break,
-                () = stop.cancelled() => break,
-                result = reader.read_line(&mut line) => result,
-            };
-            match read {
-                Ok(0) => {
-                    if !shutdown.is_cancelled() && !stop.is_cancelled() {
-                        let _ = self.set_fatal(
-                            "connection_lost",
-                            "IRC connection closed unexpectedly",
-                            true,
-                        );
-                    }
-                    break;
+        let initial = Duration::from_millis(self.inner.config.reconnect_initial_ms.max(1));
+        let maximum = Duration::from_millis(self.inner.config.reconnect_max_ms.max(1));
+        let mut backoff = initial;
+        'outer: loop {
+            if shutdown.is_cancelled() || stop.is_cancelled() {
+                break 'outer;
+            }
+            let reader = self
+                .reader
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let Some(mut reader) = reader else {
+                if !self.inner.config.auto_reconnect {
+                    bail!("IRC is not connected");
                 }
-                Ok(_) => {
-                    let raw = line.trim_end_matches(['\r', '\n']);
-                    if !raw.is_empty() {
-                        self.handle_line(raw, &inbound).await;
+                tokio::select! {
+                    () = shutdown.cancelled() => break 'outer,
+                    () = stop.cancelled() => break 'outer,
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                match self.connect().await {
+                    Ok(true) => {
+                        backoff = initial;
                     }
+                    _ => {
+                        backoff = (backoff * 2).min(maximum);
+                    }
+                }
+                continue 'outer;
+            };
+            loop {
+                let mut line = String::new();
+                let read = tokio::select! {
+                    () = shutdown.cancelled() => break 'outer,
+                    () = stop.cancelled() => break 'outer,
+                    result = reader.read_line(&mut line) => result,
+                };
+                match read {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let raw = line.trim_end_matches(['\r', '\n']);
+                        if !raw.is_empty() {
+                            self.handle_line(raw, &inbound).await;
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("[irc] receive error: {error}");
+                        break;
+                    }
+                }
+            }
+            *self
+                .inner
+                .connected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+            *self.inner.writer.lock().await = None;
+            if shutdown.is_cancelled() || stop.is_cancelled() {
+                break 'outer;
+            }
+            if !self.inner.config.auto_reconnect {
+                let _ = self.set_fatal(
+                    "connection_lost",
+                    "IRC connection closed unexpectedly",
+                    true,
+                );
+                break 'outer;
+            }
+            eprintln!("[irc] connection lost; reconnecting in {backoff:?}");
+            tokio::select! {
+                () = shutdown.cancelled() => break 'outer,
+                () = stop.cancelled() => break 'outer,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            match self.connect().await {
+                Ok(true) => {
+                    backoff = initial;
+                }
+                Ok(false) => {
+                    backoff = (backoff * 2).min(maximum);
                 }
                 Err(error) => {
-                    let _ = self.set_fatal(
-                        "connection_lost",
-                        format!("IRC receive loop error: {error}"),
-                        true,
-                    );
-                    break;
+                    eprintln!("[irc] reconnect failed: {error}");
+                    backoff = (backoff * 2).min(maximum);
                 }
             }
         }
@@ -1020,19 +1117,20 @@ impl Platform for IrcPlatform {
             return SendResult::failed("empty message", SendErrorKind::BadFormat);
         }
         let lines = split_message(content, target, self.inner.config.max_message_length);
-        let mut writer_guard = self.inner.writer.lock().await;
-        let Some(writer) = writer_guard.as_mut() else {
+        if self.inner.writer.lock().await.is_none() {
             return SendResult::failed("Not connected", SendErrorKind::Transient);
-        };
-        for line in &lines {
+        }
+        let total = lines.len();
+        for (index, line) in lines.iter().enumerate() {
             let safe = strip_protocol_control(line);
-            if let Err(error) =
-                write_protocol_line(writer, &format!("PRIVMSG {target} :{safe}")).await
-            {
+            if let Err(error) = self.send_raw(&format!("PRIVMSG {target} :{safe}")).await {
                 return SendResult::failed(
                     format!("IRC send failed: {error}"),
                     SendErrorKind::Transient,
                 );
+            }
+            if index + 1 < total && self.inner.config.send_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.inner.config.send_delay_ms)).await;
             }
         }
         SendResult::ok(Some(now_millis()))

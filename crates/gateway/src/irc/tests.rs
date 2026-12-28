@@ -23,6 +23,11 @@ fn config(server: &str, port: u16) -> IrcConfig {
         allowed_users: vec!["alice".to_owned(), "carol".to_owned()],
         max_message_length: 450,
         connect_timeout_ms: 5_000,
+        auto_reconnect: false,
+        reconnect_initial_ms: 10,
+        reconnect_max_ms: 20,
+        send_delay_ms: 0,
+        nickserv_settle_ms: 0,
     }
 }
 
@@ -354,5 +359,108 @@ async fn loopback_irc_connect_join_inbound_and_chunked_outbound() {
         recv_matching(&mut observed_rx, |line| line.starts_with("QUIT")),
     )
     .await;
+    server.abort();
+}
+
+#[test]
+fn config_parses_reconnect_pacing_and_multichannel_settings() {
+    let mut extra = BTreeMap::new();
+    extra.insert("server".into(), json!("irc.example"));
+    extra.insert("channel".into(), json!("#a,#b"));
+    extra.insert("auto_reconnect".into(), json!(false));
+    extra.insert("reconnect_initial_ms".into(), json!(25));
+    extra.insert("reconnect_max_ms".into(), json!(5));
+    extra.insert("send_delay_ms".into(), json!(50));
+    extra.insert("nickserv_settle_ms".into(), json!(75));
+    let parsed = IrcConfig::from_extra(&extra, &|_: &str| None);
+    assert!(!parsed.auto_reconnect);
+    assert_eq!(parsed.reconnect_initial_ms, 25);
+    assert_eq!(parsed.reconnect_max_ms, 25);
+    assert_eq!(parsed.send_delay_ms, 50);
+    assert_eq!(parsed.nickserv_settle_ms, 75);
+    let env = |name: &str| match name {
+        "IRC_AUTO_RECONNECT" => Some("true".to_owned()),
+        "IRC_RECONNECT_INITIAL_MS" => Some("40".to_owned()),
+        "IRC_RECONNECT_MAX_MS" => Some("80".to_owned()),
+        "IRC_SEND_DELAY_MS" => Some("0".to_owned()),
+        _ => None,
+    };
+    let parsed = IrcConfig::from_extra(&BTreeMap::new(), &env);
+    assert!(parsed.auto_reconnect);
+    assert_eq!(parsed.reconnect_initial_ms, 40);
+    assert_eq!(parsed.reconnect_max_ms, 80);
+    assert_eq!(parsed.send_delay_ms, 0);
+}
+
+#[tokio::test]
+async fn loopback_irc_reconnects_after_dropped_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for index in 1..=2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read_half, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut registered = false;
+            loop {
+                let mut line = String::new();
+                let count = reader.read_line(&mut line).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                if line.starts_with("USER ") {
+                    writer
+                        .write_all(b"PING :srv\r\n:srv 001 testbot :Welcome\r\n")
+                        .await
+                        .unwrap();
+                    writer.flush().await.unwrap();
+                    registered = true;
+                } else if registered && line.starts_with("JOIN ") {
+                    writer
+                        .write_all(
+                            format!(":alice!u@h PRIVMSG #test :testbot: hello {index}\r\n")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    writer.flush().await.unwrap();
+                    if index == 1 {
+                        // Drop the first connection; the adapter must reconnect on its own.
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut settings = config("127.0.0.1", address.port());
+    settings.auto_reconnect = true;
+    settings.reconnect_initial_ms = 10;
+    settings.reconnect_max_ms = 20;
+    let platform = Arc::new(IrcPlatform::new(settings).unwrap());
+    assert!(platform.connect().await.unwrap());
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listen = {
+        let platform = Arc::clone(&platform);
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { platform.listen(sender, shutdown).await })
+    };
+    let first = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.text, "hello 1");
+    let second = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.text, "hello 2");
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), listen)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    platform.disconnect().await.unwrap();
     server.abort();
 }

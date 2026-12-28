@@ -1078,3 +1078,161 @@ async fn invite_auto_join_is_authorized_and_records_direct_room() {
     platform.run_sync_once(None, &sender).await.unwrap();
     assert!(fake.calls_matching("POST", "/join/").is_empty());
 }
+
+#[tokio::test]
+async fn reaction_approval_prompt_resolves_live_waiter_and_refuses_outsider() {
+    let (fake, base) = matrix_server().await;
+    let platform = Arc::new(
+        MatrixPlatform::new(config(&base))
+            .unwrap()
+            .with_env(Arc::new(|name: &str| {
+                (name == "MATRIX_ALLOWED_USERS").then(|| "@alice:example.org".to_owned())
+            })),
+    );
+    assert!(platform.connect().await.unwrap());
+    let registry = Arc::new(crate::approval::ApprovalRegistry::default());
+    platform.attach_approval_registry(registry.clone());
+    let request_id = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-m",
+        tool_name: "terminal",
+        description: "rm -rf /tmp/x",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: request_id.clone(),
+        session_key: "sess-m".to_owned(),
+        command: "rm -rf /tmp/x".to_owned(),
+        description: Some("cleanup".to_owned()),
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    let sent =
+        crate::platform::Platform::send_approval(&*platform, "!room:example.org", &card, None)
+            .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let prompt_event = sent.message_id.clone().expect("approval prompt event id");
+    let prompt_call = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    let body = prompt_call.body["body"].as_str().unwrap();
+    assert!(body.contains("rm -rf /tmp/x"));
+    assert!(body.contains("cleanup"));
+    assert!(body.contains('✅') && body.contains('❌'));
+    let seeded: Vec<String> = fake
+        .calls_matching("PUT", "/send/m.reaction/")
+        .into_iter()
+        .filter_map(|call| call.body["m.relates_to"]["key"].as_str().map(str::to_owned))
+        .collect();
+    for emoji in ["✅", "🌀", "♾️", "❌"] {
+        assert!(seeded.iter().any(|key| key == emoji), "missing {emoji}");
+    }
+    let waiter = {
+        let registry = registry.clone();
+        let request_id = request_id.clone();
+        tokio::spawn(async move {
+            registry
+                .wait_for_request(&request_id, Some(Duration::from_secs(2)), None)
+                .await
+        })
+    };
+    let sync = json!({
+        "next_batch": "s-react",
+        "rooms": {"join": {"!room:example.org": {"timeline": {"events": [
+            {"event_id": "$r-mallory", "type": "m.reaction", "sender": "@mallory:example.org",
+             "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": prompt_event, "key": "✅"}}},
+            {"event_id": "$r-alice", "type": "m.reaction", "sender": "@alice:example.org",
+             "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": prompt_event, "key": "✅"}}},
+        ]}}}},
+    });
+    fake.syncs.lock().unwrap().push_back(sync);
+    let (sender, _receiver) = mpsc::channel(4);
+    platform.run_sync_once(None, &sender).await.unwrap();
+    assert!(registry.get_pending(&request_id).is_none());
+    let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            crate::approval::ApprovalWait::Resolved(hermes_runtime::approval::PromptChoice::Once)
+        ),
+        "{outcome:?}"
+    );
+    let refusal = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .into_iter()
+        .find(|call| {
+            call.body["body"]
+                .as_str()
+                .is_some_and(|text| text.contains("not authorized"))
+        });
+    assert!(refusal.is_some(), "outsider reaction must be refused");
+    assert!(
+        fake.calls_matching("PUT", "/redact/").len() >= 4,
+        "bot reaction controls must be redacted after resolution"
+    );
+    assert!(
+        platform.approval_prompts.lock().unwrap().is_empty(),
+        "resolved prompt must be removed"
+    );
+
+    // Retirement on timeout/cancel redacts remaining controls and posts the notice.
+    let second = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-m",
+        tool_name: "terminal",
+        description: "second command",
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let second_card = crate::approval::ApprovalCard {
+        request_id: second.clone(),
+        session_key: "sess-m".to_owned(),
+        command: "second command".to_owned(),
+        description: None,
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    assert!(
+        crate::platform::Platform::send_approval(
+            &*platform,
+            "!room:example.org",
+            &second_card,
+            None
+        )
+        .await
+        .success
+    );
+    crate::platform::Platform::retire_approval_card(
+        &*platform,
+        &second,
+        crate::approval::APPROVAL_CANCELLED_NOTICE,
+    )
+    .await;
+    assert!(platform.approval_prompts.lock().unwrap().is_empty());
+    let notice = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .into_iter()
+        .find(|call| {
+            call.body["body"]
+                .as_str()
+                .is_some_and(|text| text.contains(crate::approval::APPROVAL_CANCELLED_NOTICE))
+        });
+    assert!(notice.is_some());
+}

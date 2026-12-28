@@ -62,6 +62,7 @@ struct Formatter {
     output: String,
     formatted: bool,
     depth: usize,
+    expandable_quote: bool,
 }
 
 impl Formatter {
@@ -72,6 +73,7 @@ impl Formatter {
             output: String::new(),
             formatted: false,
             depth: 0,
+            expandable_quote: false,
         }
     }
 
@@ -108,6 +110,7 @@ impl Formatter {
                 return;
             }
             // Escaped literal character: keep escaped escaped.
+            // Escaped literal character: keep escaped escaped.
             if self.peek() == Some('\\')
                 && let Some(next) = self.chars.get(self.pos + 1).copied()
                 && SPECIAL.contains(&next)
@@ -119,6 +122,54 @@ impl Formatter {
                 self.output.push(next);
                 self.pos += 2;
                 continue;
+            }
+            // Blockquote markers are only syntax at the start of a line (`>` regular,
+            // `**>` expandable quote opener); mid-line `>` stays escaped literal text.
+            if (self.pos == 0 || self.chars.get(self.pos.wrapping_sub(1)) == Some(&'\n'))
+                && self.starts_with("**>")
+            {
+                self.output.push_str("**>");
+                self.pos += 3;
+                if self.peek() == Some(' ') {
+                    self.pos += 1;
+                }
+                self.formatted = true;
+                self.expandable_quote = true;
+                continue;
+            }
+            if (self.pos == 0 || self.chars.get(self.pos.wrapping_sub(1)) == Some(&'\n'))
+                && self.peek() == Some('>')
+            {
+                self.output.push('>');
+                self.pos += 1;
+                if self.peek() == Some(' ') {
+                    self.pos += 1;
+                }
+                self.formatted = true;
+                continue;
+            }
+            // The closing `||` of an expandable quote is syntax only at the end of its last quote
+            // line; a raw `||` before a continued quote line is escaped literal text.
+            if self.expandable_quote && self.starts_with("||") {
+                let closes = match self.chars.get(self.pos + 2).copied() {
+                    None => true,
+                    Some('\n') => {
+                        let mut next = self.pos + 3;
+                        while self.chars.get(next) == Some(&' ') {
+                            next += 1;
+                        }
+                        !(self.chars.get(next) == Some(&'>')
+                            || self.chars.get(next..next + 3) == Some(&['*', '*', '>']))
+                    }
+                    Some(_) => false,
+                };
+                if closes {
+                    self.output.push_str("||");
+                    self.pos += 2;
+                    self.expandable_quote = false;
+                    self.formatted = true;
+                    continue;
+                }
             }
             if self.starts_with("```") && self.try_fence() {
                 continue;
@@ -390,5 +441,25 @@ mod tests {
         let text = markdown_to_markdown_v2("**Use \\*args**").unwrap();
         assert!(text.contains("*Use"));
         assert!(text.contains(r"\\\*args"));
+    }
+
+    #[test]
+    fn blockquotes_are_unescaped_only_at_line_start() {
+        assert_eq!(
+            markdown_to_markdown_v2("> Line one\n> Line two").as_deref(),
+            Some(">Line one\n>Line two")
+        );
+        // Plain text returns None (no parse_mode); a formatted line still escapes mid-line `>`.
+        assert!(markdown_to_markdown_v2("5 > 3").is_none());
+        let mid = markdown_to_markdown_v2("**b** 5 > 3").unwrap();
+        assert_eq!(mid, "*b* 5 \\> 3");
+        assert_eq!(
+            markdown_to_markdown_v2("**> Step 1.\n> Done (ok)!||").as_deref(),
+            Some("**>Step 1\\.\n>Done \\(ok\\)\\!||")
+        );
+        assert_eq!(
+            markdown_to_markdown_v2("**> First line||\n> Second line").as_deref(),
+            Some("**>First line\\|\\|\n>Second line")
+        );
     }
 }

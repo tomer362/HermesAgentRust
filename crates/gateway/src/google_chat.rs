@@ -1534,6 +1534,11 @@ struct Inner {
     last_inbound_thread: Mutex<HashMap<String, String>>,
     bot_user_id: Mutex<Option<String>>,
     seen: Mutex<SeenMessages>,
+    approval_registry: Mutex<Option<Arc<crate::approval::ApprovalRegistry>>>,
+    clarify_registry: Mutex<Option<Arc<crate::clarify::ClarifyRegistry>>>,
+    approval_cards: Mutex<HashMap<String, (String, String)>>,
+    clarify_cards: Mutex<HashMap<String, (String, String)>>,
+    draft_messages: Mutex<HashMap<(String, i64), String>>,
     fatal_error: Mutex<Option<(String, String, bool)>>,
     connected: Mutex<bool>,
 }
@@ -2237,7 +2242,7 @@ impl GoogleChatPlatform {
             jwks_url: jwks_url.clone(),
             ..config
         };
-        let client = reqwest::Client::builder()
+        let client = crate::proxy::client_builder("GOOGLE_CHAT_PROXY", None)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the Google Chat HTTP client")?;
@@ -2261,6 +2266,11 @@ impl GoogleChatPlatform {
                 last_inbound_thread: Mutex::default(),
                 bot_user_id: Mutex::default(),
                 seen: Mutex::new(SeenMessages::new()),
+                approval_registry: Mutex::default(),
+                clarify_registry: Mutex::default(),
+                approval_cards: Mutex::default(),
+                clarify_cards: Mutex::default(),
+                draft_messages: Mutex::default(),
                 fatal_error: Mutex::default(),
                 connected: Mutex::new(false),
             }),
@@ -2276,6 +2286,20 @@ impl GoogleChatPlatform {
 
     #[must_use]
     pub fn with_platform_config(mut self, config: PlatformConfig) -> Self {
+        if let Some(configured) = config.extra.get("proxy_url").and_then(Value::as_str)
+            && !configured.trim().is_empty()
+            && let Ok(client) = crate::proxy::client_builder("GOOGLE_CHAT_PROXY", Some(configured))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+        {
+            let inner = self.inner_mut();
+            inner.verifier = Arc::new(DefaultGoogleVerifier::new(
+                client.clone(),
+                inner.config.jwks_url.clone(),
+                inner.config.http_events_audience.clone(),
+            ));
+            inner.client = client;
+        }
         self.inner_mut().platform_config = config;
         self
     }
@@ -2466,6 +2490,162 @@ impl GoogleChatPlatform {
         }
     }
 
+    fn card_action_button(text: &str, function: &str, params: &[(&str, &str)]) -> Value {
+        json!({
+            "text": text,
+            "onClick": {
+                "action": {
+                    "function": function,
+                    "parameters": params
+                        .iter()
+                        .map(|(key, value)| json!({"key": key, "value": value}))
+                        .collect::<Vec<_>>(),
+                }
+            }
+        })
+    }
+
+    /// Send a Cards v2 approval prompt bound to a live approval request.
+    pub async fn send_approval_card(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let mut body = format!("⚠️ Approval required\n\n{}", card.command);
+        if let Some(description) = card
+            .description
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            body.push_str("\n\n");
+            body.push_str(description);
+        }
+        let mut buttons = Vec::new();
+        if card.allow_once || card.allow_session || card.allow_permanent {
+            buttons.push(Self::card_action_button(
+                "Approve",
+                "hermes_approval",
+                &[
+                    ("request_id", card.request_id.as_str()),
+                    ("choice", "approve"),
+                    ("session_key", card.session_key.as_str()),
+                ],
+            ));
+        }
+        buttons.push(Self::card_action_button(
+            "Deny",
+            "hermes_approval",
+            &[
+                ("request_id", card.request_id.as_str()),
+                ("choice", "deny"),
+                ("session_key", card.session_key.as_str()),
+            ],
+        ));
+        let rendered = json!({
+            "cardId": format!("approval-{}", card.request_id),
+            "card": {
+                "sections": [{
+                    "widgets": [
+                        {"textParagraph": {"text": format_message(&body)}},
+                        {"buttonList": {"buttons": buttons}},
+                    ]
+                }]
+            },
+        });
+        let result = self.send_card(chat_id, &rendered, metadata).await;
+        if result.success
+            && let Some(message_id) = result.message_id.clone()
+        {
+            self.inner
+                .approval_cards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(card.request_id.clone(), (chat_id.to_owned(), message_id));
+        }
+        result
+    }
+
+    /// Send a Cards v2 clarify prompt with one button per choice plus Other.
+    pub async fn send_clarify_card(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        clarify_id: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let choices_list: Vec<String> = choices
+            .iter()
+            .map(|choice| choice.trim().to_owned())
+            .filter(|choice| !choice.is_empty())
+            .take(10)
+            .collect();
+        let numbered = choices_list.len() > 24
+            || choices_list
+                .iter()
+                .any(|choice| choice.chars().count() > 24);
+        let body = format!(
+            "❓ {question}\n\n{}",
+            choices_list
+                .iter()
+                .enumerate()
+                .map(|(index, choice)| format!("{}. {choice}", index + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let mut buttons = Vec::new();
+        for (index, choice) in choices_list.iter().enumerate() {
+            let label = if numbered {
+                (index + 1).to_string()
+            } else {
+                choice.clone()
+            };
+            buttons.push(Self::card_action_button(
+                &label,
+                "hermes_clarify",
+                &[
+                    ("clarify_id", clarify_id),
+                    ("choice", &index.to_string()),
+                    ("session_key", ""),
+                ],
+            ));
+        }
+        buttons.push(Self::card_action_button(
+            "Other",
+            "hermes_clarify",
+            &[("clarify_id", clarify_id), ("choice", "__other__")],
+        ));
+        let rendered = json!({
+            "cardId": format!("clarify-{clarify_id}"),
+            "card": {
+                "sections": [{
+                    "widgets": [
+                        {"textParagraph": {"text": format_message(&body)}},
+                        {"buttonList": {"buttons": buttons}},
+                    ]
+                }]
+            },
+        });
+        let result = self.send_card(chat_id, &rendered, metadata).await;
+        if result.success
+            && let Some(message_id) = result.message_id.clone()
+        {
+            self.inner
+                .clarify_cards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(clarify_id.to_owned(), (chat_id.to_owned(), message_id));
+        }
+        result
+    }
+
+    /// Handle a `CARD_CLICKED` action envelope (approval/clarify callbacks), returning the
+    /// synchronous Chat response JSON. Unsupported or unauthorized actions fail closed.
+    pub async fn handle_card_action(&self, envelope: &Value) -> Value {
+        handle_card_action(&self.inner, envelope).await
+    }
+
     pub async fn send_media_with(
         &self,
         chat_id: &str,
@@ -2518,6 +2698,240 @@ impl GoogleChatPlatform {
     }
 }
 
+struct CardActionInfo {
+    function: String,
+    params: HashMap<String, String>,
+    email: String,
+    space: String,
+    message_name: Option<String>,
+}
+
+fn action_parameters(action: &Value) -> HashMap<String, String> {
+    let mut params = HashMap::new();
+    let Some(raw) = action.get("parameters") else {
+        return params;
+    };
+    if let Some(items) = raw.as_array() {
+        for item in items {
+            let Some(key) = item.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let value = item
+                .get("value")
+                .and_then(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| value.as_i64().map(|number| number.to_string()))
+                        .or_else(|| value.as_bool().map(|flag| flag.to_string()))
+                })
+                .unwrap_or_default();
+            params.insert(key.to_owned(), value);
+        }
+    } else if let Some(map) = raw.as_object() {
+        for (key, value) in map {
+            let value = value
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| value.as_i64().map(|number| number.to_string()))
+                .or_else(|| value.as_bool().map(|flag| flag.to_string()))
+                .unwrap_or_default();
+            params.insert(key.clone(), value);
+        }
+    }
+    params
+}
+
+fn card_action_info(envelope: &Value) -> Option<CardActionInfo> {
+    let action = envelope
+        .get("action")
+        .or_else(|| envelope.pointer("/chat/buttonClickedPayload/action"))?;
+    let function = action
+        .get("actionMethodName")
+        .or_else(|| action.get("function"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_owned();
+    let params = action_parameters(action);
+    let email = envelope
+        .pointer("/user/email")
+        .or_else(|| envelope.pointer("/chat/user/email"))
+        .or_else(|| envelope.get("sender_email"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let space = envelope
+        .pointer("/space/name")
+        .or_else(|| envelope.pointer("/chat/space/name"))
+        .or_else(|| envelope.pointer("/message/space/name"))
+        .or_else(|| envelope.pointer("/chat/messagePayload/space/name"))
+        .or_else(|| envelope.get("space_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let message_name = envelope
+        .pointer("/message/name")
+        .or_else(|| envelope.pointer("/chat/messagePayload/message/name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(CardActionInfo {
+        function,
+        params,
+        email,
+        space,
+        message_name,
+    })
+}
+
+fn card_actor_authorized(inner: &Inner, email: &str, space: &str) -> bool {
+    if email.is_empty() {
+        return false;
+    }
+    let mut source = SessionSource::new(PlatformId::new("google_chat"), space);
+    source.chat_type = ChatType::Dm;
+    source.user_id = Some(email.to_owned());
+    source.user_name = Some(email.to_owned());
+    inner.sender_authorized(&source)
+}
+
+async fn handle_card_action(inner: &Arc<Inner>, envelope: &Value) -> Value {
+    let Some(info) = card_action_info(envelope) else {
+        return json!({"text": "Unsupported card action."});
+    };
+    if !info.function.starts_with("hermes_") {
+        return json!({"text": "This card action is not supported by this gateway."});
+    }
+    if !card_actor_authorized(inner, &info.email, &info.space) {
+        return json!({"text": "You are not authorized to answer this prompt."});
+    }
+    match info.function.as_str() {
+        "hermes_approval" => {
+            let request_id = info.params.get("request_id").cloned().unwrap_or_default();
+            let raw_choice = info.params.get("choice").map(String::as_str).unwrap_or("");
+            let mapped = match raw_choice {
+                "approve" | "once" => "once",
+                "deny" => "deny",
+                _ => return json!({"text": "Unknown approval action."}),
+            };
+            let Some((_, prompt_choice)) = crate::approval::prompt_choice(mapped) else {
+                return json!({"text": "Unknown approval action."});
+            };
+            let registry = inner
+                .approval_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let Some(registry) = registry else {
+                return json!({"text": "Approval prompt is unavailable."});
+            };
+            match registry.resolve_request_for_actor(
+                &request_id,
+                prompt_choice,
+                &info.email,
+                &[],
+                true,
+            ) {
+                Err(refusal) => json!({"text": refusal.text()}),
+                Ok(None) => {
+                    inner
+                        .approval_cards
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&request_id);
+                    json!({"text": "This approval prompt has expired."})
+                }
+                Ok(Some(_)) => {
+                    let label = if raw_choice == "deny" {
+                        "Denied"
+                    } else {
+                        "Approved"
+                    };
+                    let stored = inner
+                        .approval_cards
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&request_id)
+                        .map(|(_, message_id)| message_id)
+                        .or(info.message_name);
+                    if let Some(message_id) = stored {
+                        let _ = inner
+                            .patch_message(&message_id, &json!({"text": format!("✅ {label}")}))
+                            .await;
+                    }
+                    json!({"text": format!("✅ {label}")})
+                }
+            }
+        }
+        "hermes_clarify" => {
+            let clarify_id = info.params.get("clarify_id").cloned().unwrap_or_default();
+            let choice = info.params.get("choice").cloned().unwrap_or_default();
+            let registry = inner
+                .clarify_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let Some(registry) = registry else {
+                return json!({"text": "Clarify prompt is unavailable."});
+            };
+            if choice == "__other__" {
+                return match registry.mark_awaiting_text_from_actor(
+                    &clarify_id,
+                    &info.email,
+                    &[],
+                    true,
+                ) {
+                    Ok(true) => json!({"text": "Reply with your answer as the next message."}),
+                    Ok(false) => json!({"text": "This question has expired."}),
+                    Err(refusal) => json!({"text": refusal.text()}),
+                };
+            }
+            let Some(pending) = registry.get_pending(&clarify_id) else {
+                return json!({"text": "This question has expired."});
+            };
+            let choices = pending.choices.clone().unwrap_or_default();
+            let selected = if let Ok(index) = choice.parse::<usize>() {
+                choices
+                    .get(index)
+                    .map(|value| crate::clarify::strip_recommended(value).trim().to_owned())
+            } else {
+                choices
+                    .iter()
+                    .find(|candidate| {
+                        crate::clarify::strip_recommended(candidate).trim() == choice.trim()
+                            || candidate.trim() == choice.trim()
+                    })
+                    .map(|value| crate::clarify::strip_recommended(value).trim().to_owned())
+            };
+            let Some(selected) = selected else {
+                return json!({"text": "Invalid selection."});
+            };
+            match registry.resolve_from_actor(&clarify_id, &selected, &info.email, &[], true) {
+                Err(refusal) => json!({"text": refusal.text()}),
+                Ok(false) => json!({"text": "This question has expired."}),
+                Ok(true) => {
+                    let stored = inner
+                        .clarify_cards
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&clarify_id)
+                        .map(|(_, message_id)| message_id)
+                        .or(info.message_name);
+                    if let Some(message_id) = stored {
+                        let _ = inner
+                            .patch_message(&message_id, &json!({"text": format!("✅ {selected}")}))
+                            .await;
+                    }
+                    json!({"text": format!("✅ {selected}")})
+                }
+            }
+        }
+        _ => json!({"text": "Unknown card action."}),
+    }
+}
+
 async fn health_handler(State(state): State<Arc<WebhookState>>) -> Response {
     axum::Json(json!({
         "status": "ok",
@@ -2557,6 +2971,10 @@ async fn events_handler(
         .get("ce-type")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
+    if card_action_info(&envelope).is_some() {
+        let response = handle_card_action(&state.inner, &envelope).await;
+        return axum::Json(response).into_response();
+    }
     if let Some(event) = state.inner.handle_event(&envelope, ce_type).await {
         let _ = state.inbound.send(event).await;
     }
@@ -2569,6 +2987,95 @@ impl Platform for GoogleChatPlatform {
         PlatformId::new("google_chat")
     }
 
+    fn attach_approval_registry(
+        &self,
+        registry: std::sync::Arc<crate::approval::ApprovalRegistry>,
+    ) {
+        *self
+            .inner
+            .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn attach_clarify_registry(&self, registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {
+        *self
+            .inner
+            .clarify_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_approval_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_approval(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_approval_card(chat_id, card, metadata).await
+    }
+
+    async fn retire_approval_card(&self, request_id: &str, notice: &str) {
+        let stored = self
+            .inner
+            .approval_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id);
+        if let Some((_, message_id)) = stored
+            && !notice.trim().is_empty()
+        {
+            let _ = self
+                .inner
+                .patch_message(&message_id, &json!({"text": notice}))
+                .await;
+        }
+    }
+
+    fn renders_clarify_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        multi_select: bool,
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let _ = session_key;
+        if multi_select || choices.is_empty() {
+            let text = crate::platform::format_clarify_prompt(question, choices, multi_select);
+            return self.send(chat_id, &text, None, metadata).await;
+        }
+        self.send_clarify_card(chat_id, question, choices, clarify_id, metadata)
+            .await
+    }
+
+    async fn retire_clarify_card(&self, clarify_id: &str, notice: &str) {
+        let stored = self
+            .inner
+            .clarify_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(clarify_id);
+        if let Some((_, message_id)) = stored
+            && !notice.trim().is_empty()
+        {
+            let _ = self
+                .inner
+                .patch_message(&message_id, &json!({"text": notice}))
+                .await;
+        }
+    }
+
     fn capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities {
             supports_edit: true,
@@ -2576,7 +3083,7 @@ impl Platform for GoogleChatPlatform {
             supports_typing: false,
             supports_threads: true,
             supports_media: true,
-            supports_draft_streaming: false,
+            supports_draft_streaming: true,
             max_message_length: Some(self.inner.config.max_message_length),
             length_unit: LengthUnit::Chars,
         }
@@ -2800,6 +3307,102 @@ impl Platform for GoogleChatPlatform {
             return false;
         }
         self.inner.delete_message_api(message_id).await
+    }
+
+    async fn send_draft(
+        &self,
+        chat_id: &str,
+        draft_id: i64,
+        content: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if content.is_empty() {
+            return SendResult::ok(None);
+        }
+        let formatted = format_message(content);
+        let max = self.inner.config.max_message_length.max(1);
+        let text: String = if formatted.chars().count() > max {
+            let mut truncated: String = formatted.chars().take(max.saturating_sub(1)).collect();
+            truncated.push('…');
+            truncated
+        } else {
+            formatted
+        };
+        let key = (chat_id.to_owned(), draft_id);
+        let existing = self
+            .inner
+            .draft_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(message_id) = existing {
+            match self
+                .inner
+                .patch_message(&message_id, &json!({"text": text}))
+                .await
+            {
+                Ok(response) => {
+                    return SendResult::ok(
+                        response
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or(Some(message_id)),
+                    );
+                }
+                Err(error) if error.status == 404 => {
+                    self.inner
+                        .draft_messages
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                }
+                Err(error) => {
+                    let mut failed = SendResult::failed(error.to_string(), error.kind());
+                    failed.retry_after_secs = error.retry_after;
+                    return failed;
+                }
+            }
+        }
+        let thread_id = self.inner.resolve_thread_id(None, metadata, Some(chat_id));
+        if let Some(thread_id) = thread_id.as_deref()
+            && !valid_thread_id(thread_id)
+        {
+            return SendResult::failed(
+                "thread_id must match 'spaces/<id>/threads/<id>'",
+                SendErrorKind::BadFormat,
+            );
+        }
+        let mut body = json!({"text": text});
+        if let Some(thread_id) = thread_id {
+            body["thread"] = json!({"name": thread_id});
+        }
+        match self.inner.create_message(chat_id, &body).await {
+            Ok(response) => {
+                let id = response
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(id) = id.clone() {
+                    let mut drafts = self
+                        .inner
+                        .draft_messages
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if drafts.len() >= 64 {
+                        drafts.clear();
+                    }
+                    drafts.insert(key, id);
+                }
+                SendResult::ok(id)
+            }
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
     }
 
     async fn send_media(
