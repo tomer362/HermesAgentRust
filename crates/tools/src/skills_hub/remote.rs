@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::cache::IndexCache;
 use super::hermes_index::{DEFAULT_HERMES_INDEX_URL, HermesIndexSource};
 use super::http::HubClient;
 use super::registries::{BrowseShSource, LobeHubSource, WellKnownSource};
@@ -151,6 +152,10 @@ impl HubRouter {
             .with_bases(&settings.api_base, &settings.raw_base)
             .with_token(settings.github_token.clone())
             .with_taps(taps);
+        let cache = settings
+            .index_cache_dir
+            .as_ref()
+            .map(|dir| IndexCache::with_default_ttl(dir.clone()));
         let mut sources: Vec<Box<dyn SkillSource>> = Vec::new();
         if let Some(optional_dir) = settings.optional_dir.clone() {
             sources.push(Box::new(OfficialSource::new(
@@ -176,18 +181,17 @@ impl HubRouter {
             sources.push(Box::new(WellKnownSource::new(client.clone())));
             sources.push(Box::new(UrlSource::new(client.clone())));
             sources.push(Box::new(github));
-            sources.push(Box::new(ClawHubSource::new(
-                client.clone(),
-                &settings.clawhub_base,
-            )));
-            sources.push(Box::new(LobeHubSource::new(
-                client.clone(),
-                &settings.lobehub_base,
-            )));
-            sources.push(Box::new(BrowseShSource::new(
-                client,
-                &settings.browse_sh_base,
-            )));
+            sources.push(Box::new(
+                ClawHubSource::new(client.clone(), &settings.clawhub_base)
+                    .with_cache(cache.clone()),
+            ));
+            sources.push(Box::new(
+                LobeHubSource::new(client.clone(), &settings.lobehub_base)
+                    .with_cache(cache.clone()),
+            ));
+            sources.push(Box::new(
+                BrowseShSource::new(client, &settings.browse_sh_base).with_cache(cache),
+            ));
         }
         Self { sources }
     }

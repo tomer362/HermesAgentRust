@@ -178,7 +178,21 @@ class RemotePluginContext:
         read_only: Optional[bool] = None,
         **kwargs: Any,
     ) -> Registration:
-        del check_fn, requires_env, is_async, emoji, default_platforms, kwargs
+        del check_fn, requires_env, is_async, emoji, kwargs
+        if default_platforms is None:
+            raw_platforms = []
+        elif isinstance(default_platforms, str):
+            raw_platforms = [default_platforms]
+        elif isinstance(default_platforms, (list, tuple, set, frozenset)):
+            raw_platforms = list(default_platforms)
+        else:
+            raw_platforms = []
+        platforms = []
+        for value in raw_platforms:
+            if isinstance(value, str):
+                clean = value.strip()
+                if clean and len(clean) <= 64 and clean not in platforms:
+                    platforms.append(clean)
         if not isinstance(name, str) or not name.strip():
             raise self._refuse("a tool with an empty name")
         name = name.strip()
@@ -207,6 +221,7 @@ class RemotePluginContext:
             "requires_approval": bool(requires_approval),
             "read_only": bool(effect_value in {"read_only", "readonly", "read-only"}),
             "override": bool(override),
+            "default_platforms": platforms,
         }
         previous = self._state.tools.get(name)
         self._state.tools[name] = {"meta": metadata, "handler": handler}

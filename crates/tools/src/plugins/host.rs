@@ -268,6 +268,10 @@ pub struct PluginToolRegistration {
     pub requires_approval: bool,
     /// The tool was allowed to replace a built-in/earlier registration (operator grant).
     pub override_builtin: bool,
+    /// Platforms this tool's toolset defaults on for (`register_tool(default_platforms=...)`).
+    /// Empty means every platform; a toolset is platform-scoped only when every tool names
+    /// platforms (union), matching upstream `get_plugin_toolset_default_platforms`.
+    pub default_platforms: Vec<String>,
 }
 
 impl PluginToolRegistration {
@@ -323,6 +327,10 @@ impl PluginTool {
 
     pub fn overrides_builtin(&self) -> bool {
         self.registration.override_builtin
+    }
+
+    pub fn default_platforms(&self) -> &[String] {
+        &self.registration.default_platforms
     }
 
     pub fn registration(&self) -> &PluginToolRegistration {
@@ -1618,6 +1626,22 @@ impl PluginHost {
                 .chars()
                 .take(64)
                 .collect::<String>();
+            let default_platforms = item
+                .get("default_platforms")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    let mut seen = BTreeSet::new();
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|platform| !platform.is_empty() && platform.len() <= 64)
+                        .filter(|platform| seen.insert((*platform).to_owned()))
+                        .map(str::to_owned)
+                        .take(32)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let effect = parse_effect(item, |warning| {
                 self.push_diagnostic(Some(&plugin_key), DiagnosticLevel::Warning, warning)
             });
@@ -1637,6 +1661,7 @@ impl PluginHost {
                 effect,
                 requires_approval,
                 override_builtin,
+                default_platforms,
             });
         }
         tools
@@ -1658,6 +1683,55 @@ impl PluginHost {
             }
         }
         tools
+    }
+
+    /// Plugin toolsets that default on only for some platforms: toolset -> the union of the
+    /// `default_platforms` its tools were registered with. A toolset absent here defaults on
+    /// everywhere (including when any tool in it left `default_platforms` empty).
+    pub async fn toolset_default_platforms(&self) -> BTreeMap<String, Vec<String>> {
+        let state = self.state.lock().await;
+        let mut scoped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut everywhere: BTreeSet<String> = BTreeSet::new();
+        for key in &state.order {
+            let Some(plugin) = state.plugins.get(key) else {
+                continue;
+            };
+            if !plugin.loaded || plugin.load_failed {
+                continue;
+            }
+            for tool in &plugin.tools {
+                if tool.default_platforms.is_empty() {
+                    everywhere.insert(tool.toolset.clone());
+                } else {
+                    scoped
+                        .entry(tool.toolset.clone())
+                        .or_default()
+                        .extend(tool.default_platforms.iter().cloned());
+                }
+            }
+        }
+        scoped
+            .into_iter()
+            .filter(|(toolset, _)| !everywhere.contains(toolset))
+            .map(|(toolset, platforms)| (toolset, platforms.into_iter().collect()))
+            .collect()
+    }
+
+    /// Plugin tools allowed on `platform` (toolsets scoped to other platforms are omitted).
+    pub async fn plugin_tools_for_platform(self: &Arc<Self>, platform: &str) -> Vec<PluginTool> {
+        let scoped = self.toolset_default_platforms().await;
+        let wanted = platform.trim().to_ascii_lowercase();
+        self.plugin_tools()
+            .await
+            .into_iter()
+            .filter(|tool| {
+                scoped.get(tool.toolset()).is_none_or(|platforms| {
+                    platforms
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(&wanted))
+                })
+            })
+            .collect()
     }
 
     pub async fn tool_registrations(&self) -> Vec<PluginToolRegistration> {
@@ -2551,6 +2625,41 @@ fn block_directive(message: &str) -> Value {
         "action": "block",
         "message": bound_error_text(&sanitize_error(message)),
     })
+}
+
+/// Load a profile's plugin host and attach its platform-allowed tools and read-only skills to
+/// `tools` (shared by gateway/RPC turn preparation). Returns the host so the caller keeps the
+/// worker alive for the turn; discovery/load failures leave `tools` unchanged.
+pub async fn attach_profile_plugins(
+    profile: &Path,
+    platform: &str,
+    mut tools: crate::Tools,
+) -> (crate::Tools, Option<Arc<PluginHost>>) {
+    let host = match PluginHost::load_profile(profile).await {
+        Ok(host) => Arc::new(host),
+        Err(_) => return (tools, None),
+    };
+    let plugin_tools = host.plugin_tools_for_platform(platform).await;
+    if !plugin_tools.is_empty() {
+        tools = tools.with_plugin_tools(plugin_tools);
+    }
+    let plugin_skills: Vec<crate::skills_tool::PluginSkill> = host
+        .skill_registrations()
+        .await
+        .into_iter()
+        .map(|skill| crate::skills_tool::PluginSkill {
+            qualified_name: skill.qualified_name,
+            namespace: skill.namespace,
+            name: skill.name,
+            path: skill.path,
+            description: skill.description,
+            frontmatter: skill.frontmatter.as_object().cloned().unwrap_or_default(),
+        })
+        .collect();
+    if !plugin_skills.is_empty() {
+        tools = tools.with_plugin_skills(plugin_skills);
+    }
+    (tools, Some(host))
 }
 
 #[cfg(test)]
