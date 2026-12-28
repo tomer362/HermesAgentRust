@@ -335,35 +335,49 @@ fn setup_agent(root: &Path, console: &mut Console<'_>) -> Result<()> {
     Ok(())
 }
 
-fn setup_telemetry(root: &Path, console: &mut Console<'_>) -> Result<()> {
-    let source = read_config(root)?;
-    let merged = doc::merged_config_for_profile(root, &source)?;
-    let enabled = doc::get_path(&merged, "telemetry.shared_metrics.enabled")
+/// `(collection_enabled, send_enabled)` from a merged config document
+/// (`tools_config.py::_shared_metrics_state`).
+pub(crate) fn shared_metrics_state(config: &Value) -> (bool, bool) {
+    let enabled = doc::get_path(config, "telemetry.shared_metrics.enabled")
         .ok()
         .flatten()
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let send = doc::get_path(&merged, "telemetry.shared_metrics.send")
+    let send = doc::get_path(config, "telemetry.shared_metrics.send")
         .ok()
         .flatten()
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let sharing = enabled && send;
-    console.line("Shared metrics contain only bounded counters (activity, session length,");
-    console.line("outcomes, error classes, model routes and token totals); never prompts,");
-    console.line("files, paths or setting values.");
-    console.blank();
-    let default_str = if sharing { "Y/n" } else { "y/N" };
-    let answer = console
-        .ask(&format!("Send shared metrics to Nous? [{default_str}]: "))
-        .unwrap_or_default()
-        .to_lowercase();
-    let share = match answer.as_str() {
-        "" => sharing,
-        "y" | "yes" => true,
-        "n" | "no" => false,
-        _ => sharing,
+    (enabled, send)
+}
+
+/// Menu row for shared metrics (`tools_config.py::_shared_metrics_menu_label`): collect-only
+/// profiles keep their state and are named rather than shown as off.
+pub(crate) fn shared_metrics_label(config: &Value) -> String {
+    let (enabled, send) = shared_metrics_state(config);
+    let state = if !enabled {
+        "off"
+    } else if send {
+        "sending to Nous"
+    } else {
+        "collecting locally"
     };
+    format!("Configure shared metrics  ({state})")
+}
+
+/// The explanation lines printed by `setup_telemetry` and the `hermes tools` menu row.
+pub(crate) fn shared_metrics_intro() -> [&'static str; 3] {
+    [
+        "Shared metrics contain only bounded counters (activity, session length,",
+        "outcomes, error classes, model routes and token totals); never prompts,",
+        "files, paths or setting values.",
+    ]
+}
+
+/// Persist the shared-metrics collection/sending consent toggles through the comment-preserving
+/// editor (`setup_telemetry` / `tools_config._configure_shared_metrics_interactive`).
+pub(crate) fn apply_shared_metrics(root: &Path, share: bool) -> Result<()> {
+    let source = read_config(root)?;
     let mut updated = doc::set_text(
         &source,
         "telemetry.shared_metrics.enabled",
@@ -378,7 +392,31 @@ fn setup_telemetry(root: &Path, console: &mut Console<'_>) -> Result<()> {
         false,
     )
     .context("write telemetry.shared_metrics.send")?;
-    crate::config_cmd::write_config(root, &updated)?;
+    crate::config_cmd::write_config(root, &updated)
+}
+
+fn setup_telemetry(root: &Path, console: &mut Console<'_>) -> Result<()> {
+    let source = read_config(root)?;
+    let merged = doc::merged_config_for_profile(root, &source)?;
+    let (enabled, send) = shared_metrics_state(&merged);
+    let sharing = enabled && send;
+    let lines = shared_metrics_intro();
+    for line in lines {
+        console.line(line);
+    }
+    console.blank();
+    let default_str = if sharing { "Y/n" } else { "y/N" };
+    let answer = console
+        .ask(&format!("Send shared metrics to Nous? [{default_str}]: "))
+        .unwrap_or_default()
+        .to_lowercase();
+    let share = match answer.as_str() {
+        "" => sharing,
+        "y" | "yes" => true,
+        "n" | "no" => false,
+        _ => sharing,
+    };
+    apply_shared_metrics(root, share)?;
     if share {
         console.line("\u{2713} Shared metrics sent to Nous once a day.");
     } else {
