@@ -286,6 +286,7 @@ fn serve_gzip(body: Vec<u8>) -> String {
     receiver.recv().unwrap()
 }
 
+#[cfg(unix)]
 fn serve_mutable(initial: String) -> (String, Arc<Mutex<String>>) {
     let state = Arc::new(Mutex::new(initial));
     let (sender, receiver) = std::sync::mpsc::channel();
