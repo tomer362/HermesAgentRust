@@ -1,0 +1,561 @@
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+fn cli(state: &Path, home: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .arg("--state-dir")
+        .arg(state)
+        .args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("HERMES_NONINTERACTIVE");
+    if cfg!(windows) {
+        for var in ["SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(var) {
+                command.env(var, value);
+            }
+        }
+    }
+    command.output().unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn parse_yaml(path: &Path) -> serde_json::Value {
+    hermes_config::document::parse_document(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn bare_migrate_detects_agents_and_reports_the_named_commands() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let empty = cli(&state, &home, &["migrate"]);
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    assert!(
+        stdout(&empty).contains("No other agent setup found on this computer"),
+        "{}",
+        stdout(&empty)
+    );
+    assert!(stdout(&empty).contains("hermes migrate claude-code"));
+
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join("Downloads")).unwrap();
+    std::fs::write(home.join("Downloads/grok-bot-export.json"), "{}").unwrap();
+    let found = cli(&state, &home, &["migrate"]);
+    assert!(found.status.success(), "{}", stderr(&found));
+    let text = stdout(&found);
+    let sep = std::path::MAIN_SEPARATOR;
+    assert!(
+        text.contains(&format!(
+            "Found: Claude Code (~{sep}.claude), Grok Bot (~{sep}Downloads{sep}grok-bot-export.json)"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("hermes migrate claude-code") && text.contains("hermes migrate grok-bot"),
+        "{text}"
+    );
+}
+
+#[test]
+fn claude_code_preview_then_apply_imports_memories_rules_mcp_skills_and_manifest() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    let source = home.join(".claude");
+    std::fs::create_dir_all(source.join("skills/demo")).unwrap();
+    std::fs::write(source.join("CLAUDE.md"), "Always answer briefly.\n").unwrap();
+    std::fs::write(
+        source.join("settings.json"),
+        r#"{
+  "permissions": {
+    "allow": ["Bash(npm run test:*)", "Read(./secret)"],
+    "deny": ["Bash(rm -rf:*)"]
+  },
+  "mcpServers": {
+    "local": {"command": "npx", "args": ["demo"], "env": {"API_KEY": "secret", "MODE": "safe"}}
+  }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers": {"remote": {"url": "https://example.test/mcp", "headers": {"Authorization": "Bearer secret", "X-Trace": "1"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("skills/demo/SKILL.md"),
+        "---\nname: demo\n---\n# demo\n",
+    )
+    .unwrap();
+    let source_str = source.to_str().unwrap();
+
+    let dry = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "claude-code",
+            "--source",
+            source_str,
+            "--dry-run",
+        ],
+    );
+    assert!(dry.status.success(), "{} {}", stdout(&dry), stderr(&dry));
+    let preview = stdout(&dry);
+    assert!(
+        preview.contains("Import preview (Claude Code)"),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("stripped secret-like MCP value: local.env.API_KEY"),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("stripped secret-like MCP value: remote.headers.Authorization"),
+        "{preview}"
+    );
+    assert!(preview.contains("Dry run"), "{preview}");
+    assert!(!state.join("config.yaml").exists());
+    assert!(!state.join("memories/MEMORY.md").exists());
+    assert!(!state.join("import-sync.json").exists());
+
+    let apply = cli(
+        &state,
+        &home,
+        &["migrate", "claude-code", "--source", source_str, "-y"],
+    );
+    assert!(
+        apply.status.success(),
+        "{} {}",
+        stdout(&apply),
+        stderr(&apply)
+    );
+    assert!(
+        stdout(&apply).contains("Imported Claude Code setup"),
+        "{}",
+        stdout(&apply)
+    );
+    assert!(
+        std::fs::read_to_string(state.join("memories/MEMORY.md"))
+            .unwrap()
+            .contains("Always answer briefly.")
+    );
+    let config = parse_yaml(&state.join("config.yaml"));
+    assert_eq!(
+        config["command_allowlist"],
+        serde_json::json!(["npm run test*"])
+    );
+    assert_eq!(config["approvals"]["deny"], serde_json::json!(["rm -rf*"]));
+    assert_eq!(
+        config["mcp_servers"]["local"]["env"],
+        serde_json::json!({"MODE": "safe"})
+    );
+    assert_eq!(
+        config["mcp_servers"]["remote"]["headers"],
+        serde_json::json!({"X-Trace": "1"})
+    );
+    let config_text = std::fs::read_to_string(state.join("config.yaml")).unwrap();
+    assert!(!config_text.contains("secret"), "{config_text}");
+    assert!(
+        state
+            .join("skills/claude-code-imports/demo/SKILL.md")
+            .is_file()
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("import-sync.json")).unwrap())
+            .unwrap();
+    let entry = &manifest["agents"]["claude-code"];
+    assert_eq!(entry["source"], source_str);
+    assert_eq!(entry["digest"].as_str().unwrap().len(), 64);
+    assert_eq!(entry["imported_skills"], serde_json::json!(["demo"]));
+
+    // A second apply keeps existing conflicts unless --overwrite is passed.
+    let again = cli(
+        &state,
+        &home,
+        &["migrate", "claude-code", "--source", source_str, "-y"],
+    );
+    assert!(again.status.success(), "{}", stdout(&again));
+    assert!(
+        stdout(&again).contains("skill 'demo' already exists"),
+        "{}",
+        stdout(&again)
+    );
+    assert!(
+        stdout(&again).contains("MCP server 'local' already exists"),
+        "{}",
+        stdout(&again)
+    );
+}
+
+#[test]
+fn codex_toml_mcp_memories_and_skills_import() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    let source = home.join(".codex");
+    std::fs::create_dir_all(source.join("memories")).unwrap();
+    std::fs::create_dir_all(source.join("skills/s1")).unwrap();
+    std::fs::write(source.join("AGENTS.md"), "Be precise.\n").unwrap();
+    std::fs::write(source.join("memories/note.md"), "Remember X.\n").unwrap();
+    std::fs::write(
+        source.join("config.toml"),
+        "[mcp_servers.demo]\ncommand = \"npx\"\nargs = [\"-y\", \"demo\"]\n\n[mcp_servers.demo.env]\nGITHUB_TOKEN = \"secret\"\nMODE = \"safe\"\n",
+    )
+    .unwrap();
+    std::fs::write(source.join("skills/s1/SKILL.md"), "# s1\n").unwrap();
+    let output = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "codex",
+            "--source",
+            source.to_str().unwrap(),
+            "-y",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{} {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let memory = std::fs::read_to_string(state.join("memories/MEMORY.md")).unwrap();
+    assert!(
+        memory.contains("Be precise.") && memory.contains("Remember X."),
+        "{memory}"
+    );
+    let config = parse_yaml(&state.join("config.yaml"));
+    assert_eq!(config["mcp_servers"]["demo"]["command"], "npx");
+    assert_eq!(
+        config["mcp_servers"]["demo"]["env"],
+        serde_json::json!({"MODE": "safe"})
+    );
+    assert!(state.join("skills/codex-imports/s1/SKILL.md").is_file());
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("import-sync.json")).unwrap())
+            .unwrap();
+    assert!(manifest["agents"]["codex"]["digest"].is_string());
+}
+
+#[test]
+fn cursor_rules_skills_mcp_and_overwrite_semantics() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    let source = home.join(".cursor");
+    std::fs::create_dir_all(source.join("rules")).unwrap();
+    std::fs::create_dir_all(source.join("skills/cat/land-it")).unwrap();
+    std::fs::write(source.join("AGENTS.md"), "Cursor instructions.\n").unwrap();
+    std::fs::write(
+        source.join("rules/style.mdc"),
+        "---\ndescription: routing only\n---\nUse tabs.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("mcp.json"),
+        r#"{"mcpServers": {"cursor-srv": {"command": "node", "env": {"API_TOKEN": "secret", "PLAIN": "1"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("skills/cat/land-it/SKILL.md"), "# land it v1\n").unwrap();
+    let output = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "cursor",
+            "--source",
+            source.to_str().unwrap(),
+            "-y",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{} {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let memory = std::fs::read_to_string(state.join("memories/MEMORY.md")).unwrap();
+    assert!(memory.contains("Cursor instructions."), "{memory}");
+    assert!(memory.contains("Use tabs."), "{memory}");
+    assert!(!memory.contains("description: routing only"), "{memory}");
+    let config = parse_yaml(&state.join("config.yaml"));
+    assert_eq!(
+        config["mcp_servers"]["cursor-srv"]["env"],
+        serde_json::json!({"PLAIN": "1"})
+    );
+    let skill = state.join("skills/cursor-imports/land-it/SKILL.md");
+    assert_eq!(std::fs::read_to_string(&skill).unwrap(), "# land it v1\n");
+
+    // Change sources, re-import without overwrite: conflicts are kept.
+    std::fs::write(source.join("skills/cat/land-it/SKILL.md"), "# land it v2\n").unwrap();
+    std::fs::write(
+        source.join("mcp.json"),
+        r#"{"mcpServers": {"cursor-srv": {"command": "node2"}}}"#,
+    )
+    .unwrap();
+    let kept = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "cursor",
+            "--source",
+            source.to_str().unwrap(),
+            "-y",
+        ],
+    );
+    assert!(kept.status.success(), "{}", stdout(&kept));
+    assert_eq!(std::fs::read_to_string(&skill).unwrap(), "# land it v1\n");
+    assert_eq!(
+        parse_yaml(&state.join("config.yaml"))["mcp_servers"]["cursor-srv"]["command"],
+        "node"
+    );
+
+    let overwrite = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "cursor",
+            "--source",
+            source.to_str().unwrap(),
+            "--overwrite",
+            "-y",
+        ],
+    );
+    assert!(overwrite.status.success(), "{}", stdout(&overwrite));
+    assert_eq!(std::fs::read_to_string(&skill).unwrap(), "# land it v2\n");
+    assert_eq!(
+        parse_yaml(&state.join("config.yaml"))["mcp_servers"]["cursor-srv"]["command"],
+        "node2"
+    );
+}
+
+#[test]
+fn openclaw_import_maps_persona_memory_model_and_gates_secrets() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let source = home.join(".openclaw");
+    std::fs::create_dir_all(source.join("workspace/skills/oc")).unwrap();
+    std::fs::write(source.join("SOUL.md"), "workspace stray\n").unwrap();
+    std::fs::write(source.join("workspace/SOUL.md"), "OpenClaw soul\n").unwrap();
+    std::fs::write(
+        source.join("workspace/MEMORY.md"),
+        "mem one\n\u{00a7}\nmem two\n",
+    )
+    .unwrap();
+    std::fs::write(source.join("workspace/USER.md"), "user fact\n").unwrap();
+    std::fs::write(source.join("workspace/skills/oc/SKILL.md"), "# oc\n").unwrap();
+    std::fs::write(
+        source.join("openclaw.json"),
+        r#"{
+  "agents": {"defaults": {"model": "openrouter/qwen3", "timeoutSeconds": 120, "userTimezone": "UTC"}},
+  "mcp": {"servers": {"local": {"command": "npx", "env": {"SECRET_TOKEN": "s", "SAFE": "1"}}}}
+}"#,
+    )
+    .unwrap();
+    std::fs::write(source.join(".env"), "OPENROUTER_API_KEY=sk-or-secret\n").unwrap();
+
+    let state = temp.path().join("state");
+    let without = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "openclaw",
+            "--source",
+            source.to_str().unwrap(),
+            "-y",
+        ],
+    );
+    assert!(
+        without.status.success(),
+        "{} {}",
+        stdout(&without),
+        stderr(&without)
+    );
+    assert!(
+        stdout(&without).contains("API key/token candidate(s) were not imported"),
+        "{}",
+        stdout(&without)
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("SOUL.md")).unwrap(),
+        "OpenClaw soul\n"
+    );
+    let memory = std::fs::read_to_string(state.join("memories/MEMORY.md")).unwrap();
+    assert!(
+        memory.contains("mem one") && memory.contains("mem two"),
+        "{memory}"
+    );
+    let user = std::fs::read_to_string(state.join("memories/USER.md")).unwrap();
+    assert!(user.contains("user fact"), "{user}");
+    let config = parse_yaml(&state.join("config.yaml"));
+    assert_eq!(config["model"]["provider"], "openrouter");
+    assert_eq!(config["model"]["default"], "qwen3");
+    assert_eq!(config["agent"]["max_turns"], 12);
+    assert_eq!(config["timezone"], "UTC");
+    assert_eq!(
+        config["mcp_servers"]["local"]["env"],
+        serde_json::json!({"SAFE": "1"})
+    );
+    assert!(state.join("skills/openclaw-imports/oc/SKILL.md").is_file());
+    assert!(
+        !std::fs::read_to_string(state.join(".env"))
+            .unwrap_or_default()
+            .contains("OPENROUTER_API_KEY")
+    );
+
+    let state_with = temp.path().join("state-with");
+    let with = cli(
+        &state_with,
+        &home,
+        &[
+            "migrate",
+            "openclaw",
+            "--source",
+            source.to_str().unwrap(),
+            "--migrate-secrets",
+            "-y",
+        ],
+    );
+    assert!(with.status.success(), "{} {}", stdout(&with), stderr(&with));
+    let env = std::fs::read_to_string(state_with.join(".env")).unwrap();
+    assert!(env.contains("OPENROUTER_API_KEY=sk-or-secret"), "{env}");
+    assert!(!stdout(&with).contains("sk-or-secret"));
+}
+
+#[test]
+fn grok_bot_export_imports_and_refuses_credential_keys() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let export = temp.path().join("grok-bot-export.json");
+    std::fs::write(
+        &export,
+        r#"{
+  "instructions": "Grok Bot persona",
+  "memories": ["grok memory"],
+  "user_facts": ["grok fact"],
+  "mcp_servers": {"g": {"command": "npx", "env": {"TOKEN": "bad", "KEEP": "1"}}}
+}"#,
+    )
+    .unwrap();
+    let imported = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "grok-bot",
+            "--source",
+            export.to_str().unwrap(),
+            "-y",
+        ],
+    );
+    assert!(
+        imported.status.success(),
+        "{} {}",
+        stdout(&imported),
+        stderr(&imported)
+    );
+    assert!(stdout(&imported).contains("stripped secret-like MCP value: g.env.TOKEN"));
+    assert_eq!(
+        std::fs::read_to_string(state.join("SOUL.md")).unwrap(),
+        "Grok Bot persona"
+    );
+    assert!(
+        std::fs::read_to_string(state.join("memories/MEMORY.md"))
+            .unwrap()
+            .contains("grok memory")
+    );
+    assert!(
+        std::fs::read_to_string(state.join("memories/USER.md"))
+            .unwrap()
+            .contains("grok fact")
+    );
+    let config = parse_yaml(&state.join("config.yaml"));
+    assert_eq!(
+        config["mcp_servers"]["g"]["env"],
+        serde_json::json!({"KEEP": "1"})
+    );
+
+    let bad_state = temp.path().join("bad-state");
+    let bad_export = temp.path().join("bad.json");
+    std::fs::write(&bad_export, r#"{"api_key": "sk-secret-value"}"#).unwrap();
+    let refused = cli(
+        &bad_state,
+        &home,
+        &[
+            "migrate",
+            "grok-bot",
+            "--source",
+            bad_export.to_str().unwrap(),
+            "-y",
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("credential-looking key 'api_key'"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!bad_state.join("SOUL.md").exists());
+}
+
+#[test]
+fn openbot_workspace_imports_persona_memories_and_skills() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    let agents = home.join("OpenBot/Agents");
+    std::fs::create_dir_all(agents.join("agent1/skills/s")).unwrap();
+    std::fs::write(agents.join("agent1/AGENTS.md"), "Agent one persona\n").unwrap();
+    std::fs::write(agents.join("agent1/MEMORY.md"), "agent memory\n").unwrap();
+    std::fs::write(agents.join("agent1/skills/s/SKILL.md"), "# s\n").unwrap();
+    let output = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "openbot",
+            "--source",
+            agents.to_str().unwrap(),
+            "--bot",
+            "agent1",
+            "-y",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{} {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("SOUL.md")).unwrap(),
+        "Agent one persona\n"
+    );
+    assert!(
+        std::fs::read_to_string(state.join("memories/MEMORY.md"))
+            .unwrap()
+            .contains("agent memory")
+    );
+    assert!(state.join("skills/openbot-imports/s/SKILL.md").is_file());
+}

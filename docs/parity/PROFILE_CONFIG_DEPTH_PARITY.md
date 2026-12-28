@@ -109,6 +109,9 @@ config migration, `--sync-imports`, Relay config migration, and profile transfer
 
 ## Tests added
 
+- `crates/config/src/profile_channels.rs` / `profile_provision.rs` unit tests and the CLI/dashboard
+  tests listed in `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md` cover channel stripping,
+  MCP/model/`keep_skills` provisioning, transfer excludes and config migration consistency.
 - `crates/config/src/profile_transfer.rs` unit tests: credential path/store-copy matching, tar.gz
   round-trip with PAX long names/symlinks, secret-envelope masking, traversal rejection, export
   exclusion/scrub/import round-trip with permissions, default root allow-list, escaping-symlink
@@ -129,12 +132,13 @@ config migration, `--sync-imports`, Relay config migration, and profile transfer
 
 ## Known gaps
 
-- Clone/import config migration now runs through a hook installed by the CLI; library-only callers
-  constructing `Profiles` without a host process installing the hook still copy an outdated config
-  as-is (existing comments/multiplex stripping preserved).
-- Credential mirroring/auth sharing, channel stripping/`--clone-channels`, hub skill seeding,
-  MCP server seeding and model/`keep_skills` provisioning options remain outside this slice.
-  `--sync-imports` now carries the import-agent sync manifest on config clones.
+- Credential mirroring/auth sharing (`mirror_credentials`, `share_auth`, `--isolated-auth`,
+  `--no-credentials`, voice/auth mirroring), hub skill installs (reported as a warning), and
+  dynamic plugin channel-inventory hooks remain open; see
+  `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md` for the bounded clone/provision/agent
+  import slice and its gaps.
+- Library-only config migration requires the CLI-installed hook; dashboard unit tests constructing
+  `Profiles` directly do not auto-migrate until a host process installs it.
 - Dashboard profile model pinning (`PUT /api/profiles/{name}/model`), describe-auto, wrapper
   alias creation/removal on dashboard rename/import, setup-command/open-terminal, and live
   multiplexer hot-serving remain unported.
