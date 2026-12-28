@@ -31,7 +31,8 @@ pub trait RequirementProbe {
     }
     /// Resolve the Docker/Podman executable (`find_docker` install-location fallback on hosts).
     fn find_docker(&self) -> Option<PathBuf> {
-        self.find_binary("docker").or_else(|| self.find_binary("podman"))
+        self.find_binary("docker")
+            .or_else(|| self.find_binary("podman"))
     }
     fn home_file_exists(&self, relative: &str) -> bool {
         home_dir().join(relative).exists()
@@ -461,10 +462,7 @@ fn requirement_details(
                 ),
             ];
             if !config.ssh_agent.trim().is_empty() {
-                details.push((
-                    "SSH agent".into(),
-                    config.ssh_agent.trim().to_owned(),
-                ));
+                details.push(("SSH agent".into(), config.ssh_agent.trim().to_owned()));
             }
             if !config.ssh_options.is_empty() {
                 details.push(("SSH options".into(), config.ssh_options.join(", ")));
@@ -784,9 +782,7 @@ mod tests {
         stopped.binaries.insert("docker".into(), true);
         let error = check_requirements_with("docker", &config, &stopped).unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("Docker daemon is not running"),
+            error.to_string().contains("Docker daemon is not running"),
             "{error}"
         );
         let report = check_requirement_report_with("docker", &config, &stopped);
@@ -795,7 +791,8 @@ mod tests {
             report
                 .detail_lines()
                 .iter()
-                .any(|line| line == "Docker CLI: found (Docker, daemon probe runs on requirement check)"),
+                .any(|line| line
+                    == "Docker CLI: found (Docker, daemon probe runs on requirement check)"),
             "{:?}",
             report.details
         );

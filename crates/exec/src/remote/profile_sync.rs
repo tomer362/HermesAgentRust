@@ -199,7 +199,9 @@ fn resolve_credential_file(profile: &Path, raw: &str) -> Option<(String, String)
         return None;
     }
     let root = fs::canonicalize(profile).ok()?;
-    let candidate = parts.iter().fold(profile.to_path_buf(), |path, part| path.join(part));
+    let candidate = parts
+        .iter()
+        .fold(profile.to_path_buf(), |path, part| path.join(part));
     let resolved = fs::canonicalize(&candidate).ok()?;
     let metadata = fs::metadata(&resolved).ok()?;
     if !metadata.is_file() || !resolved.starts_with(&root) {
@@ -210,24 +212,17 @@ fn resolve_credential_file(profile: &Path, raw: &str) -> Option<(String, String)
         .ok()?
         .components()
         .filter_map(|component| match component {
-            std::path::Component::Normal(part) => {
-                Some(part.to_string_lossy().into_owned())
-            }
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
             _ => None,
         })
         .collect();
     let service_token = canonical_parts.len() == 1
         && resolved.parent() == Some(root.as_path())
         && MOUNTABLE_SERVICE_TOKENS.contains(&canonical_parts[0].as_str());
-    if !service_token
-        && (is_master_store(&parts) || is_master_store(&canonical_parts))
-    {
+    if !service_token && (is_master_store(&parts) || is_master_store(&canonical_parts)) {
         return None;
     }
-    Some((
-        resolved.display().to_string(),
-        posix_join(&parts),
-    ))
+    Some((resolved.display().to_string(), posix_join(&parts)))
 }
 
 fn is_master_store(parts: &[String]) -> bool {
@@ -248,9 +243,9 @@ fn is_master_store(parts: &[String]) -> bool {
     {
         return true;
     }
-    MASTER_STORE_DIRS.iter().any(|dir| {
-        joined == *dir || joined.starts_with(&format!("{dir}/"))
-    })
+    MASTER_STORE_DIRS
+        .iter()
+        .any(|dir| joined == *dir || joined.starts_with(&format!("{dir}/")))
 }
 
 fn collect_tree(
@@ -301,9 +296,7 @@ fn collect_tree(
         let relative = relative
             .components()
             .filter_map(|component| match component {
-                std::path::Component::Normal(part) => {
-                    Some(part.to_string_lossy().into_owned())
-                }
+                std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -346,18 +339,53 @@ mod tests {
             ],
             1_000_000.0,
         );
-        let remotes: Vec<&str> = plan.files.iter().map(|(_, remote)| remote.as_str()).collect();
-        assert!(remotes.contains(&"/home/dev/.hermes/skills/demo/SKILL.md"), "{remotes:?}");
-        assert!(remotes.contains(&"/home/dev/.hermes/skills/demo/references/api.md"), "{remotes:?}");
-        assert!(!remotes.iter().any(|path| path.contains(".hub")), "{remotes:?}");
-        assert!(remotes.contains(&"/home/dev/.hermes/cache/images/pic.png"), "{remotes:?}");
-        assert!(remotes.contains(&"/home/dev/.hermes/cache/documents/doc.txt"), "{remotes:?}");
-        assert!(remotes.contains(&"/home/dev/.hermes/composer-pastes/p.md"), "{remotes:?}");
-        assert!(remotes.contains(&"/home/dev/.hermes/oauth.json"), "{remotes:?}");
-        assert!(!remotes.iter().any(|path| path.ends_with(".env")), "{remotes:?}");
-        assert!(!remotes.iter().any(|path| path.contains("outside")), "{remotes:?}");
+        let remotes: Vec<&str> = plan
+            .files
+            .iter()
+            .map(|(_, remote)| remote.as_str())
+            .collect();
+        assert!(
+            remotes.contains(&"/home/dev/.hermes/skills/demo/SKILL.md"),
+            "{remotes:?}"
+        );
+        assert!(
+            remotes.contains(&"/home/dev/.hermes/skills/demo/references/api.md"),
+            "{remotes:?}"
+        );
+        assert!(
+            !remotes.iter().any(|path| path.contains(".hub")),
+            "{remotes:?}"
+        );
+        assert!(
+            remotes.contains(&"/home/dev/.hermes/cache/images/pic.png"),
+            "{remotes:?}"
+        );
+        assert!(
+            remotes.contains(&"/home/dev/.hermes/cache/documents/doc.txt"),
+            "{remotes:?}"
+        );
+        assert!(
+            remotes.contains(&"/home/dev/.hermes/composer-pastes/p.md"),
+            "{remotes:?}"
+        );
+        assert!(
+            remotes.contains(&"/home/dev/.hermes/oauth.json"),
+            "{remotes:?}"
+        );
+        assert!(
+            !remotes.iter().any(|path| path.ends_with(".env")),
+            "{remotes:?}"
+        );
+        assert!(
+            !remotes.iter().any(|path| path.contains("outside")),
+            "{remotes:?}"
+        );
         assert_eq!(plan.upload_only.len(), 1);
-        assert!(plan.upload_only[0].ends_with("oauth.json"), "{:?}", plan.upload_only);
+        assert!(
+            plan.upload_only[0].ends_with("oauth.json"),
+            "{:?}",
+            plan.upload_only
+        );
     }
 
     #[test]
@@ -380,9 +408,19 @@ mod tests {
             .unwrap();
         let now_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
         let plan = profile_sync_plan(&profile, "/root/.hermes", &[], now_secs);
-        let remotes: Vec<&str> = plan.files.iter().map(|(_, remote)| remote.as_str()).collect();
-        assert!(remotes.contains(&"/root/.hermes/cache/generated/fresh.bin"), "{remotes:?}");
-        assert!(!remotes.iter().any(|path| path.ends_with("old.bin")), "{remotes:?}");
+        let remotes: Vec<&str> = plan
+            .files
+            .iter()
+            .map(|(_, remote)| remote.as_str())
+            .collect();
+        assert!(
+            remotes.contains(&"/root/.hermes/cache/generated/fresh.bin"),
+            "{remotes:?}"
+        );
+        assert!(
+            !remotes.iter().any(|path| path.ends_with("old.bin")),
+            "{remotes:?}"
+        );
     }
 
     #[test]
@@ -432,8 +470,15 @@ mod tests {
         .map(str::to_owned)
         .collect::<Vec<_>>();
         let plan = profile_sync_plan(&profile, "/root/.hermes", &credentials, 0.0);
-        let remotes: Vec<&str> = plan.files.iter().map(|(_, remote)| remote.as_str()).collect();
-        assert!(remotes.contains(&"/root/.hermes/google_token.json"), "{remotes:?}");
+        let remotes: Vec<&str> = plan
+            .files
+            .iter()
+            .map(|(_, remote)| remote.as_str())
+            .collect();
+        assert!(
+            remotes.contains(&"/root/.hermes/google_token.json"),
+            "{remotes:?}"
+        );
         for refused in [
             "/root/.hermes/.env",
             "/root/.hermes/auth.json",
@@ -448,7 +493,10 @@ mod tests {
             assert!(!remotes.contains(&refused), "{refused} in {remotes:?}");
         }
         // Nested service-named file is not under the root carve-out.
-        assert!(remotes.contains(&"/root/.hermes/skills/demo/google_token.json"), "{remotes:?}");
+        assert!(
+            remotes.contains(&"/root/.hermes/skills/demo/google_token.json"),
+            "{remotes:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -468,7 +516,11 @@ mod tests {
             &["linked.json".to_owned()],
             0.0,
         );
-        let remotes: Vec<&str> = plan.files.iter().map(|(_, remote)| remote.as_str()).collect();
+        let remotes: Vec<&str> = plan
+            .files
+            .iter()
+            .map(|(_, remote)| remote.as_str())
+            .collect();
         assert_eq!(remotes, vec!["/home/u/.hermes/skills/demo/SKILL.md"]);
         assert!(plan.upload_only.is_empty());
     }

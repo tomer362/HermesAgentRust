@@ -1586,12 +1586,21 @@ mod tests {
         ];
         let args = ssh_command_args(&opted, &[], &[]);
         let joined = args.join(" ");
-        assert!(joined.contains("-o IdentityAgent=/run/ssh-agent.sock"), "{joined}");
+        assert!(
+            joined.contains("-o IdentityAgent=/run/ssh-agent.sock"),
+            "{joined}"
+        );
         assert!(joined.contains("-o ServerAliveInterval=30"), "{joined}");
-        assert!(joined.contains("-o UserKnownHostsFile=/dev/null"), "{joined}");
+        assert!(
+            joined.contains("-o UserKnownHostsFile=/dev/null"),
+            "{joined}"
+        );
         let scp = scp_upload_args_with_control(Path::new("/tmp"), &opted, "/h/a", "/r/a");
         let joined = scp.join(" ");
-        assert!(joined.contains("-o IdentityAgent=/run/ssh-agent.sock"), "{joined}");
+        assert!(
+            joined.contains("-o IdentityAgent=/run/ssh-agent.sock"),
+            "{joined}"
+        );
         assert!(joined.contains("-o ServerAliveInterval=30"), "{joined}");
     }
 

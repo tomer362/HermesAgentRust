@@ -702,7 +702,10 @@ mod tests {
         assert!(text.contains("SSH host: (not set)"), "{text}");
         assert!(text.contains("SSH key: /keys/id"), "{text}");
         assert!(text.contains("SSH agent: /run/agent.sock"), "{text}");
-        assert!(text.contains("SSH options: ServerAliveInterval=15"), "{text}");
+        assert!(
+            text.contains("SSH options: ServerAliveInterval=15"),
+            "{text}"
+        );
         assert!(text.contains("SSH target: (not configured)"), "{text}");
         assert!(text.contains("Degraded mode: warn"), "{text}");
         assert!(

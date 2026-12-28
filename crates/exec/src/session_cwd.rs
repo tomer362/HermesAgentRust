@@ -196,9 +196,8 @@ mod tests {
         fs::write(&path, r#"{"session_key":"other","cwd":"/stolen"}"#).unwrap();
         assert_eq!(store.load("sess"), None);
 
-        let old_time = SystemTime::now() - std::time::Duration::from_secs(
-            SESSION_CWD_MAX_AGE_SECONDS + 60,
-        );
+        let old_time =
+            SystemTime::now() - std::time::Duration::from_secs(SESSION_CWD_MAX_AGE_SECONDS + 60);
         fs::File::options()
             .write(true)
             .open(&path)

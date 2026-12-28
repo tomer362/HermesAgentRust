@@ -4533,15 +4533,14 @@ mod depth_tests {
         let fresh_receipt = results.join("proc_fresh.json");
         fs::write(
             &fresh_receipt,
-            serde_json::to_string(&json!({"session_id":"proc_fresh","completed_at": now}))
-                .unwrap(),
+            serde_json::to_string(&json!({"session_id":"proc_fresh","completed_at": now})).unwrap(),
         )
         .unwrap();
         let old_log = outputs.join("proc_old.log");
         crate::registry_output::append_log(&old_log, "old\n").unwrap();
         crate::registry_output::write_exit_marker(&old_log, 0).unwrap();
-        let old_time = SystemTime::now()
-            - Duration::from_secs((RESULT_RETENTION_SECONDS as u64) + 120);
+        let old_time =
+            SystemTime::now() - Duration::from_secs((RESULT_RETENTION_SECONDS as u64) + 120);
         for path in [&old_log, &exit_path(&old_log)] {
             fs::File::options()
                 .write(true)

@@ -104,10 +104,7 @@ pub trait SandboxRunner: Send + Sync {
     }
 
     /// Upload many files in one operation; default loops [`Self::upload_file`].
-    async fn bulk_upload_files(
-        &self,
-        files: &[(PathBuf, String)],
-    ) -> io::Result<()> {
+    async fn bulk_upload_files(&self, files: &[(PathBuf, String)]) -> io::Result<()> {
         for (host_path, remote_path) in files {
             self.upload_file(host_path, remote_path).await?;
         }
@@ -338,9 +335,7 @@ impl SandboxBackend {
         let credentials = config.credential_files.clone();
         let base = remote_base.clone();
         let mut manager = FileSyncManager::new(
-            move || {
-                profile_sync_plan(&profile, &base, &credentials, now_secs()).files
-            },
+            move || profile_sync_plan(&profile, &base, &credentials, now_secs()).files,
             transport,
         )
         .with_max_bytes(config.max_bytes);
@@ -892,7 +887,10 @@ mod tests {
         }
 
         async fn delete_files(&self, remote_paths: &[String]) -> io::Result<()> {
-            self.deletes.lock().unwrap().extend(remote_paths.iter().cloned());
+            self.deletes
+                .lock()
+                .unwrap()
+                .extend(remote_paths.iter().cloned());
             Ok(())
         }
 

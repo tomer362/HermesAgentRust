@@ -403,7 +403,10 @@ mod tests {
         assert_eq!(scope["TERMINAL_SSH_USER"], "dev");
         assert_eq!(scope["TERMINAL_SSH_KEY"], "");
         assert_eq!(scope["TERMINAL_SSH_AGENT"], "/run/agent.sock");
-        assert_eq!(scope["TERMINAL_SSH_OPTIONS"], "[\"ServerAliveInterval=15\"]");
+        assert_eq!(
+            scope["TERMINAL_SSH_OPTIONS"],
+            "[\"ServerAliveInterval=15\"]"
+        );
         assert_eq!(scope["TERMINAL_CREDENTIAL_FILES"], "[\"creds/oauth.json\"]");
         assert_eq!(scope["TERMINAL_DOCKER_IMAGE_PINNED"], "1");
         assert_eq!(scope["TERMINAL_DOCKER_IMAGE"], "pinned/img:1");

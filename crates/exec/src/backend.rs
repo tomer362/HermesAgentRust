@@ -353,12 +353,14 @@ pub fn build_configured_backend(
                 snapshot_store: Some(profile.join("modal_snapshots.json")),
                 ..ModalConfig::default()
             };
-            Ok(Arc::new(modal::backend(backend_config, runner).with_profile_sync(
-                profile.to_path_buf(),
-                config.credential_files.clone(),
-                "/root",
-                config.sync_back_max_bytes,
-            )))
+            Ok(Arc::new(
+                modal::backend(backend_config, runner).with_profile_sync(
+                    profile.to_path_buf(),
+                    config.credential_files.clone(),
+                    "/root",
+                    config.sync_back_max_bytes,
+                ),
+            ))
         }
         "daytona" => {
             let runner = match runner {
@@ -380,12 +382,14 @@ pub fn build_configured_backend(
                 task_id: task_id.to_owned(),
                 ..DaytonaConfig::default()
             };
-            Ok(Arc::new(daytona::backend(backend_config, runner).with_profile_sync(
-                profile.to_path_buf(),
-                config.credential_files.clone(),
-                daytona::DEFAULT_REMOTE_HOME,
-                config.sync_back_max_bytes,
-            )))
+            Ok(Arc::new(
+                daytona::backend(backend_config, runner).with_profile_sync(
+                    profile.to_path_buf(),
+                    config.credential_files.clone(),
+                    daytona::DEFAULT_REMOTE_HOME,
+                    config.sync_back_max_bytes,
+                ),
+            ))
         }
         "vercel_sandbox" => {
             let runner = match runner {
@@ -409,12 +413,14 @@ pub fn build_configured_backend(
                 snapshot_store: Some(profile.join("vercel_sandbox_snapshots.json")),
                 ..VercelConfig::default()
             };
-            Ok(Arc::new(vercel::backend(backend_config, runner).with_profile_sync(
-                profile.to_path_buf(),
-                config.credential_files.clone(),
-                vercel::DEFAULT_CWD,
-                config.sync_back_max_bytes,
-            )))
+            Ok(Arc::new(
+                vercel::backend(backend_config, runner).with_profile_sync(
+                    profile.to_path_buf(),
+                    config.credential_files.clone(),
+                    vercel::DEFAULT_CWD,
+                    config.sync_back_max_bytes,
+                ),
+            ))
         }
         other if BACKEND_NAMES.contains(&other) => Err(ExecError::NotPorted(other.to_owned())),
         other => Err(ExecError::Unknown(other.to_owned())),

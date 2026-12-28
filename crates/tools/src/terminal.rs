@@ -18,10 +18,10 @@ use hermes_config::approval::{ApprovalPolicy, UnattendedMode};
 use hermes_config::terminal::TerminalConfig;
 use hermes_config::terminal_scope::{self, TerminalScope};
 use hermes_exec::{
-    CommandSpec, DockerBackend, DockerConfig, ExecBackend, ExecError, RawOutcome, RequirementReport,
-    SandboxRunner, SessionCwdStore, ShellState, SpawnOptions, build_configured_backend,
-    check_requirement_report_configured, prune_spills, resolve_shell_init_files,
-    resolve_terminal_temp_dir, strip_ansi,
+    CommandSpec, DockerBackend, DockerConfig, ExecBackend, ExecError, RawOutcome,
+    RequirementReport, SandboxRunner, SessionCwdStore, ShellState, SpawnOptions,
+    build_configured_backend, check_requirement_report_configured, prune_spills,
+    resolve_shell_init_files, resolve_terminal_temp_dir, strip_ansi,
 };
 use hermes_runtime::ApprovalDecision;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
@@ -437,10 +437,8 @@ fn effective_terminal_config(profile: &Path) -> Result<TerminalConfig, ExecError
     };
     let source = profile_config::read_config(profile).unwrap_or_default();
     Ok(match policy {
-        Some(mapping) => {
-            TerminalConfig::parse_with_env(&source, |name| mapping.get(name).cloned())
-                .unwrap_or_default()
-        }
+        Some(mapping) => TerminalConfig::parse_with_env(&source, |name| mapping.get(name).cloned())
+            .unwrap_or_default(),
         None => parse_terminal_config(&source),
     })
 }

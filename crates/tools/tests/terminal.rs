@@ -737,11 +737,7 @@ async fn durable_session_cwd_is_written_to_disk_and_reloaded() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&records[0])
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        let mode = std::fs::metadata(&records[0]).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
 
@@ -764,14 +760,13 @@ fn startup_availability_notice_surfaces_backend_reason_and_hint_text() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("profile");
     std::fs::create_dir_all(&profile).unwrap();
-    std::fs::write(
-        profile.join("config.yaml"),
-        "terminal:\n  backend: ssh\n",
-    )
-    .unwrap();
+    std::fs::write(profile.join("config.yaml"), "terminal:\n  backend: ssh\n").unwrap();
     let notice = hermes_tools::terminal::startup_availability_notice(&profile).unwrap();
     assert!(notice.contains("Terminal tool disabled"), "{notice}");
-    assert!(notice.contains("the 'ssh' backend is not usable"), "{notice}");
+    assert!(
+        notice.contains("the 'ssh' backend is not usable"),
+        "{notice}"
+    );
     assert!(
         notice.contains("SSH host and user are not configured"),
         "{notice}"

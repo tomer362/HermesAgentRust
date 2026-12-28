@@ -140,7 +140,10 @@ fn chat_startup_surfaces_unavailable_terminal_backend_reason() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Terminal tool disabled"), "{stderr}");
-    assert!(stderr.contains("the 'ssh' backend is not usable"), "{stderr}");
+    assert!(
+        stderr.contains("the 'ssh' backend is not usable"),
+        "{stderr}"
+    );
     assert!(
         stderr.contains("SSH host and user are not configured"),
         "{stderr}"
