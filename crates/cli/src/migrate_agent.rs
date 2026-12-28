@@ -99,10 +99,16 @@ fn home_dir() -> Option<PathBuf> {
 
 pub fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+    if trimmed == "~" {
         if let Some(home) = home_dir() {
-            return home.join(&trimmed[2..]);
+            return home;
         }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(trimmed)
 }
@@ -506,10 +512,10 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<(PathBuf, PathBu
                 continue;
             }
             collect_files(root, &path, files);
-        } else if kind.is_file() {
-            if let Ok(relative) = path.strip_prefix(root) {
-                files.push((relative.to_path_buf(), path));
-            }
+        } else if kind.is_file()
+            && let Ok(relative) = path.strip_prefix(root)
+        {
+            files.push((relative.to_path_buf(), path));
         }
     }
 }
@@ -688,10 +694,10 @@ fn build_codex(plan: &mut ImportPlan) -> Result<()> {
 
 fn strip_mdc_frontmatter(text: &str) -> String {
     let trimmed = text.trim_start_matches('\u{feff}');
-    if let Some(rest) = trimmed.strip_prefix("---") {
-        if let Some(end) = rest.find("\n---") {
-            return rest[end + 4..].trim_start_matches(['\r', '\n']).to_owned();
-        }
+    if let Some(rest) = trimmed.strip_prefix("---")
+        && let Some(end) = rest.find("\n---")
+    {
+        return rest[end + 4..].trim_start_matches(['\r', '\n']).to_owned();
     }
     trimmed.to_owned()
 }
@@ -774,10 +780,10 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
         .map(|name| source.join(name))
         .find(|path| path.is_dir());
     if let Some(workspace) = &workspace {
-        if let Ok(soul) = fs::read_to_string(workspace.join("SOUL.md")) {
-            if !soul.trim().is_empty() {
-                plan.soul = Some(soul);
-            }
+        if let Ok(soul) = fs::read_to_string(workspace.join("SOUL.md"))
+            && !soul.trim().is_empty()
+        {
+            plan.soul = Some(soul);
         }
         if let Ok(text) = fs::read_to_string(workspace.join("MEMORY.md")) {
             plan.add_memory(&text);
@@ -927,11 +933,11 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
                 .push(("approvals.mode".to_owned(), json!(mapped)));
         }
     }
-    if let Some(cdp) = config.pointer("/browser/cdpUrl").and_then(Value::as_str) {
-        if !cdp.trim().is_empty() {
-            plan.config_updates
-                .push(("browser.cdp_url".to_owned(), json!(cdp.trim())));
-        }
+    if let Some(cdp) = config.pointer("/browser/cdpUrl").and_then(Value::as_str)
+        && !cdp.trim().is_empty()
+    {
+        plan.config_updates
+            .push(("browser.cdp_url".to_owned(), json!(cdp.trim())));
     }
     if let Some(headless) = config.pointer("/browser/headless").and_then(Value::as_bool) {
         plan.config_updates
