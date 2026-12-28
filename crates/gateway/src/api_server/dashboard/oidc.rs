@@ -10,12 +10,14 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::Json;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use ring::signature::{
-    RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512,
-    RsaPublicKeyComponents,
+    ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, RSA_PKCS1_2048_8192_SHA256,
+    RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, RSA_PSS_2048_8192_SHA256,
+    RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512, RsaPublicKeyComponents, UnparsedPublicKey,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,10 +27,9 @@ use uuid::Uuid;
 
 use super::super::GatewayState;
 use super::{
-    ClientAddr, Identity, attach_cookie, audit, json_error, percent_encode, query_value,
-    read_cookie_values, safe_next_target, scheme_is_https,
+    ClientAddr, CompletedSignIn, Identity, attach_cookie, audit, json_error, percent_encode,
+    query_value, read_cookie_values, safe_next_target, scheme_is_https,
 };
-use axum::extract::Extension;
 
 pub(super) const OIDC_PROVIDER: &str = "self-hosted";
 const OIDC_COOKIE: &str = "hermes_session_pkce";
@@ -47,16 +48,73 @@ pub(crate) struct OidcConfig {
 }
 
 impl OidcConfig {
+    /// Resolve the self-hosted provider from `dashboard.oauth.self_hosted` in the profile
+    /// `config.yaml`, with `HERMES_DASHBOARD_OIDC_*` environment variables taking precedence.
+    pub(super) fn from_profile(root: &std::path::Path) -> anyhow::Result<Option<Self>> {
+        Self::from_profile_with_env(root, |name| std::env::var(name).ok())
+    }
+
+    fn from_profile_with_env(
+        root: &std::path::Path,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        let raw = hermes_config::profile_config::read_config(root).unwrap_or_default();
+        let document = hermes_config::document::parse_document(&raw)
+            .unwrap_or_else(|_| Value::Object(Default::default()));
+        let section = document
+            .get("dashboard")
+            .and_then(|dashboard| dashboard.get("oauth"))
+            .and_then(|oauth| oauth.get("self_hosted"));
+        let cfg_string = |key: &str| -> String {
+            section
+                .and_then(|section| section.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned()
+        };
+        Self::resolve(
+            env,
+            &cfg_string("issuer"),
+            &cfg_string("client_id"),
+            &cfg_string("client_secret"),
+            &cfg_string("scopes"),
+        )
+    }
+
+    #[allow(dead_code)]
     pub(super) fn from_environment() -> anyhow::Result<Option<Self>> {
-        let issuer = std::env::var("HERMES_DASHBOARD_OIDC_ISSUER")
-            .unwrap_or_default()
-            .trim()
+        let env = |name: &str| std::env::var(name).ok();
+        let issuer = env("HERMES_DASHBOARD_OIDC_ISSUER").unwrap_or_default();
+        let client_id = env("HERMES_DASHBOARD_OIDC_CLIENT_ID").unwrap_or_default();
+        let client_secret = env("HERMES_DASHBOARD_OIDC_CLIENT_SECRET").unwrap_or_default();
+        let scopes = env("HERMES_DASHBOARD_OIDC_SCOPES").unwrap_or_default();
+        Self::resolve(
+            |name| Some(env(name).unwrap_or_default()),
+            &issuer,
+            &client_id,
+            &client_secret,
+            &scopes,
+        )
+    }
+
+    fn resolve(
+        env: impl Fn(&str) -> Option<String>,
+        cfg_issuer: &str,
+        cfg_client_id: &str,
+        cfg_client_secret: &str,
+        cfg_scopes: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        let pick = |env_name: &str, cfg: &str| -> String {
+            env(env_name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| cfg.trim().to_owned())
+        };
+        let issuer = pick("HERMES_DASHBOARD_OIDC_ISSUER", cfg_issuer)
             .trim_end_matches('/')
             .to_owned();
-        let client_id = std::env::var("HERMES_DASHBOARD_OIDC_CLIENT_ID")
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        let client_id = pick("HERMES_DASHBOARD_OIDC_CLIENT_ID", cfg_client_id);
         if issuer.is_empty() && client_id.is_empty() {
             return Ok(None);
         }
@@ -69,15 +127,13 @@ impl OidcConfig {
             "HERMES_DASHBOARD_OIDC_CLIENT_ID is required when OIDC login is configured"
         );
         validate_endpoint(&issuer, "issuer").map_err(anyhow::Error::msg)?;
-        let scopes = std::env::var("HERMES_DASHBOARD_OIDC_SCOPES")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| DEFAULT_SCOPES.to_owned());
-        let client_secret = std::env::var("HERMES_DASHBOARD_OIDC_CLIENT_SECRET")
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        let scopes = pick("HERMES_DASHBOARD_OIDC_SCOPES", cfg_scopes);
+        let scopes = if scopes.is_empty() {
+            DEFAULT_SCOPES.to_owned()
+        } else {
+            scopes
+        };
+        let client_secret = pick("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", cfg_client_secret);
         Ok(Some(Self {
             issuer,
             client_id,
@@ -126,6 +182,21 @@ struct LoginStart {
     verifier: String,
 }
 
+pub(super) struct NativePending {
+    pub(super) provider: &'static str,
+    pub(super) code_challenge: String,
+    pub(super) redirect_uri: String,
+    pub(super) client_state: String,
+    pub(super) exp: Instant,
+}
+
+pub(super) struct NativeCode {
+    pub(super) provider: &'static str,
+    pub(super) code_challenge: String,
+    pub(super) session: OidcSession,
+    pub(super) exp: Instant,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct PkcePayload {
     pub(super) provider: String,
@@ -134,6 +205,8 @@ pub(super) struct PkcePayload {
     pub(super) verifier: String,
     #[serde(default)]
     pub(super) next: String,
+    #[serde(default)]
+    pub(super) broker: String,
     pub(super) exp: i64,
 }
 
@@ -141,6 +214,7 @@ pub(super) struct OidcSession {
     pub(super) identity: Identity,
     pub(super) refresh_token: Option<String>,
     pub(super) expires_in: u64,
+    #[allow(dead_code)]
     pub(super) access_token: String,
 }
 
@@ -617,7 +691,10 @@ impl OidcClient {
             .get("alg")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if !matches!(alg, "RS256" | "RS384" | "RS512") {
+        if !matches!(
+            alg,
+            "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "PS256" | "PS384" | "PS512"
+        ) {
             return Err(OidcError::Invalid(format!(
                 "unsupported ID token alg: {alg}"
             )));
@@ -630,30 +707,12 @@ impl OidcClient {
             let signing_input = format!("{header_part}.{payload_part}");
             let mut verified = false;
             for key in keys {
-                if key.kty != "RSA" {
-                    continue;
-                }
                 if let (Some(wanted), Some(candidate)) = (kid, key.kid.as_deref())
                     && wanted != candidate
                 {
                     continue;
                 }
-                let Some(n) = key.n.as_deref().and_then(base64url_decode) else {
-                    continue;
-                };
-                let Some(e) = key.e.as_deref().and_then(base64url_decode) else {
-                    continue;
-                };
-                let components = RsaPublicKeyComponents { n, e };
-                let params = match alg {
-                    "RS256" => &RSA_PKCS1_2048_8192_SHA256,
-                    "RS384" => &RSA_PKCS1_2048_8192_SHA384,
-                    _ => &RSA_PKCS1_2048_8192_SHA512,
-                };
-                if components
-                    .verify(params, signing_input.as_bytes(), &signature)
-                    .is_ok()
-                {
+                if jwk_verifies(&key, alg, signing_input.as_bytes(), &signature) {
                     verified = true;
                     break;
                 }
@@ -812,6 +871,106 @@ struct Jwk {
     n: Option<String>,
     #[serde(default)]
     e: Option<String>,
+    #[serde(default)]
+    crv: Option<String>,
+    #[serde(default)]
+    x: Option<String>,
+    #[serde(default)]
+    y: Option<String>,
+}
+
+fn jwk_verifies(key: &Jwk, alg: &str, signing_input: &[u8], signature: &[u8]) -> bool {
+    match key.kty.as_str() {
+        "RSA" => {
+            let Some(n) = key.n.as_deref().and_then(base64url_decode) else {
+                return false;
+            };
+            let Some(e) = key.e.as_deref().and_then(base64url_decode) else {
+                return false;
+            };
+            let components = RsaPublicKeyComponents { n, e };
+            let params = match alg {
+                "RS256" => &RSA_PKCS1_2048_8192_SHA256,
+                "RS384" => &RSA_PKCS1_2048_8192_SHA384,
+                "RS512" => &RSA_PKCS1_2048_8192_SHA512,
+                "PS256" => &RSA_PSS_2048_8192_SHA256,
+                "PS384" => &RSA_PSS_2048_8192_SHA384,
+                "PS512" => &RSA_PSS_2048_8192_SHA512,
+                _ => return false,
+            };
+            components.verify(params, signing_input, signature).is_ok()
+        }
+        "EC" => {
+            let curve = key.crv.as_deref().unwrap_or("");
+            let (expected_curve, coordinate_len, params) = match alg {
+                "ES256" => (
+                    "P-256",
+                    32usize,
+                    &ECDSA_P256_SHA256_ASN1 as &dyn ring::signature::VerificationAlgorithm,
+                ),
+                "ES384" => (
+                    "P-384",
+                    48usize,
+                    &ECDSA_P384_SHA384_ASN1 as &dyn ring::signature::VerificationAlgorithm,
+                ),
+                _ => return false,
+            };
+            if curve != expected_curve {
+                return false;
+            }
+            let Some(x) = key.x.as_deref().and_then(base64url_decode) else {
+                return false;
+            };
+            let Some(y) = key.y.as_deref().and_then(base64url_decode) else {
+                return false;
+            };
+            if x.len() != coordinate_len || y.len() != coordinate_len {
+                return false;
+            }
+            let mut public_key = Vec::with_capacity(1 + x.len() + y.len());
+            public_key.push(4);
+            public_key.extend_from_slice(&x);
+            public_key.extend_from_slice(&y);
+            let Some(der_signature) = jws_ecdsa_to_der(signature, coordinate_len) else {
+                return false;
+            };
+            UnparsedPublicKey::new(params, public_key)
+                .verify(signing_input, &der_signature)
+                .is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// JWS ES256/ES384 signatures are fixed-width `R || S`; ring verifies the ASN.1 DER sequence.
+fn jws_ecdsa_to_der(signature: &[u8], coordinate_len: usize) -> Option<Vec<u8>> {
+    if signature.len() != coordinate_len * 2 {
+        return None;
+    }
+    fn integer(bytes: &[u8]) -> Vec<u8> {
+        let trimmed = bytes
+            .iter()
+            .position(|byte| *byte != 0)
+            .map(|index| &bytes[index..])
+            .unwrap_or(&[]);
+        let mut out = Vec::with_capacity(trimmed.len() + 3);
+        let needs_zero = trimmed.first().is_some_and(|byte| byte & 0x80 != 0);
+        out.push(0x02);
+        out.push((trimmed.len() + usize::from(needs_zero)) as u8);
+        if needs_zero {
+            out.push(0);
+        }
+        out.extend_from_slice(trimmed);
+        out
+    }
+    let r = integer(&signature[..coordinate_len]);
+    let s = integer(&signature[coordinate_len..]);
+    let mut out = Vec::with_capacity(2 + r.len() + s.len());
+    out.push(0x30);
+    out.push((r.len() + s.len()) as u8);
+    out.extend_from_slice(&r);
+    out.extend_from_slice(&s);
+    Some(out)
 }
 
 fn groups_from(claims: &Value) -> Option<String> {
@@ -1067,7 +1226,20 @@ pub(super) async fn auth_login_start(
     uri: Uri,
 ) -> Response {
     let provider = query_value(uri.query(), "provider").unwrap_or_default();
-    if !matches!(provider.as_str(), "" | "self-hosted" | "oidc") {
+    let next = query_value(uri.query(), "next")
+        .filter(|value| safe_next_target(value))
+        .unwrap_or_default();
+    // Missing provider (or the password/token provider) lands on the login chooser so the
+    // browser lists every interactive provider instead of silently guessing one.
+    if provider.is_empty() || matches!(provider.as_str(), "session-token" | "token" | "loopback") {
+        let location = if next.is_empty() {
+            "/login".to_owned()
+        } else {
+            format!("/login?next={}", percent_encode(&next))
+        };
+        return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
+    }
+    if !matches!(provider.as_str(), "self-hosted" | "oidc") {
         audit::log(
             &state.profile_root,
             "login_failure",
@@ -1085,9 +1257,6 @@ pub(super) async fn auth_login_start(
     let Some(client_oidc) = state.dashboard.oidc() else {
         return json_error(StatusCode::NOT_FOUND, "Unknown provider: 'self-hosted'");
     };
-    let next = query_value(uri.query(), "next")
-        .filter(|value| safe_next_target(value))
-        .unwrap_or_default();
     let redirect_uri = match redirect_uri_for(&headers) {
         Ok(uri) => uri,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error.message()),
@@ -1122,6 +1291,7 @@ pub(super) async fn auth_login_start(
         nonce: started.nonce,
         verifier: started.verifier,
         next,
+        broker: String::new(),
         exp: unix_now() + PKCE_TTL_SECONDS,
     };
     let mut response = (
@@ -1146,6 +1316,24 @@ pub(super) async fn auth_callback(
     uri: Uri,
 ) -> Response {
     let query = uri.query();
+    let callback_state = query_value(query, "state").unwrap_or_default();
+    if let Some(done) = state
+        .dashboard
+        .completed_callback_at(&callback_state, Instant::now())
+    {
+        let mut response = if done.native {
+            html_response("Sign-in complete. You can return to the app.")
+        } else {
+            redirect_response(&done.landing)
+        };
+        if let Some(raw_cookie) = read_pkce_cookie(&headers)
+            && let Some(payload) = decode_pkce_payload(&raw_cookie)
+            && constant_time_eq(&callback_state, &payload.state)
+        {
+            clear_pkce_cookie(&mut response);
+        }
+        return response;
+    }
     if let Some(error) = query_value(query, "error").filter(|value| !value.is_empty()) {
         let description = query_value(query, "error_description").unwrap_or_default();
         audit::log(
@@ -1179,7 +1367,6 @@ pub(super) async fn auth_callback(
             format!("Unknown provider in cookie: {:?}", payload.provider),
         );
     }
-    let callback_state = query_value(query, "state").unwrap_or_default();
     if callback_state.is_empty() || !constant_time_eq(&callback_state, &payload.state) {
         let mut response = json_error(
             StatusCode::BAD_REQUEST,
@@ -1227,7 +1414,6 @@ pub(super) async fn auth_callback(
             return json_error(status, error.message().to_owned());
         }
     };
-    let _ = &session.access_token;
     audit::log(
         &state.profile_root,
         "login_success",
@@ -1239,6 +1425,16 @@ pub(super) async fn auth_callback(
             ("ip", json!(client.0)),
         ],
     );
+    if !payload.broker.is_empty() {
+        return finish_native_callback(
+            &state,
+            &client,
+            &headers,
+            &payload,
+            callback_state.as_str(),
+            session,
+        );
+    }
     let session_id = state.dashboard.mint_session_for(
         OIDC_PROVIDER,
         session.identity.clone(),
@@ -1250,12 +1446,582 @@ pub(super) async fn auth_callback(
     } else {
         "/"
     };
-    let mut response = (StatusCode::FOUND, [(header::LOCATION, next.to_owned())]).into_response();
+    let mut response = redirect_response(next);
+    attach_cookie(&mut response, &headers, &session_id);
+    clear_pkce_cookie(&mut response);
+    state.dashboard.record_completed_callback_at(
+        callback_state.as_str(),
+        CompletedSignIn {
+            native: false,
+            landing: next.to_owned(),
+        },
+        Instant::now(),
+    );
+    response
+}
+
+fn finish_native_callback(
+    state: &GatewayState,
+    client: &ClientAddr,
+    _headers: &HeaderMap,
+    payload: &PkcePayload,
+    callback_state: &str,
+    session: OidcSession,
+) -> Response {
+    let pending = {
+        let mut pending = state
+            .dashboard
+            .native_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.remove(&payload.broker)
+    };
+    let now = Instant::now();
+    let Some(pending) = pending.filter(|pending| pending.exp > now) else {
+        audit::log(
+            &state.profile_root,
+            "native_token_failure",
+            &[
+                ("provider", json!(OIDC_PROVIDER)),
+                ("reason", json!("pending_not_found")),
+                ("ip", json!(client.0)),
+            ],
+        );
+        let mut response = json_error(
+            StatusCode::BAD_REQUEST,
+            "Native login expired or unknown; restart sign-in.",
+        );
+        clear_pkce_cookie(&mut response);
+        return response;
+    };
+    let code = random_token();
+    {
+        let mut codes = state
+            .dashboard
+            .native_codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        codes.retain(|_, record| record.exp > now);
+        while codes.len() >= 256 {
+            let Some(oldest) = codes
+                .iter()
+                .min_by_key(|(_, record)| record.exp)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            codes.remove(&oldest);
+        }
+        codes.insert(
+            code.clone(),
+            NativeCode {
+                provider: pending.provider,
+                code_challenge: pending.code_challenge,
+                session,
+                exp: now + Duration::from_secs(300),
+            },
+        );
+    }
+    audit::log(
+        &state.profile_root,
+        "native_code_issued",
+        &[
+            ("provider", json!(pending.provider)),
+            ("ip", json!(client.0)),
+        ],
+    );
+    let separator = if pending.redirect_uri.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    let target = format!(
+        "{}{separator}code={}&state={}",
+        pending.redirect_uri,
+        percent_encode(&code),
+        percent_encode(&pending.client_state)
+    );
+    state.dashboard.record_completed_callback_at(
+        callback_state,
+        CompletedSignIn {
+            native: true,
+            landing: String::new(),
+        },
+        now,
+    );
+    let mut response = redirect_response(&target);
+    clear_pkce_cookie(&mut response);
+    response
+}
+
+/// `GET /auth/native/authorize`: RFC 8252 system-browser + loopback + PKCE native-app login.
+pub(super) async fn auth_native_authorize(
+    State(state): State<GatewayState>,
+    Extension(client): Extension<ClientAddr>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let query = uri.query();
+    let requested_provider = query_value(query, "provider").unwrap_or_default();
+    if !requested_provider.is_empty()
+        && !matches!(requested_provider.as_str(), "self-hosted" | "oidc")
+    {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("Unknown provider: {requested_provider:?}"),
+        );
+    }
+    let Some(client_oidc) = state.dashboard.oidc() else {
+        return json_error(StatusCode::NOT_FOUND, "Unknown provider: 'self-hosted'");
+    };
+    let method = query_value(query, "code_challenge_method").unwrap_or_default();
+    if !method.eq_ignore_ascii_case("S256") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "code_challenge_method must be S256",
+        );
+    }
+    let code_challenge = query_value(query, "code_challenge").unwrap_or_default();
+    if code_challenge.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "code_challenge required");
+    }
+    let redirect_uri = query_value(query, "redirect_uri").unwrap_or_default();
+    let redirect_uri = match validate_loopback_redirect_uri(&redirect_uri) {
+        Ok(uri) => uri,
+        Err(detail) => return json_error(StatusCode::BAD_REQUEST, detail),
+    };
+    let client_state = query_value(query, "state").unwrap_or_default();
+    let broker_state = random_token();
+    {
+        let mut pending = state
+            .dashboard
+            .native_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        pending.retain(|_, record| record.exp > now);
+        if pending.len() >= 256 {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many pending native sign-ins; retry shortly.",
+            );
+        }
+        pending.insert(
+            broker_state.clone(),
+            NativePending {
+                provider: OIDC_PROVIDER,
+                code_challenge,
+                redirect_uri,
+                client_state,
+                exp: now + Duration::from_secs(PKCE_TTL_SECONDS as u64),
+            },
+        );
+    }
+    let callback_redirect = match redirect_uri_for(&headers) {
+        Ok(uri) => uri,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error.message()),
+    };
+    let started = match client_oidc.start_login(&callback_redirect).await {
+        Ok(started) => started,
+        Err(error) => {
+            state
+                .dashboard
+                .native_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&broker_state);
+            let status = match error {
+                OidcError::Invalid(_) => StatusCode::BAD_REQUEST,
+                OidcError::Unreachable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            return json_error(status, error.message().to_owned());
+        }
+    };
+    audit::log(
+        &state.profile_root,
+        "native_authorize_start",
+        &[("provider", json!(OIDC_PROVIDER)), ("ip", json!(client.0))],
+    );
+    let payload = PkcePayload {
+        provider: OIDC_PROVIDER.to_owned(),
+        state: started.state,
+        nonce: started.nonce,
+        verifier: started.verifier,
+        next: String::new(),
+        broker: broker_state,
+        exp: unix_now() + PKCE_TTL_SECONDS,
+    };
+    let mut response = (
+        StatusCode::FOUND,
+        [(header::LOCATION, started.redirect_url)],
+    )
+        .into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, no-cache, must-revalidate"),
     );
-    attach_cookie(&mut response, &headers, &session_id);
-    clear_pkce_cookie(&mut response);
+    attach_pkce_cookie(&mut response, &headers, &payload);
     response
+}
+
+#[derive(Deserialize)]
+struct NativeTokenBody {
+    code: Option<String>,
+    code_verifier: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NativeRefreshBody {
+    refresh_token: Option<String>,
+    #[allow(dead_code)]
+    provider: Option<String>,
+}
+
+/// `POST /auth/native/token`: exchange a one-time loopback gateway code + PKCE verifier for
+/// bearer tokens. The code is consumed on every path (no verifier oracle, no replay).
+pub(super) async fn auth_native_token(
+    State(state): State<GatewayState>,
+    Extension(client): Extension<ClientAddr>,
+    body: axum::body::Bytes,
+) -> Response {
+    let body = match serde_json::from_slice::<NativeTokenBody>(&body) {
+        Ok(body) => body,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
+    };
+    let code = body.code.unwrap_or_default();
+    let verifier = body.code_verifier.unwrap_or_default();
+    let record = if code.is_empty() {
+        None
+    } else {
+        state
+            .dashboard
+            .native_codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&code)
+    };
+    let now = Instant::now();
+    let valid = record.as_ref().is_some_and(|record| {
+        record.exp > now
+            && !verifier.is_empty()
+            && constant_time_eq(&pkce_challenge(&verifier), &record.code_challenge)
+    });
+    let Some(record) = record.filter(|_| valid) else {
+        audit::log(
+            &state.profile_root,
+            "native_token_failure",
+            &[
+                ("reason", json!("invalid_code_or_pkce")),
+                ("ip", json!(client.0)),
+            ],
+        );
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid or expired authorization code.",
+        );
+    };
+    let session_id = state.dashboard.mint_session_for(
+        record.provider,
+        record.session.identity.clone(),
+        record.session.refresh_token.clone(),
+        Some(record.session.expires_in),
+    );
+    audit::log(
+        &state.profile_root,
+        "native_token_success",
+        &[
+            ("provider", json!(record.provider)),
+            ("user_id", json!(record.session.identity.user_id)),
+            ("ip", json!(client.0)),
+        ],
+    );
+    Json(bearer_payload(
+        &session_id,
+        record.session.refresh_token.as_deref().unwrap_or(""),
+        &record.session,
+        record.provider,
+    ))
+    .into_response()
+}
+
+fn bearer_payload(
+    session_id: &str,
+    refresh_token: &str,
+    session: &OidcSession,
+    provider: &str,
+) -> Value {
+    json!({
+        "access_token": session_id,
+        "refresh_token": refresh_token,
+        "token_type": "Bearer",
+        "expires_at": session.identity.expires_at,
+        "provider": provider,
+        "user_id": session.identity.user_id,
+    })
+}
+
+/// `POST /auth/native/refresh`: rotate a native-app held refresh token; returns the renewed
+/// bearer payload or 401 `session_expired` / 503 when the provider is unreachable.
+pub(super) async fn auth_native_refresh(
+    State(state): State<GatewayState>,
+    Extension(client): Extension<ClientAddr>,
+    body: axum::body::Bytes,
+) -> Response {
+    let body = match serde_json::from_slice::<NativeRefreshBody>(&body) {
+        Ok(body) => body,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
+    };
+    let refresh_token = body.refresh_token.unwrap_or_default();
+    if refresh_token.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "refresh_token required");
+    }
+    let Some((session_id, record)) = state
+        .dashboard
+        .find_session_by_refresh_token(refresh_token.trim())
+    else {
+        audit::log(
+            &state.profile_root,
+            "refresh_failure",
+            &[
+                ("reason", json!("not_a_native_sign_in")),
+                ("ip", json!(client.0)),
+            ],
+        );
+        return native_session_expired();
+    };
+    let Some(client_oidc) = state.dashboard.oidc() else {
+        return native_session_expired();
+    };
+    match client_oidc
+        .refresh_session(refresh_token.trim(), &record.identity)
+        .await
+    {
+        Ok(session) => {
+            let rotated = session.refresh_token.clone();
+            state.dashboard.update_refreshed_session(
+                &session_id,
+                session.identity.clone(),
+                rotated.clone(),
+                session.expires_in,
+            );
+            let effective_refresh = rotated
+                .or_else(|| record.refresh_token.clone())
+                .unwrap_or_default();
+            audit::log(
+                &state.profile_root,
+                "refresh_success",
+                &[
+                    ("provider", json!(record.provider)),
+                    ("user_id", json!(session.identity.user_id)),
+                    ("ip", json!(client.0)),
+                ],
+            );
+            Json(bearer_payload(
+                &session_id,
+                &effective_refresh,
+                &session,
+                record.provider,
+            ))
+            .into_response()
+        }
+        Err(OidcError::Invalid(reason)) => {
+            audit::log(
+                &state.profile_root,
+                "refresh_failure",
+                &[
+                    ("provider", json!(record.provider)),
+                    ("reason", json!("refresh_expired")),
+                    ("detail", json!(reason)),
+                    ("ip", json!(client.0)),
+                ],
+            );
+            state.dashboard.revoke_session(&session_id);
+            state.dashboard.revoke_session_connections(&session_id);
+            native_session_expired()
+        }
+        Err(OidcError::Unreachable(reason)) => {
+            audit::log(
+                &state.profile_root,
+                "refresh_failure",
+                &[
+                    ("provider", json!(record.provider)),
+                    ("reason", json!("provider_unreachable")),
+                    ("detail", json!(reason)),
+                    ("ip", json!(client.0)),
+                ],
+            );
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Auth provider unreachable; try again shortly.",
+            )
+        }
+    }
+}
+
+fn native_session_expired() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "session_expired",
+            "detail": "Refresh token expired or invalid; start a new sign-in.",
+        })),
+    )
+        .into_response()
+}
+
+fn validate_loopback_redirect_uri(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() {
+        return Err("redirect_uri required");
+    }
+    if !raw.is_ascii() || raw.contains('\\') || raw.bytes().any(|byte| byte <= 0x20 || byte == 0x7f)
+    {
+        return Err("native redirect_uri must use a canonical loopback URL");
+    }
+    if raw.contains('#') {
+        return Err("native redirect_uri must not contain a fragment");
+    }
+    let Some(rest) = raw.strip_prefix("http://") else {
+        return Err("native redirect_uri must be http:// on the loopback interface");
+    };
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("native redirect_uri must not contain userinfo");
+    }
+    let (host, port) = if let Some(tail) = authority.strip_prefix("[::1]") {
+        if tail.is_empty() {
+            ("[::1]", None)
+        } else {
+            let Some(port) = tail.strip_prefix(':') else {
+                return Err("native redirect_uri must use a canonical loopback authority");
+            };
+            ("[::1]", Some(port))
+        }
+    } else if let Some(port) = authority.strip_prefix("127.0.0.1:") {
+        ("127.0.0.1", Some(port))
+    } else if authority == "127.0.0.1" {
+        ("127.0.0.1", None)
+    } else {
+        return Err("native redirect_uri host must be a loopback IP literal (127.0.0.1 / ::1)");
+    };
+    if let Some(port) = port
+        && (port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return Err("native redirect_uri must use a canonical loopback authority");
+    }
+    let canonical = match port {
+        Some(port) => format!("http://{host}:{port}"),
+        None => format!("http://{host}"),
+    };
+    if !raw.starts_with(&canonical) {
+        return Err("native redirect_uri must use a canonical loopback authority");
+    }
+    if path.starts_with('/') {
+        Ok(format!("{canonical}{path}"))
+    } else {
+        Ok(format!("{canonical}/{path}"))
+    }
+}
+
+fn redirect_response(location: &str) -> Response {
+    let mut response =
+        (StatusCode::FOUND, [(header::LOCATION, location.to_owned())]).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    response
+}
+
+fn html_response(body: &'static str) -> Response {
+    let mut response = (StatusCode::OK, body).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_file_provider_merges_into_environment_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "dashboard:\n  oauth:\n    self_hosted:\n      issuer: https://idp.example.com/\n      client_id: cfg-client\n      client_secret: cfg-secret\n      scopes: openid email\n",
+        )
+        .unwrap();
+        let config = OidcConfig::from_profile_with_env(dir.path(), |_| None)
+            .unwrap()
+            .expect("configured from file");
+        assert_eq!(config.issuer, "https://idp.example.com");
+        assert_eq!(config.client_id, "cfg-client");
+        assert_eq!(config.client_secret, "cfg-secret");
+        assert_eq!(config.scopes, "openid email");
+
+        // Environment values win over config; blank env falls back to config.
+        let config = OidcConfig::from_profile_with_env(dir.path(), |name| match name {
+            "HERMES_DASHBOARD_OIDC_CLIENT_ID" => Some("env-client".to_owned()),
+            "HERMES_DASHBOARD_OIDC_ISSUER" => Some("  ".to_owned()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.client_id, "env-client");
+        assert_eq!(config.issuer, "https://idp.example.com");
+        assert_eq!(config.scopes, "openid email");
+
+        let missing = tempfile::tempdir().unwrap();
+        assert!(
+            OidcConfig::from_profile_with_env(missing.path(), |_| None)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(
+            missing.path().join("config.yaml"),
+            "dashboard:\n  oauth:\n    self_hosted:\n      issuer: http://idp.example.com\n      client_id: c\n",
+        )
+        .unwrap();
+        assert!(
+            OidcConfig::from_profile_with_env(missing.path(), |_| None).is_err(),
+            "non-loopback http issuer is rejected"
+        );
+    }
+
+    #[test]
+    fn loopback_redirect_uri_is_canonical_and_rejects_unsafe_shapes() {
+        assert_eq!(
+            validate_loopback_redirect_uri("http://127.0.0.1:43123/cb").unwrap(),
+            "http://127.0.0.1:43123/cb"
+        );
+        assert_eq!(
+            validate_loopback_redirect_uri("http://[::1]:9000").unwrap(),
+            "http://[::1]:9000/"
+        );
+        assert_eq!(
+            validate_loopback_redirect_uri("http://127.0.0.1:1/cb?x=1").unwrap(),
+            "http://127.0.0.1:1/cb?x=1"
+        );
+        for bad in [
+            "",
+            "https://127.0.0.1:1/cb",
+            "http://localhost:1/cb",
+            "http://user@127.0.0.1:1/cb",
+            "http://127.0.0.1:1/cb#frag",
+            "http://127.0.0.1:1\\cb",
+            "http://127.0.0.1:abc/cb",
+            "http://127.0.0.1:1:2/cb",
+        ] {
+            assert!(validate_loopback_redirect_uri(bad).is_err(), "{bad:?}");
+        }
+    }
 }

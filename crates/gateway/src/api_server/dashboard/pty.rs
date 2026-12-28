@@ -29,6 +29,8 @@ pub(super) const MAX_SESSIONS: usize = 16;
 pub(super) const MAX_CHANNEL_CHARS: usize = 128;
 pub(super) const REPLAY_FRAME_BYTES: usize = 128 * 1024;
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const VIEWER_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const REPLAY_FLOOR_BYTES: usize = 16 * 1024;
 
 pub(super) const WS_CLOSE_PROCESS_EXITED: u16 = 4410;
 pub(super) const WS_CLOSE_PROCESS_EXITED_REASON: &str = "Process exited";
@@ -82,6 +84,11 @@ impl RingBuffer {
     pub(super) fn truncated(&self) -> bool {
         self.truncated
     }
+
+    #[allow(dead_code)]
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
+    }
 }
 
 /// WebSocket-bound frame emitted by a PTY session.
@@ -120,6 +127,7 @@ impl Viewer {
 
 struct SessionState {
     buffer: RingBuffer,
+    replay_limit: usize,
     alive: bool,
     viewer: Option<Viewer>,
     last_detached_at: Option<Instant>,
@@ -261,6 +269,33 @@ impl PtySession {
         lock(&self.state).last_detached_at
     }
 
+    #[allow(dead_code)]
+    pub(super) fn replay_limit(&self) -> usize {
+        let state = lock(&self.state);
+        state.replay_limit.min(state.buffer.capacity)
+    }
+
+    /// Shrink the next reattach replay (slow-link throttling): halve down to the floor.
+    pub(super) fn record_replay_timeout(&self) {
+        let mut state = lock(&self.state);
+        let current = state.replay_limit.min(state.buffer.capacity);
+        state.replay_limit = (current / 2)
+            .max(REPLAY_FLOOR_BYTES)
+            .min(state.buffer.capacity);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(super) fn hosts_pid(&self, pid: u32) -> bool {
+        if self.pid == pid {
+            return true;
+        }
+        process_ancestors(pid).contains(&self.pid)
+    }
+
     fn start_with_handle(
         self: &Arc<Self>,
         mut output: mpsc::Receiver<Vec<u8>>,
@@ -305,8 +340,10 @@ impl PtySession {
             old.close(WS_CLOSE_SUPERSEDED, "");
         }
         let alive = state.alive;
-        let snapshot = state.buffer.snapshot();
-        let truncated = state.buffer.truncated();
+        let held = state.buffer.snapshot();
+        let keep = held.len().min(state.replay_limit);
+        let snapshot = held[held.len() - keep..].to_vec();
+        let truncated = state.buffer.truncated() || keep < held.len();
         state.viewer = Some(Viewer {
             id: viewer_id,
             tx: tx.clone(),
@@ -602,6 +639,7 @@ impl PtyRegistry {
             marker_cleanup,
             state: Mutex::new(SessionState {
                 buffer: RingBuffer::new(self.buffer_cap),
+                replay_limit: self.buffer_cap,
                 alive: true,
                 viewer: None,
                 last_detached_at: Some(Instant::now()),
@@ -626,7 +664,7 @@ impl PtyRegistry {
         lock(&self.sessions).get(key).cloned()
     }
 
-    fn reap_idle_at(&self, now: Instant) -> usize {
+    pub(super) fn reap_idle_at(&self, now: Instant) -> usize {
         let doomed = {
             let mut sessions = lock(&self.sessions);
             let keys: Vec<String> = sessions
@@ -679,7 +717,12 @@ impl PtyRegistry {
         }
     }
 
-    pub(super) async fn close_orphaned_sessions(&self, resume: Option<&str>, keep_key: &str) {
+    pub(super) async fn close_orphaned_sessions(
+        &self,
+        resume: Option<&str>,
+        keep_key: &str,
+        holder_pid: Option<u32>,
+    ) {
         let Some(resume) = resume.map(str::trim).filter(|resume| !resume.is_empty()) else {
             return;
         };
@@ -690,9 +733,11 @@ impl PtyRegistry {
             let keys: Vec<String> = sessions
                 .iter()
                 .filter(|(key, session)| {
-                    key.as_str() != keep_key
-                        && !session.is_attached()
-                        && key_segments(key) == target
+                    if key.as_str() == keep_key || session.is_attached() {
+                        return false;
+                    }
+                    key_segments(key) == target
+                        || holder_pid.is_some_and(|pid| session.hosts_pid(pid))
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
@@ -730,6 +775,95 @@ pub(super) fn key_segments(key: &str) -> (String, String) {
     let profile = parts.next().unwrap_or("").to_owned();
     let resume = parts.next().unwrap_or("").to_owned();
     (profile, resume)
+}
+
+/// Live ancestor pids of `pid`. Reads `/proc` on Linux and falls back to `ps` on other Unix
+/// hosts; Windows has no portable parent walk without unsafe/FFI, so it reports no ancestors
+/// (the leader pid check still matches direct children).
+#[allow(clippy::needless_return)]
+pub(super) fn process_ancestors(pid: u32) -> std::collections::HashSet<u32> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut ancestors = std::collections::HashSet::new();
+    if pid <= 1 {
+        return ancestors;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut current = pid;
+        for _ in 0..64 {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{current}/stat")) else {
+                break;
+            };
+            let Some(close) = stat.rfind(')') else {
+                break;
+            };
+            let mut fields = stat[close + 1..].split_whitespace();
+            let _state = fields.next();
+            let Some(parent) = fields.next().and_then(|raw| raw.parse::<u32>().ok()) else {
+                break;
+            };
+            if parent <= 1 || !ancestors.insert(parent) {
+                break;
+            }
+            current = parent;
+        }
+        return ancestors;
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let mut current = pid;
+        for _ in 0..64 {
+            let Ok(output) = std::process::Command::new("ps")
+                .args(["-o", "ppid=", "-p", &current.to_string()])
+                .output()
+            else {
+                break;
+            };
+            let Some(parent) = String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .next()
+                .and_then(|raw| raw.parse::<u32>().ok())
+            else {
+                break;
+            };
+            if parent <= 1 || !ancestors.insert(parent) {
+                break;
+            }
+            current = parent;
+        }
+        return ancestors;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        ancestors
+    }
+}
+
+/// The pid holding `session_id`'s single-writer active-session lease in `active_sessions.json`.
+pub(super) fn lease_holder_pid(registry_home: &Path, session_id: Option<&str>) -> Option<u32> {
+    let session_id = session_id?.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    let path = registry_home.join("runtime").join("active_sessions.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let text = raw.trim_start_matches('\u{feff}');
+    let value: Value = serde_json::from_str(text).ok()?;
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())?;
+    entries.iter().find_map(|entry| {
+        if entry.get("session_id").and_then(Value::as_str) != Some(session_id) {
+            return None;
+        }
+        entry
+            .get("pid")
+            .and_then(Value::as_u64)
+            .filter(|pid| *pid > 0 && *pid <= u32::MAX as u64)
+            .map(|pid| pid as u32)
+    })
 }
 
 pub(super) fn valid_channel(channel: &str) -> bool {
@@ -1446,6 +1580,103 @@ mod tests {
         }
         assert!(session.write(new_id, b"new").await);
         session.close().await;
+    }
+
+    #[tokio::test]
+    async fn background_reaper_tick_reaps_detached_and_dead_sessions() {
+        let runner = FakeTerminalRunner::new();
+        runner.set_scripted(vec![], false, true);
+        let registry = PtyRegistry::with_limits(runner, Duration::from_secs(10), 4, 1024);
+        let (session, _) = registry.attach_or_spawn("tok", spec(), None).await.unwrap();
+        let now = Instant::now();
+        assert_eq!(registry.reap_idle_at(now + Duration::from_secs(5)), 0);
+        assert!(session.is_alive());
+        assert_eq!(registry.reap_idle_at(now + Duration::from_secs(11)), 1);
+        assert_eq!(registry.open_count(), 0);
+        assert!(!session.is_alive());
+    }
+
+    #[tokio::test]
+    async fn detached_lease_holder_pid_orphan_scan_uses_active_sessions_file() {
+        let runner = FakeTerminalRunner::new();
+        runner.set_scripted(vec![], false, true);
+        let registry = PtyRegistry::with_limits(runner, SESSION_TTL, 4, 1024);
+        let (orphan, _) = registry
+            .attach_or_spawn("old\0profile\0", spec(), None)
+            .await
+            .unwrap();
+        let orphan_pid = orphan.pid();
+        let (kept, _) = registry
+            .attach_or_spawn("new\0profile\0sess-target", spec(), None)
+            .await
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("runtime")).unwrap();
+        std::fs::write(
+            home.path().join("runtime").join("active_sessions.json"),
+            serde_json::to_string(&serde_json::json!({
+                "entries": [
+                    {"lease_id": "l1", "session_id": "sess-target", "pid": orphan_pid}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let holder = lease_holder_pid(home.path(), Some("sess-target"));
+        assert_eq!(holder, Some(orphan_pid));
+        assert_eq!(lease_holder_pid(home.path(), Some("missing")), None);
+        assert_eq!(lease_holder_pid(home.path(), None), None);
+        registry
+            .close_orphaned_sessions(Some("sess-target"), "new\0profile\0sess-target", holder)
+            .await;
+        assert!(!orphan.is_alive());
+        assert!(registry.session("old\0profile\0").is_none());
+        assert!(kept.is_alive());
+        assert!(registry.session("new\0profile\0sess-target").is_some());
+    }
+
+    #[tokio::test]
+    async fn replay_limit_throttles_on_timeout_and_truncates_oldest_bytes() {
+        let runner = FakeTerminalRunner::new();
+        runner.set_scripted(vec![], false, true);
+        let registry = PtyRegistry::with_limits(runner, SESSION_TTL, 4, 100_000);
+        let (session, _) = registry.attach_or_spawn("tok", spec(), None).await.unwrap();
+        session.push_output(vec![b'x'; 60_000]);
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_id, attached, truncated) = session.attach(
+            tx,
+            CancellationToken::new(),
+            Arc::new(Mutex::new(None)),
+            None,
+            false,
+        );
+        assert!(attached);
+        assert!(!truncated);
+        let Some(PtyOutbound::Binary(full)) = rx.recv().await else {
+            panic!("expected replay frame");
+        };
+        assert_eq!(full.len(), 60_000);
+
+        session.record_replay_timeout();
+        assert_eq!(session.replay_limit(), 50_000);
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_id, attached, truncated) = session.attach(
+            tx,
+            CancellationToken::new(),
+            Arc::new(Mutex::new(None)),
+            None,
+            false,
+        );
+        assert!(attached);
+        assert!(truncated);
+        let Some(PtyOutbound::Binary(throttled)) = rx.recv().await else {
+            panic!("expected throttled replay frame");
+        };
+        assert_eq!(throttled.len(), 50_000);
+        for _ in 0..10 {
+            session.record_replay_timeout();
+        }
+        assert_eq!(session.replay_limit(), REPLAY_FLOOR_BYTES);
     }
 
     #[tokio::test]

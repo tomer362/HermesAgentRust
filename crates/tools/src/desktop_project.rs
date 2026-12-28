@@ -539,6 +539,62 @@ fn resolve_project(connection: &Connection, token: &str) -> Result<Option<Projec
     }))
 }
 
+/// Persist scanned `(root, label)` repository rows into the profile's `projects.db` discovery
+/// cache (creating the lightweight schema when needed). `replace` is authoritative: stale rows
+/// are deleted first; a partial scan merges. Returns the number of rows written.
+pub fn record_discovered_repos(
+    profile: &Path,
+    repos: &[(String, String)],
+    replace: bool,
+) -> Result<usize, String> {
+    if repos.is_empty() && !replace {
+        return Ok(0);
+    }
+    let path = profile.join("projects.db");
+    let connection = Connection::open(&path).map_err(|error| error.to_string())?;
+    connection
+        .execute_batch(SCHEMA_SQL)
+        .map_err(|error| error.to_string())?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    if replace {
+        transaction
+            .execute("DELETE FROM discovered_repos", [])
+            .map_err(|error| error.to_string())?;
+    }
+    let mut written = 0usize;
+    for (root, label) in repos {
+        let root = root.trim();
+        if root.is_empty() {
+            continue;
+        }
+        let label = if label.trim().is_empty() {
+            Path::new(root)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(root)
+                .to_owned()
+        } else {
+            label.trim().to_owned()
+        };
+        transaction
+            .execute(
+                "INSERT INTO discovered_repos(root, label, last_seen) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(root) DO UPDATE SET label = excluded.label, last_seen = excluded.last_seen",
+                params![root, label, now],
+            )
+            .map_err(|error| error.to_string())?;
+        written += 1;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(written)
+}
+
 /// Read the profile's `projects.db` (when present) into the dashboard chat workspace picker
 /// shape: active projects with their folders plus cached discovered git roots. Missing tables
 /// or an absent store contribute empty lists; this never creates the database.

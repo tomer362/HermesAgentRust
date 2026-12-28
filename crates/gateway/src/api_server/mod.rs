@@ -351,9 +351,21 @@ impl GatewayState {
             &profile_root,
         ));
         processes.set_async_notifications(true);
+        if profile_root.join("sessions.sqlite3").exists() {
+            let _ = hermes_sqlite::begin_runtime_epoch(
+                &profile_root,
+                &format!("gateway:{}", uuid::Uuid::new_v4().simple()),
+            )
+            .context("begin session authority epoch")?;
+        }
         let memory_sessions = Arc::new(memory_sessions::ApiServerMemorySessions::from_profile(
             &profile_root,
         ));
+        let dashboard = Arc::new(
+            dashboard::DashboardState::from_environment(&profile_root)
+                .context("initialize dashboard authentication")?,
+        );
+        dashboard.spawn_background_reapers();
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
@@ -377,10 +389,7 @@ impl GatewayState {
             processes,
             reviews: Arc::default(),
             memory_sessions,
-            dashboard: Arc::new(
-                dashboard::DashboardState::from_environment()
-                    .context("initialize dashboard authentication")?,
-            ),
+            dashboard,
             metrics: Arc::new(ApiMetrics::default()),
             ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(
                 profile_root.clone(),

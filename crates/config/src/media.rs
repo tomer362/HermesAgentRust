@@ -941,6 +941,8 @@ pub struct VisionAuxConfig {
     pub key_env: String,
     pub timeout_secs: u64,
     pub download_timeout_secs: u64,
+    /// `auxiliary.vision.max_tokens`: optional output cap forwarded on the vision request.
+    pub max_tokens: Option<u64>,
 }
 
 impl Default for VisionAuxConfig {
@@ -953,6 +955,7 @@ impl Default for VisionAuxConfig {
             key_env: String::new(),
             timeout_secs: 120,
             download_timeout_secs: 30,
+            max_tokens: None,
         }
     }
 }
@@ -998,6 +1001,10 @@ impl MediaConfig {
                 aux_vision.and_then(|node| field(node, "download_timeout")),
                 30,
             ),
+            max_tokens: aux_vision
+                .and_then(|node| field(node, "max_tokens"))
+                .map(|node| u64_or(Some(node), 0))
+                .filter(|value| *value > 0),
         };
         let vision_section_node = root
             .as_ref()

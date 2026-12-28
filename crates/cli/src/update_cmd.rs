@@ -128,6 +128,16 @@ fn migrate_profile_configs(state_root: &Path) {
 
 fn run_post_update_hooks(state_root: &Path) {
     migrate_profile_configs(state_root);
+    if state_root.is_dir() {
+        let homes = crate::migrate_relay::profile_homes(state_root);
+        if let Ok(results) = crate::migrate_relay::migrate_homes(&homes)
+            && results
+                .iter()
+                .any(crate::migrate_relay::RelayMigrationResult::migrated)
+        {
+            crate::migrate_relay::print_report(&results);
+        }
+    }
     crate::gateway_service::restart_after_update(state_root);
 }
 

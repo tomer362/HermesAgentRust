@@ -1,28 +1,40 @@
 //! Production one-shot auxiliary task calls (`auxiliary.<task>` → `call_llm(task=...)`).
 //!
-//! Goal judging, `/loop --until` and `/goal draft` share this client. It resolves the task's
-//! `provider/model/base_url/api_key/key_env/api_mode` route through [`crate::auxiliary`] (named
-//! custom providers with `key_cmd`/TLS/affinity, OAuth providers, builtin credential pools and
-//! environment credentials), falls back to the profile's main route with a task model override,
-//! applies `extra_body`/`reasoning_effort`, and bounds the call with `auxiliary.<task>.timeout`.
+//! Goal judging, `/loop --until`, `/goal draft` and MCP sampling share this client. It resolves
+//! the task's `provider/model/base_url/api_key/key_env/api_mode` route through [`crate::auxiliary`]
+//! (named custom providers with `key_cmd`/TLS/affinity, OAuth providers, builtin credential pools
+//! and environment credentials), layers plugin-registered task defaults / `inherit_from` read at
+//! call time (`hermes_config::auxiliary_task`), falls back to the profile's main route with a task
+//! model override, applies `extra_body`/`reasoning_effort`/`max_tokens`, tries configured
+//! `fallback_chain` candidates with bounded transient retry/backoff on the remaining per-call
+//! deadline, and bounds each call with `auxiliary.<task>.timeout`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hermes_config::auxiliary_config::task_settings_for_profile;
+use hermes_config::auxiliary_config::{
+    AuxiliaryFallbackEntry, AuxiliaryTaskSettings, task_settings_for_profile_with_plugins,
+};
+use hermes_config::auxiliary_task::PluginAuxiliaryTask;
 use hermes_config::credentials;
-use hermes_config::model::{AuxiliaryRoute, ModelConfig};
+use hermes_config::model::{AuxiliaryRoute, ModelConfig, ReasoningConfig};
 use hermes_config::profile_config::read_config;
 use hermes_config::secret_refs::aux_api_key_env;
 use hermes_contracts::{Message, ModelReply, SessionId, TokenUsage, ToolCall};
+use hermes_runtime::AdapterError;
 use hermes_runtime::Model as _;
 use hermes_runtime::goal::{AsyncGoalJudge, JudgeError};
 use serde_json::{Value, json};
 
 use crate::auxiliary;
+use crate::auxiliary_recovery::{self, FailureClass, RetryPolicy};
 use crate::model::ChatModel;
 
 const DEFAULT_AUX_TIMEOUT_SECONDS: f64 = 30.0;
+/// `DEFAULT_JUDGE_MAX_TOKENS` in upstream `hermes_cli/goals.py`: the judge and contract draft
+/// share the `goal_judge` task route, whose one-line JSON verdict needs room for hidden reasoning.
+const GOAL_JUDGE_DEFAULT_MAX_TOKENS: u64 = 4096;
 
 /// One auxiliary chat request (`call_llm(task=..., messages=..., tools=..., ...)`): the
 /// history, optional system prompt, explicit model override, tool schemas, token cap,
@@ -35,6 +47,7 @@ pub struct AuxiliaryChatRequest {
     pub model: Option<String>,
     /// Provider tool definitions (`{"type":"function","function":{...}}`).
     pub tools: Vec<Value>,
+    /// Per-call output cap; wins over `auxiliary.<task>.max_tokens`.
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub timeout: Option<Duration>,
@@ -61,6 +74,10 @@ pub struct AuxiliaryTaskClient {
     profile_root: PathBuf,
     session_id: Option<String>,
     task: String,
+    /// Plugin auxiliary-task registrations for read-time defaults/`inherit_from` resolution.
+    plugin_tasks: BTreeMap<String, PluginAuxiliaryTask>,
+    /// Optional test/host override for the transient retry ladder.
+    retry_policy: Option<RetryPolicy>,
 }
 
 impl AuxiliaryTaskClient {
@@ -69,7 +86,30 @@ impl AuxiliaryTaskClient {
             profile_root: profile_root.into(),
             session_id,
             task: task.to_owned(),
+            plugin_tasks: BTreeMap::new(),
+            retry_policy: None,
         }
+    }
+
+    /// Supply plugin-registered auxiliary tasks (`PluginHost::auxiliary_task_registrations`) so
+    /// a plugin task's declared defaults and `inherit_from` base resolve on production calls.
+    #[must_use]
+    pub fn with_plugin_tasks(
+        mut self,
+        tasks: impl IntoIterator<Item = PluginAuxiliaryTask>,
+    ) -> Self {
+        self.plugin_tasks = tasks
+            .into_iter()
+            .map(|task| (task.key.clone(), task))
+            .collect();
+        self
+    }
+
+    /// Override the transient retry/backoff policy (deterministic tests and embedders).
+    #[must_use]
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = Some(policy);
+        self
     }
 
     pub fn task(&self) -> &str {
@@ -96,47 +136,31 @@ impl AuxiliaryTaskClient {
         let raw = read_config(&self.profile_root).map_err(|error| error.to_string())?;
         let config = ModelConfig::parse_for_profile(&self.profile_root, &raw)
             .map_err(|error| error.to_string())?;
-        let settings = task_settings_for_profile(&self.profile_root, &raw, &self.task)?;
-        let timeout = Duration::from_secs_f64(
-            settings
-                .timeout_seconds
-                .unwrap_or(DEFAULT_AUX_TIMEOUT_SECONDS)
-                .max(0.001),
-        );
-        let (mut model, provider_label) = self.build_model(
-            &config,
-            &settings,
-            system_prompt.map(str::to_owned),
-            Vec::new(),
-            None,
-        )?;
-        if let Some(extra_body) = settings.extra_body.clone() {
-            model = model.with_extra_body(Some(extra_body));
-        }
-        if let Some(reasoning) = settings.reasoning_effort.clone() {
-            model.set_reasoning(Some(reasoning));
-        }
+        let settings = self.settings(&raw)?;
+        let max_tokens = settings
+            .max_tokens
+            .or_else(|| (self.task == "goal_judge").then_some(GOAL_JUDGE_DEFAULT_MAX_TOKENS));
         let messages = [Message::User {
             content: user_prompt.to_owned(),
         }];
-        match tokio::time::timeout(
-            timeout,
-            hermes_runtime::complete_text(&mut model, &messages),
-        )
-        .await
-        {
-            Err(_) => Err(format!(
-                "auxiliary {} call timed out after {:.1}s",
-                self.task,
-                timeout.as_secs_f64()
-            )),
-            Ok(Err(error)) => Err(error.to_string()),
-            Ok(Ok((text, usage))) => {
-                if let Some(usage) = usage {
-                    self.record_usage(&model, &provider_label, usage).await;
-                }
-                Ok(text)
-            }
+        let completed = self
+            .execute(
+                &config,
+                &settings,
+                CallMode::Text {
+                    messages: &messages,
+                },
+                system_prompt.map(str::to_owned),
+                Vec::new(),
+                None,
+                settings.extra_body.clone(),
+                None,
+                max_tokens,
+            )
+            .await?;
+        match completed.raw {
+            RawResult::Text { text, .. } => Ok(text),
+            RawResult::Chat { .. } => unreachable!("text mode returns text"),
         }
     }
 
@@ -150,22 +174,7 @@ impl AuxiliaryTaskClient {
         let raw = read_config(&self.profile_root).map_err(|error| error.to_string())?;
         let config = ModelConfig::parse_for_profile(&self.profile_root, &raw)
             .map_err(|error| error.to_string())?;
-        let settings = task_settings_for_profile(&self.profile_root, &raw, &self.task)?;
-        let timeout = request.timeout.unwrap_or_else(|| {
-            Duration::from_secs_f64(
-                settings
-                    .timeout_seconds
-                    .unwrap_or(DEFAULT_AUX_TIMEOUT_SECONDS)
-                    .max(0.001),
-            )
-        });
-        let (mut model, provider_label) = self.build_model(
-            &config,
-            &settings,
-            request.system_prompt.clone(),
-            request.tools.clone(),
-            request.model.as_deref(),
-        )?;
+        let settings = self.settings(&raw)?;
         let mut extra_body = settings
             .extra_body
             .clone()
@@ -174,87 +183,265 @@ impl AuxiliaryTaskClient {
         if let Some(temperature) = request.temperature {
             extra_body.insert("temperature".to_owned(), json!(temperature));
         }
-        if !extra_body.is_empty() {
-            model = model.with_extra_body(Some(Value::Object(extra_body)));
+        let extra_body = (!extra_body.is_empty()).then_some(Value::Object(extra_body));
+        let max_tokens = request.max_tokens.or(settings.max_tokens);
+        let completed = self
+            .execute(
+                &config,
+                &settings,
+                CallMode::Chat {
+                    messages: &request.messages,
+                },
+                request.system_prompt.clone(),
+                request.tools.clone(),
+                request.model.as_deref(),
+                extra_body,
+                request.timeout,
+                max_tokens,
+            )
+            .await?;
+        let RawResult::Chat {
+            reply,
+            streamed,
+            usage,
+        } = completed.raw
+        else {
+            unreachable!("chat mode returns a structured reply");
+        };
+        let model_name = completed.model_name;
+        let usage = usage.unwrap_or_default();
+        let mut reply = match reply {
+            ModelReply::Text { chunks, .. } => {
+                let chunks = chunks.concat();
+                let text = join_streamed(streamed, chunks);
+                AuxiliaryChatReply {
+                    model: model_name,
+                    provider: completed.provider.clone(),
+                    text: Some(text),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".to_owned(),
+                    usage,
+                }
+            }
+            ModelReply::ToolCalls { calls, content, .. } => AuxiliaryChatReply {
+                model: model_name,
+                provider: completed.provider.clone(),
+                text: content,
+                tool_calls: calls,
+                finish_reason: "tool_calls".to_owned(),
+                usage,
+            },
+            ModelReply::Truncated { text, .. } => AuxiliaryChatReply {
+                model: model_name,
+                provider: completed.provider.clone(),
+                text: Some(join_streamed(streamed, text)),
+                tool_calls: Vec::new(),
+                finish_reason: "length".to_owned(),
+                usage,
+            },
+        };
+        if reply.text.is_none() && reply.tool_calls.is_empty() {
+            reply.text = Some(String::new());
         }
-        if let Some(reasoning) = settings.reasoning_effort.clone() {
-            model.set_reasoning(Some(reasoning));
-        }
-        if request.max_tokens.is_some() {
-            model.set_max_output_tokens(request.max_tokens);
-        } else if settings.max_tokens.is_some() {
-            model.set_max_output_tokens(settings.max_tokens);
-        }
-        let model_name = model
-            .name()
+        Ok(reply)
+    }
+
+    fn settings(&self, raw: &str) -> Result<AuxiliaryTaskSettings, String> {
+        task_settings_for_profile_with_plugins(
+            &self.profile_root,
+            raw,
+            &self.task,
+            &self.plugin_tasks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute(
+        &self,
+        config: &ModelConfig,
+        settings: &AuxiliaryTaskSettings,
+        mode: CallMode<'_>,
+        system_prompt: Option<String>,
+        definitions: Vec<Value>,
+        model_override: Option<&str>,
+        extra_body: Option<Value>,
+        timeout_override: Option<Duration>,
+        max_tokens: Option<u64>,
+    ) -> Result<CallResult, String> {
+        let main_model = config.model.clone().unwrap_or_default();
+        let main_reasoning = config.reasoning_for_model(&main_model);
+        let policy = self
+            .retry_policy
+            .unwrap_or_else(|| RetryPolicy::from_settings(settings));
+        let base_timeout = timeout_override.unwrap_or_else(|| {
+            Duration::from_secs_f64(
+                settings
+                    .timeout_seconds
+                    .unwrap_or(DEFAULT_AUX_TIMEOUT_SECONDS)
+                    .max(0.001),
+            )
+        });
+        let default_name = model_override
             .map(str::to_owned)
-            .filter(|name| !name.trim().is_empty())
-            .or_else(|| request.model.clone())
             .or_else(|| settings.model.clone())
             .or_else(|| config.model.clone())
             .unwrap_or_else(|| "unknown".to_owned());
-        let outcome = tokio::time::timeout(
-            timeout,
-            hermes_runtime::complete_model_reply(&mut model, &request.messages),
-        )
-        .await;
-        match outcome {
-            Err(_) => Err(format!(
-                "auxiliary {} call timed out after {:.1}s",
-                self.task,
-                timeout.as_secs_f64()
-            )),
-            Ok(Err(error)) => Err(error.to_string()),
-            Ok(Ok((reply, streamed, usage))) => {
-                if let Some(usage) = usage {
-                    self.record_usage(&model, &provider_label, usage).await;
+
+        #[allow(clippy::large_enum_variant)]
+        enum Candidate {
+            Primary { model: ChatModel, label: String },
+            Fallback(AuxiliaryFallbackEntry),
+        }
+        let mut candidates = Vec::new();
+        let mut first_error = None;
+        match self.build_model(
+            config,
+            settings,
+            system_prompt.clone(),
+            definitions.clone(),
+            model_override,
+        ) {
+            Ok((model, label)) => candidates.push(Candidate::Primary { model, label }),
+            Err(error) => first_error = Some(error),
+        }
+        for entry in &settings.fallback_chain {
+            candidates.push(Candidate::Fallback(entry.clone()));
+        }
+
+        for candidate in candidates {
+            let (model, label, timeout) = match candidate {
+                Candidate::Primary { model, label } => (model, label, base_timeout),
+                Candidate::Fallback(entry) => {
+                    let Some((model, label)) = self.build_fallback_model(
+                        config,
+                        &entry,
+                        system_prompt.clone(),
+                        definitions.clone(),
+                    ) else {
+                        continue;
+                    };
+                    let timeout = entry
+                        .timeout_seconds
+                        .map(|seconds| Duration::from_secs_f64(seconds.max(0.001)))
+                        .unwrap_or(base_timeout);
+                    (model, label, timeout)
                 }
-                let mut reply = match reply {
-                    ModelReply::Text { chunks, .. } => {
-                        let chunks = chunks.concat();
-                        let text = join_streamed(streamed, chunks);
-                        AuxiliaryChatReply {
-                            model: model_name,
-                            provider: provider_label.clone(),
-                            text: Some(text),
-                            tool_calls: Vec::new(),
-                            finish_reason: "stop".to_owned(),
-                            usage: usage.unwrap_or_default(),
-                        }
+            };
+            let model = configure_model(
+                model,
+                settings,
+                main_reasoning.clone(),
+                extra_body.as_ref(),
+                max_tokens,
+            );
+            match self
+                .run_candidate(model, label, timeout, &mode, &policy, &default_name)
+                .await
+            {
+                Ok(completed) => return Ok(completed),
+                Err(failure) => {
+                    if first_error.is_none() {
+                        first_error = Some(failure.message);
                     }
-                    ModelReply::ToolCalls { calls, content, .. } => AuxiliaryChatReply {
-                        model: model_name,
-                        provider: provider_label.clone(),
-                        text: content,
-                        tool_calls: calls,
-                        finish_reason: "tool_calls".to_owned(),
-                        usage: usage.unwrap_or_default(),
-                    },
-                    ModelReply::Truncated { text, .. } => AuxiliaryChatReply {
-                        model: model_name,
-                        provider: provider_label.clone(),
-                        text: Some(join_streamed(streamed, text)),
-                        tool_calls: Vec::new(),
-                        finish_reason: "length".to_owned(),
-                        usage: usage.unwrap_or_default(),
-                    },
-                };
-                if reply.text.is_none() && reply.tool_calls.is_empty() {
-                    reply.text = Some(String::new());
+                    if !failure.class.fallback_eligible() {
+                        break;
+                    }
                 }
-                Ok(reply)
+            }
+        }
+        Err(first_error.unwrap_or_else(|| {
+            format!(
+                "auxiliary {} unavailable: no provider/key configured in the selected profile",
+                self.task
+            )
+        }))
+    }
+
+    async fn run_candidate(
+        &self,
+        mut model: ChatModel,
+        label: String,
+        timeout: Duration,
+        mode: &CallMode<'_>,
+        policy: &RetryPolicy,
+        default_name: &str,
+    ) -> Result<CallResult, AttemptFailure> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut transient_attempts = 0_u8;
+        let mut rate_limit_attempts = 0_u8;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(AttemptFailure {
+                    message: self.timeout_message(timeout),
+                    class: FailureClass::Transient,
+                });
+            }
+            let outcome =
+                tokio::time::timeout_at(deadline, perform_attempt(&mut model, mode)).await;
+            match outcome {
+                Err(_) => {
+                    return Err(AttemptFailure {
+                        message: self.timeout_message(timeout),
+                        class: FailureClass::Transient,
+                    });
+                }
+                Ok(Ok(raw)) => {
+                    let model_name = model
+                        .name()
+                        .map(str::to_owned)
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| default_name.to_owned());
+                    if let Some(usage) = raw.usage() {
+                        self.record_usage(&model, &label, usage).await;
+                    }
+                    return Ok(CallResult {
+                        raw,
+                        model_name,
+                        provider: label.clone(),
+                    });
+                }
+                Ok(Err(error)) => {
+                    let class = auxiliary_recovery::classify_error(&*error);
+                    let max_retries = policy.retries_for(&self.task, class);
+                    let used = match class {
+                        FailureClass::RateLimit => &mut rate_limit_attempts,
+                        _ => &mut transient_attempts,
+                    };
+                    if *used < max_retries {
+                        *used += 1;
+                        let delay = policy.delay(*used);
+                        if delay > Duration::ZERO {
+                            let wake = tokio::time::Instant::now() + delay;
+                            if wake >= deadline {
+                                return Err(AttemptFailure {
+                                    message: error.to_string(),
+                                    class,
+                                });
+                            }
+                            tokio::time::sleep_until(wake).await;
+                        }
+                        continue;
+                    }
+                    return Err(AttemptFailure {
+                        message: error.to_string(),
+                        class,
+                    });
+                }
             }
         }
     }
 
+    fn timeout_message(&self, timeout: Duration) -> String {
+        format!(
+            "auxiliary {} call timed out after {:.1}s",
+            self.task,
+            timeout.as_secs_f64()
+        )
+    }
+
     /// Best-effort accounting for one auxiliary task call: a `session_model_usage` delta under
     /// this client's task (the session counters and route stay untouched).
-    async fn record_usage(
-        &self,
-        model: &ChatModel,
-        provider_label: &str,
-        usage: hermes_contracts::TokenUsage,
-    ) {
+    async fn record_usage(&self, model: &ChatModel, provider_label: &str, usage: TokenUsage) {
         let Some(session_id) = self
             .session_id
             .as_deref()
@@ -280,16 +467,35 @@ impl AuxiliaryTaskClient {
         .await;
     }
 
+    fn build_fallback_model(
+        &self,
+        config: &ModelConfig,
+        entry: &AuxiliaryFallbackEntry,
+        system_prompt: Option<String>,
+        definitions: Vec<Value>,
+    ) -> Option<(ChatModel, String)> {
+        let main_model = config.model.clone().unwrap_or_default();
+        auxiliary::resolve_for_native(
+            &self.profile_root,
+            self.session_id.as_deref(),
+            &entry.route,
+            &main_model,
+            &config.custom_providers,
+            definitions,
+            system_prompt,
+            &config.native,
+        )
+    }
+
     fn build_model(
         &self,
         config: &ModelConfig,
-        settings: &hermes_config::auxiliary_config::AuxiliaryTaskSettings,
+        settings: &AuxiliaryTaskSettings,
         system_prompt: Option<String>,
         definitions: Vec<Value>,
         model_override: Option<&str>,
     ) -> Result<(ChatModel, String), String> {
         let main_model = config.model.clone().unwrap_or_default();
-        let main_reasoning = config.reasoning_for_model(&main_model);
         let task_key = credentials::secret(&aux_api_key_env(&self.task));
         if let Some(route) = settings.route.clone() {
             let mut route: AuxiliaryRoute = route;
@@ -301,7 +507,7 @@ impl AuxiliaryTaskClient {
             if route.api_key.is_none() {
                 route.api_key = task_key;
             }
-            if let Some((mut model, label)) = auxiliary::resolve_for_native(
+            if let Some((model, label)) = auxiliary::resolve_for_native(
                 &self.profile_root,
                 self.session_id.as_deref(),
                 &route,
@@ -311,9 +517,6 @@ impl AuxiliaryTaskClient {
                 system_prompt.clone(),
                 &config.native,
             ) {
-                if settings.reasoning_effort.is_none() {
-                    model.set_reasoning(main_reasoning);
-                }
                 return Ok((model, label));
             }
             return Err(format!(
@@ -347,7 +550,7 @@ impl AuxiliaryTaskClient {
             project_id: config.native.project_id.clone(),
             entra_scope: config.native.entra_scope.clone(),
         };
-        let Some((mut model, label)) = auxiliary::resolve_for_native(
+        let Some((model, label)) = auxiliary::resolve_for_native(
             &self.profile_root,
             self.session_id.as_deref(),
             &route,
@@ -362,9 +565,6 @@ impl AuxiliaryTaskClient {
                 self.task
             ));
         };
-        if settings.reasoning_effort.is_none() {
-            model.set_reasoning(main_reasoning);
-        }
         Ok((model, label))
     }
 }
@@ -409,13 +609,94 @@ fn join_streamed(streamed: String, chunks: String) -> String {
     }
 }
 
+fn configure_model(
+    mut model: ChatModel,
+    settings: &AuxiliaryTaskSettings,
+    main_reasoning: Option<ReasoningConfig>,
+    extra_body: Option<&Value>,
+    max_tokens: Option<u64>,
+) -> ChatModel {
+    if let Some(extra_body) = extra_body
+        && extra_body
+            .as_object()
+            .is_none_or(|object| !object.is_empty())
+    {
+        model = model.with_extra_body(Some(extra_body.clone()));
+    }
+    match settings.reasoning_effort.clone() {
+        Some(reasoning) => model.set_reasoning(Some(reasoning)),
+        None => model.set_reasoning(main_reasoning),
+    }
+    model.set_max_output_tokens(max_tokens);
+    model
+}
+
+enum CallMode<'a> {
+    Text { messages: &'a [Message] },
+    Chat { messages: &'a [Message] },
+}
+
+enum RawResult {
+    Text {
+        text: String,
+        usage: Option<TokenUsage>,
+    },
+    Chat {
+        reply: ModelReply,
+        streamed: String,
+        usage: Option<TokenUsage>,
+    },
+}
+
+impl RawResult {
+    fn usage(&self) -> Option<TokenUsage> {
+        match self {
+            Self::Text { usage, .. } | Self::Chat { usage, .. } => *usage,
+        }
+    }
+}
+
+struct CallResult {
+    raw: RawResult,
+    model_name: String,
+    provider: String,
+}
+
+struct AttemptFailure {
+    message: String,
+    class: FailureClass,
+}
+
+async fn perform_attempt(
+    model: &mut ChatModel,
+    mode: &CallMode<'_>,
+) -> Result<RawResult, AdapterError> {
+    match mode {
+        CallMode::Text { messages } => {
+            let (text, usage) = hermes_runtime::complete_text(model, messages).await?;
+            Ok(RawResult::Text { text, usage })
+        }
+        CallMode::Chat { messages } => {
+            let (reply, streamed, usage) =
+                hermes_runtime::complete_model_reply(model, messages).await?;
+            Ok(RawResult::Chat {
+                reply,
+                streamed,
+                usage,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    use axum::extract::State;
-    use axum::http::HeaderMap;
+    use std::collections::VecDeque;
+
+    use axum::extract::{Form, State};
+    use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post;
     use axum::{Json, Router};
     use serde_json::{Value, json};
@@ -491,6 +772,60 @@ mod tests {
         let app = Router::new()
             .route("/v1/chat/completions", post(respond))
             .with_state(capture.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}/v1"), capture)
+    }
+
+    #[derive(Clone)]
+    struct ScriptedSequence {
+        capture: Capture,
+        replies: Arc<Mutex<VecDeque<(u16, Value)>>>,
+    }
+
+    async fn respond_sequence(
+        State(state): State<ScriptedSequence>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        state.capture.requests.lock().unwrap().push((auth, body));
+        let (status, reply) = state
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                (
+                    200,
+                    json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "done"}
+                        }],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    }),
+                )
+            });
+        (StatusCode::from_u16(status).unwrap(), Json(reply))
+    }
+
+    async fn serve_sequence(replies: Vec<(u16, Value)>) -> (String, Capture) {
+        let capture = Capture {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(respond_sequence))
+            .with_state(ScriptedSequence {
+                capture: capture.clone(),
+                replies: Arc::new(Mutex::new(replies.into())),
+            });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -749,5 +1084,434 @@ mod tests {
         // Auxiliary accounting never touches the session's own counters.
         let totals = session.usage_totals().await.unwrap();
         assert_eq!((totals.api_call_count, totals.input_tokens), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn task_max_tokens_is_sent_and_request_override_wins() {
+        let (base_url, capture) = serve().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "auxiliary:\n  mcp:\n    provider: auto\n    model: aux-model\n    max_tokens: 256\n    timeout: 10\nmodel:\n  provider: custom\n  base_url: {base_url}\n  default: main-model\n"
+            ),
+        )
+        .unwrap();
+        let client = AuxiliaryTaskClient::new(dir.path(), None, "mcp");
+        let reply = client
+            .complete_chat(AuxiliaryChatRequest {
+                messages: vec![hermes_contracts::Message::User {
+                    content: "hello".to_owned(),
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.text.as_deref(), Some("done"));
+        let reply = client
+            .complete_chat(AuxiliaryChatRequest {
+                messages: vec![hermes_contracts::Message::User {
+                    content: "again".to_owned(),
+                }],
+                max_tokens: Some(50),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.text.as_deref(), Some("done"));
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests[0].1["max_tokens"], 256);
+        assert_eq!(requests[1].1["max_tokens"], 50);
+    }
+
+    #[tokio::test]
+    async fn goal_judge_defaults_to_4096_max_tokens_and_task_setting_overrides() {
+        let (base_url, capture) = serve().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "auxiliary:\n  goal_judge:\n    provider: custom\n    model: judge-model\n    base_url: {base_url}\n    timeout: 10\n"
+            ),
+        )
+        .unwrap();
+        let client = AuxiliaryTaskClient::new(dir.path(), None, "goal_judge");
+        assert_eq!(client.complete(None, "judge").await.unwrap(), "done");
+        assert_eq!(capture.requests.lock().unwrap()[0].1["max_tokens"], 4096);
+
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "auxiliary:\n  goal_judge:\n    provider: custom\n    model: judge-model\n    base_url: {base_url}\n    max_tokens: 512\n    timeout: 10\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(client.complete(None, "judge").await.unwrap(), "done");
+        assert_eq!(capture.requests.lock().unwrap()[1].1["max_tokens"], 512);
+    }
+
+    #[tokio::test]
+    async fn fallback_chain_is_resolved_in_order_and_records_the_successful_model() {
+        let (primary_url, primary) =
+            serve_sequence(vec![(500, json!({"error": {"message": "primary down"}}))]).await;
+        let (backup_url, backup) = serve().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = hermes_contracts::SessionId::try_from("sess-fallback".to_owned()).unwrap();
+        let session =
+            hermes_sqlite::SqliteSession::open(dir.path().to_path_buf(), session_id.clone(), false)
+                .await
+                .unwrap();
+        drop(session);
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "auxiliary:\n  transient_retries: 0\n  goal_judge:\n    provider: custom\n    model: primary-model\n    base_url: {primary_url}\n    timeout: 5\n    fallback_chain:\n      - provider: custom\n        model: backup-model\n        base_url: {backup_url}\n        timeout: 5\n"
+            ),
+        )
+        .unwrap();
+        let client = AuxiliaryTaskClient::new(
+            dir.path().to_path_buf(),
+            Some(session_id.as_str().to_owned()),
+            "goal_judge",
+        );
+        assert_eq!(client.complete(None, "judge").await.unwrap(), "done");
+        {
+            let primary = primary.requests.lock().unwrap();
+            assert_eq!(primary.len(), 1);
+            assert_eq!(primary[0].1["model"], "primary-model");
+            let backup = backup.requests.lock().unwrap();
+            assert_eq!(backup.len(), 1);
+            assert_eq!(backup[0].1["model"], "backup-model");
+            assert_eq!(backup[0].1["max_tokens"], 4096);
+        }
+        let session =
+            hermes_sqlite::SqliteSession::open(dir.path().to_path_buf(), session_id.clone(), true)
+                .await
+                .unwrap();
+        let rows = session.model_usage().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].task, "goal_judge");
+        assert_eq!(rows[0].model, "backup-model");
+    }
+
+    #[tokio::test]
+    async fn fallback_chain_handles_unavailable_primary_and_stops_on_request_rejection() {
+        let (backup_url, backup) = serve().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "auxiliary:\n  transient_retries: 0\n  goal_judge:\n    provider: no-such-provider\n    model: primary-model\n    timeout: 5\n    fallback_chain:\n      - provider: custom\n        model: backup-model\n        base_url: {backup_url}\n"
+            ),
+        )
+        .unwrap();
+        let client = AuxiliaryTaskClient::new(dir.path(), None, "goal_judge");
+        assert_eq!(client.complete(None, "judge").await.unwrap(), "done");
+        assert_eq!(
+            backup.requests.lock().unwrap()[0].1["model"],
+            "backup-model"
+        );
+
+        let (primary_url, primary) = serve_sequence(vec![(
+            400,
+            json!({"error": {"message": "unsupported parameter"}}),
+        )])
+        .await;
+        let (unused_url, unused) = serve().await;
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "auxiliary:\n  transient_retries: 2\n  goal_judge:\n    provider: custom\n    model: primary-model\n    base_url: {primary_url}\n    timeout: 5\n    fallback_chain:\n      - provider: custom\n        model: backup-model\n        base_url: {unused_url}\n"
+            ),
+        )
+        .unwrap();
+        let error = client.complete(None, "judge").await.unwrap_err();
+        assert!(error.contains("400"), "{error}");
+        assert_eq!(primary.requests.lock().unwrap().len(), 1);
+        assert!(unused.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn transient_5xx_retries_on_the_same_provider_yield_then_succeeds() {
+        let (base_url, capture) = serve_sequence(vec![
+            (503, json!({"error": {"message": "busy"}})),
+            (503, json!({"error": {"message": "still busy"}})),
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "recovered"}
+                    }]
+                }),
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "auxiliary:\n  transient_retries: 2\n  mcp:\n    provider: custom\n    model: aux-model\n    base_url: {base_url}\n    timeout: 10\n"
+            ),
+        )
+        .unwrap();
+        let client =
+            AuxiliaryTaskClient::new(dir.path(), None, "mcp").with_retry_policy(RetryPolicy {
+                backoff_base: Duration::ZERO,
+                ..RetryPolicy::default()
+            });
+        assert_eq!(client.complete(None, "hello").await.unwrap(), "recovered");
+        assert_eq!(capture.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn plugin_task_defaults_and_inheritance_apply_to_production_client_calls() {
+        let (base_url, capture) = serve().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "plugins:\n  entries:\n    plug:\n      llm:\n        allow_task_override: true\nauxiliary:\n  compression:\n    provider: custom\n    model: base-model\n    base_url: {base_url}\n    max_tokens: 77\n    timeout: 30\n"
+            ),
+        )
+        .unwrap();
+        let mut registered = BTreeMap::new();
+        let plugin_task = hermes_config::auxiliary_task::build_plugin_auxiliary_task(
+            "plug",
+            "plug",
+            "plug_aux",
+            "Plug Aux",
+            "d",
+            Some(
+                json!({"timeout": 9, "extra_body": {"user": "plug"}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            Some("compression"),
+            &registered,
+        )
+        .unwrap();
+        registered.insert("plug_aux".to_owned(), plugin_task.clone());
+        let client = AuxiliaryTaskClient::new(dir.path(), None, "plug_aux")
+            .with_plugin_tasks(vec![plugin_task]);
+        assert_eq!(client.complete(None, "hello").await.unwrap(), "done");
+        {
+            let requests = capture.requests.lock().unwrap();
+            let body = &requests[0].1;
+            assert_eq!(body["model"], "base-model");
+            assert_eq!(body["max_tokens"], 77);
+            assert_eq!(body["user"], "plug");
+        }
+        // Read-time inheritance follows the base task without rebuilding the client.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "plugins:\n  entries:\n    plug:\n      llm:\n        allow_task_override: true\nauxiliary:\n  compression:\n    provider: custom\n    model: base-model-2\n    base_url: {base_url}\n    max_tokens: 77\n    timeout: 30\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(client.complete(None, "hello").await.unwrap(), "done");
+        assert_eq!(
+            capture.requests.lock().unwrap()[1].1["model"],
+            "base-model-2"
+        );
+    }
+
+    #[derive(Clone)]
+    struct OAuthState {
+        refreshes: Arc<Mutex<Vec<String>>>,
+        auth_seen: Arc<Mutex<Vec<String>>>,
+        attempts: Arc<Mutex<usize>>,
+    }
+
+    async fn oauth_token(
+        State(state): State<OAuthState>,
+        headers: HeaderMap,
+        Form(_form): Form<Vec<(String, String)>>,
+    ) -> Json<Value> {
+        let presented = headers
+            .get("x-nous-refresh-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        state.refreshes.lock().unwrap().push(presented);
+        let count = state.refreshes.lock().unwrap().len();
+        Json(json!({
+            "access_token": format!("refreshed-{count}"),
+            "refresh_token": format!("refresh-{count}"),
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        }))
+    }
+
+    async fn oauth_chat(
+        State(state): State<OAuthState>,
+        headers: HeaderMap,
+        Json(_body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        state.auth_seen.lock().unwrap().push(auth.clone());
+        let mut attempts = state.attempts.lock().unwrap();
+        *attempts += 1;
+        if auth.contains("stale-opaque-token") {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": {"message": "unauthorized"}})),
+            );
+        }
+        (
+            StatusCode::OK,
+            Json(json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "oauth done"}
+                }],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 3}
+            })),
+        )
+    }
+
+    async fn serve_oauth() -> (String, OAuthState) {
+        let state = OAuthState {
+            refreshes: Arc::new(Mutex::new(Vec::new())),
+            auth_seen: Arc::new(Mutex::new(Vec::new())),
+            attempts: Arc::new(Mutex::new(0)),
+        };
+        let app = Router::new()
+            .route("/api/oauth/token", post(oauth_token))
+            .route("/v1/chat/completions", post(oauth_chat))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), state)
+    }
+
+    #[tokio::test]
+    async fn stored_oauth_token_refreshes_after_401_and_retries_the_same_route() {
+        let (base, state) = serve_oauth().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth.json"),
+            json!({
+                "providers": {
+                    "nous": {
+                        "access_token": "stale-opaque-token",
+                        "refresh_token": "old-refresh",
+                        "portal_base_url": base,
+                        "inference_base_url": format!("{base}/v1")
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "auxiliary:\n  goal_judge:\n    provider: nous\n    model: nous-model\n    timeout: 10\n",
+        )
+        .unwrap();
+        let client = AuxiliaryTaskClient::new(dir.path(), None, "goal_judge");
+        assert_eq!(client.complete(None, "judge").await.unwrap(), "oauth done");
+        assert_eq!(state.refreshes.lock().unwrap().as_slice(), ["old-refresh"]);
+        let seen = state.auth_seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], "Bearer stale-opaque-token");
+        assert_eq!(seen[1], "Bearer refreshed-1");
+        let auth: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(auth["providers"]["nous"]["access_token"], "refreshed-1");
+        assert_eq!(auth["providers"]["nous"]["refresh_token"], "refresh-1");
+    }
+
+    #[derive(Clone)]
+    struct XaiTokenState {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn xai_token(
+        State(state): State<XaiTokenState>,
+        Form(form): Form<Vec<(String, String)>>,
+    ) -> Json<Value> {
+        let refresh = form
+            .iter()
+            .find(|(key, _)| key == "refresh_token")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        state.seen.lock().unwrap().push(refresh);
+        Json(json!({
+            "access_token": "xai-fresh",
+            "refresh_token": "xai-new-refresh",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        }))
+    }
+
+    #[tokio::test]
+    async fn xai_oauth_403_bad_credentials_refreshes_through_pool_binding() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/oauth/token", post(xai_token))
+            .with_state(XaiTokenState { seen: seen.clone() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth.json"),
+            json!({
+                "providers": {
+                    "xai-oauth": {
+                        "tokens": {
+                            "access_token": "opaque-old",
+                            "refresh_token": "xai-old-refresh",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        },
+                        "token_endpoint": format!("http://{address}/oauth/token"),
+                        "discovery": {"token_endpoint": format!("http://{address}/oauth/token")},
+                        "base_url": "https://api.x.ai/v1",
+                        "last_refresh": "2026-01-01T00:00:00Z"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut binding = crate::pool::Binding::attach_or_stored(dir.path(), "xai-oauth")
+            .unwrap()
+            .expect("stored xai binding");
+        let mut refreshed = false;
+        let key = binding
+            .recover(
+                403,
+                "model HTTP status 403 Forbidden: {'error': 'The OAuth2 access token could not be validated. [WKE=unauthenticated:bad-credentials]'}",
+                &mut refreshed,
+            )
+            .await;
+        assert_eq!(key.as_deref(), Some("xai-fresh"));
+        assert!(refreshed);
+        assert_eq!(seen.lock().unwrap().as_slice(), ["xai-old-refresh"]);
+        let auth: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            auth["providers"]["xai-oauth"]["tokens"]["access_token"],
+            "xai-fresh"
+        );
+        assert_eq!(
+            auth["providers"]["xai-oauth"]["tokens"]["refresh_token"],
+            "xai-new-refresh"
+        );
     }
 }

@@ -75,6 +75,7 @@ fn session_error(error: DashboardSessionError) -> Response {
         DashboardSessionError::StaleGeneration => {
             json_error(StatusCode::CONFLICT, "stale_generation")
         }
+        DashboardSessionError::StaleEpoch => json_error(StatusCode::CONFLICT, "stale_epoch"),
         DashboardSessionError::IdentityRequired => {
             json_error(StatusCode::CONFLICT, "mutation_identity_required")
         }

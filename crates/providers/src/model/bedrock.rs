@@ -404,7 +404,9 @@ impl Bedrock {
             convert_messages(&history, system.as_deref(), false, Some(&self.model))?;
         let mut body = json!({
             "messages": messages,
-            "inferenceConfig": {"maxTokens": DEFAULT_MAX_TOKENS},
+            "inferenceConfig": {
+                "maxTokens": self.output_tokens_cap.unwrap_or(DEFAULT_MAX_TOKENS)
+            },
         });
         if let Some(system) = system_blocks {
             body["system"] = system;

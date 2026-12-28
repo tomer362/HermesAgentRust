@@ -6,10 +6,21 @@
 //! `extra_body` are parsed for callers that run a one-shot auxiliary call (goal judge, `/loop
 //! --until`, `/goal draft`, and other tasks routed through the same client).
 
-use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
+use serde_json::Value;
+
+use crate::auxiliary_task::{PluginAuxiliaryTask, auxiliary_task_config};
 use crate::model::{AuxiliaryRoute, ReasoningConfig, parse_reasoning_effort_value};
+
+/// One `auxiliary.<task>.fallback_chain` entry: a complete route to try after the primary
+/// candidate fails, plus the entry's own timeout when configured.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AuxiliaryFallbackEntry {
+    pub route: AuxiliaryRoute,
+    pub timeout_seconds: Option<f64>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AuxiliaryTaskSettings {
@@ -23,6 +34,10 @@ pub struct AuxiliaryTaskSettings {
     pub reasoning_effort: Option<ReasoningConfig>,
     pub extra_body: Option<Value>,
     pub enabled: Option<bool>,
+    /// Ordered fallback candidates from `auxiliary.<task>.fallback_chain`.
+    pub fallback_chain: Vec<AuxiliaryFallbackEntry>,
+    /// `auxiliary.transient_retries` (clamped 0..=6); `None` keeps the client default (2).
+    pub transient_retries: Option<u8>,
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -90,7 +105,7 @@ fn route_from_task(task: &Value) -> Option<AuxiliaryRoute> {
         base_url,
         api_key,
         key_env: text(task, "key_env").or_else(|| text(task, "api_key_env")),
-        api_mode: text(task, "api_mode"),
+        api_mode: text(task, "api_mode").or_else(|| text(task, "transport")),
         region: text(task, "region"),
         deployment: text(task, "deployment").or_else(|| text(task, "deployment_name")),
         api_version: text(task, "api_version").or_else(|| text(task, "azure_api_version")),
@@ -132,10 +147,55 @@ fn task_block<'a>(document: &'a Value, task: &str) -> Option<&'a Value> {
     aux_block
 }
 
-/// Parse `auxiliary.<task>` from a raw `config.yaml`-shaped JSON value.
-pub fn settings_from_document(document: &Value, task: &str) -> AuxiliaryTaskSettings {
-    let Some(block) = task_block(document, task) else {
-        return AuxiliaryTaskSettings::default();
+fn fallback_chain_from_task(task: &Value) -> Vec<AuxiliaryFallbackEntry> {
+    let Some(entries) = task.get("fallback_chain").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            if !entry.is_object() {
+                return None;
+            }
+            // Upstream requires a concrete provider on every configured fallback entry.
+            let provider = text(entry, "provider")?.to_ascii_lowercase();
+            if provider == "auto" {
+                return None;
+            }
+            let mut route = route_from_task(entry)?;
+            route.provider = Some(provider);
+            Some(AuxiliaryFallbackEntry {
+                route,
+                timeout_seconds: entry.get("timeout").and_then(positive_f64),
+            })
+        })
+        .collect()
+}
+
+fn transient_retries_from_document(document: &Value) -> Option<u8> {
+    let raw = document
+        .get("auxiliary")
+        .and_then(Value::as_object)
+        .and_then(|auxiliary| auxiliary.get("transient_retries"))?;
+    let value = match raw {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value.trunc() as i64))?,
+        Value::String(text) => text.trim().parse::<i64>().ok()?,
+        _ => return None,
+    };
+    Some(value.clamp(0, 6) as u8)
+}
+
+fn settings_from_block(
+    block: Option<&Value>,
+    transient_retries: Option<u8>,
+) -> AuxiliaryTaskSettings {
+    let Some(block) = block.filter(|block| block.is_object()) else {
+        return AuxiliaryTaskSettings {
+            transient_retries,
+            ..AuxiliaryTaskSettings::default()
+        };
     };
     let model = text(block, "model").filter(|model| !model.eq_ignore_ascii_case("auto"));
     AuxiliaryTaskSettings {
@@ -150,13 +210,44 @@ pub fn settings_from_document(document: &Value, task: &str) -> AuxiliaryTaskSett
             .filter(|value| value.is_object())
             .cloned(),
         enabled: bool_value(block, "enabled"),
+        fallback_chain: fallback_chain_from_task(block),
+        transient_retries,
     }
+}
+
+/// Parse `auxiliary.<task>` from a raw `config.yaml`-shaped JSON value.
+pub fn settings_from_document(document: &Value, task: &str) -> AuxiliaryTaskSettings {
+    let block = task_block(document, task);
+    settings_from_block(block, transient_retries_from_document(document))
+}
+
+/// Parse `auxiliary.<task>` with plugin-registered task defaults and `inherit_from`
+/// resolution (`agent/auxiliary_task_config.py::_get_auxiliary_task_config`).
+pub fn settings_from_document_with_plugins(
+    document: &Value,
+    task: &str,
+    registered: &BTreeMap<String, PluginAuxiliaryTask>,
+) -> AuxiliaryTaskSettings {
+    let block = Value::Object(auxiliary_task_config(task, document, registered));
+    settings_from_block(Some(&block), transient_retries_from_document(document))
 }
 
 /// Parse task settings from a raw config document (no shipped defaults layered in).
 pub fn parse_task_settings(source: &str, task: &str) -> Result<AuxiliaryTaskSettings, String> {
     let document = crate::document::parse_document(source).map_err(|error| error.to_string())?;
     Ok(settings_from_document(&document, task))
+}
+
+/// [`parse_task_settings`] with plugin auxiliary-task registrations for `inherit_from`/defaults.
+pub fn parse_task_settings_with_plugins(
+    source: &str,
+    task: &str,
+    registered: &BTreeMap<String, PluginAuxiliaryTask>,
+) -> Result<AuxiliaryTaskSettings, String> {
+    let document = crate::document::parse_document(source).map_err(|error| error.to_string())?;
+    Ok(settings_from_document_with_plugins(
+        &document, task, registered,
+    ))
 }
 
 /// Parse task settings from the profile's config with defaults, env references and secret refs
@@ -169,6 +260,20 @@ pub fn task_settings_for_profile(
     let document = crate::document::merged_config_for_profile(root, source)
         .map_err(|error| error.to_string())?;
     Ok(settings_from_document(&document, task))
+}
+
+/// [`task_settings_for_profile`] with plugin auxiliary-task registrations layered in.
+pub fn task_settings_for_profile_with_plugins(
+    root: &Path,
+    source: &str,
+    task: &str,
+    registered: &BTreeMap<String, PluginAuxiliaryTask>,
+) -> Result<AuxiliaryTaskSettings, String> {
+    let document = crate::document::merged_config_for_profile(root, source)
+        .map_err(|error| error.to_string())?;
+    Ok(settings_from_document_with_plugins(
+        &document, task, registered,
+    ))
 }
 
 #[cfg(test)]
@@ -266,5 +371,96 @@ mod tests {
         .unwrap();
         assert!(main.route.is_none());
         assert!(main.model.is_none());
+    }
+
+    #[test]
+    fn parses_fallback_chain_entries_with_their_own_route_and_timeout() {
+        let settings = parse_task_settings(
+            "auxiliary:\n  goal_judge:\n    provider: custom\n    model: primary\n    base_url: http://127.0.0.1:1/v1\n    fallback_chain:\n      - provider: custom\n        model: backup\n        base_url: http://127.0.0.1:2/v1\n        transport: responses\n        timeout: 45\n      - provider: auto\n        model: ignored\n      - model: no-provider\n      - provider: openrouter\n        model: pooled\n        timeout: -1\n",
+            "goal_judge",
+        )
+        .unwrap();
+        assert_eq!(settings.fallback_chain.len(), 2);
+        let first = &settings.fallback_chain[0];
+        assert_eq!(first.route.provider.as_deref(), Some("custom"));
+        assert_eq!(first.route.model.as_deref(), Some("backup"));
+        assert_eq!(first.route.api_mode.as_deref(), Some("responses"));
+        assert_eq!(first.timeout_seconds, Some(45.0));
+        let second = &settings.fallback_chain[1];
+        assert_eq!(second.route.provider.as_deref(), Some("openrouter"));
+        assert_eq!(second.timeout_seconds, None);
+    }
+
+    #[test]
+    fn transient_retries_clamp_and_ignore_garbage() {
+        assert_eq!(
+            parse_task_settings("auxiliary: {transient_retries: 99}\n", "mcp")
+                .unwrap()
+                .transient_retries,
+            Some(6)
+        );
+        assert_eq!(
+            parse_task_settings("auxiliary: {transient_retries: -4}\n", "mcp")
+                .unwrap()
+                .transient_retries,
+            Some(0)
+        );
+        assert_eq!(
+            parse_task_settings("auxiliary: {transient_retries: soon}\n", "mcp")
+                .unwrap()
+                .transient_retries,
+            None
+        );
+    }
+
+    #[test]
+    fn plugin_task_defaults_and_inherit_from_resolve_into_settings() {
+        use crate::auxiliary_task::build_plugin_auxiliary_task;
+
+        let mut registered = BTreeMap::new();
+        let entry = build_plugin_auxiliary_task(
+            "plug",
+            "plug",
+            "plug_aux",
+            "Plug Aux",
+            "d",
+            Some(
+                json!({"timeout": 90, "max_tokens": 111})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            Some("compression"),
+            &registered,
+        )
+        .unwrap();
+        registered.insert("plug_aux".to_owned(), entry);
+        let source = "plugins:\n  entries:\n    plug:\n      llm:\n        allow_task_override: true\nauxiliary:\n  compression:\n    provider: custom\n    model: base-model\n    base_url: http://127.0.0.1:1/v1\n    max_tokens: 77\n    fallback_chain:\n      - provider: custom\n        model: backup\n        base_url: http://127.0.0.1:2/v1\n";
+        let settings = parse_task_settings_with_plugins(source, "plug_aux", &registered).unwrap();
+        let route = settings.route.expect("inherited route");
+        assert_eq!(route.provider.as_deref(), Some("custom"));
+        assert_eq!(route.model.as_deref(), Some("base-model"));
+        assert_eq!(route.base_url.as_deref(), Some("http://127.0.0.1:1/v1"));
+        assert_eq!(settings.timeout_seconds, Some(90.0));
+        assert_eq!(settings.max_tokens, Some(111));
+        assert_eq!(settings.fallback_chain.len(), 1);
+        assert_eq!(
+            settings.fallback_chain[0].route.model.as_deref(),
+            Some("backup")
+        );
+
+        // Pinning a route on the task replaces the inherited route as a unit.
+        let pinned = format!("{source}  plug_aux:\n    provider: anthropic\n    model: claude-x\n");
+        let settings = parse_task_settings_with_plugins(&pinned, "plug_aux", &registered).unwrap();
+        let route = settings.route.expect("pinned route");
+        assert_eq!(route.provider.as_deref(), Some("anthropic"));
+        assert_eq!(route.model.as_deref(), Some("claude-x"));
+        assert_eq!(route.base_url, None);
+        // Without the override grant a core-rooted inheritance carries no route.
+        let ungranted = source.replace("        allow_task_override: true\n", "");
+        let settings =
+            parse_task_settings_with_plugins(&ungranted, "plug_aux", &registered).unwrap();
+        assert!(settings.route.is_none());
+        assert_eq!(settings.timeout_seconds, Some(90.0));
     }
 }
