@@ -75,7 +75,7 @@ fn vault_status_json(status: &hermes_config::vault::VaultStatus) -> Value {
         "item_count": status.item_count,
         "key_present": status.key_present,
         "key_mode": status.key_mode,
-        "error": status.error.as_deref().map(|error| redact_text(error)),
+        "error": status.error.as_deref().map(redact_text),
     })
 }
 

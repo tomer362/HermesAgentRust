@@ -1010,9 +1010,10 @@ impl VaultStore {
         {
             Ok(Some(value)) => Self::decode_key_hex(&value)?,
             Ok(None) => {
-                return Err(VaultError::Keychain(format!(
+                return Err(VaultError::Keychain(
                     "the keychain entry does not hold this vault's key; run `hermes vault key`"
-                )));
+                        .to_owned(),
+                ));
             }
             Err(error) => {
                 return Err(VaultError::Keychain(format!(

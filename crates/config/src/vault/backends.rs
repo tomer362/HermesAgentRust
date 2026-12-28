@@ -1110,11 +1110,10 @@ impl VaultRuntime {
         let mut secret = match source {
             VaultLoginSource::Local => {
                 let store = VaultStore::new(root);
-                let found = store.resolve_secret(handle).map_err(|error| match error {
+                store.resolve_secret(handle).map_err(|error| match error {
                     super::VaultError::MissingSecret(_) => VaultResolveError::NotFound,
                     other => VaultResolveError::Failed(other.to_string()),
-                })?;
-                found
+                })?
             }
             VaultLoginSource::OnePassword => {
                 let password = self.op_resolve(root, handle, "password")?;
@@ -1524,7 +1523,7 @@ mod tests {
         std::fs::create_dir_all(&scalar_root).unwrap();
         std::fs::write(
             scalar_root.join("config.yaml"),
-            format!("vault: true\n# keep comment\n"),
+            "vault: true\n# keep comment\n",
         )
         .unwrap();
         // Ensure detection via PATH is not relied upon: install a fake `bw` in a temp PATH is

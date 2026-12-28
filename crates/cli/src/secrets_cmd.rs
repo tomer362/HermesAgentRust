@@ -618,7 +618,7 @@ fn run_onepassword(root: &Path, action: OnePasswordAction) -> Result<()> {
             let references: Map<String, Value> = cfg
                 .get("env")
                 .and_then(Value::as_object)
-                .map(|map| map.clone())
+                .cloned()
                 .unwrap_or_default();
             if json_output {
                 println!(

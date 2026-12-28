@@ -249,6 +249,7 @@ fn set_key_storage(root: &Path, target: &str) -> Result<()> {
     crate::config_cmd::write_config(root, &updated)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_add_secret(
     action_kind: &str,
     identifier_type: &str,
