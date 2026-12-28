@@ -151,7 +151,26 @@ pub fn configured_messenger(
     Ok(messenger)
 }
 
+fn served_profile_roster(profile_root: &Path, profile_name: Option<&str>) -> Vec<String> {
+    let state_root = hermes_config::profiles::Profiles::at(profile_root.to_path_buf())
+        .map(|profiles| profiles.state_root().to_path_buf())
+        .unwrap_or_else(|_| profile_root.to_path_buf());
+    let launch = profile_name
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::cron_ticker::profile_name_for_home(profile_root));
+    let homes = crate::cron_ticker::enumerate_profile_homes(&state_root, &launch, profile_root);
+    let mut others: Vec<String> = homes
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != &launch)
+        .collect();
+    others.sort();
+    others.dedup();
+    std::iter::once(launch).chain(others).collect()
+}
+
 pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
+    crate::code_skew::record_boot_fingerprint();
     // Upstream `_guard_existing_gateway_process_conflict` (hermes_cli/gateway.py:4278-4311): a
     // live pid-file record means a gateway already serves this profile.
     if let Some(record) = hermes_config::gateway_pid::read(&profile_root)
@@ -222,6 +241,8 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
 async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
     let env: SharedEnv = Arc::new(hermes_config::credentials::get);
     let settings = GatewaySettings::load(&profile_root, &*env)?;
+    let roster = served_profile_roster(&profile_root, profile_name);
+    let _ = crate::continuity::publish_served_profiles(&profile_root, &roster);
     // Monitoring is opt-in config and fail-open: when configured with an OTLP endpoint the host
     // builds the built-in HTTP exporter; an injected exporter still wins for tests.
     let monitoring = crate::monitoring::start(&profile_root);
@@ -294,6 +315,7 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         runner,
         env,
     );
+    router.publish_served_profiles(roster);
     for (platform, authz) in platforms {
         platform.attach_messenger(messenger.clone());
         messenger.register(Arc::clone(&platform));

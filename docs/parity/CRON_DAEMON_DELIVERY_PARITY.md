@@ -136,6 +136,98 @@ Follow-up depth over the opt-in cron scheduler daemon / gateway cron ticker
 - `crates/cli/src/cron_output.rs`: configurable retention, non-positive retention and
   monitor snapshot preservation.
 
+## Follow-up extension: detached drain worker, managed-store script bootstrap, ticker roster/stale yield, archive/pin refinements
+
+- **Detached cron delivery-drain worker** (`crates/cli/src/cron_worker.rs`,
+  `crates/cli/src/cron_scheduler.rs`, `crates/gateway/src/cron_ticker.rs`,
+  `crates/cli/src/main.rs`):
+  - `hermes cron drain-worker --root <profile>` is an internal hidden, bounded, queue-only drain
+    process. It opens the profile's configured live platform bridge and pending handoff rows
+    through the existing queue/recovery path without evaluating due jobs or touching ticker
+    markers. ESTOP skips the pass, and the no-queue existence gate avoids creating
+    `cron/deliveries.db`.
+  - `spawn_detached_drain` launches the current binary detached (own process group on POSIX,
+    `DETACHED_PROCESS` on Windows), appends stderr to `<profile>/logs/cron-drain-worker.log` and
+    reaps the child on a background waiter thread. Its queue claims record the worker pid and
+    process start time, so a worker that dies mid-send is fenced `unknown` without replay by the
+    next drain (existing dead-owner fencing); pending rows continue to deliver through the live
+    sender bridge.
+  - `cron_ticker::TickerHooks` carries an injectable `DrainSpawner` and `StaleCodeGate`;
+    `spawn_profiles_with_hooks` wires them while `spawn_profiles` keeps the previous in-process
+    drain defaults. The queue-watch dispatch spawns the detached worker for a changed profile
+    root under the same ESTOP/drain/lock guards; a spawn failure logs a warning and falls back to
+    the in-process queue-only drain. `hermes gateway run` wires the real spawner and profile gate.
+- **Managed-store POSIX script bootstrap / env isolation** (`crates/cli/src/cron_script.rs`):
+  - A managed-store install (PM `facts.json` `packages.python.entry` -> `<store>/<entry>/bin/python3`)
+    runs Python cron scripts on the selected dependency venv interpreter through upstream's
+    `_POSIX_SCRIPT_BOOTSTRAP` `-c` bootstrap (preserves `sys.argv`, real `__main__` module,
+    `sys.path[0]`, `PYTHONSAFEPATH`; live checkout stays first). `HERMES_INSTALL_STATE_DIR` (when
+    absolute) or `<dependency_root>/installs/<sha256(repo)[:16]>` selects the committed
+    `packages.venv.environment`, validated under `<state>/environments` with `pyvenv.cfg`; without
+    a committed record the legacy `venv`/`.venv` base layout is selected. A managed store whose
+    dependency interpreter is missing fails explicitly instead of falling back to an ABI-mismatched
+    interpreter.
+  - The managed invocation overlays `HERMES_DISABLE_LAZY_INSTALLS=1` and strips inherited
+    `PYTHONPATH`, `PYTHONHOME` and `VIRTUAL_ENV` from the script process tree, matching upstream's
+    no-PYTHONPATH isolation. Explicit job interpreters and operator `HERMES_MANAGED_PYTHON` /
+    `HERMES_PYTHON` overrides still take precedence and receive no managed-store overlay.
+- **Ticker roster, published `served_profiles`, stale-code yield, desktop fallback seam**
+  (`crates/gateway/src/cron_ticker.rs`, `crates/gateway/src/continuity.rs`,
+  `crates/gateway/src/serve.rs`, `crates/gateway/src/code_skew.rs`,
+  `crates/cli/src/cron_scheduler.rs`, `crates/cli/src/cron_status.rs`):
+  - `enumerate_profile_homes` now lives in the shared gateway ticker module (the CLI keeps a thin
+    wrapper). Gateway startup publishes `served_profiles`, `pid`, `hermes_home`, `code_sha` and
+    `gateway_state` in `gateway_runtime.json`; `LifecycleTracker` preserves/republishes the roster.
+    `profile_gate_allows_served` combines the profile's own `gateway.pid` gate with the live
+    default gateway's published roster (rejecting dead PIDs and start-time reuse).
+  - `code_skew` snapshots the checkout revision at boot by reading `.git` metadata directly
+    (loose refs, packed-refs and worktree gitdir/commondir; no git process) and detects drift.
+    `stale_code_yield_for_profile` yields only when this process's boot fingerprint differs from
+    disk, another live gateway whose published roster covers the profile reports the disk
+    `code_sha`, and its `last_heartbeat`/`updated_at` is fresh (120s TTL); probe failures fail
+    open. The ticker hook records `CronTickYielded: ... (stale code: booted on ..., disk is at ...)`
+    plus a heartbeat/error marker and agent.log line without ticking; the scheduler `tick` path
+    applies the same gate, and `hermes cron status` parses the marker into the stale-code warning.
+  - Desktop dashboard ticker fallback seam: `desktop_ticker_homes`, `desktop_ticker_gate` and
+    `spawn_desktop_ticker_fallback` expose a bounded, gated multi-profile fallback loop over the
+    local roster with the same `TickerHooks` injectable drain/stale seams.
+- **Monitor / context_from archive and model pin refinements**
+  (`crates/cli/src/cron_output.rs`, `crates/cli/src/cron_monitor.rs`,
+  `crates/cli/src/cron_scheduler.rs`, `crates/config/src/cron_pin.rs`,
+  `crates/cli/src/cron_edit.rs`, `crates/tools/src/cronjob_manage.rs`):
+  - Run archive writing normalizes CRLF/CR to LF before framing/counting; `archive_answer`,
+    silent-audit header detection, archive reads and monitor snapshot reads normalize text-mode
+    newlines so Windows-created documents remain readable and newline-safe.
+  - A failed `monitor_state` job-record update now logs the upstream warning and continues the
+    changed run instead of aborting it.
+  - `hermes_config::cron_pin::main_model_pin` is shared by `cron edit --pin` and the `cronjob`
+    tool: it resolves profile config with secret refs, maps custom provider display names/bare
+    `custom` endpoints back to their durable `custom:<key>` identity (by provider, endpoint or
+    model) and keeps `(None, None)` when no model is configured.
+
+## Tests
+
+- New deterministic coverage:
+  - `crates/config/src/cron_pin.rs`: plain pin, missing model, keyed custom display-name
+    healing, bare custom endpoint match and legacy unkeyed custom identity.
+  - `crates/gateway/src/code_skew.rs`: loose refs, packed refs, unresolved ref, worktree gitdir
+    metadata, skew label shortening and fail-open missing trees.
+  - `crates/gateway/src/cron_ticker.rs`: published-roster gate (foreign live/dead/own record and
+    roster omission), fresh-holder disk-sha/heartbeat/roster checks, stale-yield label parsing,
+    stale-gate hook yielding one profile without ticking the sibling, and detached drain spawner
+    dispatch/fallback under ESTOP/lock guards; `continuity.rs`: roster publication round-trip and
+    tracker snapshot fields.
+  - `crates/cli/src/cron_script.rs`: managed-store POSIX bootstrap argv/overlay, committed venv
+    selection, named state dir override, missing-interpreter error, and command environment
+    isolation.
+  - `crates/cli/src/cron_output.rs`: CRLF archive read/write normalization and CRLF silent-audit
+    detection.
+  - `crates/cli/src/cron_worker.rs`: detached worker command args, queue drain with dead-owner
+    fencing and no due-job tick, ESTOP skip; `crates/cli/tests/cron_daemon.rs`: hidden
+    `cron drain-worker` CLI processes pending rows and fences dead owners.
+  - `crates/cli/src/cron_scheduler.rs`: desktop ticker fallback roster/seam ticks local profiles
+    and own-home fallback when enumeration is empty.
+
 ## Remaining gaps / parity notes
 
 - `logs_cmd::append` writes `agent.log` only; the separate upstream `errors.log`
@@ -144,12 +236,17 @@ Follow-up depth over the opt-in cron scheduler daemon / gateway cron ticker
 - Warning-suppression policy is applied to cron failure/diagnostic delivery only; the
   broader gateway runtime diagnostics gates (`warning_notifications.py` across chat,
   CLI and API surfaces) are not ported.
-- The gateway ticker ticks every local profile server-side, but the port has no
-  Desktop-owned dashboard ticker fallback and no hot-serve/profile-reservation set:
-  enumeration is a live directory read each cycle and the ownership gate only probes a
-  profile's own `gateway.pid` (no published multiplexer `served_profiles` roster). The
-  in-process duplicate-spawn guard keys multiplex loops by state root and single-profile
-  loops by profile root, not by every served home.
-- Queue-only handoff drain is still in-process (no detached gateway drain process);
-  ledger retry rows remain text-only and a later retry success still does not re-mark a
-  failure incident alerted.
+- The gateway ticker publishes and honors the local profile `served_profiles` roster and gates
+  against live pid-file/runtime records, but there is no hot-serve/profile-reservation set or
+  `profiles_run_elsewhere` marker polling, and the Desktop dashboard ticker is a tested seam only
+  (no separate dashboard backend command invokes it in this port). The in-process duplicate-spawn
+  guard keys loops by state root/profile root rather than every served home.
+- The detached worker only drains the durable delivery queue (queue-watch requests and explicit
+  `cron drain-worker`); scheduled daemon/tick passes still drain inline, and agent/script job
+  execution remains in-process (no restart-safe external job worker, external-handoff adoption or
+  progress heartbeat). Ledger retry rows remain text-only and a later retry success still does not
+  re-mark a failure incident alerted.
+- Managed-store script bootstrap covers POSIX installs; the Windows managed-store PYTHONPATH/site
+  overlay is not added (the existing Windows uv-venv bootstrap and user interpreter handling
+  remain). Full secret-scope hydration beyond profile dotenv + config key-name overlay remains a
+  gap.

@@ -151,6 +151,7 @@ struct TrackerInner {
     active_turns: usize,
     resumed_pending: usize,
     sessions: BTreeMap<String, RuntimeSession>,
+    served_profiles: Vec<String>,
 }
 
 /// Process-local owner of the profile runtime-status file. Every mutation is written atomically
@@ -167,6 +168,16 @@ impl LifecycleTracker {
     pub fn new(profile_root: &Path) -> Self {
         let owner_pid = std::process::id();
         let started = now_secs();
+        let existing_served = read_runtime_status(profile_root)
+            .and_then(|record| record.get("served_profiles").cloned())
+            .and_then(|value| value.as_array().cloned())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let tracker = Self {
             profile_root: profile_root.to_path_buf(),
             owner_pid,
@@ -181,6 +192,7 @@ impl LifecycleTracker {
                 active_turns: 0,
                 resumed_pending: 0,
                 sessions: BTreeMap::new(),
+                served_profiles: existing_served,
             })),
         };
         tracker.write();
@@ -212,16 +224,35 @@ impl LifecycleTracker {
         json!({
             "object": "hermes.gateway.runtime",
             "owner_pid": self.owner_pid,
+            "pid": self.owner_pid,
             "process_started_at": self.process_started_at,
+            "hermes_home": self
+                .profile_root
+                .canonicalize()
+                .unwrap_or_else(|_| self.profile_root.clone())
+                .to_string_lossy(),
+            "code_sha": crate::code_skew::boot_code_sha(),
+            "served_profiles": inner.served_profiles,
             "started_at": inner.started_at,
             "updated_at": inner.updated_at,
             "last_heartbeat": inner.last_heartbeat,
+            "gateway_state": inner.state,
             "state": inner.state,
             "drain_reason": inner.drain_reason,
             "active_turns": inner.active_turns,
             "resumed_pending": inner.resumed_pending,
             "sessions": sessions,
         })
+    }
+
+    /// Publish the profile roster this gateway ticks (`gateway_state.json::served_profiles`).
+    pub fn publish_served_profiles(&self, profiles: Vec<String>) {
+        {
+            let mut inner = self.lock();
+            inner.served_profiles = profiles;
+            inner.updated_at = now_secs();
+        }
+        self.write();
     }
 
     fn write(&self) {
@@ -407,6 +438,50 @@ pub fn read_runtime_status(profile_root: &Path) -> Option<Value> {
     serde_json::from_slice::<Value>(&raw).ok()
 }
 
+/// Publish `served_profiles` into a profile's runtime status before/without a full router (for
+/// example a gateway serving only the API server). Existing fields are preserved.
+pub fn publish_served_profiles(profile_root: &Path, served: &[String]) -> io::Result<()> {
+    let mut record = read_runtime_status(profile_root).unwrap_or_else(|| {
+        let pid = std::process::id();
+        let now = now_secs();
+        json!({
+            "object": "hermes.gateway.runtime",
+            "owner_pid": pid,
+            "pid": pid,
+            "process_started_at": hermes_config::gateway_pid::process_start_time(pid),
+            "started_at": now,
+            "updated_at": now,
+            "last_heartbeat": now,
+            "state": "starting",
+            "gateway_state": "starting",
+        })
+    });
+    let Some(object) = record.as_object_mut() else {
+        return Ok(());
+    };
+    let pid = std::process::id();
+    let now = now_secs();
+    object.insert("owner_pid".to_owned(), json!(pid));
+    object.insert("pid".to_owned(), json!(pid));
+    object.insert(
+        "hermes_home".to_owned(),
+        json!(
+            profile_root
+                .canonicalize()
+                .unwrap_or_else(|_| profile_root.to_path_buf())
+                .to_string_lossy()
+        ),
+    );
+    object.insert(
+        "code_sha".to_owned(),
+        crate::code_skew::boot_code_sha().map_or(Value::Null, Value::String),
+    );
+    object.insert("served_profiles".to_owned(), json!(served));
+    object.insert("updated_at".to_owned(), json!(now));
+    object.insert("last_heartbeat".to_owned(), json!(now));
+    write_runtime_status(profile_root, &record)
+}
+
 /// Write an atomic runtime-status snapshot for callers without a router (tests/API-only use).
 pub fn write_runtime_status(profile_root: &Path, value: &Value) -> io::Result<()> {
     fs::create_dir_all(profile_root)?;
@@ -463,6 +538,8 @@ mod tests {
         tracker.turn_started("agent:main:telegram:dm:42", "sess-1", &source, 1);
         let snapshot = tracker.snapshot();
         assert_eq!(snapshot["owner_pid"], json!(std::process::id()));
+        assert_eq!(snapshot["pid"], json!(std::process::id()));
+        assert_eq!(snapshot["gateway_state"], json!("running"));
         assert_eq!(snapshot["active_turns"], json!(1));
         assert_eq!(snapshot["sessions"][0]["session_id"], json!("sess-1"));
         assert!(!tracker.idle_expired(now_secs() + 10.0, 1));
@@ -471,5 +548,26 @@ mod tests {
         assert!(!tracker.idle_expired(now_secs() + 10.0, 0));
         let stored = read_runtime_status(dir.path()).unwrap();
         assert_eq!(stored["state"], json!("running"));
+        assert!(stored["hermes_home"].is_string());
+    }
+
+    #[test]
+    fn served_profiles_publish_and_survive_tracker_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        publish_served_profiles(dir.path(), &["default".to_owned(), "coder".to_owned()]).unwrap();
+        let stored = read_runtime_status(dir.path()).unwrap();
+        assert_eq!(stored["served_profiles"], json!(["default", "coder"]));
+        assert_eq!(stored["pid"], json!(std::process::id()));
+        assert!(stored.get("code_sha").is_some());
+        let tracker = LifecycleTracker::new(dir.path());
+        assert_eq!(
+            tracker.snapshot()["served_profiles"],
+            json!(["default", "coder"])
+        );
+        tracker.publish_served_profiles(vec!["default".to_owned()]);
+        assert_eq!(
+            read_runtime_status(dir.path()).unwrap()["served_profiles"],
+            json!(["default"])
+        );
     }
 }

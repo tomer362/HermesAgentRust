@@ -184,3 +184,39 @@ fn reports_paused_state_and_gateway_liveness() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+#[test]
+fn stale_code_yield_marker_is_reported_as_a_stale_gateway_warning() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state, json!([]));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let cron = profile.join("cron");
+    std::fs::create_dir_all(&cron).unwrap();
+    std::fs::write(
+        cron.join("ticker_heartbeat"),
+        format!("{now} {}\n", std::process::id()),
+    )
+    .unwrap();
+    std::fs::write(
+        cron.join("ticker_last_error"),
+        format!(
+            "{now}\nCronTickYielded: Cron tick yielded to a fresh gateway process (stale code: booted on oldboot123, disk is at newdisk456)\n"
+        ),
+    )
+    .unwrap();
+    let text = stdout(&cli(&state));
+    assert!(
+        text.contains(
+            "Gateway is running STALE code — its cron ticker yields every tick and fires NOTHING."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Booted on oldboot123, checkout is now at newdisk456"),
+        "{text}"
+    );
+}
