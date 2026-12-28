@@ -13,7 +13,7 @@
 //! Remaining gaps: group chats (Meta only sends DM-shaped payloads), templates, document text
 //! inlining, voice-note transcoding, and full approval/clarify prompt state for button taps.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -69,6 +69,42 @@ pub fn authz_names() -> AuthzNames {
         group_chats_env: None,
         allowlist_suppresses_pairing: true,
     }
+}
+
+/// Parse `Retry-After` (seconds) or Meta's `x-business-use-case-usage` JSON header.
+/// The business-use-case header maps business ids to usage entries carrying
+/// `estimated_time_to_regain_access` in minutes; the largest positive estimate becomes the retry
+/// hint in seconds.
+pub fn parse_retry_after_headers(headers: &reqwest::header::HeaderMap) -> Option<f64> {
+    if let Some(seconds) = headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+    {
+        return Some(seconds);
+    }
+    let raw = headers
+        .get("x-business-use-case-usage")
+        .and_then(|value| value.to_str().ok())?;
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let mut max_minutes = 0.0_f64;
+    for entries in parsed.as_object()?.values() {
+        let list: &[Value] = match entries.as_array() {
+            Some(list) => list.as_slice(),
+            None => std::slice::from_ref(entries),
+        };
+        for entry in list {
+            if let Some(minutes) = entry
+                .get("estimated_time_to_regain_access")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value > 0.0)
+            {
+                max_minutes = max_minutes.max(minutes);
+            }
+        }
+    }
+    (max_minutes > 0.0).then_some(max_minutes * 60.0)
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +261,50 @@ impl SeenWamids {
     }
 }
 
+#[derive(Debug, Clone)]
+struct InteractivePromptState {
+    chat_id: String,
+    request_id: Option<String>,
+}
+
+#[derive(Default)]
+struct InteractiveStates {
+    order: VecDeque<String>,
+    map: HashMap<String, InteractivePromptState>,
+}
+
+impl InteractiveStates {
+    fn insert(&mut self, key: &str, state: InteractivePromptState) {
+        if !self.map.contains_key(key) {
+            self.order.push_back(key.to_owned());
+        }
+        self.map.insert(key.to_owned(), state);
+        while self.order.len() > WAMID_DEDUP_CACHE_SIZE.min(1000) {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&InteractivePromptState> {
+        self.map.get(key)
+    }
+
+    fn remove(&mut self, key: &str) -> Option<InteractivePromptState> {
+        self.order.retain(|item| item != key);
+        self.map.remove(key)
+    }
+
+    fn remove_by_request(&mut self, request_id: &str) -> Option<InteractivePromptState> {
+        let key = self
+            .map
+            .iter()
+            .find(|(_, state)| state.request_id.as_deref() == Some(request_id))
+            .map(|(key, _)| key.clone())?;
+        self.remove(&key)
+    }
+}
+
 struct Inner {
     client: reqwest::Client,
     config: WhatsAppCloudConfig,
@@ -235,6 +315,10 @@ struct Inner {
     last_inbound_wamid: Mutex<HashMap<String, String>>,
     sent_text: Mutex<HashMap<String, String>>,
     connected: Mutex<bool>,
+    approval_registry: Mutex<Option<std::sync::Arc<crate::approval::ApprovalRegistry>>>,
+    clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
+    clarify_states: Mutex<InteractiveStates>,
+    approval_states: Mutex<InteractiveStates>,
 }
 
 pub struct WhatsAppCloudPlatform {
@@ -324,6 +408,10 @@ impl WhatsAppCloudPlatform {
                 last_inbound_wamid: Mutex::default(),
                 sent_text: Mutex::default(),
                 connected: Mutex::new(false),
+                approval_registry: Mutex::default(),
+                clarify_registry: Mutex::default(),
+                clarify_states: Mutex::default(),
+                approval_states: Mutex::default(),
             }),
             listener: Mutex::default(),
             bound_addr: Mutex::default(),
@@ -404,10 +492,7 @@ impl WhatsAppCloudPlatform {
         let code = error
             .and_then(|error| error.get("code"))
             .and_then(Value::as_i64);
-        let retry_after = headers
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<f64>().ok());
+        let retry_after = parse_retry_after_headers(headers);
         GraphError {
             status,
             code,
@@ -463,6 +548,356 @@ impl WhatsAppCloudPlatform {
         let mut failed = SendResult::failed(error.to_string(), error.kind());
         failed.retry_after_secs = error.retry_after;
         failed
+    }
+
+    fn truncate_button_label(text: &str, limit: usize) -> String {
+        let trimmed = text.trim();
+        let length = trimmed.chars().count();
+        if length <= limit {
+            return trimmed.to_owned();
+        }
+        let keep = limit.saturating_sub(1).max(1);
+        let mut cut: String = trimmed.chars().take(keep).collect();
+        cut.push('…');
+        cut
+    }
+
+    fn truncate_body(text: &str, limit: usize) -> String {
+        let length = text.chars().count();
+        if length <= limit {
+            return text.to_owned();
+        }
+        let keep = limit.saturating_sub(3);
+        let mut cut: String = text.chars().take(keep).collect();
+        cut.push_str("...");
+        cut
+    }
+
+    fn reply_button(id: &str, title: &str) -> Value {
+        json!({
+            "type": "reply",
+            "reply": {"id": id, "title": title},
+        })
+    }
+
+    fn button_interactive(body_text: &str, buttons: &[(String, String)]) -> Value {
+        let action_buttons: Vec<Value> = buttons
+            .iter()
+            .map(|(id, title)| Self::reply_button(id, &Self::truncate_button_label(title, 20)))
+            .collect();
+        json!({
+            "type": "button",
+            "body": {"text": Self::truncate_body(body_text, 1024)},
+            "action": {"buttons": action_buttons},
+        })
+    }
+
+    fn tap_authorized(sender: &str) -> bool {
+        let env = |name: &str| hermes_config::credentials::get(name);
+        for name in [
+            "WHATSAPP_CLOUD_ALLOW_ALL_USERS",
+            "WHATSAPP_ALLOW_ALL_USERS",
+            "GATEWAY_ALLOW_ALL_USERS",
+        ] {
+            if env(name).is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            }) {
+                return true;
+            }
+        }
+        let mut allowed = HashSet::new();
+        for name in [
+            "WHATSAPP_CLOUD_ALLOWED_USERS",
+            "WHATSAPP_CLOUD_ALLOW_FROM",
+            "WHATSAPP_ALLOWED_USERS",
+            "WHATSAPP_ALLOW_FROM",
+            "GATEWAY_ALLOWED_USERS",
+        ] {
+            if let Some(raw) = env(name) {
+                for entry in crate::authz::allow_set(&raw) {
+                    allowed.insert(entry);
+                }
+            }
+        }
+        if allowed.is_empty() {
+            return true;
+        }
+        allowed.iter().any(|entry| entry == "*" || entry == sender)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_interactive_prompt(
+        &self,
+        chat_id: &str,
+        interactive: Value,
+        metadata: Option<&Value>,
+        approval: bool,
+        state_key: &str,
+        _session_key: &str,
+        request_id: Option<&str>,
+    ) -> SendResult {
+        let reply_to = metadata
+            .and_then(|metadata| metadata.get("reply_to_message_id"))
+            .and_then(Value::as_str);
+        let payload = Self::outbound_payload(chat_id, "interactive", interactive, reply_to);
+        match self.post_messages(&payload).await {
+            Ok(ids) => {
+                let state = InteractivePromptState {
+                    chat_id: chat_id.to_owned(),
+                    request_id: request_id.map(str::to_owned),
+                };
+                if approval {
+                    self.inner
+                        .approval_states
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(state_key, state);
+                } else {
+                    self.inner
+                        .clarify_states
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(state_key, state);
+                }
+                SendResult::ok(
+                    ids.first()
+                        .and_then(|message| message.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+            }
+            Err(error) => self.failure(error),
+        }
+    }
+
+    /// Send an Approve/Deny interactive button prompt bound to a live approval request.
+    pub async fn send_approval_card(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let approval_id = card.request_id.replace(':', "_");
+        let mut body = format!("⚠️ Approval required\n\n{}", card.command);
+        if let Some(description) = card
+            .description
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            body.push_str("\n\n");
+            body.push_str(description);
+        }
+        let mut buttons = Vec::new();
+        if card.allow_once || card.allow_session || card.allow_permanent {
+            buttons.push((format!("appr:{approval_id}:approve"), "Approve".to_owned()));
+        }
+        buttons.push((format!("appr:{approval_id}:deny"), "Deny".to_owned()));
+        // Keep the wire state key matching the button id even when the request id was sanitized.
+        let interactive = Self::button_interactive(&body, &buttons);
+        self.send_interactive_prompt(
+            chat_id,
+            interactive,
+            metadata,
+            true,
+            &approval_id,
+            &card.session_key,
+            Some(&card.request_id),
+        )
+        .await
+    }
+
+    /// Dispatch an inbound interactive button/list tap (`cl:`/`appr:` ids). Returns `true` when the
+    /// tap was claimed (resolved, refused, or stale/expired); `false` falls back to text dispatch.
+    pub async fn dispatch_interactive_tap(&self, raw_message: &Value) -> bool {
+        let Some(inner) = interactive_inner(raw_message) else {
+            return false;
+        };
+        let button_id = inner
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let sender = string_field(raw_message, "from").unwrap_or("");
+        if button_id.is_empty() || sender.is_empty() {
+            return false;
+        }
+        if !(button_id.starts_with("cl:") || button_id.starts_with("appr:")) {
+            return false;
+        }
+        if !Self::tap_authorized(sender) {
+            let _ = self
+                .send(
+                    sender,
+                    "You are not authorized to answer this prompt.",
+                    None,
+                    None,
+                )
+                .await;
+            return true;
+        }
+        let parts: Vec<&str> = button_id.splitn(3, ':').collect();
+        if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
+            return false;
+        }
+        match parts[0] {
+            "cl" => self.dispatch_clarify_tap(sender, parts[1], parts[2]).await,
+            "appr" => self.dispatch_approval_tap(sender, parts[1], parts[2]).await,
+            _ => false,
+        }
+    }
+
+    async fn dispatch_clarify_tap(&self, sender: &str, clarify_id: &str, choice: &str) -> bool {
+        let state = self
+            .inner
+            .clarify_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(clarify_id)
+            .cloned();
+        let Some(state) = state else {
+            return false;
+        };
+        let registry = self
+            .inner
+            .clarify_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(registry) = registry else {
+            return false;
+        };
+        if choice == "other" {
+            match registry.mark_awaiting_text_from_actor(clarify_id, sender, &[], true) {
+                Ok(true) => {
+                    let _ = self
+                        .send(
+                            &state.chat_id,
+                            "Reply with your answer as the next message.",
+                            None,
+                            None,
+                        )
+                        .await;
+                    // Keep the state mapping so the next typed message resolves the clarify.
+                    return true;
+                }
+                Ok(false) => return true,
+                Err(refusal) => {
+                    let _ = self.send(&state.chat_id, &refusal.text(), None, None).await;
+                    return true;
+                }
+            }
+        }
+        let Some(pending) = registry.get_pending(clarify_id) else {
+            self.inner
+                .clarify_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(clarify_id);
+            return true;
+        };
+        let choices = pending.choices.clone().unwrap_or_default();
+        let Ok(index) = choice.parse::<usize>() else {
+            return true;
+        };
+        let Some(selected) = choices
+            .get(index)
+            .map(|value| crate::clarify::strip_recommended(value).trim().to_owned())
+        else {
+            let _ = self
+                .send(&state.chat_id, "Invalid selection.", None, None)
+                .await;
+            return true;
+        };
+        match registry.resolve_from_actor(clarify_id, &selected, sender, &[], true) {
+            Err(refusal) => {
+                let _ = self.send(&state.chat_id, &refusal.text(), None, None).await;
+            }
+            Ok(resolved) => {
+                self.inner
+                    .clarify_states
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(clarify_id);
+                if !resolved {
+                    let _ = self
+                        .send(&state.chat_id, "This question has expired.", None, None)
+                        .await;
+                }
+            }
+        }
+        true
+    }
+
+    async fn dispatch_approval_tap(&self, sender: &str, approval_id: &str, choice: &str) -> bool {
+        let state = self
+            .inner
+            .approval_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(approval_id)
+            .cloned();
+        let Some(state) = state else {
+            return false;
+        };
+        let mapped = match choice {
+            "approve" => "once",
+            "deny" => "deny",
+            _ => return true,
+        };
+        let Some((_, prompt_choice)) = crate::approval::prompt_choice(mapped) else {
+            return true;
+        };
+        let registry = self
+            .inner
+            .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(registry) = registry else {
+            return false;
+        };
+        let Some(request_id) = state.request_id.as_deref() else {
+            return false;
+        };
+        match registry.resolve_request_for_actor(request_id, prompt_choice, sender, &[], true) {
+            Err(refusal) => {
+                let _ = self.send(&state.chat_id, &refusal.text(), None, None).await;
+                true
+            }
+            Ok(None) => {
+                self.inner
+                    .approval_states
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(approval_id);
+                let _ = self
+                    .send(
+                        &state.chat_id,
+                        "This approval prompt has expired.",
+                        None,
+                        None,
+                    )
+                    .await;
+                true
+            }
+            Ok(Some(_)) => {
+                self.inner
+                    .approval_states
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(approval_id);
+                let confirmation = if choice == "deny" {
+                    "Denied."
+                } else {
+                    "Approved."
+                };
+                let _ = self.send(&state.chat_id, confirmation, None, None).await;
+                true
+            }
+        }
     }
 
     fn validate_outbound_media(&self, location: &str) -> Option<SendResult> {
@@ -971,6 +1406,37 @@ fn inbound_media(raw: &Value, kind: &str) -> Option<MediaAttachment> {
     })
 }
 
+fn payload_messages(payload: &Value) -> Vec<&Value> {
+    let mut messages = Vec::new();
+    for entry in payload
+        .get("entry")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for change in entry
+            .get("changes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if change.get("field").and_then(Value::as_str) != Some("messages") {
+                continue;
+            }
+            for raw in change
+                .get("value")
+                .and_then(|value| value.get("messages"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                messages.push(raw);
+            }
+        }
+    }
+    messages
+}
+
 /// Normalize a verified webhook payload into gateway events (dedup is applied by the adapter).
 pub fn parse_webhook_payload(
     payload: &Value,
@@ -1197,6 +1663,21 @@ async fn webhook_handler(
         Ok(payload @ Value::Object(_)) => payload,
         _ => return (StatusCode::BAD_REQUEST, "invalid JSON").into_response(),
     };
+    let platform = WhatsAppCloudPlatform {
+        inner: Arc::clone(&state.inner),
+        listener: Mutex::default(),
+        bound_addr: Mutex::default(),
+        stop: Mutex::default(),
+    };
+    let mut claimed_taps: HashSet<String> = HashSet::new();
+    for raw in payload_messages(&payload) {
+        if raw.get("type").and_then(Value::as_str) == Some("interactive")
+            && let Some(wamid) = string_field(raw, "id")
+            && platform.dispatch_interactive_tap(raw).await
+        {
+            claimed_taps.insert(wamid.to_owned());
+        }
+    }
     let events = parse_webhook_payload(
         &payload,
         &state.inner.config.phone_number_id,
@@ -1213,6 +1694,9 @@ async fn webhook_handler(
             if !seen.insert(&wamid) {
                 continue;
             }
+        }
+        if claimed_taps.contains(&wamid) {
+            continue;
         }
         if let Some(wamid) = event.message_id.as_deref() {
             state
@@ -1232,12 +1716,6 @@ async fn webhook_handler(
                 event.reply_to_text = Some(text.clone());
             }
         }
-        let platform = WhatsAppCloudPlatform {
-            inner: Arc::clone(&state.inner),
-            listener: Mutex::default(),
-            bound_addr: Mutex::default(),
-            stop: Mutex::default(),
-        };
         if !event.media.is_empty() {
             platform.cache_event_media(&mut event).await;
             if event
@@ -1259,6 +1737,145 @@ async fn webhook_handler(
 impl Platform for WhatsAppCloudPlatform {
     fn id(&self) -> PlatformId {
         PlatformId::new("whatsapp_cloud")
+    }
+
+    fn attach_approval_registry(
+        &self,
+        registry: std::sync::Arc<crate::approval::ApprovalRegistry>,
+    ) {
+        *self
+            .inner
+            .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn attach_clarify_registry(&self, registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {
+        *self
+            .inner
+            .clarify_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_approval_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_approval(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_approval_card(chat_id, card, metadata).await
+    }
+
+    async fn retire_approval_card(&self, request_id: &str, notice: &str) {
+        let removed = self
+            .inner
+            .approval_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_by_request(request_id);
+        if let Some(state) = removed
+            && !notice.trim().is_empty()
+        {
+            let _ = self.send(&state.chat_id, notice, None, None).await;
+        }
+    }
+
+    fn renders_clarify_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        multi_select: bool,
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let choices_list: Vec<String> = choices
+            .iter()
+            .map(|choice| choice.trim().to_owned())
+            .filter(|choice| !choice.is_empty())
+            .take(10)
+            .collect();
+        if multi_select || choices_list.is_empty() {
+            let text = crate::platform::format_clarify_prompt(question, choices, multi_select);
+            return self.send(chat_id, &text, None, metadata).await;
+        }
+        let question = question.trim();
+        let body = format!(
+            "❓ {question}\n\n{}",
+            choices_list
+                .iter()
+                .enumerate()
+                .map(|(index, choice)| format!("{}. {choice}", index + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let interactive = if choices_list.len() <= 3 {
+            let buttons: Vec<(String, String)> = choices_list
+                .iter()
+                .enumerate()
+                .map(|(index, _)| (format!("cl:{clarify_id}:{index}"), (index + 1).to_string()))
+                .collect();
+            Self::button_interactive(&body, &buttons)
+        } else {
+            let mut rows: Vec<Value> = choices_list
+                .iter()
+                .enumerate()
+                .map(|(index, choice)| {
+                    json!({
+                        "id": format!("cl:{clarify_id}:{index}"),
+                        "title": Self::truncate_button_label(&(index + 1).to_string(), 24),
+                        "description": Self::truncate_button_label(choice, 72),
+                    })
+                })
+                .collect();
+            rows.push(json!({
+                "id": format!("cl:{clarify_id}:other"),
+                "title": Self::truncate_button_label("Other", 24),
+                "description": Self::truncate_button_label("Type your own answer", 72),
+            }));
+            json!({
+                "type": "list",
+                "body": {"text": Self::truncate_body(&body, 1024)},
+                "action": {
+                    "button": "Choose",
+                    "sections": [{"title": "Options", "rows": rows}],
+                },
+            })
+        };
+        self.send_interactive_prompt(
+            chat_id,
+            interactive,
+            metadata,
+            false,
+            clarify_id,
+            session_key,
+            None,
+        )
+        .await
+    }
+
+    async fn retire_clarify_card(&self, clarify_id: &str, notice: &str) {
+        let removed = self
+            .inner
+            .clarify_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(clarify_id);
+        if let Some(state) = removed
+            && !notice.trim().is_empty()
+        {
+            let _ = self.send(&state.chat_id, notice, None, None).await;
+        }
     }
 
     fn capabilities(&self) -> PlatformCapabilities {

@@ -1222,3 +1222,335 @@ async fn outbound_service_account_api_chunking_cards_edit_and_errors() {
     assert_eq!(code, "chat_forbidden");
     assert!(!retryable);
 }
+
+#[tokio::test]
+async fn card_actions_resolve_approval_and_clarify_waiters_with_authz() {
+    let (fake, base) = google_server().await;
+    let platform = Arc::new(
+        GoogleChatPlatform::new(base_config(&base))
+            .unwrap()
+            .with_access_token("GTOKEN")
+            .with_env(Arc::new(|name: &str| {
+                (name == "GOOGLE_CHAT_ALLOWED_USERS").then(|| "alice@example.com".to_owned())
+            })),
+    );
+    let approval_registry = Arc::new(crate::approval::ApprovalRegistry::default());
+    platform.attach_approval_registry(approval_registry.clone());
+    let clarify_registry = Arc::new(crate::clarify::ClarifyRegistry::new());
+    platform.attach_clarify_registry(clarify_registry.clone());
+
+    let request_id = approval_registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-g",
+        tool_name: "terminal",
+        description: "rm -rf /tmp/x",
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: request_id.clone(),
+        session_key: "sess-g".to_owned(),
+        command: "rm -rf /tmp/x".to_owned(),
+        description: Some("cleanup".to_owned()),
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    let sent = crate::platform::Platform::send_approval(&*platform, "spaces/S", &card, None).await;
+    assert!(sent.success, "{:?}", sent.error);
+    let prompt_message = sent.message_id.clone().unwrap();
+    let prompt_call = fake.calls.lock().unwrap().last().unwrap().clone();
+    let cards = prompt_call.body["cardsV2"].as_array().unwrap();
+    assert_eq!(cards[0]["cardId"], json!(format!("approval-{request_id}")));
+    let widgets = cards[0]["card"]["sections"][0]["widgets"]
+        .as_array()
+        .unwrap();
+    assert!(
+        widgets[0]["textParagraph"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("rm -rf /tmp/x")
+    );
+    let buttons = widgets[1]["buttonList"]["buttons"].as_array().unwrap();
+    assert_eq!(buttons.len(), 2);
+    assert_eq!(
+        buttons[0]["onClick"]["action"]["function"],
+        json!("hermes_approval")
+    );
+
+    let waiter = {
+        let registry = approval_registry.clone();
+        let request_id = request_id.clone();
+        tokio::spawn(async move {
+            registry
+                .wait_for_request(&request_id, Some(Duration::from_secs(2)), None)
+                .await
+        })
+    };
+    let click = |email: &str, request_id: &str, choice: &str| {
+        json!({
+            "type": "CARD_CLICKED",
+            "action": {
+                "actionMethodName": "hermes_approval",
+                "parameters": [
+                    {"key": "request_id", "value": request_id},
+                    {"key": "choice", "value": choice},
+                ],
+            },
+            "user": {"email": email, "type": "HUMAN"},
+            "space": {"name": "spaces/S"},
+            "message": {"name": prompt_message},
+        })
+    };
+    let refused = platform
+        .handle_card_action(&click("bob@example.com", &request_id, "approve"))
+        .await;
+    assert!(refused["text"].as_str().unwrap().contains("not authorized"));
+    assert!(approval_registry.get_pending(&request_id).is_some());
+
+    let accepted = platform
+        .handle_card_action(&click("alice@example.com", &request_id, "approve"))
+        .await;
+    assert!(accepted["text"].as_str().unwrap().contains("Approved"));
+    let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::approval::ApprovalWait::Resolved(hermes_runtime::approval::PromptChoice::Once)
+    ));
+    assert!(approval_registry.get_pending(&request_id).is_none());
+    let patch = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|call| call.method == "PATCH")
+        .cloned()
+        .unwrap();
+    assert_eq!(patch.path, format!("/v1/{prompt_message}"));
+    assert!(patch.body["text"].as_str().unwrap().contains("Approved"));
+
+    // Clarify card with indexed choices; tapping choice 1 resolves the live waiter.
+    clarify_registry.register(
+        "cl-g",
+        "sess-g",
+        "Which environment?",
+        Some(vec!["staging".to_owned(), "production".to_owned()]),
+        false,
+        None,
+    );
+    let clarify_waiter = {
+        let registry = clarify_registry.clone();
+        tokio::spawn(async move {
+            registry
+                .wait_for_response("cl-g", Some(Duration::from_secs(2)), None)
+                .await
+        })
+    };
+    let clarify = crate::platform::Platform::send_clarify(
+        &*platform,
+        "spaces/S",
+        "Which environment?",
+        &["staging".to_owned(), "production".to_owned()],
+        false,
+        "cl-g",
+        "sess-g",
+        None,
+    )
+    .await;
+    assert!(clarify.success, "{:?}", clarify.error);
+    let clarify_call = fake.calls.lock().unwrap().last().unwrap().clone();
+    let clarify_card = &clarify_call.body["cardsV2"][0];
+    assert_eq!(clarify_card["cardId"], json!("clarify-cl-g"));
+    let choice_button = clarify_card["card"]["sections"][0]["widgets"][1]["buttonList"]["buttons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|button| {
+            button["onClick"]["action"]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|param| param["key"] == "choice" && param["value"] == "1")
+        })
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        choice_button["onClick"]["action"]["function"],
+        json!("hermes_clarify")
+    );
+    let response = platform
+        .handle_card_action(&json!({
+            "type": "CARD_CLICKED",
+            "action": {
+                "actionMethodName": "hermes_clarify",
+                "parameters": [
+                    {"key": "clarify_id", "value": "cl-g"},
+                    {"key": "choice", "value": "1"},
+                ],
+            },
+            "user": {"email": "alice@example.com"},
+            "space": {"name": "spaces/S"},
+        }))
+        .await;
+    assert!(
+        response["text"].as_str().unwrap().contains("production"),
+        "{response}"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), clarify_waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("production")
+    );
+    assert!(clarify_registry.get_pending("cl-g").is_none());
+
+    // "Other" flips the prompt into text-capture mode and keeps it pending.
+    clarify_registry.register(
+        "cl-other",
+        "sess-g",
+        "Pick one",
+        Some(vec!["a".to_owned(), "b".to_owned()]),
+        false,
+        None,
+    );
+    assert!(
+        crate::platform::Platform::send_clarify(
+            &*platform,
+            "spaces/S",
+            "Pick one",
+            &["a".to_owned(), "b".to_owned()],
+            false,
+            "cl-other",
+            "sess-g",
+            None,
+        )
+        .await
+        .success
+    );
+    let other = platform
+        .handle_card_action(&json!({
+            "type": "CARD_CLICKED",
+            "action": {
+                "actionMethodName": "hermes_clarify",
+                "parameters": [
+                    {"key": "clarify_id", "value": "cl-other"},
+                    {"key": "choice", "value": "__other__"},
+                ],
+            },
+            "user": {"email": "alice@example.com"},
+            "space": {"name": "spaces/S"},
+        }))
+        .await;
+    assert!(other["text"].as_str().unwrap().contains("next message"));
+    let pending = clarify_registry.get_pending("cl-other").unwrap();
+    assert!(pending.awaiting_text);
+    clarify_registry.clear_all();
+
+    // Retire patches the stored card with the notice.
+    let second = approval_registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-g",
+        tool_name: "terminal",
+        description: "second",
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let second_card = crate::approval::ApprovalCard {
+        request_id: second.clone(),
+        session_key: "sess-g".to_owned(),
+        command: "second".to_owned(),
+        description: None,
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    assert!(
+        crate::platform::Platform::send_approval(&*platform, "spaces/S", &second_card, None)
+            .await
+            .success
+    );
+    crate::platform::Platform::retire_approval_card(
+        &*platform,
+        &second,
+        crate::approval::APPROVAL_CANCELLED_NOTICE,
+    )
+    .await;
+    assert!(platform.inner.approval_cards.lock().unwrap().is_empty());
+    let last_patch = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|call| call.method == "PATCH")
+        .cloned()
+        .unwrap();
+    assert!(
+        last_patch.body["text"]
+            .as_str()
+            .unwrap()
+            .contains(crate::approval::APPROVAL_CANCELLED_NOTICE)
+    );
+}
+
+#[tokio::test]
+async fn streaming_drafts_create_then_patch_the_same_message() {
+    let (fake, base) = google_server().await;
+    let platform = GoogleChatPlatform::new(base_config(&base))
+        .unwrap()
+        .with_access_token("GTOKEN");
+    assert!(platform.capabilities().supports_draft_streaming);
+    let first = platform
+        .send_draft("spaces/S", 5, "**partial**", None)
+        .await;
+    assert!(first.success, "{:?}", first.error);
+    let message_id = first.message_id.clone().unwrap();
+    assert_eq!(message_id, "spaces/S/messages/m1");
+    let posts = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.method == "POST" && call.path == "/v1/spaces/S/messages")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].body["text"], json!("*partial*"));
+
+    let second = platform
+        .send_draft("spaces/S", 5, "partial plus", None)
+        .await;
+    assert!(second.success, "{:?}", second.error);
+    assert_eq!(second.message_id.as_deref(), Some(message_id.as_str()));
+    let patch = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|call| call.method == "PATCH")
+        .cloned()
+        .unwrap();
+    assert_eq!(patch.path, "/v1/spaces/S/messages/m1");
+    assert_eq!(patch.body["text"], json!("partial plus"));
+    // New draft id creates a separate message.
+    let third = platform.send_draft("spaces/S", 6, "fresh", None).await;
+    assert!(third.success);
+    assert_ne!(third.message_id.as_deref(), Some(message_id.as_str()));
+}
