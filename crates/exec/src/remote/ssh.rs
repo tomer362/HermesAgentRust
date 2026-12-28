@@ -26,6 +26,10 @@ pub struct SshConfig {
     pub user: String,
     pub port: u16,
     pub key_path: String,
+    /// Optional `IdentityAgent` option (empty keeps ssh-agent / ssh_config default).
+    pub identity_agent: String,
+    /// Extra OpenSSH `-o` options applied to ssh and scp.
+    pub extra_options: Vec<String>,
     pub cwd: String,
     pub persistent: bool,
     pub ssh_binary: Option<PathBuf>,
@@ -43,6 +47,8 @@ impl Default for SshConfig {
             user: String::new(),
             port: 22,
             key_path: String::new(),
+            identity_agent: String::new(),
+            extra_options: Vec::new(),
             cwd: "~".to_owned(),
             persistent: true,
             ssh_binary: None,
@@ -322,6 +328,21 @@ fn control_socket_path_in(dir: &Path, config: &SshConfig, send_env: &[String]) -
     }
 }
 
+fn ssh_option_args(config: &SshConfig) -> Vec<String> {
+    let mut args = Vec::new();
+    let agent = config.identity_agent.trim();
+    if !agent.is_empty() {
+        args.extend(["-o".to_owned(), format!("IdentityAgent={agent}")]);
+    }
+    for option in &config.extra_options {
+        let option = option.trim();
+        if !option.is_empty() {
+            args.extend(["-o".to_owned(), option.to_owned()]);
+        }
+    }
+    args
+}
+
 /// The OpenSSH argument vector (`ssh` executable excluded), mirroring upstream `_build_ssh_command`.
 pub fn ssh_command_args(
     config: &SshConfig,
@@ -371,6 +392,7 @@ fn ssh_command_args_in(
     if !config.key_path.is_empty() {
         args.extend(["-i".to_owned(), config.key_path.clone()]);
     }
+    args.extend(ssh_option_args(config));
     args.extend(extra_args.iter().cloned());
     args.push(config.target());
     args
@@ -719,6 +741,7 @@ pub fn scp_upload_args(
     if !config.key_path.is_empty() {
         args.extend(["-i".to_owned(), config.key_path.clone()]);
     }
+    args.extend(ssh_option_args(config));
     args.push(host_path.to_owned());
     args.push(format!("{}:{remote_path}", config.target()));
     Ok(args)
@@ -744,6 +767,7 @@ fn scp_upload_args_with_control(
     if !config.key_path.is_empty() {
         args.extend(["-i".to_owned(), config.key_path.clone()]);
     }
+    args.extend(ssh_option_args(config));
     args.push(host_path.to_owned());
     args.push(format!("{}:{remote_path}", config.target()));
     args
@@ -1078,11 +1102,20 @@ async fn run_command_to_file(
     Ok((exit_code(status), stderr))
 }
 
+#[derive(Clone, Debug)]
+struct ProfileSyncConfig {
+    profile: PathBuf,
+    credential_files: Vec<String>,
+    max_bytes: u64,
+}
+
 pub struct SshBackend {
     config: SshConfig,
     control: Mutex<Option<ControlSocketDir>>,
     remote_home: Mutex<Option<String>>,
     sync_manager: Mutex<Option<Arc<FileSyncManager>>>,
+    profile_sync: Mutex<Option<ProfileSyncConfig>>,
+    sync_lock: tokio::sync::Mutex<()>,
 }
 
 impl SshBackend {
@@ -1092,7 +1125,27 @@ impl SshBackend {
             control: Mutex::new(None),
             remote_home: Mutex::new(None),
             sync_manager: Mutex::new(None),
+            profile_sync: Mutex::new(None),
+            sync_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Auto-sync profile skills, credential files and cache dirs under the detected remote
+    /// `~/.hermes` tree before commands and pull changed remote files back on cleanup.
+    pub fn with_profile_sync(
+        self,
+        profile: PathBuf,
+        credential_files: Vec<String>,
+        max_bytes: u64,
+    ) -> Self {
+        if let Ok(mut guard) = self.profile_sync.lock() {
+            *guard = Some(ProfileSyncConfig {
+                profile,
+                credential_files,
+                max_bytes,
+            });
+        }
+        self
     }
 
     pub fn config(&self) -> &SshConfig {
@@ -1212,6 +1265,55 @@ impl SshBackend {
         ))
     }
 
+    async fn ensure_profile_sync(&self) -> Option<Arc<FileSyncManager>> {
+        if let Some(manager) = self.sync_manager() {
+            return Some(manager);
+        }
+        let config = self
+            .profile_sync
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())?;
+        let _guard = self.sync_lock.lock().await;
+        if let Some(manager) = self.sync_manager() {
+            return Some(manager);
+        }
+        let home = match self.ensure_remote_dirs().await {
+            Ok(home) => home,
+            Err(_) => self.remote_home().await,
+        };
+        let remote_base = format!("{}/.hermes", home.trim_end_matches('/'));
+        let Ok(transport) = self.sync_transport() else {
+            return None;
+        };
+        let plan = crate::remote::profile_sync::profile_sync_plan(
+            &config.profile,
+            &remote_base,
+            &config.credential_files,
+            crate::remote::profile_sync::now_secs(),
+        );
+        let profile = config.profile.clone();
+        let credentials = config.credential_files.clone();
+        let base = remote_base.clone();
+        let mut manager = FileSyncManager::new(
+            move || {
+                crate::remote::profile_sync::profile_sync_plan(
+                    &profile,
+                    &base,
+                    &credentials,
+                    crate::remote::profile_sync::now_secs(),
+                )
+                .files
+            },
+            transport,
+        )
+        .with_max_bytes(config.max_bytes);
+        manager.set_upload_only_host_paths(plan.upload_only);
+        let manager = Arc::new(manager);
+        self.set_sync_manager(Arc::clone(&manager));
+        Some(manager)
+    }
+
     async fn close_master(&self, socket: &Path) {
         let Ok(binary) = self.config.ssh_binary() else {
             return;
@@ -1266,7 +1368,7 @@ impl ExecBackend for SshBackend {
     }
 
     async fn run(&self, spec: &CommandSpec) -> io::Result<RawOutcome> {
-        if let Some(manager) = self.sync_manager() {
+        if let Some(manager) = self.ensure_profile_sync().await {
             // Rate-limited internally; failures roll back and never block the command.
             let _ = manager.sync(false).await;
         }
@@ -1409,6 +1511,15 @@ impl ExecBackend for SshBackend {
         PathBuf::from(coerced)
     }
 
+    fn initial_cwd(&self) -> Option<PathBuf> {
+        let cwd = self.config.cwd.trim();
+        if cwd.is_empty() {
+            Some(PathBuf::from("~"))
+        } else {
+            Some(PathBuf::from(cwd))
+        }
+    }
+
     async fn cleanup(&self) {
         if let Some(manager) = self.sync_manager() {
             let _ = manager.sync_back().await;
@@ -1465,6 +1576,35 @@ mod tests {
         let args = ssh_command_args(&plain, &[], &[]);
         assert!(!args.contains(&"-p".to_owned()));
         assert!(!args.contains(&"-i".to_owned()));
+
+        // Agent/extra options apply to ssh and scp argument vectors.
+        let mut opted = config();
+        opted.identity_agent = "/run/ssh-agent.sock".into();
+        opted.extra_options = vec![
+            "ServerAliveInterval=30".into(),
+            "UserKnownHostsFile=/dev/null".into(),
+        ];
+        let args = ssh_command_args(&opted, &[], &[]);
+        let joined = args.join(" ");
+        assert!(joined.contains("-o IdentityAgent=/run/ssh-agent.sock"), "{joined}");
+        assert!(joined.contains("-o ServerAliveInterval=30"), "{joined}");
+        assert!(joined.contains("-o UserKnownHostsFile=/dev/null"), "{joined}");
+        let scp = scp_upload_args_with_control(Path::new("/tmp"), &opted, "/h/a", "/r/a");
+        let joined = scp.join(" ");
+        assert!(joined.contains("-o IdentityAgent=/run/ssh-agent.sock"), "{joined}");
+        assert!(joined.contains("-o ServerAliveInterval=30"), "{joined}");
+    }
+
+    #[test]
+    fn initial_remote_cwd_comes_from_config() {
+        let backend = SshBackend::new(config());
+        assert_eq!(backend.initial_cwd(), Some(PathBuf::from("~")));
+        let mut remote = config();
+        remote.cwd = "/srv/app".into();
+        assert_eq!(
+            SshBackend::new(remote).initial_cwd(),
+            Some(PathBuf::from("/srv/app"))
+        );
     }
 
     #[test]
@@ -1809,6 +1949,60 @@ mod tests {
         cfg.user = "root".to_owned();
         let root_backend = SshBackend::new(cfg);
         assert_eq!(root_backend.remote_home().await, "/root");
+    }
+
+    #[tokio::test]
+    async fn profile_sync_uploads_skills_and_credentials_under_remote_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        fs::create_dir_all(profile.join("skills/demo")).unwrap();
+        fs::write(profile.join("skills/demo/SKILL.md"), "# demo skill").unwrap();
+        fs::write(profile.join("oauth.json"), "{\"token\":\"synth\"}").unwrap();
+        let uploaded = dir.path().join("uploaded.tar");
+        let log = dir.path().join("ssh.log");
+        let fake_ssh = dir.path().join("fake-ssh-sync");
+        write_fake_cli(
+            &fake_ssh,
+            &format!(
+                "#!/bin/sh\n{{ printf 'CALL'; for a in \"$@\"; do printf '\\0%s' \"$a\"; done; printf '\\n'; }} >> '{log}'\nlast=\"\"; for a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  'echo $HOME') echo /home/alice ;;\n  'mkdir -p '*|'rm -f '*) exit 0 ;;\n  'tar xf -'*) cat > '{uploaded}' ;;\n  *) exec bash -c \"$last\" ;;\nesac\n",
+                log = log.display(),
+                uploaded = uploaded.display(),
+            ),
+        );
+        let mut cfg = config();
+        cfg.ssh_binary = Some(fake_ssh);
+        cfg.control_dir = Some(dir.path().join("control"));
+        cfg.cwd = dir.path().to_string_lossy().into_owned();
+        let backend = SshBackend::new(cfg).with_profile_sync(
+            profile.clone(),
+            vec!["oauth.json".to_owned()],
+            1024 * 1024,
+        );
+        let outcome = backend
+            .run(&CommandSpec {
+                command: "echo synced".into(),
+                cwd: PathBuf::from(dir.path()),
+                timeout: 5,
+                ..CommandSpec::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+        let stage = dir.path().join("extract");
+        fs::create_dir_all(&stage).unwrap();
+        crate::remote::ssh_sync::extract_tar_safely(&uploaded, &stage).unwrap();
+        assert_eq!(
+            fs::read_to_string(stage.join("skills/demo/SKILL.md")).unwrap(),
+            "# demo skill"
+        );
+        assert_eq!(
+            fs::read_to_string(stage.join("oauth.json")).unwrap(),
+            "{\"token\":\"synth\"}"
+        );
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("echo $HOME"), "{calls}");
+        assert!(calls.contains("mkdir -p /home/alice/.hermes"), "{calls}");
+        assert!(calls.contains("tar xf - --no-overwrite-dir"), "{calls}");
     }
 
     #[tokio::test]

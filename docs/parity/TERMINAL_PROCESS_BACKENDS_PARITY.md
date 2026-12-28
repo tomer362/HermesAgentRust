@@ -60,6 +60,49 @@ vendor SDK is bundled, no `unsafe` is used, and no `PORT_SPEC` was edited.
   omit it. Spill collection remains symlink-refusing, 0600 and 5,000,000-char capped across
   local, SSH and sandbox runners.
 
+### Extension: Profile file sync, SSH options/cwd, durable session cwd and startup requirement notice
+
+- **Profile files for remote backends** (`crates/exec/src/remote/profile_sync.rs`):
+  `profile_sync_plan` enumerates profile `skills/` (pruning `EXCLUDED_SKILL_DIRS`, skipping
+  symlinks), generated cache/staging dirs (`cache/{documents,images,audio,videos,screenshots,web,
+  delegation,spillover,pruned,generated}`, `images`, `attachments`, `composer-pastes`, legacy
+  directory fallback, 24h cutoff for `cache/generated`) and `terminal.credential_files` entries.
+  Credential paths reject absolute/traversal/symlink escapes, duplicate master credential stores
+  (`.env`, `auth.json`, `.anthropic_oauth.json`, `mcp-tokens/`, `cache/bws_cache.json`, etc.) and
+  keep the root `google_token.json`/`google_client_secret.json` carve-out; credential host paths
+  are upload-only during sync-back. `SshBackend::with_profile_sync` lazily detects the remote
+  home, creates `~/.hermes`, attaches a rate-limited `FileSyncManager`, and syncs before commands
+  and back on cleanup; `build_configured_backend` wires it for SSH and every cloud backend.
+- **Cloud sandbox file-sync seam** (`crates/exec/src/remote/mod.rs`): `SandboxRunner` gains
+  optional `remote_home`, `upload_file`, `bulk_upload_files`, `delete_files` and
+  `download_archive` methods (default explicit unsupported errors) with a `SandboxTransport`
+  adapter for `FileSyncManager`; `SandboxBackend::with_profile_sync` resolves the remote home
+  from the runner or backend default (`/root`, `/vercel/sandbox`), uploads the profile plan before
+  runs and syncs back changed skills on cleanup while preserving upload-only credentials.
+- **SSH options, agent and initial cwd** (`crates/exec/src/remote/{ssh,backend}.rs`,
+  `crates/config/src/terminal.rs`): `terminal.ssh_agent` (`TERMINAL_SSH_AGENT`),
+  `terminal.ssh_options` (`TERMINAL_SSH_OPTIONS`) and `terminal.credential_files`
+  (`TERMINAL_CREDENTIAL_FILES`) parse and bridge through the profile terminal scope; SSH/SCP
+  argument vectors add `-o IdentityAgent=<agent>` and extra `-o` options (ssh-agent/config
+  inheritance stays the default). `ExecBackend::initial_cwd` lets SSH start new sessions in the
+  configured remote cwd (`~` by default) instead of sending the host workspace path; observed
+  remote cwds still take over for later turns.
+- **Durable session cwd** (`crates/exec/src/session_cwd.rs`, `crates/tools/src/terminal.rs`):
+  session cwd writeback is persisted atomically as owner-only `cwd-*.json` records under
+  `<profile>/cache/terminal/session-cwd/` keyed by the session key (schema rejects mismatched
+  keys, symlinks and corrupt records; 7-day pruning). `Terminal::use_session_scope` reloads from
+  memory or disk, and remote/observed cwd origin is tracked so SSH resumes a remote `cd` after a
+  tool-set rebuild or host-restart resume.
+- **Requirement reporting/startup and periodic pruning** (`crates/exec/src/requirements.rs`,
+  `crates/tools/src/terminal.rs`, `crates/cli/src/{main,tools_cmd}.rs`,
+  `crates/exec/src/registry.rs`): Docker requirements now use the injectable
+  `RequirementProbe::find_docker` + `probe_binary(..., "version")` (Podman naming/hints, missing
+  binary/daemon reasons) while the host probe keeps install-location resolution. The CLI `chat`
+  startup prints the upstream-style unavailable notice (`⚠ Terminal tool disabled: ... Run
+  hermes doctor ...`) from a profile terminal requirement report, and `hermes tools terminal`
+  prints SSH key/agent/options. `Registry::tick` now also prunes expired finished processes,
+  completed-result receipts and old output logs (deterministic manual-clock seam).
+
 ### Terminal scope and backend configuration
 
 - **Per-profile policy scope** (`crates/config/src/terminal_scope.rs`): `TerminalScope`
@@ -79,7 +122,8 @@ vendor SDK is bundled, no `unsafe` is used, and no `PORT_SPEC` was edited.
   `HostProbe`; Modal mode selection (`coerce_modal_mode`/`resolve_modal_backend_state`, direct/managed
   availability, missing credentials/SDK diagnostics), SSH host/user precheck, Vercel runtime ->
   disk -> SDK -> auth ordering (OIDC or token/project/team tuple, together/partial messages),
-  Daytona API key/SDK check, Docker delegated to the existing checker, unknown backend error.
+  Daytona API key/SDK check, Docker binary/version probe via the injectable probe (host probe
+  keeps install-location resolution), unknown backend error.
 - **SSH backend** (`crates/exec/src/remote/ssh.rs`): command-argument shaping matching upstream
   (`ControlPath`/`ControlMaster=auto`/`ControlPersist=300`, BatchMode, StrictHostKeyChecking,
   ConnectTimeout, SendEnv names, port/key flags, short deterministic socket path), SSH cwd
@@ -309,6 +353,21 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
   plus the preserved one-shot/PTY/background tests. `crates/cli/tests/{terminal,doctor_cli}.rs`,
   `crates/cli/src/tools_cmd.rs`: existing terminal/process behavior preserved; doctor diagnostic
   and `tools terminal` summary covered.
+- **Extension validation (file sync, cwd durability, requirements/startup, pruning)**:
+  `crates/exec/src/remote/profile_sync.rs` (skills/cache/credentials enumeration, legacy cache,
+  generated cutoff, master-store refusal + service-token carve-out, symlink/escape refusal),
+  `crates/exec/src/remote/mod.rs` (runner-home cloud upload + sync-back skill apply/credential
+  retention), `crates/exec/src/remote/ssh.rs` (agent/extra option shaping, config initial cwd,
+  fake-CLI profile tar upload), `crates/exec/src/session_cwd.rs` (round-trip, scoping, 0600/0700
+  modes, corrupt/symlink/mismatched rejection, pruning), `crates/exec/src/requirements.rs`
+  (injectable Docker missing/stopped/Podman-ready matrix, SSH agent/options detail lines),
+  `crates/exec/src/registry.rs` (manual-clock `tick` pruning of finished processes, receipts and
+  output logs), `crates/config/src/{terminal,terminal_scope}.rs` (SSH agent/options and
+  credential list YAML/env/scope), `crates/tools/tests/terminal.rs` (durable cwd record on disk
+  and reload, startup notice reason, cloud runner profile-sync wiring),
+  `crates/cli/tests/terminal.rs` (chat startup notice on stderr). These extend the existing
+  local/PTY/SSH/cloud fake-runner determinism without network or wall-clock sleeps.
+
 - Extension validation: `crates/exec/src/shell_secrets.rs` (record parsing/closing marker,
   generation-bound restore, large marker split preserving unterminated output),
   `crates/exec/src/shell_state.rs` (secret exports absent from snapshot while readonly/arrays/
@@ -329,17 +388,19 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
 ## Parity notes and documented gaps
 
 - **Cloud SDK adapters**: Modal/Daytona/Vercel ship injectable `SandboxRunner` seams and
-  requirement/config/snapshot logic only. No vendor SDK/CLI adapter is bundled and no real remote
-  sandbox was exercised; `resolve` defaults to an explicit unavailable runner until a host injects
-  a runner. File sync (`FileSyncManager`, tar/scp/base64 sync-back), Modal client caching/flights,
+  requirement/config/snapshot/file-sync logic only. No vendor SDK/CLI adapter is bundled and no
+  real remote sandbox was exercised; `resolve` defaults to an explicit unavailable runner until a
+  host injects a runner. Runners that implement `upload_file`/`bulk_upload_files`/`delete_files`/
+  `download_archive`/`remote_home` get automatic profile sync; Modal client caching/flights,
   Daytona resume/list/start, Vercel retry/wait-for-running and remote sudo askpass are not ported.
 - **SSH fidelity**: the CLI shape, ControlMaster socket naming/cleanup, cwd coercion, remote-home
   detection, scp upload, tar bulk upload/download sync-back and delete are ported with injectable
-  fake-CLI tests. The terminal tool still does not automatically enumerate profile credential/
-  skill files into a `FileSyncManager` (`SshBackend::file_sync_manager`/`set_sync_manager` are the
-  host seam for that); multi-user/profile snapshot sync beyond the remote `.hermes` tree and
-  Windows multiplex behavior are not exercised. `map_cwd` still coerces the host workspace path
-  rather than reading `terminal.cwd` for every remote workdir.
+  fake-CLI tests; `ssh_agent`/`ssh_options` add agent and extra `-o` options while defaulting to
+  ssh-agent/ssh_config. The terminal tool now auto-enumerates profile skills, configured
+  `terminal.credential_files` and cache dirs into `FileSyncManager` and starts in the configured
+  remote cwd; external skill dirs, multi-user/profile snapshot sync beyond the remote `.hermes`
+  tree and Windows multiplex behavior are not exercised. Unconfigured host-side credential file
+  changes after startup rely on the cached upload-only set until backend rebuild.
 - **Terminal policy/managed scope**: `terminal_scope` covers defaults, profile `.env`, launch
   overlay and profile config; administrator-managed terminal overlay, deferred policies and
   gateway per-turn scope installation are not wired (Terminal reads the profile directly unless
@@ -348,17 +409,19 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
   consumed by the bootstrap script yet.
 - **Shell state**: bash-specific snapshot wrapper; secret exports now travel through the
   in-memory generation handoff over command stdin and local snapshots are disk-durable per
-  profile/backend/session key. Remaining: per-task delegation shell-state chains, secret handoff
-  across process restarts (by design secrets are lost after restart while ordinary exports
-  persist), and session cwd writeback is still process-local (not persisted to disk). Pipeline
-  status is surfaced in the result and consumed by the verification ledger. Local backend remains
-  Unix-only.
+  profile/backend/session key. Session cwd writeback is now also disk-durable per profile/session
+  under `cache/terminal/session-cwd/`, including observed remote cwds. Remaining: per-task
+  delegation shell-state chains, secret handoff across process restarts (by design secrets are
+  lost after restart while ordinary exports persist), and host-side cwd sanitization for every
+  explicit remote workdir edge. Pipeline status is surfaced in the result and consumed by the
+  verification ledger. Local backend remains Unix-only.
 - **Spill / background output logs**: foreground spill is wired through local/Docker/SSH/sandbox
   `run`; profile-bound local background pipe spawns externalize output to
   `logs/process-output/<id>.log` with exit markers, checkpoint `output_log` adoption, foreign
   handoff preservation and retention pruning. Remaining: worker-process detection for remote/
   sandbox background spawns (those still use live pipes/log-delta polling only where already
-  implemented) and automatic pruning on a timer (pruning runs on spawn/completion). Completed-
+  implemented); periodic hosts calling `Registry::tick` prune expired finished entries, receipts
+  and output logs deterministically (pruning also runs on spawn/completion). Completed-
   result receipts (`logs/process-results`, 7-day/64-cap) and checkpoint recovery edges are ported,
   with receipt ownership limited to exact owner/parent/session-key matches (no SQLite compression
   lineage resolution) and receipt redaction using the registry's redactor. Spill redaction runs
@@ -397,6 +460,8 @@ Added:
 - `crates/config/src/terminal_scope.rs`
 - `crates/exec/src/registry_output.rs`
 - `crates/exec/src/remote/ssh_sync.rs`
+- `crates/exec/src/remote/profile_sync.rs`
+- `crates/exec/src/session_cwd.rs`
 - `crates/exec/src/shell_secrets.rs`
 - `crates/sqlite/src/verification_evidence.rs`
 - `crates/exec/src/remote/mod.rs`, `remote/ssh.rs`, `remote/modal.rs`, `remote/daytona.rs`,
@@ -432,3 +497,11 @@ Follow-up pass added `crates/exec/src/registry_output.rs`,
 `crates/tools/src/terminal.rs`, `crates/tools/src/terminal/background.rs`,
 `crates/tools/tests/terminal.rs`, `crates/cli/src/{tools_cmd,verify_cmd}.rs`,
 `crates/cli/tests/verify_cli.rs`, and this document. No `PORT_SPEC` files were edited.
+
+Latest follow-up pass added `crates/exec/src/remote/profile_sync.rs` and
+`crates/exec/src/session_cwd.rs`; moved/deleted none. Modified
+`crates/config/src/{terminal,terminal_scope}.rs`,
+`crates/exec/src/{backend,lib,registry,remote/mod,remote/ssh,requirements}.rs`,
+`crates/tools/src/terminal.rs`, `crates/tools/tests/terminal.rs`,
+`crates/cli/src/{main,tools_cmd}.rs`, `crates/cli/tests/terminal.rs`, and this document. No
+`PORT_SPEC` files were edited.

@@ -18,8 +18,9 @@ use hermes_config::approval::{ApprovalPolicy, UnattendedMode};
 use hermes_config::terminal::TerminalConfig;
 use hermes_config::terminal_scope::{self, TerminalScope};
 use hermes_exec::{
-    CommandSpec, DockerBackend, DockerConfig, ExecBackend, ExecError, RawOutcome, SandboxRunner,
-    ShellState, SpawnOptions, build_configured_backend, prune_spills, resolve_shell_init_files,
+    CommandSpec, DockerBackend, DockerConfig, ExecBackend, ExecError, RawOutcome, RequirementReport,
+    SandboxRunner, SessionCwdStore, ShellState, SpawnOptions, build_configured_backend,
+    check_requirement_report_configured, prune_spills, resolve_shell_init_files,
     resolve_terminal_temp_dir, strip_ansi,
 };
 use hermes_runtime::ApprovalDecision;
@@ -407,6 +408,9 @@ pub struct Terminal {
     backend: BackendCache,
     /// Durable session cwd, updated from the shell wrapper's cwd marker after each command.
     session_cwd: Mutex<PathBuf>,
+    /// True once the session cwd came from a remote/container shell observation or a durable
+    /// record, so SSH keeps that path instead of its configured initial directory.
+    session_cwd_remote: AtomicBool,
     /// Current chat session id/key used to share durable cwd across turns and tools rebuilds.
     session_key: Mutex<String>,
     /// Persistent shell snapshot state, keyed by the backend key.
@@ -417,6 +421,61 @@ pub struct Terminal {
 
 fn parse_terminal_config(source: &str) -> TerminalConfig {
     TerminalConfig::parse_with_env(source, hermes_config::credentials::get).unwrap_or_default()
+}
+
+/// Load the effective terminal config for a profile, honoring a bound terminal policy scope the
+/// same way [`Terminal::backend`] does.
+fn effective_terminal_config(profile: &Path) -> Result<TerminalConfig, ExecError> {
+    let policy = match terminal_scope::get_terminal_scope() {
+        Some(TerminalScope::Refusal(reason)) => {
+            return Err(ExecError::Invalid(format!(
+                "terminal policy unavailable for this profile: {reason}"
+            )));
+        }
+        Some(TerminalScope::Policy(mapping)) => Some(mapping),
+        None => None,
+    };
+    let source = profile_config::read_config(profile).unwrap_or_default();
+    Ok(match policy {
+        Some(mapping) => {
+            TerminalConfig::parse_with_env(&source, |name| mapping.get(name).cloned())
+                .unwrap_or_default()
+        }
+        None => parse_terminal_config(&source),
+    })
+}
+
+/// Human-readable startup warning when the configured terminal backend's requirements are not
+/// met, mirroring upstream's CLI availability notice. `None` when the backend is usable.
+pub fn startup_availability_notice(profile: &Path) -> Option<String> {
+    let config = match effective_terminal_config(profile) {
+        Ok(config) => config,
+        Err(error) => {
+            return Some(format!(
+                "⚠ Terminal tool disabled: {error}. Run hermes doctor for details, or hermes setup terminal to pick another backend."
+            ));
+        }
+    };
+    let backend = config.backend.trim();
+    let backend = if backend.is_empty() { "local" } else { backend };
+    let report = check_requirement_report_configured(backend, &config);
+    if report.available {
+        return None;
+    }
+    Some(format_terminal_unavailable_notice(backend, &report))
+}
+
+/// Render the upstream startup-notice line from a failed requirement report.
+pub fn format_terminal_unavailable_notice(backend: &str, report: &RequirementReport) -> String {
+    let reason = report.reason.as_deref().unwrap_or("").trim();
+    let detail = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" ({reason})")
+    };
+    format!(
+        "⚠ Terminal tool disabled: the '{backend}' backend is not usable{detail}. Run hermes doctor for details, or hermes setup terminal to pick another backend."
+    )
 }
 
 fn session_cwd_store() -> &'static Mutex<HashMap<String, PathBuf>> {
@@ -479,6 +538,7 @@ impl Terminal {
         let _ = registry.restore_completed_results();
         Self {
             session_cwd: Mutex::new(cwd.clone()),
+            session_cwd_remote: AtomicBool::new(false),
             session_key: Mutex::new(String::new()),
             cwd,
             profile,
@@ -517,7 +577,10 @@ impl Terminal {
                     .get(&format!("{}\0{session_key}", self.profile.display()))
                     .cloned()
             })
+            .or_else(|| SessionCwdStore::for_profile(&self.profile).load(session_key))
             .unwrap_or_else(|| self.cwd.clone());
+        self.session_cwd_remote
+            .store(restored != self.cwd, Ordering::Relaxed);
         if let Ok(mut cwd) = self.session_cwd.lock() {
             *cwd = restored;
         }
@@ -533,13 +596,14 @@ impl Terminal {
             .ok()
             .map(|key| key.clone())
             .unwrap_or_default();
-        if !key.is_empty()
-            && let Ok(mut store) = session_cwd_store().lock()
-        {
-            store.insert(
-                format!("{}\0{key}", self.profile.display()),
-                cwd.to_path_buf(),
-            );
+        if !key.is_empty() {
+            if let Ok(mut store) = session_cwd_store().lock() {
+                store.insert(
+                    format!("{}\0{key}", self.profile.display()),
+                    cwd.to_path_buf(),
+                );
+            }
+            let _ = SessionCwdStore::for_profile(&self.profile).save(&key, cwd);
         }
     }
 
@@ -1019,7 +1083,14 @@ impl Terminal {
         } else {
             usable_cwd(&host_cwd, &self.cwd)
         };
-        let cwd = backend.map_cwd(&host_cwd);
+        let cwd = if !explicit_workdir
+            && !self.session_cwd_remote.load(Ordering::Relaxed)
+            && let Some(initial) = backend.initial_cwd()
+        {
+            initial
+        } else {
+            backend.map_cwd(&host_cwd)
+        };
         if let Some(options) = &request.background {
             return self.spawn_background(&backend, &request.command, &cwd, options, note);
         }
@@ -1093,6 +1164,8 @@ impl Terminal {
                             changed_cwd = Some(observed.clone());
                         }
                         self.record_session_cwd(Path::new(&observed));
+                        self.session_cwd_remote
+                            .store(!local_backend, Ordering::Relaxed);
                     }
                     pipeline_status = parsed.pipeline_status;
                 }
