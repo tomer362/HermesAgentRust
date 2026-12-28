@@ -236,6 +236,8 @@ pub(super) struct DashboardState {
     memory_oauth_driver: Mutex<Arc<dyn memory_runtime::MemoryProviderOAuthFlow>>,
     model_listing_probe: Mutex<Arc<dyn hermes_providers::live_catalog::ModelListingProbe>>,
     model_listing_probe_injected: AtomicBool,
+    pricing_prewarmer: Mutex<Option<Arc<hermes_providers::live_pricing::PricingPrewarmer>>>,
+    usage_warmer: Mutex<Option<Arc<hermes_providers::usage_windows::warm::UsageWarmer>>>,
     gateway_restart: Mutex<Arc<dyn webhooks::GatewayRestartLauncher>>,
 }
 
@@ -310,8 +312,19 @@ impl DashboardState {
                 hermes_providers::live_catalog::HttpModelListingProbe,
             )),
             model_listing_probe_injected: AtomicBool::new(false),
+            pricing_prewarmer: Mutex::new(None),
+            usage_warmer: Mutex::new(None),
             gateway_restart: Mutex::new(webhooks::default_gateway_restart_launcher()),
         }
+    }
+
+    pub(super) fn pricing_prewarmer(
+        &self,
+    ) -> Option<Arc<hermes_providers::live_pricing::PricingPrewarmer>> {
+        self.pricing_prewarmer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(in crate::api_server::dashboard) fn gateway_restart_launcher(
@@ -321,6 +334,44 @@ impl DashboardState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(super) fn usage_warmer(
+        &self,
+    ) -> Option<Arc<hermes_providers::usage_windows::warm::UsageWarmer>> {
+        self.usage_warmer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(in crate::api_server::dashboard) fn set_pricing_prewarmer(
+        &self,
+        prewarmer: Arc<hermes_providers::live_pricing::PricingPrewarmer>,
+    ) {
+        *self
+            .pricing_prewarmer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(prewarmer);
+    }
+
+    pub(in crate::api_server::dashboard) fn set_usage_warmer(
+        &self,
+        warmer: Arc<hermes_providers::usage_windows::warm::UsageWarmer>,
+    ) {
+        *self
+            .usage_warmer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(warmer);
+    }
+
+    /// Enable production background cache warmers (pricing prewarm + account-usage refresh).
+    /// Tests construct `DashboardState::with_token` and opt in with explicit fakes instead.
+    pub(super) fn configure_refresh_warmers(&self, profile_root: &std::path::Path) {
+        self.set_pricing_prewarmer(hermes_providers::live_pricing::global_pricing_prewarmer());
+        self.set_usage_warmer(hermes_providers::usage_windows::warm::global_usage_warmer(
+            profile_root,
+        ));
     }
 
     #[cfg(test)]
