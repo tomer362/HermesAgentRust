@@ -16,6 +16,8 @@ struct Fake {
     updates: Mutex<Vec<Value>>,
     /// Canned failures for the next calls of a method.
     failures: Mutex<Vec<(String, Value)>>,
+    /// `getWebhookInfo.pending_update_count` returned by the fake API.
+    pending_updates: Mutex<u64>,
 }
 
 impl Fake {
@@ -80,11 +82,27 @@ async fn api(
             }
             Value::Array(ready)
         }
-        "getFile" => json!({
-            "file_id": "file-1",
-            "file_path": "photos/file_1.jpg",
-            "file_size": 12
+        "getWebhookInfo" => json!({
+            "url": "",
+            "pending_update_count": *fake.pending_updates.lock().unwrap(),
         }),
+        "getFile" => {
+            let file_id = body.get("file_id").and_then(Value::as_str).unwrap_or("");
+            if file_id == "doc-txt" {
+                json!({
+                    "file_id": "doc-txt",
+                    "file_path": "documents/note.txt",
+                    "file_size": 10
+                })
+            } else {
+                json!({
+                    "file_id": "file-1",
+                    "file_path": "photos/file_1.jpg",
+                    "file_size": 12
+                })
+            }
+        }
+        "sendMediaGroup" => json!([{"message_id": 901}, {"message_id": 902}]),
         "sendMessage" | "sendPhoto" | "sendDocument" | "sendAudio" | "sendVoice" | "sendVideo"
         | "sendSticker" => json!({"message_id": 900}),
         "editMessageText" => json!({"message_id": 900}),
@@ -102,10 +120,14 @@ async fn file(
         .lock()
         .unwrap()
         .push((format!("GET {path}"), Value::Null));
-    (
-        [("content-type", "image/jpeg")],
-        b"\x89PNG\r\n\x1a\nimg".to_vec(),
-    )
+    if path.ends_with(".txt") {
+        ([("content-type", "text/plain")], b"hello doc\n".to_vec())
+    } else {
+        (
+            [("content-type", "image/jpeg")],
+            b"\x89PNG\r\n\x1a\nimg".to_vec(),
+        )
+    }
 }
 
 async fn server() -> (Arc<Fake>, String) {
@@ -1000,4 +1022,357 @@ async fn markdown_v2_formatting_is_opt_in_by_content_and_can_be_disabled() {
     let body = fake.calls("sendMessage").pop().unwrap();
     assert!(body.get("parse_mode").is_none());
     assert_eq!(body["text"], json!("**bold**"));
+}
+
+// ----- Webhook mode, albums, document inlining, fallback IPs, watchdog -----
+
+async fn wait_for<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(value) = probe() {
+                return value;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn webhook_mode_registers_secret_and_serves_authenticated_updates() {
+    let (fake, base) = server().await;
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config
+        .extra
+        .insert("webhook_url".into(), json!("https://bot.example/telegram"));
+    config
+        .extra
+        .insert("webhook_secret".into(), json!("s3cret"));
+    config
+        .extra
+        .insert("webhook_host".into(), json!("127.0.0.1"));
+    config.extra.insert("webhook_port".into(), json!(0));
+    let telegram = Arc::new(platform(&base).with_config(config));
+    assert!(telegram.connect().await.unwrap());
+    assert!(fake.calls("deleteWebhook").is_empty());
+    let set = fake.calls("setWebhook");
+    assert_eq!(set.len(), 1);
+    assert_eq!(set[0]["url"], json!("https://bot.example/telegram"));
+    assert_eq!(set[0]["secret_token"], json!("s3cret"));
+    assert_eq!(set[0]["drop_pending_updates"], json!(false));
+    assert!(
+        set[0]["allowed_updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "edited_message")
+    );
+
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let telegram = telegram.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { telegram.listen(sender, shutdown).await })
+    };
+    let addr = wait_for(|| telegram.webhook_addr()).await;
+    let http = reqwest::Client::new();
+    let root = format!("http://{addr}");
+    let update = json!({
+        "update_id": 1,
+        "message": {
+            "message_id": 10, "text": "webhook hello",
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42, "is_bot": false, "first_name": "Ann"},
+        }
+    });
+    let raw = serde_json::to_vec(&update).unwrap();
+
+    let missing = http
+        .post(format!("{root}/telegram"))
+        .header("content-type", "application/json")
+        .body(raw.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 401);
+    let wrong = http
+        .post(format!("{root}/telegram"))
+        .header("content-type", "application/json")
+        .header("x-telegram-bot-api-secret-token", "wrong")
+        .body(raw.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+    let invalid = http
+        .post(format!("{root}/telegram"))
+        .header("content-type", "application/json")
+        .header("x-telegram-bot-api-secret-token", "s3cret")
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    let ok = http
+        .post(format!("{root}/telegram"))
+        .header("content-type", "application/json")
+        .header("x-telegram-bot-api-secret-token", "s3cret")
+        .body(raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.text, "webhook hello");
+    assert_eq!(event.source.chat_id, "42");
+
+    // Re-registering after connect never deletes the webhook; shutdown stops the server.
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(telegram.webhook_addr().is_none());
+}
+
+#[tokio::test]
+async fn album_items_merge_and_documents_inline_text() {
+    let (fake, base) = server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config
+        .extra
+        .insert("media_group_wait_seconds".into(), json!(0));
+    let telegram = Arc::new(
+        platform(&base)
+            .with_profile(profile.path())
+            .with_allow_private_urls(true)
+            .with_config(config),
+    );
+    assert!(telegram.connect().await.unwrap());
+    fake.updates.lock().unwrap().extend([
+        json!({"update_id": 1, "message": {
+            "message_id": 11, "caption": "one", "media_group_id": "grp-1",
+            "chat": {"id": 1, "type": "private"}, "from": {"id": 1},
+            "photo": [{"file_id": "file-1", "file_size": 12}],
+        }}),
+        json!({"update_id": 2, "message": {
+            "message_id": 12, "caption": "two", "media_group_id": "grp-1",
+            "chat": {"id": 1, "type": "private"}, "from": {"id": 1},
+            "photo": [{"file_id": "file-1", "file_size": 12}],
+        }}),
+        json!({"update_id": 3, "message": {
+            "message_id": 13, "caption": "read this",
+            "chat": {"id": 1, "type": "private"}, "from": {"id": 1},
+            "document": {"file_id": "doc-txt", "file_name": "note.txt", "mime_type": "text/plain"},
+        }}),
+    ]);
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let telegram = telegram.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { telegram.listen(sender, shutdown).await })
+    };
+    let first = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (album, document) = if first.media.len() == 2 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(album.media.len(), 2);
+    assert_eq!(album.text, "one\n\ntwo");
+    assert_eq!(album.message_type, MessageType::Photo);
+    assert!(
+        document
+            .text
+            .starts_with("[Content of note.txt]:\nhello doc"),
+        "{}",
+        document.text
+    );
+    assert!(document.text.contains("read this"));
+    shutdown.cancel();
+    listener.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn outbound_media_group_uploads_albums_and_falls_back_per_item() {
+    let (fake, base) = server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let images = profile.path().join("cache/images");
+    std::fs::create_dir_all(&images).unwrap();
+    let first = images.join("a.png");
+    let second = images.join("b.png");
+    std::fs::write(&first, b"png-a").unwrap();
+    std::fs::write(&second, b"png-b").unwrap();
+    let telegram = platform(&base)
+        .with_profile(profile.path())
+        .with_media_policy(MediaPolicy::from_profile(profile.path()));
+    let attachments = vec![
+        MediaAttachment {
+            kind: MessageType::Photo,
+            location: first.to_string_lossy().into_owned(),
+            mime_type: Some("image/png".into()),
+            file_name: Some("a.png".into()),
+        },
+        MediaAttachment {
+            kind: MessageType::Photo,
+            location: second.to_string_lossy().into_owned(),
+            mime_type: Some("image/png".into()),
+            file_name: Some("b.png".into()),
+        },
+    ];
+    let result = telegram
+        .send_media_group(
+            "1",
+            &attachments,
+            Some("album caption"),
+            Some("5"),
+            Some(&json!({"thread_id": "9"})),
+        )
+        .await;
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(result.message_id.as_deref(), Some("902"));
+    assert_eq!(result.continuation_message_ids, vec!["901".to_owned()]);
+    let raw = fake.raw_calls("sendMediaGroup");
+    assert_eq!(raw.len(), 1);
+    let body = String::from_utf8_lossy(&raw[0]);
+    assert!(body.contains("album caption"));
+    assert!(body.contains("attach://file0"));
+    assert!(body.contains("attach://file1"));
+    assert!(body.contains("message_thread_id"));
+
+    // A refused media group falls back to individual sendPhoto uploads.
+    fake.failures.lock().unwrap().push((
+        "sendMediaGroup".to_owned(),
+        json!({"ok": false, "error_code": 400, "description": "Bad Request: media group rejected"}),
+    ));
+    let fallback = telegram
+        .send_media_group("1", &attachments, Some("fallback"), None, None)
+        .await;
+    assert!(fallback.success, "{:?}", fallback.error);
+    assert_eq!(fake.calls("sendPhoto").len(), 2);
+}
+
+#[tokio::test]
+async fn fallback_ips_route_to_loopback_with_hostname_kept() {
+    let (fake, base) = server().await;
+    let url = reqwest::Url::parse(&base).unwrap();
+    let port = url.port().unwrap();
+    let api_base = format!("http://api.telegram.org:{port}/bot");
+    let telegram = TelegramPlatform::new("TEST:TOKEN", Some(&api_base))
+        .unwrap()
+        .with_allow_private_urls(true)
+        .with_fallback_ips(["127.0.0.1".to_owned()]);
+    let sent = telegram.send("1", "via fallback", None, None).await;
+    assert!(sent.success, "{:?}", sent.error);
+    assert_eq!(fake.calls("sendMessage").len(), 1);
+    assert_eq!(fake.calls("sendMessage")[0]["text"], json!("via fallback"));
+}
+
+#[tokio::test]
+async fn watchdog_pending_probe_restarts_polling_without_waiting_for_errors() {
+    let (fake, base) = server().await;
+    *fake.pending_updates.lock().unwrap() = 3;
+    fake.updates
+        .lock()
+        .unwrap()
+        .push(json!({"update_id": 10, "message": {
+            "message_id": 1, "text": "one",
+            "chat": {"id": 1, "type": "private"}, "from": {"id": 1},
+        }}));
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config.extra.insert("polling_heartbeat_ms".into(), json!(5));
+    config.extra.insert("polling_confirm_ms".into(), json!(5));
+    let telegram = Arc::new(platform(&base).with_config(config));
+    assert!(telegram.connect().await.unwrap());
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let telegram = telegram.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { telegram.listen(sender, shutdown).await })
+    };
+    let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.text, "one");
+    wait_for(|| {
+        (fake.calls("getWebhookInfo").len() >= 2 && fake.calls("getUpdates").len() >= 2)
+            .then_some(())
+    })
+    .await;
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn direct_message_topic_routing_overrides_thread_and_general_topic_is_omitted() {
+    let (fake, base) = server().await;
+    let telegram = platform(&base);
+    let sent = telegram
+        .send(
+            "-100",
+            "dm topic",
+            Some("5"),
+            Some(&json!({"thread_id": "9", "direct_messages_topic_id": "20189"})),
+        )
+        .await;
+    assert!(sent.success);
+    let body = fake.calls("sendMessage").pop().unwrap();
+    assert_eq!(body["direct_messages_topic_id"], json!(20189));
+    assert!(body.get("message_thread_id").is_none());
+
+    // A forum General topic (`thread_id == "1"`) must not be sent as message_thread_id.
+    assert!(
+        telegram
+            .send("1", "general", None, Some(&json!({"thread_id": "1"})))
+            .await
+            .success
+    );
+    let body = fake.calls("sendMessage").pop().unwrap();
+    assert!(body.get("message_thread_id").is_none());
+
+    // Drafts use the same DM-topic routing ladder.
+    assert!(
+        telegram
+            .send_draft(
+                "-100",
+                7,
+                "draft",
+                Some(&json!({"telegram_direct_messages_topic_id": 20197}))
+            )
+            .await
+            .success
+    );
+    let draft = fake.calls("sendMessageDraft").pop().unwrap();
+    assert_eq!(draft["direct_messages_topic_id"], json!(20197));
+    assert!(draft.get("message_thread_id").is_none());
 }

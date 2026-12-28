@@ -1073,3 +1073,61 @@ fn daemon_honors_output_retention_config_and_preserves_monitor_snapshot() {
         "monitor snapshot"
     );
 }
+
+#[test]
+fn detached_drain_worker_cli_processes_queue_and_fences_dead_owner_without_ticking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let next = "2030-01-01T10:00:00+00:00";
+    let _fixture = prepare(root, vec![interval("j", 60, next)]);
+    let queue = hermes_sqlite::DeliveryQueue::open(root.to_path_buf());
+    let snapshot = json!({"id": "j", "name": "J", "deliver": "local"});
+    queue
+        .enqueue(
+            "exec-pending",
+            &snapshot,
+            "queued body",
+            false,
+            "2030-01-01T09:59:00Z",
+        )
+        .unwrap();
+    queue
+        .enqueue(
+            "exec-dead",
+            &snapshot,
+            "never resend",
+            false,
+            "2030-01-01T09:59:00Z",
+        )
+        .unwrap();
+    queue
+        .claim_specific("exec-dead", "dead-worker", 999_999_999, Some(1))
+        .unwrap()
+        .unwrap();
+    let root_arg = root.to_str().unwrap();
+    let out = assert_ok(&cli(
+        root,
+        &[
+            "cron",
+            "drain-worker",
+            "--root",
+            root_arg,
+            "--limit",
+            "20",
+            "--now",
+            "2030-01-01T10:05:00Z",
+        ],
+    ));
+    assert!(out.contains("exec-pending"), "{out}");
+    let pending = queue.get_status("exec-pending").unwrap().unwrap();
+    assert_eq!(
+        pending.status,
+        hermes_sqlite::DeliveryQueueStatus::Suppressed
+    );
+    let dead = queue.get_status("exec-dead").unwrap().unwrap();
+    assert_eq!(dead.status, hermes_sqlite::DeliveryQueueStatus::Unknown);
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["next_run_at"], next);
+    assert!(stored["last_run_at"].is_null());
+    assert_eq!(stored["last_status"], Value::Null);
+}

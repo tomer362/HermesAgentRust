@@ -21,7 +21,11 @@ use super::interactive_session::{
 };
 use super::lazy::{LazyMcpServer, lazy_tools_from_cache};
 use super::oauth::TokenStorage;
-use super::registry::{McpServerConnection, McpTool, builtin_tool_names};
+use super::registry::{
+    McpServerConnection, McpTool, builtin_tool_names, connection_tools, mcp_tools_for,
+    write_connection_cache,
+};
+use super::url_elicitation::SystemBrowserOpener;
 use crate::profile_config::read_config;
 
 /// A server that failed to connect is left alone this long, so a broken entry does not delay
@@ -185,12 +189,75 @@ impl Slot {
         let task = tokio::spawn(async move {
             let call_context = CallContextSlot::new();
             let options = connection_options(&profile, &name, &server, call_context);
-            let next =
+            let connection =
                 match McpServerConnection::connect_with_options(&name, &server, options).await {
-                    Ok(connection) => State::Ready(connection.client(), connection.into_tools()),
-                    Err(error) => State::Failed(error.model_message(), Instant::now()),
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        let _ = sender.send(State::Failed(error.model_message(), Instant::now()));
+                        return;
+                    }
                 };
-            let _ = sender.send(next);
+            let client = connection.client();
+            let initialize = connection.initialize_result().clone();
+            let tools = connection.into_tools();
+            if sender
+                .send(State::Ready(Arc::clone(&client), tools))
+                .is_err()
+            {
+                return;
+            }
+            // Live `notifications/tools/list_changed` refresh on the shared connection: re-fetch
+            // tools/list and atomically swap the ready-state snapshot. Registry names stay
+            // stable because adaptation is deterministic on `(server, raw tool name)`.
+            let mut notifications = client.subscribe_notifications();
+            let reserved = builtin_tool_names();
+            loop {
+                match notifications.recv().await {
+                    Ok(notification)
+                        if notification.method == "notifications/tools/list_changed" =>
+                    {
+                        let advertises_tools = client
+                            .initialize_result()
+                            .is_none_or(|result| result.advertises_tools());
+                        if !advertises_tools {
+                            continue;
+                        }
+                        match client.list_tools().await {
+                            Ok(listed) => {
+                                let (adapted, utility_kinds) = connection_tools(
+                                    &name,
+                                    &server,
+                                    &initialize,
+                                    &listed,
+                                    &reserved,
+                                );
+                                write_connection_cache(
+                                    &name,
+                                    &server,
+                                    &initialize,
+                                    &listed,
+                                    &client,
+                                );
+                                let tools =
+                                    mcp_tools_for(&client, &server, adapted, &utility_kinds);
+                                if sender
+                                    .send(State::Ready(Arc::clone(&client), tools))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                // Keep the last known-good definitions; a later list_changed or
+                                // reconnect can recover without surfacing a partial tool set.
+                            }
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
         });
         Self {
             config: config.clone(),
@@ -242,12 +309,16 @@ fn connection_options(
         )));
     }
     if server.elicitation.enabled {
-        options.elicitation = Some(Arc::new(SessionElicitationHandler::new(
+        let mut handler = SessionElicitationHandler::new(
             name.to_owned(),
             profile.to_path_buf(),
             server.elicitation.clone(),
             Arc::clone(&call_context),
-        )));
+        );
+        if server.elicitation_url {
+            handler = handler.with_browser_opener(Arc::new(SystemBrowserOpener));
+        }
+        options.elicitation = Some(Arc::new(handler));
     }
     options
 }

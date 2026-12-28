@@ -32,6 +32,7 @@ mod cron_scheduler;
 mod cron_script;
 mod cron_status;
 mod cron_tick;
+mod cron_worker;
 mod curator_cmd;
 mod debug_cmd;
 mod doctor_cmd;
@@ -1120,6 +1121,19 @@ fn parse_catch_up(value: &str) -> Result<bool, String> {
 
 #[derive(Subcommand)]
 enum CronAction {
+    /// Internal detached delivery-drain worker entry point (spawned by the gateway ticker).
+    #[command(hide = true)]
+    DrainWorker {
+        /// Profile root to drain (absolute path passed by the spawner).
+        #[arg(long)]
+        root: PathBuf,
+        /// Maximum pending queue rows to process.
+        #[arg(long, default_value_t = cron_worker::DEFAULT_DRAIN_LIMIT)]
+        limit: u32,
+        /// Override the clock (RFC 3339 with an offset).
+        #[arg(long)]
+        now: Option<String>,
+    },
     /// Run the current occurrence of a prompt-only job once, without tools or delivery.
     Run {
         job: String,
@@ -2430,6 +2444,7 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
+    hermes_gateway::code_skew::record_boot_fingerprint();
     hermes_config::profile_config::install_profile_config_migrator(
         config_cmd::migrate_profile_config_if_outdated,
     );
@@ -3008,6 +3023,7 @@ async fn run() -> Result<()> {
                     memory_manager: memory_manager.clone(),
                     subagents: interactive_subagents,
                     mcp_context: Some(Arc::clone(&mcp_context)),
+                    mcp_selection: Some(mcp_selection.clone()),
                 })
                 .await?;
             } else {
@@ -3515,16 +3531,25 @@ async fn run() -> Result<()> {
                                 .clone()
                         });
                     let gate: hermes_gateway::cron_ticker::ProfileGate =
-                        Arc::new(|_name, profile| {
-                            hermes_gateway::cron_ticker::profile_gate_allows(profile)
+                        Arc::new(|name, profile| {
+                            hermes_gateway::cron_ticker::profile_gate_allows_served(name, profile)
                         });
-                    let ticker = hermes_gateway::cron_ticker::spawn_profiles(
+                    let hooks = hermes_gateway::cron_ticker::TickerHooks {
+                        drain_spawner: Some(Arc::new(|home: &std::path::Path| {
+                            crate::cron_worker::spawn_detached_drain(home)
+                        })),
+                        stale_code_gate: Some(Arc::new(|name: &str, home: &std::path::Path| {
+                            hermes_gateway::cron_ticker::stale_code_yield_for_profile(name, home)
+                        })),
+                    };
+                    let ticker = hermes_gateway::cron_ticker::spawn_profiles_with_hooks(
                         state_root,
                         homes,
                         cron_scheduler::resolve_gateway_ticker_interval(&root, &config_source),
                         ticker_shutdown.clone(),
                         tick_for,
                         gate,
+                        hooks,
                     );
                     // Gateway boot plugin update-check cadence (clock-gated; a failed or
                     // in-flight check never blocks startup or applies anything by default).
@@ -3721,6 +3746,19 @@ async fn run() -> Result<()> {
             }
         }
         Action::Cron { action } => match *action {
+            CronAction::DrainWorker { root, limit, now } => {
+                let now = match now {
+                    Some(value) => Some(
+                        chrono::DateTime::parse_from_rfc3339(&value)
+                            .context("--now must be RFC 3339 with an offset")?
+                            .with_timezone(&chrono::Utc),
+                    ),
+                    None => None,
+                };
+                for line in cron_worker::run_drain_worker(root, limit, now).await? {
+                    println!("{line}");
+                }
+            }
             CronAction::Run {
                 job,
                 fixture,

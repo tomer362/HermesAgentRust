@@ -135,6 +135,7 @@ mcp_servers:
     elicitation:
       enabled: false
       timeout: 12
+      url: true
   clamped:
     command: x
     sampling:
@@ -157,6 +158,7 @@ mcp_servers:
     assert_eq!(defaults.sampling.log_level, SamplingLogLevel::Info);
     assert!(defaults.elicitation.enabled);
     assert_eq!(defaults.elicitation.timeout.as_secs(), 300);
+    assert!(!defaults.elicitation_url);
 
     let tuned = &servers["tuned"];
     assert!(!tuned.sampling.enabled);
@@ -170,6 +172,7 @@ mcp_servers:
     assert_eq!(tuned.sampling.log_level, SamplingLogLevel::Warning);
     assert!(!tuned.elicitation.enabled);
     assert_eq!(tuned.elicitation.timeout.as_secs(), 12);
+    assert!(tuned.elicitation_url);
 
     let clamped = &servers["clamped"];
     assert_eq!(clamped.sampling.max_rpm, 1);

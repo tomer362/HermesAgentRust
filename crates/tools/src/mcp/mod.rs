@@ -36,6 +36,7 @@ pub mod security;
 pub mod session;
 pub mod supervisor;
 pub mod transport;
+pub mod url_elicitation;
 
 #[cfg(test)]
 mod tests;
@@ -75,7 +76,8 @@ pub use events::{
     refresh_due_at, refresh_server_subscriptions, refresh_sleep_seconds, route_name,
 };
 pub use host::{
-    HostElicitationHandler, HostInteractiveRegistry, HostSamplingHandler, MAX_PENDING_HOST_REQUESTS,
+    HostElicitationHandler, HostInteractiveMetrics, HostInteractiveRegistry, HostSamplingHandler,
+    HostSamplingMetrics, MAX_PENDING_HOST_REQUESTS,
 };
 pub use inbound::{CancelledNotification, FrameReplySink, InboundDispatcher, ReplySink};
 pub use interactive::{
@@ -138,4 +140,9 @@ pub use supervisor::{
 pub use transport::{
     HttpTransport, MAX_HTTP_BODY_BYTES, RemoteTransport, is_streamable_http_rejection,
     proxy_for_url, validate_remote_url,
+};
+pub use url_elicitation::{
+    BrowserOpener, FnBrowserOpener, MAX_ELICITATION_URL_CHARS, MAX_PENDING_URL_ELICITATIONS,
+    SystemBrowserOpener, UrlCompletionOutcome, UrlElicitationOpenRequest, UrlElicitationTracker,
+    completion_notification_id, elicitation_url_host, validate_elicitation_url,
 };

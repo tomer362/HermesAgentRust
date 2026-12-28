@@ -57,6 +57,22 @@ pub fn authz_names() -> AuthzNames {
 }
 
 #[derive(Debug, Clone)]
+struct MatrixApprovalPrompt {
+    room_id: String,
+    message_id: String,
+    request_id: String,
+    offered: Vec<String>,
+}
+
+/// Emoji controls used by Matrix reaction-driven approval prompts.
+pub const APPROVAL_REACTION_CHOICES: [(&str, &str); 4] = [
+    ("once", "✅"),
+    ("session", "🌀"),
+    ("always", "♾️"),
+    ("deny", "❌"),
+];
+
+#[derive(Debug, Clone)]
 pub struct MatrixConfig {
     pub homeserver: String,
     pub access_token: String,
@@ -381,6 +397,8 @@ pub struct MatrixPlatform {
     txn: AtomicU64,
     reaction_events: Mutex<HashMap<(String, String, String), String>>,
     pending_reactions: Mutex<HashMap<(String, String), String>>,
+    approval_registry: Mutex<Option<std::sync::Arc<crate::approval::ApprovalRegistry>>>,
+    approval_prompts: Mutex<HashMap<String, MatrixApprovalPrompt>>,
     authz_env: Option<AuthzEnv>,
     stop: Mutex<Option<CancellationToken>>,
 }
@@ -415,6 +433,8 @@ impl MatrixPlatform {
             txn: AtomicU64::new(1),
             reaction_events: Mutex::default(),
             pending_reactions: Mutex::default(),
+            approval_registry: Mutex::default(),
+            approval_prompts: Mutex::default(),
             authz_env: None,
             stop: Mutex::default(),
         })
@@ -472,12 +492,16 @@ impl MatrixPlatform {
     }
 
     fn inviter_authorized(&self, inviter: &str, room_id: &str) -> bool {
-        if inviter.trim().is_empty() {
+        self.user_authorized(inviter, room_id)
+    }
+
+    fn user_authorized(&self, user_id: &str, room_id: &str) -> bool {
+        if user_id.trim().is_empty() {
             return false;
         }
         let mut source = SessionSource::new(PlatformId::new("matrix"), room_id);
         source.chat_type = ChatType::Dm;
-        source.user_id = Some(inviter.to_owned());
+        source.user_id = Some(user_id.to_owned());
         let env = |name: &str| self.env_value(name);
         let platform_config = PlatformConfig {
             enabled: true,
@@ -485,6 +509,261 @@ impl MatrixPlatform {
             extra: self.extra.clone(),
         };
         is_authorized_with_config(&source, &authz_names(), None, &env, Some(&platform_config))
+    }
+
+    fn choice_for_reaction(emoji: &str) -> Option<&'static str> {
+        APPROVAL_REACTION_CHOICES
+            .iter()
+            .find(|(_, candidate)| *candidate == emoji)
+            .map(|(choice, _)| *choice)
+    }
+
+    fn reaction_for_choice(choice: &str) -> Option<&'static str> {
+        APPROVAL_REACTION_CHOICES
+            .iter()
+            .find(|(candidate, _)| *candidate == choice)
+            .map(|(_, emoji)| *emoji)
+    }
+
+    async fn redact_approval_reactions(&self, prompt: &MatrixApprovalPrompt) {
+        for choice in &prompt.offered {
+            if let Some(emoji) = Self::reaction_for_choice(choice) {
+                let _ = self
+                    .remove_reaction(&prompt.room_id, &prompt.message_id, emoji)
+                    .await;
+            }
+        }
+    }
+
+    /// Send a reaction-driven approval prompt and register it for the live
+    /// [`crate::approval::ApprovalRegistry`] waiter. The bot seeds one reaction per offered tier.
+    pub async fn send_approval_card(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let mut offered = Vec::new();
+        if card.allow_once {
+            offered.push("once".to_owned());
+        }
+        if card.allow_session {
+            offered.push("session".to_owned());
+        }
+        if card.allow_permanent {
+            offered.push("always".to_owned());
+        }
+        offered.push("deny".to_owned());
+        let mut lines = vec![format!("⚠️ Approval required\n\n{}", card.command)];
+        if let Some(description) = card
+            .description
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            lines.push(description.to_owned());
+        }
+        lines.push(String::new());
+        lines.push("React to this message to answer:".to_owned());
+        for choice in &offered {
+            if let Some(emoji) = Self::reaction_for_choice(choice) {
+                let label = match choice.as_str() {
+                    "once" => "Approve once",
+                    "session" => "Approve for session",
+                    "always" => "Always allow",
+                    _ => "Deny",
+                };
+                lines.push(format!("{emoji} {label}"));
+            }
+        }
+        let result = self.send(chat_id, &lines.join("\n"), None, metadata).await;
+        if !result.success {
+            return result;
+        }
+        let Some(message_id) = result.message_id.clone() else {
+            return SendResult::failed(
+                "Matrix approval prompt had no event id",
+                SendErrorKind::Unknown,
+            );
+        };
+        {
+            let mut prompts = self
+                .approval_prompts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prompts.insert(
+                message_id.clone(),
+                MatrixApprovalPrompt {
+                    room_id: chat_id.to_owned(),
+                    message_id: message_id.clone(),
+                    request_id: card.request_id.clone(),
+                    offered: offered.clone(),
+                },
+            );
+        }
+        for choice in &offered {
+            if let Some(emoji) = Self::reaction_for_choice(choice) {
+                let _ = self.react(chat_id, &message_id, emoji).await;
+            }
+        }
+        result
+    }
+
+    async fn retire_approval_card_inner(&self, request_id: &str, notice: &str) {
+        let prompt = {
+            let mut prompts = self
+                .approval_prompts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = prompts
+                .iter()
+                .find(|(_, prompt)| prompt.request_id == request_id)
+                .map(|(key, _)| key.clone());
+            key.and_then(|key| prompts.remove(&key))
+        };
+        let Some(prompt) = prompt else {
+            return;
+        };
+        self.redact_approval_reactions(&prompt).await;
+        if !notice.trim().is_empty() {
+            let _ = self
+                .send(&prompt.room_id, notice, Some(&prompt.message_id), None)
+                .await;
+        }
+    }
+
+    async fn handle_reactions(&self, payload: &Value, bot_user_id: &str) {
+        let Some(join) = payload
+            .get("rooms")
+            .and_then(|rooms| rooms.get("join"))
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        for (room_id, room) in join {
+            let Some(events) = room
+                .get("timeline")
+                .and_then(|timeline| timeline.get("events"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for event in events {
+                if event.get("type").and_then(Value::as_str) != Some("m.reaction") {
+                    continue;
+                }
+                let Some(event_id) = event.get("event_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let sender = event
+                    .get("sender")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if sender == bot_user_id {
+                    continue;
+                }
+                {
+                    let mut seen = self
+                        .seen
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !seen.insert(event_id) {
+                        continue;
+                    }
+                }
+                let Some(relates) = event
+                    .get("content")
+                    .and_then(|content| content.get("m.relates_to"))
+                else {
+                    continue;
+                };
+                if relates.get("rel_type").and_then(Value::as_str) != Some("m.annotation") {
+                    continue;
+                }
+                let Some(target) = relates.get("event_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let emoji = relates
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let prompt = {
+                    let prompts = self
+                        .approval_prompts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    prompts.get(target).cloned()
+                };
+                let Some(prompt) = prompt else {
+                    continue;
+                };
+                if prompt.room_id != *room_id {
+                    continue;
+                }
+                let Some(choice) = Self::choice_for_reaction(emoji) else {
+                    continue;
+                };
+                if !prompt.offered.iter().any(|offered| offered == choice) {
+                    let _ = self
+                        .send(
+                            &prompt.room_id,
+                            "That reaction is not an option for this approval.",
+                            Some(target),
+                            None,
+                        )
+                        .await;
+                    continue;
+                }
+                if !self.user_authorized(sender, room_id) {
+                    let _ = self
+                        .send(
+                            &prompt.room_id,
+                            "You are not authorized to answer this approval.",
+                            Some(target),
+                            None,
+                        )
+                        .await;
+                    continue;
+                }
+                let Some((_, prompt_choice)) = crate::approval::prompt_choice(choice) else {
+                    continue;
+                };
+                let registry = self
+                    .approval_registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let Some(registry) = registry else {
+                    continue;
+                };
+                match registry.resolve_request_for_actor(
+                    &prompt.request_id,
+                    prompt_choice,
+                    sender,
+                    &[],
+                    true,
+                ) {
+                    Err(refusal) => {
+                        let _ = self
+                            .send(&prompt.room_id, &refusal.text(), Some(target), None)
+                            .await;
+                    }
+                    Ok(None) => {
+                        self.approval_prompts
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(target);
+                        self.redact_approval_reactions(&prompt).await;
+                    }
+                    Ok(Some(_)) => {
+                        self.approval_prompts
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(target);
+                        self.redact_approval_reactions(&prompt).await;
+                    }
+                }
+            }
+        }
     }
 
     async fn join_invite(
@@ -1081,6 +1360,7 @@ impl MatrixPlatform {
                 }
             }
         }
+        self.handle_reactions(&payload, &bot_user_id).await;
         let events = parse_sync(&payload, &bot_user_id, &self.config, &self.extra);
         for mut event in events {
             let event_id = event.message_id.clone().unwrap_or_default();
@@ -1684,6 +1964,33 @@ pub fn parse_sync(
 impl Platform for MatrixPlatform {
     fn id(&self) -> PlatformId {
         PlatformId::new("matrix")
+    }
+
+    fn attach_approval_registry(
+        &self,
+        registry: std::sync::Arc<crate::approval::ApprovalRegistry>,
+    ) {
+        *self
+            .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_approval_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_approval(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_approval_card(chat_id, card, metadata).await
+    }
+
+    async fn retire_approval_card(&self, request_id: &str, notice: &str) {
+        self.retire_approval_card_inner(request_id, notice).await;
     }
 
     fn capabilities(&self) -> PlatformCapabilities {

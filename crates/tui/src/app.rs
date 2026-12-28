@@ -18,6 +18,7 @@ use crate::catalog::{
     apply_completion, byte_offset_for_char_index, completion_request_for_input,
     parse_completion_result,
 };
+use crate::mcp_interactive::{McpInteractiveUi, parse_pending_requests};
 use crate::paste::{
     ExpandedPaste, PasteSpan, PasteToken, collapse_paste_span, expand_paste_chip,
     expand_paste_tokens, insert_at_cursor, inside_span, paste_token_label, prune_tokens,
@@ -645,6 +646,7 @@ pub enum PromptKind {
     Approval(ApprovalUi),
     Clarify(ClarifyUi),
     Value(ValueUi),
+    McpInteractive(McpInteractiveUi),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -810,6 +812,14 @@ pub enum RequestTag {
         question_id: String,
         answer: String,
     },
+    McpInteractivePoll,
+    McpInteractiveRespond {
+        id: String,
+        result: Value,
+    },
+    McpInteractiveCancel {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -921,6 +931,8 @@ pub struct App {
     pub subagents: Vec<SubagentEntry>,
     pub approval_history: VecDeque<ApprovalDecision>,
     pub clarify_lock_supported: bool,
+    mcp_poll_in_flight: bool,
+    mcp_poll_supported: bool,
     pub status_bar: StatusBarMode,
     pub todos: Option<TodoSnapshot>,
     pub todo_collapsed: bool,
@@ -1004,6 +1016,8 @@ impl App {
             subagents: Vec::new(),
             approval_history: VecDeque::new(),
             clarify_lock_supported: false,
+            mcp_poll_in_flight: false,
+            mcp_poll_supported: true,
             status_bar,
             todos: None,
             todo_collapsed: false,
@@ -1357,12 +1371,81 @@ impl App {
         self.completions.get(index).cloned()
     }
 
+    /// Poll the shared host interactive registry when connected and no poll is already in
+    /// flight. Bounded by the caller's ticker and disabled after an unsupported-method reply.
+    pub fn poll_mcp_interactive(&mut self) -> Vec<Effect> {
+        if !matches!(self.connection, ConnectionState::Connected)
+            || self.mcp_poll_in_flight
+            || !self.mcp_poll_supported
+        {
+            return Vec::new();
+        }
+        self.mcp_poll_in_flight = true;
+        vec![Effect::Request {
+            tag: RequestTag::McpInteractivePoll,
+            method: "mcp.interactive.pending".to_owned(),
+            params: json!({}),
+        }]
+    }
+
+    fn remove_mcp_interactive_prompt(&mut self, id: &str) {
+        self.prompts.retain(|prompt| {
+            !matches!(
+                &prompt.kind,
+                PromptKind::McpInteractive(ui) if ui.request.id == id
+            )
+        });
+    }
+
+    fn sync_mcp_interactive_prompts(&mut self, value: &Value) {
+        let requests = parse_pending_requests(value);
+        let incoming: BTreeSet<String> =
+            requests.iter().map(|request| request.id.clone()).collect();
+        self.prompts.retain(|prompt| match &prompt.kind {
+            PromptKind::McpInteractive(ui) => incoming.contains(&ui.request.id),
+            _ => true,
+        });
+        let mut existing: BTreeSet<String> = self
+            .prompts
+            .iter()
+            .filter_map(|prompt| match &prompt.kind {
+                PromptKind::McpInteractive(ui) => Some(ui.request.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut added = false;
+        for request in requests {
+            if !existing.insert(request.id.clone()) {
+                continue;
+            }
+            // Never collide with an in-flight server-request prompt id.
+            if self
+                .prompts
+                .iter()
+                .any(|prompt| prompt.id == json!(request.id))
+            {
+                continue;
+            }
+            self.prompts.push(PendingPrompt {
+                id: json!(request.id.clone()),
+                session_id: None,
+                kind: PromptKind::McpInteractive(McpInteractiveUi::new(request)),
+            });
+            added = true;
+        }
+        if added && self.notice.is_none() {
+            self.set_notice("MCP request waiting");
+        }
+    }
+
     pub fn on_connected(&mut self, now_ms: u64) -> Vec<Effect> {
         self.connection = ConnectionState::Connected;
         self.connected_once = true;
         self.now_ms = now_ms;
         self.last_agent_poll_ms = None;
         self.last_stats_poll_ms = None;
+        self.mcp_poll_in_flight = false;
+        self.mcp_poll_supported = true;
         self.notice = None;
         let mut effects = vec![Effect::Request {
             tag: RequestTag::ClientCapabilities,
@@ -1566,6 +1649,7 @@ impl App {
     }
 
     pub fn on_disconnected(&mut self, reason: &str, now_ms: u64) -> Vec<Effect> {
+        self.mcp_poll_in_flight = false;
         if !self.prompts.is_empty() {
             let removed = std::mem::take(&mut self.prompts);
             for prompt in removed {
@@ -2964,6 +3048,41 @@ impl App {
                 }
                 Vec::new()
             }
+            RequestTag::McpInteractivePoll => {
+                self.mcp_poll_in_flight = false;
+                match result {
+                    Ok(value) => {
+                        self.sync_mcp_interactive_prompts(&value);
+                    }
+                    Err(error) => {
+                        if error.code == -32601 {
+                            self.mcp_poll_supported = false;
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            RequestTag::McpInteractiveRespond { id, result: _ } => {
+                match result {
+                    Ok(_) => {
+                        self.remove_mcp_interactive_prompt(&id);
+                        if self.notice.as_deref() == Some("MCP request waiting") {
+                            self.notice = None;
+                        }
+                    }
+                    Err(error) => {
+                        self.set_notice(format!("MCP request failed: {error}"));
+                    }
+                }
+                Vec::new()
+            }
+            RequestTag::McpInteractiveCancel { id } => {
+                if let Err(error) = result {
+                    self.set_notice(format!("MCP cancel failed: {error}"));
+                }
+                self.remove_mcp_interactive_prompt(&id);
+                Vec::new()
+            }
         }
     }
 
@@ -3324,6 +3443,57 @@ impl App {
     }
 
     fn handle_prompt_key(&mut self, index: usize, key: KeyEvent) -> Vec<Effect> {
+        if let PromptKind::McpInteractive(ui) = &self.prompts[index].kind {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let request_id = ui.request.id.clone();
+            let accept = ui.accept_result();
+            let decline = ui.decline_result();
+            let cancel = ui.cancel_result();
+            let respond = |id: &str, result: Value| Effect::Request {
+                tag: RequestTag::McpInteractiveRespond {
+                    id: id.to_owned(),
+                    result: result.clone(),
+                },
+                method: "mcp.interactive.respond".to_owned(),
+                params: json!({"id": id, "result": result}),
+            };
+            let cancel_effect = |id: &str| Effect::Request {
+                tag: RequestTag::McpInteractiveCancel { id: id.to_owned() },
+                method: "mcp.interactive.cancel".to_owned(),
+                params: json!({"id": id}),
+            };
+            let dismiss = |app: &mut Self| {
+                app.prompts.remove(index);
+                if app.notice.as_deref() == Some("MCP request waiting") {
+                    app.notice = None;
+                }
+            };
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('a' | 'A') if !ctrl => {
+                    if let Some(result) = accept {
+                        dismiss(self);
+                        return vec![respond(&request_id, result)];
+                    }
+                    self.set_notice("This MCP request needs the full surface; decline or cancel");
+                    return Vec::new();
+                }
+                KeyCode::Esc | KeyCode::Char('d' | 'D') if !ctrl => {
+                    dismiss(self);
+                    return vec![match decline {
+                        Some(result) => respond(&request_id, result),
+                        None => cancel_effect(&request_id),
+                    }];
+                }
+                KeyCode::Char('c' | 'C') => {
+                    dismiss(self);
+                    return vec![match cancel {
+                        Some(result) => respond(&request_id, result),
+                        None => cancel_effect(&request_id),
+                    }];
+                }
+                _ => return Vec::new(),
+            }
+        }
         if matches!(self.prompts[index].kind, PromptKind::Approval(_)) {
             let action = match &mut self.prompts[index].kind {
                 PromptKind::Approval(approval) => approval.handle_key(&key),
@@ -3451,7 +3621,7 @@ impl App {
             let reply = match &mut self.prompts[index].kind {
                 PromptKind::Clarify(clarify) => clarify.handle_key(&key),
                 PromptKind::Value(value_prompt) => value_prompt.handle_key(&key),
-                PromptKind::Approval(_) => None,
+                PromptKind::Approval(_) | PromptKind::McpInteractive(_) => None,
             };
             match reply {
                 Some(result) => {

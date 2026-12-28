@@ -489,3 +489,105 @@ fn cron_jobs_call_mcp_tools_and_honor_their_allowlist() {
         }
     }
 }
+
+#[test]
+fn one_off_cron_tick_merges_mcp_tools_and_honors_cron_toolset_gate() {
+    let Some(python) = python() else { return };
+    for (tail, expected) in [
+        ("", true),
+        ("platform_toolsets:\n  cron: [mcp-fake]\n", true),
+        ("platform_toolsets:\n  cron: [no_mcp]\n", false),
+        ("platform_toolsets:\n  cron: []\n", false),
+    ] {
+        let root = tempdir().unwrap();
+        let replies = if expected {
+            vec![echo(), text("done")]
+        } else {
+            vec![text("done")]
+        };
+        let (address, requests) = model_server(replies);
+        let trace = configure(root.path(), address, &python, "", tail);
+        std::fs::create_dir_all(root.path().join("cron")).unwrap();
+        let job = json!({
+            "id": "j",
+            "name": "j",
+            "prompt": "hi",
+            "enabled": true,
+            "state": "scheduled",
+            "schedule": {"kind": "interval", "minutes": 60},
+            "next_run_at": "2030-01-01T10:00:00+00:00"
+        });
+        std::fs::write(
+            root.path().join("cron/jobs.json"),
+            json!({"jobs": [job]}).to_string(),
+        )
+        .unwrap();
+        let output = hermes(
+            root.path(),
+            &[
+                "cron",
+                "tick",
+                "--enable-scheduler-tick",
+                "--confirm-python-scheduler-stopped",
+                "--now",
+                "2030-01-01T10:00:00Z",
+            ],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success() && stdout.contains("j: response: done"),
+            "{tail:?}: {stdout}{}",
+            stderr(&output)
+        );
+        let first = next(&requests);
+        assert_eq!(
+            offered(&first).contains(&"mcp__fake__echo"),
+            expected,
+            "{tail:?} offered {:?}",
+            offered(&first)
+        );
+        if expected {
+            assert!(last_message(&next(&requests)).contains("over mcp"));
+        }
+        assert_eq!(
+            method_count(&trace, "initialize"),
+            usize::from(expected),
+            "{tail:?}"
+        );
+    }
+}
+
+#[test]
+fn interactive_chat_refreshes_mcp_tool_definitions_after_list_changed() {
+    let Some(python) = python() else { return };
+    let root = tempdir().unwrap();
+    let (address, requests) = model_server(vec![
+        tool_call("mcp__fake__trigger", json!({})),
+        text("first done"),
+        text("second done"),
+    ]);
+    let trace = configure(
+        root.path(),
+        address,
+        &python,
+        "      FAKE_MCP_MODE: dynamic\n",
+        "",
+    );
+    let output = interactive_hermes(root.path(), "first\nsecond\n");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = next(&requests);
+    assert!(
+        offered(&first).contains(&"mcp__fake__trigger"),
+        "{:?}",
+        offered(&first)
+    );
+    assert!(!offered(&first).contains(&"mcp__fake__dynamic_tool"));
+    assert!(last_message(&next(&requests)).contains("triggered:1"));
+    let second_turn = next(&requests);
+    assert!(
+        offered(&second_turn).contains(&"mcp__fake__dynamic_tool"),
+        "{:?}",
+        offered(&second_turn)
+    );
+    assert_eq!(method_count(&trace, "initialize"), 1);
+}

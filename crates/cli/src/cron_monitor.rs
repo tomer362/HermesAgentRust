@@ -218,7 +218,10 @@ fn read_last_output(root: &Path, job_id: &str) -> String {
         return String::new();
     };
     match std::fs::read_to_string(&path) {
-        Ok(text) => text.trim_start_matches('\u{feff}').to_owned(),
+        Ok(text) => text
+            .trim_start_matches('\u{feff}')
+            .replace("\r\n", "\n")
+            .replace('\r', "\n"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => {
             cron_log::log(

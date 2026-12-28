@@ -137,6 +137,14 @@ impl InboundDispatcher {
         {
             handler.on_progress(&update);
         }
+        if method == "notifications/elicitation/complete"
+            && let Some(elicitation_id) = params
+                .as_ref()
+                .and_then(super::url_elicitation::completion_notification_id)
+            && let Some(handler) = self.options.elicitation.as_ref()
+        {
+            handler.on_elicitation_complete(&elicitation_id);
+        }
         let _ = self.notifications.send(McpNotification {
             method: method.to_owned(),
             params,

@@ -303,6 +303,86 @@ impl Drop for CancelRestore {
     }
 }
 
+/// Build the adapted native + generated utility tools for one server's `tools/list` snapshot.
+/// Deterministic so a `notifications/tools/list_changed` refresh keeps existing registry names
+/// stable and only adds/removes/updates definitions.
+pub fn connection_tools(
+    name: &str,
+    config: &ServerConfig,
+    initialize: &InitializeResult,
+    listed: &[ListedTool],
+    reserved: &BTreeSet<String>,
+) -> (Vec<AdaptedTool>, BTreeMap<String, UtilityKind>) {
+    let mut tools = adapt_server_tools(name, listed, &config.tool_filter, reserved);
+    let mut taken: BTreeSet<String> = tools
+        .iter()
+        .map(|tool| tool.registry_name.clone())
+        .chain(reserved.iter().cloned())
+        .collect();
+    let mut utility_kinds: BTreeMap<String, UtilityKind> = BTreeMap::new();
+    let mut add_utility = |kind: UtilityKind| {
+        let adapted = adapt_utility_tool(name, kind);
+        if taken.insert(adapted.registry_name.clone()) {
+            utility_kinds.insert(adapted.registry_name.clone(), kind);
+            tools.push(adapted);
+        }
+    };
+    if config.resources_enabled && initialize.advertises_resources() {
+        add_utility(UtilityKind::ListResources);
+        add_utility(UtilityKind::ReadResource);
+    }
+    if config.prompts_enabled && initialize.advertises_prompts() {
+        add_utility(UtilityKind::ListPrompts);
+        add_utility(UtilityKind::GetPrompt);
+    }
+    if config.events_enabled {
+        add_utility(UtilityKind::ListEventTypes);
+        add_utility(UtilityKind::SubscribeEvent);
+        add_utility(UtilityKind::UnsubscribeEvent);
+    }
+    (tools, utility_kinds)
+}
+
+/// Best-effort schema cache write-through for one connection/refresh snapshot.
+pub fn write_connection_cache(
+    name: &str,
+    config: &ServerConfig,
+    initialize: &InitializeResult,
+    listed: &[ListedTool],
+    client: &McpClient,
+) {
+    let list_meta = client.last_tools_list_meta();
+    let utility_rows = utility_rows_for_config(name, config, initialize.capabilities.as_ref());
+    let _ = write_server_cache(
+        name,
+        config,
+        listed,
+        &utility_rows,
+        list_meta.ttl_ms,
+        list_meta.cache_scope.as_deref(),
+    );
+}
+
+/// Turn adapted tools into callable [`McpTool`] handles bound to `client`.
+pub fn mcp_tools_for(
+    client: &Arc<McpClient>,
+    config: &ServerConfig,
+    tools: Vec<AdaptedTool>,
+    utility_kinds: &BTreeMap<String, UtilityKind>,
+) -> Vec<McpTool> {
+    let trust = config.trust;
+    tools
+        .into_iter()
+        .map(|adapted| {
+            if let Some(kind) = utility_kinds.get(&adapted.registry_name).copied() {
+                McpTool::utility(adapted, kind, Arc::clone(client), trust)
+            } else {
+                McpTool::new(adapted, Arc::clone(client), trust)
+            }
+        })
+        .collect()
+}
+
 pub struct McpServerConnection {
     pub name: String,
     pub config: ServerConfig,
@@ -350,44 +430,8 @@ impl McpServerConnection {
             .initialize_result()
             .cloned()
             .ok_or_else(|| McpError::Config("MCP server did not initialize".to_owned()))?;
-        let mut tools = adapt_server_tools(name, &listed, &config.tool_filter, reserved);
-        let mut taken: BTreeSet<String> = tools
-            .iter()
-            .map(|tool| tool.registry_name.clone())
-            .chain(reserved.iter().cloned())
-            .collect();
-        let mut utility_kinds: BTreeMap<String, UtilityKind> = BTreeMap::new();
-        let mut add_utility = |kind: UtilityKind| {
-            let adapted = adapt_utility_tool(name, kind);
-            if taken.insert(adapted.registry_name.clone()) {
-                utility_kinds.insert(adapted.registry_name.clone(), kind);
-                tools.push(adapted);
-            }
-        };
-        if config.resources_enabled && initialize.advertises_resources() {
-            add_utility(UtilityKind::ListResources);
-            add_utility(UtilityKind::ReadResource);
-        }
-        if config.prompts_enabled && initialize.advertises_prompts() {
-            add_utility(UtilityKind::ListPrompts);
-            add_utility(UtilityKind::GetPrompt);
-        }
-        if config.events_enabled {
-            add_utility(UtilityKind::ListEventTypes);
-            add_utility(UtilityKind::SubscribeEvent);
-            add_utility(UtilityKind::UnsubscribeEvent);
-        }
-        // Best-effort schema cache write-through when a profile home is configured.
-        let list_meta = client.last_tools_list_meta();
-        let utility_rows = utility_rows_for_config(name, config, initialize.capabilities.as_ref());
-        let _ = write_server_cache(
-            name,
-            config,
-            &listed,
-            &utility_rows,
-            list_meta.ttl_ms,
-            list_meta.cache_scope.as_deref(),
-        );
+        let (tools, utility_kinds) = connection_tools(name, config, &initialize, &listed, reserved);
+        write_connection_cache(name, config, &initialize, &listed, &client);
         Ok(Self {
             name: name.to_owned(),
             config: config.clone(),
@@ -423,18 +467,37 @@ impl McpServerConnection {
         self.tools.iter().map(AdaptedTool::definition).collect()
     }
 
+    /// Re-fetch `tools/list` on the existing connection and swap the adapted definitions.
+    /// Existing registry names remain stable; returns the current registered names.
+    pub async fn refresh_tools(&mut self) -> Result<Vec<String>, McpError> {
+        let listed = self.client.list_tools().await?;
+        let reserved = builtin_tool_names();
+        let (tools, utility_kinds) = connection_tools(
+            &self.name,
+            &self.config,
+            &self.initialize,
+            &listed,
+            &reserved,
+        );
+        self.listed = listed;
+        self.tools = tools;
+        self.utility_kinds = utility_kinds;
+        write_connection_cache(
+            &self.name,
+            &self.config,
+            &self.initialize,
+            &self.listed,
+            &self.client,
+        );
+        Ok(self
+            .tools
+            .iter()
+            .map(|tool| tool.registry_name.clone())
+            .collect())
+    }
+
     pub fn into_tools(self) -> Vec<McpTool> {
-        let trust = self.config.trust;
-        self.tools
-            .into_iter()
-            .map(|adapted| {
-                if let Some(kind) = self.utility_kinds.get(&adapted.registry_name).copied() {
-                    McpTool::utility(adapted, kind, Arc::clone(&self.client), trust)
-                } else {
-                    McpTool::new(adapted, Arc::clone(&self.client), trust)
-                }
-            })
-            .collect()
+        mcp_tools_for(&self.client, &self.config, self.tools, &self.utility_kinds)
     }
 
     pub async fn call(&self, registry_name: &str, arguments: &Value) -> Option<String> {

@@ -29,9 +29,14 @@ use crate::platform::{
 use crate::registry::{PlatformEntry, PlatformSource};
 
 mod rate_limit;
+mod sse;
 pub use rate_limit::{
     AttachmentScheduler, BUCKET_CAPACITY, DEFAULT_RETRY_AFTER_SECONDS, MAX_ATTACHMENTS_PER_MSG,
     MAX_ATTEMPTS, PACING_NOTICE_THRESHOLD_SECONDS,
+};
+pub use sse::{
+    HEALTH_CHECK_INTERVAL_MS, HEALTH_CHECK_STALE_THRESHOLD_MS, SSE_RETRY_DELAY_INITIAL_MS,
+    SSE_RETRY_DELAY_MAX_MS, SseBuffer, SseHealth, SseLine,
 };
 
 type AuthzEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -68,6 +73,12 @@ pub struct SignalConfig {
     pub poll_interval_ms: u64,
     pub reactions: bool,
     pub max_message_length: usize,
+    /// Inbound transport: `polling` (default, JSON-RPC `receive`) or `sse` (`/api/v1/events`).
+    pub receive_mode: String,
+    pub health_check_interval_ms: u64,
+    pub health_stale_ms: u64,
+    pub sse_retry_initial_ms: u64,
+    pub sse_retry_max_ms: u64,
 }
 
 impl Default for SignalConfig {
@@ -82,6 +93,11 @@ impl Default for SignalConfig {
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
             reactions: true,
             max_message_length: MAX_MESSAGE_LENGTH,
+            receive_mode: "polling".to_owned(),
+            health_check_interval_ms: HEALTH_CHECK_INTERVAL_MS,
+            health_stale_ms: HEALTH_CHECK_STALE_THRESHOLD_MS,
+            sse_retry_initial_ms: SSE_RETRY_DELAY_INITIAL_MS,
+            sse_retry_max_ms: SSE_RETRY_DELAY_MAX_MS,
         }
     }
 }
@@ -183,6 +199,37 @@ impl SignalConfig {
         .map_or(defaults.max_message_length, |value| {
             value.clamp(500, MAX_MESSAGE_LENGTH)
         });
+        let receive_mode = extra_text(extra, "receive_mode", "SIGNAL_RECEIVE_MODE", env)
+            .map(|mode| mode.trim().to_ascii_lowercase())
+            .filter(|mode| matches!(mode.as_str(), "polling" | "sse"))
+            .unwrap_or_else(|| defaults.receive_mode.clone());
+        let numeric = |key: &str, env_name: &str, default: u64| {
+            extra_text(extra, key, env_name, env)
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(default)
+                .max(1)
+        };
+        let health_check_interval_ms = numeric(
+            "health_check_interval_ms",
+            "SIGNAL_HEALTH_CHECK_INTERVAL_MS",
+            defaults.health_check_interval_ms,
+        );
+        let health_stale_ms = numeric(
+            "health_stale_ms",
+            "SIGNAL_HEALTH_STALE_MS",
+            defaults.health_stale_ms,
+        );
+        let sse_retry_initial_ms = numeric(
+            "sse_retry_initial_ms",
+            "SIGNAL_SSE_RETRY_INITIAL_MS",
+            defaults.sse_retry_initial_ms,
+        );
+        let sse_retry_max_ms = numeric(
+            "sse_retry_max_ms",
+            "SIGNAL_SSE_RETRY_MAX_MS",
+            defaults.sse_retry_max_ms,
+        )
+        .max(sse_retry_initial_ms);
         Self {
             http_url: http_url.trim_end_matches('/').to_owned(),
             account: extra_text(extra, "account", "SIGNAL_ACCOUNT", env).unwrap_or_default(),
@@ -224,6 +271,11 @@ impl SignalConfig {
                 env,
             ),
             max_message_length,
+            receive_mode,
+            health_check_interval_ms,
+            health_stale_ms,
+            sse_retry_initial_ms,
+            sse_retry_max_ms,
         }
     }
 
@@ -1470,15 +1522,37 @@ impl SignalPlatform {
         source.is_bot = self.bot_sender(&sender);
 
         let mut media = Vec::new();
+        let mut attachment_notices = Vec::new();
         if let Some(attachments) = data_message.get("attachments").and_then(Value::as_array)
             && self.sender_authorized(&source)
             && let Some(profile) = self.profile.clone()
         {
             for attachment in attachments {
-                if let Some(cached) = self.cache_attachment(attachment, &profile).await {
-                    media.push(cached);
+                let label = attachment
+                    .get("fileName")
+                    .or_else(|| attachment.get("filename"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("attachment");
+                match self.cache_attachment(attachment, &profile).await {
+                    Some(cached) => media.push(cached),
+                    None => attachment_notices.push(format!("{label}: could not be downloaded")),
                 }
             }
+        }
+        if !attachment_notices.is_empty() {
+            let block = format!(
+                "[Signal attachment notice]\n{}",
+                attachment_notices
+                    .iter()
+                    .map(|notice| format!("- {notice}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            text = if text.trim().is_empty() {
+                block
+            } else {
+                format!("{block}\n\n{text}")
+            };
         }
         if text.trim().is_empty() && media.is_empty() {
             return None;
@@ -1543,6 +1617,160 @@ impl SignalPlatform {
         })
     }
 
+    async fn accept_envelope(&self, envelope: &Value, inbound: &InboundSender) -> bool {
+        let inner = envelope.get("envelope").unwrap_or(envelope);
+        let timestamp = inner.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+        let sender = inner
+            .get("sourceNumber")
+            .or_else(|| inner.get("sourceUuid"))
+            .or_else(|| inner.get("source"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let key = format!("{sender}:{timestamp}");
+        if timestamp != 0 {
+            let mut seen = self
+                .seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !seen.insert(&key) {
+                return true;
+            }
+        }
+        if let Some(event) = self.normalize_envelope(envelope).await
+            && inbound.send(event).await.is_err()
+        {
+            return false;
+        }
+        true
+    }
+
+    async fn wait_or_stop(
+        duration: Duration,
+        shutdown: &CancellationToken,
+        stop: &CancellationToken,
+    ) -> bool {
+        tokio::select! {
+            () = shutdown.cancelled() => false,
+            () = stop.cancelled() => false,
+            () = tokio::time::sleep(duration) => true,
+        }
+    }
+
+    async fn listen_sse(&self, inbound: InboundSender, shutdown: CancellationToken) -> Result<()> {
+        let stop = CancellationToken::new();
+        *self
+            .stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop.clone());
+        let initial = Duration::from_millis(self.config.sse_retry_initial_ms.max(1));
+        let maximum = Duration::from_millis(self.config.sse_retry_max_ms.max(1));
+        let interval = Duration::from_millis(self.config.health_check_interval_ms.max(1));
+        let mut backoff = initial;
+        let mut health = SseHealth::new(monotonic_ms(), self.config.health_stale_ms);
+        loop {
+            if shutdown.is_cancelled() || stop.is_cancelled() {
+                return Ok(());
+            }
+            let mut url = reqwest::Url::parse(&format!("{}/api/v1/events", self.api()))
+                .map_err(|error| anyhow::anyhow!("invalid Signal SSE URL: {error}"))?;
+            url.query_pairs_mut()
+                .append_pair("account", &self.config.account);
+            let response = tokio::select! {
+                () = shutdown.cancelled() => return Ok(()),
+                () = stop.cancelled() => return Ok(()),
+                result = self
+                    .client
+                    .get(url)
+                    .header("Accept", "text/event-stream")
+                    .send() => result,
+            };
+            let mut response = match response {
+                Ok(response) if response.status().is_success() => response,
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    if matches!(status, 401 | 403) {
+                        bail!("Signal SSE listener rejected by daemon (HTTP {status})");
+                    }
+                    eprintln!(
+                        "[signal] SSE connect failed (HTTP {status}); retrying in {backoff:?}"
+                    );
+                    if !Self::wait_or_stop(backoff, &shutdown, &stop).await {
+                        return Ok(());
+                    }
+                    backoff = (backoff * 2).min(maximum);
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("[signal] SSE connect failed: {error}; retrying in {backoff:?}");
+                    if !Self::wait_or_stop(backoff, &shutdown, &stop).await {
+                        return Ok(());
+                    }
+                    backoff = (backoff * 2).min(maximum);
+                    continue;
+                }
+            };
+            backoff = initial;
+            health.record_activity(monotonic_ms());
+            let mut decoder = SseBuffer::new();
+            let mut next_health = tokio::time::Instant::now() + interval;
+            let mut reconnect = false;
+            while !reconnect {
+                let chunk = tokio::select! {
+                    () = shutdown.cancelled() => return Ok(()),
+                    () = stop.cancelled() => return Ok(()),
+                    result = tokio::time::timeout_at(next_health, response.chunk()) => result,
+                };
+                let chunk = match chunk {
+                    Err(_) => {
+                        let now = monotonic_ms();
+                        if health.is_stale(now) {
+                            let probe = tokio::select! {
+                                () = shutdown.cancelled() => return Ok(()),
+                                () = stop.cancelled() => return Ok(()),
+                                result = self
+                                    .client
+                                    .get(format!("{}/api/v1/check", self.api()))
+                                    .timeout(Duration::from_secs(10))
+                                    .send() => result,
+                            };
+                            match probe {
+                                Ok(response) if response.status().is_success() => {
+                                    health.mark_daemon_healthy(now);
+                                }
+                                _ => reconnect = true,
+                            }
+                        }
+                        next_health = tokio::time::Instant::now() + interval;
+                        continue;
+                    }
+                    Ok(Ok(Some(bytes))) => bytes,
+                    Ok(Ok(None)) | Ok(Err(_)) => {
+                        break;
+                    }
+                };
+                let text = String::from_utf8_lossy(&chunk);
+                for line in decoder.push(&text) {
+                    match line {
+                        SseLine::Comment => health.record_activity(monotonic_ms()),
+                        SseLine::Data(data) => {
+                            health.record_activity(monotonic_ms());
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&data)
+                                && !self.accept_envelope(&parsed, &inbound).await
+                            {
+                                return Ok(());
+                            }
+                        }
+                        SseLine::Other => {}
+                    }
+                }
+            }
+            if !Self::wait_or_stop(backoff, &shutdown, &stop).await {
+                return Ok(());
+            }
+            backoff = (backoff * 2).min(maximum);
+        }
+    }
+
     async fn receive_once(&self, inbound: &InboundSender) -> Result<(), SignalError> {
         let result = self
             .rpc(
@@ -1569,27 +1797,7 @@ impl SignalPlatform {
             _ => Vec::new(),
         };
         for envelope in envelopes {
-            let inner = envelope.get("envelope").unwrap_or(&envelope);
-            let timestamp = inner.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
-            let sender = inner
-                .get("sourceNumber")
-                .or_else(|| inner.get("sourceUuid"))
-                .or_else(|| inner.get("source"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let key = format!("{sender}:{timestamp}");
-            if timestamp != 0 {
-                let mut seen = self
-                    .seen
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !seen.insert(&key) {
-                    continue;
-                }
-            }
-            if let Some(event) = self.normalize_envelope(&envelope).await
-                && inbound.send(event).await.is_err()
-            {
+            if !self.accept_envelope(&envelope, inbound).await {
                 break;
             }
         }
@@ -1931,6 +2139,11 @@ fn epoch_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn monotonic_ms() -> u64 {
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 #[async_trait]
 impl Platform for SignalPlatform {
     fn id(&self) -> PlatformId {
@@ -1980,6 +2193,9 @@ impl Platform for SignalPlatform {
     }
 
     async fn listen(&self, inbound: InboundSender, shutdown: CancellationToken) -> Result<()> {
+        if self.config.receive_mode == "sse" {
+            return self.listen_sse(inbound, shutdown).await;
+        }
         let stop = CancellationToken::new();
         *self
             .stop

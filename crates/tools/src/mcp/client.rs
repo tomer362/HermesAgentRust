@@ -755,6 +755,20 @@ pub(crate) async fn dispatch_server_request(
             };
             let request = ElicitationRequest::from_params(params);
             let url_mode = request.mode == "url";
+            let capability = handler.elicitation_capability();
+            let supports_url = capability.get("url").is_some_and(Value::is_object);
+            if url_mode && !supports_url {
+                return Err((
+                    -32602,
+                    "URL-mode elicitation is not supported by this client".to_owned(),
+                ));
+            }
+            if !matches!(request.mode.as_str(), "form" | "url") {
+                return Err((
+                    -32602,
+                    format!("Unsupported elicitation mode: {}", request.mode),
+                ));
+            }
             let schema = request.requested_schema.clone();
             let response = tokio::time::timeout(Duration::from_secs(300), handler.elicit(request))
                 .await
@@ -771,13 +785,20 @@ pub(crate) async fn dispatch_server_request(
                         _ => (JSONRPC_INTERNAL_ERROR, message),
                     }
                 })?;
-            if url_mode && response.action == super::interactive::ElicitationAction::Accept {
-                return Err((
-                    JSONRPC_INTERNAL_ERROR,
-                    "URL-mode elicitation cannot be accepted by this client".to_owned(),
-                ));
-            }
             if response.action == super::interactive::ElicitationAction::Accept {
+                if url_mode {
+                    if response
+                        .content
+                        .as_ref()
+                        .is_some_and(|content| !content.is_empty())
+                    {
+                        return Err((
+                            JSONRPC_INTERNAL_ERROR,
+                            "URL-mode elicitation acceptance must not include content".to_owned(),
+                        ));
+                    }
+                    return Ok(super::interactive::ElicitationResponse::accept_url().to_json());
+                }
                 let content = response.content.clone().unwrap_or_default();
                 validate_elicitation_content(&schema, &content).map_err(|error| {
                     (JSONRPC_INTERNAL_ERROR, sanitize_error(&error.to_string()))
@@ -1688,8 +1709,11 @@ impl McpClient {
         if let Some(sampling) = self.options.sampling.as_ref() {
             client_capabilities.insert("sampling".to_owned(), sampling.sampling_capability());
         }
-        if self.options.elicitation.is_some() {
-            client_capabilities.insert("elicitation".to_owned(), json!({}));
+        if let Some(elicitation) = self.options.elicitation.as_ref() {
+            client_capabilities.insert(
+                "elicitation".to_owned(),
+                elicitation.elicitation_capability(),
+            );
         }
         if self.options.roots.is_some() {
             client_capabilities.insert("roots".to_owned(), json!({"listChanged": true}));

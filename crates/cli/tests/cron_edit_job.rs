@@ -464,6 +464,23 @@ fn pin_and_unpin_edit_model_fields() {
 }
 
 #[test]
+fn pin_heals_custom_provider_display_name_to_durable_identity() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state, json!([interval_job("job-1", 30)]));
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: cool-model-1\n  provider: My Endpoint Display\nproviders:\n  my-endpoint:\n    name: My Endpoint Display\n    api: https://example.invalid/v1\n    default_model: cool-model-1\n",
+    )
+    .unwrap();
+    let pinned = cli(&state, &["cron", "edit", "job-1", "--pin"]);
+    assert!(pinned.status.success(), "{}", stderr(&pinned));
+    let job = &read_jobs(&profile)[0];
+    assert_eq!(job["model"], "cool-model-1");
+    assert_eq!(job["provider"], "custom:my-endpoint");
+}
+
+#[test]
 fn skills_can_be_replaced_added_removed_and_cleared() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
