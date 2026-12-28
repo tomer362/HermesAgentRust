@@ -473,3 +473,67 @@ async fn publish_chunks_long_messages_and_reports_continuation_ids() {
     assert!(!invalid.success);
     assert_eq!(invalid.error_kind, Some(SendErrorKind::BadFormat));
 }
+
+#[test]
+fn config_parses_dedup_backoff_and_proxy_redacts_credentials() {
+    let mut extra = BTreeMap::new();
+    extra.insert("topic".into(), json!("alerts"));
+    extra.insert("dedup_window_ms".into(), json!(1500));
+    extra.insert("reconnect_backoff_ms".into(), json!([10, 20, "thirty", 30]));
+    extra.insert(
+        "proxy_url".into(),
+        json!("http://user:secret@proxy.example:8080"),
+    );
+    let parsed = NtfyConfig::from_extra(&extra, &|_: &str| None);
+    assert_eq!(parsed.dedup_window_ms, 1500);
+    assert_eq!(parsed.reconnect_backoff_ms, vec![10, 20, 30]);
+    assert_eq!(parsed.proxy_url, "http://user:secret@proxy.example:8080");
+    let env = |name: &str| match name {
+        "NTFY_DEDUP_WINDOW_MS" => Some("250".to_owned()),
+        "NTFY_RECONNECT_BACKOFF_MS" => Some("5,15".to_owned()),
+        "NTFY_PROXY_URL" => Some("socks5://127.0.0.1:1080".to_owned()),
+        _ => None,
+    };
+    let parsed = NtfyConfig::from_extra(&BTreeMap::new(), &env);
+    assert_eq!(parsed.dedup_window_ms, 250);
+    assert_eq!(parsed.reconnect_backoff_ms, vec![5, 15]);
+    assert_eq!(parsed.proxy_url, "socks5://127.0.0.1:1080");
+    // Invalid/empty schedules fall back to the defaults.
+    let parsed = NtfyConfig::from_extra(&BTreeMap::new(), &|_: &str| None);
+    assert_eq!(parsed.reconnect_backoff_ms, RECONNECT_BACKOFF_MS.to_vec());
+
+    let platform = NtfyPlatform::new(parsed).unwrap();
+    let mut extra = BTreeMap::new();
+    extra.insert("topic".into(), json!("alerts"));
+    extra.insert(
+        "proxy_url".into(),
+        json!("http://user:secret@proxy.example:8080"),
+    );
+    let platform_with_proxy =
+        NtfyPlatform::new(NtfyConfig::from_extra(&extra, &|_: &str| None)).unwrap();
+    let redacted = platform_with_proxy
+        .redact("request via http://user:secret@proxy.example:8080 failed (secret token)");
+    assert!(!redacted.contains("secret"), "{redacted}");
+    assert!(redacted.contains("redacted"));
+    let _ = platform;
+}
+
+#[test]
+fn message_dedup_expires_after_the_configured_window() {
+    let mut settings = config("https://ntfy.example", "alerts");
+    settings.dedup_window_ms = 1_000;
+    let platform = NtfyPlatform::new(settings).unwrap();
+    let event = json!({
+        "id": "evt-ttl",
+        "event": "message",
+        "topic": "alerts",
+        "message": "hello",
+        "time": 1_700_000_000,
+    });
+    assert!(platform.normalize_event_at(&event, 10_000).is_some());
+    assert!(platform.normalize_event_at(&event, 10_500).is_none());
+    // Still inside the window just before expiry.
+    assert!(platform.normalize_event_at(&event, 10_999).is_none());
+    // Expired after the window: the same id is accepted again.
+    assert!(platform.normalize_event_at(&event, 11_001).is_some());
+}

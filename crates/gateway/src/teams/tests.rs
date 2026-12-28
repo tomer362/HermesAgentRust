@@ -960,3 +960,40 @@ async fn adaptive_card_actions_default_deny_without_allowlist() {
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
 }
+
+#[tokio::test]
+async fn streaming_drafts_create_then_edit_the_same_activity() {
+    let (fake, base) = teams_server().await;
+    let platform = TeamsPlatform::new(config(&base)).unwrap();
+    assert!(platform.capabilities().supports_draft_streaming);
+    let first = platform.send_draft("conv1", 7, "partial", None).await;
+    assert!(first.success, "{:?}", first.error);
+    let created_id = first.message_id.clone().unwrap();
+    assert!(created_id.starts_with("act"), "{created_id}");
+    let posts = fake.calls_matching("POST", "/conv1/activities");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].body["text"], json!("partial"));
+
+    let second = platform.send_draft("conv1", 7, "partial plus", None).await;
+    assert!(second.success, "{:?}", second.error);
+    assert_eq!(second.message_id.as_deref(), Some(created_id.as_str()));
+    let put = fake.calls_matching("PUT", "/activities/").pop().unwrap();
+    assert!(put.path.ends_with(&created_id));
+    assert_eq!(put.body["text"], json!("partial plus"));
+    // Same draft id edits in place; a new draft id creates a new activity.
+    let third = platform.send_draft("conv1", 8, "fresh", None).await;
+    assert!(third.success);
+    assert_ne!(third.message_id.as_deref(), Some(created_id.as_str()));
+    assert_eq!(fake.calls_matching("POST", "/conv1/activities").len(), 2);
+
+    // A 404 on draft edit drops the stale mapping and posts a fresh activity.
+    fake.fail(
+        "PUT /teams/v3/conversations/conv1/activities/",
+        404,
+        json!({"error": {"message": "gone"}}),
+        None,
+    );
+    let recreated = platform.send_draft("conv1", 8, "recreated", None).await;
+    assert!(recreated.success, "{:?}", recreated.error);
+    assert_eq!(fake.calls_matching("POST", "/conv1/activities").len(), 3);
+}

@@ -56,7 +56,13 @@ pub struct CatalogEntry {
     pub subdir: String,
     pub docs_url: String,
     pub version: String,
+    pub image: String,
+    pub screenshots: Vec<String>,
+    pub readme: bool,
     pub title: String,
+    pub onboarding: bool,
+    pub default: bool,
+    pub known_issues: Vec<String>,
     pub platforms: Vec<String>,
     pub capabilities: CatalogCapabilities,
 }
@@ -103,8 +109,14 @@ impl CatalogEntry {
             "subdir": self.subdir,
             "docs_url": self.docs_url,
             "version": self.version,
+            "image": self.image,
+            "screenshots": self.screenshots,
+            "readme": self.readme,
             "title": self.title,
+            "onboarding": self.onboarding,
+            "default": self.default,
             "platforms": self.platforms,
+            "known_issues": self.known_issues,
             "capabilities": {
                 "provides_tools": self.capabilities.provides_tools,
                 "provides_hooks": self.capabilities.provides_hooks,
@@ -179,6 +191,53 @@ fn https_url(value: &str) -> bool {
     value.starts_with("https://")
         && value.len() > "https://".len()
         && !value.chars().any(char::is_whitespace)
+}
+
+/// Catalog images may only come from GitHub: the Desktop catalog browser never fans out to
+/// third-party hosts (mirrors upstream `is_allowed_image_url`).
+fn allowed_image_url(value: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(value.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "raw.githubusercontent.com"
+        || host == "github.com"
+        || host.ends_with(".githubusercontent.com")
+}
+
+fn valid_default_spec(spec: &str) -> bool {
+    let spec = spec.trim();
+    !spec.is_empty()
+        && spec.split(',').all(|clause| {
+            let clause = clause.trim();
+            let rest = [">=", "<=", "==", "!=", ">", "<"]
+                .iter()
+                .find_map(|operator| clause.strip_prefix(operator).map(|rest| rest.trim()));
+            let Some(rest) = rest else {
+                return false;
+            };
+            !rest.is_empty()
+                && rest
+                    .trim_start_matches(['v', 'V'])
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+        })
+}
+
+fn default_here(raw: Option<&Value>) -> bool {
+    match raw {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(spec)) if valid_default_spec(spec) => {
+            version_satisfies(spec, &running_hermes_version())
+        }
+        _ => false,
+    }
 }
 
 pub fn entry_from_mapping(
@@ -278,6 +337,36 @@ pub fn entry_from_mapping(
         ));
         docs_url.clear();
     }
+    let mut image = map
+        .get("image")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if !image.is_empty() && !allowed_image_url(&image) {
+        warnings.push(format!(
+            "Plugin catalog: {label}: ignoring image {image:?} (must be https on a GitHub host)"
+        ));
+        image.clear();
+    }
+    let raw_screenshots = string_list(map.get("screenshots"));
+    let screenshots = raw_screenshots
+        .iter()
+        .filter(|url| allowed_image_url(url))
+        .cloned()
+        .collect::<Vec<_>>();
+    if screenshots.len() != raw_screenshots.len() {
+        warnings.push(format!(
+            "Plugin catalog: {label}: ignoring screenshots off GitHub hosts"
+        ));
+    }
+    let mut default = default_here(map.get("default"));
+    if default && !matches!(tier.as_str(), "official" | "verified") {
+        warnings.push(format!(
+            "Plugin catalog: {label}: ignoring default: true (tier {tier}; only official/verified entries ship by default)"
+        ));
+        default = false;
+    }
     let capabilities = map
         .get("capabilities")
         .and_then(Value::as_object)
@@ -321,12 +410,20 @@ pub fn entry_from_mapping(
             .to_owned(),
         docs_url,
         version,
+        image,
+        screenshots,
+        readme: map
+            .get("readme")
+            .is_none_or(|value| value != &Value::Bool(false)),
         title: map
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim()
             .to_owned(),
+        onboarding: map.get("onboarding").and_then(Value::as_bool) == Some(true),
+        default,
+        known_issues: string_list(map.get("known_issues")),
         platforms: string_list(map.get("platforms")),
         capabilities,
     })
@@ -705,9 +802,16 @@ fn merge_curated_fields(live: &CatalogEntry, tree: &CatalogEntry, raw: &Value) -
         return live.clone();
     }
     let mut merged = live.clone();
-    let carries_title = raw.as_object().is_some_and(|map| map.contains_key("title"));
-    if !carries_title && merged.title.is_empty() && !tree.title.is_empty() {
+    let raw_map = raw.as_object();
+    let carries = |key: &str| raw_map.is_some_and(|map| map.contains_key(key));
+    if !carries("title") && merged.title.is_empty() && !tree.title.is_empty() {
         merged.title = tree.title.clone();
+    }
+    if !carries("onboarding") {
+        merged.onboarding = tree.onboarding;
+    }
+    if !carries("default") {
+        merged.default = tree.default;
     }
     merged
 }
@@ -1216,6 +1320,7 @@ pub(crate) fn info(profile: &Path, name: &str) -> Result<()> {
         ("Subdir", entry.subdir.clone()),
         ("Version", entry.version.clone()),
         ("Pinned SHA", entry.sha.clone()),
+        ("Image", entry.image.clone()),
         ("Maintainer", entry.maintainer.clone()),
         ("Requires", entry.requires_hermes.clone()),
         ("Platforms", entry.platforms.join(", ")),
@@ -1224,6 +1329,12 @@ pub(crate) fn info(profile: &Path, name: &str) -> Result<()> {
         if !value.is_empty() {
             println!("{label:<12} {value}");
         }
+    }
+    if !entry.title.is_empty() {
+        println!("{:<12} {}", "Title", entry.title);
+    }
+    if !entry.known_issues.is_empty() {
+        println!("{:<12} {}", "Known issues", entry.known_issues.join("; "));
     }
     println!();
     println!(

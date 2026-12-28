@@ -600,27 +600,31 @@ pub(crate) fn pack_install(
     Ok(failed.is_empty())
 }
 
-fn repo_from_url(url: &str) -> Option<String> {
-    let cleaned = url.trim().trim_end_matches(".git");
-    let path = if let Some((_, rest)) = cleaned.split_once("://") {
-        rest.split_once('/').map(|(_, path)| path).unwrap_or("")
-    } else if let Some((_, path)) = cleaned.split_once(':') {
-        path
-    } else {
-        cleaned
+fn source_to_repo_subdir(source: &str) -> (Option<String>, Option<String>) {
+    let source = source.trim();
+    if source.is_empty() {
+        return (None, None);
+    }
+    let mut parts = source.splitn(2, '#');
+    let base = parts.next().unwrap_or_default().trim();
+    let subdir = parts
+        .next()
+        .map(|subdir| subdir.trim_matches('/').to_owned())
+        .filter(|subdir| !subdir.is_empty());
+    let cleaned = base.trim_end_matches('/');
+    let cleaned = cleaned
+        .strip_prefix("https://github.com/")
+        .or_else(|| cleaned.strip_prefix("git@github.com:"))
+        .map(|rest| rest.strip_suffix(".git").unwrap_or(rest).to_owned());
+    let repo = match cleaned {
+        Some(rest) if rest.matches('/').count() == 1 => rest,
+        _ => base.to_owned(),
     };
-    let segments = path
-        .split('/')
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    (segments.len() >= 2).then(|| {
-        format!(
-            "{}/{}",
-            segments[segments.len() - 2],
-            segments[segments.len() - 1]
-        )
-    })
+    (if repo.is_empty() { None } else { Some(repo) }, subdir)
+}
+
+fn is_full_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
 fn git_remote_head(dir: &Path) -> Option<(String, String)> {
@@ -680,37 +684,65 @@ pub(crate) fn pack_export(root: &Path, enabled_only: bool, name: &str) -> Result
         if enabled_only && !enabled.contains(&dir_name) && !enabled.contains(&manifest_name) {
             continue;
         }
-        if !dir.join(".git").is_dir() {
+        // Upstream exports from the installer-owned metadata record (authoritative, works for
+        // catalog/subdir installs with no in-tree .git); fall back to the git checkout for
+        // pre-metadata/self-cloned plugins so legacy checkouts still export.
+        let record = crate::plugin_store::read_record(root, &dir_name);
+        let recorded_source = record
+            .as_ref()
+            .and_then(|record| record.get("source").and_then(Value::as_str));
+        let recorded_revision = record
+            .as_ref()
+            .and_then(|record| record.get("revision").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|revision| is_full_sha(revision))
+            .map(str::to_ascii_lowercase);
+        let (repo, subdir, revision) = match (recorded_source, recorded_revision) {
+            (Some(source), Some(revision)) => {
+                let (repo, subdir) = source_to_repo_subdir(source);
+                (repo, subdir, Some(revision))
+            }
+            _ => {
+                if !dir.join(".git").is_dir() {
+                    warnings.push(format!(
+                        "{dir_name}: no Git provenance (local-only or pre-metadata install) — listed as a comment, not installable from this pack."
+                    ));
+                    continue;
+                }
+                let Some((remote, head)) = git_remote_head(&dir) else {
+                    warnings.push(format!(
+                        "{dir_name}: no Git origin remote — listed as a comment, not installable from this pack."
+                    ));
+                    continue;
+                };
+                let source_subdir = recorded_source.and_then(|source| {
+                    source
+                        .split_once('#')
+                        .map(|(_, subdir)| subdir.trim_matches('/').to_owned())
+                        .filter(|subdir| !subdir.is_empty())
+                });
+                let (repo, _) = source_to_repo_subdir(&remote);
+                (repo, source_subdir, Some(head.to_ascii_lowercase()))
+            }
+        };
+        let Some(repo) = repo else {
             warnings.push(format!(
-                "{dir_name}: no Git provenance (local-only or pre-metadata install) — listed as a comment, not installable from this pack."
-            ));
-            continue;
-        }
-        let Some((remote, revision)) = git_remote_head(&dir) else {
-            warnings.push(format!(
-                "{dir_name}: no Git origin remote — listed as a comment, not installable from this pack."
+                "{dir_name}: no recorded source — listed as a comment, not installable from this pack."
             ));
             continue;
         };
-        let Some(repo) = repo_from_url(&remote) else {
+        let Some(revision) = revision else {
             warnings.push(format!(
-                "{dir_name}: origin remote '{remote}' is not a repo URL."
+                "{dir_name}: no full Git revision recorded — listed as a comment, not installable from this pack."
             ));
             continue;
         };
         let mut entry = serde_json::json!({
             "repo": repo,
-            "ref": revision.to_lowercase(),
+            "ref": revision,
         });
-        if let Some(source) = crate::plugin_store::read_record(root, &dir_name).and_then(|record| {
-            record
-                .get("source")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        }) && let Some((_, subdir)) = source.split_once('#')
-            && !subdir.trim_matches('/').is_empty()
-        {
-            entry["subdir"] = Value::String(subdir.trim_matches('/').to_owned());
+        if let Some(subdir) = subdir {
+            entry["subdir"] = Value::String(subdir);
         }
         entries.push(entry);
         if let Some(raw_entry) = doc::get_path(&config, &format!("plugins.entries.{dir_name}"))

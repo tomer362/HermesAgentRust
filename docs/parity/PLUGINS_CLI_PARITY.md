@@ -40,8 +40,12 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   installed plugin ids, copies the plugin into a throwaway `HERMES_HOME` staging tree, runs the
   subprocess capability probe (sockets blocked, `register(ctx)` or model-provider import-time
   registration), reports manifest/v2/hook/builtin-tool/dependency/update_url/permission/scan
-  checks, actual registration diffs and hook callback signature errors, prints `Plugin Doctor:`
-  findings plus registered tool/hook/provider counts and exits non-zero under `--ci` on errors.
+  checks, checks effective Python requirements (`python_dependencies` / `pip_dependencies`, or an
+  authored `pyproject.toml` `[project].dependencies`) against the probe interpreter's
+  distribution metadata without importing plugin code, reports actual registration diffs and hook
+  callback signature errors, `requires_plugins` missing-id/advisory-range warnings and unknown
+  `config_schema` type warnings, prints `Plugin Doctor:` findings plus registered tool/hook/provider
+  counts and exits non-zero under `--ci` on errors.
 - `hermes plugins validate` — admission checks (manifest_version, python_runtime, python
   dependency declarations, update_url, platforms, requires_plugins, provides_tools built-in
   collisions with bundled-platform handover, provides_hooks validity, bounded static security
@@ -54,11 +58,19 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   (`<profile>/cache/plugin-catalog.json`), 6h success TTL, 24h stale window, 60s failed-fetch
   backoff and newer-pin merge against the in-tree catalog (checkout commit time vs `generated_at`,
   version fallback), catalog validation, `removed.yaml` union, platform and `requires_hermes`
-  gates.
+  gates. Catalog entries parse the full upstream display/metadata shape (`image`, `screenshots`,
+  `readme`, `title`, `onboarding`, `default`, `known_issues`), validate images/screenshots to
+  GitHub hosts, validate `docs_url`, gate `default` to official/verified tiers and `default: ">=X"`
+  specs against the running version, and merge curated `onboarding`/`title`/`default` fields from
+  the in-tree catalog. HTTP downloads (catalog, feeds, packs, archives) accept gzip responses and
+  inflate with a bounded size cap; plaintext redirects still fail closed.
 - `hermes plugins pack show|install|export` — pack parsing/validation (exact 40-hex refs,
   recursive secret/reserved-key rejection, skills, config seeds), catalog resolution for bare
   names, review screen, interactive confirmation or explicit `--yes`, pinned fan-out installs,
-  per-plugin enabling/config seeding, partial-failure exit code, and export.
+  per-plugin enabling/config seeding, partial-failure exit code, and export. Export reads the
+  authoritative install-metadata `source`/`revision` first (so catalog and monorepo-subdir installs
+  with no in-tree `.git` export with their `subdir`), falling back to the checkout's origin/HEAD
+  for pre-metadata/self-cloned plugins.
 
 ## Deterministic seams (no real network in tests)
 
@@ -82,7 +94,15 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
 - **Git process**: `HERMES_PLUGIN_GIT` overrides the git executable (tests use a wrapper script
   or failing script). Local `file://` git repositories exercise the real clone/checkout/pull/
   ls-remote command shapes without network access. Remote `owner/repo` resolves to
-  `https://github.com/<owner>/<repo>.git`.
+  `https://github.com/<owner>/<repo>.git`. Clones are depth-1 shallow; a subdirectory install uses
+  a blobless (`--filter=blob:none`) sparse checkout and exact `--ref` pins fetch only the pinned
+  commit. `plugins.clone_timeout_seconds` (default 300, clamped to 3600, invalid values warn and
+  fall back) bounds clone/fetch/checkout with the upstream slow-connection hint.
+- **Metadata lock**: read-modify-write of `<profile>/plugins/.install-metadata.json` is serialized
+  across threads/processes by `<profile>/plugins/.install-metadata.json.lock`;
+  `HERMES_PLUGIN_METADATA_LOCK_TIMEOUT_SECONDS` (default 10) and
+  `HERMES_PLUGIN_METADATA_LOCK_STALE_SECONDS` (default 60, 0 disables takeover) bound waiting and
+  stale-lock reclamation. Each record update re-reads the current sidecar under the lock.
 - **Archives**: local `.zip` install/update; feed bundle archives are decoded with bounded
   member count/size, traversal and `.git` metadata rejection; `HERMES_PLUGIN_ARCHIVE_DIR` maps an
   archive URL's basename to a local file.
@@ -107,13 +127,16 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
 
 - `crates/cli/tests/plugins_cli.rs`: existing list/show/config/capabilities/auto-update/remove/
   idle-tasks/validate/pack tests plus local install/update/catalog search and updated
-  update-all/catalog-missing expectations.
+  update-all/catalog-missing expectations; pack export from install metadata (catalog/subdir
+  without `.git`) and skipping foreign-harness/staging discovery dirs.
 - `crates/cli/tests/plugins_cli_depth.rs`: loopback live catalog + kill list + validate/doctor,
   local real-git install/pin/pull/update, local ZIP install/update/corrupt rollback, fake git
   process credential scrubbing, catalog re-pin + widening consent refusal + injected publish
   rollback + requires_hermes/platform gates, feed git/semantic/bundle updates + digest mismatch
   rollback + trust-update-url + loopback mutable feed + adopt + update-all plan/--yes, pack
-  show/install/config seeding/partial failure.
+  show/install/config seeding/partial failure; gzip live catalog + metadata field/tier
+  validation, shallow/sparse fake-git clone args + clone timeout warning, doctor Python
+  requirement probe + `pyproject.toml` parsing + manifest-v2 warnings.
 - `crates/cli/tests/plugins_runtime_depth.rs`: capability probe (declared/undeclared/crashing
   register, socket block, staged doctor home, hook `**kwargs`, model-provider registration),
   fake interpreter process seam and bounded timeout, scanner depth/comment/test/main-guard
@@ -133,6 +156,7 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   `crates/rpc/tests/plugin_lifecycle.rs`: gateway pre-dispatch rewrite/skip, post-admission
   handled reply, `pre_command`/session reset/finalize payloads, plugin+shell hook ordering and
   RPC session/command lifecycle hooks plus `accept_hooks`.
+- `crates/tools/tests/plugins_host.rs` additionally covers skipped foreign-harness/staging/dunder dirs and project-over-user discovery precedence.
 
 ## Known gaps / parity notes
 
@@ -143,18 +167,17 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   refuses dangerous verdicts (non-interactive caution verdicts unless `--force`/reviewed catalog
   pin). The scanner does not reproduce every context heuristic in
   `plugins_install_scan_context.py`.
-- `plugins doctor` runs the staged subprocess probe, but Python dependency satisfaction
-  (`unsatisfied_python_requirements`) and full upstream desktop/locale/OAuth admission checks
-  remain gaps. `plugins validate` runs core-override and private-import static audits as a
-  bounded line/scope analyzer (not a full Python AST); it does not run OAuth admission, desktop
-  surface/locale pack checks or the isolation audit.
-- Catalog live fetch has a disk cache/TTL/stale window/failure backoff and newer-pin merge, but
-  still has no default remote URL (configured by `HERMES_PLUGIN_CATALOG_URL`) and no HTTP gzip
-  cap path beyond the download seam's bounded body.
-- Git clones are full clones (no shallow/sparse/partial blobless clone), no credential helper
-  fallback (embedded URL credentials are scrubbed from recorded source and error text); timeouts
-  use a bounded command wait but `plugins.clone_timeout_seconds` is not yet wired into the clone
-  runner.
+- `plugins doctor` runs the staged subprocess probe and checks Python dependency satisfaction
+  against the runtime interpreter's metadata; full upstream desktop/locale/OAuth admission checks
+  and actual dependency installation/admission remain gaps. `plugins validate` runs core-override
+  and private-import static audits as a bounded line/scope analyzer (not a full Python AST); it
+  does not run OAuth admission, desktop surface/locale pack checks or the isolation audit.
+- Catalog live fetch has a disk cache/TTL/stale window/failure backoff, newer-pin merge and bounded
+  gzip support, but still has no default remote URL (configured by `HERMES_PLUGIN_CATALOG_URL`).
+- Git clones are shallow depth-1 (blobless + sparse checkout for subdirs), no credential helper
+  fallback (embedded URL credentials are scrubbed from recorded source and error text);
+  `plugins.clone_timeout_seconds` bounds clone/fetch/checkout with clamping and invalid-value
+  warnings.
 - Feed `artifacts.bundle` is a native extension of the upstream feed shape; upstream applies git
   feeds only. `min_hermes` checks are enforced on updates, while feed `notes_url` is parsed but
   not displayed.

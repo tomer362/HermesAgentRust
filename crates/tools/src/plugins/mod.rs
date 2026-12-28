@@ -53,8 +53,9 @@ pub use isolation::{IsolationReport, IsolationVerdict, audit_plugin_dir};
 pub use manifest::{
     PluginDependency, PluginDiscoveryOptions, PluginManifest, ValidationCheck, ValidationReport,
     current_platform, dedupe_manifests, discover_entrypoint_manifests, discover_plugins,
-    discover_plugins_with_options, enabled_selection, is_enabled, load_order, manifest_file,
-    normalize_platform, parse_manifest, platform_matches, validate_plugin_dir,
+    discover_plugins_with_options, enabled_selection, is_enabled, is_skipped_plugin_dir,
+    load_order, manifest_file, normalize_platform, parse_manifest, platform_matches,
+    validate_plugin_dir,
 };
 pub use runtime::ProfileHookRuntime;
 pub use shell_hooks::{
