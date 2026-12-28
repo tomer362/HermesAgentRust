@@ -8,14 +8,17 @@
 //! cache only and never perform network I/O; an explicit refresh or a configured `models_dev.url`
 //! source is the only fetch path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use hermes_runtime::clock::Clock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::background::{BackgroundWorker, ThreadWorker};
 use crate::capabilities::{
     BUILTIN_MODEL_METADATA, PROVIDER_TO_MODELS_DEV, models_dev_id_for,
     relay_vision_marker_has_vision,
@@ -125,11 +128,33 @@ pub struct ModelCapabilitiesInfo {
     pub model_family: String,
 }
 
+/// Conditional-fetch result for one models.dev registry request (`_fetch_models_dev_from_network`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelsDevFetch {
+    /// Server returned a full registry body (with optional `ETag` response header).
+    Modified {
+        registry: Value,
+        etag: Option<String>,
+    },
+    /// Server answered `304 Not Modified`; the held registry remains valid.
+    NotModified,
+}
+
 /// Injected models.dev source. Tests use [`FixtureModelsDevSource`] or
 /// [`LocalFileModelsDevSource`]; production refresh can use [`HttpModelsDevSource`].
 pub trait ModelsDevSource: Send + Sync {
     fn fetch(&self) -> Result<Value, String>;
     fn identity(&self) -> String;
+
+    /// Conditional GET seam: sources that support `ETag`/`304` override this; simple fixture and
+    /// file sources keep the default unconditional behavior with no ETag.
+    fn fetch_conditional(&self, etag: Option<&str>) -> Result<ModelsDevFetch, String> {
+        let _ = etag;
+        Ok(ModelsDevFetch::Modified {
+            registry: self.fetch()?,
+            etag: None,
+        })
+    }
 }
 
 /// Deterministic in-memory fixture source.
@@ -241,27 +266,50 @@ fn validate_source_url(url: &str) -> Result<(), String> {
 
 impl ModelsDevSource for HttpModelsDevSource {
     fn fetch(&self) -> Result<Value, String> {
+        match self.fetch_conditional(None)? {
+            ModelsDevFetch::Modified { registry, .. } => Ok(registry),
+            ModelsDevFetch::NotModified => {
+                Err("models.dev returned 304 Not Modified for an unconditional fetch".to_owned())
+            }
+        }
+    }
+
+    fn fetch_conditional(&self, etag: Option<&str>) -> Result<ModelsDevFetch, String> {
         validate_source_url(&self.url)?;
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs_f64(self.timeout_seconds))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("models.dev client error: {error}"))?;
-        let response = client
+        let mut request = client
             .get(&self.url)
             .header("Accept", "application/json")
             .header(
                 "User-Agent",
                 format!("hermes-cli/{}", env!("CARGO_PKG_VERSION")),
-            )
+            );
+        if let Some(etag) = etag.map(str::trim).filter(|etag| !etag.is_empty()) {
+            request = request.header("If-None-Match", etag);
+        }
+        let response = request
             .send()
             .map_err(|error| format!("models.dev fetch failed: {error}"))?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(ModelsDevFetch::NotModified);
+        }
         if !response.status().is_success() {
             return Err(format!(
                 "models.dev fetch returned HTTP {}",
                 response.status().as_u16()
             ));
         }
+        let response_etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         if response
             .content_length()
             .is_some_and(|length| length > MAX_REGISTRY_DOWNLOAD_BYTES)
@@ -274,8 +322,12 @@ impl ModelsDevSource for HttpModelsDevSource {
         if bytes.len() as u64 > MAX_REGISTRY_DOWNLOAD_BYTES {
             return Err("models.dev registry is too large".to_owned());
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|error| format!("models.dev registry was not JSON: {error}"))
+        let registry: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("models.dev registry was not JSON: {error}"))?;
+        Ok(ModelsDevFetch::Modified {
+            registry,
+            etag: response_etag,
+        })
     }
 
     fn identity(&self) -> String {
@@ -298,9 +350,24 @@ pub fn source_for_url(url: &str) -> Result<Box<dyn ModelsDevSource>, String> {
     }
 }
 
+/// Shared-ownership variant of [`source_for_url`] used by background SWR refreshes.
+pub fn source_for_url_shared(url: &str) -> Result<Arc<dyn ModelsDevSource>, String> {
+    source_for_url(url).map(Arc::from)
+}
+
 /// `<profile>/models_dev_cache.json` (`_get_cache_path`).
 pub fn models_dev_cache_path(profile_root: &Path) -> PathBuf {
     profile_root.join("models_dev_cache.json")
+}
+
+/// `<profile>/models_dev_cache.etag` (`_get_etag_path`): last-known ETag sidecar.
+pub fn models_dev_etag_path(profile_root: &Path) -> PathBuf {
+    profile_root.join("models_dev_cache.etag")
+}
+
+/// Quarantine destination for a rejected/empty disk cache (`_quarantine_corrupt_cache`).
+pub fn models_dev_corrupt_cache_path(profile_root: &Path) -> PathBuf {
+    profile_root.join("models_dev_cache.json.corrupt")
 }
 
 fn empty_registry() -> Value {
@@ -314,6 +381,20 @@ pub fn validate_registry(value: &Value) -> bool {
         .is_some_and(|object| !object.is_empty() && object.values().all(Value::is_object))
 }
 
+fn clear_etag_quietly(profile_root: &Path) {
+    let _ = std::fs::remove_file(models_dev_etag_path(profile_root));
+}
+
+fn quarantine_corrupt_cache(profile_root: &Path) {
+    let path = models_dev_cache_path(profile_root);
+    let corrupt = models_dev_corrupt_cache_path(profile_root);
+    let _ = std::fs::remove_file(&corrupt);
+    if std::fs::rename(&path, &corrupt).is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    clear_etag_quietly(profile_root);
+}
+
 fn read_disk_cache(profile_root: &Path) -> Option<(Value, f64)> {
     let path = models_dev_cache_path(profile_root);
     let metadata = std::fs::metadata(&path).ok()?;
@@ -322,12 +403,32 @@ fn read_disk_cache(profile_root: &Path) -> Option<(Value, f64)> {
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_secs_f64())?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    validate_registry(&value).then_some((value, modified))
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        quarantine_corrupt_cache(profile_root);
+        return None;
+    };
+    let parsed = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok();
+    match parsed.filter(validate_registry) {
+        Some(value) => Some((value, modified)),
+        None => {
+            quarantine_corrupt_cache(profile_root);
+            None
+        }
+    }
 }
 
-fn write_json_atomic(path: &Path, value: &Value) -> bool {
+fn set_file_modified(path: &Path, modified_at: Option<f64>) {
+    let Some(modified_at) = modified_at.filter(|value| value.is_finite() && *value >= 0.0) else {
+        return;
+    };
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    let system = std::time::UNIX_EPOCH + Duration::from_secs_f64(modified_at);
+    let _ = file.set_modified(system);
+}
+
+fn write_json_atomic_at(path: &Path, value: &Value, modified_at: Option<f64>) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
@@ -347,12 +448,86 @@ fn write_json_atomic(path: &Path, value: &Value) -> bool {
     }
     #[cfg(not(unix))]
     let _ = &mut file;
+    if file.persist(path).is_err() {
+        return false;
+    }
+    set_file_modified(path, modified_at);
+    true
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> bool {
+    write_json_atomic_at(path, value, None)
+}
+
+fn write_text_atomic(path: &Path, text: &str) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(parent) else {
+        return false;
+    };
+    if file.write_all(text.as_bytes()).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = &mut file;
     file.persist(path).is_ok()
 }
 
 /// Persist a validated registry to the profile disk cache.
 pub fn write_models_dev_cache(profile_root: &Path, registry: &Value) -> bool {
     validate_registry(registry) && write_json_atomic(&models_dev_cache_path(profile_root), registry)
+}
+
+/// Last-known models.dev ETag from the disk sidecar, or `None` if missing/empty.
+pub fn read_models_dev_etag(profile_root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(models_dev_etag_path(profile_root)).ok()?;
+    let etag = text.trim_start_matches('\u{feff}').trim();
+    (!etag.is_empty()).then(|| etag.to_owned())
+}
+
+/// Persist the ETag sidecar atomically (owner-only on Unix).
+pub fn write_models_dev_etag(profile_root: &Path, etag: &str) -> bool {
+    let etag = etag.trim();
+    if etag.is_empty() {
+        clear_etag_quietly(profile_root);
+        return true;
+    }
+    write_text_atomic(&models_dev_etag_path(profile_root), etag)
+}
+
+/// Remove the ETag sidecar (next fetch is unconditional).
+pub fn clear_models_dev_etag(profile_root: &Path) {
+    clear_etag_quietly(profile_root);
+}
+
+fn write_models_dev_cache_with_etag(
+    profile_root: &Path,
+    registry: &Value,
+    etag: Option<&str>,
+    modified_at: Option<f64>,
+) -> bool {
+    if !validate_registry(registry) {
+        return false;
+    }
+    if !write_json_atomic_at(&models_dev_cache_path(profile_root), registry, modified_at) {
+        return false;
+    }
+    match etag.map(str::trim).filter(|etag| !etag.is_empty()) {
+        Some(etag) => write_models_dev_etag(profile_root, etag),
+        None => {
+            clear_etag_quietly(profile_root);
+            true
+        }
+    }
 }
 
 /// Read the validated disk cache, if present (no TTL applied).
@@ -365,8 +540,29 @@ fn backoff_map() -> &'static Mutex<BTreeMap<String, f64>> {
     BACKOFF.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn backoff_key(profile_root: &Path, _source: &dyn ModelsDevSource) -> String {
+fn backoff_key(profile_root: &Path) -> String {
     models_dev_cache_path(profile_root).display().to_string()
+}
+
+fn fetch_lock() -> &'static Mutex<()> {
+    static FETCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    FETCH_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn refresh_in_flight() -> &'static Mutex<BTreeSet<String>> {
+    static IN_FLIGHT: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+struct InFlightGuard(String);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        refresh_in_flight()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
 }
 
 /// Forget in-memory fetch backoff for one profile (all sources) or every profile when `None`.
@@ -376,16 +572,19 @@ pub fn clear_models_dev_backoff(profile_root: Option<&Path>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match profile_root {
         Some(root) => {
-            let prefix = format!("{}|", models_dev_cache_path(root).display());
-            map.retain(|key, _| !key.starts_with(&prefix));
+            let key = backoff_key(root);
+            map.remove(&key);
+            let prefix = format!("{key}|");
+            map.retain(|entry, _| !entry.starts_with(&prefix));
         }
         None => map.clear(),
     }
 }
 
-/// Remove the profile's models.dev disk cache and reset fetch backoff.
+/// Remove the profile's models.dev disk cache, ETag sidecar and reset fetch backoff.
 pub fn clear_models_dev_cache(profile_root: &Path) {
     let _ = std::fs::remove_file(models_dev_cache_path(profile_root));
+    clear_etag_quietly(profile_root);
     clear_models_dev_backoff(Some(profile_root));
 }
 
@@ -393,9 +592,10 @@ pub fn clear_models_dev_cache(profile_root: &Path) {
 ///
 /// * fresh valid disk cache and `force_refresh == false` → cached registry, no fetch;
 /// * no source (cache-only hot path) → stale cache when present (even past TTL), else `{}`;
-/// * source present and cache missing/stale/forced → fetch, validate and persist; on failure
-///   serve any stale cache, else `{}`. Failed fetches back off for
-///   [`MODELS_DEV_RETRY_DELAY_SECONDS`] unless forced.
+/// * source present and cache missing/stale/forced → fetch (conditional GET with the ETag
+///   sidecar whenever a servable cache is held), validate and persist; `304 Not Modified`
+///   re-confirms the held cache freshness; on failure serve any stale cache, else `{}`. Failed
+///   fetches back off for [`MODELS_DEV_RETRY_DELAY_SECONDS`] unless forced.
 pub fn load_models_dev(
     profile_root: &Path,
     source: Option<&dyn ModelsDevSource>,
@@ -416,33 +616,149 @@ pub fn load_models_dev(
         let retry_after = backoff_map()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&backoff_key(profile_root, source))
+            .get(&backoff_key(profile_root))
             .copied()
             .unwrap_or(f64::NEG_INFINITY);
         if now < retry_after {
             return disk.map(|(value, _)| value).unwrap_or_else(empty_registry);
         }
     }
-    match source.fetch() {
-        Ok(registry) if validate_registry(&registry) => {
-            write_models_dev_cache(profile_root, &registry);
+    let _guard = fetch_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Re-read after taking the fetch lock: a concurrent refresh may have committed.
+    let disk = read_disk_cache(profile_root);
+    if !force_refresh {
+        let fresh = disk.as_ref().is_some_and(|(_, modified)| {
+            now >= *modified && (now - *modified) < MODELS_DEV_CACHE_TTL_SECONDS
+        });
+        if fresh {
+            return disk.map(|(value, _)| value).unwrap_or_else(empty_registry);
+        }
+    }
+    let conditional_etag = disk.as_ref().and(read_models_dev_etag(profile_root));
+    let fetched = source.fetch_conditional(conditional_etag.as_deref());
+    match fetched {
+        Ok(ModelsDevFetch::Modified { registry, etag }) if validate_registry(&registry) => {
+            write_models_dev_cache_with_etag(profile_root, &registry, etag.as_deref(), Some(now));
             backoff_map()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&backoff_key(profile_root, source));
+                .remove(&backoff_key(profile_root));
             registry
+        }
+        Ok(ModelsDevFetch::NotModified) => {
+            if let Some((value, _)) = disk {
+                set_file_modified(&models_dev_cache_path(profile_root), Some(now));
+                backoff_map()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&backoff_key(profile_root));
+                value
+            } else {
+                // Defense in depth: an ETag sidecar without a servable cache must never mark an
+                // empty registry fresh. Drop it and arm the backoff so the next fetch is
+                // unconditional.
+                clear_etag_quietly(profile_root);
+                backoff_map()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        backoff_key(profile_root),
+                        now + MODELS_DEV_RETRY_DELAY_SECONDS,
+                    );
+                empty_registry()
+            }
         }
         _ => {
             backoff_map()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
-                    backoff_key(profile_root, source),
+                    backoff_key(profile_root),
                     now + MODELS_DEV_RETRY_DELAY_SECONDS,
                 );
             disk.map(|(value, _)| value).unwrap_or_else(empty_registry)
         }
     }
+}
+
+/// Load the registry with stale-while-revalidate semantics and injectable clock/worker seams.
+///
+/// * fresh disk cache → served directly;
+/// * stale disk cache with a source → served now, and one background worker is started to run a
+///   conditional GET (deduped per profile cache path, suppressed during the failure backoff);
+/// * cold cache → synchronous fetch (blocking cold start);
+/// * `force_refresh` → synchronous conditional GET regardless of backoff.
+///
+/// With no source the read stays cache-only, matching the hot-path/no-implicit-network rule.
+pub fn load_models_dev_swr(
+    profile_root: &Path,
+    source: Option<Arc<dyn ModelsDevSource>>,
+    clock: &Arc<dyn Clock>,
+    worker: &dyn BackgroundWorker,
+    force_refresh: bool,
+) -> Value {
+    let now = clock.now();
+    let disk = read_disk_cache(profile_root);
+    let fresh = disk.as_ref().is_some_and(|(_, modified)| {
+        now >= *modified && (now - *modified) < MODELS_DEV_CACHE_TTL_SECONDS
+    });
+    if !force_refresh && fresh {
+        return disk.map(|(value, _)| value).unwrap_or_else(empty_registry);
+    }
+    let Some(source) = source else {
+        return disk.map(|(value, _)| value).unwrap_or_else(empty_registry);
+    };
+    if !force_refresh && let Some((cached, _)) = disk {
+        let retry_after = backoff_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&backoff_key(profile_root))
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY);
+        if now < retry_after {
+            return cached;
+        }
+        let key = backoff_key(profile_root);
+        let mut in_flight = refresh_in_flight()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if in_flight.contains(&key) {
+            return cached;
+        }
+        in_flight.insert(key.clone());
+        drop(in_flight);
+        let guard_key = key;
+        let profile_path = profile_root.to_path_buf();
+        let clock_for_task = Arc::clone(clock);
+        let source_for_task = Arc::clone(&source);
+        let spawned = worker.spawn(
+            "models-dev-refresh",
+            Box::new(move || {
+                let _guard = InFlightGuard(guard_key);
+                let now = clock_for_task.now();
+                let _ = load_models_dev(&profile_path, Some(source_for_task.as_ref()), now, true);
+            }),
+        );
+        if !spawned {
+            refresh_in_flight()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&backoff_key(profile_root));
+        }
+        return cached;
+    }
+    load_models_dev(profile_root, Some(source.as_ref()), now, force_refresh)
+}
+
+fn configured_models_dev_url(config: &Value) -> &str {
+    config
+        .get("models_dev")
+        .and_then(|section| section.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
 }
 
 /// Load registry for a profile using the `models_dev.url` config override when configured.
@@ -453,12 +769,7 @@ pub fn load_models_dev_from_config(
     now: f64,
     force_refresh: bool,
 ) -> Value {
-    let url = config
-        .get("models_dev")
-        .and_then(|section| section.get("url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+    let url = configured_models_dev_url(config);
     if url.is_empty() {
         return load_models_dev(profile_root, None, now, false);
     }
@@ -466,6 +777,36 @@ pub fn load_models_dev_from_config(
         Ok(source) => load_models_dev(profile_root, Some(source.as_ref()), now, force_refresh),
         Err(_) => load_models_dev(profile_root, None, now, false),
     }
+}
+
+/// Config-aware SWR variant: stale configured mirrors refresh in the background through the
+/// injected worker while hot reads return the held disk copy; an unset URL remains cache-only.
+pub fn load_models_dev_from_config_swr(
+    profile_root: &Path,
+    config: &Value,
+    clock: &Arc<dyn Clock>,
+    worker: &dyn BackgroundWorker,
+    force_refresh: bool,
+) -> Value {
+    let url = configured_models_dev_url(config);
+    if url.is_empty() {
+        return load_models_dev(profile_root, None, clock.now(), false);
+    }
+    match source_for_url_shared(url) {
+        Ok(source) => load_models_dev_swr(profile_root, Some(source), clock, worker, force_refresh),
+        Err(_) => load_models_dev(profile_root, None, clock.now(), false),
+    }
+}
+
+/// Production default seams for hot-path config-aware SWR (system clock, detached thread worker).
+pub fn load_models_dev_from_config_swr_default(
+    profile_root: &Path,
+    config: &Value,
+    force_refresh: bool,
+) -> Value {
+    static CLOCK: OnceLock<Arc<dyn Clock>> = OnceLock::new();
+    let clock = CLOCK.get_or_init(|| Arc::new(hermes_runtime::clock::SystemClock));
+    load_models_dev_from_config_swr(profile_root, config, clock, &ThreadWorker, force_refresh)
 }
 
 /// Reverse map helpers (`_models_dev_to_hermes_ids`).

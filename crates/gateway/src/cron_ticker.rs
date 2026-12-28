@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt as _;
+use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -56,6 +57,258 @@ pub type ProfileHomes = Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>;
 pub type ProfileTickFactory = Arc<dyn Fn(&str, &Path) -> Arc<dyn CronTick> + Send + Sync>;
 /// Per-cycle profile gate (e.g. stand down for a home owned by another gateway process).
 pub type ProfileGate = Arc<dyn Fn(&str, &Path) -> bool + Send + Sync>;
+/// Injectable detached delivery-drain spawner (`profile_root -> worker pid`). The CLI wires the
+/// real background process; tests inject a deterministic fake.
+pub type DrainSpawner = Arc<dyn Fn(&Path) -> Result<u32, String> + Send + Sync>;
+/// Per-profile stale-code yield probe: `(boot_rev, disk_rev)` when this tick must yield to a
+/// fresher live gateway, else `None`. Injectable for deterministic ticker tests.
+pub type StaleCodeGate = Arc<dyn Fn(&str, &Path) -> Option<(String, String)> + Send + Sync>;
+
+/// Optional ticker extensions. Defaults preserve the in-process drain and no stale-code hook.
+#[derive(Clone, Default)]
+pub struct TickerHooks {
+    /// Spawn a detached queue-only drain process instead of draining in-process.
+    pub drain_spawner: Option<DrainSpawner>,
+    /// Yield a profile's tick when another fresh gateway owns it after a checkout update.
+    pub stale_code_gate: Option<StaleCodeGate>,
+}
+
+/// Whether `root` is a root profile dir or a named profile dir, returning its `(name, root)`.
+pub fn profile_name_for_home(home: &Path) -> String {
+    if home
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "profiles")
+        && let Some(name) = home.file_name().and_then(|name| name.to_str())
+        && !name.is_empty()
+    {
+        return name.to_owned();
+    }
+    "default".to_owned()
+}
+
+/// Enumerate profile homes the ticker serves: `default` plus every named profile with an identity
+/// marker under `<state_root>/profiles/`, augmented with the selected launch home when it lives
+/// outside that roster. Roster names are deduplicated and homes canonicalized when possible.
+pub fn enumerate_profile_homes(
+    state_root: &Path,
+    launch_name: &str,
+    launch_root: &Path,
+) -> Vec<(String, PathBuf)> {
+    let mut homes: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(profiles) = hermes_config::profiles::Profiles::at(state_root.to_path_buf())
+        && let Ok(listing) = profiles.list(None)
+    {
+        for (name, _) in listing {
+            let home = if name == "default" {
+                state_root.to_path_buf()
+            } else {
+                state_root.join("profiles").join(&name)
+            };
+            if home.is_dir() {
+                homes.push((name, home));
+            }
+        }
+    }
+    let launch_canonical = launch_root
+        .canonicalize()
+        .unwrap_or_else(|_| launch_root.to_path_buf());
+    if launch_root.is_dir()
+        && !homes.iter().any(|(_, home)| {
+            home.canonicalize().unwrap_or_else(|_| home.clone()) == launch_canonical
+        })
+    {
+        homes.push((launch_name.to_owned(), launch_root.to_path_buf()));
+    }
+    homes
+        .into_iter()
+        .map(|(name, home)| {
+            let canonical = home.canonicalize().unwrap_or(home);
+            (name, canonical)
+        })
+        .collect()
+}
+
+fn default_root_for_profile(profile_root: &Path) -> PathBuf {
+    if profile_root
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "profiles")
+    {
+        return profile_root
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| profile_root.to_path_buf());
+    }
+    profile_root.to_path_buf()
+}
+
+fn runtime_pid(record: &Value) -> Option<u32> {
+    let field = record.get("pid").or_else(|| record.get("owner_pid"))?;
+    let raw = match field {
+        Value::Number(number) => number.as_u64()?,
+        Value::String(text) => text.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    u32::try_from(raw).ok().filter(|pid| *pid != 0)
+}
+
+fn runtime_served_profiles(record: &Value) -> Vec<String> {
+    record
+        .get("served_profiles")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn same_home(left: &str, right: &Path) -> bool {
+    let left = Path::new(left.trim());
+    let norm = |path: &Path| {
+        path.canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_owned()
+    };
+    norm(left) == norm(right)
+}
+
+fn runtime_record_serves(record: &Value, name: &str, profile_root: &Path) -> bool {
+    if let Some(home) = record.get("hermes_home").and_then(Value::as_str)
+        && same_home(home, profile_root)
+    {
+        return true;
+    }
+    runtime_served_profiles(record)
+        .iter()
+        .any(|served| served == name)
+}
+
+fn runtime_pid_alive(record: &Value) -> bool {
+    let Some(pid) = runtime_pid(record) else {
+        return false;
+    };
+    if !hermes_config::gateway_pid::is_alive(pid) {
+        return false;
+    }
+    // Reject a recycled PID whose recorded start-time fingerprint disagrees with the live process.
+    if let Some(recorded) = record.get("process_started_at").and_then(Value::as_i64)
+        && let Some(current) = hermes_config::gateway_pid::process_start_time(pid)
+    {
+        return hermes_config::gateway_pid::start_times_match(
+            recorded,
+            current,
+            hermes_config::gateway_pid::START_TIME_DRIFT_TOLERANCE,
+        );
+    }
+    true
+}
+
+/// Whether a live foreign gateway's published `served_profiles` record covers this profile.
+fn published_gateway_owns(name: &str, profile_root: &Path) -> bool {
+    let default_root = default_root_for_profile(profile_root);
+    let Some(record) = crate::continuity::read_runtime_status(&default_root) else {
+        return false;
+    };
+    let Some(pid) = runtime_pid(&record) else {
+        return false;
+    };
+    if pid == std::process::id() || !runtime_pid_alive(&record) {
+        return false;
+    }
+    runtime_record_serves(&record, name, profile_root)
+}
+
+/// Own pid-file gate plus the live multiplexer's published `served_profiles` roster: a profile
+/// covered by another live gateway's runtime status stands down even when that gateway's pid file
+/// lives in the default root rather than the secondary profile. Missing/junk records fail open.
+pub fn profile_gate_allows_served(profile_name: &str, profile_root: &Path) -> bool {
+    profile_gate_allows(profile_root) && !published_gateway_owns(profile_name, profile_root)
+}
+
+/// `stale_code_yield_labels` (`cron/scheduler.py`): parse the persisted ticker error from a
+/// stale-code yield back into `(boot_rev, disk_rev)` for `hermes cron status`.
+pub fn stale_code_yield_labels(recorded_error: &str) -> Option<(String, String)> {
+    if !recorded_error.starts_with("CronTickYielded") {
+        return None;
+    }
+    let marker = "stale code: booted on ";
+    let start = recorded_error.find(marker)? + marker.len();
+    let rest = &recorded_error[start..];
+    let (boot, disk_part) = rest.split_once(", disk is at ")?;
+    let disk = disk_part.strip_suffix(')').unwrap_or(disk_part);
+    Some((boot.trim().to_owned(), disk.trim().to_owned()))
+}
+
+fn fresh_holder_covers(
+    record: &Value,
+    name: &str,
+    profile_root: &Path,
+    current_disk_sha: &str,
+    now: f64,
+    own_pid: u32,
+) -> bool {
+    let Some(pid) = runtime_pid(record) else {
+        return false;
+    };
+    if pid == own_pid || !runtime_pid_alive(record) {
+        return false;
+    }
+    let code_sha = record.get("code_sha").and_then(Value::as_str);
+    if code_sha != Some(current_disk_sha) {
+        return false;
+    }
+    let heartbeat = record
+        .get("last_heartbeat")
+        .and_then(Value::as_f64)
+        .or_else(|| record.get("updated_at").and_then(Value::as_f64))
+        .or_else(|| {
+            record
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+                .map(|parsed| parsed.timestamp() as f64)
+        });
+    let Some(heartbeat) = heartbeat else {
+        return false;
+    };
+    // Upstream `_RUNTIME_STATUS_STALE_TTL_S`: 2x the 60s housekeeping interval.
+    if now - heartbeat > 120.0 {
+        return false;
+    }
+    runtime_record_serves(record, name, profile_root)
+}
+
+/// `_should_yield_tick_to_fresh_gateway`: `(boot_rev, disk_rev)` when this profile must yield.
+///
+/// Yields only when the checkout revision moved since boot AND another live gateway whose
+/// published served set covers this profile reports a fresh runtime record stamped with the disk
+/// revision. Every probe failure / missing signal returns `None` (fail open). Pure record check
+/// lives in [`fresh_holder_covers`] for deterministic tests.
+pub fn stale_code_yield_for_profile(
+    profile_name: &str,
+    profile_root: &Path,
+) -> Option<(String, String)> {
+    let skew = crate::code_skew::detect_code_skew()?;
+    let disk_sha = crate::code_skew::current_code_sha()?;
+    let default_root = default_root_for_profile(profile_root);
+    let record = crate::continuity::read_runtime_status(&default_root)?;
+    fresh_holder_covers(
+        &record,
+        profile_name,
+        profile_root,
+        &disk_sha,
+        now_epoch(),
+        std::process::id(),
+    )
+    .then_some(skew)
+}
 
 /// Keep only profile entries whose home directory still exists, preserving order and dropping
 /// duplicate homes (a `--profile` launch home can also appear in the served roster).
@@ -369,11 +622,35 @@ impl Drop for TickerRegistration {
 
 /// Outcome of one profile pass: `Ok(true)` ticked cleanly, `Ok(false)` yielded (held/lock),
 /// `Err(error)` tick failure already recorded in that profile's error marker and agent.log.
-async fn run_pass(
+async fn run_pass_with_stale_gate(
+    profile_name: &str,
     profile_root: &Path,
     shutdown: &CancellationToken,
     tick: &Arc<dyn CronTick>,
+    stale_gate: Option<&StaleCodeGate>,
 ) -> Result<bool, String> {
+    if let Some(gate) = stale_gate {
+        let yielded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate(profile_name, profile_root)
+        }))
+        .ok()
+        .flatten();
+        if let Some((boot, disk)) = yielded {
+            let message = format!(
+                "CronTickYielded: Cron tick yielded to a fresh gateway process (stale code: booted on {boot}, disk is at {disk})"
+            );
+            record_ticker_error(profile_root, &message);
+            record_ticker_heartbeat(profile_root, false);
+            log_agent(
+                profile_root,
+                "ERROR",
+                &format!(
+                    "Cron tick yielded: this process is running stale code (boot={boot} disk={disk}) and a fresher gateway owns the runtime lock — jobs will fire from that process. Restart this one to reclaim its ticks."
+                ),
+            );
+            return Ok(false);
+        }
+    }
     if tick_held_reason(profile_root).is_some() {
         record_ticker_heartbeat(profile_root, false);
         return Ok(false);
@@ -447,6 +724,62 @@ async fn run_drain_pass(
     let _ = lock.unlock();
 }
 
+/// Queue-watch drain dispatch: spawn the detached drain worker when a spawner hook is wired; on
+/// spawn failure fall back to the in-process queue-only drain under the same lock/marker rules.
+/// With no spawner hook this preserves the existing in-process drain behavior.
+async fn run_drain_dispatch(
+    profile_root: &Path,
+    shutdown: &CancellationToken,
+    tick: &Arc<dyn CronTick>,
+    spawner: Option<&DrainSpawner>,
+) {
+    let Some(spawner) = spawner else {
+        run_drain_pass(profile_root, shutdown, tick).await;
+        return;
+    };
+    if tick_held_reason(profile_root).is_some() {
+        return;
+    }
+    let Some(lock) = try_acquire_tick_lock(profile_root) else {
+        return;
+    };
+    let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spawner(profile_root)))
+        .unwrap_or_else(|_| Err("drain spawner panicked".to_owned()));
+    match spawned {
+        Ok(pid) => {
+            log_agent(
+                profile_root,
+                "INFO",
+                &format!("Cron delivery queue drain spawned (pid {pid})"),
+            );
+        }
+        Err(error) => {
+            log_agent(
+                profile_root,
+                "WARNING",
+                &format!("Cron delivery queue drain spawn failed: {error}; draining in-process"),
+            );
+            let pass = std::panic::AssertUnwindSafe(tick.drain(Utc::now(), shutdown.clone()))
+                .catch_unwind()
+                .await;
+            match pass {
+                Ok(Ok(lines)) => {
+                    for line in lines {
+                        eprintln!("[gateway] cron: {line}");
+                    }
+                }
+                Ok(Err(error)) => log_agent(
+                    profile_root,
+                    "ERROR",
+                    &format!("Cron delivery queue drain failed: {error}"),
+                ),
+                Err(_) => log_agent(profile_root, "ERROR", "Cron delivery queue drain panicked"),
+            }
+        }
+    }
+    let _ = lock.unlock();
+}
+
 /// Spawn the guarded single-profile gateway cron ticker loop. The caller owns `shutdown`;
 /// dropping it cancels the loop between passes and interrupts the wait. Kept as the stable
 /// single-profile entry point; [`spawn_profiles`] adds live multi-profile enumeration and gates.
@@ -476,6 +809,28 @@ pub fn spawn_profiles(
     shutdown: CancellationToken,
     tick_for: ProfileTickFactory,
     gate: ProfileGate,
+) -> JoinHandle<()> {
+    spawn_profiles_with_hooks(
+        scope_root,
+        profile_homes,
+        interval,
+        shutdown,
+        tick_for,
+        gate,
+        TickerHooks::default(),
+    )
+}
+
+/// [`spawn_profiles`] with optional detached drain spawning and stale-code yield hooks.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_profiles_with_hooks(
+    scope_root: PathBuf,
+    profile_homes: ProfileHomes,
+    interval: Duration,
+    shutdown: CancellationToken,
+    tick_for: ProfileTickFactory,
+    gate: ProfileGate,
+    hooks: TickerHooks,
 ) -> JoinHandle<()> {
     let Some(registration) = TickerRegistration::acquire(&scope_root) else {
         log_agent(
@@ -542,7 +897,14 @@ pub fn spawn_profiles(
                     break;
                 }
                 let tick = tick_for(name, home);
-                if let Err(error) = run_pass(home, &shutdown, &tick).await
+                if let Err(error) = run_pass_with_stale_gate(
+                    name,
+                    home,
+                    &shutdown,
+                    &tick,
+                    hooks.stale_code_gate.as_ref(),
+                )
+                .await
                     && is_fd_exhaustion(&error)
                 {
                     cycle_fd_exhaustion = true;
@@ -577,7 +939,8 @@ pub fn spawn_profiles(
                     }
                     if changed.iter().any(|root| root == home) {
                         let tick = tick_for(name, home);
-                        run_drain_pass(home, &shutdown, &tick).await;
+                        run_drain_dispatch(home, &shutdown, &tick, hooks.drain_spawner.as_ref())
+                            .await;
                     }
                 }
             }
@@ -1104,6 +1467,284 @@ mod tests {
             fake.drains.load(Ordering::SeqCst),
             2,
             "a held profile lock must yield the drain"
+        );
+        drop(lock);
+    }
+
+    #[test]
+    fn served_profiles_roster_gates_foreign_live_gateway_and_honors_own_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("home");
+        let coder = state.join("profiles/coder");
+        fs::create_dir_all(&coder).unwrap();
+        let now = now_epoch();
+        crate::continuity::write_runtime_status(
+            &state,
+            &serde_json::json!({
+                "pid": 2_000_000_001_u64,
+                "owner_pid": 2_000_000_001_u64,
+                "hermes_home": state.to_string_lossy(),
+                "served_profiles": ["default", "coder"],
+                "updated_at": now,
+                "last_heartbeat": now,
+                "state": "running",
+            }),
+        )
+        .unwrap();
+        // Dead pid is not authoritative; fail open.
+        assert!(profile_gate_allows_served("coder", &coder));
+
+        // A live foreign record covering coder stands its tick down; a served set that omits it
+        // does not (single-profile launch-home gate still covers the default home itself).
+        if hermes_config::gateway_pid::is_alive(1) && std::process::id() != 1 {
+            crate::continuity::write_runtime_status(
+                &state,
+                &serde_json::json!({
+                    "pid": 1,
+                    "hermes_home": state.to_string_lossy(),
+                    "served_profiles": ["default", "coder"],
+                    "updated_at": now,
+                    "last_heartbeat": now,
+                }),
+            )
+            .unwrap();
+            assert!(!profile_gate_allows_served("coder", &coder));
+            assert!(!profile_gate_allows_served("default", &state));
+
+            crate::continuity::write_runtime_status(
+                &state,
+                &serde_json::json!({
+                    "pid": 1,
+                    "hermes_home": state.to_string_lossy(),
+                    "served_profiles": ["default"],
+                    "updated_at": now,
+                    "last_heartbeat": now,
+                }),
+            )
+            .unwrap();
+            assert!(
+                profile_gate_allows_served("coder", &coder),
+                "coder is absent from the published roster"
+            );
+        }
+
+        // This process's own published record never stands itself down.
+        crate::continuity::write_runtime_status(
+            &state,
+            &serde_json::json!({
+                "pid": std::process::id(),
+                "hermes_home": state.to_string_lossy(),
+                "served_profiles": ["default", "coder"],
+                "updated_at": now,
+                "last_heartbeat": now,
+            }),
+        )
+        .unwrap();
+        assert!(profile_gate_allows_served("coder", &coder));
+    }
+
+    #[test]
+    fn fresh_holder_requires_disk_sha_fresh_heartbeat_and_roster_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let coder = dir.path().join("profiles/coder");
+        fs::create_dir_all(&coder).unwrap();
+        let own_pid = std::process::id().wrapping_add(1);
+        let record = serde_json::json!({
+            "pid": std::process::id(),
+            "hermes_home": dir.path().to_string_lossy(),
+            "served_profiles": ["default", "coder"],
+            "code_sha": "disk-sha",
+            "last_heartbeat": 1000.0,
+        });
+        assert!(fresh_holder_covers(
+            &record, "coder", &coder, "disk-sha", 1090.0, own_pid
+        ));
+        assert!(!fresh_holder_covers(
+            &record, "coder", &coder, "disk-sha", 1121.0, own_pid
+        ));
+        assert!(!fresh_holder_covers(
+            &record,
+            "coder",
+            &coder,
+            "other-sha",
+            1090.0,
+            own_pid
+        ));
+        assert!(!fresh_holder_covers(
+            &record,
+            "coder",
+            &coder,
+            "disk-sha",
+            1090.0,
+            std::process::id()
+        ));
+        let mut other = record.clone();
+        other["served_profiles"] = serde_json::json!(["default"]);
+        assert!(!fresh_holder_covers(
+            &other, "coder", &coder, "disk-sha", 1090.0, own_pid
+        ));
+        assert!(fresh_holder_covers(
+            &record,
+            "default",
+            dir.path(),
+            "disk-sha",
+            1090.0,
+            own_pid
+        ));
+    }
+
+    #[test]
+    fn stale_code_yield_labels_parse_persisted_error_shape() {
+        let error = "CronTickYielded: Cron tick yielded to a fresh gateway process (stale code: booted on abcdefghij, disk is at 1234567890)";
+        assert_eq!(
+            stale_code_yield_labels(error),
+            Some(("abcdefghij".to_owned(), "1234567890".to_owned()))
+        );
+        assert_eq!(stale_code_yield_labels("Cron tick failed: boom"), None);
+        assert_eq!(stale_code_yield_labels("CronTickYielded: malformed"), None);
+    }
+
+    #[tokio::test]
+    async fn stale_gate_hook_yields_only_matching_profile_with_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = dir.path().join("scope");
+        let stale = dir.path().join("profiles/stale");
+        let healthy = dir.path().join("profiles/healthy");
+        for root in [&scope, &stale, &healthy] {
+            fs::create_dir_all(root).unwrap();
+        }
+        let stale_tick = Arc::new(FakeTick {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Ok(Vec::new())),
+        });
+        let healthy_tick = Arc::new(FakeTick {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Ok(Vec::new())),
+        });
+        let homes: ProfileHomes = Arc::new({
+            let scope = scope.clone();
+            let stale = stale.clone();
+            let healthy = healthy.clone();
+            move || {
+                vec![
+                    ("default".to_owned(), scope.clone()),
+                    ("stale".to_owned(), stale.clone()),
+                    ("healthy".to_owned(), healthy.clone()),
+                ]
+            }
+        });
+        let tick_for: ProfileTickFactory = Arc::new({
+            let stale = stale.clone();
+            let healthy = healthy.clone();
+            let stale_tick = stale_tick.clone();
+            let healthy_tick = healthy_tick.clone();
+            move |name, home| {
+                if name == "stale" && home == stale.as_path() {
+                    stale_tick.clone()
+                } else if name == "healthy" && home == healthy.as_path() {
+                    healthy_tick.clone()
+                } else {
+                    Arc::new(FakeTick {
+                        calls: AtomicUsize::new(0),
+                        result: Mutex::new(Ok(Vec::new())),
+                    })
+                }
+            }
+        });
+        let stale_gate: StaleCodeGate = Arc::new(|name, _| {
+            (name == "stale").then(|| ("bootrev".to_owned(), "diskrev".to_owned()))
+        });
+        let hooks = TickerHooks {
+            drain_spawner: None,
+            stale_code_gate: Some(stale_gate),
+        };
+        let shutdown = CancellationToken::new();
+        let handle = spawn_profiles_with_hooks(
+            scope,
+            homes,
+            Duration::from_secs(3600),
+            shutdown.clone(),
+            tick_for,
+            Arc::new(|_, _| true),
+            hooks,
+        );
+        for _ in 0..1000 {
+            if healthy_tick.calls.load(Ordering::SeqCst) > 0 && ticker_last_error(&stale).is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(stale_tick.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(healthy_tick.calls.load(Ordering::SeqCst), 1);
+        let error = ticker_last_error(&stale).unwrap();
+        assert_eq!(
+            stale_code_yield_labels(&error),
+            Some(("bootrev".to_owned(), "diskrev".to_owned()))
+        );
+        assert!(ticker_heartbeat_age(&stale, now_epoch()).is_some());
+        assert!(ticker_success_age(&stale, now_epoch()).is_none());
+        let log = fs::read_to_string(stale.join("logs/agent.log")).unwrap();
+        assert!(log.contains("Cron tick yielded"), "{log}");
+        shutdown.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn detached_drain_spawner_hook_dispatches_and_falls_back_under_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir_all(root.join("cron")).unwrap();
+        let fake = Arc::new(FakeDrainTick::new());
+        let tick: Arc<dyn CronTick> = fake.clone();
+        let shutdown = CancellationToken::new();
+        let spawned = Arc::new(Mutex::new(Vec::new()));
+        let spawned_roots = spawned.clone();
+        let spawner: DrainSpawner = Arc::new(move |home| {
+            spawned_roots.lock().unwrap().push(home.to_path_buf());
+            Ok(4242)
+        });
+        run_drain_dispatch(&root, &shutdown, &tick, Some(&spawner)).await;
+        assert_eq!(
+            spawned.lock().unwrap().as_slice(),
+            std::slice::from_ref(&root)
+        );
+        assert_eq!(
+            fake.drains.load(Ordering::SeqCst),
+            0,
+            "detached path skips inline drain"
+        );
+        let log = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+        assert!(log.contains("drain spawned (pid 4242)"), "{log}");
+
+        let failing: DrainSpawner = Arc::new(|_| Err("no executable".to_owned()));
+        run_drain_dispatch(&root, &shutdown, &tick, Some(&failing)).await;
+        assert_eq!(
+            fake.drains.load(Ordering::SeqCst),
+            1,
+            "spawn failure drains inline"
+        );
+        let log = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+        assert!(
+            log.contains("drain spawn failed: no executable; draining in-process"),
+            "{log}"
+        );
+
+        fs::write(root.join("ESTOP"), "").unwrap();
+        run_drain_dispatch(&root, &shutdown, &tick, Some(&spawner)).await;
+        assert_eq!(fake.drains.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            spawned.lock().unwrap().len(),
+            1,
+            "ESTOP must hold the drain spawn"
+        );
+        fs::remove_file(root.join("ESTOP")).unwrap();
+        let lock = try_acquire_tick_lock(&root).unwrap();
+        run_drain_dispatch(&root, &shutdown, &tick, Some(&spawner)).await;
+        assert_eq!(
+            spawned.lock().unwrap().len(),
+            1,
+            "a held profile lock must yield the drain spawn"
         );
         drop(lock);
     }

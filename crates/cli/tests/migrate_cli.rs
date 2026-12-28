@@ -6,12 +6,15 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn cli(state: &Path, arguments: &[&str]) -> Output {
+    let home = state.parent().unwrap_or(state);
     Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
         .arg(state)
         .arg("--profile")
         .arg("coder")
         .args(arguments)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .output()
         .unwrap()
 }
@@ -106,10 +109,10 @@ fn migrate_xai_no_backup_and_bare_migrate() {
     assert!(!profile.join("backups/config").exists());
 
     let bare = cli(&state, &["migrate"]);
-    assert!(!bare.status.success());
+    assert!(bare.status.success(), "{}", stderr(&bare));
     assert!(
-        stderr(&bare).contains("agent import migration is not ported"),
+        stdout(&bare).contains("No other agent setup found on this computer"),
         "{}",
-        stderr(&bare)
+        stdout(&bare)
     );
 }

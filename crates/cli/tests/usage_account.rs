@@ -139,6 +139,13 @@ fn account_usage_json_reports_openrouter_credits_and_quota() {
         "{data}"
     );
     assert_eq!(task.join().unwrap(), ["/v1/credits", "/v1/key"]);
+
+    // A successful usage fetch lands in the picker cache so /model/options sees it without I/O.
+    let cached = hermes_providers::usage_windows::load_usage_cache(&state.join("profiles/coder"));
+    let snapshot = cached.provider("openrouter").unwrap();
+    assert_eq!(snapshot.windows[0].used_percent, Some(75.0));
+    assert_eq!(snapshot.windows[0].scope, "account");
+    assert!(!snapshot.to_json().to_string().contains("test-key"));
 }
 
 fn run(state: &Path, address: SocketAddr, arguments: &[&str], envs: &[(&str, &str)]) -> Output {

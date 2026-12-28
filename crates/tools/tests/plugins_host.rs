@@ -1366,4 +1366,12 @@ def register(ctx):
         .unwrap();
     assert!(listed.contains("platformed:guide"), "{listed}");
     loaded.shutdown().await;
+
+    let base_tools = Tools::new(false, &[Toolset::SKILLS], None, temp.path());
+    let (cli_tools, loaded) =
+        hermes_tools::plugins::attach_profile_plugins(temp.path(), "cli", base_tools).await;
+    assert!(cli_tools.has_tool("desktop_only"));
+    if let Some(loaded) = loaded {
+        loaded.shutdown().await;
+    }
 }

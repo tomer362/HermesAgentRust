@@ -2448,28 +2448,7 @@ fn origin_from_env(root: &Path, schedule: Option<&str>) -> Option<Value> {
 }
 
 fn main_model_pin(root: &Path) -> Result<(Option<String>, Option<String>), String> {
-    let source = profile_config::read_config(root)
-        .map_err(|error| format!("read profile config: {error}"))?;
-    let config = ModelConfig::parse(&source)
-        .map_err(|error| format!("read profile model settings: {error}"))?;
-    let model = config
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    Ok(match model {
-        Some(model) => (
-            config
-                .provider
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_ascii_lowercase),
-            Some(model),
-        ),
-        None => (None, None),
-    })
+    hermes_config::cron_pin::main_model_pin(root)
 }
 
 fn job_payload_is_empty(job: &Map<String, Value>) -> bool {

@@ -172,14 +172,19 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
 - `plugins.entries.<key>.trust: untrusted`: marks non-read-only plugin tools approval-required.
   Upstream plugins are full-trust unless the user/operator grants capabilities; this is a
   conservative port policy for the bounded host.
-- Tool metadata `effect`, `read_only`, `requires_approval`, `override` are accepted as additive
-  keyword arguments by the worker's `register_tool` wrapper; upstream's existing `register_tool`
-  arguments are accepted/ignored where they do not apply out of process.
+- Tool metadata `effect`, `read_only`, `requires_approval`, `override` and `default_platforms`
+  are accepted as keyword arguments by the worker's `register_tool` wrapper; other upstream
+  `register_tool` arguments are accepted/ignored where they do not apply out of process.
 - Plugin provider registration is a data-only `ctx.register_provider(...)` shim rather than
   upstream's Python `providers.register_provider(ProviderProfile)` object flow. Built-in provider
   names/aliases are reserved and plugin profiles cannot shadow them.
 - Plugin skills are read-only and constrained to the plugin directory's `SKILL.md`; upstream
   accepts any readable path and plugin skills are not editable with `skill_manage`.
+- `register_tool(default_platforms=...)` is captured by the worker, stored on
+  `PluginToolRegistration`, and aggregated by `PluginHost::toolset_default_platforms` using the
+  upstream union/everywhere rule; `plugin_tools_for_platform` and `attach_profile_plugins` filter
+  plugin tools per platform and attach read-only plugin skills to `Tools` for gateway/RPC turns
+  (gateway `PreparedGatewayTurn` and RPC `Prepared` retain the host for the turn).
 
 ## Gaps (not ported / intentionally bounded)
 

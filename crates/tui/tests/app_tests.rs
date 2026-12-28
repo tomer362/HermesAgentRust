@@ -3001,3 +3001,739 @@ fn goal_loop_and_subagent_indicators_render_and_update() {
     let rendered = render_app_to_string(&app, 150, 24);
     assert!(rendered.contains("Goal paused"), "{rendered}");
 }
+
+#[test]
+fn mcp_interactive_poll_renders_answers_and_cancels_host_cards() {
+    let mut app = boot_app();
+    let effects = app.poll_mcp_interactive();
+    assert_eq!(
+        effects,
+        vec![Effect::Request {
+            tag: RequestTag::McpInteractivePoll,
+            method: "mcp.interactive.pending".to_owned(),
+            params: json!({}),
+        }]
+    );
+    assert!(
+        app.poll_mcp_interactive().is_empty(),
+        "an in-flight poll must not duplicate requests"
+    );
+    let pending = json!({
+        "requests": [
+            {
+                "id": "mcp-host-1",
+                "server": "fake",
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": "Approve access? token=secret-value",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"approved": {"type": "boolean", "description": "Approve"}},
+                        "required": ["approved"]
+                    }
+                },
+                "created_at": 1.0
+            },
+            {
+                "id": "mcp-host-2",
+                "server": "fake",
+                "method": "sampling/createMessage",
+                "params": {
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "why?"}}],
+                    "maxTokens": 32
+                },
+                "created_at": 2.0
+            }
+        ],
+        "count": 2
+    });
+    assert!(
+        app.on_response(RequestTag::McpInteractivePoll, Ok(pending))
+            .is_empty()
+    );
+    let rendered = render_app_to_string(&app, 90, 30);
+    assert!(rendered.contains("MCP elicitation"), "{rendered}");
+    assert!(rendered.contains("Approve access"), "{rendered}");
+    assert!(
+        rendered.contains("approved: boolean (required)"),
+        "{rendered}"
+    );
+
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let result = json!({"action": "accept", "content": {"approved": true}});
+    assert_eq!(
+        effects,
+        vec![Effect::Request {
+            tag: RequestTag::McpInteractiveRespond {
+                id: "mcp-host-1".to_owned(),
+                result: result.clone(),
+            },
+            method: "mcp.interactive.respond".to_owned(),
+            params: json!({"id": "mcp-host-1", "result": result}),
+        }]
+    );
+    app.on_response(
+        RequestTag::McpInteractiveRespond {
+            id: "mcp-host-1".to_owned(),
+            result: json!({"action": "accept", "content": {"approved": true}}),
+        },
+        Ok(json!({"ok": true, "id": "mcp-host-1"})),
+    );
+
+    let rendered = render_app_to_string(&app, 90, 30);
+    assert!(rendered.contains("MCP sampling"), "{rendered}");
+    assert!(rendered.contains("maxTokens: 32"), "{rendered}");
+    let effects = app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert_eq!(
+        effects,
+        vec![Effect::Request {
+            tag: RequestTag::McpInteractiveCancel {
+                id: "mcp-host-2".to_owned(),
+            },
+            method: "mcp.interactive.cancel".to_owned(),
+            params: json!({"id": "mcp-host-2"}),
+        }]
+    );
+    app.on_response(
+        RequestTag::McpInteractiveCancel {
+            id: "mcp-host-2".to_owned(),
+        },
+        Ok(json!({"ok": true, "id": "mcp-host-2", "cancelled": true})),
+    );
+    assert!(app.prompts.is_empty());
+    assert!(
+        render_app_to_string(&app, 90, 30)
+            .find("MCP sampling")
+            .is_none()
+    );
+
+    // An empty pending poll removes stale host cards and polling continues on the next tick.
+    app.on_response(
+        RequestTag::McpInteractivePoll,
+        Ok(json!({"requests": [], "count": 0})),
+    );
+    assert_eq!(app.poll_mcp_interactive().len(), 1);
+    app.on_response(
+        RequestTag::McpInteractivePoll,
+        Ok(json!({"requests": [], "count": 0})),
+    );
+    // Unsupported backends disable polling after the standard unknown-method reply.
+    assert_eq!(app.poll_mcp_interactive().len(), 1);
+    app.on_response(
+        RequestTag::McpInteractivePoll,
+        Err(RpcError::new(-32601, "unknown method")),
+    );
+    assert!(app.poll_mcp_interactive().is_empty());
+}
+
+#[test]
+fn subagent_roster_dock_tail_steer_and_interrupt_actions() {
+    let mut app = boot_app();
+    let sid = app.session_id.clone().unwrap();
+    let roster = json!({
+        "subagents": [
+            {
+                "subagent_id": "agent-1111",
+                "goal": "Inspect tests",
+                "status": "running",
+                "model": "m1",
+                "accepting_steer": true,
+                "tool_count": 2,
+                "last_tool": "read_file",
+                "started_at": 1000.0,
+                "running_seconds": 12.0,
+                "child_session_id": "child-session-1"
+            },
+            {
+                "subagent_id": "agent-2222",
+                "goal": "Write docs",
+                "status": "completed",
+                "model": "m2",
+                "finished": true,
+                "summary": "docs written"
+            }
+        ]
+    });
+    let effects = app.on_response(
+        RequestTag::SubagentList {
+            session_id: sid.clone(),
+        },
+        Ok(roster.clone()),
+    );
+    assert!(effects.is_empty());
+    let rendered = render_app_to_string(&app, 120, 30);
+    assert!(rendered.contains("1/2 agents"), "{rendered}");
+    assert!(rendered.contains("Inspect tests"), "{rendered}");
+    assert!(rendered.contains("read_file"), "{rendered}");
+
+    // Ctrl+R collapses/expands the dock rows.
+    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    let collapsed = render_app_to_string(&app, 120, 30);
+    assert!(collapsed.contains("1/2 agents"), "{collapsed}");
+    assert!(collapsed.contains("Ctrl+R expand"), "{collapsed}");
+    assert!(!collapsed.contains("Inspect tests"), "{collapsed}");
+    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(render_app_to_string(&app, 120, 30).contains("Inspect tests"));
+
+    // /agents opens the roster panel and refreshes subagent.list.
+    app.set_input("/agents");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (list_tag, list_params) =
+        request_for_method(&effects, "subagent.list").expect("subagent.list on open");
+    assert!(matches!(list_tag, RequestTag::SubagentList { .. }));
+    assert_eq!(list_params["session_id"], sid);
+    assert!(matches!(app.panel, Some(hermes_tui::PanelState::Agents(_))));
+    app.on_response(list_tag, Ok(roster));
+    let panel = render_app_to_string(&app, 120, 32);
+    assert!(panel.contains("Agents"), "{panel}");
+    assert!(panel.contains("Inspect tests"), "{panel}");
+    assert!(panel.contains("steerable"), "{panel}");
+    assert!(panel.contains("child-sessio"), "{panel}");
+
+    // Enter opens the bounded transcript tail.
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (tail_tag, tail_params) =
+        request_for_method(&effects, "subagent.tail").expect("subagent.tail request");
+    assert_eq!(tail_params["subagent_id"], "agent-1111");
+    assert!(matches!(tail_tag, RequestTag::SubagentTail { .. }));
+    let loading = render_app_to_string(&app, 120, 32);
+    assert!(loading.contains("Loading transcript"), "{loading}");
+    app.on_response(
+        tail_tag,
+        Ok(json!({
+            "subagent_id": "agent-1111",
+            "available": true,
+            "text": "line one\nline two",
+            "truncated": true
+        })),
+    );
+    let tail = render_app_to_string(&app, 120, 32);
+    assert!(tail.contains("earlier output truncated"), "{tail}");
+    assert!(tail.contains("line one"), "{tail}");
+    assert!(tail.contains("line two"), "{tail}");
+    // Esc backs out of the tail to the roster (does not close the panel).
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.panel, Some(hermes_tui::PanelState::Agents(_))));
+
+    // s starts a steer editor; Enter sends subagent.steer.
+    let effects = app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert!(effects.is_empty());
+    assert!(matches!(app.panel, Some(hermes_tui::PanelState::Agents(_))));
+    type_text(&mut app, "focus tests");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (steer_tag, steer_params) =
+        request_for_method(&effects, "subagent.steer").expect("subagent.steer request");
+    assert_eq!(steer_params["subagent_id"], "agent-1111");
+    assert_eq!(steer_params["text"], "focus tests");
+    let effects = app.on_response(steer_tag, Ok(json!({"status": "queued"})));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Request { tag: RequestTag::SubagentList { .. }, method, .. }
+            if method == "subagent.list"
+    )));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Steer queued for agent"))
+    );
+
+    // x interrupts the selected agent and refreshes the roster.
+    let effects = app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    let (interrupt_tag, interrupt_params) =
+        request_for_method(&effects, "subagent.interrupt").expect("subagent.interrupt request");
+    assert_eq!(interrupt_params["subagent_id"], "agent-1111");
+    let effects = app.on_response(interrupt_tag, Ok(json!({"found": true})));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Request {
+            tag: RequestTag::SubagentList { .. },
+            ..
+        }
+    )));
+    let interrupted = render_app_to_string(&app, 120, 32);
+    assert!(
+        interrupted.contains("Interrupted agent agent-1"),
+        "{interrupted}"
+    );
+
+    // X interrupts every active agent (the completed row is skipped).
+    let effects = app.handle_key(key(KeyCode::Char('X'), KeyModifiers::NONE));
+    let interrupt = request_for_method(&effects, "subagent.interrupt").expect("interrupt all");
+    assert_eq!(interrupt.1["subagent_id"], "agent-1111");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.panel.is_none());
+}
+
+#[test]
+fn todo_panel_goal_loop_context_activity_and_statusbar_modes() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let mut app = boot_app_with(hermes_tui::AppOptions {
+        state_dir: Some(state_dir.path().to_path_buf()),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let sid = app.session_id.clone().unwrap();
+    app.on_event_params(&event(
+        "todo.updated",
+        &sid,
+        1,
+        json!({
+            "todos": [
+                {"id": "a", "content": "First", "status": "completed"},
+                {"id": "b", "content": "Second", "status": "in_progress"},
+                {"id": "c", "content": "Nested", "status": "pending", "parent": "b"},
+                {"id": "d", "content": "Later", "status": "pending"}
+            ],
+            "revision": 2
+        }),
+    ));
+    let rendered = render_app_to_string(&app, 120, 32);
+    assert!(rendered.contains("Tasks (1/4)"), "{rendered}");
+    assert!(rendered.contains("3 pending"), "{rendered}");
+    assert!(rendered.contains("[x] First"), "{rendered}");
+    assert!(rendered.contains("[>] Second"), "{rendered}");
+    assert!(rendered.contains("[ ] Nested"), "{rendered}");
+
+    app.set_input("/todo collapse");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let collapsed = render_app_to_string(&app, 120, 32);
+    assert!(collapsed.contains("Tasks (1/4)"), "{collapsed}");
+    assert!(!collapsed.contains("[x] First"), "{collapsed}");
+    app.set_input("/todo expand");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(render_app_to_string(&app, 120, 32).contains("[x] First"));
+
+    // tool.complete snapshots update the panel too.
+    app.on_event_params(&event(
+        "tool.complete",
+        &sid,
+        2,
+        json!({
+            "tool_id": "todo-1",
+            "name": "todo_list",
+            "todos": [{"id": "x", "content": "Wire task panel", "status": "pending"}],
+            "revision": 3
+        }),
+    ));
+    let refreshed = render_app_to_string(&app, 120, 32);
+    assert!(refreshed.contains("Tasks (0/1)"), "{refreshed}");
+    assert!(refreshed.contains("[ ] Wire task panel"), "{refreshed}");
+
+    // Goal/loop bars with countdown + titles and the footer indicators.
+    app.on_tick(1_000_000);
+    app.on_event_params(&event(
+        "session.control.update",
+        &sid,
+        3,
+        json!({
+            "control": {
+                "goal": {
+                    "title": "Ship depth",
+                    "status": "active",
+                    "turns_used": 3,
+                    "max_turns": 20,
+                    "subgoals": ["one", "two"],
+                    "gates": ["true"]
+                },
+                "loop": {
+                    "prompt": "check build",
+                    "status": "active",
+                    "mode": "interval",
+                    "interval_seconds": 3600,
+                    "times": 5,
+                    "ticks_fired": 2,
+                    "next_due_at": 3640.0,
+                    "awaiting_response": false,
+                    "deferred_by_goal": false
+                },
+                "revision": "rev"
+            }
+        }),
+    ));
+    let control = render_app_to_string(&app, 160, 32);
+    assert!(control.contains("⊙ goal"), "{control}");
+    assert!(control.contains("Ship depth"), "{control}");
+    assert!(control.contains("↻ loop"), "{control}");
+    assert!(control.contains("next in 44m"), "{control}");
+    assert!(control.contains("check build"), "{control}");
+
+    // Context gauge from session.stats (and estimated marker).
+    let effects = app.on_response(
+        RequestTag::SessionStats {
+            session_id: sid.clone(),
+        },
+        Ok(json!({
+            "context_used": 50_000,
+            "context_length": 200_000,
+            "context_percent": 25,
+            "context_estimated": true,
+            "total_tokens": 50_000,
+            "api_calls": 3
+        })),
+    );
+    assert!(effects.is_empty());
+    let context = render_app_to_string(&app, 160, 32);
+    assert!(context.contains("[██░░░░]"), "{context}");
+    assert!(context.contains("~25%"), "{context}");
+    assert!(context.contains("50k/200k"), "{context}");
+
+    // message.complete context fields and session.usage ticks merge too.
+    app.on_event_params(&event(
+        "message.complete",
+        &sid,
+        4,
+        json!({
+            "text": "done",
+            "status": "complete",
+            "context_used": 60_000,
+            "context_length": 200_000,
+            "context_percent": 30,
+            "context_estimated": false
+        }),
+    ));
+    let context = render_app_to_string(&app, 160, 32);
+    assert!(context.contains("30%"), "{context}");
+    assert!(context.contains("60k/200k"), "{context}");
+    app.on_event_params(&event(
+        "session.usage",
+        &sid,
+        5,
+        json!({"usage": {"context_percent": 42}}),
+    ));
+    assert!(
+        render_app_to_string(&app, 160, 32).contains("42%"),
+        "{}",
+        render_app_to_string(&app, 160, 32)
+    );
+
+    // Deterministic busy spinner/verb/elapsed activity indicator.
+    app.on_tick(1_003_000);
+    app.on_event_params(&event("message.start", &sid, 6, json!({})));
+    app.on_tick(1_005_000);
+    let expected_activity = hermes_tui::dock::activity_indicator(1_005_000, Some(1_003_000), true);
+    let busy = render_app_to_string(&app, 160, 32);
+    assert!(busy.contains(&expected_activity), "{busy}");
+    app.on_event_params(&event(
+        "status.update",
+        &sid,
+        7,
+        json!({"kind": "warn", "text": "approval queued"}),
+    ));
+    assert!(
+        app.activity
+            .back()
+            .is_some_and(|text| text.contains("approval queued"))
+    );
+
+    // /statusbar persists compact/off modes and changes the status rule.
+    app.set_input("/statusbar compact");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Local {
+            action: hermes_tui::LocalAction::SaveState { state, .. }
+        } if state.status_bar_mode() == Some("compact")
+    )));
+    let compact = render_app_to_string(&app, 160, 32);
+    assert!(compact.contains("connected"), "{compact}");
+    assert!(!compact.contains("Test Chat"), "{compact}");
+    app.set_input("/statusbar off");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let off = render_app_to_string(&app, 160, 32);
+    assert!(!off.contains("connected"), "{off}");
+    app.set_input("/statusbar full");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(render_app_to_string(&app, 160, 32).contains("Test Chat"));
+}
+
+#[test]
+fn interactive_queue_editor_paste_chips_and_editor_effect() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let mut app = boot_app_with(hermes_tui::AppOptions {
+        state_dir: Some(state_dir.path().to_path_buf()),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let sid = app.session_id.clone().unwrap();
+    app.on_event_params(&event("message.start", &sid, 1, json!({})));
+    for text in ["one", "two", "three", "four"] {
+        app.submit_prompt(text.to_owned());
+    }
+    assert_eq!(app.queued.len(), 4);
+    let rendered = render_app_to_string(&app, 100, 32);
+    assert!(rendered.contains("Queued (4)"), "{rendered}");
+    assert!(rendered.contains("1. one"), "{rendered}");
+    assert!(rendered.contains("… 1 more"), "{rendered}");
+
+    // Up cycles the queue and loads the row into the composer.
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.queue_edit, Some(0));
+    assert_eq!(app.input, "one");
+    assert!(render_app_to_string(&app, 100, 32).contains("editing #1"));
+    // Repeated Up advances through the queue (upstream cycleQueue direction).
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.queue_edit, Some(1));
+    assert_eq!(app.input, "two");
+    // Edit + Enter while busy updates the queued row in place.
+    type_text(&mut app, " edited");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Local {
+            action: hermes_tui::LocalAction::SaveState { .. }
+        }
+    )));
+    assert_eq!(app.queue_edit, None);
+    assert_eq!(app.input, "");
+    assert_eq!(app.queued[1], "two edited");
+
+    // Esc cancels a queue edit without altering the queue.
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.queue_edit, Some(0));
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.queue_edit, None);
+    assert_eq!(app.input, "");
+    assert_eq!(app.queued[0], "one");
+
+    // Ctrl+X while editing removes the queued row.
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.queue_edit, Some(1));
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    assert_eq!(app.queue_edit, None);
+    assert_eq!(
+        app.queued.iter().cloned().collect::<Vec<_>>(),
+        vec!["one", "three", "four"]
+    );
+
+    // Idle: Enter on an edited queued row removes it and submits it.
+    app.running = false;
+    app.streaming = None;
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.queue_edit, Some(0));
+    type_text(&mut app, " updated");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (_, params) = submit_effect(&effects);
+    assert_eq!(params["text"], "one updated");
+    assert_eq!(
+        app.queued.iter().cloned().collect::<Vec<_>>(),
+        vec!["three", "four"]
+    );
+
+    // /paste reads the clipboard through a local effect and reports failures.
+    app.set_input("/paste");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Local {
+            action: hermes_tui::LocalAction::ReadClipboard
+        }]
+    ));
+    app.on_clipboard_result(Err("no clipboard backend".to_owned()));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Clipboard paste failed"))
+    );
+    // Small pastes insert verbatim at the cursor; non-text/blank is rejected.
+    app.set_input("");
+    app.on_clipboard_result(Ok("   ".to_owned()));
+    assert_eq!(app.input, "");
+    assert_eq!(app.notice.as_deref(), Some("No usable text on clipboard"));
+    app.on_clipboard_result(Ok("hello\nworld".to_owned()));
+    assert_eq!(app.input, "hello\nworld");
+    assert!(app.paste_tokens.is_empty());
+
+    // Large multi-line pastes collapse into a chip, expand with Ctrl+P,
+    // keep edits inside the span, fold back, and expand on submit.
+    let large = (1..=6)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.set_input("");
+    app.on_clipboard_result(Ok(large.clone()));
+    assert!(app.input.contains("[[ "), "{}", app.input);
+    assert!(app.input.contains("[6 lines]"), "{}", app.input);
+    assert_eq!(app.paste_tokens.len(), 1);
+    assert_eq!(app.paste_tokens[0].text, large);
+    assert!(
+        render_app_to_string(&app, 100, 24).contains("[6 lines]"),
+        "{}",
+        render_app_to_string(&app, 100, 24)
+    );
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert_eq!(app.input, large);
+    assert!(app.paste_span.is_some());
+    assert!(app.paste_tokens.is_empty());
+    let _ = app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE));
+    assert_eq!(app.input, format!("{large}!"));
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(app.paste_span.is_none());
+    assert!(app.input.contains("[6 lines]"));
+    assert_eq!(app.paste_tokens.len(), 1);
+    assert_eq!(app.paste_tokens[0].text, format!("{large}!"));
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (_, params) = submit_effect(&effects);
+    assert_eq!(params["text"], format!("{large}!"));
+    assert!(app.paste_tokens.is_empty());
+
+    // Ctrl+G / Alt+G open $EDITOR; a non-empty edit submits when unchanged.
+    app.set_input("draft");
+    let effects = app.handle_key(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Local {
+            action: hermes_tui::LocalAction::EditText { initial }
+        }] if initial == "draft"
+    ));
+    let effects = app.on_editor_result("draft", Ok(Some("edited prompt\n".to_owned())));
+    let (_, params) = submit_effect(&effects);
+    assert_eq!(params["text"], "edited prompt");
+    assert_eq!(app.input, "");
+
+    app.set_input("alt draft");
+    let effects = app.handle_key(key(KeyCode::Char('g'), KeyModifiers::ALT));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Local {
+            action: hermes_tui::LocalAction::EditText { initial }
+        }] if initial == "alt draft"
+    ));
+    // Cancel and error leave the draft alone; editing with a changed draft queues.
+    app.on_editor_result("alt draft", Ok(None));
+    assert_eq!(app.input, "alt draft");
+    app.on_editor_result("alt draft", Err("boom".to_owned()));
+    assert_eq!(app.input, "alt draft");
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Editor failed: boom"))
+    );
+    app.set_input("changed draft");
+    let effects = app.on_editor_result("alt draft", Ok(Some("from editor".to_owned())));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Local {
+            action: hermes_tui::LocalAction::SaveState { .. }
+        }
+    )));
+    assert_eq!(app.queued.back().map(String::as_str), Some("from editor"));
+}
+
+#[test]
+fn approval_metadata_paging_and_clarify_revisit_multiselect_polish() {
+    let mut app = boot_app();
+    let sid = app.session_id.clone().unwrap();
+    let command = (1..=12)
+        .map(|index| format!("echo step {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.on_server_request(
+        json!("srq-approval-polish"),
+        "approval",
+        &json!({
+            "session_id": sid,
+            "description": "Run script",
+            "command": command,
+            "kind": "network",
+            "path": "/workspace/run.sh",
+            "host": "example.test",
+            "risk": "high"
+        }),
+    );
+    let first = render_app_to_string(&app, 100, 42);
+    assert!(first.contains("path: /workspace/run.sh"), "{first}");
+    assert!(first.contains("host: example.test"), "{first}");
+    assert!(first.contains("risk: high"), "{first}");
+    assert!(first.contains("lines 1–10 of 12"), "{first}");
+    assert!(first.contains("page 1/2"), "{first}");
+    app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE));
+    let second = render_app_to_string(&app, 100, 42);
+    assert!(second.contains("lines 11–12 of 12 (end)"), "{second}");
+    assert!(second.contains("page 2/2"), "{second}");
+    app.handle_key(key(KeyCode::Char('V'), KeyModifiers::NONE));
+    assert!(render_app_to_string(&app, 100, 42).contains("lines 1–10 of 12"));
+    // Esc denies and records history.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.prompts.is_empty());
+    assert_eq!(app.approval_history.len(), 1);
+
+    // Multi-select clarify: picked choices plus a typed Other become one JSON array.
+    app.on_server_request(
+        json!("srq-clarify-multi"),
+        "clarify",
+        &json!({
+            "session_id": sid,
+            "questions": [{
+                "qid": "q1",
+                "question": "Pick many",
+                "choices": ["A", "B"],
+                "multi_select": true
+            }]
+        }),
+    );
+    let rendered = render_app_to_string(&app, 100, 30);
+    assert!(rendered.contains("[ ] A"), "{rendered}");
+    assert!(rendered.contains("[ ] B"), "{rendered}");
+    app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    type_text(&mut app, "custom");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let result = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Respond { result, .. } => Some(result.clone()),
+            _ => None,
+        })
+        .expect("clarify response");
+    assert_eq!(result["answers"]["q1"], r#"["A","B","custom"]"#);
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Pick many → A, B, custom"))
+    );
+
+    // Prefilled answers restore the right cursor/Other state across Tab revisits.
+    app.on_server_request(
+        json!("srq-clarify-revisit"),
+        "clarify",
+        &json!({
+            "session_id": sid,
+            "questions": [
+                {"qid": "q1", "question": "Colour", "choices": ["red", "blue"]},
+                {"qid": "q2", "question": "Reason"}
+            ],
+            "answers": {"q1": "blue", "q2": "because"}
+        }),
+    );
+    assert!(matches!(
+        app.visible_prompt().map(|prompt| &prompt.kind),
+        Some(hermes_tui::PromptKind::Clarify(clarify)) if clarify.active == 0 && clarify.selected == 1
+    ));
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(matches!(
+        app.visible_prompt().map(|prompt| &prompt.kind),
+        Some(hermes_tui::PromptKind::Clarify(clarify))
+            if clarify.active == 1 && clarify.custom == "because" && !clarify.typing
+    ));
+    // Enter on the prefilled free-text answer enters edit mode with its text staged.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.visible_prompt().map(|prompt| &prompt.kind),
+        Some(hermes_tui::PromptKind::Clarify(clarify))
+            if clarify.typing && clarify.custom == "because"
+    ));
+    type_text(&mut app, "!");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let result = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Respond { result, .. } => Some(result.clone()),
+            _ => None,
+        })
+        .expect("clarify submit");
+    assert_eq!(result["answers"]["q1"], "blue");
+    assert_eq!(result["answers"]["q2"], "because!");
+}

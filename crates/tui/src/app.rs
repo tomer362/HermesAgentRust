@@ -18,12 +18,20 @@ use crate::catalog::{
     apply_completion, byte_offset_for_char_index, completion_request_for_input,
     parse_completion_result,
 };
+use crate::mcp_interactive::{McpInteractiveUi, parse_pending_requests};
+use crate::paste::{
+    ExpandedPaste, PasteSpan, PasteToken, collapse_paste_span, expand_paste_chip,
+    expand_paste_tokens, insert_at_cursor, inside_span, paste_token_label, prune_tokens,
+    shift_span, should_collapse_paste, strip_trailing_paste_newlines, trim_tokens,
+};
 use crate::protocol::{
-    ApprovalPrompt, ClarifyPrompt, ClarifyQuestion, ControlSnapshot, EventsSinceResult,
-    GatewayEvent, SessionInfo, SessionRow, SubagentEntry, ToolStatus, ToolTrace, UsageSummary,
-    ValuePrompt, compact_args, parse_control_snapshot, parse_event_params, parse_events_since,
+    ApprovalPrompt, ClarifyPrompt, ClarifyQuestion, ContextUsage, ControlSnapshot,
+    EventsSinceResult, GatewayEvent, SessionInfo, SessionRow, SubagentEntry, TodoSnapshot,
+    ToolStatus, ToolTrace, UsageSummary, ValuePrompt, clarify_revisit_state, compact_args,
+    parse_context_usage, parse_control_snapshot, parse_event_params, parse_events_since,
     parse_open_requests, parse_server_request, parse_session_create_result, parse_session_history,
-    parse_session_list, parse_session_snapshot, parse_subagent_list, truncate_chars,
+    parse_session_list, parse_session_snapshot, parse_subagent_list, parse_subagent_tail,
+    truncate_chars,
 };
 use crate::state::{self, TuiState, UNBOUND_QUEUE_KEY};
 use crate::theme::{Theme, ThemeName};
@@ -31,6 +39,9 @@ use crate::theme::{Theme, ThemeName};
 pub const RECOVERY_LIMIT: usize = 3;
 pub const RECOVERY_WINDOW_MS: u64 = 60_000;
 pub const APPROVAL_HISTORY_LIMIT: usize = 50;
+pub const ACTIVITY_LIMIT: usize = 8;
+pub const AGENT_POLL_INTERVAL_MS: u64 = 1_500;
+pub const STATS_POLL_INTERVAL_MS: u64 = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashCommandDef {
@@ -234,6 +245,36 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         description: "copy an assistant reply to the clipboard",
     },
     SlashCommandDef {
+        name: "paste",
+        aliases: &[],
+        args_hint: "",
+        description: "paste clipboard text into the composer",
+    },
+    SlashCommandDef {
+        name: "editor",
+        aliases: &[],
+        args_hint: "",
+        description: "compose the prompt in $VISUAL/$EDITOR",
+    },
+    SlashCommandDef {
+        name: "agents",
+        aliases: &["subagents"],
+        args_hint: "[dock|refresh|collapse|expand]",
+        description: "open the subagent roster or tail/steer/interrupt agents",
+    },
+    SlashCommandDef {
+        name: "todo",
+        aliases: &["tasks"],
+        args_hint: "[collapse|expand|status]",
+        description: "inspect or toggle the task checklist panel",
+    },
+    SlashCommandDef {
+        name: "statusbar",
+        aliases: &[],
+        args_hint: "[full|compact|off]",
+        description: "set the footer status bar mode",
+    },
+    SlashCommandDef {
         name: "export",
         aliases: &["save"],
         args_hint: "[path]",
@@ -410,10 +451,63 @@ pub struct TranscriptSearchState {
     pub matches: Vec<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatusBarMode {
+    #[default]
+    Full,
+    Compact,
+    Off,
+}
+
+impl StatusBarMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "full" | "on" | "top" | "bottom" => Some(Self::Full),
+            "compact" => Some(Self::Compact),
+            "off" | "hide" | "hidden" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Compact => "compact",
+            Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentTailView {
+    pub subagent_id: String,
+    pub available: bool,
+    pub text: String,
+    pub truncated: bool,
+    pub loading: bool,
+    pub scroll: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSteerEditor {
+    pub subagent_id: String,
+    pub input: String,
+    pub in_flight: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentsPanelState {
+    pub selected: usize,
+    pub tail: Option<SubagentTailView>,
+    pub steer: Option<AgentSteerEditor>,
+    pub status: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanelState {
     ModelPicker(ModelPickerState),
     TranscriptSearch(TranscriptSearchState),
+    Agents(AgentsPanelState),
     Help,
 }
 
@@ -552,6 +646,7 @@ pub enum PromptKind {
     Approval(ApprovalUi),
     Clarify(ClarifyUi),
     Value(ValueUi),
+    McpInteractive(McpInteractiveUi),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -564,6 +659,8 @@ pub struct PendingPrompt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalAction {
     CopyText { text: String },
+    ReadClipboard,
+    EditText { initial: String },
     WriteFile { path: String, content: String },
     SaveState { dir: PathBuf, state: TuiState },
 }
@@ -689,6 +786,22 @@ pub enum RequestTag {
     SubagentList {
         session_id: String,
     },
+    SubagentTail {
+        session_id: String,
+        subagent_id: String,
+    },
+    SubagentSteer {
+        session_id: String,
+        subagent_id: String,
+        text: String,
+    },
+    SubagentInterrupt {
+        session_id: String,
+        subagent_id: String,
+    },
+    SessionStats {
+        session_id: String,
+    },
     ApprovalTell {
         session_id: String,
         prompt_id: Value,
@@ -698,6 +811,14 @@ pub enum RequestTag {
         prompt_id: Value,
         question_id: String,
         answer: String,
+    },
+    McpInteractivePoll,
+    McpInteractiveRespond {
+        id: String,
+        result: Value,
+    },
+    McpInteractiveCancel {
+        id: String,
     },
 }
 
@@ -810,6 +931,21 @@ pub struct App {
     pub subagents: Vec<SubagentEntry>,
     pub approval_history: VecDeque<ApprovalDecision>,
     pub clarify_lock_supported: bool,
+    mcp_poll_in_flight: bool,
+    mcp_poll_supported: bool,
+    pub status_bar: StatusBarMode,
+    pub todos: Option<TodoSnapshot>,
+    pub todo_collapsed: bool,
+    pub context: Option<ContextUsage>,
+    pub activity: VecDeque<String>,
+    pub agents_dock_collapsed: bool,
+    pub queue_edit: Option<usize>,
+    pub paste_tokens: Vec<PasteToken>,
+    pub paste_span: Option<PasteSpan>,
+    pub now_ms: u64,
+    pub turn_started_ms: Option<u64>,
+    last_agent_poll_ms: Option<u64>,
+    last_stats_poll_ms: Option<u64>,
     theme_sync_available: bool,
     theme_env_pinned: bool,
     auto_resume_recent: Option<bool>,
@@ -842,6 +978,11 @@ impl App {
             .initial_theme
             .or_else(|| options.initial_state.theme_name());
         let theme = theme_name.map(Theme::from_name).unwrap_or_default();
+        let status_bar = options
+            .initial_state
+            .status_bar_mode()
+            .and_then(StatusBarMode::parse)
+            .unwrap_or_default();
         Self {
             connection: ConnectionState::Connecting,
             session_id: None,
@@ -875,6 +1016,21 @@ impl App {
             subagents: Vec::new(),
             approval_history: VecDeque::new(),
             clarify_lock_supported: false,
+            mcp_poll_in_flight: false,
+            mcp_poll_supported: true,
+            status_bar,
+            todos: None,
+            todo_collapsed: false,
+            context: None,
+            activity: VecDeque::new(),
+            agents_dock_collapsed: false,
+            queue_edit: None,
+            paste_tokens: Vec::new(),
+            paste_span: None,
+            now_ms: 0,
+            turn_started_ms: None,
+            last_agent_poll_ms: None,
+            last_stats_poll_ms: None,
             theme_sync_available: false,
             theme_env_pinned: options.theme_env_pinned,
             auto_resume_recent: options.auto_resume_recent,
@@ -919,6 +1075,12 @@ impl App {
         let key = self.queue_key();
         let items: Vec<String> = self.queued.iter().cloned().collect();
         self.persisted_state.set_queue(&key, &items);
+        if self
+            .queue_edit
+            .is_some_and(|index| index >= self.queued.len())
+        {
+            self.queue_edit = None;
+        }
     }
 
     fn queue_save_effects(&mut self) -> Vec<Effect> {
@@ -1002,6 +1164,8 @@ impl App {
         self.completions.clear();
         self.completion_input_seen.clear();
         self.completion_replace_from = 0;
+        self.paste_span = None;
+        self.paste_tokens.clear();
     }
 
     fn push_assistant_entry(&mut self, text: String, tools: Vec<ToolTrace>, reasoning: String) {
@@ -1207,9 +1371,81 @@ impl App {
         self.completions.get(index).cloned()
     }
 
-    pub fn on_connected(&mut self, _now_ms: u64) -> Vec<Effect> {
+    /// Poll the shared host interactive registry when connected and no poll is already in
+    /// flight. Bounded by the caller's ticker and disabled after an unsupported-method reply.
+    pub fn poll_mcp_interactive(&mut self) -> Vec<Effect> {
+        if !matches!(self.connection, ConnectionState::Connected)
+            || self.mcp_poll_in_flight
+            || !self.mcp_poll_supported
+        {
+            return Vec::new();
+        }
+        self.mcp_poll_in_flight = true;
+        vec![Effect::Request {
+            tag: RequestTag::McpInteractivePoll,
+            method: "mcp.interactive.pending".to_owned(),
+            params: json!({}),
+        }]
+    }
+
+    fn remove_mcp_interactive_prompt(&mut self, id: &str) {
+        self.prompts.retain(|prompt| {
+            !matches!(
+                &prompt.kind,
+                PromptKind::McpInteractive(ui) if ui.request.id == id
+            )
+        });
+    }
+
+    fn sync_mcp_interactive_prompts(&mut self, value: &Value) {
+        let requests = parse_pending_requests(value);
+        let incoming: BTreeSet<String> =
+            requests.iter().map(|request| request.id.clone()).collect();
+        self.prompts.retain(|prompt| match &prompt.kind {
+            PromptKind::McpInteractive(ui) => incoming.contains(&ui.request.id),
+            _ => true,
+        });
+        let mut existing: BTreeSet<String> = self
+            .prompts
+            .iter()
+            .filter_map(|prompt| match &prompt.kind {
+                PromptKind::McpInteractive(ui) => Some(ui.request.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut added = false;
+        for request in requests {
+            if !existing.insert(request.id.clone()) {
+                continue;
+            }
+            // Never collide with an in-flight server-request prompt id.
+            if self
+                .prompts
+                .iter()
+                .any(|prompt| prompt.id == json!(request.id))
+            {
+                continue;
+            }
+            self.prompts.push(PendingPrompt {
+                id: json!(request.id.clone()),
+                session_id: None,
+                kind: PromptKind::McpInteractive(McpInteractiveUi::new(request)),
+            });
+            added = true;
+        }
+        if added && self.notice.is_none() {
+            self.set_notice("MCP request waiting");
+        }
+    }
+
+    pub fn on_connected(&mut self, now_ms: u64) -> Vec<Effect> {
         self.connection = ConnectionState::Connected;
         self.connected_once = true;
+        self.now_ms = now_ms;
+        self.last_agent_poll_ms = None;
+        self.last_stats_poll_ms = None;
+        self.mcp_poll_in_flight = false;
+        self.mcp_poll_supported = true;
         self.notice = None;
         let mut effects = vec![Effect::Request {
             tag: RequestTag::ClientCapabilities,
@@ -1300,6 +1536,83 @@ impl App {
         }
     }
 
+    fn subagent_tail_effect(session_id: &str, subagent_id: &str) -> Effect {
+        Effect::Request {
+            tag: RequestTag::SubagentTail {
+                session_id: session_id.to_owned(),
+                subagent_id: subagent_id.to_owned(),
+            },
+            method: "subagent.tail".to_owned(),
+            params: json!({ "session_id": session_id, "subagent_id": subagent_id }),
+        }
+    }
+
+    fn subagent_steer_effect(session_id: &str, subagent_id: &str, text: &str) -> Effect {
+        Effect::Request {
+            tag: RequestTag::SubagentSteer {
+                session_id: session_id.to_owned(),
+                subagent_id: subagent_id.to_owned(),
+                text: text.to_owned(),
+            },
+            method: "subagent.steer".to_owned(),
+            params: json!({
+                "session_id": session_id,
+                "subagent_id": subagent_id,
+                "text": text,
+            }),
+        }
+    }
+
+    fn subagent_interrupt_effect(session_id: &str, subagent_id: &str) -> Effect {
+        Effect::Request {
+            tag: RequestTag::SubagentInterrupt {
+                session_id: session_id.to_owned(),
+                subagent_id: subagent_id.to_owned(),
+            },
+            method: "subagent.interrupt".to_owned(),
+            params: json!({ "session_id": session_id, "subagent_id": subagent_id }),
+        }
+    }
+
+    fn session_stats_effect(session_id: &str) -> Effect {
+        Effect::Request {
+            tag: RequestTag::SessionStats {
+                session_id: session_id.to_owned(),
+            },
+            method: "session.stats".to_owned(),
+            params: json!({ "session_id": session_id }),
+        }
+    }
+
+    /// Periodic client tick (called by the terminal loop's ticker; tests call
+    /// it with explicit timestamps): advances the spinner/elapsed clock and
+    /// refreshes `subagent.list` / `session.stats` on bounded intervals.
+    pub fn on_tick(&mut self, now_ms: u64) -> Vec<Effect> {
+        self.now_ms = now_ms;
+        if !matches!(self.connection, ConnectionState::Connected) {
+            return Vec::new();
+        }
+        let Some(session_id) = self.session_id.clone() else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        if self
+            .last_agent_poll_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= AGENT_POLL_INTERVAL_MS)
+        {
+            self.last_agent_poll_ms = Some(now_ms);
+            effects.push(Self::subagent_list_effect(&session_id));
+        }
+        if self
+            .last_stats_poll_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= STATS_POLL_INTERVAL_MS)
+        {
+            self.last_stats_poll_ms = Some(now_ms);
+            effects.push(Self::session_stats_effect(&session_id));
+        }
+        effects
+    }
+
     fn create_params(&self, title: Option<&str>) -> Value {
         let mut params = Map::new();
         if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
@@ -1336,6 +1649,7 @@ impl App {
     }
 
     pub fn on_disconnected(&mut self, reason: &str, now_ms: u64) -> Vec<Effect> {
+        self.mcp_poll_in_flight = false;
         if !self.prompts.is_empty() {
             let removed = std::mem::take(&mut self.prompts);
             for prompt in removed {
@@ -1464,6 +1778,9 @@ impl App {
             GatewayEvent::Ready { .. } => Vec::new(),
             GatewayEvent::MessageStart { .. } => {
                 self.running = true;
+                if self.turn_started_ms.is_none() {
+                    self.turn_started_ms = Some(self.now_ms);
+                }
                 if self.streaming.is_none() {
                     self.streaming = Some(StreamingTurn::default());
                 }
@@ -1514,9 +1831,13 @@ impl App {
                 name,
                 result_summary,
                 blocked,
+                todo,
                 ..
             } => {
                 self.flush_abandoned_clarify("timed out");
+                if let Some(todo) = todo {
+                    self.set_todo_snapshot(todo);
+                }
                 let streaming = self.streaming.get_or_insert_with(StreamingTurn::default);
                 let status = if blocked {
                     ToolStatus::Blocked
@@ -1546,6 +1867,7 @@ impl App {
             GatewayEvent::MessageComplete {
                 text,
                 usage,
+                context,
                 status,
                 error,
                 recoverable,
@@ -1553,7 +1875,15 @@ impl App {
                 ..
             } => {
                 self.flush_abandoned_clarify("timed out");
-                self.complete_turn(text, usage, &status, error, recoverable, response_previewed)
+                self.complete_turn(
+                    text,
+                    usage,
+                    context,
+                    &status,
+                    error,
+                    recoverable,
+                    response_previewed,
+                )
             }
             GatewayEvent::RequestCancel { .. } => Vec::new(),
             GatewayEvent::McpProgress {
@@ -1580,15 +1910,57 @@ impl App {
                 self.control = Some(control);
                 Vec::new()
             }
+            GatewayEvent::TodoUpdated { todo, .. } => {
+                self.set_todo_snapshot(todo);
+                Vec::new()
+            }
+            GatewayEvent::SessionUsage { usage, .. } => {
+                self.merge_context(usage);
+                Vec::new()
+            }
             GatewayEvent::StatusUpdate { kind, text, .. } => {
                 if !text.trim().is_empty() {
                     let _ = kind;
+                    self.push_activity(text.clone());
                     self.set_notice(text.clone());
                     self.append_system(text);
                 }
                 Vec::new()
             }
             GatewayEvent::Unknown { .. } => Vec::new(),
+        }
+    }
+
+    fn set_todo_snapshot(&mut self, todo: TodoSnapshot) {
+        if todo.todos.is_empty() && todo.revision == 0 {
+            self.todos = None;
+        } else {
+            self.todos = Some(todo);
+        }
+    }
+
+    fn merge_context(&mut self, usage: ContextUsage) {
+        if !usage.present {
+            return;
+        }
+        if let Some(current) = self.context.as_mut() {
+            current.merge_from(usage);
+        } else {
+            self.context = Some(usage);
+        }
+    }
+
+    fn push_activity(&mut self, text: String) {
+        let text = truncate_chars(text.trim(), 160);
+        if text.is_empty() {
+            return;
+        }
+        if self.activity.back().is_some_and(|last| last == &text) {
+            return;
+        }
+        self.activity.push_back(text);
+        while self.activity.len() > ACTIVITY_LIMIT {
+            self.activity.pop_front();
         }
     }
 
@@ -1629,16 +2001,22 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn complete_turn(
         &mut self,
         payload_text: String,
         usage: Option<UsageSummary>,
+        context: Option<ContextUsage>,
         status: &str,
         error: Option<String>,
         recoverable: bool,
         _response_previewed: bool,
     ) -> Vec<Effect> {
         self.running = false;
+        self.turn_started_ms = None;
+        if let Some(context) = context {
+            self.merge_context(context);
+        }
         let streaming = self.streaming.take().unwrap_or_default();
         let final_text = if payload_text.trim().is_empty() {
             streaming.text
@@ -1685,6 +2063,9 @@ impl App {
         self.notice = None;
         let mut effects = Vec::new();
         if let Some(next) = self.queued.pop_front() {
+            if self.queue_edit == Some(0) {
+                self.queue_edit = None;
+            }
             self.set_notice(format!(
                 "Sending queued message ({} left)",
                 self.queued.len()
@@ -2511,7 +2892,195 @@ impl App {
                 }
                 if let Ok(value) = result {
                     self.subagents = parse_subagent_list(&value);
+                    if let Some(PanelState::Agents(panel)) = self.panel.as_mut() {
+                        let len = self.subagents.len();
+                        panel.selected = panel.selected.min(len.saturating_sub(1));
+                    }
+                } else if let Err(error) = result
+                    && let Some(PanelState::Agents(panel)) = self.panel.as_mut()
+                {
+                    panel.status = Some(format!("Roster refresh failed: {error}"));
                 }
+                Vec::new()
+            }
+            RequestTag::SubagentTail {
+                session_id,
+                subagent_id,
+            } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                let tail = match result {
+                    Ok(value) => {
+                        let parsed = parse_subagent_tail(&value);
+                        SubagentTailView {
+                            subagent_id: if parsed.subagent_id.is_empty() {
+                                subagent_id
+                            } else {
+                                parsed.subagent_id
+                            },
+                            available: parsed.available,
+                            text: parsed.text,
+                            truncated: parsed.truncated,
+                            loading: false,
+                            scroll: 0,
+                        }
+                    }
+                    Err(error) => SubagentTailView {
+                        subagent_id,
+                        available: false,
+                        text: format!("Transcript unavailable: {error}"),
+                        truncated: false,
+                        loading: false,
+                        scroll: 0,
+                    },
+                };
+                if let Some(PanelState::Agents(panel)) = self.panel.as_mut()
+                    && panel
+                        .tail
+                        .as_ref()
+                        .is_none_or(|current| current.subagent_id == tail.subagent_id)
+                {
+                    panel.tail = Some(tail);
+                }
+                Vec::new()
+            }
+            RequestTag::SubagentSteer {
+                session_id,
+                subagent_id,
+                text,
+            } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                let mut effects = Vec::new();
+                let mut refresh = false;
+                match result {
+                    Ok(value) => {
+                        let status = value
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("rejected");
+                        let accepted = status == "queued";
+                        if accepted {
+                            self.append_system(format!(
+                                "Steer queued for agent {}: {}",
+                                short_agent_id_label(&subagent_id, &self.subagents),
+                                truncate_chars(&text, 80)
+                            ));
+                            self.set_notice(format!(
+                                "Steer queued for {}",
+                                short_agent_id_label(&subagent_id, &self.subagents)
+                            ));
+                        } else {
+                            self.set_notice("Subagent is not accepting steering");
+                        }
+                        if let Some(PanelState::Agents(panel)) = self.panel.as_mut() {
+                            if let Some(editor) = panel.steer.as_mut() {
+                                editor.in_flight = false;
+                                if accepted {
+                                    panel.steer = None;
+                                }
+                            }
+                            panel.status = Some(if accepted {
+                                format!("Steer queued for {subagent_id}")
+                            } else {
+                                "Agent rejected the steer (not accepting)".to_owned()
+                            });
+                        }
+                        refresh = accepted;
+                    }
+                    Err(error) => {
+                        self.append_error(format!("subagent.steer failed: {error}"));
+                        self.set_notice("Subagent steer failed");
+                        if let Some(PanelState::Agents(panel)) = self.panel.as_mut() {
+                            if let Some(editor) = panel.steer.as_mut() {
+                                editor.in_flight = false;
+                            }
+                            panel.status = Some(format!("Steer failed: {error}"));
+                        }
+                    }
+                }
+                if refresh {
+                    effects.push(Self::subagent_list_effect(&session_id));
+                }
+                effects
+            }
+            RequestTag::SubagentInterrupt {
+                session_id,
+                subagent_id,
+            } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(value) => {
+                        let found = value.get("found").and_then(Value::as_bool).unwrap_or(false);
+                        let label = short_agent_id_label(&subagent_id, &self.subagents);
+                        let message = if found {
+                            format!("Interrupted agent {label}")
+                        } else {
+                            format!("Agent {label} not found or already finished")
+                        };
+                        self.set_notice(message.clone());
+                        if let Some(PanelState::Agents(panel)) = self.panel.as_mut() {
+                            panel.status = Some(message);
+                        }
+                    }
+                    Err(error) => {
+                        self.append_error(format!("subagent.interrupt failed: {error}"));
+                        self.set_notice("Subagent interrupt failed");
+                        if let Some(PanelState::Agents(panel)) = self.panel.as_mut() {
+                            panel.status = Some(format!("Interrupt failed: {error}"));
+                        }
+                    }
+                }
+                vec![Self::subagent_list_effect(&session_id)]
+            }
+            RequestTag::SessionStats { session_id } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                if let Ok(value) = result
+                    && let Some(usage) = parse_context_usage(&value)
+                {
+                    self.merge_context(usage);
+                }
+                Vec::new()
+            }
+            RequestTag::McpInteractivePoll => {
+                self.mcp_poll_in_flight = false;
+                match result {
+                    Ok(value) => {
+                        self.sync_mcp_interactive_prompts(&value);
+                    }
+                    Err(error) => {
+                        if error.code == -32601 {
+                            self.mcp_poll_supported = false;
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            RequestTag::McpInteractiveRespond { id, result: _ } => {
+                match result {
+                    Ok(_) => {
+                        self.remove_mcp_interactive_prompt(&id);
+                        if self.notice.as_deref() == Some("MCP request waiting") {
+                            self.notice = None;
+                        }
+                    }
+                    Err(error) => {
+                        self.set_notice(format!("MCP request failed: {error}"));
+                    }
+                }
+                Vec::new()
+            }
+            RequestTag::McpInteractiveCancel { id } => {
+                if let Err(error) = result {
+                    self.set_notice(format!("MCP cancel failed: {error}"));
+                }
+                self.remove_mcp_interactive_prompt(&id);
                 Vec::new()
             }
         }
@@ -2545,6 +3114,15 @@ impl App {
         self.control = None;
         self.subagents.clear();
         self.approval_history.clear();
+        self.todos = created.todo_state;
+        self.context = None;
+        self.activity.clear();
+        self.queue_edit = None;
+        self.paste_span = None;
+        self.paste_tokens.clear();
+        self.turn_started_ms = None;
+        self.last_agent_poll_ms = Some(self.now_ms);
+        self.last_stats_poll_ms = Some(self.now_ms);
         if announce {
             self.append_system(format!("Started session {}", short_id(&created.session_id)));
         }
@@ -2560,6 +3138,7 @@ impl App {
             self.catalog_effect(Some(&created.session_id)),
             Self::control_read_effect(&created.session_id),
             Self::subagent_list_effect(&created.session_id),
+            Self::session_stats_effect(&created.session_id),
         ];
         effects.extend(self.save_state_effects());
         effects
@@ -2605,6 +3184,7 @@ impl App {
             effects.push(self.catalog_effect(Some(&sid)));
             effects.push(Self::control_read_effect(&sid));
             effects.push(Self::subagent_list_effect(&sid));
+            effects.push(Self::session_stats_effect(&sid));
             return effects;
         }
         let sid = snapshot.session_id.clone();
@@ -2622,6 +3202,15 @@ impl App {
         self.control = None;
         self.subagents.clear();
         self.approval_history.clear();
+        self.todos = snapshot.todo_state;
+        self.context = None;
+        self.activity.clear();
+        self.queue_edit = None;
+        self.paste_span = None;
+        self.paste_tokens.clear();
+        self.turn_started_ms = None;
+        self.last_agent_poll_ms = Some(self.now_ms);
+        self.last_stats_poll_ms = Some(self.now_ms);
         let restored = self.restore_queue_for(&sid);
         if announce {
             let title = self
@@ -2653,6 +3242,7 @@ impl App {
         effects.push(self.catalog_effect(Some(&sid)));
         effects.push(Self::control_read_effect(&sid));
         effects.push(Self::subagent_list_effect(&sid));
+        effects.push(Self::session_stats_effect(&sid));
         effects.extend(self.save_state_effects());
         effects
     }
@@ -2853,6 +3443,57 @@ impl App {
     }
 
     fn handle_prompt_key(&mut self, index: usize, key: KeyEvent) -> Vec<Effect> {
+        if let PromptKind::McpInteractive(ui) = &self.prompts[index].kind {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let request_id = ui.request.id.clone();
+            let accept = ui.accept_result();
+            let decline = ui.decline_result();
+            let cancel = ui.cancel_result();
+            let respond = |id: &str, result: Value| Effect::Request {
+                tag: RequestTag::McpInteractiveRespond {
+                    id: id.to_owned(),
+                    result: result.clone(),
+                },
+                method: "mcp.interactive.respond".to_owned(),
+                params: json!({"id": id, "result": result}),
+            };
+            let cancel_effect = |id: &str| Effect::Request {
+                tag: RequestTag::McpInteractiveCancel { id: id.to_owned() },
+                method: "mcp.interactive.cancel".to_owned(),
+                params: json!({"id": id}),
+            };
+            let dismiss = |app: &mut Self| {
+                app.prompts.remove(index);
+                if app.notice.as_deref() == Some("MCP request waiting") {
+                    app.notice = None;
+                }
+            };
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('a' | 'A') if !ctrl => {
+                    if let Some(result) = accept {
+                        dismiss(self);
+                        return vec![respond(&request_id, result)];
+                    }
+                    self.set_notice("This MCP request needs the full surface; decline or cancel");
+                    return Vec::new();
+                }
+                KeyCode::Esc | KeyCode::Char('d' | 'D') if !ctrl => {
+                    dismiss(self);
+                    return vec![match decline {
+                        Some(result) => respond(&request_id, result),
+                        None => cancel_effect(&request_id),
+                    }];
+                }
+                KeyCode::Char('c' | 'C') => {
+                    dismiss(self);
+                    return vec![match cancel {
+                        Some(result) => respond(&request_id, result),
+                        None => cancel_effect(&request_id),
+                    }];
+                }
+                _ => return Vec::new(),
+            }
+        }
         if matches!(self.prompts[index].kind, PromptKind::Approval(_)) {
             let action = match &mut self.prompts[index].kind {
                 PromptKind::Approval(approval) => approval.handle_key(&key),
@@ -2980,7 +3621,7 @@ impl App {
             let reply = match &mut self.prompts[index].kind {
                 PromptKind::Clarify(clarify) => clarify.handle_key(&key),
                 PromptKind::Value(value_prompt) => value_prompt.handle_key(&key),
-                PromptKind::Approval(_) => None,
+                PromptKind::Approval(_) | PromptKind::McpInteractive(_) => None,
             };
             match reply {
                 Some(result) => {
@@ -3465,6 +4106,9 @@ impl App {
             }
             return Vec::new();
         }
+        if matches!(self.panel, Some(PanelState::Agents(_))) {
+            return self.handle_agents_panel_key(key);
+        }
         if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
             self.panel = None;
             self.notice = None;
@@ -3528,6 +4172,223 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn open_agents_panel(&mut self) -> Vec<Effect> {
+        self.panel = Some(PanelState::Agents(AgentsPanelState::default()));
+        self.set_notice(
+            "Agents (↑/↓ select · Enter/t tail · s steer · x interrupt · X all · r refresh · Esc close)",
+        );
+        self.session_id
+            .clone()
+            .map(|session_id| Self::subagent_list_effect(&session_id))
+            .into_iter()
+            .collect()
+    }
+
+    pub fn selected_subagent(&self) -> Option<&SubagentEntry> {
+        let Some(PanelState::Agents(panel)) = self.panel.as_ref() else {
+            return None;
+        };
+        self.subagents
+            .get(panel.selected.min(self.subagents.len().saturating_sub(1)))
+    }
+
+    fn handle_agents_panel_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(session_id) = self.session_id.clone() else {
+            if key.code == KeyCode::Esc {
+                self.panel = None;
+                self.notice = None;
+            }
+            return Vec::new();
+        };
+        let Some(PanelState::Agents(panel)) = self.panel.as_mut() else {
+            return Vec::new();
+        };
+        // Steer editor subview.
+        if let Some(editor) = panel.steer.as_mut() {
+            if editor.in_flight {
+                return Vec::new();
+            }
+            if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
+                let subagent_id = editor.subagent_id.clone();
+                panel.steer = None;
+                panel.status = Some(format!("Steer cancelled for {subagent_id}"));
+                return Vec::new();
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    let text = editor.input.trim().to_owned();
+                    if text.is_empty() {
+                        panel.status = Some("Steer instruction cannot be empty".to_owned());
+                        return Vec::new();
+                    }
+                    editor.in_flight = true;
+                    let subagent_id = editor.subagent_id.clone();
+                    panel.status = Some(format!("Sending steer to {subagent_id}…"));
+                    return vec![Self::subagent_steer_effect(
+                        &session_id,
+                        &subagent_id,
+                        &text,
+                    )];
+                }
+                KeyCode::Backspace => {
+                    editor.input.pop();
+                }
+                KeyCode::Char(ch) if !ctrl => editor.input.push(ch),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        // Tail viewer subview.
+        if let Some(tail) = panel.tail.as_mut() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    panel.tail = None;
+                    panel.status = None;
+                }
+                KeyCode::Char('t') if !ctrl => {
+                    panel.tail = None;
+                    panel.status = None;
+                }
+                KeyCode::PageUp => {
+                    tail.scroll = tail.scroll.saturating_add(8);
+                }
+                KeyCode::PageDown => {
+                    tail.scroll = tail.scroll.saturating_sub(8);
+                }
+                KeyCode::Home => tail.scroll = usize::MAX / 2,
+                KeyCode::End => tail.scroll = 0,
+                KeyCode::Char('r' | 'R') if !ctrl => {
+                    let subagent_id = tail.subagent_id.clone();
+                    tail.loading = true;
+                    panel.status = Some(format!("Refreshing transcript for {subagent_id}…"));
+                    return vec![Self::subagent_tail_effect(&session_id, &subagent_id)];
+                }
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
+            self.panel = None;
+            self.notice = None;
+            return Vec::new();
+        }
+        let len = self.subagents.len();
+        let mut tail_target: Option<String> = None;
+        let mut refresh = false;
+        let mut interrupts: Vec<String> = Vec::new();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                panel.selected = panel.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    panel.selected = (panel.selected + 1).min(len - 1);
+                }
+            }
+            KeyCode::Home => panel.selected = 0,
+            KeyCode::End => panel.selected = len.saturating_sub(1),
+            KeyCode::Char('r' | 'R') if !ctrl => {
+                refresh = true;
+                panel.status = Some("Refreshing roster…".to_owned());
+            }
+            KeyCode::Char('t' | 'T') if !ctrl => {
+                if let Some(agent) = self
+                    .subagents
+                    .get(panel.selected.min(len.saturating_sub(1)))
+                    .filter(|_| len > 0)
+                {
+                    tail_target = Some(agent.id.clone());
+                } else {
+                    panel.status = Some("No subagent selected".to_owned());
+                }
+            }
+            KeyCode::Char('s' | 'S') if !ctrl => {
+                if let Some(agent) = self
+                    .subagents
+                    .get(panel.selected.min(len.saturating_sub(1)))
+                    .filter(|_| len > 0)
+                {
+                    if !agent.is_active() || !agent.accepting_steer {
+                        panel.status = Some(format!(
+                            "Agent {} is not accepting steering",
+                            short_agent_id_label(&agent.id, &self.subagents)
+                        ));
+                    } else {
+                        panel.steer = Some(AgentSteerEditor {
+                            subagent_id: agent.id.clone(),
+                            input: String::new(),
+                            in_flight: false,
+                        });
+                        panel.status =
+                            Some("Type steer instruction (Enter send · Esc cancel)".to_owned());
+                    }
+                } else {
+                    panel.status = Some("No subagent selected".to_owned());
+                }
+            }
+            KeyCode::Char('x') if !ctrl => {
+                if let Some(agent) = self
+                    .subagents
+                    .get(panel.selected.min(len.saturating_sub(1)))
+                    .filter(|_| len > 0)
+                {
+                    interrupts.push(agent.id.clone());
+                    panel.status = Some(format!("Interrupting agent {}…", agent.id));
+                } else {
+                    panel.status = Some("No subagent selected".to_owned());
+                }
+            }
+            KeyCode::Char('X') => {
+                interrupts = self
+                    .subagents
+                    .iter()
+                    .filter(|agent| agent.is_active())
+                    .map(|agent| agent.id.clone())
+                    .collect();
+                panel.status = Some(if interrupts.is_empty() {
+                    "No active agents to interrupt".to_owned()
+                } else {
+                    format!("Interrupting {} active agent(s)…", interrupts.len())
+                });
+            }
+            KeyCode::Enter => {
+                if let Some(agent) = self
+                    .subagents
+                    .get(panel.selected.min(len.saturating_sub(1)))
+                    .filter(|_| len > 0)
+                {
+                    tail_target = Some(agent.id.clone());
+                } else {
+                    panel.status = Some("No subagent selected".to_owned());
+                }
+            }
+            _ => {}
+        }
+        if refresh {
+            return vec![Self::subagent_list_effect(&session_id)];
+        }
+        if let Some(subagent_id) = tail_target {
+            panel.tail = Some(SubagentTailView {
+                subagent_id: subagent_id.clone(),
+                available: false,
+                text: String::new(),
+                truncated: false,
+                loading: true,
+                scroll: 0,
+            });
+            panel.status = Some(format!("Loading transcript for {subagent_id}…"));
+            return vec![Self::subagent_tail_effect(&session_id, &subagent_id)];
+        }
+        if !interrupts.is_empty() {
+            return interrupts
+                .iter()
+                .map(|id| Self::subagent_interrupt_effect(&session_id, id))
+                .collect();
+        }
+        Vec::new()
     }
 
     fn open_model_picker(&mut self) -> Vec<Effect> {
@@ -3866,10 +4727,245 @@ impl App {
         )
     }
 
+    fn cycle_queue(&mut self, dir: i32) -> bool {
+        let len = self.queued.len();
+        if len == 0 {
+            return false;
+        }
+        let index = match self.queue_edit {
+            None => {
+                if dir > 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+            Some(current) => ((current as i32 + dir + len as i32) % len as i32) as usize,
+        };
+        self.queue_edit = Some(index);
+        self.history_pos = None;
+        self.paste_span = None;
+        self.paste_tokens.clear();
+        self.input = self.queued.get(index).cloned().unwrap_or_default();
+        self.cursor = self.input.chars().count();
+        self.palette_selected = 0;
+        self.completions.clear();
+        self.completion_input_seen.clear();
+        self.notice = None;
+        true
+    }
+
+    fn cancel_queue_edit(&mut self) -> bool {
+        if self.queue_edit.take().is_some() {
+            self.set_input("");
+            self.notice = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_queue_edit(&mut self) -> Vec<Effect> {
+        let Some(index) = self.queue_edit.take() else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        if index < self.queued.len() {
+            if let Some(removed) = self.queued.remove(index) {
+                self.append_system(format!(
+                    "Removed queued message {}: {}",
+                    index + 1,
+                    truncate_chars(&removed, 80)
+                ));
+                self.set_notice(format!("Removed queued message {}", index + 1));
+            }
+            effects = self.queue_save_effects();
+        } else {
+            self.set_notice("Queue edit cancelled");
+        }
+        self.set_input("");
+        effects
+    }
+
+    fn submit_queue_edit(&mut self) -> Vec<Effect> {
+        let Some(index) = self.queue_edit.take() else {
+            return Vec::new();
+        };
+        let text = self.input.trim().to_owned();
+        if text.is_empty() {
+            self.queue_edit = Some(index);
+            self.set_notice("Queued message cannot be empty");
+            return Vec::new();
+        }
+        if index >= self.queued.len() {
+            self.set_input(text);
+            self.set_notice("Queue changed; message moved to the composer");
+            return Vec::new();
+        }
+        self.queued[index] = text.clone();
+        if self.running {
+            self.set_input("");
+            self.append_system(format!(
+                "Edited queued message {}: {}",
+                index + 1,
+                truncate_chars(&text, 80)
+            ));
+            self.set_notice(format!("Edited queued message {}", index + 1));
+            return self.queue_save_effects();
+        }
+        self.queued.remove(index);
+        let mut effects = self.queue_save_effects();
+        self.set_input(text);
+        effects.extend(self.submit_input());
+        effects
+    }
+
+    fn open_editor_effect(&mut self) -> Vec<Effect> {
+        self.set_notice("Opening $EDITOR…");
+        vec![Effect::Local {
+            action: LocalAction::EditText {
+                initial: self.input.clone(),
+            },
+        }]
+    }
+
+    /// Apply the result of `LocalAction::EditText`. Matches upstream
+    /// `openEditor`: a non-empty edit submits immediately when the draft is
+    /// unchanged; if the draft changed while the editor was open, the edited
+    /// text is queued locally instead of overwriting it.
+    pub fn on_editor_result(
+        &mut self,
+        initial: &str,
+        result: Result<Option<String>, String>,
+    ) -> Vec<Effect> {
+        match result {
+            Ok(None) => {
+                self.set_notice("Editor closed without changes");
+                Vec::new()
+            }
+            Err(error) => {
+                self.append_error(format!("Editor failed: {error}"));
+                self.set_notice("Failed to open editor");
+                Vec::new()
+            }
+            Ok(Some(text)) => {
+                let text = text.trim_end().trim().to_owned();
+                if text.is_empty() {
+                    self.set_notice("Editor returned an empty prompt");
+                    return Vec::new();
+                }
+                if self.input != initial {
+                    let effects = self.enqueue_local(text);
+                    self.append_system("Draft changed while editing; editor text queued.");
+                    return effects;
+                }
+                self.set_input(text);
+                self.submit_input()
+            }
+        }
+    }
+
+    /// Insert pasted text at the cursor. Large multi-line pastes collapse into
+    /// a `[[ … ]]` chip; pastes inside an expanded span join that span instead
+    /// of nesting another chip.
+    pub fn handle_paste_text(&mut self, text: &str) -> Vec<Effect> {
+        let cleaned = strip_trailing_paste_newlines(text);
+        if !cleaned.chars().any(|ch| ch != '\n') {
+            self.set_notice("Clipboard has no usable text");
+            return Vec::new();
+        }
+        let line_count = cleaned.split('\n').count();
+        let prev = self.input.clone();
+        if inside_span(self.paste_span, self.cursor) || !should_collapse_paste(&cleaned, line_count)
+        {
+            let (value, cursor) = insert_at_cursor(&self.input, self.cursor, &cleaned, false);
+            self.input = value;
+            self.cursor = cursor;
+            self.after_input_edit(&prev);
+            self.set_notice(format!("Pasted {} chars", cleaned.chars().count()));
+            return Vec::new();
+        }
+        let label = paste_token_label(&cleaned, line_count);
+        self.paste_tokens.push(PasteToken {
+            label: label.clone(),
+            text: cleaned.clone(),
+        });
+        let trimmed = trim_tokens(std::mem::take(&mut self.paste_tokens));
+        self.paste_tokens = trimmed;
+        let (value, cursor) = insert_at_cursor(&self.input, self.cursor, &label, true);
+        self.input = value;
+        self.cursor = cursor;
+        self.after_input_edit(&prev);
+        self.paste_span = None;
+        self.set_notice(format!(
+            "Pasted {} lines as a chip (Ctrl+P expands)",
+            line_count
+        ));
+        Vec::new()
+    }
+
+    /// Apply the result of `LocalAction::ReadClipboard` for `/paste`.
+    pub fn on_clipboard_result(&mut self, result: Result<String, String>) -> Vec<Effect> {
+        match result {
+            Ok(text) => {
+                if !crate::clipboard::is_usable_clipboard_text(&text) {
+                    self.set_notice("No usable text on clipboard");
+                    return Vec::new();
+                }
+                self.handle_paste_text(&text)
+            }
+            Err(error) => {
+                self.append_error(format!("Clipboard paste failed: {error}"));
+                self.set_notice("Clipboard paste failed");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Ctrl+P in the composer: collapse an expanded paste span or expand the
+    /// chip under the cursor (or the last chip). Returns false when there is
+    /// no paste to act on, letting Ctrl+P fall through to the slash palette.
+    fn toggle_paste(&mut self) -> bool {
+        if let Some(span) = self.paste_span.take() {
+            if let Some(collapsed) = collapse_paste_span(&self.input, span, &self.paste_tokens) {
+                self.input = collapsed.value;
+                self.cursor = collapsed.cursor;
+                self.paste_tokens = collapsed.tokens;
+                self.paste_span = None;
+                self.completion_dirty = true;
+                self.on_input_changed();
+                self.set_notice("Paste collapsed");
+            } else {
+                self.set_notice("Paste span kept as plain text");
+            }
+            return true;
+        }
+        let Some(ExpandedPaste {
+            value,
+            cursor,
+            span,
+            tokens,
+        }) = expand_paste_chip(&self.input, self.cursor, &self.paste_tokens)
+        else {
+            return false;
+        };
+        self.input = value;
+        self.cursor = cursor;
+        self.paste_span = Some(span);
+        self.paste_tokens = tokens;
+        self.completion_dirty = true;
+        self.on_input_changed();
+        self.set_notice("Paste expanded (Ctrl+P collapses)");
+        true
+    }
+
     fn handle_chat_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if key.code == KeyCode::Esc && self.cancel_queue_edit() {
+            return Vec::new();
+        }
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
             return self.handle_ctrl_c();
         }
@@ -3886,10 +4982,30 @@ impl App {
             return self.open_model_picker();
         }
         if ctrl && matches!(key.code, KeyCode::Char('x' | 'X')) {
+            if self.queue_edit.is_some() {
+                return self.remove_queue_edit();
+            }
             return self.open_session_list(false);
         }
+        if (ctrl && matches!(key.code, KeyCode::Char('g' | 'G')))
+            || (alt && matches!(key.code, KeyCode::Char('g' | 'G')))
+        {
+            return self.open_editor_effect();
+        }
         if ctrl && matches!(key.code, KeyCode::Char('p' | 'P')) {
+            if self.toggle_paste() {
+                return Vec::new();
+            }
             self.set_input("/");
+            return Vec::new();
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('r' | 'R')) {
+            self.agents_dock_collapsed = !self.agents_dock_collapsed;
+            self.set_notice(if self.agents_dock_collapsed {
+                "Agents dock collapsed"
+            } else {
+                "Agents dock expanded"
+            });
             return Vec::new();
         }
         if ctrl && key.code == KeyCode::Home {
@@ -3915,16 +5031,18 @@ impl App {
             return Vec::new();
         }
         if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            let prev = self.input.clone();
             let byte = byte_index(&self.input, self.cursor);
             self.input.drain(..byte);
             self.cursor = 0;
-            self.on_input_changed();
+            self.after_input_edit(&prev);
             return Vec::new();
         }
         if ctrl && matches!(key.code, KeyCode::Char('k' | 'K')) {
+            let prev = self.input.clone();
             let byte = byte_index(&self.input, self.cursor);
             self.input.truncate(byte);
-            self.on_input_changed();
+            self.after_input_edit(&prev);
             return Vec::new();
         }
         if ctrl && matches!(key.code, KeyCode::Char('w' | 'W')) {
@@ -3940,6 +5058,9 @@ impl App {
                 if shift || ctrl {
                     self.insert_newline();
                     return Vec::new();
+                }
+                if self.queue_edit.is_some() {
+                    return self.submit_queue_edit();
                 }
                 if self.input.ends_with('\\') {
                     self.input.pop();
@@ -3975,6 +5096,11 @@ impl App {
                         self.palette_selected -= 1;
                     }
                     Vec::new()
+                } else if self.cursor_on_first_line()
+                    && !self.queued.is_empty()
+                    && self.cycle_queue(1)
+                {
+                    Vec::new()
                 } else {
                     self.history_previous();
                     Vec::new()
@@ -3986,6 +5112,11 @@ impl App {
                     if self.palette_selected + 1 < len {
                         self.palette_selected += 1;
                     }
+                    Vec::new()
+                } else if self.cursor_on_last_line()
+                    && !self.queued.is_empty()
+                    && self.cycle_queue(-1)
+                {
                     Vec::new()
                 } else {
                     self.history_next();
@@ -4112,15 +5243,25 @@ impl App {
     }
 
     fn submit_input(&mut self) -> Vec<Effect> {
-        let text = self.input.trim().to_owned();
+        let display = self.input.trim().to_owned();
+        if display.is_empty() {
+            return Vec::new();
+        }
+        let text = if self.paste_tokens.is_empty() {
+            display.clone()
+        } else {
+            expand_paste_tokens(&display, &self.paste_tokens)
+        };
         if text.is_empty() {
             return Vec::new();
         }
-        if self.history.last().is_none_or(|last| last != &text) {
-            self.history.push(text.clone());
+        if self.history.last().is_none_or(|last| last != &display) {
+            self.history.push(display);
         }
         self.history_pos = None;
         self.history_draft.clear();
+        self.paste_span = None;
+        self.paste_tokens.clear();
         self.set_input("");
         self.notice = None;
         if text.starts_with('/') {
@@ -4339,6 +5480,130 @@ impl App {
                     action: LocalAction::WriteFile { path, content },
                 }]
             }
+            "paste" => {
+                if !args.is_empty() {
+                    self.append_system("Usage: /paste");
+                    return Vec::new();
+                }
+                self.set_notice("Reading clipboard…");
+                vec![Effect::Local {
+                    action: LocalAction::ReadClipboard,
+                }]
+            }
+            "editor" => {
+                if !args.is_empty() {
+                    self.append_system("Usage: /editor");
+                    return Vec::new();
+                }
+                self.open_editor_effect()
+            }
+            "agents" | "subagents" => {
+                let arg = args.trim().to_ascii_lowercase();
+                match arg.as_str() {
+                    "" | "open" | "show" => self.open_agents_panel(),
+                    "dock" => {
+                        self.agents_dock_collapsed = !self.agents_dock_collapsed;
+                        self.append_system(if self.agents_dock_collapsed {
+                            "Agents dock collapsed."
+                        } else {
+                            "Agents dock expanded."
+                        });
+                        Vec::new()
+                    }
+                    "collapse" => {
+                        self.agents_dock_collapsed = true;
+                        self.append_system("Agents dock collapsed.");
+                        Vec::new()
+                    }
+                    "expand" => {
+                        self.agents_dock_collapsed = false;
+                        self.append_system("Agents dock expanded.");
+                        Vec::new()
+                    }
+                    "refresh" => match self.session_id.clone() {
+                        Some(session_id) => {
+                            self.set_notice("Refreshing agents…");
+                            vec![Self::subagent_list_effect(&session_id)]
+                        }
+                        None => {
+                            self.append_system("No active session yet.");
+                            Vec::new()
+                        }
+                    },
+                    _ => {
+                        self.append_system(
+                            "Usage: /agents [dock|refresh|collapse|expand] (or /agents to open the roster)",
+                        );
+                        Vec::new()
+                    }
+                }
+            }
+            "todo" | "tasks" => {
+                let arg = args.trim().to_ascii_lowercase();
+                match arg.as_str() {
+                    "collapse" | "hide" => {
+                        self.todo_collapsed = true;
+                        if self.todos.is_none() {
+                            self.append_system("No tasks in this session.");
+                        }
+                        Vec::new()
+                    }
+                    "expand" | "show" => {
+                        self.todo_collapsed = false;
+                        if self.todos.is_none() {
+                            self.append_system("No tasks in this session.");
+                        }
+                        Vec::new()
+                    }
+                    "toggle" => {
+                        self.todo_collapsed = !self.todo_collapsed;
+                        Vec::new()
+                    }
+                    "" | "status" => {
+                        match &self.todos {
+                            Some(todos) if !todos.todos.is_empty() => {
+                                let done = todos.done_count();
+                                let total = todos.todos.len();
+                                let pending = todos.pending_count();
+                                let state = if todos.is_done() { "done" } else { "open" };
+                                self.append_system(format!(
+                                    "Tasks ({state}): {done}/{total} completed · {pending} pending · panel {}",
+                                    if self.todo_collapsed { "collapsed" } else { "expanded" }
+                                ));
+                            }
+                            _ => self.append_system("No tasks in this session."),
+                        }
+                        Vec::new()
+                    }
+                    _ => {
+                        self.append_system("Usage: /todo [collapse|expand|status]");
+                        Vec::new()
+                    }
+                }
+            }
+            "statusbar" => {
+                let value = args.trim();
+                if value.is_empty() {
+                    self.append_system(format!(
+                        "Status bar: {} (usage: /statusbar [full|compact|off])",
+                        self.status_bar.label()
+                    ));
+                    return Vec::new();
+                }
+                match StatusBarMode::parse(value) {
+                    Some(mode) => {
+                        self.status_bar = mode;
+                        self.persisted_state.set_status_bar(mode.label());
+                        self.set_notice(format!("Status bar: {}", mode.label()));
+                        self.append_system(format!("Status bar set to {}.", mode.label()));
+                        self.save_state_effects()
+                    }
+                    None => {
+                        self.append_system("Usage: /statusbar [full|compact|off]");
+                        Vec::new()
+                    }
+                }
+            }
             "model" if args.is_empty() => self.open_model_picker(),
             _ => {
                 let Some(session_id) = self.session_id.clone() else {
@@ -4366,36 +5631,47 @@ impl App {
         self.notice = None;
     }
 
+    fn after_input_edit(&mut self, previous: &str) {
+        if let Some(span) = self.paste_span {
+            self.paste_span = shift_span(previous, &self.input, span);
+        }
+        self.paste_tokens = prune_tokens(&self.input, &self.paste_tokens);
+        self.on_input_changed();
+    }
+
     fn insert_char(&mut self, ch: char) {
         if ch == '\n' || ch == '\r' {
             self.insert_newline();
             return;
         }
+        let previous = self.input.clone();
         let byte = byte_index(&self.input, self.cursor);
         self.input.insert(byte, ch);
         self.cursor += 1;
         self.completion_dirty = true;
-        self.on_input_changed();
+        self.after_input_edit(&previous);
     }
 
     fn insert_newline(&mut self) {
+        let previous = self.input.clone();
         let byte = byte_index(&self.input, self.cursor);
         self.input.insert(byte, '\n');
         self.cursor += 1;
         self.completion_dirty = true;
-        self.on_input_changed();
+        self.after_input_edit(&previous);
     }
 
     fn delete_back(&mut self) {
         if self.cursor == 0 {
             return;
         }
+        let previous = self.input.clone();
         let start = byte_index(&self.input, self.cursor - 1);
         let end = byte_index(&self.input, self.cursor);
         self.input.replace_range(start..end, "");
         self.cursor -= 1;
         self.completion_dirty = true;
-        self.on_input_changed();
+        self.after_input_edit(&previous);
     }
 
     fn delete_forward(&mut self) {
@@ -4403,11 +5679,12 @@ impl App {
         if self.cursor >= len {
             return;
         }
+        let previous = self.input.clone();
         let start = byte_index(&self.input, self.cursor);
         let end = byte_index(&self.input, self.cursor + 1);
         self.input.replace_range(start..end, "");
         self.completion_dirty = true;
-        self.on_input_changed();
+        self.after_input_edit(&previous);
     }
 
     fn delete_word_left(&mut self) {
@@ -4415,12 +5692,23 @@ impl App {
         if target == self.cursor {
             return;
         }
+        let previous = self.input.clone();
         let start = byte_index(&self.input, target);
         let end = byte_index(&self.input, self.cursor);
         self.input.replace_range(start..end, "");
         self.cursor = target;
         self.completion_dirty = true;
-        self.on_input_changed();
+        self.after_input_edit(&previous);
+    }
+
+    fn cursor_on_first_line(&self) -> bool {
+        let before: String = self.input.chars().take(self.cursor).collect();
+        !before.contains('\n')
+    }
+
+    fn cursor_on_last_line(&self) -> bool {
+        let after: String = self.input.chars().skip(self.cursor).collect();
+        !after.contains('\n')
     }
 
     fn history_previous(&mut self) {
@@ -4439,6 +5727,8 @@ impl App {
         self.input = text;
         self.cursor = self.input.chars().count();
         self.palette_selected = 0;
+        self.paste_span = None;
+        self.paste_tokens.clear();
     }
 
     fn history_next(&mut self) {
@@ -4459,6 +5749,8 @@ impl App {
             self.cursor = self.input.chars().count();
         }
         self.palette_selected = 0;
+        self.paste_span = None;
+        self.paste_tokens.clear();
     }
 }
 
@@ -4521,9 +5813,20 @@ impl ApprovalUi {
                     self.selected += 1;
                 }
             }
-            KeyCode::Char('v' | 'V') if !ctrl => {
+            KeyCode::Char('v') if !ctrl => {
                 self.page = self.page.saturating_add(1);
             }
+            KeyCode::Char('V') if !ctrl => {
+                self.page = self.page.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                self.page = self.page.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                self.page = self.page.saturating_sub(1);
+            }
+            KeyCode::Home => self.page = 0,
+            KeyCode::End => self.page = usize::MAX / 2,
             KeyCode::Char(digit @ '1'..='9') if !ctrl => {
                 let index = digit as usize - '1' as usize;
                 if let Some(choice) = rows.get(index) {
@@ -4599,22 +5902,55 @@ impl ClarifyUi {
             .iter()
             .position(|question| !answers.contains_key(&question.qid))
             .unwrap_or(0);
-        let custom = prompt
-            .questions
-            .get(first_unanswered)
-            .and_then(|question| answers.get(&question.qid))
-            .cloned()
-            .unwrap_or_default();
-        Self {
+        let mut clarify = Self {
             prompt,
             active: first_unanswered,
             selected: 0,
             typing: false,
-            custom,
+            custom: String::new(),
             picked: Vec::new(),
             answers,
             last_lock: None,
             lock_in_flight: false,
+        };
+        clarify.restore_active();
+        clarify
+    }
+
+    /// Upstream `clarifyRevisitState`: revisit restores a choice selection, a
+    /// multi-select pick set, or the free-text/Other answer.
+    fn restore_active(&mut self) {
+        let Some(question) = self.prompt.questions.get(self.active) else {
+            return;
+        };
+        let (selected, custom, picked) = clarify_revisit_state(
+            &question.choices,
+            self.answers.get(&question.qid),
+            question.multi_select,
+        );
+        self.selected = selected;
+        self.custom = custom;
+        self.picked = picked;
+        self.typing = false;
+    }
+
+    fn typing_value(&self) -> String {
+        let Some(question) = self.active_question() else {
+            return self.custom.trim().to_owned();
+        };
+        if question.multi_select {
+            let mut items = self.picked.clone();
+            let custom = self.custom.trim();
+            if !custom.is_empty() && !items.iter().any(|item| item == custom) {
+                items.push(custom.to_owned());
+            }
+            if items.is_empty() {
+                String::new()
+            } else {
+                Value::Array(items.into_iter().map(Value::String).collect()).to_string()
+            }
+        } else {
+            self.custom.trim().to_owned()
         }
     }
 
@@ -4643,7 +5979,7 @@ impl ClarifyUi {
                     return None;
                 }
                 KeyCode::Enter => {
-                    let value = self.custom.trim().to_owned();
+                    let value = self.typing_value();
                     self.typing = false;
                     return self.lock_active(value);
                 }
@@ -4672,11 +6008,7 @@ impl ClarifyUi {
                     1
                 };
                 self.active = ((self.active as isize + delta).rem_euclid(len as isize)) as usize;
-                self.selected = 0;
-                self.typing = false;
-                self.picked.clear();
-                let qid = &self.prompt.questions[self.active].qid;
-                self.custom = self.answers.get(qid).cloned().unwrap_or_default();
+                self.restore_active();
             }
             return None;
         }
@@ -4731,7 +6063,18 @@ impl ClarifyUi {
             KeyCode::Enter => {
                 if choices.is_empty() {
                     self.typing = true;
-                    self.custom = self.answers.get(&question.qid).cloned().unwrap_or_default();
+                    if let Some(answer) = self.answers.get(&question.qid) {
+                        let (_, custom, picked) = clarify_revisit_state(
+                            &question.choices,
+                            Some(answer),
+                            question.multi_select,
+                        );
+                        self.custom = custom;
+                        self.picked = picked;
+                    } else {
+                        self.custom.clear();
+                        self.picked.clear();
+                    }
                     return None;
                 }
                 if self.selected < choices.len() {
@@ -4753,7 +6096,17 @@ impl ClarifyUi {
                     }
                 } else {
                     self.typing = true;
-                    self.custom = self.answers.get(&question.qid).cloned().unwrap_or_default();
+                    if let Some(answer) = self.answers.get(&question.qid) {
+                        let (_, custom, picked) = clarify_revisit_state(
+                            &question.choices,
+                            Some(answer),
+                            question.multi_select,
+                        );
+                        self.custom = custom;
+                        self.picked = picked;
+                    } else {
+                        self.custom.clear();
+                    }
                     None
                 }
             }
@@ -4782,14 +6135,7 @@ impl ClarifyUi {
             });
         if let Some(next) = next {
             self.active = next;
-            self.selected = 0;
-            self.typing = false;
-            self.picked.clear();
-            self.custom = self
-                .answers
-                .get(&self.prompt.questions[next].qid)
-                .cloned()
-                .unwrap_or_default();
+            self.restore_active();
             None
         } else {
             self.active = self.active.min(self.prompt.questions.len() - 1);
@@ -5078,7 +6424,7 @@ pub fn help_text() -> String {
         ));
     }
     lines.push(
-        "Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · \\+Enter continue line · Tab complete · Up/Down palette or history · PgUp/PgDn scroll · Ctrl+Home/End top/bottom · Ctrl+F search · Ctrl+O models · Ctrl+X sessions · Ctrl+P palette · /keys panel · Ctrl+C interrupt/clear/exit · Ctrl+D exit · Ctrl+L new session".to_owned(),
+        "Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · \\+Enter continue line · Tab complete · Up/Down palette, queue edit or history · PgUp/PgDn scroll · Ctrl+Home/End top/bottom · Ctrl+F search · Ctrl+O models · Ctrl+X sessions/remove queue row · Ctrl+P paste chip or palette · Ctrl+R agents dock · Ctrl+G/Alt+G $EDITOR · /keys panel · Ctrl+C interrupt/clear/exit · Ctrl+D exit · Ctrl+L new session".to_owned(),
     );
     lines.push(
         "Backend slash commands fall through to slash.exec; use /help there for the server catalog. `!cmd` uses shell.exec, which is not ported by hermes-rpc.".to_owned(),
@@ -5093,6 +6439,11 @@ pub fn short_id(session_id: &str) -> String {
     } else {
         chars.into_iter().take(12).collect()
     }
+}
+
+fn short_agent_id_label(id: &str, agents: &[SubagentEntry]) -> String {
+    let ids: Vec<String> = agents.iter().map(|agent| agent.id.clone()).collect();
+    crate::dock::short_agent_id(id, &ids)
 }
 
 fn byte_index(text: &str, char_index: usize) -> usize {

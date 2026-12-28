@@ -511,14 +511,25 @@ impl SamplingHandler for ModelSamplingHandler {
                     McpError::Rpc { data, .. } => data.clone(),
                     _ => None,
                 };
-                return Err(self.fail(
-                    session,
-                    format!(
-                        "Sampling LLM call failed: {}",
-                        sanitize_error(&error.to_string())
-                    ),
-                    data,
-                ));
+                let message = format!(
+                    "Sampling LLM call failed: {}",
+                    sanitize_error(&error.to_string())
+                );
+                let unavailable = data
+                    .as_ref()
+                    .and_then(|data| data.get("unavailable"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if unavailable {
+                    // The session wrapper may fall back to the host registry; do not count a
+                    // successful host fallback as a sampling error or write an error audit line.
+                    return Err(McpError::Rpc {
+                        code: -1,
+                        message: sanitize_error(&message),
+                        data,
+                    });
+                }
+                return Err(self.fail(session, message, data));
             }
         };
 

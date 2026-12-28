@@ -107,6 +107,7 @@ pub struct SessionSnapshot {
     pub message_count: usize,
     pub resumed: Option<String>,
     pub messages_omitted: bool,
+    pub todo_state: Option<TodoSnapshot>,
 }
 
 impl SessionSnapshot {
@@ -147,6 +148,7 @@ impl SessionSnapshot {
                 .get("messages_omitted")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            todo_state: value.get("todo_state").and_then(TodoSnapshot::from_value),
         }
     }
 }
@@ -157,6 +159,7 @@ pub struct SessionCreateResult {
     pub messages: Vec<TranscriptMessage>,
     pub info: SessionInfo,
     pub message_count: usize,
+    pub todo_state: Option<TodoSnapshot>,
 }
 
 impl SessionCreateResult {
@@ -182,6 +185,7 @@ impl SessionCreateResult {
                 .map(SessionInfo::from_value)
                 .unwrap_or_default(),
             message_count,
+            todo_state: value.get("todo_state").and_then(TodoSnapshot::from_value),
         }
     }
 }
@@ -393,6 +397,10 @@ impl ControlSnapshot {
     }
 
     pub fn loop_line(&self) -> Option<String> {
+        self.loop_line_at(None)
+    }
+
+    pub fn loop_line_at(&self, now_ms: Option<u64>) -> Option<String> {
         let loop_state = self.loop_.as_ref()?;
         if loop_state.status != "active" && loop_state.status != "paused" {
             return None;
@@ -429,13 +437,63 @@ impl ControlSnapshot {
             format!("every {every}")
         };
         let when = if loop_state.awaiting_response {
-            "running now"
+            "running now".to_owned()
         } else if loop_state.deferred_by_goal {
-            "deferred to the goal"
+            "deferred to the goal".to_owned()
+        } else if let Some(now_ms) = now_ms {
+            let remaining = loop_state.next_due_at - now_ms as f64 / 1000.0;
+            if loop_state.next_due_at <= 0.0 {
+                "scheduled".to_owned()
+            } else if remaining > 0.0 {
+                format!("next in {}", crate::dock::countdown(remaining))
+            } else {
+                "due, waiting for idle".to_owned()
+            }
         } else {
-            "scheduled"
+            "scheduled".to_owned()
         };
         Some(format!("↻ loop · {cadence} · {runs} · {when}"))
+    }
+
+    /// One-row goal bar above the live-work dock: `⊙ goal · 3/20 turns · <title>`.
+    pub fn goal_bar_line(&self, now_ms: u64) -> Option<String> {
+        let goal = self.goal.as_ref()?;
+        if goal.status != "active" && goal.status != "paused" {
+            return None;
+        }
+        let mut line = self.goal_line()?;
+        if !goal.title.trim().is_empty() {
+            line.push_str(" · ");
+            line.push_str(truncate_chars(goal.title.trim(), 80).as_str());
+        }
+        if goal.status == "active"
+            && let Some(barrier) = &goal.wait_barrier
+            && barrier.kind == "until"
+            && let Some(until_at) = barrier.until_at.filter(|until| *until > 0.0)
+        {
+            let seconds = until_at - now_ms as f64 / 1000.0;
+            if seconds > 0.0 {
+                let (hours, minutes) = ((seconds as u64 / 3600), ((seconds as u64 % 3600) / 60));
+                let clock = if hours > 0 {
+                    format!("{hours}h{minutes:02}m")
+                } else {
+                    format!("{minutes}m")
+                };
+                line.push_str(&format!(" · until in {clock}"));
+            }
+        }
+        Some(line)
+    }
+
+    /// One-row loop bar with a live countdown and the looping prompt.
+    pub fn loop_bar_line(&self, now_ms: u64) -> Option<String> {
+        let loop_state = self.loop_.as_ref()?;
+        let mut line = self.loop_line_at(Some(now_ms))?;
+        if !loop_state.prompt.trim().is_empty() && loop_state.status == "active" {
+            line.push_str(" · ");
+            line.push_str(truncate_chars(loop_state.prompt.trim(), 80).as_str());
+        }
+        Some(line)
     }
 }
 
@@ -522,19 +580,352 @@ pub fn parse_control_snapshot(value: &Value) -> ControlSnapshot {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TodoItem {
+    pub id: String,
+    pub content: String,
+    pub status: String,
+    pub parent: Option<String>,
+}
+
+impl TodoItem {
+    pub fn glyph(&self) -> &'static str {
+        match self.status.as_str() {
+            "completed" => "[x]",
+            "cancelled" => "[-]",
+            "in_progress" => "[>]",
+            _ => "[ ]",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TodoSnapshot {
+    pub todos: Vec<TodoItem>,
+    pub revision: u64,
+}
+
+impl TodoSnapshot {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let rows = object.get("todos")?.as_array()?;
+        let todos: Vec<TodoItem> = rows
+            .iter()
+            .filter_map(|row| {
+                let id = string_field(row, "id");
+                let content = string_field(row, "content");
+                if id.trim().is_empty() && content.trim().is_empty() {
+                    return None;
+                }
+                let parent = row
+                    .get("parent")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|parent| !parent.is_empty())
+                    .map(str::to_owned);
+                Some(TodoItem {
+                    id: if id.trim().is_empty() {
+                        content.chars().take(16).collect()
+                    } else {
+                        id
+                    },
+                    content,
+                    status: row
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending")
+                        .trim()
+                        .to_ascii_lowercase(),
+                    parent,
+                })
+            })
+            .collect();
+        let revision = object.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        if todos.is_empty() && revision == 0 {
+            return None;
+        }
+        Some(Self { todos, revision })
+    }
+
+    /// Parse `{todos, revision}` embedded at the root of a `tool.complete`
+    /// payload (upstream tool-complete carries the snapshot fields directly).
+    pub fn from_tool_payload(payload: &Value) -> Option<Self> {
+        let object = payload.as_object()?;
+        let todos = object.get("todos")?.as_array()?;
+        let value = serde_json::json!({
+            "todos": todos,
+            "revision": object.get("revision").and_then(Value::as_u64).unwrap_or(0),
+        });
+        Self::from_value(&value)
+    }
+
+    pub fn done_count(&self) -> usize {
+        self.todos
+            .iter()
+            .filter(|todo| todo.status == "completed")
+            .count()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.todos
+            .iter()
+            .filter(|todo| todo.status == "pending" || todo.status == "in_progress")
+            .count()
+    }
+
+    pub fn is_done(&self) -> bool {
+        !self.todos.is_empty()
+            && self
+                .todos
+                .iter()
+                .all(|todo| todo.status == "completed" || todo.status == "cancelled")
+    }
+
+    /// DFS order of a possibly nested todo list: `(item, depth)` pairs with
+    /// parents before children, dangling/cyclic parents flattened at depth 0.
+    pub fn tree(&self) -> Vec<(&TodoItem, usize)> {
+        use std::collections::{HashMap, HashSet};
+        let ids: HashSet<&str> = self.todos.iter().map(|todo| todo.id.as_str()).collect();
+        let mut children: HashMap<&str, Vec<&TodoItem>> = HashMap::new();
+        let mut roots: Vec<&TodoItem> = Vec::new();
+        for todo in &self.todos {
+            match todo.parent.as_deref() {
+                Some(parent) if parent != todo.id && ids.contains(parent) => {
+                    children.entry(parent).or_default().push(todo);
+                }
+                _ => roots.push(todo),
+            }
+        }
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        fn walk<'a>(
+            item: &'a TodoItem,
+            depth: usize,
+            children: &HashMap<&str, Vec<&'a TodoItem>>,
+            seen: &mut HashSet<&'a str>,
+            out: &mut Vec<(&'a TodoItem, usize)>,
+        ) {
+            if !seen.insert(item.id.as_str()) {
+                return;
+            }
+            out.push((item, depth));
+            if let Some(kids) = children.get(item.id.as_str()) {
+                for kid in kids {
+                    walk(kid, depth + 1, children, seen, out);
+                }
+            }
+        }
+        for root in roots {
+            walk(root, 0, &children, &mut seen, &mut out);
+        }
+        for todo in &self.todos {
+            if seen.insert(todo.id.as_str()) {
+                out.push((todo, 0));
+            }
+        }
+        out
+    }
+}
+
+pub fn parse_todo_snapshot(value: &Value) -> Option<TodoSnapshot> {
+    TodoSnapshot::from_value(value)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContextUsage {
+    pub present: bool,
+    pub used: u64,
+    pub max: u64,
+    pub percent: Option<f64>,
+    pub estimated: bool,
+    pub total: u64,
+    pub calls: u64,
+}
+
+impl ContextUsage {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        value.as_object()?;
+        let mut usage = Self::default();
+        if usage.merge_value(value) {
+            Some(usage)
+        } else {
+            None
+        }
+    }
+
+    /// Merge whichever context/usage fields are present in `value` (upstream
+    /// `mergeUsageStable` semantics: partial `session.usage` ticks preserve
+    /// fields they omit). Returns whether anything was present.
+    pub fn merge_value(&mut self, value: &Value) -> bool {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(nested) = object.get("usage").filter(|value| value.is_object())
+            && [
+                "context_used",
+                "context_tokens",
+                "context_percent",
+                "context_length",
+                "context_max",
+            ]
+            .iter()
+            .any(|key| nested.get(*key).is_some())
+        {
+            changed |= self.merge_value(nested);
+        }
+        let read_u64 = |key: &str| -> Option<u64> {
+            object.get(key).and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
+            })
+        };
+        if let Some(used) = read_u64("context_used").or_else(|| read_u64("context_tokens")) {
+            self.used = used;
+            self.present = true;
+            changed = true;
+        }
+        if let Some(max) = read_u64("context_length").or_else(|| read_u64("context_max"))
+            && max > 0
+        {
+            self.max = max;
+            self.present = true;
+            changed = true;
+        }
+        if let Some(percent) = object
+            .get("context_percent")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+        {
+            self.percent = Some(percent.clamp(0.0, 100.0));
+            self.present = true;
+            changed = true;
+        }
+        if let Some(estimated) = object.get("context_estimated").and_then(Value::as_bool) {
+            self.estimated = estimated;
+            changed = true;
+        }
+        if let Some(total) = read_u64("total_tokens").or_else(|| read_u64("total")) {
+            self.total = total;
+            self.present = true;
+            changed = true;
+        }
+        if let Some(calls) = read_u64("api_calls").or_else(|| read_u64("calls")) {
+            self.calls = calls;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn percent_or_computed(&self) -> Option<f64> {
+        self.percent.or_else(|| {
+            (self.max > 0).then(|| (self.used as f64 / self.max as f64 * 100.0).clamp(0.0, 100.0))
+        })
+    }
+
+    /// Merge a possibly partial update (e.g. `session.usage` events) into this
+    /// snapshot; zero/absent fields keep the existing values.
+    pub fn merge_from(&mut self, other: Self) {
+        if other.used > 0 {
+            self.used = other.used;
+        }
+        if other.max > 0 {
+            self.max = other.max;
+        }
+        if other.percent.is_some() {
+            self.percent = other.percent;
+        }
+        if other.estimated {
+            self.estimated = true;
+        }
+        if other.total > 0 {
+            self.total = other.total;
+        }
+        if other.calls > 0 {
+            self.calls = other.calls;
+        }
+        self.present |= other.present;
+    }
+}
+
+pub fn parse_context_usage(value: &Value) -> Option<ContextUsage> {
+    ContextUsage::from_value(value)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SubagentEntry {
     pub id: String,
+    pub parent_id: Option<String>,
+    pub depth: u32,
     pub goal: String,
     pub status: String,
     pub model: String,
+    pub started_at: Option<f64>,
+    pub delegation_id: String,
+    pub tool_count: u64,
+    pub last_tool: String,
+    pub accepting_steer: bool,
+    pub child_session_id: Option<String>,
+    pub live_transcript: Option<String>,
+    pub finished: bool,
+    pub completed_at: Option<f64>,
+    pub running_seconds: Option<f64>,
+    pub summary: Option<String>,
 }
 
 impl SubagentEntry {
     pub fn is_active(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "running" | "queued" | "dispatched" | "finalizing"
-        )
+        !self.finished
+            && matches!(
+                self.status.as_str(),
+                "running" | "queued" | "dispatched" | "finalizing"
+            )
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
+            || matches!(
+                self.status.as_str(),
+                "completed"
+                    | "done"
+                    | "failed"
+                    | "error"
+                    | "interrupted"
+                    | "cancelled"
+                    | "timeout"
+                    | "rejected"
+            )
+    }
+
+    pub fn elapsed_seconds(&self, now_ms: u64) -> Option<f64> {
+        if let Some(seconds) = self.running_seconds.filter(|seconds| *seconds >= 0.0) {
+            return Some(seconds);
+        }
+        if let Some(started_at) = self.started_at
+            && self.is_active()
+        {
+            return Some((now_ms as f64 / 1000.0 - started_at).max(0.0));
+        }
+        None
+    }
+
+    pub fn detail(&self) -> String {
+        if !self.last_tool.trim().is_empty() {
+            return self.last_tool.clone();
+        }
+        if let Some(summary) = self
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|summary| !summary.is_empty())
+        {
+            return truncate_chars(summary, 80);
+        }
+        if self.status.is_empty() {
+            "starting".to_owned()
+        } else {
+            self.status.clone()
+        }
     }
 }
 
@@ -549,16 +940,124 @@ pub fn parse_subagent_list(value: &Value) -> Vec<SubagentEntry> {
                     if id.trim().is_empty() {
                         return None;
                     }
+                    let status = string_field(row, "status");
+                    let finished =
+                        row.get("finished")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(matches!(
+                                status.as_str(),
+                                "completed"
+                                    | "done"
+                                    | "failed"
+                                    | "error"
+                                    | "interrupted"
+                                    | "cancelled"
+                                    | "timeout"
+                                    | "rejected"
+                            ));
                     Some(SubagentEntry {
                         id,
+                        parent_id: row
+                            .get("parent_id")
+                            .and_then(Value::as_str)
+                            .filter(|parent| !parent.is_empty())
+                            .map(str::to_owned),
+                        depth: row.get("depth").and_then(Value::as_u64).unwrap_or(0) as u32,
                         goal: string_field(row, "goal"),
-                        status: string_field(row, "status"),
+                        status,
                         model: string_field(row, "model"),
+                        started_at: row.get("started_at").and_then(Value::as_f64),
+                        delegation_id: string_field(row, "delegation_id"),
+                        tool_count: row.get("tool_count").and_then(Value::as_u64).unwrap_or(0),
+                        last_tool: string_field(row, "last_tool"),
+                        accepting_steer: row
+                            .get("accepting_steer")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        child_session_id: row
+                            .get("child_session_id")
+                            .and_then(Value::as_str)
+                            .filter(|child| !child.is_empty())
+                            .map(str::to_owned),
+                        live_transcript: row
+                            .get("live_transcript")
+                            .and_then(Value::as_str)
+                            .filter(|path| !path.is_empty())
+                            .map(str::to_owned),
+                        finished,
+                        completed_at: row.get("completed_at").and_then(Value::as_f64),
+                        running_seconds: row
+                            .get("running_seconds")
+                            .or_else(|| row.get("duration_seconds"))
+                            .and_then(Value::as_f64),
+                        summary: row
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .filter(|summary| !summary.trim().is_empty())
+                            .map(str::to_owned),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentTail {
+    pub subagent_id: String,
+    pub available: bool,
+    pub text: String,
+    pub truncated: bool,
+}
+
+pub fn parse_subagent_tail(value: &Value) -> SubagentTail {
+    SubagentTail {
+        subagent_id: string_field(value, "subagent_id"),
+        available: value
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        text: string_field(value, "text"),
+        truncated: value
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+pub fn clarify_revisit_state(
+    choices: &[String],
+    answer: Option<&String>,
+    multi_select: bool,
+) -> (usize, String, Vec<String>) {
+    let Some(answer) = answer
+        .map(String::as_str)
+        .filter(|answer| !answer.is_empty())
+    else {
+        return (0, String::new(), Vec::new());
+    };
+    if multi_select {
+        let items = ClarifyPrompt::parse_multi_items(answer);
+        let custom = items
+            .iter()
+            .filter(|item| !choices.contains(item))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let picked = items
+            .into_iter()
+            .filter(|item| choices.contains(item))
+            .collect::<Vec<_>>();
+        if !custom.is_empty() {
+            return (choices.len(), custom, picked);
+        }
+        return (0, String::new(), picked);
+    }
+    if let Some(index) = choices.iter().position(|choice| choice == answer) {
+        return (index, String::new(), Vec::new());
+    }
+    let selected = if choices.is_empty() { 0 } else { choices.len() };
+    (selected, answer.to_owned(), Vec::new())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -621,12 +1120,14 @@ pub enum GatewayEvent {
         name: String,
         result_summary: Option<String>,
         blocked: bool,
+        todo: Option<TodoSnapshot>,
     },
     MessageComplete {
         session_id: Option<String>,
         seq: Option<u64>,
         text: String,
         usage: Option<UsageSummary>,
+        context: Option<ContextUsage>,
         status: String,
         error: Option<String>,
         recoverable: bool,
@@ -656,6 +1157,16 @@ pub enum GatewayEvent {
         seq: Option<u64>,
         control: ControlSnapshot,
     },
+    TodoUpdated {
+        session_id: Option<String>,
+        seq: Option<u64>,
+        todo: TodoSnapshot,
+    },
+    SessionUsage {
+        session_id: Option<String>,
+        seq: Option<u64>,
+        usage: ContextUsage,
+    },
     StatusUpdate {
         session_id: Option<String>,
         seq: Option<u64>,
@@ -683,6 +1194,8 @@ impl GatewayEvent {
             | Self::McpProgress { session_id, .. }
             | Self::SessionInfo { session_id, .. }
             | Self::ControlUpdate { session_id, .. }
+            | Self::TodoUpdated { session_id, .. }
+            | Self::SessionUsage { session_id, .. }
             | Self::StatusUpdate { session_id, .. }
             | Self::Unknown { session_id, .. } => session_id.as_deref(),
         }
@@ -701,6 +1214,8 @@ impl GatewayEvent {
             | Self::McpProgress { seq, .. }
             | Self::SessionInfo { seq, .. }
             | Self::ControlUpdate { seq, .. }
+            | Self::TodoUpdated { seq, .. }
+            | Self::SessionUsage { seq, .. }
             | Self::StatusUpdate { seq, .. }
             | Self::Unknown { seq, .. } => *seq,
         }
@@ -767,6 +1282,7 @@ pub fn parse_event_params(params: &Value) -> Option<GatewayEvent> {
                 name: string_field(payload, "name"),
                 result_summary,
                 blocked,
+                todo: TodoSnapshot::from_tool_payload(payload),
             }
         }
         "message.complete" => GatewayEvent::MessageComplete {
@@ -774,6 +1290,7 @@ pub fn parse_event_params(params: &Value) -> Option<GatewayEvent> {
             seq,
             text: string_field(payload, "text"),
             usage: payload.get("usage").and_then(UsageSummary::from_value),
+            context: ContextUsage::from_value(payload),
             status: payload
                 .get("status")
                 .and_then(Value::as_str)
@@ -830,6 +1347,23 @@ pub fn parse_event_params(params: &Value) -> Option<GatewayEvent> {
             session_id,
             seq,
             control: parse_control_snapshot(payload),
+        },
+        "todo.updated" => GatewayEvent::TodoUpdated {
+            session_id,
+            seq,
+            todo: TodoSnapshot::from_value(payload).unwrap_or_default(),
+        },
+        "session.usage" => match ContextUsage::from_value(payload) {
+            Some(usage) => GatewayEvent::SessionUsage {
+                session_id,
+                seq,
+                usage,
+            },
+            None => GatewayEvent::Unknown {
+                session_id,
+                seq,
+                kind: kind.to_owned(),
+            },
         },
         "status.update" => GatewayEvent::StatusUpdate {
             session_id,
@@ -949,6 +1483,33 @@ impl ApprovalPrompt {
 }
 
 impl ClarifyPrompt {
+    pub fn parse_multi_items(answer: &str) -> Vec<String> {
+        let trimmed = answer.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        if let Ok(Value::Array(values)) = serde_json::from_str::<Value>(trimmed) {
+            let items: Vec<String> = values
+                .into_iter()
+                .map(|value| match value {
+                    Value::String(text) => text,
+                    other => other.to_string(),
+                })
+                .map(|item| item.trim().to_owned())
+                .filter(|item| !item.is_empty())
+                .collect();
+            if !items.is_empty() {
+                return items;
+            }
+        }
+        trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Render one answer as the transcript shows it: multi-select JSON arrays
     /// become comma-joined choices and a blank answer is a skip.
     pub fn answer_text(question: &ClarifyQuestion, answer: Option<&String>) -> String {
@@ -958,18 +1519,10 @@ impl ClarifyPrompt {
         else {
             return "(skipped)".to_owned();
         };
-        if question.multi_select
-            && let Ok(Value::Array(values)) = serde_json::from_str::<Value>(answer)
-        {
-            let joined: Vec<String> = values
-                .into_iter()
-                .map(|value| match value {
-                    Value::String(text) => text,
-                    other => other.to_string(),
-                })
-                .collect();
-            if !joined.is_empty() {
-                return joined.join(", ");
+        if question.multi_select {
+            let items = Self::parse_multi_items(answer);
+            if !items.is_empty() {
+                return items.join(", ");
             }
         }
         answer.to_owned()

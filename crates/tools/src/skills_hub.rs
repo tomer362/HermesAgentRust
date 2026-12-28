@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 use crate::skill_usage;
 use crate::skills_guard;
 
+pub mod cache;
+pub mod github_auth;
 pub mod hermes_index;
 pub mod http;
 pub mod registries;
@@ -244,6 +246,22 @@ pub fn record_install_with_provenance(
         .and_then(|entry| entry.get("installed_at").cloned())
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(now_iso);
+    let source_url = metadata
+        .as_ref()
+        .and_then(|value| {
+            value
+                .get("source_url")
+                .or_else(|| value.get("url"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            scan_provenance
+                .as_ref()
+                .and_then(|value| value.get("source_url"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_owned();
     let now = now_iso();
     update_lock(profile, |data| {
         let root = data.as_object_mut().expect("lock root object");
@@ -261,6 +279,7 @@ pub fn record_install_with_provenance(
                 "content_hash": skill_hash,
                 "install_path": safe_path,
                 "files": files,
+                "source_url": source_url,
                 "metadata": metadata.unwrap_or_else(|| json!({})),
                 "scan_provenance": scan_provenance.unwrap_or_else(|| json!({})),
                 "installed_at": installed_at,
@@ -287,6 +306,26 @@ pub fn append_audit_log(
     verdict: &str,
     detail: &str,
 ) {
+    append_audit_log_record(
+        profile, action, skill, source, trust, verdict, detail, "", None,
+    );
+}
+
+/// Audit row with source URL and optional extra provenance fields (`operation`, previous URL on
+/// update, etc.). Existing `append_audit_log` callers keep the old JSON shape plus an empty
+/// `source_url`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_audit_log_record(
+    profile: &Path,
+    action: &str,
+    skill: &str,
+    source: &str,
+    trust: &str,
+    verdict: &str,
+    detail: &str,
+    source_url: &str,
+    extra: Option<Value>,
+) {
     let path = audit_log(profile);
     let Some(parent) = path.parent() else {
         return;
@@ -294,7 +333,7 @@ pub fn append_audit_log(
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let line = json!({
+    let mut line = json!({
         "ts": now_iso(),
         "action": action,
         "skill": skill,
@@ -302,7 +341,15 @@ pub fn append_audit_log(
         "trust": trust,
         "verdict": verdict,
         "detail": detail,
+        "source_url": source_url,
     });
+    if let Some(extra) = extra
+        && let (Some(base), Some(extra)) = (line.as_object_mut(), extra.as_object())
+    {
+        for (key, value) in extra {
+            base.insert(key.clone(), value.clone());
+        }
+    }
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{line}");
     }
@@ -503,6 +550,7 @@ pub struct InstallOutcome {
     pub updated: bool,
     pub report: String,
     pub scan_provenance: Value,
+    pub source_url: String,
 }
 
 /// Install a skill from a local directory: read bundle, quarantine-stage, run the Skills Guard
@@ -701,6 +749,12 @@ fn install_prepared(
     scan_source_url: Option<String>,
 ) -> Result<InstallOutcome, String> {
     let existing = get_installed(profile, &name);
+    let previous_source_url = existing
+        .as_ref()
+        .and_then(|entry| entry.get("source_url"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     if existing.is_some() && !force && !reinstall_existing {
         let install_path = existing
             .as_ref()
@@ -727,6 +781,12 @@ fn install_prepared(
                 .and_then(|entry| entry.get("scan_provenance"))
                 .cloned()
                 .unwrap_or_else(|| json!({})),
+            source_url: existing
+                .as_ref()
+                .and_then(|entry| entry.get("source_url"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
         });
     }
     let safe_category = validate_install_parent_path(category)?;
@@ -757,17 +817,22 @@ fn install_prepared(
     fs::create_dir(&staged_skill).map_err(|error| error.to_string())?;
     write_files(&staged_skill, &files)?;
     let scan_cache_dir = hub_dir(profile).join("scan-cache");
+    let effective_source_url = scan_source_url
+        .clone()
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| (!previous_source_url.is_empty()).then(|| previous_source_url.clone()))
+        .unwrap_or_default();
     let (scan, scan_provenance) = skills_guard::scan_skill_cached(
         &staged_skill,
         scan_source,
-        scan_source_url.as_deref().unwrap_or(""),
+        &effective_source_url,
         Some(&scan_cache_dir),
         scan_trust,
     );
     let (allowed, reason) = skills_guard::should_allow_install(&scan, force);
     if allowed != Some(true) {
         let report = skills_guard::format_scan_report(&scan);
-        append_audit_log(
+        append_audit_log_record(
             profile,
             "BLOCKED",
             &name,
@@ -775,6 +840,8 @@ fn install_prepared(
             &scan.trust_level,
             &scan.verdict,
             &reason,
+            &effective_source_url,
+            Some(json!({"operation": if existing.is_some() { "update" } else { "install" }})),
         );
         return Err(format!("Not installed: {reason}\n{report}"));
     }
@@ -808,6 +875,20 @@ fn install_prepared(
     fs::rename(&staged_install, &target).map_err(|error| error.to_string())?;
     let installed_hash = skills_guard::content_hash(&target);
     let file_list: Vec<String> = files.keys().cloned().collect();
+    // Preserve the bundle-derived source URL in lock metadata even when an adapter leaves it
+    // implicit, so install/update/audit always share the same provenance value.
+    let mut metadata = metadata;
+    if !effective_source_url.is_empty() {
+        match metadata.as_mut() {
+            Some(Value::Object(map)) => {
+                map.entry("source_url".to_owned())
+                    .or_insert_with(|| json!(effective_source_url));
+            }
+            _ => {
+                metadata = Some(json!({"source_url": effective_source_url}));
+            }
+        }
+    }
     record_install_with_provenance(
         profile,
         &name,
@@ -822,7 +903,17 @@ fn install_prepared(
         Some(scan_provenance.clone()),
     )?;
     skill_usage::record_installed(profile, &name);
-    append_audit_log(
+    let operation = if existing.is_some() {
+        "update"
+    } else {
+        "install"
+    };
+    let mut extra = Map::new();
+    extra.insert("operation".into(), json!(operation));
+    if existing.is_some() && previous_source_url != effective_source_url {
+        extra.insert("previous_source_url".into(), json!(previous_source_url));
+    }
+    append_audit_log_record(
         profile,
         "INSTALL",
         &name,
@@ -830,6 +921,8 @@ fn install_prepared(
         &scan.trust_level,
         &scan.verdict,
         &installed_hash,
+        &effective_source_url,
+        Some(Value::Object(extra)),
     );
     let bundle_hash = bundle_content_hash(&files);
     if bundle_hash != installed_hash {
@@ -844,6 +937,7 @@ fn install_prepared(
         updated: existing.is_some(),
         report,
         scan_provenance,
+        source_url: effective_source_url,
     })
 }
 
@@ -914,7 +1008,7 @@ pub fn uninstall_skill(profile: &Path, skill_name: &str) -> (bool, String) {
     if let Err(error) = record_uninstall(profile, skill_name) {
         return (false, format!("failed to update hub lock: {error}"));
     }
-    append_audit_log(
+    append_audit_log_record(
         profile,
         "UNINSTALL",
         skill_name,
@@ -925,6 +1019,11 @@ pub fn uninstall_skill(profile: &Path, skill_name: &str) -> (bool, String) {
             .unwrap_or("community"),
         "n/a",
         "user_request",
+        entry
+            .get("source_url")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        None,
     );
     skill_usage::forget(profile, skill_name);
     (

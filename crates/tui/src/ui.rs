@@ -9,8 +9,13 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, ClarifyUi, ConnectionState, ModelPickerState, PaletteRow, PanelState, PendingPrompt,
-    PickerEditor, PromptKind, Role, SessionPickerState, TranscriptSearchState, help_text, short_id,
+    AgentsPanelState, App, ClarifyUi, ConnectionState, ModelPickerState, PaletteRow, PanelState,
+    PendingPrompt, PickerEditor, PromptKind, Role, SessionPickerState, StatusBarMode,
+    SubagentTailView, TranscriptSearchState, help_text, short_id,
+};
+use crate::dock::{
+    AGENTS_DOCK_MAX_ROWS, activity_indicator, agent_status_glyph, compact_number, context_bar,
+    format_duration, queue_window, short_agent_id,
 };
 use crate::markdown;
 use crate::protocol::{ToolStatus, ToolTrace, truncate_chars};
@@ -19,6 +24,8 @@ const MAX_INPUT_LINES: usize = 5;
 const MAX_PALETTE_ROWS: usize = 5;
 const MAX_PROMPT_ROWS: u16 = 22;
 const APPROVAL_COMMAND_PAGE_LINES: usize = 10;
+const MAX_DOCK_ROWS: u16 = 10;
+const MAX_TODO_ROWS: usize = 6;
 
 pub fn render_app(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -56,6 +63,7 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             Some(PanelState::TranscriptSearch(search)) => {
                 render_transcript_search(frame, body, search, app)
             }
+            Some(PanelState::Agents(panel)) => render_agents_panel(frame, body, panel, app),
             Some(PanelState::Help) => render_help_panel(frame, body, app),
             None => {}
         }
@@ -106,14 +114,26 @@ pub fn render_app(frame: &mut Frame, app: &App) {
 
     let palette_height = palette.len().min(MAX_PALETTE_ROWS) as u16;
     let input_lines = app.input.split('\n').count().clamp(1, MAX_INPUT_LINES) as u16;
-    let fixed = palette_height.saturating_add(input_lines);
-    let (main_height, palette_height, input_height) = if body_height > fixed {
-        (body_height - fixed, palette_height, input_lines)
+    let dock = dock_lines(app, area.width as usize);
+    let desired_dock = (dock.len() as u16).min(MAX_DOCK_ROWS);
+    let fixed = palette_height
+        .saturating_add(input_lines)
+        .saturating_add(desired_dock);
+    let (main_height, dock_height, palette_height, input_height) = if body_height > fixed {
+        (
+            body_height - fixed,
+            desired_dock,
+            palette_height,
+            input_lines,
+        )
     } else {
         let input_height = body_height.min(input_lines);
         let palette_height = body_height.saturating_sub(input_height).min(palette_height);
-        let main_height = body_height.saturating_sub(palette_height + input_height);
-        (main_height, palette_height, input_height)
+        let dock_height = body_height
+            .saturating_sub(input_height + palette_height)
+            .min(desired_dock);
+        let main_height = body_height.saturating_sub(palette_height + input_height + dock_height);
+        (main_height, dock_height, palette_height, input_height)
     };
 
     let main_area = Rect {
@@ -122,20 +142,30 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         width: area.width,
         height: main_height,
     };
-    let palette_area = Rect {
+    let dock_area = Rect {
         x: area.x,
         y: area.y + main_height,
+        width: area.width,
+        height: dock_height,
+    };
+    let palette_area = Rect {
+        x: area.x,
+        y: area.y + main_height + dock_height,
         width: area.width,
         height: palette_height,
     };
     let input_area = Rect {
         x: area.x,
-        y: area.y + main_height + palette_height,
+        y: area.y + main_height + dock_height + palette_height,
         width: area.width,
         height: input_height,
     };
 
     render_transcript(frame, main_area, app);
+    if dock_height > 0 {
+        let lines: Vec<Line<'static>> = dock.into_iter().take(dock_height as usize).collect();
+        frame.render_widget(Paragraph::new(Text::from(lines)), dock_area);
+    }
     if palette_height > 0 {
         render_palette(frame, palette_area, app, &palette);
     }
@@ -143,6 +173,211 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         render_input(frame, input_area, app);
     }
     render_footer(frame, footer_area, app, FooterMode::Chat);
+}
+
+fn dock_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let palette = &app.theme.palette;
+    let mut lines = Vec::new();
+    let width = width.max(4);
+    if let Some(control) = &app.control {
+        if let Some(goal) = control.goal_bar_line(app.now_ms) {
+            lines.push(Line::from(Span::styled(
+                truncate_chars(&goal, width),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(loop_line) = control.loop_bar_line(app.now_ms) {
+            lines.push(Line::from(Span::styled(
+                truncate_chars(&loop_line, width),
+                Style::default().fg(palette.accent),
+            )));
+        }
+    }
+    if !app.subagents.is_empty() {
+        let active = app
+            .subagents
+            .iter()
+            .filter(|agent| agent.is_active())
+            .count();
+        let total = app.subagents.len();
+        let arrow = if app.agents_dock_collapsed {
+            "▸"
+        } else {
+            "▾"
+        };
+        let hint = if app.agents_dock_collapsed {
+            "Ctrl+R expand"
+        } else {
+            "Ctrl+R collapse"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_chars(
+                &format!("{arrow} {active}/{total} agents · {hint} (Enter→/agents)"),
+                width,
+            ),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if !app.agents_dock_collapsed {
+            let ids: Vec<String> = app.subagents.iter().map(|agent| agent.id.clone()).collect();
+            let mut order: Vec<usize> = (0..app.subagents.len()).collect();
+            order.sort_by_key(|index| {
+                (
+                    !app.subagents[*index].is_active(),
+                    app.subagents[*index].depth,
+                    *index,
+                )
+            });
+            for index in order.into_iter().take(AGENTS_DOCK_MAX_ROWS) {
+                let agent = &app.subagents[index];
+                let short = short_agent_id(&agent.id, &ids);
+                let goal = one_line_preview(&agent.goal, 34);
+                let elapsed = agent
+                    .elapsed_seconds(app.now_ms)
+                    .map(|seconds| format!(" · {}", format_duration(seconds)))
+                    .unwrap_or_default();
+                let detail = one_line_preview(&agent.detail(), 24);
+                let steer = if agent.accepting_steer { " ⇢" } else { "" };
+                let text = truncate_chars(
+                    &format!(
+                        "  {} {short} {}{goal}{} · {detail}{elapsed}{steer}",
+                        agent_status_glyph(&agent.status),
+                        if agent.model.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("[{}] ", agent.model.trim())
+                        },
+                        if agent.tool_count > 0 {
+                            format!(" · {} tools", agent.tool_count)
+                        } else {
+                            String::new()
+                        },
+                    ),
+                    width,
+                );
+                let style = if agent.is_active() {
+                    Style::default().fg(palette.system_text)
+                } else {
+                    Style::default().fg(palette.muted)
+                };
+                lines.push(Line::from(Span::styled(text, style)));
+            }
+        }
+    }
+    if let Some(todos) = &app.todos
+        && !todos.todos.is_empty()
+    {
+        let done = todos.done_count();
+        let total = todos.todos.len();
+        let pending = todos.pending_count();
+        let arrow = if app.todo_collapsed { "▸" } else { "▾" };
+        let mut header = format!("{arrow} Tasks ({done}/{total})");
+        if pending > 0 && !todos.is_done() {
+            header.push_str(&format!(
+                " · {pending} pending{}",
+                if todos.is_done() { " · done" } else { "" }
+            ));
+        }
+        if !app.todo_collapsed {
+            header.push_str(" · /todo collapse");
+        }
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&header, width),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if !app.todo_collapsed {
+            let tree = todos.tree();
+            for (item, depth) in tree.iter().take(MAX_TODO_ROWS) {
+                let indent = "  ".repeat((*depth).min(4));
+                let text = truncate_chars(
+                    &format!("  {indent}{} {}", item.glyph(), item.content.trim()),
+                    width,
+                );
+                let style = match item.status.as_str() {
+                    "in_progress" => Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                    "pending" => Style::default().fg(palette.system_text),
+                    _ => Style::default().fg(palette.muted),
+                };
+                lines.push(Line::from(Span::styled(text, style)));
+            }
+            if tree.len() > MAX_TODO_ROWS {
+                lines.push(Line::from(Span::styled(
+                    truncate_chars(
+                        &format!(
+                            "  … {} more task{}",
+                            tree.len() - MAX_TODO_ROWS,
+                            if tree.len() - MAX_TODO_ROWS == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ),
+                        width,
+                    ),
+                    Style::default().fg(palette.muted),
+                )));
+            }
+        }
+    }
+    if !app.queued.is_empty() {
+        let window = queue_window(app.queued.len(), app.queue_edit);
+        let mut header = format!("Queued ({}", app.queued.len());
+        header.push(')');
+        if let Some(index) = app.queue_edit {
+            header.push_str(&format!(
+                " · editing #{} (Enter send · Esc cancel · Ctrl+X remove)",
+                index + 1
+            ));
+        } else {
+            header.push_str(" · ↑/↓ edit");
+        }
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&header, width),
+            Style::default().fg(palette.muted),
+        )));
+        if window.show_lead {
+            lines.push(Line::from(Span::styled(
+                "  …",
+                Style::default().fg(palette.muted),
+            )));
+        }
+        for index in window.start..window.end {
+            if let Some(item) = app.queued.get(index) {
+                let active = app.queue_edit == Some(index);
+                let marker = if active { "▸" } else { " " };
+                let preview = one_line_preview(item, width.saturating_sub(9).max(16));
+                let text = truncate_chars(&format!("{marker} {}. {preview}", index + 1), width);
+                let style = if active {
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette.muted)
+                };
+                lines.push(Line::from(Span::styled(text, style)));
+            }
+        }
+        if window.show_tail {
+            let more = app.queued.len().saturating_sub(window.end);
+            lines.push(Line::from(Span::styled(
+                truncate_chars(&format!("  … {more} more"), width),
+                Style::default().fg(palette.muted),
+            )));
+        }
+    }
+    lines
+}
+
+fn one_line_preview(text: &str, max: usize) -> String {
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&one, max.max(1))
 }
 
 fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
@@ -615,7 +850,7 @@ fn title_color(title: &str) -> Color {
         Color::Yellow
     } else if title.starts_with("Clarify") {
         Color::Cyan
-    } else if title.starts_with("sudo") || title.starts_with("secret") {
+    } else if title.starts_with("sudo") || title.starts_with("secret") || title.starts_with("MCP") {
         Color::Magenta
     } else {
         Color::Blue
@@ -654,6 +889,42 @@ fn prompt_content(prompt: &PendingPrompt, width: usize) -> (String, Vec<Line<'st
                     )));
                 }
             }
+            let mut meta = Vec::new();
+            if !approval.prompt.kind.trim().is_empty() && approval.prompt.kind != "command" {
+                meta.push(format!("kind: {}", approval.prompt.kind.trim()));
+            }
+            if let Some(path) = approval
+                .prompt
+                .path
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+            {
+                meta.push(format!("path: {}", path.trim()));
+            }
+            if let Some(host) = approval
+                .prompt
+                .host
+                .as_deref()
+                .filter(|host| !host.trim().is_empty())
+            {
+                meta.push(format!("host: {}", host.trim()));
+            }
+            if let Some(risk) = approval
+                .prompt
+                .risk
+                .as_deref()
+                .filter(|risk| !risk.trim().is_empty())
+            {
+                meta.push(format!("risk: {}", risk.trim()));
+            }
+            if !meta.is_empty() {
+                for line in wrap_text(&format!("  {}", meta.join(" · ")), width.max(1)) {
+                    lines.push(Line::from(Span::styled(
+                        line,
+                        Style::default().fg(Color::Gray),
+                    )));
+                }
+            }
             let detail = approval.prompt.display_detail();
             if !detail.trim().is_empty() && detail != header {
                 let wrapped: Vec<String> = wrap_text(&detail, width.saturating_sub(2).max(1))
@@ -667,15 +938,16 @@ fn prompt_content(prompt: &PendingPrompt, width: usize) -> (String, Vec<Line<'st
                     lines.push(Line::from(Span::raw(line.clone())));
                 }
                 if pages > 1 {
+                    let page_number = (approval.page % pages) + 1;
                     let pager = if end < total {
                         format!(
-                            "lines {}–{} of {total} · press v to see the rest before choosing",
+                            "lines {}–{} of {total} · page {page_number}/{pages} · press v to see the rest before choosing (PgUp/PgDn page)",
                             start + 1,
                             end
                         )
                     } else {
                         format!(
-                            "lines {}–{} of {total} (end) · press v to see the start",
+                            "lines {}–{} of {total} (end) · page {page_number}/{pages} · press v to see the start",
                             start + 1,
                             end
                         )
@@ -734,6 +1006,32 @@ fn prompt_content(prompt: &PendingPrompt, width: usize) -> (String, Vec<Line<'st
             ("Approval".to_owned(), lines)
         }
         PromptKind::Clarify(clarify) => clarify_content(clarify, width),
+        PromptKind::McpInteractive(ui) => {
+            let mut lines = Vec::new();
+            let title = ui.title();
+            for line in ui.body_lines() {
+                for wrapped in wrap_text(&line, width.max(1)) {
+                    lines.push(Line::from(Span::raw(wrapped)));
+                }
+            }
+            if ui.accept_result().is_some() {
+                lines.push(Line::from(Span::styled(
+                    "Enter/a accept · d/Esc decline · c cancel",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else if ui.decline_result().is_some() {
+                lines.push(Line::from(Span::styled(
+                    "d/Esc decline · c cancel",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "c cancel",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            (title, lines)
+        }
         PromptKind::Value(value_prompt) => {
             let mut lines = Vec::new();
             for line in wrap_text(&value_prompt.prompt.label, width.max(1)) {
@@ -786,84 +1084,13 @@ fn command_page(total: usize, page: usize, size: usize) -> (usize, usize, usize)
 }
 
 fn clarify_content(clarify: &ClarifyUi, width: usize) -> (String, Vec<Line<'static>>) {
+    use crate::protocol::ClarifyPrompt;
     let mut lines = Vec::new();
     let total = clarify.prompt.questions.len();
     let title = format!("Clarify {}/{}", clarify.active + 1, total.max(1));
-    let Some(question) = clarify.active_question() else {
+    if clarify.prompt.questions.is_empty() {
         lines.push(Line::from("No questions."));
         return (title, lines);
-    };
-    for line in wrap_text(&question.question, width.max(1)) {
-        lines.push(Line::from(Span::styled(
-            line,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    let current_answer = clarify.answers.get(&question.qid);
-    if question.choices.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Type your answer:",
-            Style::default().fg(Color::Gray),
-        )));
-    } else {
-        for (index, choice) in question.choices.iter().enumerate() {
-            let marker = if clarify.selected == index {
-                "▸ "
-            } else {
-                "  "
-            };
-            let picked = if question.multi_select {
-                if clarify.picked.iter().any(|picked| picked == choice) {
-                    "[x] "
-                } else {
-                    "[ ] "
-                }
-            } else if current_answer.is_some_and(|answer| answer == choice) {
-                "✓ "
-            } else {
-                ""
-            };
-            let text = format!("{marker}{}. {picked}{choice}", index + 1);
-            let style = if clarify.selected == index {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(Span::styled(text, style)));
-        }
-        let other_selected = clarify.selected >= question.choices.len();
-        let marker = if other_selected { "▸ " } else { "  " };
-        let style = if other_selected {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(Span::styled(
-            format!("{marker}Other… (type answer)"),
-            style,
-        )));
-    }
-    if clarify.typing {
-        let shown = if clarify.custom.is_empty() {
-            "▌".to_owned()
-        } else {
-            format!("{}▌", clarify.custom)
-        };
-        lines.push(Line::from(vec![
-            Span::styled("> ", Style::default().fg(Color::Cyan)),
-            Span::raw(shown),
-        ]));
-    } else if let Some(answer) = current_answer {
-        lines.push(Line::from(Span::styled(
-            format!("answer: {}", truncate_chars(answer, 80)),
-            Style::default().fg(Color::DarkGray),
-        )));
     }
     let answered = clarify
         .prompt
@@ -872,7 +1099,138 @@ fn clarify_content(clarify: &ClarifyUi, width: usize) -> (String, Vec<Line<'stat
         .filter(|question| clarify.answers.contains_key(&question.qid))
         .count();
     lines.push(Line::from(Span::styled(
-        format!("answered {answered}/{total} · Tab switches question"),
+        format!(
+            "ask · {total} question{} · {answered}/{total} answered",
+            if total == 1 { "" } else { "s" }
+        ),
+        Style::default().fg(Color::Gray),
+    )));
+    for (index, question) in clarify.prompt.questions.iter().enumerate() {
+        let is_active = index == clarify.active;
+        let answer = clarify.answers.get(&question.qid);
+        let marker = if answer.is_some() {
+            "✓"
+        } else if is_active {
+            "▸"
+        } else {
+            "·"
+        };
+        let question_style = if is_active {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if answer.is_some() {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        for line in wrap_text(&format!("{marker} {}", question.question), width.max(1)) {
+            lines.push(Line::from(Span::styled(line, question_style)));
+        }
+        if let Some(answer) = answer {
+            let rendered = ClarifyPrompt::answer_text(question, Some(answer));
+            let style = if rendered == "(skipped)" {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            for line in wrap_text(&format!("    {rendered}"), width.max(1)) {
+                lines.push(Line::from(Span::styled(line, style)));
+            }
+        }
+        if !is_active {
+            continue;
+        }
+        if clarify.typing || question.choices.is_empty() {
+            if clarify.typing {
+                let shown = if clarify.custom.is_empty() {
+                    "▌".to_owned()
+                } else {
+                    format!("{}▌", clarify.custom)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("  > ", Style::default().fg(Color::Cyan)),
+                    Span::raw(truncate_chars(&shown, width.saturating_sub(4).max(1))),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "  Type your answer:",
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        } else {
+            for (choice_index, choice) in question.choices.iter().enumerate() {
+                let selected = clarify.selected == choice_index;
+                let marker = if selected { "▸ " } else { "  " };
+                let picked = if question.multi_select {
+                    if clarify.picked.iter().any(|picked| picked == choice) {
+                        "[x] "
+                    } else {
+                        "[ ] "
+                    }
+                } else if answer.is_some_and(|answer| answer == choice) {
+                    "✓ "
+                } else {
+                    ""
+                };
+                let text = format!("  {marker}{}. {picked}{choice}", choice_index + 1);
+                let style = if selected {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(
+                    truncate_chars(&text, width.max(1)),
+                    style,
+                )));
+            }
+            let other_selected = clarify.selected >= question.choices.len();
+            let marker = if other_selected { "▸ " } else { "  " };
+            let style = if other_selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_chars(
+                    &format!(
+                        "  {marker}{}. Other… (type answer)",
+                        question.choices.len() + 1
+                    ),
+                    width.max(1),
+                ),
+                style,
+            )));
+            if question.multi_select && !clarify.picked.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    truncate_chars(
+                        &format!("  selected: {}", clarify.picked.join(", ")),
+                        width.max(1),
+                    ),
+                    Style::default().fg(Color::Green),
+                )));
+            }
+        }
+    }
+    let answered = clarify
+        .prompt
+        .questions
+        .iter()
+        .filter(|question| clarify.answers.contains_key(&question.qid))
+        .count();
+    lines.push(Line::from(Span::styled(
+        format!(
+            "answered {answered}/{total} · Tab/Shift+Tab switches question · Esc cancel{}",
+            if clarify.lock_in_flight {
+                " · saving…"
+            } else {
+                ""
+            }
+        ),
         Style::default().fg(Color::DarkGray),
     )));
     (title, lines)
@@ -1102,6 +1460,221 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app
     frame.render_widget(paragraph, area);
 }
 
+fn render_agents_panel(frame: &mut Frame, area: Rect, panel: &AgentsPanelState, app: &App) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let palette = &app.theme.palette;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title(Span::styled(
+            " Agents ",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let inner_height = area.height.saturating_sub(2).max(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let active = app
+        .subagents
+        .iter()
+        .filter(|agent| agent.is_active())
+        .count();
+    lines.push(Line::from(Span::styled(
+        truncate_chars(
+            &format!(
+                "Subagents: {active} active · {} total · Enter/t tail · s steer · x interrupt · X all · r refresh · Esc close",
+                app.subagents.len()
+            ),
+            inner_width,
+        ),
+        Style::default().fg(palette.muted),
+    )));
+    if let Some(status) = panel.status.as_deref() {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(status, inner_width),
+            Style::default().fg(palette.system),
+        )));
+    }
+    if let Some(steer) = panel.steer.as_ref() {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&format!("Steer agent {}:", steer.subagent_id), inner_width),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            truncate_chars(
+                "Instruction is queued into the live child; Esc cancels.",
+                inner_width,
+            ),
+            Style::default().fg(palette.muted),
+        )));
+        let suffix = if steer.in_flight {
+            " (sending…)"
+        } else {
+            "▌"
+        };
+        lines.push(Line::from(vec![
+            Span::styled("› ", Style::default().fg(palette.accent)),
+            Span::raw(truncate_chars(
+                &format!("{}{}", steer.input, suffix),
+                inner_width.saturating_sub(2),
+            )),
+        ]));
+        let paragraph = Paragraph::new(Text::from(lines)).block(block);
+        frame.render_widget(paragraph, area);
+        return;
+    }
+    if let Some(tail) = panel.tail.as_ref() {
+        render_agent_tail(&mut lines, tail, inner_width, inner_height);
+        let paragraph = Paragraph::new(Text::from(lines)).block(block);
+        frame.render_widget(paragraph, area);
+        return;
+    }
+    if app.subagents.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No subagents in this session. Press r to refresh, Esc to close.",
+            Style::default().fg(Color::Gray),
+        )));
+    } else {
+        let ids: Vec<String> = app.subagents.iter().map(|agent| agent.id.clone()).collect();
+        let available = inner_height.saturating_sub(lines.len()).max(1);
+        let selected = panel.selected.min(app.subagents.len().saturating_sub(1));
+        let per_row = 2usize;
+        let visible_rows = (available / per_row).max(1);
+        let start = (selected + 1)
+            .saturating_sub(visible_rows)
+            .min(app.subagents.len().saturating_sub(visible_rows));
+        for (offset, agent) in app
+            .subagents
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_rows)
+        {
+            let short = short_agent_id(&agent.id, &ids);
+            let marker = if offset == selected { "▸ " } else { "  " };
+            let steer = if agent.accepting_steer {
+                " · steerable"
+            } else {
+                ""
+            };
+            let model = if agent.model.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", agent.model.trim())
+            };
+            let elapsed = agent
+                .elapsed_seconds(app.now_ms)
+                .map(|seconds| format!(" · {}", format_duration(seconds)))
+                .unwrap_or_default();
+            let tools = if agent.tool_count > 0 {
+                format!(" · {} tools", agent.tool_count)
+            } else {
+                String::new()
+            };
+            let title = format!(
+                "{marker}{} {short} · {} · {}{model}{elapsed}{tools}{steer}",
+                agent_status_glyph(&agent.status),
+                if agent.goal.trim().is_empty() {
+                    "agent"
+                } else {
+                    agent.goal.trim()
+                },
+                agent.status
+            );
+            let style = if offset == selected {
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else if agent.is_active() {
+                Style::default().fg(palette.system_text)
+            } else {
+                Style::default().fg(palette.muted)
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_chars(&title, inner_width),
+                style,
+            )));
+            let detail = format!(
+                "    ↳ {}{}",
+                one_line_preview(&agent.detail(), inner_width.saturating_sub(12)),
+                agent
+                    .child_session_id
+                    .as_deref()
+                    .map(|child| format!(" · child {}", short_id(child)))
+                    .unwrap_or_default()
+            );
+            lines.push(Line::from(Span::styled(
+                truncate_chars(&detail, inner_width),
+                Style::default().fg(palette.muted),
+            )));
+        }
+    }
+    let paragraph = Paragraph::new(Text::from(lines)).block(block);
+    frame.render_widget(paragraph, area);
+}
+
+fn render_agent_tail(
+    lines: &mut Vec<Line<'static>>,
+    tail: &SubagentTailView,
+    width: usize,
+    height: usize,
+) {
+    lines.push(Line::from(Span::styled(
+        truncate_chars(
+            &format!(
+                "Transcript · {} · Esc/Enter back · PgUp/PgDn scroll · r refresh",
+                tail.subagent_id
+            ),
+            width,
+        ),
+        Style::default().fg(Color::Cyan),
+    )));
+    if tail.loading {
+        lines.push(Line::from(Span::styled(
+            "Loading transcript…",
+            Style::default().fg(Color::DarkGray),
+        )));
+        return;
+    }
+    if !tail.available {
+        lines.push(Line::from(Span::styled(
+            if tail.text.trim().is_empty() {
+                "Transcript unavailable.".to_owned()
+            } else {
+                truncate_chars(&tail.text, width)
+            },
+            Style::default().fg(Color::Yellow),
+        )));
+        return;
+    }
+    let mut text_lines = Vec::new();
+    if tail.truncated {
+        text_lines.push(Line::from(Span::styled(
+            "… earlier output truncated …",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for raw in tail.text.lines() {
+        for wrapped in wrap_text(raw, width.max(1)) {
+            text_lines.push(Line::from(Span::raw(wrapped)));
+        }
+    }
+    let available = height.saturating_sub(lines.len()).max(1);
+    let end = text_lines.len().saturating_sub(tail.scroll);
+    let start = end.saturating_sub(available);
+    lines.extend(
+        text_lines
+            .into_iter()
+            .skip(start)
+            .take(end.saturating_sub(start)),
+    );
+}
+
 fn render_model_picker(frame: &mut Frame, area: Rect, picker: &ModelPickerState, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -1180,6 +1753,35 @@ enum FooterMode<'a> {
     Prompt(&'a PendingPrompt),
 }
 
+fn context_footer_span(app: &App) -> Option<(String, Color)> {
+    let context = app.context.as_ref()?;
+    if !context.present {
+        return None;
+    }
+    let percent = context.percent_or_computed();
+    let estimated = if context.estimated { "~" } else { "" };
+    let text = if context.max > 0 {
+        let percent = percent.unwrap_or(0.0);
+        let bar = context_bar(percent, 6);
+        format!(
+            "[{bar}] {estimated}{percent:.0}% · {estimated}{}/{}",
+            compact_number(context.used),
+            compact_number(context.max)
+        )
+    } else if context.total > 0 {
+        format!("{estimated}{} tok", compact_number(context.total))
+    } else {
+        return None;
+    };
+    let color = match percent {
+        Some(value) if value >= 95.0 => Color::Red,
+        Some(value) if value > 80.0 => Color::Yellow,
+        Some(value) if value >= 50.0 => Color::Yellow,
+        _ => Color::Green,
+    };
+    Some((text, color))
+}
+
 fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -1194,77 +1796,124 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
         ),
         ConnectionState::Disconnected { .. } => ("○", "disconnected".to_owned(), Color::Red),
     };
-    let mut spans = vec![
-        Span::styled(
+    let mut spans = Vec::new();
+    let activity = activity_indicator(app.now_ms, app.turn_started_ms, app.running);
+    if matches!(app.status_bar, StatusBarMode::Full) {
+        spans.push(Span::styled(
             format!("{conn_glyph} {conn_label}"),
             Style::default().fg(conn_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" · ", Style::default().fg(Color::DarkGray)),
-    ];
-    let session_label = app
-        .session_title()
-        .map(str::to_owned)
-        .or_else(|| app.session_id.as_deref().map(short_id))
-        .unwrap_or_else(|| "no session".to_owned());
-    spans.push(Span::styled(
-        session_label,
-        Style::default().add_modifier(Modifier::BOLD),
-    ));
-    if !app.session_info.model.is_empty() {
+        ));
         spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-        let model = if app.session_info.provider.is_empty() {
-            app.session_info.model.clone()
-        } else {
-            format!("{} ({})", app.session_info.model, app.session_info.provider)
-        };
-        spans.push(Span::raw(model));
-    }
-    spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-    let state_label = if app.running { "running" } else { "ready" };
-    spans.push(Span::styled(
-        state_label,
-        Style::default().fg(if app.running {
-            Color::Yellow
-        } else {
-            Color::Green
-        }),
-    ));
-    if let Some(control) = &app.control {
-        if let Some(goal) = control.goal_line() {
+        let session_label = app
+            .session_title()
+            .map(str::to_owned)
+            .or_else(|| app.session_id.as_deref().map(short_id))
+            .unwrap_or_else(|| "no session".to_owned());
+        spans.push(Span::styled(
+            session_label,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        if !app.session_info.model.is_empty() {
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-            spans.push(Span::styled(goal, Style::default().fg(Color::Yellow)));
+            let model = if app.session_info.provider.is_empty() {
+                app.session_info.model.clone()
+            } else {
+                format!("{} ({})", app.session_info.model, app.session_info.provider)
+            };
+            spans.push(Span::raw(model));
         }
-        if let Some(loop_line) = control.loop_line() {
+        if !app.session_info.version.trim().is_empty() {
+            spans.push(Span::styled(
+                format!(" v{}", app.session_info.version.trim()),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            activity,
+            Style::default().fg(if app.running {
+                Color::Yellow
+            } else {
+                Color::Green
+            }),
+        ));
+        if let Some((context, color)) = context_footer_span(app) {
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-            spans.push(Span::styled(loop_line, Style::default().fg(Color::Cyan)));
+            spans.push(Span::styled(context, Style::default().fg(color)));
         }
-    }
-    if !app.subagents.is_empty() {
-        let active = app
-            .subagents
-            .iter()
-            .filter(|agent| agent.is_active())
-            .count();
-        let total = app.subagents.len();
+        if let Some(control) = &app.control {
+            if let Some(goal) = control.goal_line() {
+                spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(goal, Style::default().fg(Color::Yellow)));
+            }
+            if let Some(loop_line) = control.loop_line() {
+                spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(loop_line, Style::default().fg(Color::Cyan)));
+            }
+        }
+        if !app.subagents.is_empty() {
+            let active = app
+                .subagents
+                .iter()
+                .filter(|agent| agent.is_active())
+                .count();
+            let total = app.subagents.len();
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{active}/{total} agents"),
+                Style::default().fg(if active > 0 { Color::Cyan } else { Color::Gray }),
+            ));
+        }
+        if !app.queued.is_empty() {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{} queued", app.queued.len()),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        if let Some(usage) = &app.usage {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{} tok", usage.total),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+    } else if matches!(app.status_bar, StatusBarMode::Compact) {
+        spans.push(Span::styled(
+            format!("{conn_glyph} {conn_label}"),
+            Style::default().fg(conn_color).add_modifier(Modifier::BOLD),
+        ));
         spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         spans.push(Span::styled(
-            format!("{active}/{total} agents"),
-            Style::default().fg(if active > 0 { Color::Cyan } else { Color::Gray }),
+            activity,
+            Style::default().fg(if app.running {
+                Color::Yellow
+            } else {
+                Color::Green
+            }),
         ));
-    }
-    if !app.queued.is_empty() {
-        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(
-            format!("{} queued", app.queued.len()),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    if let Some(usage) = &app.usage {
-        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(
-            format!("{} tok", usage.total),
-            Style::default().fg(Color::Gray),
-        ));
+        if !app.session_info.model.is_empty() {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::raw(app.session_info.model.clone()));
+        }
+        if let Some((context, color)) = context_footer_span(app) {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(context, Style::default().fg(color)));
+        }
+        if !app.queued.is_empty() {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{} queued", app.queued.len()),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        if let Some(usage) = &app.usage {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{} tok", usage.total),
+                Style::default().fg(Color::Gray),
+            ));
+        }
     }
     let line1 = Line::from(spans);
     let line2 = if matches!(mode, FooterMode::Chat) && app.notice.is_some() {
@@ -1285,6 +1934,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
                 Some(PanelState::TranscriptSearch(_)) => {
                     "type to filter · ↑/↓ match · Enter jump · Esc close".to_owned()
                 }
+                Some(PanelState::Agents(_)) => {
+                    "↑/↓ select · Enter tail · s steer · x interrupt · X interrupt all · r refresh · Esc close".to_owned()
+                }
                 Some(PanelState::Help) => "Esc close".to_owned(),
                 None => String::new(),
             },
@@ -1293,7 +1945,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
                     if approval.telling {
                         "type instruction · Enter steer + deny · Esc back".to_owned()
                     } else {
-                        "↑/↓ select · Enter confirm · 1-N or o/s/a/d quick pick · v page · t tell · Esc deny"
+                        "↑/↓ select · Enter confirm · 1-N or o/s/a/d quick pick · v/PgDn/PgUp page · t tell · Esc deny"
                             .to_owned()
                     }
                 }
@@ -1303,15 +1955,28 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
                     } else if clarify.typing {
                         "Enter lock answer · Esc back to choices".to_owned()
                     } else {
-                        "↑/↓ select · Tab/Shift+Tab question · Enter confirm · Esc cancel"
+                        "↑/↓ select · Space toggles multi-select · Tab/Shift+Tab question · Enter confirm · Esc cancel"
                             .to_owned()
                     }
                 }
                 PromptKind::Value(_) => "Enter submit · Esc/Ctrl+C cancel".to_owned(),
+                PromptKind::McpInteractive(ui) => {
+                    if ui.accept_result().is_some() {
+                        "Enter/a accept · d/Esc decline · c cancel".to_owned()
+                    } else if ui.decline_result().is_some() {
+                        "d/Esc decline · c cancel".to_owned()
+                    } else {
+                        "c cancel".to_owned()
+                    }
+                }
             },
             FooterMode::Chat => {
                 if !app.palette_rows().is_empty() {
                     "Tab/↑/↓ complete · Enter run · / commands".to_owned()
+                } else if app.queue_edit.is_some() {
+                    "Enter send edited queued message · Esc cancel · Ctrl+X remove".to_owned()
+                } else if app.paste_span.is_some() {
+                    "Ctrl+P collapse paste · Enter send".to_owned()
                 } else {
                     "Enter send · Shift+Enter newline · / commands · Ctrl+F search · Ctrl+C interrupt/clear/exit"
                         .to_owned()

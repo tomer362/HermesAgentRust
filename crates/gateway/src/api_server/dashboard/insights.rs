@@ -146,8 +146,7 @@ async fn model_capabilities(
     let result = tokio::task::spawn_blocking(move || {
         let raw = read_config(&root).unwrap_or_default();
         let config = document::merged_config_for_profile(&root, &raw).unwrap_or_else(|_| json!({}));
-        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-        let registry = models_dev::load_models_dev_from_config(&root, &config, now, false);
+        let registry = models_dev::load_models_dev_from_config_swr_default(&root, &config, false);
         let mut capabilities = BTreeMap::new();
         for (model, provider) in rows {
             let value =

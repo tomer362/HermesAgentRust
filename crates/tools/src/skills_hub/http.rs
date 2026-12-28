@@ -47,9 +47,16 @@ impl HttpResponse {
     }
 }
 
-/// One raw GET request; implementors do not follow redirects or apply URL policy.
+/// One raw GET/JSON-POST request; implementors do not follow redirects or apply URL policy.
 pub trait HttpClient: Send + Sync {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, String>;
+
+    /// Raw POST with an explicit body. Implementors that do not support POST keep the default
+    /// `Err`; the default network client and fake test clients can override it.
+    fn post(&self, request: &HttpRequest, body: &[u8]) -> Result<HttpResponse, String> {
+        let _ = (request, body);
+        Err("HTTP POST not supported by this client".to_owned())
+    }
 }
 
 /// Default real network client using blocking reqwest off a dedicated thread. Never used by
@@ -66,9 +73,8 @@ impl Default for ReqwestHttp {
     }
 }
 
-impl HttpClient for ReqwestHttp {
-    fn get(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
-        let request = request.clone();
+impl ReqwestHttp {
+    fn send(&self, request: HttpRequest, body: Option<Vec<u8>>) -> Result<HttpResponse, String> {
         let timeout = self.timeout;
         std::thread::spawn(move || {
             let client = reqwest::blocking::Client::builder()
@@ -76,7 +82,10 @@ impl HttpClient for ReqwestHttp {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| error.to_string())?;
-            let mut builder = client.get(&request.url);
+            let mut builder = match body {
+                Some(body) => client.post(&request.url).body(body),
+                None => client.get(&request.url),
+            };
             for (name, value) in &request.headers {
                 builder = builder.header(name.as_str(), value.as_str());
             }
@@ -100,6 +109,16 @@ impl HttpClient for ReqwestHttp {
         })
         .join()
         .unwrap_or_else(|_| Err("HTTP worker panicked".to_owned()))
+    }
+}
+
+impl HttpClient for ReqwestHttp {
+    fn get(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+        self.send(request.clone(), None)
+    }
+
+    fn post(&self, request: &HttpRequest, body: &[u8]) -> Result<HttpResponse, String> {
+        self.send(request.clone(), Some(body.to_vec()))
     }
 }
 
@@ -202,6 +221,25 @@ impl HubClient {
         None
     }
 
+    /// POST a bounded JSON/empty body with the same URL safety gate as GET. Redirects are not
+    /// followed (GitHub App installation-token exchange answers directly with 201).
+    pub fn post(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> Option<HttpResponse> {
+        let url = url.trim().to_owned();
+        if !url_allowed(&url, self.allow_private) {
+            return None;
+        }
+        let request = HttpRequest {
+            url,
+            headers: headers.clone(),
+        };
+        self.inner.post(&request, body).ok()
+    }
+
     pub fn get_text(&self, url: &str, headers: &BTreeMap<String, String>) -> Option<String> {
         let response = self.get(url, headers)?;
         (response.status == 200).then(|| response.text())
@@ -275,4 +313,27 @@ pub fn auth_headers(token: Option<&str>, accept: &str) -> BTreeMap<String, Strin
         headers.insert("Authorization".to_owned(), format!("token {token}"));
     }
     headers
+}
+
+/// Parse a `Retry-After` header (numeric seconds or HTTP-date, RFC 7231) into seconds clamped at
+/// zero (`agent/retry_utils.py::parse_retry_after_seconds`). `None` when absent/unparseable.
+pub fn parse_retry_after_seconds(headers: &BTreeMap<String, String>) -> Option<f64> {
+    let raw = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, value)| value.trim())?;
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = raw.parse::<f64>() {
+        return seconds.is_finite().then_some(seconds.max(0.0));
+    }
+    let when = chrono::DateTime::parse_from_rfc2822(raw)
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(raw, "%a, %d %b %Y %H:%M:%S GMT")
+                .map(|naive| naive.and_utc().fixed_offset())
+        })
+        .ok()?;
+    let delta = when.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some((delta.num_milliseconds() as f64 / 1000.0).max(0.0))
 }

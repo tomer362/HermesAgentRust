@@ -194,16 +194,124 @@ pub fn osc52_sequence(text: &str) -> String {
     format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
 }
 
-/// OSC 52 sequence wrapped for tmux or GNU screen passthrough when active.
-pub fn osc52_sequence_wrapped(text: &str, tmux: bool, screen: bool) -> String {
-    let sequence = osc52_sequence(text);
+/// OSC 52 clipboard contents query (`ESC ] 52 ; c ; ? BEL`).
+pub const OSC52_CLIPBOARD_QUERY: &str = "\x1b]52;c;?\x07";
+
+pub fn multiplexer_env(env: impl Fn(&str) -> Option<String>) -> (bool, bool) {
+    let active = |key: &str| {
+        env(key)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    };
+    (active("TMUX"), active("STY"))
+}
+
+pub fn force_osc52_env(env: impl Fn(&str) -> Option<String>) -> bool {
+    env("HERMES_TUI_FORCE_OSC52")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Remote shell sessions where the local clipboard tools cannot reach the
+/// user's desktop clipboard (upstream `isRemoteShellSession`).
+pub fn remote_shell_env(env: impl Fn(&str) -> Option<String>) -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"]
+        .iter()
+        .any(|key| {
+            env(key)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false)
+        })
+}
+
+fn wrap_multiplexer(sequence: &str, tmux: bool, screen: bool) -> String {
     if tmux {
         let doubled = sequence.replace('\x1b', "\x1b\x1b");
         format!("\x1bPtmux;{doubled}\x1b\\")
     } else if screen {
         format!("\x1bP{sequence}\x1b\\")
     } else {
-        sequence
+        sequence.to_owned()
+    }
+}
+
+/// OSC 52 query wrapped for tmux or GNU screen passthrough when active.
+pub fn osc52_query_wrapped(tmux: bool, screen: bool) -> String {
+    wrap_multiplexer(OSC52_CLIPBOARD_QUERY, tmux, screen)
+}
+
+/// OSC 52 sequence wrapped for tmux or GNU screen passthrough when active.
+pub fn osc52_sequence_wrapped(text: &str, tmux: bool, screen: bool) -> String {
+    wrap_multiplexer(&osc52_sequence(text), tmux, screen)
+}
+
+/// Parse the `c;<base64>` / `p;<base64>` body of an OSC 52 response.
+pub fn parse_osc52_clipboard_data(data: &str) -> Option<String> {
+    let (selection, payload) = data.split_once(';')?;
+    if !matches!(selection, "c" | "p") || payload.is_empty() || payload == "?" {
+        return None;
+    }
+    let bytes = base64_decode(payload)?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Scan raw terminal bytes for an OSC 52 clipboard response and decode its
+/// base64 payload. Accepts BEL and ST (`ESC \\`) terminators.
+pub fn parse_osc52_response_bytes(bytes: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"\x1b]52;";
+    let start = bytes
+        .windows(PREFIX.len())
+        .position(|window| window == PREFIX)?;
+    let body = &bytes[start + PREFIX.len()..];
+    let end = body
+        .iter()
+        .enumerate()
+        .find_map(|(index, byte)| {
+            if *byte == 0x07 || (*byte == 0x1b && body.get(index + 1) == Some(&b'\\')) {
+                Some(index)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(body.len());
+    let payload = std::str::from_utf8(&body[..end]).ok()?;
+    parse_osc52_clipboard_data(payload)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardWriteOutcome {
+    Native,
+    Osc52,
+}
+
+/// Clipboard write ladder: native tools first (unless OSC 52 is forced), then
+/// OSC 52 as the fallback when every native writer fails. Generic over the
+/// platform writers so tests can exercise every path deterministically.
+pub fn write_text_with_fallback(
+    text: &str,
+    force_osc52: bool,
+    native: impl FnOnce(&str) -> Result<(), String>,
+    osc52: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<ClipboardWriteOutcome, String> {
+    let native_error = if force_osc52 {
+        None
+    } else {
+        match native(text) {
+            Ok(()) => return Ok(ClipboardWriteOutcome::Native),
+            Err(error) => Some(error),
+        }
+    };
+    match osc52(text) {
+        Ok(()) => Ok(ClipboardWriteOutcome::Osc52),
+        Err(osc52_error) => Err(match native_error {
+            Some(native_error) => format!("{native_error}; OSC52 failed: {osc52_error}"),
+            None => format!("OSC52 failed: {osc52_error}"),
+        }),
     }
 }
 
@@ -374,6 +482,88 @@ mod tests {
         assert!(!is_usable_clipboard_text("   "));
         assert!(!is_usable_clipboard_text("null\0byte"));
         assert!(!is_usable_clipboard_text("bad\u{1}\u{2}\u{3}text"));
+    }
+
+    #[test]
+    fn osc52_query_parsing_and_multiplexer_wrapping_round_trip() {
+        assert_eq!(
+            osc52_query_wrapped(false, false),
+            "\x1b]52;c;?\x07".to_owned()
+        );
+        let tmux = osc52_query_wrapped(true, false);
+        assert!(tmux.starts_with("\x1bPtmux;"));
+        assert!(tmux.contains("\x1b\x1b]52;c;?"));
+        let screen = osc52_query_wrapped(false, true);
+        assert!(screen.starts_with("\x1bP\x1b]52;c;?"));
+        assert_eq!(
+            parse_osc52_clipboard_data("c;aGVsbG8=").as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            parse_osc52_clipboard_data("p;aMOpbGxv").as_deref(),
+            Some("héllo")
+        );
+        assert!(parse_osc52_clipboard_data("c;?").is_none());
+        assert!(parse_osc52_clipboard_data("x;aGk=").is_none());
+        let raw = b"prefix\x1b]52;c;aGVsbG8=\x07tail";
+        assert_eq!(parse_osc52_response_bytes(raw).as_deref(), Some("hello"));
+        let st = b"\x1b]52;c;aGVsbG8=\x1b\\";
+        assert_eq!(parse_osc52_response_bytes(st).as_deref(), Some("hello"));
+        assert_eq!(
+            multiplexer_env(|key| (key == "TMUX").then(|| "1".to_owned())),
+            (true, false)
+        );
+        assert!(force_osc52_env(|key| {
+            (key == "HERMES_TUI_FORCE_OSC52").then(|| "1".to_owned())
+        }));
+        assert!(remote_shell_env(|key| {
+            (key == "SSH_CONNECTION").then(|| "1 2 3 4".to_owned())
+        }));
+    }
+
+    #[test]
+    fn write_fallback_prefers_native_unless_forced_then_falls_back_to_osc52() {
+        let outcome = write_text_with_fallback(
+            "hi",
+            false,
+            |_| Ok(()),
+            |_| panic!("osc52 must not run when native succeeds"),
+        )
+        .unwrap();
+        assert_eq!(outcome, ClipboardWriteOutcome::Native);
+
+        let outcome = write_text_with_fallback(
+            "hi",
+            false,
+            |_| Err("no pbcopy".to_owned()),
+            |text| {
+                assert_eq!(text, "hi");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, ClipboardWriteOutcome::Osc52);
+
+        let outcome = write_text_with_fallback(
+            "hi",
+            true,
+            |_| panic!("native must be skipped when OSC52 is forced"),
+            |text| {
+                assert_eq!(text, "hi");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, ClipboardWriteOutcome::Osc52);
+
+        let error = write_text_with_fallback(
+            "hi",
+            false,
+            |_| Err("no pbcopy".to_owned()),
+            |_| Err("no tty".to_owned()),
+        )
+        .unwrap_err();
+        assert!(error.contains("no pbcopy") && error.contains("no tty"));
     }
 
     #[test]

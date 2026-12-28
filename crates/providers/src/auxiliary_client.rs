@@ -58,6 +58,8 @@ pub struct AuxiliaryChatRequest {
 #[derive(Clone, Debug)]
 pub struct AuxiliaryChatReply {
     pub model: String,
+    /// Resolved provider label (route profile/provider name).
+    pub provider: String,
     pub text: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     /// `stop`, `tool_calls` or `length`.
@@ -214,6 +216,7 @@ impl AuxiliaryTaskClient {
                 let text = join_streamed(streamed, chunks);
                 AuxiliaryChatReply {
                     model: model_name,
+                    provider: completed.provider.clone(),
                     text: Some(text),
                     tool_calls: Vec::new(),
                     finish_reason: "stop".to_owned(),
@@ -222,6 +225,7 @@ impl AuxiliaryTaskClient {
             }
             ModelReply::ToolCalls { calls, content, .. } => AuxiliaryChatReply {
                 model: model_name,
+                provider: completed.provider.clone(),
                 text: content,
                 tool_calls: calls,
                 finish_reason: "tool_calls".to_owned(),
@@ -229,6 +233,7 @@ impl AuxiliaryTaskClient {
             },
             ModelReply::Truncated { text, .. } => AuxiliaryChatReply {
                 model: model_name,
+                provider: completed.provider.clone(),
                 text: Some(join_streamed(streamed, text)),
                 tool_calls: Vec::new(),
                 finish_reason: "length".to_owned(),
@@ -389,7 +394,11 @@ impl AuxiliaryTaskClient {
                     if let Some(usage) = raw.usage() {
                         self.record_usage(&model, &label, usage).await;
                     }
-                    return Ok(CallResult { raw, model_name });
+                    return Ok(CallResult {
+                        raw,
+                        model_name,
+                        provider: label.clone(),
+                    });
                 }
                 Ok(Err(error)) => {
                     let class = auxiliary_recovery::classify_error(&*error);
@@ -650,6 +659,7 @@ impl RawResult {
 struct CallResult {
     raw: RawResult,
     model_name: String,
+    provider: String,
 }
 
 struct AttemptFailure {

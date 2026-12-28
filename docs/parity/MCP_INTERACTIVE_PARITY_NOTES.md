@@ -364,11 +364,80 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   refresh/fail-closed test; `crates/rpc/tests/mcp_interactive_rpc.rs`
   covers the RPC pending/respond/cancel/error seam; unit tests live in `host.rs`.
 
+## Implemented (live refresh, URL-mode elicitation, TUI host cards and cron tick tools)
+
+- **Live `tools/list_changed` session refresh** (`tools/src/mcp/{session,registry}.rs`,
+  `tools/src/dispatcher.rs`, `cli/src/{main,interactive}.rs`):
+  - Shared per-profile session slots now keep a notification watcher on the live connection.
+    `notifications/tools/list_changed` re-fetches `tools/list`, rebuilds adapted native + utility
+    tools with the same deterministic registry names and atomically swaps them through the
+    `watch` channel state (no reconnect; schema cache write-through refreshed). Failed refresh
+    keeps the last known-good tool set.
+  - `McpServerConnection::refresh_tools` reuses the same adaptation helpers; `Tools::replace_mcp_tools`
+    swaps detached MCP tools while preserving built-in/plugin name ownership and pinned wire
+    definitions. Interactive CLI sessions re-poll shared connections before each turn, update
+    the model tool array when definitions change, and pick up servers still connecting at startup.
+- **URL-mode elicitation** (`tools/src/mcp/url_elicitation.rs`, `interactive.rs`,
+  `interactive_session.rs`, `client.rs`, `inbound.rs`, `config.rs`):
+  - Opt-in `mcp_servers.<name>.elicitation.url: true` attaches `SystemBrowserOpener` (interactive
+    non-SSH non-`HERMES_MCP_NO_BROWSER` TTY only; direct argument, no shell) and advertises
+    `elicitation: {form: {}, url: {}}`; default capability stays `{}`/form-only.
+  - Injectable `BrowserOpener` seam + `FnBrowserOpener`/`SystemBrowserOpener`; URL validation
+    requires absolute `http(s)`, host, no credentials/control chars and a 2048-char cap.
+    `SessionElicitationHandler` requires an approval surface (full URL + target host shown for
+    consent) or an opener that presents consent itself, declines fail-closed on invalid/missing
+    ids/URLs, denial, timeout, unavailable browser, or missing consent, and returns `accept` with
+    `content` omitted (MCP 2025-11-25 URL mode).
+  - `ClientOptions` capability advertisement now uses `ElicitationHandler::elicitation_capability`;
+    URL requests received without the declared capability or unknown modes fail with `-32602`.
+    `notifications/elicitation/complete` is parsed by `InboundDispatcher` and forwarded to the
+    active handler (`on_elicitation_complete`); `UrlElicitationTracker` correlates ids, ignores
+    unknown/already-completed ids, caps pending/completed state, and provides a bounded wait loop
+    (`wait_for_url_completion`) that expires pending entries on timeout. Accepted URL flows spawn
+    a bounded completion watcher that audits `completed`/`timeout` without logging URLs/secrets;
+    accepted/declined audit lines contain only host/outcome and redact credentials.
+- **Host sampling polish** (`tools/src/mcp/host.rs`, `interactive_session.rs`, `sampling.rs`):
+  - `HostSamplingHandler` gains configurable timeout/rate-limit (sliding-window per-minute with
+    injectable clock), `HostSamplingMetrics` counters (requests/errors/rate_limited/timeouts/
+    cancelled), bounded/redacted audit lines via `append_interactive_audit` (no prompts/answers),
+    and timeout-safe pending abandonment. `HostInteractiveRegistry::metrics()` exposes
+    pending/enqueued/sampling/elicitation/responded/cancelled/abandoned/invalid counters.
+  - Session host fallback passes configured timeout/max_rpm; unavailable auxiliary model errors
+    no longer increment model sampling error counters/audit before a successful host fallback.
+- **TUI host-registry pending cards** (`tui/src/mcp_interactive.rs`, `app.rs`, `ui.rs`, `main.rs`):
+  - The TUI polls `mcp.interactive.pending` on its bounded ticker (single in-flight request,
+    disabled after unknown-method), merges direct host cards with server-request prompts, and
+    renders bounded RPC-sourced sampling/elicitation cards. Safe form elicitation cards accept
+    only `{}`/boolean/`allow_once` consent content; free-form/URL cards and sampling cards offer
+    decline/cancel; actions call `mcp.interactive.respond`/`mcp.interactive.cancel`; stale cards
+    disappear on the next poll or disconnect.
+- **One-off cron tick MCP toolset merge** (`cli/src/cron_tick.rs`, `cron_scheduler.rs`):
+  - `hermes cron tick` and `hermes cron run` resolve `platform_toolsets.cron` through the shared
+    upstream `_merge_mcp_into_per_job_toolsets` rules (`no_mcp`/explicit naming/empty list),
+    layer configured MCP tools onto the prompt-only tool set with warnings isolated, and fail
+    closed on unreadable `platform_toolsets.cron`.
+
+## Tests added (this extension)
+
+- `crates/tools/tests/mcp_followups.rs` — in-memory fake server URL-mode accept omits `content`,
+  full URL/host consent prompt, opener seam, `notifications/elicitation/complete` completion
+  wait, unknown id ignore, redacted audit, and fail-closed invalid/missing/denied/missing-consent
+  paths.
+- `crates/tools/tests/mcp_sessions.rs` — live `list_changed` refresh over the stdio fake server
+  (no reconnect, stable names, new tool definition, `Tools::replace_mcp_tools`), opt-in URL
+  capability config; `crates/cli/tests/mcp_sessions.rs` — interactive CLI refresh across turns,
+  and one-off `cron tick` MCP merge with `mcp-fake`/`no_mcp`/empty cron toolset gates.
+- `crates/tools/src/mcp/url_elicitation.rs` unit tests, host sampling rate-limit/timeout/audit/
+  metrics unit tests in `host.rs`, config `elicitation.url` parsing assertions in `mcp/tests.rs`.
+- `crates/tui/tests/app_tests.rs` — direct pending poll/render/accept/decline/cancel, stale card
+  sync and unsupported-method polling disable; `crates/tui/src/mcp_interactive.rs` unit tests.
+
 ## Remaining gaps
 
-- **Session wiring**: a running session does not pick up `tools/list_changed`; interactive chat
-  builds its tools once, so a server still connecting at startup is missing until restart. The
-  one-off `hermes cron tick` / `cron run` commands offer no tools at all, MCP included.
+- **Session wiring**: RPC/gateway turns and interactive CLI refresh between turns (and the CLI
+  re-polls slow-starting servers before each turn); an in-flight turn still keeps the tool array
+  it started with, and one-off `hermes cron tick`/`cron run` now merge MCP tools but remain
+  otherwise prompt-only (native toolsets/scripts/skills stay in the daemon path).
 
 - **OAuth (remaining gaps)**: session-backed OAuth flow records are process-local (a gateway
   restart drops pending flows; completed tokens/quarantine remain on disk), dashboard HTTP
@@ -377,13 +446,13 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   cross-process pinned-port reservation (we bind the first available pinned port directly during
   login), provider-specific token/registration error humanizers beyond Figma, and device flow
   partial DCR state persistence (deliberately atomic).
-- **Interactive capabilities**: URL-mode elicitation still declines fail-closed (needs a browser +
-  `elicitation/complete` completion loop), the Ink/Desktop host-registry specific pending cards
-  are not rendered by the TUI (TUI surfaces receive server-request `clarify`/`approval` cards and
-  `mcp.progress` notices; RPC hosts can poll `mcp.interactive.*`), and upstream's deprecated
-  sampling MRTR behavior is not ported. Streamable HTTP session-expired recovery remains at the
-  supervisor/explicit `reconnect()` layer (SSE stream resume and protocol re-negotiation on
-  reconnect are supported).
+- **Interactive capabilities**: TUI renders bounded host-registry pending cards for polling,
+  safe consent/decline/cancel and sampling preview/cancel, but typed free-form elicitation and
+  URL-mode consent still route through the full `clarify`/`approval` surfaces; the Ink/Desktop
+  specific host cards and automatic retry of `-32042 URLElicitationRequiredError` are not ported,
+  and upstream's deprecated sampling MRTR behavior is not ported. Streamable HTTP session-expired
+  recovery remains at the supervisor/explicit `reconnect()` layer (SSE stream resume and protocol
+  re-negotiation on reconnect are supported).
 - **Resources/prompts/events (remaining gaps)**: gateway webhook delivery/signing and
   `webhook_subscriptions.json` route execution (the client persists compatible routes/state and
   exposes utilities, but the gateway receiver/delivery modes `poll`/`push` are not ported), a

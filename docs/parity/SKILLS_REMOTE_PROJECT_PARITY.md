@@ -43,20 +43,46 @@ override is configured, so offline/CI runs stay local.
   `source_url`, `trust_level`, `verdict`, `findings`, `rules`, `scanned_at`, `fresh`,
   `secrets_findings`), `source_url_for_bundle`, lock `scan_provenance` persisted on install
   and printed by `skills install` with a possible-credentials warning. Hub audit now uses
-  `untrusted_scan_source` so reserved publisher identifiers never elevate trust.
+  `untrusted_scan_source` so reserved publisher identifiers never elevate trust. The bundle's
+  human-facing `source_url` is stored on the lock entry and audit rows (install/blocked/update/
+  uninstall) with `operation` and `previous_source_url` on updates; ClawHub, skills.sh,
+  LobeHub, well-known and browse.sh bundles populate source URLs, lock `installed_at` is
+  preserved across updates, and `skills update` prints the new source URL.
+- **Shared index cache and retry/backoff** (`skills_hub/cache.rs`, `skills_hub/http.rs`,
+  `skills_hub/sources.rs`, `skills_hub/registries.rs`): `IndexCache` stores atomic
+  cross-process JSON files under `skills/.hub/index-cache/` with mtime TTL (1h), stale-read
+  support, sibling file lock and `.hub/.ignore`; ClawHub listing search, complete catalog walks,
+  LobeHub index/agent details and browse.sh catalog/details share it across processes. ClawHub
+  retries transport/429/5xx with `Retry-After` (numeric or HTTP-date, clamped) and exponential
+  backoff for detail/listing/catalog/raw support/owner enrichment/ZIP download (capped at 15s,
+  sleeps only between attempts through an injectable sleeper), and refuses to cache partial or
+  bounded catalog walks.
+- **GitHub credential chain** (`skills_hub/github_auth.rs`, `http.rs`, `sources.rs`):
+  `GITHUB_TOKEN`/`GH_TOKEN` (profile secret scope) -> `gh auth token` with token env stripped,
+  10s bounded -> GitHub App RS256 JWT (PKCS#8 and wrapped PKCS#1 keys) + installation token POST
+  with expiry cache -> anonymous; 401 responses reject the credential and retry the request
+  with the next method/anonymous, exposing rejected labels for callers. `HubClient` gained a
+  guarded POST seam for the installation-token exchange; existing redirect/SSRF/credential
+  containment behavior is preserved.
 - **CLI remote inspect/update** (`crates/cli/src/skills_hub_cmd.rs`): `skills inspect` falls
   back to configured remote adapters for non-local identifiers (metadata/tags/extra labels,
   security audits, first-50-lines SKILL.md preview, `--json`); `skills update [name] [--force]`
   fetches updates pinned to the recorded source registry, skips locally edited skills unless
   `--force`, and reaches reinstall through `reinstall_bundle` without using `--force` as a
   scan-gate override; `skills search --source` accepts new adapter ids and provider filters.
-- **Plugin skills + lifecycle hooks** (`skills_tool.rs`, `skill_usage.rs`,
-  `crates/cli/src/plugin_lifecycle.rs`): `plugin:<namespace>:<skill>` prefix normalization,
-  namespace validation, bundle-context sibling banner, stale-entry self-heal error, known-plugin
-  missing-skill `available_skills`, usage reporting includes `provenance: "plugin"` rows (never
-  curated), `on_skill_lifecycle` observer seam fired after committed usage writes
+- **Plugin skills, platforms + lifecycle hooks** (`skills_tool.rs`, `skill_usage.rs`,
+  `crates/cli/src/plugin_lifecycle.rs`, `plugins/*`, gateway/RPC turn preparation):
+  `plugin:<namespace>:<skill>` prefix normalization, namespace validation, bundle-context
+  sibling banner, stale-entry self-heal error, known-plugin missing-skill `available_skills`,
+  usage reporting includes `provenance: "plugin"` rows (never curated), `on_skill_lifecycle`
+  observer seam fired after committed usage writes
   (created/loaded/patched/edited/installed/stale/archived/restored) and forwarded to the loaded
-  plugin host in CLI chat and curator runs.
+  plugin host in CLI chat and curator runs. `register_tool(default_platforms=...)` is forwarded
+  by the worker and stored on `PluginToolRegistration`; `PluginHost::toolset_default_platforms`
+  applies the upstream union/everywhere rule and `plugin_tools_for_platform` filters turn tool
+  sets. `attach_profile_plugins` loads the host and attaches platform-allowed plugin tools and
+  read-only plugin skills to `Tools`; CLI chat, gateway turn preparation and RPC
+  `ProfileBackend` all use it (gateway/RPC keep the host alive for the turn).
 
 ### Injectable remote Skills Hub adapters (`crates/tools/src/skills_hub/`)
 
@@ -159,11 +185,13 @@ override is configured, so offline/CI runs stay local.
 
 - Remote adapters now cover official/GitHub/ClawHub/skills.sh/URL plus the centralized Hermes
   index, LobeHub, browse.sh and well-known endpoints, ClawHub owner enrichment, skills.sh detail
-  security-audit metadata and cached scan provenance. Still not ported: GitHub App JWT / `gh`
-  CLI token fallback and rejected-token retry chains, ClawHub OCR index/429 `Retry-After`
-  backoff sleeps and shared cross-process index meta caches (Hermes index has its own disk cache),
-  LobeHub/browse.sh detail caching beyond per-instance memory, and skills.sh featured-homepage
-  fallback when sitemap shards are unreachable.
+  security-audit metadata and cached scan provenance, the GitHub PAT/`gh`/GitHub App credential
+  chain with rejected-token retry, ClawHub 429 `Retry-After` backoff and shared cross-process
+  disk caches for ClawHub/LobeHub/browse.sh plus Hermes index. Still not ported: GitHub
+  API 403/429 rate-limit waits beyond the 401 credential chain, ClawHub full-catalog wall-clock
+  budget tuning, skills.sh search/sitemap/featured detail disk caches and featured-homepage
+  fallback when sitemap shards are unreachable, and owner-enrichment concurrency (the port is
+  sequential with the same failure abort and budget).
 - CLI `skills update` requires remote adapters enabled and runs synchronously; no TUI/gateway
   update confirmation surface. Remote `skills inspect` requires metadata or a bundle from the
   configured router; local-skill inspection is unchanged.
@@ -175,7 +203,8 @@ override is configured, so offline/CI runs stay local.
 - File-tool guards act on the local workspace/profile; remote/SSH backend write paths are not
   separately modeled (matching the existing local terminal/file tool scope).
 - Plugin skills remain read-only and constrained to the plugin directory's `SKILL.md`; plugin
-  tool platform defaults (`default_platforms`) and gateway/RPC plugin-host loading stay gaps.
+  manifest `platforms` runtime gating and gateway/RPC plugin lifecycle-hook subscriptions stay
+  gaps (gateway/RPC turn tool/skill loading is wired; desktop/ACP surfaces still load no host).
 
 ## Tests
 
@@ -183,7 +212,15 @@ override is configured, so offline/CI runs stay local.
   official/GitHub/ClawHub/skills.sh/URL plus Hermes index search/provider/cache stale fallback,
   well-known/LobeHub/browse.sh adapters, ClawHub owner enrichment, skills.sh detail security
   audits, scan provenance/cache/secrets metadata, bundle install trust policy (reserved-origin
-  dangerous block), orphan/revision-skipping update checks and support-path extraction.
+  dangerous block), orphan/revision-skipping update checks, support-path extraction,
+  cross-process ClawHub/LobeHub/browse.sh disk caches, injected-sleep ClawHub `Retry-After`
+  owner/ZIP backoff, 401 PAT->`gh` fallback and fake GitHub App JWT/token exchange, and
+  install/update `source_url` lock+audit provenance. `crates/tools/src/skills_hub/cache.rs`
+  unit-tests TTL/stale/cross-instance cache behavior and `github_auth.rs` tests JWT/PKCS#1.
+- `crates/tools/tests/plugins_host.rs`: `plugin_default_platforms_scope_toolsets_and_attach_helper_loads_skills`
+  covers worker `default_platforms`, toolset union/everywhere filtering, shared attach helper
+  tools+skills; `crates/gateway/src/api_server/mod.rs` and `crates/rpc/src/backend.rs` tests
+  cover gateway/RPC turn preparation loading plugin skills and platform-scoped tools.
 - `crates/cli/tests/skills_hub_remote.rs`: CLI loopback search/install/check/update/remote
   inspect/update skip-local-edits/--force and URL name handling through endpoint env overrides.
 - `crates/tools/tests/skills_project_lock.rs`: dispatcher `write_file`/`patch`/V4A/record lock

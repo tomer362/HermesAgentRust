@@ -261,6 +261,15 @@ impl ElicitationResponse {
         }
     }
 
+    /// URL-mode acceptance: the user consented to open the URL and the `content` field is
+    /// omitted on the wire (MCP 2025-11-25 URL mode).
+    pub fn accept_url() -> Self {
+        Self {
+            action: ElicitationAction::Accept,
+            content: None,
+        }
+    }
+
     pub fn decline() -> Self {
         Self {
             action: ElicitationAction::Decline,
@@ -278,11 +287,10 @@ impl ElicitationResponse {
     pub fn to_json(&self) -> Value {
         let mut object = Map::new();
         object.insert("action".to_owned(), json!(self.action.as_str()));
-        if self.action == ElicitationAction::Accept {
-            object.insert(
-                "content".to_owned(),
-                Value::Object(self.content.clone().unwrap_or_default()),
-            );
+        if self.action == ElicitationAction::Accept
+            && let Some(content) = &self.content
+        {
+            object.insert("content".to_owned(), Value::Object(content.clone()));
         }
         Value::Object(object)
     }
@@ -290,6 +298,13 @@ impl ElicitationResponse {
     /// Parse a host/UI-supplied elicitation result (`accept` requires an object `content`;
     /// `decline`/`cancel` must not carry content).
     pub fn from_value(value: &Value) -> Result<Self, McpError> {
+        Self::from_value_mode(value, false)
+    }
+
+    /// Parse a host/UI-supplied elicitation result for `url_mode`. URL-mode acceptance omits
+    /// `content` (an absent/null/empty object is accepted and normalized to `None`); non-empty
+    /// content is rejected fail-closed.
+    pub fn from_value_mode(value: &Value, url_mode: bool) -> Result<Self, McpError> {
         let object = value.as_object().ok_or_else(|| {
             McpError::Protocol("elicitation response must be a JSON object".to_owned())
         })?;
@@ -304,6 +319,15 @@ impl ElicitationResponse {
             }
         };
         let content = match action {
+            ElicitationAction::Accept if url_mode => match object.get("content") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(content)) if content.is_empty() => None,
+                Some(_) => {
+                    return Err(McpError::Protocol(
+                        "URL-mode elicitation acceptance must not include content".to_owned(),
+                    ));
+                }
+            },
             ElicitationAction::Accept => {
                 let content = object
                     .get("content")
@@ -608,6 +632,18 @@ pub trait SamplingHandler: Send + Sync {
 #[async_trait]
 pub trait ElicitationHandler: Send + Sync {
     async fn elicit(&self, request: ElicitationRequest) -> Result<ElicitationResponse, McpError>;
+
+    /// Client-advertised `capabilities.elicitation` object. Defaults to `{}` (form mode);
+    /// handlers that also support URL mode return `{"form": {}, "url": {}}`.
+    fn elicitation_capability(&self) -> Value {
+        json!({})
+    }
+
+    /// Notify the handler about `notifications/elicitation/complete`; unknown/repeated ids are
+    /// ignored by implementations.
+    fn on_elicitation_complete(&self, elicitation_id: &str) {
+        let _ = elicitation_id;
+    }
 }
 
 /// Injectable fallback for server-initiated JSON-RPC requests outside sampling/elicitation.

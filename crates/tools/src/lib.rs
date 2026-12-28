@@ -16,6 +16,7 @@ pub mod connections;
 pub mod cronjob_manage;
 pub mod curator;
 pub mod curator_backup;
+pub mod curator_runner;
 pub mod deferral;
 pub mod delegate_task;
 pub mod delegation;
