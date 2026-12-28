@@ -710,6 +710,7 @@ struct Inner {
     clarify_registry: Mutex<Option<Arc<crate::clarify::ClarifyRegistry>>>,
     approval_previews: Mutex<HashMap<String, (String, Option<String>)>>,
     approval_cards: Mutex<HashMap<String, (String, String, Value)>>,
+    draft_messages: Mutex<HashMap<(String, i64), String>>,
 }
 
 impl Inner {
@@ -1306,6 +1307,7 @@ impl TeamsPlatform {
                 clarify_registry: Mutex::default(),
                 approval_previews: Mutex::default(),
                 approval_cards: Mutex::default(),
+                draft_messages: Mutex::default(),
             }),
             listener: Mutex::default(),
             bound_addr: Mutex::default(),
@@ -2194,7 +2196,7 @@ impl Platform for TeamsPlatform {
             supports_typing: true,
             supports_threads: true,
             supports_media: true,
-            supports_draft_streaming: false,
+            supports_draft_streaming: true,
             max_message_length: Some(self.inner.config.max_message_length),
             length_unit: LengthUnit::Chars,
         }
@@ -2397,6 +2399,93 @@ impl Platform for TeamsPlatform {
             )
             .await
             .is_ok()
+    }
+
+    async fn send_draft(
+        &self,
+        chat_id: &str,
+        draft_id: i64,
+        content: &str,
+        _metadata: Option<&Value>,
+    ) -> SendResult {
+        if content.is_empty() {
+            return SendResult::ok(None);
+        }
+        let key = (chat_id.to_owned(), draft_id);
+        let existing = self
+            .inner
+            .draft_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        let activity = json!({
+            "type": "message",
+            "text": content,
+            "textFormat": "markdown",
+        });
+        if let Some(message_id) = existing {
+            match self
+                .inner
+                .post_activity(
+                    chat_id,
+                    reqwest::Method::PUT,
+                    Some(&message_id),
+                    &activity,
+                    false,
+                )
+                .await
+            {
+                Ok(payload) => {
+                    let id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or(message_id);
+                    self.inner.remember_sent(Some(&id));
+                    return SendResult::ok(Some(id));
+                }
+                Err(error) if error.status == 404 => {
+                    self.inner
+                        .draft_messages
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                }
+                Err(error) => {
+                    let mut failed = SendResult::failed(error.to_string(), error.kind());
+                    failed.retry_after_secs = error.retry_after;
+                    return failed;
+                }
+            }
+        }
+        match self
+            .inner
+            .post_activity(chat_id, reqwest::Method::POST, None, &activity, true)
+            .await
+        {
+            Ok(payload) => {
+                let id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
+                if let Some(id) = id.clone() {
+                    self.inner.remember_sent(Some(&id));
+                    let mut drafts = self
+                        .inner
+                        .draft_messages
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if drafts.len() >= 64 {
+                        drafts.clear();
+                    }
+                    drafts.insert(key, id);
+                }
+                SendResult::ok(id)
+            }
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
     }
 
     async fn send_typing(&self, chat_id: &str) -> Result<()> {

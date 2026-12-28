@@ -28,7 +28,8 @@ pub const MAX_MESSAGE_LENGTH: usize = 4096;
 pub const DEFAULT_SERVER: &str = "https://ntfy.sh";
 pub const ECHO_TAG: &str = "hermes-agent";
 const DEDUP_MAX_SIZE: usize = 1000;
-const RECONNECT_BACKOFF_SECONDS: [u64; 5] = [2, 5, 10, 30, 60];
+const DEDUP_WINDOW_MS: u64 = 300_000;
+const RECONNECT_BACKOFF_MS: [u64; 5] = [2_000, 5_000, 10_000, 30_000, 60_000];
 const STREAM_READ_TIMEOUT_MS: u64 = 90_000;
 const PUBLISH_TIMEOUT_SECONDS: u64 = 15;
 const CONNECT_TIMEOUT_SECONDS: u64 = 15;
@@ -54,6 +55,12 @@ pub struct NtfyConfig {
     pub markdown: bool,
     pub max_message_length: usize,
     pub stream_read_timeout_ms: u64,
+    /// Message-id dedup TTL (upstream `DEDUP_WINDOW_SECONDS` = 300s).
+    pub dedup_window_ms: u64,
+    /// Reconnect backoff schedule in milliseconds.
+    pub reconnect_backoff_ms: Vec<u64>,
+    /// Optional proxy URL (`proxy_url` / `NTFY_PROXY_URL`, overridden by `NTFY_PROXY`).
+    pub proxy_url: String,
 }
 
 impl Default for NtfyConfig {
@@ -66,6 +73,9 @@ impl Default for NtfyConfig {
             markdown: false,
             max_message_length: MAX_MESSAGE_LENGTH,
             stream_read_timeout_ms: STREAM_READ_TIMEOUT_MS,
+            dedup_window_ms: DEDUP_WINDOW_MS,
+            reconnect_backoff_ms: RECONNECT_BACKOFF_MS.to_vec(),
+            proxy_url: String::new(),
         }
     }
 }
@@ -148,6 +158,39 @@ impl NtfyConfig {
         .and_then(|raw| raw.parse::<u64>().ok())
         .unwrap_or(defaults.stream_read_timeout_ms)
         .max(1);
+        let dedup_window_ms = extra_text(extra, "dedup_window_ms", "NTFY_DEDUP_WINDOW_MS", env)
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(defaults.dedup_window_ms)
+            .max(1);
+        let reconnect_backoff_ms = {
+            let raw_values: Option<Vec<String>> = match extra.get("reconnect_backoff_ms") {
+                Some(Value::Array(items)) => Some(
+                    items
+                        .iter()
+                        .map(|value| match value {
+                            Value::Number(number) => number.to_string(),
+                            Value::String(text) => text.clone(),
+                            _ => String::new(),
+                        })
+                        .collect(),
+                ),
+                Some(Value::String(text)) => Some(text.split(',').map(str::to_owned).collect()),
+                _ => env("NTFY_RECONNECT_BACKOFF_MS")
+                    .map(|text| text.split(',').map(str::to_owned).collect()),
+            };
+            let parsed: Vec<u64> = raw_values
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|value| value.trim().parse::<u64>().ok())
+                .filter(|value| *value > 0)
+                .collect();
+            if parsed.is_empty() {
+                defaults.reconnect_backoff_ms.clone()
+            } else {
+                parsed
+            }
+        };
+        let proxy_url = extra_text(extra, "proxy_url", "NTFY_PROXY_URL", env).unwrap_or_default();
         Self {
             server: server.trim().trim_end_matches('/').to_owned(),
             topic: extra_text(extra, "topic", "NTFY_TOPIC", env).unwrap_or_default(),
@@ -160,6 +203,9 @@ impl NtfyConfig {
             markdown: extra_bool(extra, "markdown", "NTFY_MARKDOWN", defaults.markdown, env),
             max_message_length,
             stream_read_timeout_ms,
+            dedup_window_ms,
+            reconnect_backoff_ms,
+            proxy_url,
         }
     }
 
@@ -209,7 +255,7 @@ fn valid_topic(topic: &str) -> bool {
 }
 
 struct SeenIds {
-    order: VecDeque<String>,
+    order: VecDeque<(String, u64)>,
     set: HashSet<String>,
 }
 
@@ -221,20 +267,22 @@ impl SeenIds {
         }
     }
 
-    /// Returns true when `id` was not seen yet and records it.
-    fn insert(&mut self, id: &str) -> bool {
+    /// Returns true when `id` was not seen within `window_ms` of `now_ms` and records it.
+    fn insert_at(&mut self, id: &str, now_ms: u64, window_ms: u64) -> bool {
         if id.is_empty() {
             return true;
+        }
+        while let Some((_, seen_at)) = self.order.front() {
+            if now_ms.saturating_sub(*seen_at) < window_ms && self.order.len() < DEDUP_MAX_SIZE {
+                break;
+            }
+            let (oldest, _) = self.order.pop_front().unwrap_or_default();
+            self.set.remove(&oldest);
         }
         if self.set.contains(id) {
             return false;
         }
-        if self.order.len() >= DEDUP_MAX_SIZE
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.set.remove(&oldest);
-        }
-        self.order.push_back(id.to_owned());
+        self.order.push_back((id.to_owned(), now_ms));
         self.set.insert(id.to_owned());
         true
     }
@@ -255,7 +303,9 @@ pub struct NtfyPlatform {
 
 impl NtfyPlatform {
     pub fn new(config: NtfyConfig) -> Result<Self> {
-        let client = reqwest::Client::builder()
+        let configured_proxy =
+            (!config.proxy_url.trim().is_empty()).then_some(config.proxy_url.as_str());
+        let client = crate::proxy::client_builder("NTFY_PROXY", configured_proxy)
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECONDS))
             .build()
             .context("build the ntfy HTTP client")?;
@@ -302,16 +352,33 @@ impl NtfyPlatform {
     }
 
     fn redact(&self, text: &str) -> String {
+        let mut output = text.to_owned();
         let token = self.inner.config.token.trim();
-        if token.is_empty() {
-            text.to_owned()
-        } else {
-            text.replace(token, "<redacted>")
+        if !token.is_empty() {
+            output = output.replace(token, "<redacted>");
         }
+        let proxy_url = self.inner.config.proxy_url.trim();
+        if !proxy_url.is_empty() {
+            output = output.replace(proxy_url, &crate::proxy::safe_proxy_url_for_log(proxy_url));
+            if let Ok(parsed) = reqwest::Url::parse(proxy_url) {
+                if let Some(password) = parsed.password().filter(|value| !value.is_empty()) {
+                    output = output.replace(password, "<redacted>");
+                }
+                if !parsed.username().is_empty() {
+                    output = output.replace(parsed.username(), "redacted");
+                }
+            }
+        }
+        output
     }
 
     /// Normalize one ntfy `message` event; deduplication and echo-tag suppression run first.
     pub fn normalize_event(&self, event: &Value) -> Option<MessageEvent> {
+        self.normalize_event_at(event, now_millis())
+    }
+
+    /// Normalize one ntfy `message` event at an explicit clock value (deterministic tests).
+    pub fn normalize_event_at(&self, event: &Value, now_ms: u64) -> Option<MessageEvent> {
         let msg_id = event
             .get("id")
             .and_then(Value::as_str)
@@ -325,7 +392,7 @@ impl NtfyPlatform {
                 .seen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !seen.insert(&msg_id) {
+            if !seen.insert_at(&msg_id, now_ms, self.inner.config.dedup_window_ms) {
                 return None;
             }
         }
@@ -493,6 +560,14 @@ fn now_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |duration| duration.as_secs_f64())
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 #[async_trait]
@@ -741,11 +816,15 @@ impl NtfyPlatform {
         shutdown: &CancellationToken,
         stop: &CancellationToken,
     ) -> bool {
-        let delay = RECONNECT_BACKOFF_SECONDS[index.min(RECONNECT_BACKOFF_SECONDS.len() - 1)];
+        let schedule = &self.inner.config.reconnect_backoff_ms;
+        let delay_ms = schedule
+            .get(index.min(schedule.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(60_000);
         tokio::select! {
             () = shutdown.cancelled() => false,
             () = stop.cancelled() => false,
-            () = tokio::time::sleep(Duration::from_secs(delay)) => true,
+            () = tokio::time::sleep(Duration::from_millis(delay_ms)) => true,
         }
     }
 }
