@@ -525,13 +525,15 @@ fn dependency_root_for_profile(root: &Path) -> PathBuf {
     root.to_path_buf()
 }
 
+type ManagedScriptInvocation = Option<(Vec<String>, Vec<(String, String)>)>;
+
 /// Upstream `_posix_cron_script_argv`: `Ok(None)` when this install has no managed store.
 fn managed_posix_script_invocation(
     repo_root: &Path,
     dependency_root: &Path,
     script: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-) -> Result<Option<(Vec<String>, Vec<(String, String)>)>, String> {
+) -> Result<ManagedScriptInvocation, String> {
     if resolve_store_python(repo_root, dependency_root, env).is_none() {
         return Ok(None);
     }

@@ -4207,7 +4207,7 @@ pub fn desktop_ticker_homes(
 
 #[allow(dead_code)]
 pub fn desktop_ticker_gate() -> hermes_gateway::cron_ticker::ProfileGate {
-    Arc::new(|name, home| hermes_gateway::cron_ticker::profile_gate_allows_served(name, home))
+    Arc::new(hermes_gateway::cron_ticker::profile_gate_allows_served)
 }
 
 /// Spawn the gated desktop/dashboard cron ticker fallback loop over the local profile roster.

@@ -47,6 +47,11 @@ pub struct CommandSpec {
     pub login: bool,
     /// Optional path to tee the full raw stream into when foreground capture overflows.
     pub spill_path: Option<PathBuf>,
+    /// Optional stdin payload (the persistent-shell secret handoff carries declarations here so
+    /// secrets never enter command arguments, environment or disk snapshots).
+    pub stdin_data: Option<String>,
+    /// Optional host output-log path for background pipe spawns (stdout+stderr redirected there).
+    pub output_log: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -308,6 +313,7 @@ pub fn build_configured_backend(
                 key_path: config.ssh_key.clone(),
                 cwd,
                 persistent: config.ssh_persistent,
+                sync_back_max_bytes: config.sync_back_max_bytes,
                 ..SshConfig::default()
             };
             Ok(Arc::new(SshBackend::new(ssh)))

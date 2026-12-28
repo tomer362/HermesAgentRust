@@ -3,12 +3,12 @@
 use std::path::Path;
 
 use hermes_runtime::AdapterError;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 /// Return `None` when the store opens cleanly, or a human-readable reason otherwise.
 pub fn session_store_health(path: &Path) -> Result<Option<String>, AdapterError> {
     let connection = match Connection::open_with_flags(
-        path,
+        crate::resolve_parent(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     ) {
         Ok(connection) => connection,
@@ -32,12 +32,15 @@ pub fn session_store_health(path: &Path) -> Result<Option<String>, AdapterError>
             return Ok(Some(format!("missing {table} table")));
         }
     }
-    if let Err(error) = connection.query_row("SELECT 1 FROM messages LIMIT 1", [], |row| {
-        row.get::<_, i64>(0)
-    }) {
-        return Ok(Some(error.to_string()));
+    match connection
+        .query_row("SELECT 1 FROM messages LIMIT 1", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+    {
+        Ok(_) => Ok(None),
+        Err(error) => Ok(Some(error.to_string())),
     }
-    Ok(None)
 }
 
 /// Offline inspection of a canonical session database for `sessions recover --inspect-only`.
@@ -65,7 +68,7 @@ pub fn inspect_session_database(path: &Path) -> Result<RecoveryInspection, Adapt
         });
     }
     let connection = Connection::open_with_flags(
-        path,
+        crate::resolve_parent(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     let mut tables = Vec::new();

@@ -55,10 +55,11 @@ with `include_str!`; CI needs no Node toolchain.
   `session-token`), `POST /auth/login`, `POST /auth/logout`,
   `GET /api/auth/providers`, `GET /api/auth/me`, `POST /api/auth/ws-ticket`
   (30 s single-use in-memory ticket with TTL cap, bound to the caller identity).
-- **OAuth/OIDC login**: when `HERMES_DASHBOARD_OIDC_ISSUER` and
-  `HERMES_DASHBOARD_OIDC_CLIENT_ID` are configured (optional
-  `HERMES_DASHBOARD_OIDC_CLIENT_SECRET` / `HERMES_DASHBOARD_OIDC_SCOPES`),
-  `GET /auth/login?provider=self-hosted` discovers
+- **OAuth/OIDC login**: when the self-hosted provider is configured under
+  `dashboard.oauth.self_hosted` in the profile `config.yaml` (`issuer`,
+  `client_id`, optional `client_secret`, `scopes`) or via the
+  `HERMES_DASHBOARD_OIDC_*` environment overrides (environment values win over
+  config), `GET /auth/login?provider=self-hosted` discovers
   `{issuer}/.well-known/openid-configuration` (https or loopback http, origin +
   advertised issuer pinned), generates S256 PKCE + state + nonce in an
   HttpOnly 10 min `hermes_session_pkce` cookie (`SameSite=None; Secure` under
@@ -66,13 +67,24 @@ with `include_str!`; CI needs no Node toolchain.
   `GET /auth/callback` validates the cookie/state/expiry, exchanges the code at
   the token endpoint with `code_verifier` (optional confidential-client Basic
   or `client_secret_post`), validates ID-token `iss`/`aud`/`exp`/`nbf`/`iat`/
-  `nonce` and RS256/384/512 signatures against the discovered JWKS when
-  advertised, fetches `userinfo_endpoint` with the access token to map
-  `sub`/`email`/`name`/`org_id`/`groups` (ID-token claims as fallback; sub must
-  agree), then mints the existing opaque `hermes_session_at` cookie and
-  `/api/auth/me` reports the mapped identity. `/auth/login` also accepts the
-  `oidc` alias; `/api/auth/providers` and `/api/status` advertise the provider
-  when configured. `/auth/logout` revokes the refresh token at the discovered
+  `nonce` and RS256/384/512, PS256/384/512 and ES256/384 signatures against the
+  discovered JWKS when advertised, fetches `userinfo_endpoint` with the access
+  token to map `sub`/`email`/`name`/`org_id`/`groups` (ID-token claims as
+  fallback; sub must agree), then mints the existing opaque
+  `hermes_session_at` cookie and `/api/auth/me` reports the mapped identity.
+  Completed callbacks are remembered for 120 s by a digest of `state` (1024
+  entry cap) so a repeated browser tab redirects to the original landing page
+  without redeeming the provider code again. `GET /auth/native/authorize`
+  starts the RFC 8252 loopback+PKCE flow (canonical `127.0.0.1`/`[::1]`
+  redirect URI, S256 challenge), the callback returns a one-time gateway code
+  to the loopback URI without setting cookies, `POST /auth/native/token`
+  redeems code + verifier for a bearer dashboard session (code consumed on
+  every path), and `POST /auth/native/refresh` rotates a native refresh token
+  (401 `session_expired` / 503 when unreachable). `/auth/login` without a
+  provider (or with the token provider) redirects to `/login` so the page lists
+  the interactive providers; the `oidc` alias is accepted;
+  `/api/auth/providers` and `/api/status` advertise the provider when
+  configured. `/auth/logout` revokes the refresh token at the discovered
   `revocation_endpoint` best-effort, clears session + PKCE cookies, and revokes
   the in-memory session.`
 - **Status / metadata**: `GET /api/status` (version, gateway state, auth shape,
@@ -111,6 +123,10 @@ with `include_str!`; CI needs no Node toolchain.
   stored receipt, refuse a conflicting digest (`admission_conflict`), stale
   revision (`revision_conflict`) or generation (`stale_generation`), while
   identity-less dashboard writes remain accepted for existing clients.
+  Receipts carry the store-wide `runtime_epoch` (`runtime_epoch` table, bumped
+  by the gateway boot/owner acquisition; offline writes use epoch 0); a
+  takeover fences old receipts with `409 stale_epoch` and mutation results
+  report `authority_epoch`.
   `DELETE` takes the whole compression/delegate target walk, returns
   `deleted_ids`, answers `already_absent` for a genuinely absent id, and obeys
   active turn leases (`409 session_busy`). `POST /api/sessions/bulk-delete`
@@ -157,7 +173,11 @@ with `include_str!`; CI needs no Node toolchain.
   (`?socket=gateway|ws|pty|console|pub|events`) and the served profile
   (`?profile=`), and cookie-session tickets stop working after logout; open
   sockets admitted by a cookie session close with 4401 when that session logs
-  out. `?profile=` on the shared socket routes accepts only the served profile
+  out; a background reaper also cancels sockets whose cookie session reaches
+  expiry (4401). `close_on_disconnect` sessions are reaped when their last
+  subscribing peer disconnects (running turns cancelled, pending requests
+  withdrawn, replay ring forgotten). `?profile=` on the shared socket routes
+  accepts only the served profile
   (403 `profile_scope_mismatch` otherwise). The socket is bridged to the
   existing `hermes-rpc` JSON-RPC dispatcher (`gateway.ready`, `session.create`,
   `session.resume`, `prompt.submit` streaming `message.start`/`message.delta`/
@@ -180,12 +200,18 @@ with `include_str!`; CI needs no Node toolchain.
   on the same channel (bounded 64-frame broadcast buffer, 256 channels, 64
   subscribers/channel, 32 concurrent sidecar sockets; slow subscribers receive
   a `lagged` JSON frame). Channels are cleaned up when their last subscriber
-  leaves.
+  leaves. An injectable `EventRelay` seam forwards published frames to peer
+  gateways (`deliver_relayed_event` fans out locally without re-forwarding, so
+  a relay mesh cannot loop); the default listener remains process-local.
 - **Workspace picker (`GET /api/chat/workspaces`)**: authenticated profile-
-  scoped listing of the profile's `projects.db` projects/folders and cached
-  `discovered_repos`, plus `default_cwd`, `home` and `scan_enabled`. `?cwd=`
-  on `/api/pty` is validated through the same picker (`~`/relative expansion,
-  missing paths fail closed 400).
+  scoped listing of the profile's `projects.db` projects/folders, cached
+  `discovered_repos` merged with session-derived git roots (distinct archived-
+  filtered session cwds mapped to their common repo root with session counts/
+  last activity), plus `default_cwd`, `home` and `scan_enabled`. `scan=1` walks
+  configured `desktop.repo_scan_roots` (bounded depth/visited/repo caps, hidden
+  and `node_modules` pruning, excludes) and replaces or merges the discovery
+  cache. `?cwd=` on `/api/pty` is validated through the same picker
+  (`~`/relative expansion, missing paths fail closed 400).
 - **WebSocket PTY (`/api/pty`)**: same ticket/cookie/bearer auth gate plus
   profile scope (`?profile=`, sibling directories supported for spawned
   children via `HERMES_HOME`); bridges the injectable local `hermes-exec` PTY
@@ -195,8 +221,11 @@ with `include_str!`; CI needs no Node toolchain.
   `?cols=`/`?rows=` dimensions (clamped, wired to the PTY size query responder),
   caps frames (128 KiB), input (64 KiB), output (4 MiB) and concurrent
   terminals (4). Keep-alive connections (`?attach=token`) register a PTY in a
-  bounded registry (16 sessions, 30 min detached TTL, 1 MiB xterm replay ring),
-  replay buffered output on reattach, force a TUI redraw (`\x0c`) on reuse,
+  bounded registry (16 sessions, 30 min detached TTL, 1 MiB xterm replay ring,
+  background reaper tick plus lazy attach/eviction/shutdown reaping,
+  active-sessions lease holder-pid orphan scan), replay buffered output on
+  reattach (slow-link replay send timeouts halve the replay window down to
+  16 KiB), force a TUI redraw (`\x0c`) on reuse,
   supersede old viewers with 4409, close stalled viewers 1001 / stalled input
   1013, close child EOF 4410, serialize input writes so a takeover never kills
   the replacement viewer, and kill the process group on legacy disconnect,
@@ -210,11 +239,12 @@ with `include_str!`; CI needs no Node toolchain.
 - **WebSocket console (`/api/console`)**: same auth gate plus profile scope
   (`?profile=`, ready frame names the requested profile); curated
   `HermesConsoleEngine` subset (`help`, `history`, `clear`, `exit`/`quit`,
-  `status`, `version`, `profile`, `config show`/`path`/`set`,
-  `sessions list`/`stats`/`rename`, `logs`), confirmation flow for mutating
-  commands (`confirm_required`/matching `confirm`/`cancel`), upstream clear and
-  exit statuses/close, blocked interactive/destructive commands, output cap and
-  redaction. Non-Hermes-curated lines fall back to the injectable terminal
+  `status`, `version`, `doctor`, `profile`, `config show`/`path`/`set`,
+  `sessions list`/`stats`/`rename`/`optimize`/`repair` (`--check-only`/
+  `--no-backup`), `cron list`/`status`/`pause`/`resume`/`run`, `logs`),
+  confirmation flow for mutating commands (`confirm_required`/matching
+  `confirm`/`cancel`), upstream clear and exit statuses/close, blocked
+  interactive/destructive commands, output cap and redaction. Non-Hermes-curated lines fall back to the injectable terminal
   runner (preserving the previous shell console behavior), with 60 s timeout,
   4 KiB command cap, 50k output-char cap and per-connection cancellation.
   4 concurrent consoles.
@@ -364,58 +394,61 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
 
 ## Explicit gaps / bounded behavior
 
-- **OIDC limits**: one self-hosted provider configured via env only (no
-  `dashboard.oauth.self_hosted` config-file merge, plugin provider registry,
-  multi-provider login chooser, portal/Nous device-code flow, refresh-token
-  rotation, native RFC 8252 loopback PKCE exchange, native HTTP profile
-  binding, Webapp sign-in binding, or opaque bearer verification of OIDC
-  access tokens on REST). ID-token signature verification supports RS256/384/
-  512 via JWKS; ES*/PS* algorithms are rejected. If discovery omits `jwks_uri`
-  the port requires `userinfo_endpoint` and validates claims there instead of
-  a signature (a deliberate bounded fallback for loopback IdPs). No completed-
-  callback replay cache, auth body-limit middleware, public-host redirect,
-  native RFC 8252 browser flow, refresh single-flight/replay cache, or
+- **OIDC limits**: one self-hosted provider (`dashboard.oauth.self_hosted`
+  config-file merge with `HERMES_DASHBOARD_OIDC_*` overrides; no plugin
+  provider registry, portal/Nous device-code flow, password provider alongside
+  OIDC, native HTTP profile binding, or Webapp sign-in binding). ID-token
+  signature verification supports RS256/384/512, PS256/384/512 and ES256/384
+  via JWKS (ES512/P-521 is not supported by the ring backend; HS* is rejected).
+  If discovery omits `jwks_uri` the port requires `userinfo_endpoint` and
+  validates claims there instead of a signature (a deliberate bounded fallback
+  for loopback IdPs). No auth body-limit middleware, public-host redirect,
+  refresh single-flight/replay cache, proactive background refresh, or
   private-launch refusal. Session expiry uses the token `expires_in` capped at
   12 h; expired cookie sessions refresh once per request through the OIDC
-  provider (no proactive background refresh and WebSocket cookie upgrades still
-  reject an expired record).
+  provider and WebSocket upgrades still reject an expired record (open sockets
+  are reaped at expiry).
 - **WebSocket chat limits**: `/api/ws` always uses the in-process `hermes-rpc`
   profile backend (`source=tui`, `tui_gateway` method surface) rather than the
   dashboard's SSE runtime path, so `?profile=` scoping accepts only the served
   profile and tickets bound to a sibling profile fail closed. Host-terminal /
   audio socket routes (and their own-ticket refusal rules) are not ported;
-  `/api/pub`/`/api/events` remain channel fan-out sidecars with process-local
-  subscriptions (no cross-gateway relay). Failure before upgrade returns HTTP
+  `/api/pub`/`/api/events` have an injectable cross-gateway relay seam but no
+  built-in network relay transport. Failure before upgrade returns HTTP
   401/403 rather than Starlette's pre-accept close codes. Logout revocation
-  tracks sockets admitted directly or via tickets minted under a cookie session;
-  it does not model the Webapp browser-credential generation rotation flow.
-  `/api/ws` closes on logout/peer teardown and drains pending RPC work, but
-  close-time `close_on_disconnect` session reaping is not ported. See
-  `docs/parity/DASHBOARD_PTY_RELAY_PARITY.md` for the full bounded notes.
+  tracks sockets admitted directly or via tickets minted under a cookie session
+  and open sockets are reaped at cookie expiry; it does not model the Webapp
+  browser-credential generation rotation flow. `/api/ws` closes on
+  logout/peer teardown, drains pending RPC work, and reaps
+  `close_on_disconnect` sessions when their last subscribing peer disconnects.
+  See `docs/parity/DASHBOARD_PTY_RELAY_PARITY.md` for the full bounded notes.
 - **PTY/console/workspace limits**: `/api/pty` still launches the local
-  shell/`?command=` rather than the Node `hermes --tui` child, and keep-alive
-  sessions are reaped lazily on attach/eviction/shutdown (no background reaper
-  ticker or detached-lease holder-pid orphan scan); replay is the full bounded
-  ring (no slow-link replay halving/stall backoff) and marker files live in the
-  OS temp directory. `/api/console` ports a curated subset of
-  `HermesConsoleEngine` commands and profile scope, not the full CLI family
-  registry or in-process agent interrupt scope; unknown non-Hermes lines fall
-  back to the local shell runner instead of being rejected as unsupported.
-  Workspaces expose cached project/repo rows only (no disk repo scan or
-  session-derived roots) and the listener still serves one profile for
-  RPC/chat while console/PTY/workspace views may read a sibling profile
-  directory.
+  shell/`?command=` rather than the Node `hermes --tui` child; keep-alive
+  sessions have a background reaper tick plus lazy attach/eviction/shutdown
+  reaping and a detached-lease holder-pid scan (`runtime/active_sessions.json`
+  plus `/proc`/`ps` ancestor walk, no Windows FFI ancestry), replay throttling
+  halves the replay window on send timeout (no full slow-link backoff state
+  machine) and marker files live in the OS temp directory. `/api/console`
+  ports a curated subset of `HermesConsoleEngine` commands and profile scope,
+  not the full CLI family registry or in-process agent interrupt scope; unknown
+  non-Hermes lines fall back to the local shell runner instead of being
+  rejected as unsupported. Workspaces merge cached project/repo rows with
+  session-derived git roots and support bounded `scan=1` disk scanning; the
+  listener still serves one profile for RPC/chat while console/PTY/workspace
+  views may read a sibling profile directory.
 - **One profile per listener**: no `?profile=` switching; the dashboard reads and
   writes the profile served by this gateway only. Profile administration routes
   manage the host's profile directory/active marker, but the running listener
   keeps serving its own profile.
 - **Session mutation limits**: receipts live in the profile `sessions.sqlite3`
-  (`session_mutation_receipts`), not the gateway authority/state-meta receipt
-  log; there is no WS `session.mutate` transport, profile-switch rule,
-  simulated-vs-destructive `?profile=` semantics, or gateway-owner offline
-  reservation (`?profile=` is ignored). Identity-less legacy dashboard PATCH/
-  DELETE remain accepted; import requires a receipt identity. `prune` and
-  `bulk-delete` delete rows directly rather than through the authority epoch.
+  (`session_mutation_receipts`, with `runtime_epoch` table/epoch column), not
+  the gateway authority/state-meta receipt log; there is no WS receipt-fenced
+  `session.mutate` operation expansion beyond the existing live-session RPC
+  surface, profile-switch rule, simulated-vs-destructive `?profile=` semantics,
+  or gateway-owner offline reservation (`?profile=` is ignored). Identity-less
+  legacy dashboard PATCH/DELETE remain accepted; import requires a receipt
+  identity. `prune` and `bulk-delete` delete rows directly rather than through
+  the authority epoch.
   Export still emits the session row plus active/compacted messages in storage
   order rather than upstream's streaming keyset-paged JSON encoder. Active
   leases are SQLite turn leases (300 s TTL, not renewed, no compression-lock/

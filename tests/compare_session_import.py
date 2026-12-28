@@ -466,11 +466,21 @@ def main():
         binary, state, "imported", "import-session", "--source", source,
         "--session", "multimodal-session",
     )
-    if multimodal.returncode == 0 or "structured content is outside this import slice" not in multimodal.stderr:
-        raise AssertionError("structured multimodal content was not clearly refused")
+    if multimodal.returncode != 0:
+        raise AssertionError(f"multimodal session import failed: {multimodal.stderr}")
+    multimodal_transcript = run(
+        binary, state, "imported", "transcript", "multimodal-session"
+    )
+    if multimodal_transcript.returncode != 0 or json.loads(multimodal_transcript.stdout) != [
+        {"role": "user", "content": "[image]"}
+    ]:
+        raise AssertionError(
+            "multimodal placeholders did not match the expected text projection: "
+            + multimodal_transcript.stdout
+        )
     if input_directory_state(source) != original_source_state:
         raise AssertionError("source snapshot directory entries or bytes changed during import")
-    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage, timestamps, title/model/end reason/token counters/model_config/archive flags, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
+    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage, timestamps, title/model/end reason/token counters/model_config/archive flags, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, multimodal placeholders, refusals, and unchanged source entries/bytes passed.")
 
 
 if __name__ == "__main__":

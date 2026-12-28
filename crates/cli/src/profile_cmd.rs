@@ -153,6 +153,7 @@ pub struct CreateArgs {
     pub clone: bool,
     pub clone_all: bool,
     pub clone_from: Option<String>,
+    pub sync_imports: bool,
     pub no_alias: bool,
     pub no_skills: bool,
     pub description: Option<String>,
@@ -181,6 +182,7 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
     let options = CreateOptions {
         clone_from: source.as_ref().map(|(dir, _)| dir.clone()),
         clone_all: args.clone_all,
+        sync_imports: args.sync_imports,
         no_skills: args.no_skills,
         description: args.description.clone(),
     };
@@ -402,6 +404,11 @@ pub fn rename(profiles: &Profiles, old_name: &str, new_name: &str) {
         .and_then(|name| name.to_str())
         .unwrap_or(new_name)
         .to_owned();
+    if let Err(error) = migrate_profile_identity(profiles, &old_canon, &new_canon) {
+        eprintln!(
+            "\u{26a0} Profile was renamed, but session/routing/kanban identity migration failed: {error}. Retry with `hermes profile migrate-identity {old_canon} {new_canon}`."
+        );
+    }
     println!("\u{2713} Renamed {old_canon} \u{2192} {new_canon}");
     // Wrapper: drop the old name's, create the new name's unless it collides.
     profile_alias::remove_wrapper_script(&old_canon);
@@ -420,6 +427,53 @@ pub fn rename(profiles: &Profiles, old_name: &str, new_name: &str) {
     }
     println!("\nProfile renamed: {old_name} \u{2192} {new_name}");
     println!("Path: {}\n", new_dir.display());
+}
+
+fn migrate_profile_identity(profiles: &Profiles, old: &str, new: &str) -> Result<()> {
+    hermes_sqlite::rekey_profile_identity(profiles.state_root(), old, new)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let new_dir = profiles.meta_dir(new)?;
+    let _ = hermes_sqlite::rekey_profile_identity(&new_dir, old, new);
+    Ok(())
+}
+
+pub fn migrate_identity(profiles: &Profiles, old_name: &str, new_name: &str) {
+    let old_canon = match hermes_config::profiles::normalize_name(old_name) {
+        Ok(name) => name,
+        Err(error) => die(&format!("Error: {error}"), 1, false),
+    };
+    let new_canon = match hermes_config::profiles::normalize_name(new_name) {
+        Ok(name) => name,
+        Err(error) => die(&format!("Error: {error}"), 1, false),
+    };
+    if old_canon == "default" || new_canon == "default" {
+        die(
+            "Error: Identity migration applies to named profiles only.",
+            1,
+            false,
+        );
+    }
+    let new_dir = match profiles.meta_dir(&new_canon) {
+        Ok(dir) if dir.is_dir() => dir,
+        _ => die(
+            &format!(
+                "Error: No profile named '{new_canon}'. See your profiles with: hermes profile list"
+            ),
+            1,
+            false,
+        ),
+    };
+    let counts =
+        match hermes_sqlite::rekey_profile_identity(profiles.state_root(), &old_canon, &new_canon)
+            .and_then(|root_counts| {
+                hermes_sqlite::rekey_profile_identity(&new_dir, &old_canon, &new_canon)
+                    .map(|profile_counts| (root_counts, profile_counts))
+            }) {
+            Ok(counts) => counts,
+            Err(error) => die(&format!("Error: {error}"), 1, false),
+        };
+    let _ = counts;
+    println!("\u{2713} Session/routing identity migrated");
 }
 
 fn report_stop(stop: GatewayStop) {
@@ -507,6 +561,7 @@ pub fn delete(profiles: &Profiles, name: &str, yes: bool) {
             die(&format!("Error: {error}"), 1, false);
         }
     }
+    let _ = hermes_sqlite::purge_profile_identity(profiles.state_root(), &canon);
     println!("\nProfile '{canon}' deleted.");
 }
 

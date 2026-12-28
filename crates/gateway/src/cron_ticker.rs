@@ -1639,9 +1639,9 @@ mod tests {
             let stale_tick = stale_tick.clone();
             let healthy_tick = healthy_tick.clone();
             move |name, home| {
-                if name == "stale" && home == &stale {
+                if name == "stale" && home == stale.as_path() {
                     stale_tick.clone()
-                } else if name == "healthy" && home == &healthy {
+                } else if name == "healthy" && home == healthy.as_path() {
                     healthy_tick.clone()
                 } else {
                     Arc::new(FakeTick {
@@ -1705,7 +1705,10 @@ mod tests {
             Ok(4242)
         });
         run_drain_dispatch(&root, &shutdown, &tick, Some(&spawner)).await;
-        assert_eq!(spawned.lock().unwrap().as_slice(), &[root.clone()]);
+        assert_eq!(
+            spawned.lock().unwrap().as_slice(),
+            std::slice::from_ref(&root)
+        );
         assert_eq!(
             fake.drains.load(Ordering::SeqCst),
             0,
