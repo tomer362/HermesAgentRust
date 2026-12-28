@@ -703,6 +703,9 @@ pub fn update(profile: &Path, name: Option<&str>, force: bool) -> Result<()> {
             Ok(outcome) => {
                 println!("{}", outcome.report.lines().last().unwrap_or("Installed"));
                 println!("Updated: {}", outcome.install_path);
+                if !outcome.source_url.is_empty() {
+                    println!("Source: {}", outcome.source_url);
+                }
             }
             Err(error) => {
                 println!("Not updated: {skill_name} — {error}");

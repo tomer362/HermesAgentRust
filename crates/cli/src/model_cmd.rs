@@ -671,7 +671,14 @@ pub async fn run_with_console(
             console.line("Live model-catalog refresh: fetching provider catalogs.");
         }
     }
-    let registry = models_dev::load_models_dev_from_config(root, &config_value, now, false);
+    let registry = if options.refresh {
+        models_dev::load_models_dev_from_config(root, &config_value, now, false)
+    } else {
+        models_dev::load_models_dev_from_config_swr_default(root, &config_value, false)
+    };
+    if !options.refresh {
+        let _ = catalog_manifest::load_manifest_from_config_swr_default(root, &config_value, false);
+    }
     if options.json {
         let refresh = options.refresh;
         let rows = collect_rows(

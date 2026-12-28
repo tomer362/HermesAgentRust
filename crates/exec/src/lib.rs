@@ -14,8 +14,10 @@ pub mod local;
 #[cfg(unix)]
 pub mod pty;
 pub mod registry;
+pub mod registry_output;
 pub mod remote;
 pub mod requirements;
+pub mod shell_secrets;
 pub mod shell_state;
 
 pub use backend::{
@@ -61,6 +63,11 @@ pub use remote::ssh::{
     ControlSocketDir, SshBackend, SshConfig, coerce_ssh_remote_cwd, control_socket_path,
     open_control_dir, resolve_control_dir_with, ssh_close_master_args, ssh_command_args,
 };
+pub use remote::ssh_sync::{
+    FileSyncManager, SyncTransport, cleanup_stale_sync_back_temp, fallback_remote_home,
+    parse_remote_home, quoted_mkdir_command, quoted_rm_command, relative_under_base,
+    unique_parent_dirs,
+};
 pub use remote::vercel::{
     ErrorFacts, VercelConfig, create_kwargs as vercel_create_kwargs, is_transient_error,
     retry_transient as vercel_retry_transient,
@@ -72,6 +79,7 @@ pub use requirements::{
     HostProbe, ModalBackendState, RequirementProbe, RequirementReport, coerce_modal_mode,
     resolve_modal_backend_state,
 };
+pub use shell_secrets::{SecretHandoff, secret_shaped_name};
 pub use shell_state::{
     ParsedOutput, ShellState, prepend_shell_init, resolve_shell_init_files,
     resolve_terminal_temp_dir, shell_quote,

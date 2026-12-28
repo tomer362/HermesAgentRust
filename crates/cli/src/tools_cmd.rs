@@ -492,6 +492,12 @@ fn terminal_summary(root: &Path) -> Result<String> {
         format!("  Backend: {}", backend),
         format!("  Timeout: {}s", config.timeout),
         format!("  Cwd: {}", config.cwd),
+        format!("  Degraded mode: {}", config.degraded_mode),
+        format!(
+            "  Persistent shell: {} (local={}, ssh={})",
+            config.persistent_shell, config.local_persistent, config.ssh_persistent
+        ),
+        format!("  Sync-back max bytes: {}", config.sync_back_max_bytes),
     ];
     if backend == "ssh" {
         lines.push(format!(
@@ -686,6 +692,7 @@ mod tests {
         assert!(text.contains("Timeout: 45s"), "{text}");
         assert!(text.contains("SSH host: (not set)"), "{text}");
         assert!(text.contains("SSH target: (not configured)"), "{text}");
+        assert!(text.contains("Degraded mode: warn"), "{text}");
         assert!(
             text.contains("SSH host and user are not configured"),
             "{text}"

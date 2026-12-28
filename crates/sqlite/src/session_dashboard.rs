@@ -41,6 +41,7 @@ pub enum DashboardSessionError {
     Busy(Vec<String>),
     RevisionConflict,
     StaleGeneration,
+    StaleEpoch,
     IdentityRequired,
     AdmissionConflict,
     InvalidParams(String),
@@ -59,6 +60,7 @@ impl std::fmt::Display for DashboardSessionError {
             Self::Busy(ids) => write!(f, "session_busy: {}", ids.join(",")),
             Self::RevisionConflict => f.write_str("revision_conflict"),
             Self::StaleGeneration => f.write_str("stale_generation"),
+            Self::StaleEpoch => f.write_str("stale_epoch"),
             Self::IdentityRequired => f.write_str("mutation_identity_required"),
             Self::AdmissionConflict => f.write_str("admission_conflict"),
             Self::InvalidParams(message) => f.write_str(message),
@@ -124,7 +126,13 @@ fn ensure_dashboard_schema(connection: &Connection) -> Result<(), rusqlite::Erro
             request_id TEXT NOT NULL,
             digest TEXT NOT NULL,
             result_json TEXT NOT NULL,
-            created_at REAL NOT NULL
+            created_at REAL NOT NULL,
+            epoch INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS runtime_epoch (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            epoch INTEGER NOT NULL,
+            instance_id TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS session_leases (
             session_id TEXT NOT NULL,
@@ -135,6 +143,17 @@ fn ensure_dashboard_schema(connection: &Connection) -> Result<(), rusqlite::Erro
             PRIMARY KEY (session_id, lease_id)
         );",
     )?;
+    let receipt_has_epoch: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_mutation_receipts') WHERE name = 'epoch')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !receipt_has_epoch {
+        connection.execute(
+            "ALTER TABLE session_mutation_receipts ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     for (column, ddl) in [
         ("compacted", "INTEGER NOT NULL DEFAULT 0"),
         ("display_kind", "TEXT"),
@@ -2018,18 +2037,22 @@ fn check_receipt(
     session_id: &str,
     receipt: &ReceiptIdentity,
     digest: &str,
+    epoch: i64,
 ) -> Result<Option<Value>, DashboardSessionError> {
     let key = receipt_key(session_id, &receipt.request_id);
-    let row: Option<(String, String)> = connection
+    let row: Option<(String, String, i64)> = connection
         .query_row(
-            "SELECT digest, result_json FROM session_mutation_receipts WHERE receipt_key = ?1",
+            "SELECT digest, result_json, COALESCE(epoch, 0) FROM session_mutation_receipts WHERE receipt_key = ?1",
             [key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
     match row {
         None => Ok(None),
-        Some((stored_digest, result_json)) if stored_digest == digest => {
+        Some((_stored_digest, _result_json, stored_epoch)) if stored_epoch != epoch => {
+            Err(DashboardSessionError::StaleEpoch)
+        }
+        Some((stored_digest, result_json, _)) if stored_digest == digest => {
             let result = serde_json::from_str::<Value>(&result_json)
                 .map_err(|error| DashboardSessionError::Store(error.to_string()))?;
             Ok(Some(result))
@@ -2044,17 +2067,19 @@ fn store_receipt(
     receipt: &ReceiptIdentity,
     digest: &str,
     result: &Value,
+    epoch: i64,
 ) -> Result<(), DashboardSessionError> {
     connection.execute(
-        "INSERT OR REPLACE INTO session_mutation_receipts(receipt_key, session_id, request_id, digest, result_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO session_mutation_receipts(receipt_key, session_id, request_id, digest, result_json, created_at, epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             receipt_key(session_id, &receipt.request_id),
             session_id,
             receipt.request_id,
             digest,
             result.to_string(),
-            now()
+            now(),
+            epoch
         ],
     )?;
     Ok(())
@@ -2151,6 +2176,55 @@ fn active_lease_ids(connection: &Connection) -> Result<HashSet<String>, Dashboar
     Ok(rows)
 }
 
+/// Advance the profile store's authority epoch (a new owner/takeover) and return the new value.
+pub fn begin_runtime_epoch(root: &Path, instance_id: &str) -> Result<i64, DashboardSessionError> {
+    let connection = write_connection(root)?;
+    connection.execute(
+        "INSERT INTO runtime_epoch(singleton, epoch, instance_id) VALUES (1, 1, ?1) \
+         ON CONFLICT(singleton) DO UPDATE SET epoch = runtime_epoch.epoch + 1, \
+         instance_id = excluded.instance_id",
+        [instance_id],
+    )?;
+    let epoch: i64 = connection.query_row(
+        "SELECT epoch FROM runtime_epoch WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(epoch)
+}
+
+/// The stored authority epoch, or `None` before the first [`begin_runtime_epoch`].
+pub fn current_runtime_epoch(root: &Path) -> Result<Option<i64>, DashboardSessionError> {
+    let Some(connection) = open_read_connection(root)? else {
+        return Ok(None);
+    };
+    if !has_table(&connection, "runtime_epoch")? {
+        return Ok(None);
+    }
+    connection
+        .query_row(
+            "SELECT epoch FROM runtime_epoch WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn runtime_epoch(connection: &Connection) -> Result<i64, DashboardSessionError> {
+    if !has_table(connection, "runtime_epoch")? {
+        return Ok(0);
+    }
+    Ok(connection
+        .query_row(
+            "SELECT epoch FROM runtime_epoch WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
 // ---------------------------------------------------------------- receipted patch/delete
 
 #[derive(Clone, Debug, Default)]
@@ -2196,6 +2270,7 @@ pub fn dashboard_patch_session(
 ) -> Result<Value, DashboardSessionError> {
     let mut connection = write_connection(root)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let epoch = runtime_epoch(&transaction)?;
     let digest = receipt.as_ref().map(|identity| {
         receipt_digest(
             "sidebar",
@@ -2206,7 +2281,7 @@ pub fn dashboard_patch_session(
     });
     if let (Some(identity), Some(digest)) = (receipt, digest.as_deref()) {
         validate_receipt(identity)?;
-        if let Some(result) = check_receipt(&transaction, session_id, identity, digest)? {
+        if let Some(result) = check_receipt(&transaction, session_id, identity, digest, epoch)? {
             transaction.commit()?;
             return Ok(result);
         }
@@ -2285,6 +2360,7 @@ pub fn dashboard_patch_session(
         "id": session_id,
         "revision": revision,
         "execution_generation": execution_generation,
+        "authority_epoch": epoch,
         "operation": "sidebar",
         "title": updated.title,
         "archived": updated.archived,
@@ -2308,7 +2384,7 @@ pub fn dashboard_patch_session(
         }
     }
     if let (Some(identity), Some(digest)) = (receipt, digest.as_deref()) {
-        store_receipt(&transaction, session_id, identity, digest, &result)?;
+        store_receipt(&transaction, session_id, identity, digest, &result, epoch)?;
     }
     transaction.commit()?;
     Ok(result)
@@ -2377,6 +2453,7 @@ pub fn dashboard_delete_session(
 ) -> Result<Value, DashboardSessionError> {
     let mut connection = write_connection(root)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let epoch = runtime_epoch(&transaction)?;
     let payload = json!({});
     let digest = receipt.as_ref().map(|identity| {
         receipt_digest(
@@ -2388,7 +2465,7 @@ pub fn dashboard_delete_session(
     });
     if let (Some(identity), Some(digest)) = (receipt, digest.as_deref()) {
         validate_receipt(identity)?;
-        if let Some(result) = check_receipt(&transaction, session_id, identity, digest)? {
+        if let Some(result) = check_receipt(&transaction, session_id, identity, digest, epoch)? {
             transaction.commit()?;
             return Ok(result);
         }
@@ -2400,9 +2477,10 @@ pub fn dashboard_delete_session(
             "already_absent": true,
             "session_id": session_id,
             "id": session_id,
+            "authority_epoch": epoch,
         });
         if let (Some(identity), Some(digest)) = (receipt, digest.as_deref()) {
-            store_receipt(&transaction, session_id, identity, digest, &result)?;
+            store_receipt(&transaction, session_id, identity, digest, &result, epoch)?;
         }
         transaction.commit()?;
         return Ok(result);
@@ -2447,10 +2525,11 @@ pub fn dashboard_delete_session(
         "deleted_ids": targets,
         "revision": revision,
         "execution_generation": existing_generation,
+        "authority_epoch": epoch,
         "operation": "delete",
     });
     if let (Some(identity), Some(digest)) = (receipt, digest.as_deref()) {
-        store_receipt(&transaction, session_id, identity, digest, &result)?;
+        store_receipt(&transaction, session_id, identity, digest, &result, epoch)?;
     }
     transaction.commit()?;
     Ok(result)
@@ -3553,6 +3632,7 @@ pub fn dashboard_import_sessions(
     let payload = json!({"sessions": raw_sessions});
     let mut connection = write_connection(root)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let epoch = runtime_epoch(&transaction)?;
     let digest = receipt.as_ref().map(|identity| {
         receipt_digest(
             "import",
@@ -3563,7 +3643,7 @@ pub fn dashboard_import_sessions(
     });
     if let (Some(identity), Some(digest)) = (receipt, digest.as_deref()) {
         validate_receipt(identity)?;
-        if let Some(result) = check_receipt(&transaction, &anchor, identity, digest)? {
+        if let Some(result) = check_receipt(&transaction, &anchor, identity, digest, epoch)? {
             transaction.commit()?;
             return Ok(ImportOutcome { result });
         }
@@ -3661,6 +3741,7 @@ pub fn dashboard_import_sessions(
         "session_id": anchor,
         "revision": revision,
         "execution_generation": execution_generation,
+        "authority_epoch": epoch,
         "operation": "import",
         "imported": imported_ids.len(),
         "skipped": skipped_ids.len(),
@@ -3670,7 +3751,7 @@ pub fn dashboard_import_sessions(
         "errors": [],
     });
     if let (Some(identity), Some(digest)) = (receipt, digest.as_deref()) {
-        store_receipt(&transaction, &anchor, identity, digest, &result)?;
+        store_receipt(&transaction, &anchor, identity, digest, &result, epoch)?;
     }
     transaction.commit()?;
     Ok(ImportOutcome { result })

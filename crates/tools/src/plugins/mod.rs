@@ -42,7 +42,7 @@ pub use host::{
     DiagnosticLevel, HostToolDispatch, MAX_PLUGIN_TOOL_RESULT_CHARS, MiddlewareOutcome,
     PluginCommandRegistration, PluginDiagnostic, PluginHost, PluginProviderRegistration,
     PluginRuntimeOptions, PluginSkillRegistration, PluginSystemPromptSection, PluginTool,
-    PluginToolRegistration, is_builtin_tool_name,
+    PluginToolRegistration, attach_profile_plugins, is_builtin_tool_name,
 };
 pub use isolation::{IsolationReport, IsolationVerdict, audit_plugin_dir};
 pub use manifest::{

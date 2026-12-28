@@ -1689,7 +1689,7 @@ enum CuratorAction {
         #[arg(long)]
         json: bool,
     },
-    /// Trigger a curator review now (LLM pass not ported).
+    /// Trigger a curator review now (LLM consolidation uses auxiliary.curator).
     Run {
         #[arg(long)]
         dry_run: bool,

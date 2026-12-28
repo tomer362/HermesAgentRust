@@ -494,8 +494,17 @@ impl Terminal {
 
     /// Bind the durable session cwd to a chat session id (or clear/load it on resume).
     pub fn use_session_scope(&self, session_key: &str) {
+        let changed = self
+            .session_key
+            .lock()
+            .ok()
+            .map(|key| key.as_str() != session_key)
+            .unwrap_or(false);
         if let Ok(mut key) = self.session_key.lock() {
             *key = session_key.to_owned();
+        }
+        if changed && let Ok(mut shell) = self.shell.lock() {
+            *shell = None;
         }
         if session_key.is_empty() {
             return;
@@ -992,7 +1001,10 @@ impl Terminal {
     async fn execute_request(&self, request: Request, note: Option<String>) -> String {
         let resolved = match self.backend().await {
             Ok(resolved) => resolved,
-            Err(error) => return backend_failure(error),
+            Err(error) => {
+                let fail = self.degraded_mode().await == "fail";
+                return backend_failure_with_mode(error, fail);
+            }
         };
         let backend = Arc::clone(&resolved.backend);
         let config = resolved.config.clone();
@@ -1023,19 +1035,24 @@ impl Terminal {
                 pty: false,
                 login: true,
                 spill_path: None,
+                stdin_data: None,
+                output_log: None,
             };
             if let Ok(outcome) = backend.run(&bootstrap).await
                 && outcome.exit_code == 0
             {
+                // Parse the bootstrap's secret channel before marking ready so profile
+                // credential exports move into the in-memory handoff, never the snapshot file.
+                let _ = shell.parse_output(&outcome.output);
                 shell.mark_ready();
                 shell_ready = true;
             }
         }
         let allow_fallback = !explicit_workdir;
-        let command = if shell_ready {
-            shell.wrap_command(&request.command, &cwd_string, allow_fallback)
+        let (command, secret_stdin) = if shell_ready {
+            shell.prepare_wrapped_command(&request.command, &cwd_string, allow_fallback)
         } else {
-            request.command.clone()
+            (request.command.clone(), None)
         };
         let spill_path = self.new_spill_path();
         let spec = CommandSpec {
@@ -1046,6 +1063,8 @@ impl Terminal {
             pty: false,
             login: false,
             spill_path,
+            stdin_data: secret_stdin,
+            output_log: None,
         };
         match backend.run(&spec).await {
             Ok(mut outcome) => {
@@ -1077,16 +1096,49 @@ impl Terminal {
                     }
                     pipeline_status = parsed.pipeline_status;
                 }
+                let session_id = self.evidence_session_id();
                 finalize(
                     &request.command,
                     outcome,
                     note,
                     changed_cwd,
                     pipeline_status,
+                    Some((&self.profile, &session_id, &host_cwd)),
                 )
             }
-            Err(error) => backend_run_failure(error),
+            Err(error) => {
+                let fail = config.degraded_mode.trim().eq_ignore_ascii_case("fail");
+                backend_run_failure(error, fail)
+            }
         }
+    }
+
+    fn evidence_session_id(&self) -> String {
+        self.session_key
+            .lock()
+            .ok()
+            .map(|key| key.clone())
+            .filter(|key| !key.is_empty())
+            .or_else(|| {
+                let owner = self.registry.owner_key().to_owned();
+                (!owner.is_empty()).then_some(owner)
+            })
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    async fn degraded_mode(&self) -> String {
+        let profile = self.profile.clone();
+        tokio::task::spawn_blocking(move || {
+            profile_config::read_config(&profile)
+                .ok()
+                .map(|source| parse_terminal_config(&source))
+                .unwrap_or_default()
+                .degraded_mode
+        })
+        .await
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
     }
 
     fn shell_state(
@@ -1103,13 +1155,55 @@ impl Terminal {
             }
             let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
             let temp_dir = resolve_terminal_temp_dir(&config.temp_dir, backend_name, &self.profile);
-            let snapshot_path = temp_dir.join(format!("hermes-snap-{id}.sh"));
             let persist_env = match backend_name {
                 "local" => config.local_persistent && config.persistent_shell,
                 "ssh" => config.ssh_persistent,
                 _ => config.persistent_shell,
             };
-            let mut shell = ShellState::new(id, snapshot_path.display().to_string(), persist_env);
+            let (snapshot_path, durable) = if backend_name == "local" {
+                let session_key = self
+                    .session_key
+                    .lock()
+                    .ok()
+                    .map(|key| key.clone())
+                    .unwrap_or_default();
+                let stable = stable_shell_snapshot_path(
+                    &self.profile,
+                    key,
+                    &session_key,
+                    config.local_persistent && config.persistent_shell,
+                );
+                match stable {
+                    Some(path) => (path.display().to_string(), persist_env),
+                    None => (
+                        temp_dir
+                            .join(format!("hermes-snap-{id}.sh"))
+                            .display()
+                            .to_string(),
+                        false,
+                    ),
+                }
+            } else {
+                (
+                    temp_dir
+                        .join(format!("hermes-snap-{id}.sh"))
+                        .display()
+                        .to_string(),
+                    false,
+                )
+            };
+            let mut shell = ShellState::new(id, snapshot_path, persist_env)
+                .with_durable(durable)
+                .with_secret_names(
+                    hermes_config::credentials::ProfileEnv::load(&self.profile)
+                        .names()
+                        .into_iter()
+                        .filter(|name| {
+                            let mut chars = name.chars();
+                            matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+                                && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        }),
+                );
             if backend_name == "local" {
                 let home = std::env::var_os("HOME")
                     .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1151,10 +1245,74 @@ impl Terminal {
     }
 }
 
+/// Deterministic, private per-profile snapshot path for local sessions: exports survive a host
+/// restart (reopened by the same backend/config + session scope) while credential values never
+/// enter the file (they travel only through the in-memory handoff).
+fn stable_shell_snapshot_path(
+    profile: &Path,
+    backend_key: &str,
+    session_key: &str,
+    persist_env: bool,
+) -> Option<PathBuf> {
+    if !persist_env {
+        return None;
+    }
+    let directory = profile.join("cache").join("terminal").join("shell-state");
+    fs::create_dir_all(&directory).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
+    }
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(backend_key.as_bytes());
+        hasher.update([0]);
+        hasher.update(session_key.as_bytes());
+        let bytes = hasher.finalize();
+        bytes
+            .iter()
+            .take(12)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    prune_shell_snapshots(&directory, SystemTime::now());
+    Some(directory.join(format!("hermes-snap-{digest}.sh")))
+}
+
+/// Remove durable shell snapshots older than seven days (`hermes-snap-*.sh`).
+fn prune_shell_snapshots(directory: &Path, now: SystemTime) {
+    const MAX_AGE_SECONDS: u64 = 7 * 86400;
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("hermes-snap-") || !name.ends_with(".sh") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age.as_secs() > MAX_AGE_SECONDS)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         if let Ok(guard) = self.shell.lock()
             && let Some((_, shell)) = guard.as_ref()
+            && !shell.is_durable()
         {
             let path = Path::new(shell.snapshot_path());
             let _ = fs::remove_file(path);
@@ -1188,18 +1346,39 @@ fn usable_cwd(cwd: &Path, fallback: &Path) -> PathBuf {
     fallback.to_path_buf()
 }
 
-fn backend_failure(error: ExecError) -> String {
+fn fatal_error_result(reason: &str) -> String {
+    json!({
+        "output": "",
+        "exit_code": -1,
+        "error": crate::redact::file_line(&format!("Failed to execute command: {reason}")),
+        "status": "error",
+    })
+    .to_string()
+}
+
+fn backend_failure_with_mode(error: ExecError, fail: bool) -> String {
     match error {
-        ExecError::Unavailable { reason, hint } => degraded_result(&reason, &hint),
+        ExecError::Unavailable { reason, hint } => {
+            if fail {
+                let message = format!("{reason} {hint}").trim().to_owned();
+                fatal_error_result(&message)
+            } else {
+                degraded_result(&reason, &hint)
+            }
+        }
         other => error_json(&crate::redact::file_line(&other.to_string()), None),
     }
 }
 
-fn backend_run_failure(error: io::Error) -> String {
+fn backend_run_failure(error: io::Error, fail: bool) -> String {
     if let Some(ExecError::Unavailable { reason, hint }) = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<ExecError>())
     {
+        if fail {
+            let message = format!("{reason} {hint}").trim().to_owned();
+            return fatal_error_result(&message);
+        }
         return degraded_result(reason, hint);
     }
     error_json(
@@ -1275,6 +1454,9 @@ impl Terminal {
                 0
             },
             persist_on_release: options.persist,
+            output_log: self.registry.profile_path().is_some()
+                && !effective_pty
+                && backend.name() == "local",
             session_key: self.registry.session_key().to_owned(),
             parent_session_id: self.registry.parent_session_id(),
             route,
@@ -1508,6 +1690,7 @@ fn finalize(
     approval: Option<String>,
     changed_cwd: Option<String>,
     pipeline_status: Option<Vec<i64>>,
+    verification: Option<(&Path, &str, &Path)>,
 ) -> String {
     let output = truncate(&outcome.output, 50_000, outcome.dropped_chars);
     let output = strip_ansi(&output);
@@ -1529,10 +1712,30 @@ fn finalize(
     if let Some(cwd) = changed_cwd {
         result["cwd"] = json!(cwd);
     }
-    if let Some(statuses) = pipeline_status
+    if let Some(statuses) = &pipeline_status
         && statuses.len() > 1
     {
         result["pipeline_status"] = json!(statuses);
+    }
+    if let Some((profile, session_id, cwd)) = verification {
+        if let Some(evidence) = hermes_sqlite::verification_evidence::record_terminal_result(
+            profile,
+            command,
+            cwd,
+            session_id,
+            outcome.exit_code,
+            &output,
+            pipeline_status.as_deref(),
+        ) {
+            result["verification_evidence"] = json!({
+                "status": evidence.status,
+                "kind": evidence.kind,
+                "scope": evidence.scope,
+                "canonical_command": evidence.canonical_command,
+            });
+        }
+    } else {
+        let _ = (&pipeline_status, &result);
     }
     let mut spill_meta = None;
     if let Some(path) = outcome.full_output_path.clone() {
