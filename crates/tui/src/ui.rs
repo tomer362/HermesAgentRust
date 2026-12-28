@@ -615,9 +615,7 @@ fn title_color(title: &str) -> Color {
         Color::Yellow
     } else if title.starts_with("Clarify") {
         Color::Cyan
-    } else if title.starts_with("sudo") || title.starts_with("secret") {
-        Color::Magenta
-    } else if title.starts_with("MCP") {
+    } else if title.starts_with("sudo") || title.starts_with("secret") || title.starts_with("MCP") {
         Color::Magenta
     } else {
         Color::Blue
