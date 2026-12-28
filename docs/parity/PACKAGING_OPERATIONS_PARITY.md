@@ -239,8 +239,9 @@ Upstream references: `hermes_cli/gateway.py` (`_cmd_install`, `_cmd_uninstall`,
   `pre-update`, keep 1, 1 GiB per-file cap) for the active home and sibling
   profiles before apply/repair unless `--no-backup` is given, runs the
   non-interactive `config migrate` path
-  (`config_cmd::migrate_for_update`) for the active home and named profiles, and
-  invokes the gateway service restart hook after publishing the artifact.
+  (`config_cmd::migrate_for_update`) for the active home and named profiles, migrates legacy NeMo
+  Relay exporter variables per profile (`migrate_relay`), and invokes the gateway service restart
+  hook after publishing the artifact.
   Hook failures warn but never fail the update.
 
 ### Supporting change
@@ -378,7 +379,8 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
   `HERMES_OSV_VULN_URL` for testing rather than upstream configuration.
 - **Inspected but out of this slice**: `hermes_cli/vault.py` / `secrets_cli.py`
   / external secret managers (keychain/crypto dependencies), `hermes_cli/
-  migrate.py` agent-import flows (only `migrate xai` exists, unchanged),
+  migrate.py` agent-import flows (`migrate xai` is unchanged and `migrate relay` is ported;
+  bare/named agent importers remain open),
   `doctor` / `status` / `config` / `profile` commands (already ported in prior
   slices and preserved, except the new s6/Windows supervision checks), and
   `hermes_cli/security.py`/`secrets.py` are not

@@ -31,6 +31,7 @@ use hermes_tools::memory_provider::MemoryProviderRegistry;
 use hermes_tools::registry::{self, TOOLSETS};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::Digest;
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -45,6 +46,7 @@ mod config_admin;
 mod console;
 mod custom_providers_admin;
 mod env;
+pub(crate) mod event_relay;
 mod git;
 mod insights;
 mod logs;
@@ -152,6 +154,14 @@ struct SessionRecord {
     refresh_token: Option<String>,
 }
 
+/// A browser or native callback that already completed, remembered briefly so a duplicate
+/// callback tab does not redeem the provider's single-use code again (`completed_callbacks.py`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompletedSignIn {
+    pub(super) native: bool,
+    pub(super) landing: String,
+}
+
 #[derive(Clone)]
 struct TicketClaims {
     provider: &'static str,
@@ -193,6 +203,9 @@ pub(super) struct DashboardState {
     token: Arc<str>,
     explicit_token: bool,
     sessions: Mutex<HashMap<String, SessionRecord>>,
+    completed_callbacks: Mutex<VecDeque<(Vec<u8>, Instant, CompletedSignIn)>>,
+    native_pending: Mutex<HashMap<String, oidc::NativePending>>,
+    native_codes: Mutex<HashMap<String, oidc::NativeCode>>,
     tickets: Mutex<HashMap<String, TicketRecord>>,
     bound_host: Mutex<Option<String>>,
     auth_required: AtomicBool,
@@ -204,6 +217,7 @@ pub(super) struct DashboardState {
     login_attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
     reveal_attempts: Mutex<VecDeque<Instant>>,
     event_channels: Mutex<HashMap<String, tokio::sync::broadcast::Sender<String>>>,
+    event_relay: Mutex<Option<Arc<dyn event_relay::EventRelay>>>,
     pty_markers: pty::MarkerMap,
     pty_registry: pty::PtyRegistry,
     terminal_runner: Arc<dyn pty::TerminalRunner>,
@@ -228,8 +242,8 @@ pub(super) struct DashboardState {
 }
 
 impl DashboardState {
-    pub(super) fn from_environment() -> Result<Self> {
-        let oidc = oidc::OidcConfig::from_environment()
+    pub(super) fn from_environment(profile_root: &std::path::Path) -> Result<Self> {
+        let oidc = oidc::OidcConfig::from_profile(profile_root)
             .context("read dashboard OIDC configuration")?
             .map(|config| Arc::new(oidc::OidcClient::new(config)));
         Self::from_oidc(oidc)
@@ -267,6 +281,9 @@ impl DashboardState {
             token: Arc::from(token),
             explicit_token,
             sessions: Mutex::default(),
+            completed_callbacks: Mutex::default(),
+            native_pending: Mutex::default(),
+            native_codes: Mutex::default(),
             tickets: Mutex::default(),
             bound_host: Mutex::default(),
             auth_required: AtomicBool::new(false),
@@ -278,6 +295,7 @@ impl DashboardState {
             login_attempts: Mutex::default(),
             reveal_attempts: Mutex::default(),
             event_channels: Mutex::default(),
+            event_relay: Mutex::default(),
             pty_markers: Arc::new(Mutex::default()),
             pty_registry,
             terminal_runner,
@@ -700,6 +718,79 @@ impl DashboardState {
         sessions.remove(id)
     }
 
+    fn find_session_by_refresh_token(&self, token: &str) -> Option<(String, SessionRecord)> {
+        if token.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.retain(|_, record| record.expires_at + SESSION_REFRESH_GRACE > now);
+        sessions
+            .iter()
+            .find(|(_, record)| {
+                record.refresh_token.as_deref().is_some_and(|candidate| {
+                    bool::from(candidate.as_bytes().ct_eq(token.as_bytes()))
+                })
+            })
+            .map(|(id, record)| (id.clone(), record.clone()))
+    }
+
+    fn record_completed_callback_at(&self, state: &str, sign_in: CompletedSignIn, now: Instant) {
+        if state.is_empty() {
+            return;
+        }
+        let digest = sha2::Sha256::digest(state.as_bytes());
+        let key: Vec<u8> = digest.to_vec();
+        let mut completed = self
+            .completed_callbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        completed.retain(|(_, expiry, _)| *expiry > now);
+        completed.push_back((key, now + Duration::from_secs(120), sign_in));
+        while completed.len() > 1024 {
+            completed.pop_front();
+        }
+    }
+
+    fn completed_callback_at(&self, state: &str, now: Instant) -> Option<CompletedSignIn> {
+        if state.is_empty() {
+            return None;
+        }
+        let digest = sha2::Sha256::digest(state.as_bytes());
+        let key = digest.as_slice();
+        let mut completed = self
+            .completed_callbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        completed.retain(|(_, expiry, _)| *expiry > now);
+        completed
+            .iter()
+            .find(|(candidate, _, _)| bool::from(candidate.as_slice().ct_eq(key)))
+            .map(|(_, _, sign_in)| sign_in.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_completed_callback_for_test(
+        &self,
+        state: &str,
+        sign_in: CompletedSignIn,
+        now: Instant,
+    ) {
+        self.record_completed_callback_at(state, sign_in, now);
+    }
+
+    #[cfg(test)]
+    pub(super) fn completed_callback_for_test(
+        &self,
+        state: &str,
+        now: Instant,
+    ) -> Option<CompletedSignIn> {
+        self.completed_callback_at(state, now)
+    }
+
     fn login_rate_limited(&self, ip: &str) -> bool {
         let now = Instant::now();
         let cutoff = now.checked_sub(PW_RATE_WINDOW).unwrap_or(now);
@@ -730,11 +821,15 @@ impl DashboardState {
         false
     }
 
-    pub(super) fn broadcast_event(
-        &self,
-        channel: &str,
-        payload: String,
-    ) -> Result<usize, &'static str> {
+    #[allow(dead_code)]
+    pub(super) fn set_event_relay(&self, relay: Arc<dyn event_relay::EventRelay>) {
+        *self
+            .event_relay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(relay);
+    }
+
+    fn broadcast_local(&self, channel: &str, payload: String) -> Result<usize, &'static str> {
         let mut channels = self
             .event_channels
             .lock()
@@ -747,6 +842,33 @@ impl DashboardState {
             .or_insert_with(|| tokio::sync::broadcast::channel(64).0);
         let count = sender.send(payload).unwrap_or(0);
         Ok(count)
+    }
+
+    pub(super) fn broadcast_event(
+        &self,
+        channel: &str,
+        payload: String,
+    ) -> Result<usize, &'static str> {
+        let count = self.broadcast_local(channel, payload.clone())?;
+        let relay = self
+            .event_relay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(relay) = relay {
+            relay.publish(channel, &payload);
+        }
+        Ok(count)
+    }
+
+    /// Deliver an event received from another gateway without re-forwarding it (loop fence).
+    #[allow(dead_code)]
+    pub(super) fn deliver_relayed_event(
+        &self,
+        channel: &str,
+        payload: String,
+    ) -> Result<usize, &'static str> {
+        self.broadcast_local(channel, payload)
     }
 
     pub(super) fn subscribe_channel(
@@ -780,6 +902,58 @@ impl DashboardState {
         {
             channels.remove(channel);
         }
+    }
+
+    /// Cancel open WebSocket connections whose cookie session has reached expiry.
+    fn reap_expired_connections_at(&self, now: Instant) -> usize {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let connections = self
+            .ws_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut closed = 0;
+        for record in connections.values() {
+            let Some(session_id) = record.session_id.as_deref() else {
+                continue;
+            };
+            let expired = sessions
+                .get(session_id)
+                .is_none_or(|session| session.expires_at <= now);
+            if expired {
+                record.cancel.cancel();
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    #[cfg(test)]
+    pub(super) fn reap_expired_connections_for_test(&self) -> usize {
+        self.reap_expired_connections_at(Instant::now())
+    }
+
+    pub(super) fn spawn_background_reapers(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let Some(state) = weak.upgrade() else {
+                        break;
+                    };
+                    state.reap_expired_connections_at(Instant::now());
+                    state.pty_registry.reap_idle_at(Instant::now());
+                }
+            });
+        }
+        // Without a Tokio runtime (unit-level construction), attach/eviction/shutdown and
+        // tests drive reaping explicitly.
     }
 
     #[cfg(test)]
@@ -938,6 +1112,9 @@ fn is_public_path(path: &str) -> bool {
                 | "/favicon.svg"
                 | "/auth/login"
                 | "/auth/callback"
+                | "/auth/native/authorize"
+                | "/auth/native/token"
+                | "/auth/native/refresh"
                 | "/auth/password-login"
                 | "/auth/logout"
                 | "/api/auth/providers"
@@ -1012,6 +1189,14 @@ fn authenticate(state: &DashboardState, headers: &HeaderMap) -> AuthOutcome {
     if let Some(bearer) = extract_bearer(headers) {
         if state.token_matches(&bearer) {
             return AuthOutcome::Authenticated(Principal::token(false));
+        }
+        if let Some(record) = state.session_record(&bearer) {
+            return AuthOutcome::Authenticated(Principal {
+                provider: record.provider,
+                via_cookie: false,
+                identity: record.identity,
+                session_id: Some(bearer),
+            });
         }
         return AuthOutcome::Unauthenticated("invalid_or_expired_session");
     }
@@ -1980,6 +2165,9 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/auth/ws-ticket", post(ws_ticket))
         .route("/auth/login", get(oidc::auth_login_start).post(auth_login))
         .route("/auth/callback", get(oidc::auth_callback))
+        .route("/auth/native/authorize", get(oidc::auth_native_authorize))
+        .route("/auth/native/token", post(oidc::auth_native_token))
+        .route("/auth/native/refresh", post(oidc::auth_native_refresh))
         .route("/auth/password-login", post(auth_password_login))
         .route("/auth/logout", post(auth_logout))
         .route("/api/ws", get(ws::gateway_ws))
@@ -2226,6 +2414,13 @@ async fn auth_logout(
             revoked_sessions.push(candidate);
             revoked.push(record);
         }
+    }
+    if let Some(bearer) = extract_bearer(&headers)
+        && !state.dashboard.token_matches(&bearer)
+        && let Some(record) = state.dashboard.revoke_session(&bearer)
+    {
+        revoked_sessions.push(bearer);
+        revoked.push(record);
     }
     let mut closed_sockets = 0usize;
     for session_id in &revoked_sessions {

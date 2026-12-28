@@ -1,10 +1,11 @@
 //! Curated Hermes Console engine over an injectable terminal runner.
 //!
 //! Bounded port of upstream `hermes_cli/console_engine.py`: built-ins (`help`, `history`,
-//! `clear`, `exit`/`quit`), read commands (`status`, `version`, `profile`, `config show`,
-//! `config path`, `sessions list`, `sessions stats`, `logs`), mutating commands gated on
-//! confirmation (`config set`, `sessions rename`), blocked interactive/destructive commands,
-//! and profile-scoped execution. Unknown non-Hermes lines fall back to the local shell runner
+//! `clear`, `exit`/`quit`), read commands (`status`, `version`, `doctor`, `profile`,
+//! `config show`, `config path`, `sessions list`, `sessions stats`, `cron list`, `cron status`,
+//! `logs`), mutating commands gated on confirmation (`config set`, `sessions rename`,
+//! `sessions optimize`, `sessions repair`, `cron pause`/`resume`/`run`), blocked
+//! interactive/destructive commands, and profile-scoped execution. Unknown non-Hermes lines fall back to the local shell runner
 //! (preserving the dashboard console's pre-existing shell behavior) while lines prefixed with
 //! `hermes` or denied commands fail closed like upstream.
 
@@ -148,6 +149,62 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "Show recent Hermes logs.",
         mutating: false,
         confirmation: "",
+    },
+    CommandSpec {
+        path: &["doctor"],
+        usage: "doctor",
+        summary: "Run diagnostics without auto-fix.",
+        mutating: false,
+        confirmation: "",
+    },
+    CommandSpec {
+        path: &["cron", "list"],
+        usage: "cron list [--all]",
+        summary: "List scheduled jobs.",
+        mutating: false,
+        confirmation: "",
+    },
+    CommandSpec {
+        path: &["cron", "status"],
+        usage: "cron status",
+        summary: "Show cron scheduler status.",
+        mutating: false,
+        confirmation: "",
+    },
+    CommandSpec {
+        path: &["cron", "pause"],
+        usage: "cron pause <job>",
+        summary: "Pause a scheduled job.",
+        mutating: true,
+        confirmation: "Pause this cron job?",
+    },
+    CommandSpec {
+        path: &["cron", "resume"],
+        usage: "cron resume <job>",
+        summary: "Resume a paused cron job.",
+        mutating: true,
+        confirmation: "Resume this cron job?",
+    },
+    CommandSpec {
+        path: &["cron", "run"],
+        usage: "cron run <job>",
+        summary: "Run a job on the next scheduler tick.",
+        mutating: true,
+        confirmation: "Trigger this cron job?",
+    },
+    CommandSpec {
+        path: &["sessions", "optimize"],
+        usage: "sessions optimize [--force]",
+        summary: "Optimize the session store.",
+        mutating: true,
+        confirmation: "Optimize the session database?",
+    },
+    CommandSpec {
+        path: &["sessions", "repair"],
+        usage: "sessions repair [--check-only] [--no-backup]",
+        summary: "Repair a malformed session database schema.",
+        mutating: true,
+        confirmation: "Repair the session database?",
     },
 ];
 
@@ -600,6 +657,14 @@ impl ConsoleEngine {
             ["sessions", "list"] => self.sessions_list(args),
             ["sessions", "stats"] => self.sessions_stats(args),
             ["sessions", "rename"] => self.sessions_rename(args).await,
+            ["sessions", "optimize"] => self.sessions_optimize(args),
+            ["sessions", "repair"] => self.sessions_repair(args),
+            ["cron", "list"] => self.cron_list(args),
+            ["cron", "status"] => self.cron_status(args),
+            ["cron", "pause"] => self.cron_pause(args),
+            ["cron", "resume"] => self.cron_resume(args),
+            ["cron", "run"] => self.cron_run(args),
+            ["doctor"] => self.doctor(),
             ["logs"] => self.logs(args),
             _ => Err("Unsupported Hermes Console command.".to_owned()),
         }
@@ -779,6 +844,261 @@ impl ConsoleEngine {
         Ok(format!("Session '{id}' renamed to: {title}"))
     }
 
+    fn doctor(&self) -> Result<String, String> {
+        let mut lines = vec![
+            "Hermes Doctor (bounded local diagnostics)".to_owned(),
+            format!(
+                "Profile: {} | Version: {}",
+                self.scope.profile,
+                env!("CARGO_PKG_VERSION")
+            ),
+            String::new(),
+        ];
+        let config_ok = match read_config(&self.scope.root) {
+            Ok(raw) => match hermes_config::document::parse_document(&raw) {
+                Ok(_) => {
+                    lines.push("✓ config: config.yaml parses".to_owned());
+                    true
+                }
+                Err(error) => {
+                    lines.push(format!("✗ config: config.yaml does not parse: {error}"));
+                    false
+                }
+            },
+            Err(error) => {
+                lines.push(format!("✗ config: config.yaml unreadable: {error:#}"));
+                false
+            }
+        };
+        let db_path = self.scope.root.join("sessions.sqlite3");
+        if db_path.is_file() {
+            match hermes_sqlite::session_store_health(&db_path) {
+                Ok(None) => lines.push("✓ sessions: session store opens cleanly".to_owned()),
+                Ok(Some(reason)) => {
+                    lines.push(format!("✗ sessions: session store is unhealthy: {reason}"));
+                }
+                Err(error) => lines.push(format!("✗ sessions: {error}")),
+            }
+        } else {
+            lines.push("⚠ sessions: no session store yet".to_owned());
+        }
+        let logs = self.scope.root.join("logs");
+        lines.push(format!(
+            "{} logs: {}",
+            if logs.is_dir() { "✓" } else { "⚠" },
+            if logs.is_dir() {
+                "logs directory present"
+            } else {
+                "logs directory absent"
+            }
+        ));
+        if !config_ok {
+            return Err(lines.join("\n"));
+        }
+        lines.push(String::new());
+        lines.push("Result: all blocking checks passed".to_owned());
+        Ok(lines.join("\n"))
+    }
+
+    fn cron_job_label(job: &Value) -> String {
+        let id = job
+            .get("id")
+            .or_else(|| job.get("job_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let name = job
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("(unnamed)");
+        let state = job
+            .get("state")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                job.get("enabled")
+                    .and_then(Value::as_bool)
+                    .map(|enabled| if enabled { "scheduled" } else { "paused" })
+            })
+            .unwrap_or("scheduled");
+        format!("{name} ({id}) [{state}]")
+    }
+
+    fn cron_list(&self, args: &[String]) -> Result<String, String> {
+        let mut include_all = false;
+        for arg in args {
+            if arg == "--all" {
+                include_all = true;
+            } else {
+                return Err("Usage: cron list [--all]".to_owned());
+            }
+        }
+        let jobs = hermes_tools::cronjob_manage::api_cron_list(&self.scope.root, include_all)
+            .map_err(|error| format!("cron list failed: {error}"))?;
+        if jobs.is_empty() {
+            return Ok("No scheduled jobs found.".to_owned());
+        }
+        Ok(jobs
+            .iter()
+            .map(Self::cron_job_label)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn cron_status(&self, args: &[String]) -> Result<String, String> {
+        if !args.is_empty() {
+            return Err("Usage: cron status".to_owned());
+        }
+        let jobs = hermes_tools::cronjob_manage::api_cron_list(&self.scope.root, true)
+            .map_err(|error| format!("cron status failed: {error}"))?;
+        let enabled = jobs
+            .iter()
+            .filter(|job| job.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+            .count();
+        let paused = jobs.len().saturating_sub(enabled);
+        Ok(format!(
+            "Cron scheduler: idle (in-process scheduler tick is owned by the CLI daemon)\n             Jobs: {} total, {} enabled, {} paused\n             Store: {}",
+            jobs.len(),
+            enabled,
+            paused,
+            self.scope.root.join("cron").join("jobs.json").display()
+        ))
+    }
+
+    fn cron_job_action(
+        &self,
+        args: &[String],
+        usage: &str,
+        action: &str,
+        handler: impl FnOnce(&Path, &str) -> Result<Option<Value>, String>,
+    ) -> Result<String, String> {
+        if args.len() != 1 {
+            return Err(format!("Usage: {usage}"));
+        }
+        let job_ref = args[0].trim();
+        if job_ref.is_empty() {
+            return Err(format!("Usage: {usage}"));
+        }
+        let job = handler(&self.scope.root, job_ref)
+            .map_err(|error| format!("{action} failed: {error}"))?
+            .ok_or_else(|| format!("Job not found: {job_ref}"))?;
+        Ok(format!("{action} job: {}", Self::cron_job_label(&job)))
+    }
+
+    fn cron_pause(&self, args: &[String]) -> Result<String, String> {
+        self.cron_job_action(args, "cron pause <job>", "Paused", |root, job_ref| {
+            hermes_tools::cronjob_manage::api_cron_pause(
+                root,
+                job_ref,
+                Some("paused from hermes console"),
+            )
+        })
+    }
+
+    fn cron_resume(&self, args: &[String]) -> Result<String, String> {
+        self.cron_job_action(args, "cron resume <job>", "Resumed", |root, job_ref| {
+            hermes_tools::cronjob_manage::api_cron_resume(root, job_ref)
+        })
+    }
+
+    fn cron_run(&self, args: &[String]) -> Result<String, String> {
+        self.cron_job_action(args, "cron run <job>", "Triggered", |root, job_ref| {
+            hermes_tools::cronjob_manage::api_cron_trigger(root, job_ref, None)
+        })
+    }
+
+    fn sessions_optimize(&self, args: &[String]) -> Result<String, String> {
+        let mut force = false;
+        for arg in args {
+            if arg == "--force" {
+                force = true;
+            } else {
+                return Err("Usage: sessions optimize [--force]".to_owned());
+            }
+        }
+        let _ = force;
+        let db_path = self.scope.root.join("sessions.sqlite3");
+        if !db_path.is_file() {
+            return Ok(format!(
+                "No session database at {} (nothing to optimize).",
+                db_path.display()
+            ));
+        }
+        hermes_sqlite::optimize_session_store(&self.scope.root)
+            .map_err(|error| format!("sessions optimize failed: {error}"))?;
+        Ok("Optimized session database.".to_owned())
+    }
+
+    fn sessions_repair(&self, args: &[String]) -> Result<String, String> {
+        let mut check_only = false;
+        let mut no_backup = false;
+        for arg in args {
+            match arg.as_str() {
+                "--check-only" => check_only = true,
+                "--no-backup" => no_backup = true,
+                _ => {
+                    return Err("Usage: sessions repair [--check-only] [--no-backup]".to_owned());
+                }
+            }
+        }
+        let db_path = self.scope.root.join("sessions.sqlite3");
+        if !db_path.exists() {
+            return Ok(format!(
+                "No session database at {} (nothing to repair).",
+                db_path.display()
+            ));
+        }
+        let reason = hermes_sqlite::session_store_health(&db_path)
+            .map_err(|error| format!("Could not check {}: {error}", db_path.display()))?;
+        let Some(reason) = reason else {
+            return Ok(format!(
+                "{} opens cleanly; no repair needed.",
+                db_path.display()
+            ));
+        };
+        if check_only {
+            return Err(format!(
+                "{} does not open cleanly: {reason}",
+                db_path.display()
+            ));
+        }
+        let mut backup_path = None;
+        if !no_backup {
+            let backup = self.scope.root.join(format!(
+                "sessions.sqlite3.bak-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::copy(&db_path, &backup)
+                .map_err(|error| format!("Could not back up {}: {error}", db_path.display()))?;
+            backup_path = Some(backup);
+        }
+        let staged = self.scope.root.join(format!(
+            "sessions.sqlite3.recovered-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if let Err(error) = hermes_sqlite::recover_session_database(&db_path, &staged) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("Repair failed: {error}"));
+        }
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = if suffix.is_empty() {
+                db_path.clone()
+            } else {
+                self.scope.root.join(format!("sessions.sqlite3{suffix}"))
+            };
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&staged, &db_path).map_err(|error| {
+            let _ = std::fs::remove_file(&staged);
+            format!("Repair failed to install recovered database: {error}")
+        })?;
+        let mut lines = Vec::new();
+        if let Some(backup) = backup_path {
+            lines.push(format!("backup: {}", backup.display()));
+        }
+        lines.push("Repaired session database.".to_owned());
+        Ok(lines.join("\n"))
+    }
+
     fn logs(&self, args: &[String]) -> Result<String, String> {
         let mut log_name = "agent".to_owned();
         let mut lines = DEFAULT_LOG_LINES;
@@ -878,6 +1198,7 @@ pub(super) fn profile_scope(profile: &str, root: &Path) -> ConsoleScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn scope(root: &Path) -> ConsoleScope {
         profile_scope("tester", root)
@@ -1005,6 +1326,109 @@ mod tests {
         let follow = engine.execute("logs agent -f", false).await;
         assert_eq!(follow.status, ConsoleStatus::Error);
         assert!(follow.output.contains("not available"));
+    }
+
+    #[tokio::test]
+    async fn expanded_doctor_cron_and_session_maintenance_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("config.yaml"), "model:\n  default: demo\n").unwrap();
+        hermes_sqlite::initialize_session_store(&root.join("sessions.sqlite3")).unwrap();
+        let created = hermes_tools::cronjob_manage::api_cron_create(
+            &root,
+            &json!({"schedule": "every 1h", "prompt": "ping", "name": "Ping"}),
+            None,
+        )
+        .unwrap();
+        let job_id = created["id"].as_str().unwrap().to_owned();
+        let mut engine = ConsoleEngine::new(scope(&root));
+
+        let doctor = engine.execute("doctor", false).await;
+        assert_eq!(doctor.status, ConsoleStatus::Ok, "{}", doctor.output);
+        assert!(
+            doctor.output.contains("config.yaml parses"),
+            "{}",
+            doctor.output
+        );
+        assert!(
+            doctor.output.contains("session store opens cleanly"),
+            "{}",
+            doctor.output
+        );
+
+        let listed = engine.execute("cron list", false).await;
+        assert_eq!(listed.status, ConsoleStatus::Ok, "{}", listed.output);
+        assert!(listed.output.contains("Ping"), "{}", listed.output);
+        let status = engine.execute("cron status", false).await;
+        assert_eq!(status.status, ConsoleStatus::Ok, "{}", status.output);
+        assert!(status.output.contains("1 total"), "{}", status.output);
+
+        let pause = engine.execute(&format!("cron pause {job_id}"), false).await;
+        assert_eq!(pause.status, ConsoleStatus::ConfirmRequired);
+        assert_eq!(pause.confirmation_message, "Pause this cron job?");
+        let paused = engine.execute(&pause.command, true).await;
+        assert_eq!(paused.status, ConsoleStatus::Ok, "{}", paused.output);
+        assert!(
+            paused.output.contains("Paused job: Ping"),
+            "{}",
+            paused.output
+        );
+        let resume = engine
+            .execute(&format!("cron resume {job_id}"), false)
+            .await;
+        assert_eq!(resume.status, ConsoleStatus::ConfirmRequired);
+        let resumed = engine.execute(&resume.command, true).await;
+        assert_eq!(resumed.status, ConsoleStatus::Ok, "{}", resumed.output);
+        assert!(
+            resumed.output.contains("Resumed job: Ping"),
+            "{}",
+            resumed.output
+        );
+        let run = engine.execute(&format!("cron run {job_id}"), false).await;
+        assert_eq!(run.status, ConsoleStatus::ConfirmRequired);
+        let triggered = engine.execute(&run.command, true).await;
+        assert_eq!(triggered.status, ConsoleStatus::Ok, "{}", triggered.output);
+        assert!(
+            triggered.output.contains("Triggered job: Ping"),
+            "{}",
+            triggered.output
+        );
+        let missing = engine.execute("cron pause missing-job", true).await;
+        assert_eq!(missing.status, ConsoleStatus::Error);
+        assert!(
+            missing.output.contains("Job not found"),
+            "{}",
+            missing.output
+        );
+
+        let optimize = engine.execute("sessions optimize --force", false).await;
+        assert_eq!(optimize.status, ConsoleStatus::ConfirmRequired);
+        assert_eq!(
+            optimize.confirmation_message,
+            "Optimize the session database?"
+        );
+        let optimized = engine.execute(&optimize.command, true).await;
+        assert_eq!(optimized.status, ConsoleStatus::Ok, "{}", optimized.output);
+        assert!(optimized.output.contains("Optimized session database"));
+
+        let repair = engine
+            .execute("sessions repair --check-only --no-backup", false)
+            .await;
+        assert_eq!(repair.status, ConsoleStatus::ConfirmRequired);
+        assert_eq!(repair.confirmation_message, "Repair the session database?");
+        let checked = engine.execute(&repair.command, true).await;
+        assert_eq!(checked.status, ConsoleStatus::Ok, "{}", checked.output);
+        assert!(checked.output.contains("opens cleanly"));
+
+        // Corrupt stores fail check-only with the diagnostic reason instead of an oracle.
+        std::fs::write(root.join("sessions.sqlite3"), b"not a sqlite database").unwrap();
+        let broken = engine.execute("sessions repair --check-only", true).await;
+        assert_eq!(broken.status, ConsoleStatus::Error, "{}", broken.output);
+        assert!(
+            broken.output.contains("does not open cleanly"),
+            "{}",
+            broken.output
+        );
     }
 
     #[tokio::test]

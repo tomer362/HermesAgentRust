@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::profile_create::exists_message;
 use crate::profiles::{DEFAULT, Profiles, normalize};
 
-const DEFAULT_EXPORT_INCLUDE_ROOT: [&str; 22] = [
+const DEFAULT_EXPORT_INCLUDE_ROOT: [&str; 25] = [
     "config.yaml",
     "SOUL.md",
     "MEMORY.md",
@@ -45,6 +45,9 @@ const DEFAULT_EXPORT_INCLUDE_ROOT: [&str; 22] = [
     "profile.yaml",
     "mcp.json",
     "distribution.yaml",
+    "kanban.db",
+    "kanban",
+    "import-sync.json",
 ];
 
 const PM_RUNTIME_ROOT_DIRS: [&str; 3] = ["installs", "tools", "cache"];
@@ -67,7 +70,7 @@ const IMPORT_RUNTIME_ROOTS: [&str; 15] = [
 ];
 
 /// Single path components that are credential stores anywhere in a profile tree.
-const CREDENTIAL_COMPONENTS: [&str; 17] = [
+const CREDENTIAL_COMPONENTS: [&str; 20] = [
     "auth.json",
     ".env",
     ".op.env",
@@ -85,6 +88,9 @@ const CREDENTIAL_COMPONENTS: [&str; 17] = [
     "slack_tokens.json",
     "honcho.json",
     "mem0.json",
+    "gateway-connections.json",
+    "gateway-connection-tokens.json",
+    "backend_migration.json",
 ];
 
 /// Dotted/relative credential stores: matched as a leading profile-relative prefix or as trailing
@@ -1057,8 +1063,10 @@ fn prepare_imported_tree(staged: &Path) -> Result<()> {
             tight_env(&env);
         }
     }
-    // A portable profile must still resolve after import: seed identity files that are absent.
+    // A portable profile must still resolve after import: seed identity files that are absent,
+    // then migrate an outdated config non-interactively before the profile is published.
     crate::profile_config::repair_identity_files(staged)?;
+    crate::profile_config::migrate_profile_config_if_outdated(staged);
     Ok(())
 }
 

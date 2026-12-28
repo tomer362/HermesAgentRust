@@ -740,6 +740,7 @@ pub(super) async fn pty_ws(
                 marker_path.as_deref(),
             );
             if let Some(raw_attach) = raw_attach {
+                let holder_pid = pty::lease_holder_pid(&profile.root, raw_resume.as_deref());
                 let registry_resume = raw_resume.clone();
                 let key = if registry_resume.is_some() || profile_param.is_some() {
                     format!(
@@ -764,6 +765,7 @@ pub(super) async fn pty_ws(
                     effective_marker_preexisting,
                     initial_text,
                     initial_size,
+                    holder_pid,
                     connection_cancel,
                 )
                 .await;
@@ -805,12 +807,13 @@ async fn run_keepalive_pty(
     marker_preexisting: bool,
     initial_text: Option<String>,
     initial_size: Option<(u16, u16)>,
+    holder_pid: Option<u32>,
     connection_cancel: CancellationToken,
 ) {
     let registry = state.dashboard.pty_registry();
     registry.close_other_sessions(&raw_attach, key).await;
     registry
-        .close_orphaned_sessions(raw_resume.as_deref(), key)
+        .close_orphaned_sessions(raw_resume.as_deref(), key, holder_pid)
         .await;
     let cleanup = match (channel.as_ref(), marker_path.as_ref()) {
         (Some(channel), Some(path)) => Some(pty::marker_cleanup(
@@ -865,6 +868,7 @@ async fn run_keepalive_pty(
     let writer_viewer_cancel = viewer_cancel.clone();
     let writer_connection_cancel = connection_cancel.clone();
     let writer_close_reason = Arc::clone(&close_reason);
+    let writer_session = Arc::clone(&session);
     let mut writer_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -885,8 +889,24 @@ async fn run_keepalive_pty(
                 item = out_rx.recv() => {
                     match item {
                         Some(pty::PtyOutbound::Binary(bytes)) => {
-                            if sink.send(Message::Binary(bytes.into())).await.is_err() {
-                                break;
+                            match tokio::time::timeout(
+                                pty::VIEWER_SEND_TIMEOUT,
+                                sink.send(Message::Binary(bytes.into())),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => break,
+                                Err(_) => {
+                                    writer_session.record_replay_timeout();
+                                    send_close(
+                                        &mut sink,
+                                        pty::WS_CLOSE_VIEWER_STALLED,
+                                        pty::WS_CLOSE_VIEWER_STALLED_REASON,
+                                    )
+                                    .await;
+                                    return;
+                                }
                             }
                         }
                         Some(pty::PtyOutbound::Text(text)) => {
