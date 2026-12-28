@@ -105,6 +105,20 @@ impl ProfileEnv {
         env
     }
 
+    /// Names defined by any of the profile's dotenv layers (values are not exposed).
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .layers
+            .iter()
+            .flat_map(|layer| layer.assignments.iter())
+            .filter(|(name, value)| value.is_some() && !is_launch_only(name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// Load the layered dotenv files. Only regular, non-symlink files up to 1 MiB are read.
     fn load_layers(
         profile_root: &Path,

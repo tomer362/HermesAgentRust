@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,6 +14,10 @@ use tokio::io::AsyncReadExt;
 
 use crate::backend::{CommandSpec, ExecBackend, ExecError, RawOutcome, Signal, Spawned};
 use crate::capture::Collector;
+use crate::remote::ssh_sync::{
+    FileSyncManager, SyncTransport, build_tar_archive, fallback_remote_home, parse_remote_home,
+    quoted_mkdir_command, quoted_rm_command, relative_under_base, unique_parent_dirs,
+};
 use crate::shell_state::shell_quote;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +32,8 @@ pub struct SshConfig {
     pub scp_binary: Option<PathBuf>,
     /// Override for the ControlMaster socket dir (tests use a temp dir).
     pub control_dir: Option<PathBuf>,
+    /// Extraction cap for sync-back archives (`terminal.sync_back_max_bytes`).
+    pub sync_back_max_bytes: u64,
 }
 
 impl Default for SshConfig {
@@ -42,6 +48,7 @@ impl Default for SshConfig {
             ssh_binary: None,
             scp_binary: None,
             control_dir: None,
+            sync_back_max_bytes: crate::remote::ssh_sync::SYNC_BACK_MAX_BYTES_DEFAULT,
         }
     }
 }
@@ -574,7 +581,11 @@ fn ssh_command(
     let mut command = tokio::process::Command::new(binary);
     command
         .args(&args)
-        .stdin(Stdio::null())
+        .stdin(if spec.stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -713,9 +724,365 @@ pub fn scp_upload_args(
     Ok(args)
 }
 
+fn scp_upload_args_with_control(
+    control_dir: &Path,
+    config: &SshConfig,
+    host_path: &str,
+    remote_path: &str,
+) -> Vec<String> {
+    let control = control_socket_path_in(control_dir, config, &[]);
+    let mut args = Vec::new();
+    #[cfg(not(windows))]
+    args.extend([
+        "-o".to_owned(),
+        format!("ControlPath={}", control.display()),
+    ]);
+    let _ = &control;
+    if config.port != 22 {
+        args.extend(["-P".to_owned(), config.port.to_string()]);
+    }
+    if !config.key_path.is_empty() {
+        args.extend(["-i".to_owned(), config.key_path.clone()]);
+    }
+    args.push(host_path.to_owned());
+    args.push(format!("{}:{remote_path}", config.target()));
+    args
+}
+
+/// SSH transport used by [`FileSyncManager`]: uploads via scp, bulk upload/download via tar over
+/// ssh, deletes via `rm -f`. Tests inject fake `ssh`/`scp` binaries.
+pub struct SshTransport {
+    config: SshConfig,
+    ssh_binary: PathBuf,
+    scp_binary: PathBuf,
+    control_dir: PathBuf,
+}
+
+impl SshTransport {
+    pub fn new(config: SshConfig, control_dir: PathBuf) -> io::Result<Self> {
+        config.validate().map_err(io::Error::other)?;
+        let ssh_binary = resolve_binary(
+            config.ssh_binary.as_ref(),
+            std::env::var("HERMES_SSH_BINARY").ok(),
+            "ssh",
+        )
+        .ok_or_else(|| ssh_available_error("ssh"))?;
+        let scp_binary = resolve_binary(
+            config.scp_binary.as_ref(),
+            std::env::var("HERMES_SCP_BINARY").ok(),
+            "scp",
+        )
+        .ok_or_else(|| ssh_available_error("scp"))?;
+        Ok(Self {
+            config,
+            ssh_binary,
+            scp_binary,
+            control_dir,
+        })
+    }
+
+    fn ssh_args(&self, remote_command: &str) -> Vec<String> {
+        let mut args = ssh_command_args_in(&self.control_dir, &self.config, &[], &[]);
+        args.push(remote_command.to_owned());
+        args
+    }
+
+    async fn run_ssh_checked(&self, remote_command: &str, timeout: Duration) -> io::Result<String> {
+        let (code, stdout, stderr) = run_command_capture(
+            &self.ssh_binary,
+            &self.ssh_args(remote_command),
+            timeout,
+            None,
+        )
+        .await?;
+        if code != 0 {
+            let detail = stderr.trim();
+            let detail = if detail.is_empty() {
+                stdout.trim()
+            } else {
+                detail
+            };
+            return Err(io::Error::other(format!(
+                "ssh remote command failed (rc={code}): {detail}"
+            )));
+        }
+        Ok(stdout)
+    }
+
+    pub async fn remote_home(&self) -> String {
+        match self
+            .run_ssh_checked("echo $HOME", Duration::from_secs(10))
+            .await
+        {
+            Ok(stdout) => parse_remote_home(&stdout, &self.config.user),
+            Err(_) => fallback_remote_home(&self.config.user),
+        }
+    }
+
+    pub async fn ensure_remote_dirs(&self) -> io::Result<String> {
+        let home = self.remote_home().await;
+        let base = format!("{home}/.hermes");
+        let dirs = vec![
+            base.clone(),
+            format!("{base}/skills"),
+            format!("{base}/credentials"),
+            format!("{base}/cache"),
+        ];
+        self.run_ssh_checked(&quoted_mkdir_command(&dirs), Duration::from_secs(30))
+            .await?;
+        Ok(home)
+    }
+
+    pub async fn scp_upload(&self, host_path: &str, remote_path: &str) -> io::Result<()> {
+        let parent = Path::new(remote_path)
+            .parent()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !parent.is_empty() {
+            self.run_ssh_checked(&quoted_mkdir_command(&[parent]), Duration::from_secs(10))
+                .await?;
+        }
+        let args =
+            scp_upload_args_with_control(&self.control_dir, &self.config, host_path, remote_path);
+        let (code, _stdout, stderr) =
+            run_command_capture(&self.scp_binary, &args, Duration::from_secs(30), None).await?;
+        if code != 0 {
+            return Err(io::Error::other(format!("scp failed: {}", stderr.trim())));
+        }
+        Ok(())
+    }
+
+    pub async fn ssh_delete(&self, remote_paths: &[String]) -> io::Result<()> {
+        if remote_paths.is_empty() {
+            return Ok(());
+        }
+        self.run_ssh_checked(&quoted_rm_command(remote_paths), Duration::from_secs(10))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn ssh_bulk_upload(&self, files: &[(String, String)]) -> io::Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let home = self.remote_home().await;
+        let base = format!("{home}/.hermes");
+        let parents = unique_parent_dirs(files);
+        if !parents.is_empty() {
+            self.run_ssh_checked(&quoted_mkdir_command(&parents), Duration::from_secs(30))
+                .await?;
+        }
+        let mut staged = Vec::new();
+        for (host_path, remote_path) in files {
+            let Some(relative) = relative_under_base(remote_path, &base) else {
+                return Err(io::Error::other(format!(
+                    "remote path {remote_path:?} is not under sync base {base:?}"
+                )));
+            };
+            if relative == "." || relative.starts_with("../") {
+                return Err(io::Error::other(format!(
+                    "remote path {remote_path:?} escapes sync base {base:?}"
+                )));
+            }
+            staged.push((PathBuf::from(host_path), relative));
+        }
+        let archive = build_tar_archive(&staged)?;
+        let remote = format!("tar xf - --no-overwrite-dir -C {}", shell_quote(&base));
+        let args = self.ssh_args(&remote);
+        let (code, _stdout, stderr) = run_command_capture(
+            &self.ssh_binary,
+            &args,
+            Duration::from_secs(120),
+            Some(&archive),
+        )
+        .await?;
+        if code != 0 {
+            return Err(io::Error::other(format!(
+                "tar extract over SSH failed (rc={code}): {}",
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn ssh_bulk_download(&self, dest: &Path) -> io::Result<()> {
+        let home = self.remote_home().await;
+        let rel_base = format!("{home}/.hermes");
+        let rel_base = rel_base.trim_start_matches('/');
+        let remote = format!("tar cf - --exclude='*.sock' -C / {}", shell_quote(rel_base));
+        let args = self.ssh_args(&remote);
+        let (code, stderr) =
+            run_command_to_file(&self.ssh_binary, &args, dest, Duration::from_secs(120)).await?;
+        if code != 0 {
+            let stderr = String::from_utf8_lossy(&stderr);
+            let lines: Vec<&str> = stderr
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            let tolerated = code == 2
+                && !lines.is_empty()
+                && lines.iter().all(|line| line.ends_with(": socket ignored"));
+            if !tolerated {
+                return Err(io::Error::other(format!(
+                    "SSH bulk download failed: {}",
+                    stderr.trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SyncTransport for SshTransport {
+    async fn upload(&self, host_path: &Path, remote_path: &str) -> io::Result<()> {
+        self.scp_upload(&host_path.to_string_lossy(), remote_path)
+            .await
+    }
+
+    async fn delete(&self, remote_paths: &[String]) -> io::Result<()> {
+        self.ssh_delete(remote_paths).await
+    }
+
+    async fn bulk_upload(&self, files: &[(PathBuf, String)]) -> io::Result<()> {
+        let pairs: Vec<(String, String)> = files
+            .iter()
+            .map(|(host, remote)| (host.to_string_lossy().into_owned(), remote.clone()))
+            .collect();
+        self.ssh_bulk_upload(&pairs).await
+    }
+
+    async fn bulk_download(&self, dest: &Path) -> io::Result<()> {
+        self.ssh_bulk_download(dest).await
+    }
+}
+
+async fn run_command_capture(
+    binary: &Path,
+    args: &[String],
+    timeout: Duration,
+    stdin_data: Option<&[u8]>,
+) -> io::Result<(i64, String, String)> {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .args(args)
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    if let Some(data) = stdin_data
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let data = data.to_vec();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(&data).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        if let Some(mut stream) = stdout {
+            let _ = stream.read_to_end(&mut bytes).await;
+        }
+        bytes
+    });
+    let err_reader = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        if let Some(mut stream) = stderr {
+            let _ = stream.read_to_end(&mut bytes).await;
+        }
+        bytes
+    });
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => status?,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ssh command timed out",
+            ));
+        }
+    };
+    let stdout = out_reader.await.unwrap_or_default();
+    let stderr = err_reader.await.unwrap_or_default();
+    Ok((
+        exit_code(status),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
+
+async fn run_command_to_file(
+    binary: &Path,
+    args: &[String],
+    dest: &Path,
+    timeout: Duration,
+) -> io::Result<(i64, Vec<u8>)> {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("ssh stdout missing"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("ssh stderr missing"))?;
+    let mut output = std::fs::File::create(dest)?;
+    let write = tokio::spawn(async move {
+        use std::io::Write;
+        let mut buffer = vec![0u8; 65536];
+        loop {
+            match stdout.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if output.write_all(&buffer[..count]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let error_reader = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes).await;
+        bytes
+    });
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => status?,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ssh bulk download timed out",
+            ));
+        }
+    };
+    let _ = write.await;
+    let stderr = error_reader.await.unwrap_or_default();
+    Ok((exit_code(status), stderr))
+}
+
 pub struct SshBackend {
     config: SshConfig,
     control: Mutex<Option<ControlSocketDir>>,
+    remote_home: Mutex<Option<String>>,
+    sync_manager: Mutex<Option<Arc<FileSyncManager>>>,
 }
 
 impl SshBackend {
@@ -723,6 +1090,8 @@ impl SshBackend {
         Self {
             config,
             control: Mutex::new(None),
+            remote_home: Mutex::new(None),
+            sync_manager: Mutex::new(None),
         }
     }
 
@@ -753,6 +1122,94 @@ impl SshBackend {
     fn ssh_command(&self, spec: &CommandSpec) -> io::Result<tokio::process::Command> {
         let control = self.control_dir()?;
         ssh_command(&self.config, &control.path, spec)
+    }
+
+    /// Inject the file sync manager whose pre-command sync and teardown sync-back run around
+    /// remote execution (`_before_execute` / `cleanup`).
+    pub fn set_sync_manager(&self, manager: Arc<FileSyncManager>) {
+        if let Ok(mut guard) = self.sync_manager.lock() {
+            *guard = Some(manager);
+        }
+    }
+
+    pub fn sync_manager(&self) -> Option<Arc<FileSyncManager>> {
+        self.sync_manager
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Build an SSH sync transport bound to this backend's control directory.
+    pub fn sync_transport(&self) -> io::Result<Arc<dyn SyncTransport>> {
+        let control = self.control_dir()?;
+        Ok(Arc::new(SshTransport::new(
+            self.config.clone(),
+            control.path,
+        )?))
+    }
+
+    /// Detect (and cache) the remote user's home directory over SSH.
+    pub async fn remote_home(&self) -> String {
+        if let Ok(guard) = self.remote_home.lock()
+            && let Some(home) = guard.as_ref()
+        {
+            return home.clone();
+        }
+        let control = match self.control_dir() {
+            Ok(control) => control,
+            Err(_) => return fallback_remote_home(&self.config.user),
+        };
+        let transport = match SshTransport::new(self.config.clone(), control.path) {
+            Ok(transport) => transport,
+            Err(_) => return fallback_remote_home(&self.config.user),
+        };
+        let home = transport.remote_home().await;
+        if let Ok(mut guard) = self.remote_home.lock() {
+            *guard = Some(home.clone());
+        }
+        home
+    }
+
+    pub async fn ensure_remote_dirs(&self) -> io::Result<String> {
+        let control = self.control_dir()?;
+        let transport = SshTransport::new(self.config.clone(), control.path)?;
+        transport.ensure_remote_dirs().await
+    }
+
+    pub async fn scp_upload(&self, host_path: &str, remote_path: &str) -> io::Result<()> {
+        let control = self.control_dir()?;
+        let transport = SshTransport::new(self.config.clone(), control.path)?;
+        transport.scp_upload(host_path, remote_path).await
+    }
+
+    pub async fn ssh_bulk_upload(&self, files: &[(String, String)]) -> io::Result<()> {
+        let control = self.control_dir()?;
+        let transport = SshTransport::new(self.config.clone(), control.path)?;
+        transport.ssh_bulk_upload(files).await
+    }
+
+    pub async fn ssh_bulk_download(&self, dest: &Path) -> io::Result<()> {
+        let control = self.control_dir()?;
+        let transport = SshTransport::new(self.config.clone(), control.path)?;
+        transport.ssh_bulk_download(dest).await
+    }
+
+    pub async fn ssh_delete(&self, remote_paths: &[String]) -> io::Result<()> {
+        let control = self.control_dir()?;
+        let transport = SshTransport::new(self.config.clone(), control.path)?;
+        transport.ssh_delete(remote_paths).await
+    }
+
+    /// Build a [`FileSyncManager`] for host->remote state files under the detected remote home.
+    pub async fn file_sync_manager(
+        &self,
+        get_files: impl Fn() -> Vec<(String, String)> + Send + Sync + 'static,
+    ) -> io::Result<Arc<FileSyncManager>> {
+        let transport = self.sync_transport()?;
+        Ok(Arc::new(
+            FileSyncManager::new(get_files, transport)
+                .with_max_bytes(self.config.sync_back_max_bytes),
+        ))
     }
 
     async fn close_master(&self, socket: &Path) {
@@ -809,8 +1266,20 @@ impl ExecBackend for SshBackend {
     }
 
     async fn run(&self, spec: &CommandSpec) -> io::Result<RawOutcome> {
+        if let Some(manager) = self.sync_manager() {
+            // Rate-limited internally; failures roll back and never block the command.
+            let _ = manager.sync(false).await;
+        }
         let mut child = self.ssh_command(spec)?.spawn()?;
         let group = GroupKill(child.id());
+        let writer = match (spec.stdin_data.clone(), child.stdin.take()) {
+            (Some(data), Some(mut stdin)) => Some(tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(data.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            })),
+            _ => None,
+        };
         let collector = std::sync::Arc::new(std::sync::Mutex::new(Collector::with_spill(
             spec.spill_path.clone(),
         )));
@@ -870,6 +1339,9 @@ impl ExecBackend for SshBackend {
             for reader in &readers {
                 reader.abort();
             }
+        }
+        if let Some(writer) = writer {
+            let _ = writer.await;
         }
         let mut collector = collector
             .lock()
@@ -938,6 +1410,9 @@ impl ExecBackend for SshBackend {
     }
 
     async fn cleanup(&self) {
+        if let Some(manager) = self.sync_manager() {
+            let _ = manager.sync_back().await;
+        }
         self.close_control_masters().await;
     }
 }
@@ -957,6 +1432,7 @@ mod tests {
             ssh_binary: None,
             scp_binary: None,
             control_dir: Some(PathBuf::from("/tmp/hermes-ssh-test")),
+            ..SshConfig::default()
         }
     }
 
@@ -1207,6 +1683,132 @@ mod tests {
         let logged = fs::read_to_string(&log).unwrap();
         assert_eq!(logged.matches("-O\0exit").count(), 2, "{logged}");
         assert!(logged.contains("dev@box.example"), "{logged}");
+    }
+
+    fn write_fake_cli(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ssh_cli_detects_home_runs_scp_tar_sync_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh_log = dir.path().join("ssh.log");
+        let scp_log = dir.path().join("scp.log");
+        let uploaded_tar = dir.path().join("uploaded.tar");
+        let download_tar = dir.path().join("download.tar");
+        let download_stage = dir.path().join("stage");
+        fs::create_dir_all(download_stage.join("home/alice/.hermes")).unwrap();
+        fs::write(
+            download_stage.join("home/alice/.hermes/remote.txt"),
+            "from-remote",
+        )
+        .unwrap();
+        let bytes = build_tar_archive(&[(
+            download_stage.join("home/alice/.hermes/remote.txt"),
+            "home/alice/.hermes/remote.txt".to_owned(),
+        )])
+        .unwrap();
+        fs::write(&download_tar, bytes).unwrap();
+        let fake_ssh = dir.path().join("fake-ssh");
+        write_fake_cli(
+            &fake_ssh,
+            &format!(
+                "#!/bin/sh\n{{ printf 'CALL'; for a in \"$@\"; do printf '\\0%s' \"$a\"; done; printf '\\n'; }} >> '{log}'\ncase \" $* \" in *' -O exit '*) exit 0;; esac\nlast=\"\"; for a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  'echo $HOME') echo /home/alice ;;\n  'mkdir -p '*|'rm -f '*) exit 0 ;;\n  'tar xf -'*) cat > '{uploaded}' ;;\n  'tar cf -'*) cat '{download}'; echo 'tar: home/alice/.hermes/gateway.sock: socket ignored' >&2; exit 2 ;;\n  *) exit 1 ;;\nesac\n",
+                log = ssh_log.display(),
+                uploaded = uploaded_tar.display(),
+                download = download_tar.display(),
+            ),
+        );
+        let fake_scp = dir.path().join("fake-scp");
+        write_fake_cli(
+            &fake_scp,
+            &format!(
+                "#!/bin/sh\n{{ printf 'CALL'; for a in \"$@\"; do printf '\\0%s' \"$a\"; done; printf '\\n'; }} >> '{log}'\nexit 0\n",
+                log = scp_log.display()
+            ),
+        );
+        let mut cfg = config();
+        cfg.ssh_binary = Some(fake_ssh);
+        cfg.scp_binary = Some(fake_scp);
+        cfg.control_dir = Some(dir.path().join("control"));
+        let backend = SshBackend::new(cfg);
+        assert_eq!(backend.remote_home().await, "/home/alice");
+        assert_eq!(backend.ensure_remote_dirs().await.unwrap(), "/home/alice");
+        let source = dir.path().join("local.txt");
+        fs::write(&source, "hello").unwrap();
+        backend
+            .scp_upload(
+                &source.to_string_lossy(),
+                "/home/alice/.hermes/skills/local.txt",
+            )
+            .await
+            .unwrap();
+        let scp_called = fs::read_to_string(&scp_log).unwrap();
+        assert!(
+            scp_called.contains("/home/alice/.hermes/skills/local.txt"),
+            "{scp_called}"
+        );
+        assert!(scp_called.contains("dev@box.example"), "{scp_called}");
+
+        backend
+            .ssh_bulk_upload(&[(
+                source.to_string_lossy().into_owned(),
+                "/home/alice/.hermes/skills/a.txt".to_owned(),
+            )])
+            .await
+            .unwrap();
+        let staged = dir.path().join("extracted");
+        fs::create_dir_all(&staged).unwrap();
+        crate::remote::ssh_sync::extract_tar_safely(&uploaded_tar, &staged).unwrap();
+        assert_eq!(
+            fs::read_to_string(staged.join("skills/a.txt")).unwrap(),
+            "hello"
+        );
+        // Escaping the sync base is refused before invoking ssh.
+        assert!(
+            backend
+                .ssh_bulk_upload(&[(
+                    source.to_string_lossy().into_owned(),
+                    "/tmp/escape.txt".to_owned()
+                )])
+                .await
+                .is_err()
+        );
+
+        let dest = dir.path().join("download-output.tar");
+        backend.ssh_bulk_download(&dest).await.unwrap();
+        assert!(dest.exists());
+        backend
+            .ssh_delete(&["/home/alice/.hermes/skills/a.txt".to_owned()])
+            .await
+            .unwrap();
+        let ssh_calls = fs::read_to_string(&ssh_log).unwrap();
+        assert!(
+            ssh_calls.contains("rm -f /home/alice/.hermes/skills/a.txt"),
+            "{ssh_calls}"
+        );
+        assert!(
+            ssh_calls.contains("tar cf - --exclude='*.sock'"),
+            "{ssh_calls}"
+        );
+        assert!(ssh_calls.contains("echo $HOME"), "{ssh_calls}");
+    }
+
+    #[tokio::test]
+    async fn remote_home_falls_back_when_probe_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-ssh-fail");
+        write_fake_cli(&fake, "#!/bin/sh\nexit 1\n");
+        let mut cfg = config();
+        cfg.ssh_binary = Some(fake.clone());
+        cfg.control_dir = Some(dir.path().join("control"));
+        let backend = SshBackend::new(cfg.clone());
+        assert_eq!(backend.remote_home().await, "/home/dev");
+        cfg.user = "root".to_owned();
+        let root_backend = SshBackend::new(cfg);
+        assert_eq!(root_backend.remote_home().await, "/root");
     }
 
     #[tokio::test]

@@ -179,13 +179,15 @@ fn fold_parts(parts: &[String]) -> Vec<String> {
 
 fn is_store_copy(name: &str) -> bool {
     let lower = name.to_lowercase();
-    if lower.starts_with("auth.json.")
-        || lower.starts_with(".env.bak")
-        || ((lower.starts_with("gateway-connections.json.")
-            || lower.starts_with("gateway-connection-tokens.json."))
-            && lower.contains('.'))
-    {
+    if lower.starts_with("auth.json.") || lower.starts_with(".env.bak") {
         return true;
+    }
+    if let Some(rest) = lower
+        .strip_prefix("gateway-connection-tokens.json.")
+        .or_else(|| lower.strip_prefix("gateway-connections.json."))
+        .or_else(|| lower.strip_prefix("gateway-connection.json."))
+    {
+        return !rest.is_empty();
     }
     if let Some(rest) = lower.strip_prefix("config.yaml.bak-") {
         if rest.starts_with("pre-migrate-") {
@@ -1272,6 +1274,14 @@ mod tests {
     #[test]
     fn credential_paths_and_store_copies_are_recognized() {
         assert!(is_credential_path(&["auth.json".into()]));
+        assert!(is_credential_path(&["gateway-connections.json".into()]));
+        assert!(is_credential_path(&[
+            "gateway-connection-tokens.json".into()
+        ]));
+        assert!(is_credential_path(
+            &["gateway-connections.json.lock".into()]
+        ));
+        assert!(is_credential_path(&["backend_migration.json".into()]));
         assert!(is_credential_path(&[
             "skills".into(),
             "s".into(),
@@ -1397,6 +1407,21 @@ mod tests {
         .unwrap();
         fs::write(source.join("auth.json"), "{\"providers\":{}}\n").unwrap();
         fs::write(source.join("config.yaml.bak"), "old").unwrap();
+        fs::write(
+            source.join("gateway-connections.json"),
+            "{\"gateways\":[]}\n",
+        )
+        .unwrap();
+        fs::write(source.join("gateway-connection-tokens.json"), "{}\n").unwrap();
+        fs::write(source.join("backend_migration.json"), "{}\n").unwrap();
+        fs::write(source.join("kanban.db"), "board\n").unwrap();
+        fs::create_dir_all(source.join("kanban/boards")).unwrap();
+        fs::write(source.join("kanban/boards/tasks.json"), "[]\n").unwrap();
+        fs::write(
+            source.join("import-sync.json"),
+            "{\"version\":1,\"agents\":{}}\n",
+        )
+        .unwrap();
         fs::create_dir_all(source.join("memories")).unwrap();
         fs::write(source.join("memories/MEMORY.md"), "remember this\n").unwrap();
         fs::create_dir_all(source.join("skills/demo")).unwrap();
@@ -1429,6 +1454,18 @@ mod tests {
         assert!(names.contains("source/memories/MEMORY.md"));
         assert!(!names.contains("source/.env"), "{names:?}");
         assert!(!names.contains("source/auth.json"), "{names:?}");
+        assert!(
+            !names.contains("source/gateway-connections.json")
+                && !names.contains("source/gateway-connection-tokens.json")
+                && !names.contains("source/backend_migration.json"),
+            "{names:?}"
+        );
+        assert!(names.contains("source/kanban.db"), "{names:?}");
+        assert!(
+            names.contains("source/kanban/boards/tasks.json"),
+            "{names:?}"
+        );
+        assert!(names.contains("source/import-sync.json"), "{names:?}");
         assert!(!names.iter().any(|name| name.contains(".ssh")), "{names:?}");
         assert!(
             !names.iter().any(|name| name.starts_with("source/vault")),
@@ -1510,6 +1547,17 @@ mod tests {
         fs::write(state.path().join("package.json"), "{}").unwrap();
         fs::create_dir_all(state.path().join("memories")).unwrap();
         fs::write(state.path().join("memories/MEMORY.md"), "m").unwrap();
+        fs::write(state.path().join("kanban.db"), "board").unwrap();
+        fs::create_dir_all(state.path().join("kanban/boards")).unwrap();
+        fs::write(state.path().join("kanban/boards/tasks.json"), "[]").unwrap();
+        fs::write(
+            state.path().join("import-sync.json"),
+            "{\"version\":1,\"agents\":{}}",
+        )
+        .unwrap();
+        fs::write(state.path().join("gateway-connections.json"), "{}").unwrap();
+        fs::write(state.path().join("gateway-connection-tokens.json"), "{}").unwrap();
+        fs::write(state.path().join("backend_migration.json"), "{}").unwrap();
         fs::create_dir_all(state.path().join("home/.ssh")).unwrap();
         fs::write(state.path().join("home/.ssh/id_rsa"), "key").unwrap();
         let out_dir = tempdir().unwrap();
@@ -1529,6 +1577,23 @@ mod tests {
         assert!(names.contains("default/config.yaml"), "{names:?}");
         assert!(names.contains("default/AGENTS.md"));
         assert!(names.contains("default/memories/MEMORY.md"));
+        assert!(names.contains("default/kanban.db"), "{names:?}");
+        assert!(
+            names.contains("default/kanban/boards/tasks.json"),
+            "{names:?}"
+        );
+        assert!(names.contains("default/import-sync.json"), "{names:?}");
+        assert!(
+            !names.contains("default/gateway-connections.json"),
+            "{names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.contains("gateway-connection-tokens")
+                    || name.contains("backend_migration.json")),
+            "{names:?}"
+        );
         assert!(!names.contains("default/.env"), "{names:?}");
         assert!(!names.contains("default/unrelated.txt"), "{names:?}");
         assert!(!names.iter().any(|name| name.contains("home/.ssh")));

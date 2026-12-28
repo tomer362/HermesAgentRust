@@ -897,7 +897,8 @@ pub async fn run(
         dry_run,
         consolidate: if consolidate { Some(true) } else { None },
     };
-    let result = hermes_tools::curator::run_curator_review(profile, &options, None);
+    let runner = hermes_tools::curator_runner::AuxiliaryCuratorRunner::new(profile);
+    let result = hermes_tools::curator::run_curator_review(profile, &options, Some(&runner));
     if let Some(snapshot) = &result.snapshot {
         println!("curator: snapshot created at {}", snapshot.display());
     }

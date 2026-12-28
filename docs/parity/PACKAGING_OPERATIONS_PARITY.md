@@ -379,8 +379,9 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
   `HERMES_OSV_VULN_URL` for testing rather than upstream configuration.
 - **Inspected but out of this slice**: `hermes_cli/vault.py` / `secrets_cli.py`
   / external secret managers (keychain/crypto dependencies), `hermes_cli/
-  migrate.py` agent-import flows (`migrate xai` is unchanged and `migrate relay` is ported;
-  bare/named agent importers remain open),
+  migrate.py` agent-import flows (`migrate xai` is unchanged, `migrate relay` is ported, and
+  bounded OpenClaw/Claude Code/Codex/Cursor/Grok Bot/OpenBot importers live in
+  `crates/cli/src/migrate_agent.rs`; see `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`),
   `doctor` / `status` / `config` / `profile` commands (already ported in prior
   slices and preserved, except the new s6/Windows supervision checks), and
   `hermes_cli/security.py`/`secrets.py` are not

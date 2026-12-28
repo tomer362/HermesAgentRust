@@ -1229,3 +1229,129 @@ def register(ctx):
     );
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn plugin_default_platforms_scope_toolsets_and_attach_helper_loads_skills() {
+    let temp = write_profile(&host_state_config("host", &["platform-plugin"]));
+    let init = r#"
+import json
+from pathlib import Path
+
+def register(ctx):
+    def echo(args):
+        return json.dumps({"echo": args.get("text", "")})
+    def schema(name):
+        return {
+            "name": name,
+            "description": name,
+            "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+        }
+    ctx.register_tool(
+        name="desktop_only",
+        toolset="desktop",
+        schema=schema("desktop_only"),
+        handler=echo,
+        effect="read_only",
+        default_platforms=["cli", "tui"],
+    )
+    ctx.register_tool(
+        name="shared_cli",
+        toolset="shared",
+        schema=schema("shared_cli"),
+        handler=echo,
+        effect="read_only",
+        default_platforms=["cli"],
+    )
+    ctx.register_tool(
+        name="shared_any",
+        toolset="shared",
+        schema=schema("shared_any"),
+        handler=echo,
+        effect="read_only",
+    )
+    ctx.register_skill(
+        "guide",
+        Path(__file__).parent / "SKILL.md",
+        description="Platform guide",
+        frontmatter={"name": "guide", "description": "Platform guide"},
+    )
+"#;
+    write_plugin(
+        temp.path(),
+        "platform-plugin",
+        "name: platform-plugin\nversion: 1.0.0\ndescription: platform fixture\n",
+        init,
+    );
+    fs::write(
+        temp.path().join("plugins/platform-plugin/SKILL.md"),
+        "---\nname: guide\ndescription: Platform guide\n---\n# Guide\nBody.\n",
+    )
+    .unwrap();
+    let config = host_state_config("host", &["platform-plugin"]);
+    let host = load_host(temp.path(), &config, default_options(temp.path(), &config)).await;
+    let regs = host.tool_registrations().await;
+    let platforms = |name: &str| {
+        regs.iter()
+            .find(|registration| registration.name == name)
+            .map(|registration| registration.default_platforms.clone())
+            .unwrap()
+    };
+    assert_eq!(platforms("desktop_only"), ["cli", "tui"]);
+    assert_eq!(platforms("shared_cli"), ["cli"]);
+    assert!(platforms("shared_any").is_empty());
+    let scoped = host.toolset_default_platforms().await;
+    assert_eq!(
+        scoped.get("desktop"),
+        Some(&vec!["cli".to_owned(), "tui".to_owned()])
+    );
+    assert!(
+        !scoped.contains_key("shared"),
+        "a toolset with an everywhere tool is unscoped"
+    );
+    let names_for = |tools: Vec<hermes_tools::plugins::PluginTool>| {
+        let mut names: Vec<String> = tools
+            .into_iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names_for(host.plugin_tools_for_platform("telegram").await),
+        ["shared_any", "shared_cli"]
+    );
+    assert_eq!(
+        names_for(host.plugin_tools_for_platform("tui").await),
+        ["desktop_only", "shared_any", "shared_cli"]
+    );
+    host.shutdown().await;
+
+    // Shared gateway/RPC helper loads both platform-filtered tools and plugin skills.
+    let base_tools = Tools::new(false, &[Toolset::SKILLS], None, temp.path());
+    let (telegram_tools, loaded) =
+        hermes_tools::plugins::attach_profile_plugins(temp.path(), "telegram", base_tools).await;
+    let loaded = loaded.expect("plugin host loaded");
+    assert!(telegram_tools.has_tool("shared_any"));
+    assert!(!telegram_tools.has_tool("desktop_only"));
+    let listed = telegram_tools
+        .invoke(
+            &ToolCall {
+                id: "list-plugin-skills".to_owned(),
+                name: "skills_list".to_owned(),
+                arguments: json!({}),
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(listed.contains("platform-plugin:guide"), "{listed}");
+    loaded.shutdown().await;
+
+    let base_tools = Tools::new(false, &[Toolset::SKILLS], None, temp.path());
+    let (cli_tools, loaded) =
+        hermes_tools::plugins::attach_profile_plugins(temp.path(), "cli", base_tools).await;
+    assert!(cli_tools.has_tool("desktop_only"));
+    if let Some(loaded) = loaded {
+        loaded.shutdown().await;
+    }
+}

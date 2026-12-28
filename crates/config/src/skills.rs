@@ -39,6 +39,19 @@ pub struct SkillRoot {
     pub path: PathBuf,
 }
 
+/// Bundled-skill source directory: `HERMES_BUNDLED_SKILLS` when it names a directory, else the
+/// checkout's `skills/` directory relative to the current working directory.
+pub fn bundled_skills_dir() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("HERMES_BUNDLED_SKILLS") {
+        let path = PathBuf::from(path);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    let fallback = PathBuf::from("skills");
+    fallback.is_dir().then_some(fallback)
+}
+
 /// The profile's parsed `config.yaml`; an absent or unparseable file yields an empty mapping.
 pub fn read_skills_config(profile: &Path) -> Value {
     profile_config::read_config(profile)

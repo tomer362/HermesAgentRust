@@ -115,7 +115,11 @@ mod unix {
             .arg(&spec.command)
             .current_dir(&spec.cwd)
             .envs(spec.env.iter().map(|(key, value)| (key, value)))
-            .stdin(Stdio::null())
+            .stdin(if spec.stdin_data.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
@@ -146,7 +150,17 @@ mod unix {
     }
 
     fn spawn_pipe(spec: &CommandSpec) -> io::Result<Spawned> {
-        let mut child = command(spec).spawn()?;
+        let mut command = command(spec);
+        let mut file_log = None;
+        if let Some(log) = spec.output_log.as_ref() {
+            let file = crate::registry_output::open_output_log(log)?;
+            let stderr = file.try_clone()?;
+            command.stdout(Stdio::from(file));
+            command.stderr(Stdio::from(stderr));
+            file_log = Some(log);
+        }
+        let _ = file_log;
+        let mut child = command.spawn()?;
         let pid = child.id().unwrap_or(0);
         let stdout = child
             .stdout
@@ -176,6 +190,14 @@ mod unix {
         let timeout = spec.timeout;
         let mut child = command(spec).spawn()?;
         let group = GroupKill(child.id());
+        let writer = match (spec.stdin_data.clone(), child.stdin.take()) {
+            (Some(data), Some(mut stdin)) => Some(tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(data.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            })),
+            _ => None,
+        };
         let collector = Arc::new(Mutex::new(Collector::with_spill(spec.spill_path.clone())));
         let mut readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
@@ -206,6 +228,9 @@ mod unix {
             for reader in &readers {
                 reader.abort();
             }
+        }
+        if let Some(writer) = writer {
+            let _ = writer.await;
         }
         let mut collector = collector
             .lock()

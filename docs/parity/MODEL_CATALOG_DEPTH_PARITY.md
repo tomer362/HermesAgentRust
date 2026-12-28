@@ -25,10 +25,24 @@ changed.
 - Injectable `ModelsDevSource`: `FixtureModelsDevSource`, `LocalFileModelsDevSource` and
   HTTPS/loopback-HTTP `HttpModelsDevSource` (no redirects, credential-free URL validation,
   bounded body/timeout). `source_for_url` treats non-HTTP config values as local paths.
-- Disk cache `<profile>/models_dev_cache.json` (owner-only atomic write) with the upstream
-  4 h TTL and 5 min failed-fetch backoff; stale cache is served when no source is configured
-  or a refresh fails. Hot/read paths (`/api/model/info`, `/api/model/options`,
-  `hermes model`) are cache-only unless `models_dev.url` is explicitly configured.
+- Disk cache `<profile>/models_dev_cache.json` (owner-only atomic writes, file-mtime anchored to
+  the injected/request clock) with the upstream 4 h TTL and 5 min failed-fetch backoff; stale
+  cache is served when no source is configured or a refresh fails. A corrupt/empty cache is
+  quarantined to `<profile>/models_dev_cache.json.corrupt` and its ETag sidecar is dropped.
+- ETag conditional GET: `HttpModelsDevSource` sends `If-None-Match` from
+  `<profile>/models_dev_cache.etag` only while a servable cache exists, handles `304 Not
+  Modified` (re-confirms freshness by advancing the cache timestamp without a body), commits a
+  new body + ETag sidecar together, and clears the sidecar when a response has no ETag. The
+  sidecar is never sent without a cache; a stray `304` drops it and arms the backoff.
+- Injectable background SWR seam: `BackgroundWorker` / `ThreadWorker` in
+  `crates/providers/src/background.rs` plus `Clock`; `load_models_dev_swr` /
+  `load_models_dev_from_config_swr` serve stale disk data immediately and start one deduped
+  `models-dev-refresh` worker (suppressed by the failure backoff) that runs a conditional GET.
+  Cold caches still block once; `force_refresh` bypasses the cache and backoff. Hot/read paths
+  (`/api/model/info`, `/api/model/options`, `hermes model`, insights) use the config-aware SWR
+  wrapper; an unset `models_dev.url` remains cache-only (default remote URL is never dialed
+  implicitly by read paths; a configured mirror/local fixture refreshes via SWR and explicit
+  `?refresh=1` / `--refresh` still force-fetches).
 - Hermes→models.dev provider mapping (including `openrouter`, `openai-api`, `gemini`,
   `xai-oauth`, etc.) plus custom `providers.<name>.catalog_provider` / legacy
   `custom_providers[].catalog_provider` aliases.
@@ -51,6 +65,16 @@ changed.
   `(id, description)` rows, `default: true` selection and a `model_catalog.enabled/url`
   config loader. Default remote URL is never dialed implicitly by read paths; a configured
   local/override URL can be refreshed explicitly.
+- Manifest TTL config (`ttl_minutes`, legacy `ttl_hours` only while minutes is default) and
+  `refresh_interval_seconds`; manifest writes stamp mtime from the injected clock.
+- Stale-while-revalidate: `load_manifest_swr` / `load_manifest_from_config_swr` serve the stale
+  disk manifest immediately and spawn one deduped `model-catalog-swr` worker (per cache file,
+  suppressed during failure backoff); cold caches still block once. The gateway catalog watcher
+  (`api_server::spawn_catalog_refresh_watcher`) force-refreshes configured catalog overrides on
+  the configured TTL cadence and triggers the daily pricing prewarm schedule.
+- Provider-model persistence consistency: `live_catalog` cache updates (`store_cache_entry`,
+  `clear_provider_models_cache`, save/load) serialize through a shared lock so concurrent
+  discovery workers cannot drop each other's provider rows.
 
 ### Pricing and selection guards (`crates/providers/src/pricing.rs`)
 
@@ -88,7 +112,23 @@ changed.
 - `usage_windows` reads/writes `<profile>/cache/account_usage.json` (snapshot shape matches
   `hermes usage --json`, with optional `providers.<name>.accounts`), enforces the 15 min
   staleness bound, parses epoch/ISO timestamps and derives non-secret account identities
-  (`fp:<sha256[:16]>`, Codex JWT `codex:<account>:<sub>`).
+  (`fp:<sha256[:16]>`, Codex JWT `codex:<account>:<sub>`). Cache read-modify-write is locked so
+  concurrent warmers/fetches do not drop snapshots; account-only provider blocks do not
+  fabricate an empty provider-wide snapshot.
+- Background usage warming (`crates/providers/src/usage_windows/{warm,fetch}.rs`): injectable
+  `UsageFetcher` plus `UsageWarmer` with `Clock` and `BackgroundWorker` seams. Provider-wide
+  refreshes claim one background worker per provider (`hermes-account-usage-refresh`, throttled
+  120 s for successes/failures, deduped in flight); per-credential pool refreshes run one worker
+  that fetches entries serially read-only and store only each account's identity slot (never the
+  provider-wide gauge). Late/older fetches cannot overwrite a fresher slot. The built-in
+  `BuiltinUsageFetcher` resolves profile credentials read-only and parses Codex/Anthropic/
+  OpenRouter payloads through an injectable blocking `UsageJsonSource`
+  (`HttpUsageJsonSource`: HTTPS/loopback HTTP only, no redirects, timeout).
+- Dashboard `/api/model/options` non-refresh reads trigger the background pricing prewarm and
+  usage refresh (providers with account-usage support plus pooled per-account requests) through
+  `DashboardState` warmers (production default wired in `GatewayState::from_environment`, tests
+  inject deterministic `ManualWorker`/fake-source warmers). `hermes usage` also persists its
+  successful fetch into the profile cache so pickers see it without another network call.
 - Model options attach `usage.windows` for single-account providers and per-account
   `usage.accounts` rows (state `ready|limited|unknown|unavailable`, resets_at from live
   cooldown or latest exhausted account-scoped window) for multi-entry pools. A dead
@@ -216,6 +256,13 @@ changed.
   backoff, metadata/overrides/pricing/aliases, preferred merge, manifest cache/defaults,
   credential-pool limit state (account/models/entitlement), single/multi-account usage
   summaries and no-secret assertions.
+- `crates/providers/tests/provider_refresh_depth.rs`: scripted loopback HTTP models.dev ETag
+  conditional GET (200/If-None-Match/304/rotation/500 backoff), corrupt cache quarantine and
+  ETag sidecar cleanup, manifest SWR dedupe/backoff/config TTL, pricing prewarm single-flight/
+  endpoint rotation/daily forced schedule/failure TTL, usage warmer fake fetch/fake clock
+  provider+account persistence/throttle/failure retry/pooled requests, and built-in
+  Codex/Anthropic/OpenRouter payload parsing through an injected JSON source. Uses
+  `ManualWorker`/`FakeClock`; no sleeps or external network.
 - `crates/providers/src/pricing.rs`, `models_dev` consumers, `catalog.rs` and
   `crates/providers/src/live_catalog/tests.rs`: formatting/sale/guard, probe seam cache and
   refresh behavior.
@@ -226,29 +273,36 @@ changed.
   MoA GET/PUT validation/preservation, expensive/data-training confirmations, OAuth status/
   disconnect/injected fake device flow, custom-endpoint CRUD/validation/origin-move/loopback
   transport probes, main-switch normalization/catalog probing with a fake `ModelListingProbe`,
-  and dynamic plugin auxiliary tasks through a real host-isolation worker plugin.
+  dynamic plugin auxiliary tasks through a real host-isolation worker plugin, and injected
+  pricing/usage warmer seams on non-refresh model-options reads.
 - `crates/gateway/src/api_server/dashboard/ops_tests.rs`: `/api/analytics/models` folding,
   aux-only rows, tool-call attribution, capability metadata and distinct-model totals.
 - `crates/gateway/src/api_server/dashboard/chat_runtime_tests.rs`: top-level reasoning/service
   tier lock persistence and reuse on later turns.
 - `crates/tools/tests/plugins_host.rs`: worker `register_auxiliary_task` metadata, inheritance
   base, defaults and reserved-key diagnostic.
-- `crates/cli/tests/model_cli.rs`: cached catalog/pricing/capability display in JSON and
-  human output.
+- `crates/cli/tests/model_cli.rs` / `usage_account.rs`: cached catalog/pricing/capability
+  display in JSON and human output; successful `hermes usage` fetches persist to the profile
+  usage cache.
 - Existing provider/dashboard/CLI tests were kept green; no test uses sleeps or external
   network.
 
 ## Remaining gaps
 
-- No full upstream models.dev background SWR refresh/ETag conditional GET; cache refresh is
-  explicit or config-URL driven.
+- models.dev SWR/ETag refresh is active for explicitly configured mirrors/local fixtures and
+  explicit refreshes; the unset default remote URL stays cache-only by design (no implicit
+  background network dial from hot paths). Cross-process concurrent cache writers are
+  last-writer-wins (atomic rename, no advisory file lock); the in-flight dedupe/backoff maps are
+  process-local.
 - Live pricing `/v1/models` fetchers (OpenRouter/Nous Portal/AI Gateway/Novita/Kilocode/
-  DeepInfra) are wired on explicit refresh/loopback through
-  `crates/providers/src/live_pricing.rs` and layered over models.dev rows; background
-  prewarm/daily cache warming remains unported. See
+  DeepInfra) are wired on explicit refresh/loopback and background prewarm through
+  `crates/providers/src/live_pricing.rs` and layered over models.dev rows; the router disk
+  mirror and org-policy gating for Nous Portal remain unported. See
   [`MODEL_PRICING_USAGE_DEPTH_PARITY.md`](MODEL_PRICING_USAGE_DEPTH_PARITY.md).
-- Account usage windows are read from the profile cache file; the background per-provider
-  fetchers and cache-warming threads are not ported (`hermes usage` remains the fetch path).
+- Account usage windows are warmed in the background and persisted to the profile cache;
+  plugin `fetch_account_usage` hooks, Codex/Anthropic 401 credential repair retries on the
+  interactive path, and portal/Nous usage gauges remain bounded to the ported built-in
+  Codex/Anthropic/OpenRouter fetchers.
 - Plugin auxiliary task discovery is bounded to `plugins.isolation: host` with enabled plugins
   (the external Python worker); `in_process` profiles do not execute Python registrations and
   keep the built-in slots. MoA interactive CLI `configure`, `save_traces`/trace runtime and

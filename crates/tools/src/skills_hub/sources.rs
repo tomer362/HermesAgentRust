@@ -7,13 +7,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use super::http::{HubClient, auth_headers, encode_path};
+use super::cache::IndexCache;
+use super::github_auth::GitHubAuth;
+use super::http::{HubClient, encode_path, parse_retry_after_seconds};
 use super::{read_bundle_dir, validate_bundle_rel_path, validate_skill_name};
 
 type LoadedSkill = (String, String, Map<String, Value>, Option<String>);
@@ -546,19 +548,20 @@ pub fn default_github_taps() -> Vec<GitHubTap> {
 #[derive(Clone)]
 pub struct GitHubSource {
     client: HubClient,
+    auth: GitHubAuth,
     api_base: String,
     raw_base: String,
-    token: Option<String>,
     taps: Vec<GitHubTap>,
 }
 
 impl GitHubSource {
     pub fn new(client: HubClient) -> Self {
+        let auth = GitHubAuth::new(client.clone());
         Self {
             client,
+            auth,
             api_base: "https://api.github.com".into(),
             raw_base: "https://raw.githubusercontent.com".into(),
-            token: None,
             taps: default_github_taps(),
         }
     }
@@ -567,13 +570,28 @@ impl GitHubSource {
     pub fn with_bases(mut self, api_base: &str, raw_base: &str) -> Self {
         self.api_base = api_base.trim_end_matches('/').to_owned();
         self.raw_base = raw_base.trim_end_matches('/').to_owned();
+        self.auth = self.auth.with_app_api_base(&self.api_base);
         self
     }
 
     #[must_use]
     pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.token = token.filter(|value| !value.trim().is_empty());
+        if let Some(token) = token.filter(|value| !value.trim().is_empty()) {
+            self.auth = self.auth.with_pat_token(Some(token));
+        }
         self
+    }
+
+    /// Replace the credential chain resolver (tests/tooling).
+    #[must_use]
+    pub fn with_auth(mut self, auth: GitHubAuth) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// The active credential resolver (`rejected()` exposes 401 credential labels for CLI callers).
+    pub fn auth(&self) -> GitHubAuth {
+        self.auth.clone()
     }
 
     #[must_use]
@@ -582,21 +600,38 @@ impl GitHubSource {
         self
     }
 
-    fn api_headers(&self) -> BTreeMap<String, String> {
-        auth_headers(self.token.as_deref(), "application/vnd.github.v3+json")
-    }
-
-    fn raw_headers(&self) -> BTreeMap<String, String> {
-        auth_headers(self.token.as_deref(), "application/vnd.github.v3.raw")
-    }
-
     fn api_url(&self, path: &str) -> String {
         format!("{}/{}", self.api_base, path.trim_start_matches('/'))
     }
 
+    /// GitHub API GET with 401 credential rejection/retry. Returns the final response (including
+    /// a terminal 4xx/5xx) or `None` when transport failed.
+    fn get_api_response(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+    ) -> Option<super::http::HttpResponse> {
+        let base = self.api_url(path);
+        let url = super::http::with_query(&base, query)?;
+        for _ in 0..4 {
+            let headers = self.auth.headers(accept);
+            let response = self.client.get(&url, &headers)?;
+            if response.status == 401
+                && let Some(sent) = headers.get("Authorization")
+            {
+                let token = sent.split_once(' ').map(|(_, token)| token).unwrap_or(sent);
+                self.auth.reject(token);
+                continue;
+            }
+            return Some(response);
+        }
+        None
+    }
+
     fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Option<Value> {
-        self.client
-            .json(&self.api_url(path), &self.api_headers(), query)
+        let response = self.get_api_response(path, query, "application/vnd.github.v3+json")?;
+        (response.status == 200).then(|| response.json()).flatten()
     }
 
     fn fetch_file_bytes(&self, repo: &str, path: &str, ref_value: Option<&str>) -> Option<Vec<u8>> {
@@ -612,13 +647,11 @@ impl GitHubSource {
                 return Some(bytes);
             }
         }
-        let url = self.api_url(&format!("repos/{repo}/contents/{}", encode_path(path)));
         let query: Vec<(&str, &str)> = ref_value
             .map(|value| vec![("ref", value)])
             .unwrap_or_default();
-        let response = self
-            .client
-            .get(&super::http::with_query(&url, &query)?, &self.raw_headers())?;
+        let path = format!("repos/{repo}/contents/{}", encode_path(path));
+        let response = self.get_api_response(&path, &query, "application/vnd.github.v3.raw")?;
         (response.status == 200).then_some(response.body)
     }
 
@@ -1334,6 +1367,10 @@ impl SkillSource for SkillsShSource {
             json!(format!("{}/{canonical}", self.base_url)),
         );
         metadata.insert(
+            "source_url".into(),
+            json!(format!("{}/{canonical}", self.base_url)),
+        );
+        metadata.insert(
             "repo_url".into(),
             json!(format!("https://github.com/{repo}")),
         );
@@ -1414,6 +1451,84 @@ impl SkillsShSource {
 pub struct ClawHubSource {
     client: HubClient,
     base_url: String,
+    cache: Option<IndexCache>,
+    sleep: Arc<dyn Fn(Duration) + Send + Sync>,
+}
+
+fn stable_cache_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn meta_to_cache_json(meta: &SkillMeta) -> Value {
+    json!({
+        "name": meta.name,
+        "description": meta.description,
+        "source": meta.source,
+        "identifier": meta.identifier,
+        "trust_level": meta.trust_level,
+        "repo": meta.repo,
+        "path": meta.path,
+        "tags": meta.tags,
+        "extra": Value::Object(meta.extra.clone()),
+    })
+}
+
+fn meta_from_cache_json(value: &Value) -> Option<SkillMeta> {
+    let object = value.as_object()?;
+    let string = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_default()
+    };
+    Some(SkillMeta {
+        name: string("name"),
+        description: string("description"),
+        source: if string("source").is_empty() {
+            "clawhub".to_owned()
+        } else {
+            string("source")
+        },
+        identifier: string("identifier"),
+        trust_level: if string("trust_level").is_empty() {
+            "community".to_owned()
+        } else {
+            string("trust_level")
+        },
+        repo: object
+            .get("repo")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        path: object
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        tags: object
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        extra: object
+            .get("extra")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+    })
 }
 
 impl ClawHubSource {
@@ -1421,7 +1536,110 @@ impl ClawHubSource {
         Self {
             client,
             base_url: base_url.trim_end_matches('/').to_owned(),
+            cache: None,
+            sleep: Arc::new(|duration: Duration| std::thread::sleep(duration)),
         }
+    }
+
+    #[must_use]
+    pub fn with_cache(mut self, cache: Option<IndexCache>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Replace the retry sleeper (tests inject a recording/no-op closure; production sleeps).
+    #[must_use]
+    pub fn with_sleep(mut self, sleep: impl Fn(Duration) + Send + Sync + 'static) -> Self {
+        self.sleep = Arc::new(sleep);
+        self
+    }
+
+    fn sleep_for(&self, delay: Duration) {
+        (self.sleep)(delay);
+    }
+
+    fn cached_metas(&self, key: &str) -> Option<Vec<SkillMeta>> {
+        let cache = self.cache.as_ref()?;
+        let data = cache.read_json(key)?;
+        let items = data.as_array()?;
+        let metas: Vec<SkillMeta> = items.iter().filter_map(meta_from_cache_json).collect();
+        Some(metas)
+    }
+
+    fn cache_metas(&self, key: &str, metas: &[SkillMeta]) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let payload = Value::Array(metas.iter().map(meta_to_cache_json).collect());
+        cache.write_json(key, &payload);
+    }
+
+    fn get_with_backoff(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        max_attempts: usize,
+        max_delay: Duration,
+        initial_delay: Duration,
+    ) -> Option<super::http::HttpResponse> {
+        let url = super::http::with_query(url, query)?;
+        let attempts = max_attempts.max(1);
+        let mut backoff = initial_delay;
+        for attempt in 0..attempts {
+            let last = attempt + 1 >= attempts;
+            let response = match self.client.get(&url, &BTreeMap::new()) {
+                Some(response) => response,
+                None => {
+                    if last {
+                        return None;
+                    }
+                    self.sleep_for(backoff.min(max_delay));
+                    backoff = (backoff * 2).min(max_delay);
+                    continue;
+                }
+            };
+            if response.status == 200 {
+                return Some(response);
+            }
+            let retryable = response.status == 429 || (500..600).contains(&response.status);
+            if !retryable || last {
+                return Some(response);
+            }
+            let delay = if response.status == 429 {
+                parse_retry_after_seconds(&response.headers)
+                    .map(Duration::from_secs_f64)
+                    .unwrap_or(backoff)
+                    .min(max_delay)
+            } else {
+                backoff.min(max_delay)
+            };
+            self.sleep_for(delay);
+            backoff = (backoff * 2).min(max_delay);
+        }
+        None
+    }
+
+    fn get_json_retry(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        max_attempts: usize,
+        max_delay: Duration,
+        initial_delay: Duration,
+    ) -> Option<Value> {
+        let response = self.get_with_backoff(url, query, max_attempts, max_delay, initial_delay)?;
+        (response.status == 200).then(|| response.json()).flatten()
+    }
+
+    fn get_bytes_retry(
+        &self,
+        url: &str,
+        max_attempts: usize,
+        max_delay: Duration,
+        initial_delay: Duration,
+    ) -> Option<Vec<u8>> {
+        let response = self.get_with_backoff(url, &[], max_attempts, max_delay, initial_delay)?;
+        (response.status == 200).then_some(response.body)
     }
 
     fn valid_slug(value: &str) -> bool {
@@ -1563,7 +1781,13 @@ impl ClawHubSource {
             .as_deref()
             .map(|owner| vec![("owner", owner)])
             .unwrap_or_default();
-        let data = self.client.json(&url, &BTreeMap::new(), &query)?;
+        let data = self.get_json_retry(
+            &url,
+            &query,
+            3,
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+        )?;
         let object = Self::coerce_skill_payload(data)?;
         if !Self::owner_matches(expected_owner.as_deref(), &object) {
             return None;
@@ -1591,7 +1815,13 @@ impl ClawHubSource {
         let query: Vec<(&str, &str)> = owner
             .map(|value| vec![("owner", value)])
             .unwrap_or_default();
-        let data = self.client.json(&url, &BTreeMap::new(), &query)?;
+        let data = self.get_json_retry(
+            &url,
+            &query,
+            3,
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+        )?;
         let items = match &data {
             Value::Array(items) => items.clone(),
             Value::Object(map) => map.get("items")?.as_array()?.clone(),
@@ -1636,7 +1866,12 @@ impl ClawHubSource {
                         .or_else(|| object.get("url"))
                         .and_then(Value::as_str);
                     if let Some(url) = raw_url.filter(|url| url.starts_with("http"))
-                        && let Some(bytes) = self.client.get_bytes(url, &BTreeMap::new())
+                        && let Some(bytes) = self.get_bytes_retry(
+                            url,
+                            3,
+                            Duration::from_secs(15),
+                            Duration::from_secs(1),
+                        )
                     {
                         files.insert(name.to_owned(), bytes);
                     }
@@ -1659,48 +1894,91 @@ impl ClawHubSource {
         if let Some(owner) = owner {
             query.push(("owner", owner));
         }
-        let Some(response) = self.client.get(
-            &super::http::with_query(&url, &query).unwrap_or(url),
-            &BTreeMap::new(),
-        ) else {
+        let Some(url) = super::http::with_query(&url, &query) else {
             return files;
         };
-        if response.status != 200 {
-            return files;
-        }
-        const MAX_BYTES: usize = 25 * 1024 * 1024;
-        if response
-            .header("content-length")
-            .and_then(|value| value.parse::<usize>().ok())
-            .is_some_and(|size| size > MAX_BYTES)
-            || response.body.len() > MAX_BYTES
-        {
-            return files;
-        }
-        let Ok(entries) = super::zip::extract_entries(&response.body, 500_000) else {
-            return files;
-        };
-        for (name, bytes) in entries {
-            let Ok(safe) = validate_bundle_rel_path(&name, true) else {
-                continue;
+        for attempt in 0..3 {
+            let Some(response) = self.client.get(&url, &BTreeMap::new()) else {
+                return files;
             };
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
+            if response.status == 429 {
+                let retry_after = parse_retry_after_seconds(&response.headers)
+                    .map(|seconds| seconds.min(15.0))
+                    .unwrap_or(5.0);
+                if attempt + 1 < 3 {
+                    self.sleep_for(Duration::from_secs_f64(retry_after));
+                    continue;
+                }
+                return files;
+            }
+            if response.status != 200 {
+                return files;
+            }
+            const MAX_BYTES: usize = 25 * 1024 * 1024;
+            if response
+                .header("content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .is_some_and(|size| size > MAX_BYTES)
+                || response.body.len() > MAX_BYTES
+            {
+                return files;
+            }
+            let Ok(entries) = super::zip::extract_entries(&response.body, 500_000) else {
+                return files;
             };
-            files.insert(safe, text.into_bytes());
+            for (name, bytes) in entries {
+                let Ok(safe) = validate_bundle_rel_path(&name, true) else {
+                    continue;
+                };
+                let Ok(text) = String::from_utf8(bytes) else {
+                    continue;
+                };
+                files.insert(safe, text.into_bytes());
+            }
+            return files;
         }
         files
     }
 
+    fn search_catalog(&self, query: &str, limit: usize) -> Vec<SkillMeta> {
+        let cache_key = format!(
+            "clawhub_search_catalog_v1_{}",
+            stable_cache_hash(&format!("{query}|{limit}"))
+        );
+        if let Some(cached) = self.cached_metas(&cache_key) {
+            return cached.into_iter().take(limit).collect();
+        }
+        let catalog = self.load_catalog_index(0);
+        if catalog.is_empty() {
+            return Vec::new();
+        }
+        let query_lower = query.trim().to_lowercase();
+        let results: Vec<SkillMeta> = catalog
+            .into_iter()
+            .filter(|meta| matches_query(&query_lower, meta))
+            .take(limit)
+            .collect();
+        self.cache_metas(&cache_key, &results);
+        results
+    }
+
     fn listing_search(&self, query: &str, limit: usize) -> Vec<SkillMeta> {
+        let cache_key = format!(
+            "clawhub_search_listing_v1_{}_{limit}",
+            stable_cache_hash(query)
+        );
+        if let Some(cached) = self.cached_metas(&cache_key) {
+            return cached.into_iter().take(limit).collect();
+        }
         let url = format!("{}/skills", self.base_url);
         let limit_text = limit.max(1).to_string();
-        let data = self.client.json(
+        let Some(data) = self.get_json_retry(
             &url,
-            &BTreeMap::new(),
             &[("search", query), ("limit", &limit_text)],
-        );
-        let Some(data) = data else {
+            3,
+            Duration::from_secs(15),
+            Duration::from_secs(1),
+        ) else {
             return Vec::new();
         };
         let items = match &data {
@@ -1711,37 +1989,47 @@ impl ClawHubSource {
             return Vec::new();
         };
         let mut seen = BTreeSet::new();
-        items
+        let results: Vec<SkillMeta> = items
             .iter()
             .filter_map(Value::as_object)
             .filter_map(Self::item_to_meta)
             .filter(|meta| seen.insert(meta.identifier.to_lowercase()))
             .take(limit)
-            .collect()
+            .collect();
+        if !results.is_empty() {
+            self.cache_metas(&cache_key, &results);
+        }
+        results
     }
 
     /// Owner handle from the detail API (the listing API lacks it), or `None`.
     ///
-    /// Bounded retry: 3 immediate attempts on transport/429/5xx (no sleeps, so deterministic and
-    /// test-friendly); other 4xx means the resource doesn't exist. The port intentionally avoids
-    /// `Retry-After` sleeps in this seam; callers wanting backoff can wrap this in their scheduler.
+    /// Bounded retry: 3 attempts total. 429 honours `Retry-After` else exponential backoff
+    /// (2s -> 4s); 5xx and transport errors back off; other 4xx means the resource doesn't exist.
     fn fetch_owner_handle(&self, slug: &str) -> Option<String> {
         let url = format!("{}/skills/{}", self.base_url, encode_path(slug));
-        for _ in 0..3 {
-            match self.client.get(&url, &BTreeMap::new()) {
+        for attempt in 0..3 {
+            let mut delay = Duration::from_secs_f64(2.0 * (2f64).powi(attempt));
+            let retry = match self.client.get(&url, &BTreeMap::new()) {
                 Some(response) if response.status == 200 => {
                     let raw = response.json()?;
                     let data = Self::coerce_skill_payload(raw)?;
                     return Self::owner_from_payload(&data);
                 }
-                Some(response)
-                    if response.status == 429 || (500..600).contains(&response.status) =>
-                {
-                    continue;
+                Some(response) if response.status == 429 => {
+                    if let Some(seconds) = parse_retry_after_seconds(&response.headers) {
+                        delay = Duration::from_secs_f64(seconds.min(60.0));
+                    }
+                    true
                 }
-                Some(_) => return None,
-                None => continue,
+                Some(response) if (500..600).contains(&response.status) => true,
+                Some(_) => false,
+                None => true,
+            };
+            if !retry || attempt >= 2 {
+                return None;
             }
+            self.sleep_for(delay);
         }
         None
     }
@@ -1787,17 +2075,29 @@ impl ClawHubSource {
     }
 
     fn load_catalog_index(&self, max_items: usize) -> Vec<SkillMeta> {
+        const CATALOG_CACHE_KEY: &str = "clawhub_catalog_v1";
+        if let Some(cached) = self.cached_metas(CATALOG_CACHE_KEY) {
+            return cached;
+        }
         let url = format!("{}/skills", self.base_url);
         let mut cursor: Option<String> = None;
         let mut seen = BTreeSet::new();
         let mut results = Vec::new();
-        for _ in 0..50 {
+        let mut partial = false;
+        let initial = if max_items > 0 {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(2)
+        };
+        for _ in 0..750 {
             let limit_text = "200".to_owned();
             let mut query: Vec<(&str, &str)> = vec![("limit", &limit_text)];
             if let Some(cursor) = cursor.as_deref() {
                 query.push(("cursor", cursor));
             }
-            let Some(data) = self.client.json(&url, &BTreeMap::new(), &query) else {
+            let Some(data) = self.get_json_retry(&url, &query, 5, Duration::from_secs(8), initial)
+            else {
+                partial = true;
                 break;
             };
             let Some(items) = data.get("items").and_then(Value::as_array) else {
@@ -1817,9 +2117,6 @@ impl ClawHubSource {
                     results.push(meta);
                 }
             }
-            if max_items > 0 && results.len() >= max_items {
-                break;
-            }
             cursor = data
                 .get("nextCursor")
                 .and_then(Value::as_str)
@@ -1828,6 +2125,13 @@ impl ClawHubSource {
             if cursor.is_none() {
                 break;
             }
+            if max_items > 0 && results.len() >= max_items {
+                partial = true;
+                break;
+            }
+        }
+        if !partial {
+            self.cache_metas(CATALOG_CACHE_KEY, &results);
         }
         results
     }
@@ -1847,6 +2151,10 @@ impl SkillSource for ClawHubSource {
         if query.is_empty() {
             let catalog = self.load_catalog_index(limit);
             return catalog.into_iter().take(limit).collect();
+        }
+        let catalog_hits = self.search_catalog(query, limit);
+        if !catalog_hits.is_empty() {
+            return catalog_hits;
         }
         let results = self.listing_search(query, limit);
         if !results.is_empty() {
@@ -1901,13 +2209,14 @@ impl SkillSource for ClawHubSource {
             .as_deref()
             .map(|owner| format!("@{owner}/{slug}"))
             .unwrap_or_else(|| slug.clone());
+        let source_url = format!("{}/skills/{slug}", self.base_url);
         Some(SkillBundle {
             name: slug,
             files,
             source: "clawhub".into(),
             identifier,
             trust_level: "community".into(),
-            metadata: json!({}),
+            metadata: json!({"source_url": source_url}),
         })
     }
 

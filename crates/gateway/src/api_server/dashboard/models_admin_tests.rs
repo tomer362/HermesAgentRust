@@ -1881,3 +1881,157 @@ async fn dynamic_plugin_auxiliary_tasks_listing_assignment_and_reset() {
         .unwrap();
     assert_eq!(fallback["tasks"].as_array().unwrap().len(), 11);
 }
+
+struct DashboardPrewarmSource {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl hermes_providers::live_pricing::PricingJsonSource for DashboardPrewarmSource {
+    async fn get_json(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _timeout_seconds: f64,
+    ) -> Result<Value, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({
+            "data": [{
+                "id": "vendor/warm-model",
+                "pricing": {"prompt": "0.000001", "completion": "0.000003"}
+            }]
+        }))
+    }
+}
+
+struct DashboardUsageFetcher {
+    calls: Arc<AtomicUsize>,
+}
+
+impl hermes_providers::usage_windows::warm::UsageFetcher for DashboardUsageFetcher {
+    fn fetch(
+        &self,
+        request: &hermes_providers::usage_windows::warm::UsageWarmRequest,
+        now: f64,
+    ) -> Result<Option<hermes_providers::usage_windows::UsageSnapshot>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(hermes_providers::usage_windows::UsageSnapshot {
+            provider: request.provider.clone(),
+            source: "test".to_owned(),
+            title: "Account limits".to_owned(),
+            plan: None,
+            fetched_at: Some(now),
+            windows: vec![hermes_providers::usage_windows::UsageWindow {
+                label: "Session".to_owned(),
+                used_percent: Some(55.0),
+                resets_at: None,
+                scope: "account".to_owned(),
+                detail: None,
+            }],
+            details: Vec::new(),
+            unavailable_reason: None,
+            identity: None,
+            plan_usage: None,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn model_options_non_refresh_warms_pricing_and_usage_through_injected_workers() {
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: warm-model\n  provider: openrouter\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".env"),
+        "OPENROUTER_API_KEY=warm-key\nOPENROUTER_BASE_URL=https://openrouter.example/api\n",
+    )
+    .unwrap();
+    let base_now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let fake_clock: Arc<dyn hermes_runtime::clock::Clock> =
+        Arc::new(hermes_runtime::clock::FakeClock::new(base_now));
+    let worker = hermes_providers::background::ManualWorker::new();
+    let source_calls = Arc::new(AtomicUsize::new(0));
+    let prewarmer = Arc::new(hermes_providers::live_pricing::PricingPrewarmer::new(
+        Arc::new(hermes_providers::pricing::PricingCache::new()),
+        Arc::new(DashboardPrewarmSource {
+            calls: Arc::clone(&source_calls),
+        }),
+        Arc::clone(&fake_clock),
+        Arc::new(worker.clone()),
+    ));
+    let usage_worker = hermes_providers::background::ManualWorker::new();
+    let usage_calls = Arc::new(AtomicUsize::new(0));
+    let usage_fetcher: Arc<dyn hermes_providers::usage_windows::warm::UsageFetcher> =
+        Arc::new(DashboardUsageFetcher {
+            calls: Arc::clone(&usage_calls),
+        });
+    let warmer = Arc::new(hermes_providers::usage_windows::warm::UsageWarmer::new(
+        root.clone(),
+        usage_fetcher,
+        fake_clock,
+        Arc::new(usage_worker.clone()),
+    ));
+    let dashboard_state = dashboard(None);
+    dashboard_state.set_pricing_prewarmer(prewarmer);
+    dashboard_state.set_usage_warmer(warmer);
+    let state = test_state(&root, dashboard_state, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+
+    let options: Value = client
+        .get(format!("{base}/api/model/options?include_unconfigured=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = options["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "openrouter")
+        .unwrap();
+    assert_eq!(row["authenticated"], true);
+    assert_eq!(worker.pending_names(), ["hermes-picker-pricing-prewarm"]);
+    assert_eq!(
+        usage_worker.pending_names(),
+        ["hermes-account-usage-refresh"]
+    );
+
+    // Running the queued workers refreshes caches without blocking the HTTP response.
+    assert_eq!(worker.run_pending(), 1);
+    assert_eq!(usage_worker.run_pending(), 1);
+    assert_eq!(source_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(usage_calls.load(Ordering::SeqCst), 1);
+    let cached = hermes_providers::usage_windows::load_usage_cache(&root);
+    assert_eq!(
+        cached.provider("openrouter").unwrap().windows[0].used_percent,
+        Some(55.0)
+    );
+
+    // The next non-refresh read serves the warmed usage gauge; usage refresh is throttled for
+    // 120 s while pricing prewarm reuses the warm catalog cache.
+    let second: Value = client
+        .get(format!("{base}/api/model/options?include_unconfigured=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = second["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "openrouter")
+        .unwrap();
+    assert_eq!(row["usage"]["windows"][0]["used_percent"], 55.0);
+    assert_eq!(usage_worker.pending(), 0, "usage refresh throttled");
+    assert_eq!(worker.pending(), 1);
+    assert_eq!(worker.run_pending(), 1);
+    assert_eq!(source_calls.load(Ordering::SeqCst), 1, "warm cache reused");
+}

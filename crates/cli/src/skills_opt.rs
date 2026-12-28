@@ -15,14 +15,7 @@ fn marker(profile: &Path) -> PathBuf {
 }
 
 fn bundled_dir() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("HERMES_BUNDLED_SKILLS") {
-        let path = PathBuf::from(path);
-        if path.is_dir() {
-            return Some(path);
-        }
-    }
-    let fallback = PathBuf::from("skills");
-    fallback.is_dir().then_some(fallback)
+    hermes_config::skills::bundled_skills_dir()
 }
 
 fn confirm(prompt: &str) -> bool {
