@@ -167,6 +167,13 @@ pub trait ExecBackend: Send + Sync {
         host.to_path_buf()
     }
 
+    /// Initial cwd for a session that has not observed a `cd` yet; `None` uses
+    /// [`Self::map_cwd`] on the host workspace. Remote backends return their configured remote
+    /// directory here so the host workspace path is never sent as the first `cd` target.
+    fn initial_cwd(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Tear the environment down (`lifecycle.py` cleanup).
     async fn cleanup(&self) {}
 }
@@ -311,12 +318,18 @@ pub fn build_configured_backend(
                 user: config.ssh_user.clone(),
                 port: config.ssh_port,
                 key_path: config.ssh_key.clone(),
+                identity_agent: config.ssh_agent.clone(),
+                extra_options: config.ssh_options.clone(),
                 cwd,
                 persistent: config.ssh_persistent,
                 sync_back_max_bytes: config.sync_back_max_bytes,
                 ..SshConfig::default()
             };
-            Ok(Arc::new(SshBackend::new(ssh)))
+            Ok(Arc::new(SshBackend::new(ssh).with_profile_sync(
+                profile.to_path_buf(),
+                config.credential_files.clone(),
+                config.sync_back_max_bytes,
+            )))
         }
         "modal" => {
             let runner = match runner {
@@ -329,7 +342,7 @@ pub fn build_configured_backend(
                     });
                 }
             };
-            let config = ModalConfig {
+            let backend_config = ModalConfig {
                 image: config.modal_image.clone(),
                 modal_mode: config.modal_mode.clone(),
                 cpu: config.container_cpu,
@@ -340,7 +353,14 @@ pub fn build_configured_backend(
                 snapshot_store: Some(profile.join("modal_snapshots.json")),
                 ..ModalConfig::default()
             };
-            Ok(Arc::new(modal::backend(config, runner)))
+            Ok(Arc::new(
+                modal::backend(backend_config, runner).with_profile_sync(
+                    profile.to_path_buf(),
+                    config.credential_files.clone(),
+                    "/root",
+                    config.sync_back_max_bytes,
+                ),
+            ))
         }
         "daytona" => {
             let runner = match runner {
@@ -353,7 +373,7 @@ pub fn build_configured_backend(
                     });
                 }
             };
-            let config = DaytonaConfig {
+            let backend_config = DaytonaConfig {
                 image: config.daytona_image.clone(),
                 cpu: config.container_cpu,
                 memory_mb: config.container_memory,
@@ -362,7 +382,14 @@ pub fn build_configured_backend(
                 task_id: task_id.to_owned(),
                 ..DaytonaConfig::default()
             };
-            Ok(Arc::new(daytona::backend(config, runner)))
+            Ok(Arc::new(
+                daytona::backend(backend_config, runner).with_profile_sync(
+                    profile.to_path_buf(),
+                    config.credential_files.clone(),
+                    daytona::DEFAULT_REMOTE_HOME,
+                    config.sync_back_max_bytes,
+                ),
+            ))
         }
         "vercel_sandbox" => {
             let runner = match runner {
@@ -375,7 +402,7 @@ pub fn build_configured_backend(
                     });
                 }
             };
-            let config = VercelConfig {
+            let backend_config = VercelConfig {
                 runtime: config.vercel_runtime.clone(),
                 image: config.vercel_image.clone(),
                 cpu: config.container_cpu,
@@ -386,7 +413,14 @@ pub fn build_configured_backend(
                 snapshot_store: Some(profile.join("vercel_sandbox_snapshots.json")),
                 ..VercelConfig::default()
             };
-            Ok(Arc::new(vercel::backend(config, runner)))
+            Ok(Arc::new(
+                vercel::backend(backend_config, runner).with_profile_sync(
+                    profile.to_path_buf(),
+                    config.credential_files.clone(),
+                    vercel::DEFAULT_CWD,
+                    config.sync_back_max_bytes,
+                ),
+            ))
         }
         other if BACKEND_NAMES.contains(&other) => Err(ExecError::NotPorted(other.to_owned())),
         other => Err(ExecError::Unknown(other.to_owned())),

@@ -2489,6 +2489,9 @@ async fn run() -> Result<()> {
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
+            if let Some(notice) = hermes_tools::terminal::startup_availability_notice(&root) {
+                eprintln!("{notice}");
+            }
             let explicit_toolsets = !toolsets.is_empty();
             let config_source = profiles::read_config(&root)?;
             let disabled_toolsets =

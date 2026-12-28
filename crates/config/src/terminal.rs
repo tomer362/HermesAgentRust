@@ -64,6 +64,12 @@ pub struct TerminalConfig {
     pub ssh_port: u16,
     pub ssh_key: String,
     pub ssh_persistent: bool,
+    /// Optional `IdentityAgent` for the SSH client (empty keeps ssh-agent/config default).
+    pub ssh_agent: String,
+    /// Extra OpenSSH `-o` options applied to `ssh`/`scp`.
+    pub ssh_options: Vec<String>,
+    /// Profile-relative credential files synced to remote backends (master stores refused).
+    pub credential_files: Vec<String>,
 }
 
 impl Default for TerminalConfig {
@@ -115,6 +121,9 @@ impl Default for TerminalConfig {
             ssh_port: 22,
             ssh_key: String::new(),
             ssh_persistent: true,
+            ssh_agent: String::new(),
+            ssh_options: Vec::new(),
+            credential_files: Vec::new(),
         }
     }
 }
@@ -394,6 +403,22 @@ impl TerminalConfig {
             if let Some(flag) = field(section, "ssh_persistent").and_then(truthy) {
                 config.ssh_persistent = flag;
             }
+            if let Some(text) = field(section, "ssh_agent")
+                .and_then(scalar)
+                .and_then(scalar_string)
+            {
+                config.ssh_agent = text.trim().to_owned();
+            }
+            if let Some(node) = field(section, "ssh_options")
+                && let Some(sequence) = node.as_sequence()
+            {
+                config.ssh_options = string_list(sequence);
+            }
+            if let Some(node) = field(section, "credential_files")
+                && let Some(sequence) = node.as_sequence()
+            {
+                config.credential_files = string_list(sequence);
+            }
         }
 
         // Upstream derives SSH env carry-over from `terminal.persistent_shell` unless
@@ -643,6 +668,31 @@ impl TerminalConfig {
                 ssh_persistent_explicit = true;
                 config.ssh_persistent = env_bool(&value, config.ssh_persistent);
             }
+            if !declared("ssh_agent")
+                && let Some(value) = get("TERMINAL_SSH_AGENT")
+            {
+                config.ssh_agent = value.trim().to_owned();
+            }
+            if !declared("ssh_options")
+                && let Some(value) = get("TERMINAL_SSH_OPTIONS")
+                && let Ok(items) = serde_json::from_str::<Vec<String>>(&value)
+            {
+                config.ssh_options = items
+                    .into_iter()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .collect();
+            }
+            if !declared("credential_files")
+                && let Some(value) = get("TERMINAL_CREDENTIAL_FILES")
+                && let Ok(items) = serde_json::from_str::<Vec<String>>(&value)
+            {
+                config.credential_files = items
+                    .into_iter()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .collect();
+            }
         }
         if !ssh_persistent_explicit {
             config.ssh_persistent = config.persistent_shell;
@@ -746,7 +796,7 @@ fn truthy(node: &saphyr::Yaml<'_>) -> Option<bool> {
 }
 
 /// `terminal.<key>` -> env var read by terminal tools (upstream `TERMINAL_CONFIG_ENV_MAP`).
-const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 41] = [
+const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 44] = [
     ("backend", "TERMINAL_ENV"),
     ("modal_mode", "TERMINAL_MODAL_MODE"),
     ("degraded_mode", "TERMINAL_DEGRADED_MODE"),
@@ -766,6 +816,9 @@ const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 41] = [
     ("ssh_port", "TERMINAL_SSH_PORT"),
     ("ssh_key", "TERMINAL_SSH_KEY"),
     ("ssh_persistent", "TERMINAL_SSH_PERSISTENT"),
+    ("ssh_agent", "TERMINAL_SSH_AGENT"),
+    ("ssh_options", "TERMINAL_SSH_OPTIONS"),
+    ("credential_files", "TERMINAL_CREDENTIAL_FILES"),
     ("container_cpu", "TERMINAL_CONTAINER_CPU"),
     ("container_memory", "TERMINAL_CONTAINER_MEMORY"),
     ("container_disk", "TERMINAL_CONTAINER_DISK"),
@@ -1203,13 +1256,22 @@ mod tests {
     #[test]
     fn reads_remote_backend_and_scope_settings() {
         let config = TerminalConfig::parse(
-            "terminal:\n  backend: ssh\n  ssh_host: box.example\n  ssh_user: dev\n  ssh_port: 2222\n  ssh_key: /keys/id\n  ssh_persistent: false\n  persistent_shell: false\n  degraded_mode: FAIL\n  temp_dir: /var/tmp/h\n  env_passthrough: [TOKEN, EMPTY]\n  shell_init_files: [/etc/profile.d/x.sh]\n  auto_source_bashrc: no\n  font_family: 'JetBrains Mono'\n  daemon_term_grace_seconds: 4.5\n  oneshot_completion_wait_seconds: 30\n  sync_back_max_bytes: 12345\n  modal_mode: direct\n  modal_image: modal/img:1\n  daytona_image: day/img:2\n  vercel_runtime: node22\n  vercel_image: vercel/img:3\n",
+            "terminal:\n  backend: ssh\n  ssh_host: box.example\n  ssh_user: dev\n  ssh_port: 2222\n  ssh_key: /keys/id\n  ssh_agent: /run/ssh-agent.sock\n  ssh_options: [ServerAliveInterval=30, 'UserKnownHostsFile=/dev/null']\n  credential_files: [creds/oauth.json, 'token file.json']\n  ssh_persistent: false\n  persistent_shell: false\n  degraded_mode: FAIL\n  temp_dir: /var/tmp/h\n  env_passthrough: [TOKEN, EMPTY]\n  shell_init_files: [/etc/profile.d/x.sh]\n  auto_source_bashrc: no\n  font_family: 'JetBrains Mono'\n  daemon_term_grace_seconds: 4.5\n  oneshot_completion_wait_seconds: 30\n  sync_back_max_bytes: 12345\n  modal_mode: direct\n  modal_image: modal/img:1\n  daytona_image: day/img:2\n  vercel_runtime: node22\n  vercel_image: vercel/img:3\n",
         )
         .unwrap();
         assert_eq!(config.ssh_host, "box.example");
         assert_eq!(config.ssh_user, "dev");
         assert_eq!(config.ssh_port, 2222);
         assert_eq!(config.ssh_key, "/keys/id");
+        assert_eq!(config.ssh_agent, "/run/ssh-agent.sock");
+        assert_eq!(
+            config.ssh_options,
+            vec!["ServerAliveInterval=30", "UserKnownHostsFile=/dev/null"]
+        );
+        assert_eq!(
+            config.credential_files,
+            vec!["creds/oauth.json", "token file.json"]
+        );
         assert!(!config.ssh_persistent);
         assert!(!config.persistent_shell);
         assert_eq!(config.degraded_mode, "fail");
@@ -1231,6 +1293,9 @@ mod tests {
             "TERMINAL_SSH_HOST" => Some("env-box".to_owned()),
             "TERMINAL_SSH_PORT" => Some("2200".to_owned()),
             "TERMINAL_SSH_PERSISTENT" => Some("false".to_owned()),
+            "TERMINAL_SSH_AGENT" => Some("/env/agent.sock".to_owned()),
+            "TERMINAL_SSH_OPTIONS" => Some("[\"ServerAliveCountMax=2\"]".to_owned()),
+            "TERMINAL_CREDENTIAL_FILES" => Some("[\"env/cred.json\"]".to_owned()),
             "TERMINAL_MODAL_MODE" => Some("managed".to_owned()),
             "TERMINAL_VERCEL_RUNTIME" => Some("node24".to_owned()),
             _ => None,
@@ -1239,6 +1304,9 @@ mod tests {
         assert_eq!(from_env.ssh_host, "env-box");
         assert_eq!(from_env.ssh_port, 2200);
         assert!(!from_env.ssh_persistent);
+        assert_eq!(from_env.ssh_agent, "/env/agent.sock");
+        assert_eq!(from_env.ssh_options, vec!["ServerAliveCountMax=2"]);
+        assert_eq!(from_env.credential_files, vec!["env/cred.json"]);
         assert_eq!(from_env.modal_mode, "managed");
         assert_eq!(from_env.vercel_runtime, "node24");
         assert_eq!(from_env.ssh_user, "");

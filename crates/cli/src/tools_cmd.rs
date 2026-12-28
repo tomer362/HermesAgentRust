@@ -712,6 +712,15 @@ fn terminal_summary(root: &Path) -> Result<String> {
             }
         ));
         lines.push(format!("  SSH port: {}", config.ssh_port));
+        if !config.ssh_key.is_empty() {
+            lines.push(format!("  SSH key: {}", config.ssh_key));
+        }
+        if !config.ssh_agent.is_empty() {
+            lines.push(format!("  SSH agent: {}", config.ssh_agent));
+        }
+        if !config.ssh_options.is_empty() {
+            lines.push(format!("  SSH options: {}", config.ssh_options.join(", ")));
+        }
     }
     if backend == "docker" {
         lines.push(format!("  Image: {}", config.docker_image));
@@ -879,13 +888,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.yaml"),
-            "terminal:\n  backend: ssh\n  timeout: 45\n",
+            "terminal:\n  backend: ssh\n  timeout: 45\n  ssh_key: /keys/id\n  ssh_agent: /run/agent.sock\n  ssh_options: [ServerAliveInterval=15]\n",
         )
         .unwrap();
         let text = terminal_summary(dir.path()).unwrap();
         assert!(text.contains("Backend: ssh"), "{text}");
         assert!(text.contains("Timeout: 45s"), "{text}");
         assert!(text.contains("SSH host: (not set)"), "{text}");
+        assert!(text.contains("SSH key: /keys/id"), "{text}");
+        assert!(text.contains("SSH agent: /run/agent.sock"), "{text}");
+        assert!(
+            text.contains("SSH options: ServerAliveInterval=15"),
+            "{text}"
+        );
         assert!(text.contains("SSH target: (not configured)"), "{text}");
         assert!(text.contains("Degraded mode: warn"), "{text}");
         assert!(
