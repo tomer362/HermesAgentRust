@@ -50,6 +50,7 @@ pub(crate) mod event_relay;
 mod git;
 mod insights;
 mod logs;
+mod mcp_oauth;
 mod memory;
 mod memory_runtime;
 mod models_admin;
@@ -226,6 +227,7 @@ pub(super) struct DashboardState {
     next_ws_connection: AtomicU64,
     actions: actions::ActionStore,
     oauth_sessions: Mutex<HashMap<String, OAuthSession>>,
+    mcp_oauth_flows: hermes_tools::mcp::OAuthFlowRegistry,
     oauth_driver: Mutex<Arc<dyn providers_admin::ProviderOAuthFlow>>,
     /// Native/injected memory providers; storage=provider writers and legacy get_config_schema
     /// panels resolve providers through this registry.
@@ -304,6 +306,7 @@ impl DashboardState {
             next_ws_connection: AtomicU64::new(1),
             actions: actions::ActionStore::default(),
             oauth_sessions: Mutex::default(),
+            mcp_oauth_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
             oauth_driver: Mutex::new(Arc::new(providers_admin::DefaultOAuthFlow)),
             memory_registry: Mutex::default(),
             memory_setup_runner: Mutex::new(Arc::new(memory_runtime::DefaultMemorySetupRunner)),
@@ -430,6 +433,10 @@ impl DashboardState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(super) fn mcp_oauth_flows(&self) -> &hermes_tools::mcp::OAuthFlowRegistry {
+        &self.mcp_oauth_flows
     }
 
     #[cfg(test)]
@@ -1120,6 +1127,7 @@ fn is_public_path(path: &str) -> bool {
                 | "/api/auth/providers"
         )
         || path.starts_with("/assets/")
+        || path.starts_with("/api/mcp/oauth/callback/")
 }
 
 fn is_unsafe(method: &Method) -> bool {
@@ -2046,6 +2054,18 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route(
             "/api/model/recommended-default",
             get(models_admin::recommended_default),
+        )
+        .route(
+            "/api/mcp/servers/{name}/auth",
+            post(mcp_oauth::start_mcp_auth),
+        )
+        .route(
+            "/api/mcp/oauth/flows/{flow_id}",
+            get(mcp_oauth::mcp_auth_status).delete(mcp_oauth::cancel_mcp_auth),
+        )
+        .route(
+            "/api/mcp/oauth/callback/{server_name}",
+            get(mcp_oauth::mcp_oauth_callback),
         )
         .route("/api/model/auxiliary", get(models_admin::get_auxiliary))
         .route(
@@ -3254,6 +3274,9 @@ mod admin_tests;
 
 #[cfg(test)]
 mod chat_runtime_tests;
+
+#[cfg(test)]
+mod mcp_tests;
 
 #[cfg(test)]
 mod memory_tests;

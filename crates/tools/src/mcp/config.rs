@@ -150,6 +150,9 @@ pub struct ServerConfig {
     pub prompts_enabled: bool,
     /// Experimental `events/*` extension utilities (`events: true`, opt-in default off).
     pub events_enabled: bool,
+    /// `lazy: true` registers the cached schema manifest without connecting; the first call
+    /// connects on demand (upstream `tools/mcp/discovery.py::_resolve_server_lazy`).
+    pub lazy: bool,
     pub trust: TrustTier,
     /// `transport: sse` selects the legacy SSE transport; absent/`http`/`streamable-http`
     /// selects Streamable HTTP. Unknown values fail closed when connecting.
@@ -191,6 +194,7 @@ impl ServerConfig {
             resources_enabled: true,
             prompts_enabled: true,
             events_enabled: false,
+            lazy: false,
             trust: TrustTier::Full,
             transport: None,
             auth: None,
@@ -408,6 +412,7 @@ fn parse_server(
     let tool_filter = parse_tool_filter(map.get("tools"));
     let (resources_enabled, prompts_enabled) = parse_utility_flags(map.get("tools"));
     let events_enabled = boolish(map.get("events"), false);
+    let lazy = boolish(map.get("lazy"), false);
     let trust = TrustTier::parse(map.get("trust"));
     let transport = text("transport")
         .map(|value| value.trim().to_owned())
@@ -448,6 +453,7 @@ fn parse_server(
         resources_enabled,
         prompts_enabled,
         events_enabled,
+        lazy,
         trust,
         transport,
         auth,

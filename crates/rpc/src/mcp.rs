@@ -1,25 +1,22 @@
 //! Bounded MCP management RPC surface (`mcp.catalog`, `mcp.servers.*`).
 //!
-//! Mirrors the catalog listing, safe server summary and session-backed OAuth flow methods
-//! from upstream `tui_gateway/methods_tools.py`. Server add/remove/test RPCs remain a
-//! documented gap; this slice wires catalog visibility and interactive OAuth polling to
-//! desktop/TUI clients over the per-profile RPC server.
+//! Mirrors the catalog listing, safe server summary, session-backed OAuth flow methods and
+//! per-profile server lifecycle RPCs (`add`/`set_api_key`/`test`/`remove`/`status`) from
+//! upstream `tui_gateway/methods_tools.py`. Lifecycle writes/validation live in
+//! `hermes_tools::mcp::manage` so CLI/dashboard/RPC surfaces share one implementation.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
-use hermes_config::credentials::ProfileEnv;
 use hermes_tools::mcp::catalog::{catalog_root, list_catalog_in};
-use hermes_tools::mcp::{
-    HostInteractiveRegistry, OAuthFlowRegistry, TokenStorage, parse_servers_with_profile,
-    redact_url,
-};
+use hermes_tools::mcp::manage;
+use hermes_tools::mcp::{HostInteractiveRegistry, OAuthFlowRegistry, TokenStorage, sanitize_error};
 use serde_json::{Map, Value, json};
 
 use crate::protocol::RpcError;
 
 const MCP_REQUEST_ERROR: i32 = 4001;
-const MCP_SERVER_NOT_FOUND: i32 = 4064;
+const MCP_CONFIG_ERROR: i32 = manage::MCP_CONFIG_ERROR;
+const MCP_SERVER_NOT_FOUND: i32 = manage::MCP_SERVER_NOT_FOUND;
 
 fn param_string(params: &Map<String, Value>, key: &str) -> String {
     params
@@ -32,26 +29,11 @@ fn param_string(params: &Map<String, Value>, key: &str) -> String {
 }
 
 fn configured_servers(profile_root: &Path) -> Map<String, Value> {
-    let text = hermes_tools::profile_config::read_config(profile_root).unwrap_or_default();
-    let config = hermes_config::document::parse_document(&text).unwrap_or(Value::Null);
-    hermes_config::document::get_path(&config, "mcp_servers")
-        .ok()
-        .flatten()
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
+    manage::configured_servers(profile_root)
 }
 
 fn entry_enabled(entry: &Value) -> bool {
-    let enabled = entry
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let disabled = entry
-        .get("disabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    enabled && !disabled
+    manage::entry_enabled(entry)
 }
 
 fn parse_server_config(
@@ -59,27 +41,12 @@ fn parse_server_config(
     name: &str,
     entry: &Value,
 ) -> Result<hermes_tools::mcp::ServerConfig, RpcError> {
-    let source = format!(
-        "mcp_servers:\n  {}: {}\n",
-        serde_json::to_string(name)
-            .map_err(|error| RpcError::new(MCP_REQUEST_ERROR, error.to_string()))?,
-        serde_json::to_string(entry)
-            .map_err(|error| RpcError::new(MCP_REQUEST_ERROR, error.to_string()))?
-    );
-    let env = ProfileEnv::load(profile_root);
-    let mut parsed = parse_servers_with_profile(
-        Some(profile_root),
-        &source,
-        &|key| env.resolve(key, |var| std::env::var(var).ok()),
-        None,
-    )
-    .map_err(|error| RpcError::new(MCP_REQUEST_ERROR, error))?;
-    parsed.remove(name).ok_or_else(|| {
-        RpcError::new(
-            MCP_REQUEST_ERROR,
-            format!("MCP server '{name}' has an invalid config entry"),
-        )
-    })
+    manage::parse_entry_config(profile_root, name, entry, None)
+        .map_err(|error| RpcError::new(MCP_REQUEST_ERROR, error))
+}
+
+fn map_manage(error: manage::ManageError) -> RpcError {
+    RpcError::new(error.code, error.message)
 }
 
 pub(crate) fn catalog(
@@ -105,6 +72,7 @@ pub(crate) fn catalog(
                 "requires": entry.required_env_keys(),
                 "transport": entry.transport.kind.as_str(),
                 "auth": entry.auth.kind,
+                "suggest": entry.suggest.as_ref().map(|suggest| suggest.to_json()),
             })
         })
         .collect();
@@ -129,40 +97,150 @@ pub(crate) fn servers_list(
     _params: &Map<String, Value>,
 ) -> Result<Value, RpcError> {
     let configured = configured_servers(profile_root);
-    let names: Vec<String> = configured.keys().cloned().collect();
-    let mut rows = Vec::new();
-    let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
-    for name in names {
-        sorted.insert(name.clone(), configured[&name].clone());
-    }
-    for (name, entry) in sorted {
-        let storage = TokenStorage::new(&name, Some(profile_root));
-        let transport = if entry.get("url").is_some_and(Value::is_string) {
-            "http"
-        } else if entry.get("command").is_some_and(Value::is_string) {
-            "stdio"
-        } else {
-            "unknown"
-        };
-        let mut row = json!({
-            "name": name,
-            "transport": transport,
-            "url": entry
-                .get("url")
-                .and_then(Value::as_str)
-                .map(redact_url),
-            "command": entry.get("command").and_then(Value::as_str),
-            "enabled": entry_enabled(&entry),
-            "auth": entry.get("auth").and_then(Value::as_str).unwrap_or("none"),
-            "oauth_tokens_present": storage.has_cached_tokens(),
-            "quarantined": storage.is_quarantined(),
-        });
-        if let Some(tools) = entry.get("tools").filter(|value| value.is_object()) {
-            row["tools"] = tools.clone();
-        }
-        rows.push(row);
+    let mut entries: Vec<(String, Value)> = configured.into_iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut rows = Vec::with_capacity(entries.len());
+    for (name, entry) in entries {
+        rows.push(manage::summarize_server(profile_root, &name, &entry));
     }
     Ok(json!({"servers": rows}))
+}
+
+/// `mcp.servers.add` — add a server from `config`, a catalog id, or a built-in preset.
+pub(crate) fn servers_add(
+    profile_root: &Path,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    let name = param_string(params, "name");
+    if name.is_empty() {
+        return Err(RpcError::new(MCP_CONFIG_ERROR, "name required"));
+    }
+    let preset = params
+        .get("preset")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let config = params.get("config");
+    let bearer_token = params
+        .get("bearer_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let summary = manage::add_server(profile_root, &name, preset, config, bearer_token)
+        .map_err(map_manage)?;
+    Ok(json!({"ok": true, "name": name, "server": summary}))
+}
+
+/// `mcp.servers.set_api_key` — secret to profile `.env`, `${ENV}` reference in config.
+pub(crate) fn servers_set_api_key(
+    profile_root: &Path,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    let name = param_string(params, "name");
+    if name.is_empty() {
+        return Err(RpcError::new(MCP_CONFIG_ERROR, "name required"));
+    }
+    let Some(value) = params
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(RpcError::new(MCP_CONFIG_ERROR, "value required"));
+    };
+    let env_var = params
+        .get("env_var")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let summary = manage::set_api_key(profile_root, &name, value, env_var).map_err(map_manage)?;
+    let env_var = env_var
+        .map(str::to_owned)
+        .unwrap_or_else(|| hermes_tools::mcp::catalog::env_key_for_server(&name));
+    Ok(json!({"ok": true, "name": name, "env_var": env_var, "server": summary}))
+}
+
+/// `mcp.servers.remove` — remove one entry; 4064 when absent.
+pub(crate) fn servers_remove(
+    profile_root: &Path,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    let name = param_string(params, "name");
+    if name.is_empty() {
+        return Err(RpcError::new(MCP_CONFIG_ERROR, "name required"));
+    }
+    if !manage::remove_server(profile_root, &name).map_err(map_manage)? {
+        return Err(RpcError::new(
+            manage::MCP_SERVER_NOT_FOUND,
+            format!("server '{name}' not found"),
+        ));
+    }
+    Ok(json!({"ok": true, "removed": true}))
+}
+
+/// `mcp.servers.status` — cached runtime state for every configured server; never connects.
+pub(crate) fn servers_status(
+    profile_root: &Path,
+    _params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    Ok(manage::status_for_profile(profile_root))
+}
+
+/// `mcp.servers.test` — connect, list tools/resources/prompts, disconnect. Failures are a
+/// normal `{ok:false,...}` result (not an RPC error), matching upstream.
+pub(crate) async fn servers_test(
+    profile_root: &Path,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    let name = param_string(params, "name");
+    if name.is_empty() {
+        return Err(RpcError::new(MCP_CONFIG_ERROR, "name required"));
+    }
+    let configured = configured_servers(profile_root);
+    let Some(entry) = configured.get(&name) else {
+        return Err(RpcError::new(
+            manage::MCP_SERVER_NOT_FOUND,
+            format!("server '{name}' not found"),
+        ));
+    };
+    let needs_oauth_token = entry.get("auth").and_then(Value::as_str) == Some("oauth");
+    let storage = TokenStorage::new(&name, Some(profile_root));
+    let tokens_present = if needs_oauth_token {
+        Some(storage.has_cached_tokens())
+    } else {
+        None
+    };
+    let failure = |error: String, tokens: Option<bool>| {
+        let mut value = json!({
+            "ok": false,
+            "error": sanitize_error(&error),
+            "tools": [],
+            "oauth_needed": needs_oauth_token,
+        });
+        if let Some(tokens) = tokens {
+            value["oauth_tokens_present"] = json!(tokens);
+        } else {
+            value["oauth_tokens_present"] = Value::Null;
+        }
+        value
+    };
+    let report = match manage::probe_configured_server(profile_root, &name, entry, None).await {
+        Ok(report) => report,
+        Err(error) => return Ok(failure(error, tokens_present)),
+    };
+    if needs_oauth_token && tokens_present != Some(true) {
+        return Ok(failure(
+            "OAuth authentication required — no token found.".to_owned(),
+            Some(false),
+        ));
+    }
+    Ok(json!({
+        "ok": true,
+        "tools": report.tool_rows(),
+        "prompts": report.prompts.len(),
+        "resources": report.resources.len(),
+        "oauth_needed": needs_oauth_token,
+        "oauth_tokens_present": if needs_oauth_token { json!(true) } else { Value::Null },
+    }))
 }
 
 pub(crate) async fn oauth_start(

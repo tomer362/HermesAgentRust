@@ -24,6 +24,8 @@ pub mod host;
 pub mod inbound;
 pub mod interactive;
 pub mod interactive_session;
+pub mod lazy;
+pub mod manage;
 pub mod oauth;
 pub mod oauth_session;
 pub mod protocol;
@@ -44,7 +46,7 @@ pub use cache::{
 };
 pub use catalog::{
     AuthSpec, CatalogDiagnostic, CatalogEntry, CatalogError, DiagnosticKind, EnvVarSpec,
-    InstallSpec, Preset, ToolsSpec, TransportKind, TransportSpec, build_server_config,
+    InstallSpec, Preset, SuggestSpec, ToolsSpec, TransportKind, TransportSpec, build_server_config,
     builtin_presets, catalog_diagnostics, catalog_root, default_tools_filter, env_key_for_server,
     find_preset, get_entry, get_entry_in, inline_env_value, list_catalog, list_catalog_in,
     parse_manifest,
@@ -89,6 +91,13 @@ pub use interactive_session::{
     CallContextGuard, CallContextSlot, ContextProgressHandler, ElicitationMetrics,
     SessionElicitationHandler, SessionInteractiveContext, SessionSamplingHandler,
 };
+pub use lazy::{LazyMcpServer, LazyTools, lazy_tools_from_cache};
+pub use manage::{
+    MCP_CONFIG_ERROR, MCP_REQUEST_ERROR, MCP_SERVER_CONFLICT, MCP_SERVER_NOT_FOUND, ManageError,
+    ProbeReport, add_server, configured_servers, entry_enabled, parse_entry_config,
+    probe_configured_server, probe_server_async, remove_server, replace_servers, set_api_key,
+    set_enabled, status_for_profile, summarize_server,
+};
 pub use oauth::{
     AuthorizationPrompt, AuthorizationPromptFn, CIMD_CLIENT_METADATA_URL, CIMD_PORTS,
     CallbackResult, DEVICE_GRANT, DevicePrompt, DevicePromptFn, HermesTokenStorage, LoginFlow,
@@ -98,8 +107,8 @@ pub use oauth::{
     metadata_issuer_allowed, parse_pasted_redirect, pkce_s256, redact_url, safe_filename,
 };
 pub use oauth_session::{
-    FLOW_TTL_SECS, FlowStart, FlowStatus, MAX_PENDING_FLOWS, OAuthFlowRegistry,
-    validate_client_redirect_uri,
+    CallbackDeliveryError, FLOW_TTL_SECS, FlowStart, FlowStatus, MAX_PENDING_FLOWS,
+    OAuthFlowRegistry, validate_client_redirect_uri, validate_dashboard_redirect_uri,
 };
 pub use protocol::{
     FrameTransport, InMemoryServer, InMemoryTransport, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION,
@@ -119,8 +128,8 @@ pub use schema::{
 };
 pub use security::{validate_mcp_server_entry, validate_suspicious_mcp_server_entry};
 pub use session::{
-    McpSelection, SessionTools, server_name, session_tools, session_tools_with_context,
-    shutdown_sessions,
+    McpSelection, SessionServerStatus, SessionTools, cached_session_statuses, server_name,
+    session_tools, session_tools_with_context, shutdown_sessions,
 };
 pub use supervisor::{
     MaintenanceAction, McpSupervisor, SupervisedServer, SupervisedServerSnapshot, SupervisorPolicy,

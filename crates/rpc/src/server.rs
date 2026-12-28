@@ -619,6 +619,15 @@ impl RpcServer {
             "toolsets.list" => self.tools_list(params, false).await?,
             "mcp.catalog" => crate::mcp::catalog(&self.inner.profile_root, params)?,
             "mcp.servers.list" => crate::mcp::servers_list(&self.inner.profile_root, params)?,
+            "mcp.servers.add" => crate::mcp::servers_add(&self.inner.profile_root, params)?,
+            "mcp.servers.set_api_key" => {
+                crate::mcp::servers_set_api_key(&self.inner.profile_root, params)?
+            }
+            "mcp.servers.test" => {
+                crate::mcp::servers_test(&self.inner.profile_root, params).await?
+            }
+            "mcp.servers.remove" => crate::mcp::servers_remove(&self.inner.profile_root, params)?,
+            "mcp.servers.status" => crate::mcp::servers_status(&self.inner.profile_root, params)?,
             "mcp.servers.oauth.start" => {
                 crate::mcp::oauth_start(&self.inner.profile_root, &self.inner.mcp_flows, params)
                     .await?
@@ -7751,6 +7760,10 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         ]),
         "tools.list" | "toolsets.list" => Some(&["session_id", "profile"]),
         "mcp.catalog" | "mcp.servers.list" => Some(&["profile"]),
+        "mcp.servers.add" => Some(&["profile", "name", "preset", "config", "bearer_token"]),
+        "mcp.servers.set_api_key" => Some(&["profile", "name", "value", "env_var"]),
+        "mcp.servers.test" | "mcp.servers.remove" => Some(&["profile", "name"]),
+        "mcp.servers.status" => Some(&["profile"]),
         "mcp.servers.oauth.start" => Some(&["profile", "name", "client_redirect_uri"]),
         "mcp.servers.oauth.poll" | "mcp.servers.oauth.cancel" => {
             Some(&["profile", "name", "session_id"])
