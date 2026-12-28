@@ -612,13 +612,10 @@ fn source_to_repo_subdir(source: &str) -> (Option<String>, Option<String>) {
         .map(|subdir| subdir.trim_matches('/').to_owned())
         .filter(|subdir| !subdir.is_empty());
     let cleaned = base.trim_end_matches('/');
-    let cleaned = if let Some(rest) = cleaned.strip_prefix("https://github.com/") {
-        Some(rest.strip_suffix(".git").unwrap_or(rest).to_owned())
-    } else if let Some(rest) = cleaned.strip_prefix("git@github.com:") {
-        Some(rest.strip_suffix(".git").unwrap_or(rest).to_owned())
-    } else {
-        None
-    };
+    let cleaned = cleaned
+        .strip_prefix("https://github.com/")
+        .or_else(|| cleaned.strip_prefix("git@github.com:"))
+        .map(|rest| rest.strip_suffix(".git").unwrap_or(rest).to_owned());
     let repo = match cleaned {
         Some(rest) if rest.matches('/').count() == 1 => rest,
         _ => base.to_owned(),
