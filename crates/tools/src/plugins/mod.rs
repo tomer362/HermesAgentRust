@@ -48,8 +48,8 @@ pub use isolation::{IsolationReport, IsolationVerdict, audit_plugin_dir};
 pub use manifest::{
     PluginDependency, PluginDiscoveryOptions, PluginManifest, ValidationCheck, ValidationReport,
     dedupe_manifests, discover_entrypoint_manifests, discover_plugins,
-    discover_plugins_with_options, enabled_selection, is_enabled, load_order, manifest_file,
-    parse_manifest, validate_plugin_dir,
+    discover_plugins_with_options, enabled_selection, is_enabled, is_skipped_plugin_dir,
+    load_order, manifest_file, parse_manifest, validate_plugin_dir,
 };
 pub use worker::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_LOAD_TIMEOUT, DEFAULT_RESTART_BUDGET, DEFAULT_RESTART_WINDOW,

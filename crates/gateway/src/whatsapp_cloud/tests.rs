@@ -812,3 +812,250 @@ async fn inbound_text_documents_are_inlined_unless_caption_is_a_command() {
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), listener).await;
 }
+
+#[test]
+fn retry_after_prefers_retry_header_and_parses_business_usage() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("retry-after", "7".parse().unwrap());
+    assert_eq!(parse_retry_after_headers(&headers), Some(7.0));
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-business-use-case-usage",
+        r#"{"123":[{"type":"messages","call_count":100,"estimated_time_to_regain_access":2}]}"#
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(parse_retry_after_headers(&headers), Some(120.0));
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-business-use-case-usage",
+        r#"{"123":[{"type":"messages","estimated_time_to_regain_access":0}]}"#
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(parse_retry_after_headers(&headers), None);
+}
+
+#[tokio::test]
+async fn interactive_clarify_and_approval_taps_resolve_live_waiters() {
+    let (fake, base) = graph_server().await;
+    let platform = Arc::new(WhatsAppCloudPlatform::new(config(&base)).unwrap());
+    let clarify_registry = Arc::new(crate::clarify::ClarifyRegistry::new());
+    platform.attach_clarify_registry(clarify_registry.clone());
+    clarify_registry.register(
+        "cl-1",
+        "sess-clarify",
+        "Which environment?",
+        Some(vec!["staging".to_owned(), "production".to_owned()]),
+        false,
+        None,
+    );
+    let clarify_waiter = {
+        let registry = clarify_registry.clone();
+        tokio::spawn(async move {
+            registry
+                .wait_for_response("cl-1", Some(Duration::from_secs(2)), None)
+                .await
+        })
+    };
+    let clarify = crate::platform::Platform::send_clarify(
+        &*platform,
+        "15551234567",
+        "Which environment?",
+        &["staging".to_owned(), "production".to_owned()],
+        false,
+        "cl-1",
+        "sess-clarify",
+        None,
+    )
+    .await;
+    assert!(clarify.success, "{:?}", clarify.error);
+    let call = fake.successful("POST", "/messages").pop().unwrap();
+    assert_eq!(call.body["type"], json!("interactive"));
+    assert_eq!(call.body["interactive"]["type"], json!("button"));
+    let buttons = call.body["interactive"]["action"]["buttons"]
+        .as_array()
+        .unwrap();
+    assert_eq!(buttons[1]["reply"]["id"], json!("cl:cl-1:1"));
+    assert!(
+        call.body["interactive"]["body"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("production")
+    );
+
+    assert!(platform.connect().await.unwrap());
+    let addr = platform.webhook_addr().unwrap();
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let platform = platform.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { platform.listen(sender, shutdown).await })
+    };
+    let http = reqwest::Client::new();
+    let root = format!("http://{addr}");
+
+    async fn post_webhook(http: &reqwest::Client, root: &str, message: Value) {
+        let body = webhook_payload(message);
+        let raw = serde_json::to_vec(&body).unwrap();
+        let signature = format!("sha256={}", signed_hex("appsecret", &raw));
+        let response = http
+            .post(format!("{root}/whatsapp/webhook"))
+            .header("x-hub-signature-256", signature)
+            .header("content-type", "application/json")
+            .body(raw)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+
+    post_webhook(
+        &http,
+        &root,
+        json!({
+            "id": "w-tap-clarify", "from": "15551234567", "type": "interactive",
+            "interactive": {"type": "button_reply",
+                "button_reply": {"id": "cl:cl-1:1", "title": "2"}},
+        }),
+    )
+    .await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), clarify_waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("production")
+    );
+    assert!(clarify_registry.get_pending("cl-1").is_none());
+    assert!(
+        receiver.try_recv().is_err(),
+        "claimed tap must not dispatch text"
+    );
+
+    let approval_registry = Arc::new(crate::approval::ApprovalRegistry::default());
+    platform.attach_approval_registry(approval_registry.clone());
+    let request_id = approval_registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-app",
+        tool_name: "terminal",
+        description: "rm -rf /tmp/x",
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: request_id.clone(),
+        session_key: "sess-app".to_owned(),
+        command: "rm -rf /tmp/x".to_owned(),
+        description: None,
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    let approval =
+        crate::platform::Platform::send_approval(&*platform, "15551234567", &card, None).await;
+    assert!(approval.success, "{:?}", approval.error);
+    let call = fake.successful("POST", "/messages").pop().unwrap();
+    let buttons = call.body["interactive"]["action"]["buttons"]
+        .as_array()
+        .unwrap();
+    let approve_id = buttons[0]["reply"]["id"].as_str().unwrap().to_owned();
+    assert!(approve_id.starts_with("appr:") && approve_id.ends_with(":approve"));
+    let waiter = {
+        let registry = approval_registry.clone();
+        let request_id = request_id.clone();
+        tokio::spawn(async move {
+            registry
+                .wait_for_request(&request_id, Some(Duration::from_secs(2)), None)
+                .await
+        })
+    };
+    post_webhook(
+        &http,
+        &root,
+        json!({
+            "id": "w-tap-approval", "from": "15551234567", "type": "interactive",
+            "interactive": {"type": "button_reply",
+                "button_reply": {"id": approve_id, "title": "Approve"}},
+        }),
+    )
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::approval::ApprovalWait::Resolved(hermes_runtime::approval::PromptChoice::Once)
+    ));
+    assert!(approval_registry.get_pending(&request_id).is_none());
+    let confirmation = fake.calls().into_iter().rev().find(|call| {
+        call.path.ends_with("/messages")
+            && call
+                .body
+                .get("text")
+                .and_then(|text| text.get("body"))
+                .and_then(Value::as_str)
+                == Some("Approved.")
+    });
+    assert!(confirmation.is_some(), "approval tap must confirm");
+    assert!(receiver.try_recv().is_err());
+
+    // Retiring an unanswered prompt clears its state and posts the notice.
+    let second = approval_registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-app",
+        tool_name: "terminal",
+        description: "second",
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let second_card = crate::approval::ApprovalCard {
+        request_id: second.clone(),
+        session_key: "sess-app".to_owned(),
+        command: "second".to_owned(),
+        description: None,
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    assert!(
+        crate::platform::Platform::send_approval(&*platform, "15551234567", &second_card, None)
+            .await
+            .success
+    );
+    crate::platform::Platform::retire_approval_card(
+        &*platform,
+        &second,
+        crate::approval::APPROVAL_CANCELLED_NOTICE,
+    )
+    .await;
+    assert!(
+        platform
+            .inner
+            .approval_states
+            .lock()
+            .unwrap()
+            .map
+            .is_empty()
+    );
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

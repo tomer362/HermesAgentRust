@@ -114,9 +114,11 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   normal tool error result and `pre_llm_call` blocks end the turn with `TurnError::Blocked`.
 - **CLI package depth**: `hermes plugins install` supports local directories, local ZIP archives,
   Git URLs / `owner/repo[/subdir]` / GitHub browser URLs, catalog pins and `--ref` exact commit
-  pins (full clone with HEAD verification, credential scrubbing, safe tree staging, symlink
-  rejection, file/size caps, manifest_version/update_url validation, bounded static scan gate,
-  blocked-removed check with `--allow-removed`, install metadata + catalog sidecar).
+  pins (depth-1 shallow clone, blobless + sparse checkout for subdirs, `plugins.clone_timeout_seconds`
+  bound, HEAD verification, credential scrubbing, safe tree staging, symlink rejection, file/size
+  caps, manifest_version/update_url validation, bounded static scan gate, blocked-removed check
+  with `--allow-removed`, install metadata + catalog sidecar written under a cross-process
+  metadata lock).
   `hermes plugins update` handles local/archive refresh, Git autostash `git pull --ff-only`,
   catalog re-pins with annotated-tag peeling and widening-surface consent, feed `artifacts.git`
   or digest-checked `artifacts.bundle` updates, user-file carrying, tracked-edit backups and
@@ -124,12 +126,17 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `hermes plugins check-updates`, `adopt` and `trust-update-url` cover provenance/feed/git
   ls-remote checks, self-cloned adoption and saved-tag trust. `search`/`browse`/`info` read local
   `plugin-catalog/*.yaml` plus an injectable live JSON catalog (`entries` + `removed`), with
-  platform/`requires_hermes` validation and kill-list union. `hermes plugins doctor` reports
-  static validation findings; `validate` adds manifest_version/python_runtime/python deps/
-  update_url/platforms/requires_plugins/hooks/builtin-collision/scan checks. `pack show|install|
-  export` validate exact-SHA packs, resolve catalog names, gate review/confirmation, fan out
-  pinned installs, seed non-secret config and report partial failures. Deterministic
-  catalog/git/archive/download seams are documented in `docs/parity/PLUGINS_CLI_PARITY.md`.
+  gzip decoding, platform/`requires_hermes` validation, kill-list union and the full catalog
+  metadata shape (`image`, `screenshots`, `readme`, `title`, `onboarding`, `default`,
+  `known_issues`). `hermes plugins doctor` reports static validation findings and checks
+  Python dependency satisfaction via the probe interpreter's distribution metadata; `validate`
+  adds manifest_version/python_runtime/python deps/update_url/platforms/requires_plugins/hooks/
+  builtin-collision/scan checks. `pack show|install|export` validate exact-SHA packs, resolve
+  catalog names, gate review/confirmation, fan out pinned installs, seed non-secret config,
+  export from install metadata source/revision (subdir included) with git-checkout fallback, and
+  report partial failures. Discovery skips foreign-harness, dunder cache and installer staging
+  directories in both the CLI and host runtime. Deterministic catalog/git/archive/download seams
+  are documented in `docs/parity/PLUGINS_CLI_PARITY.md`.
 
 ## Port-specific policy extensions
 
@@ -189,9 +196,10 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
 - **Python dependency installation/admission and package manager** (`pm/*`), full upstream
   security scanner patterns, capability consent UI, auto-update gateway cadence/auto-apply
   ticks beyond the boot pass, full upstream scanner context heuristics, a default remote catalog
-  URL, in-process Python plugins and Python dependency satisfaction checks remain gaps (details in
-  `docs/parity/PLUGINS_CLI_PARITY.md`). `plugins install --yes-deps` is still refused. The
-  catalog live cache/TTL/backoff and newer-pin merge are implemented via
+  URL, in-process Python plugins and acquisition/installation of Python dependencies remain gaps
+  (details in `docs/parity/PLUGINS_CLI_PARITY.md`; `plugins doctor` now reports unsatisfied
+  requirements, but installation is still not ported). `plugins install --yes-deps` is still
+  refused. The catalog live cache/TTL/backoff, gzip response cap and newer-pin merge are implemented via
   `HERMES_PLUGIN_CATALOG_URL`; the core-override/private-import audits are bounded static
   analyzers rather than a Python AST. Project plugins (`HERMES_ENABLE_PROJECT_PLUGINS=1`) are
   now listed and override user plugins by key.

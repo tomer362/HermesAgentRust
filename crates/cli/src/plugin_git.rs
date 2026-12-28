@@ -18,6 +18,10 @@ use crate::backup_archive::safe_relative_path;
 use crate::plugin_download::scrub_url;
 
 const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_CLONE_TIMEOUT_SECONDS: u64 = 300;
+pub(crate) const MAX_CLONE_TIMEOUT_SECONDS: u64 = 3600;
+pub(crate) const CLONE_TIMEOUT_HINT: &str =
+    "On a slow connection, raise plugins.clone_timeout_seconds in config.yaml.";
 
 #[derive(Clone, Debug)]
 pub(crate) struct GitOutput {
@@ -140,6 +144,26 @@ pub(crate) fn run_git_os(
 pub(crate) fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<GitOutput> {
     let args = args.iter().map(OsString::from).collect::<Vec<_>>();
     run_git_os(cwd, &args, DEFAULT_GIT_TIMEOUT)
+}
+
+fn run_git_with_timeout(
+    cwd: Option<&Path>,
+    args: &[&str],
+    timeout: Duration,
+    label: &str,
+) -> Result<GitOutput> {
+    let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+    run_git_os(cwd, &args, timeout).map_err(|error| {
+        let message = error.to_string();
+        if message.contains("timed out") {
+            anyhow!(
+                "Git {label} timed out after {} seconds. {CLONE_TIMEOUT_HINT}",
+                timeout.as_secs()
+            )
+        } else {
+            error
+        }
+    })
 }
 
 fn redact_git_text(text: &str) -> String {
@@ -343,26 +367,87 @@ pub(crate) fn git_head_revision(repo: &Path) -> Result<String> {
     Ok(revision)
 }
 
+fn escape_sparse_pattern(subdir: &str) -> String {
+    let mut out = String::new();
+    for ch in subdir.trim_matches('/').chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Sparse-checkout only `subdir`, written as `info/sparse-checkout` so older Git clients work too
+/// (mirrors upstream `_restrict_checkout_to_subdir`).
+fn restrict_checkout_to_subdir(destination: &Path, subdir: &str) -> Result<()> {
+    let config = run_git_with_timeout(
+        Some(destination),
+        &["config", "core.sparseCheckout", "true"],
+        Duration::from_secs(15),
+        "sparse checkout configuration",
+    )?;
+    if !config.success {
+        bail!("Could not enable sparse checkout:\n{}", config.error_text());
+    }
+    let pattern = destination
+        .join(".git")
+        .join("info")
+        .join("sparse-checkout");
+    if let Some(parent) = pattern.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create sparse-checkout directory '{}'", parent.display()))?;
+    }
+    fs::write(&pattern, format!("/{}/\n", escape_sparse_pattern(subdir)))
+        .with_context(|| format!("write sparse-checkout pattern '{}'", pattern.display()))?;
+    Ok(())
+}
+
 /// Clone `url` into a fresh directory, optionally detach at an exact revision, scrub embedded
 /// credentials from the recorded origin and verify the resulting HEAD. Returns the commit SHA.
+/// Matches upstream `_clone_plugin_repo`: a depth-1 shallow clone, blobless + sparse checkout for
+/// a monorepo subdirectory, and `plugins.clone_timeout_seconds` for clone/fetch/checkout.
 pub(crate) fn clone_pinned(
     destination: &Path,
     url: &str,
     revision: Option<&str>,
-    _subdir: Option<&str>,
+    subdir: Option<&str>,
+    clone_timeout: Duration,
 ) -> Result<String> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create clone parent '{}'", parent.display()))?;
     }
     let scrubbed = scrub_url(url);
+    let revision = revision.map(str::trim).filter(|value| !value.is_empty());
+    let subdir = subdir
+        .map(|value| value.trim_matches('/'))
+        .filter(|value| !value.is_empty());
     let mut args = vec![
         OsString::from("clone"),
         OsString::from("--quiet"),
         OsString::from(url),
         destination.as_os_str().to_os_string(),
+        OsString::from("--depth"),
+        OsString::from("1"),
     ];
-    let clone = run_git_os(None, &args, DEFAULT_GIT_TIMEOUT)?;
+    if subdir.is_some() {
+        args.push(OsString::from("--filter=blob:none"));
+    }
+    if revision.is_some() || subdir.is_some() {
+        args.push(OsString::from("--no-checkout"));
+    }
+    let clone = run_git_os(None, &args, clone_timeout).map_err(|error| {
+        let message = error.to_string();
+        if message.contains("timed out") {
+            anyhow!(
+                "Git clone timed out after {} seconds. {CLONE_TIMEOUT_HINT}",
+                clone_timeout.as_secs()
+            )
+        } else {
+            error
+        }
+    })?;
     if !clone.success {
         bail!(
             "Could not download the plugin from {scrubbed}. Check the address (browse the catalog with `hermes plugins search`), check your internet connection, or, if the repository is private, sign in first with `gh auth login` (or set GITHUB_TOKEN in your .env).\nDetails: {}",
@@ -375,32 +460,33 @@ pub(crate) fn clone_pinned(
             &["remote", "set-url", "origin", &scrubbed],
         );
     }
-    let actual = if let Some(revision) = revision.map(str::trim).filter(|value| !value.is_empty()) {
-        let checkout = run_git(
+    if let Some(subdir) = subdir {
+        restrict_checkout_to_subdir(destination, subdir)?;
+    }
+    let actual = if let Some(revision) = revision {
+        let fetch = run_git_with_timeout(
+            Some(destination),
+            &["fetch", "--quiet", "--depth", "1", "origin", revision],
+            clone_timeout,
+            &format!("fetch of commit '{revision}'"),
+        )?;
+        if !fetch.success {
+            bail!(
+                "Git commit '{revision}' could not be fetched:\n{}",
+                fetch.error_text()
+            );
+        }
+        let checkout = run_git_with_timeout(
             Some(destination),
             &["checkout", "--quiet", "--detach", revision],
+            clone_timeout,
+            &format!("checkout of commit '{revision}'"),
         )?;
         if !checkout.success {
-            let fetch = run_git(
-                Some(destination),
-                &["fetch", "--quiet", "--depth", "1", "origin", revision],
-            )?;
-            if !fetch.success {
-                bail!(
-                    "Git commit '{revision}' could not be fetched:\n{}",
-                    fetch.error_text()
-                );
-            }
-            let checkout = run_git(
-                Some(destination),
-                &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
-            )?;
-            if !checkout.success {
-                bail!(
-                    "Git checkout of commit '{revision}' failed:\n{}",
-                    checkout.error_text()
-                );
-            }
+            bail!(
+                "Git checkout of commit '{revision}' failed:\n{}",
+                checkout.error_text()
+            );
         }
         let actual = git_head_revision(destination)?;
         let target = resolve_commit(destination, revision)?;
@@ -408,6 +494,20 @@ pub(crate) fn clone_pinned(
             bail!("Checked-out revision '{actual}' does not match requested commit '{revision}'.");
         }
         actual
+    } else if subdir.is_some() {
+        let checkout = run_git_with_timeout(
+            Some(destination),
+            &["checkout", "--quiet", "HEAD"],
+            clone_timeout,
+            "checkout of the plugin subdirectory",
+        )?;
+        if !checkout.success {
+            bail!(
+                "Git checkout of the plugin subdirectory failed:\n{}",
+                checkout.error_text()
+            );
+        }
+        git_head_revision(destination)?
     } else {
         git_head_revision(destination)?
     };
@@ -692,4 +792,30 @@ pub(crate) fn backup_tracked_edits(
         wrote = true;
     }
     Ok(wrote.then_some(backup))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_checkout_pattern_escapes_git_glob_metacharacters() {
+        assert_eq!(
+            escape_sparse_pattern("/plugins/my[1]*?/"),
+            "plugins/my\\[1]\\*\\?"
+        );
+        assert_eq!(escape_sparse_pattern("sub/dir"), "sub/dir");
+    }
+
+    #[test]
+    fn resolve_git_url_validates_subdirs_and_browser_urls() {
+        let source =
+            resolve_git_url("https://github.com/owner/repo/tree/main/plugins/demo").unwrap();
+        assert_eq!(source.url, "https://github.com/owner/repo.git");
+        assert_eq!(source.subdir.as_deref(), Some("plugins/demo"));
+        assert!(resolve_git_url("owner/repo/../escape").is_err());
+        let shorthand = resolve_git_url("owner/repo/plugins/demo").unwrap();
+        assert_eq!(shorthand.url, "https://github.com/owner/repo.git");
+        assert_eq!(shorthand.subdir.as_deref(), Some("plugins/demo"));
+    }
 }

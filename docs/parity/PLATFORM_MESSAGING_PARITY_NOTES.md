@@ -694,3 +694,145 @@ This slice closes the remaining router-side gaps against upstream `gateway/run_i
   upstream's full admission authority (generations/epoch fencing, authoritative result settlement,
   `unknown` discard/retry flows, native media capture leases, queue rewrite/fold/supersede and
   hosted-room/client-specific admission fields).
+
+---
+
+# Messaging adapter depth: Telegram webhook/watchdog/albums plus adapter callback depth slice
+
+Bounded depth extension across the Telegram, Matrix, Signal, WhatsApp Cloud, Google Chat, Teams,
+IRC and ntfy adapters, preserving existing authz/allowlist/threading/media/approval behavior and
+tests.
+
+## Implemented
+
+### Telegram (`crates/gateway/src/telegram.rs`, `telegram/{webhook,watchdog,network,album,format}.rs`)
+- **Webhook receive mode seam**: `webhook_url`/`TELEGRAM_WEBHOOK_URL` with mandatory
+  `webhook_secret`/`TELEGRAM_WEBHOOK_SECRET`, configurable host/port/path; `connect` registers
+  `setWebhook` with `secret_token` + allowed updates and skips `deleteWebhook`; `listen` serves the
+  configured route with constant-time `X-Telegram-Bot-Api-Secret-Token` validation, body cap,
+  JSON validation and shared update/callback/media dispatch. `webhook_addr()` exposes the bound
+  address once listening. Missing secret fails closed.
+- **Polling stall watchdog**: pure fake-clock `PollingWatchdog` state machine (progress,
+  generation age, two-probe pending-queue confirmation, conflict quiet-window banking) and listen
+  integration that probes `getWebhookInfo.pending_update_count`, restarts a stalled/wedged
+  `getUpdates` loop, and notes 409 conflicts. Configurable heartbeat/confirm/stall/conflict
+  intervals (`polling_*_ms` / `TELEGRAM_POLLING_*_MS`).
+- **Hostname-preserving fallback IPs**: `TELEGRAM_FALLBACK_IPS` / `fallback_ips` normalization
+  (IPv4-only, public by default, private/loopback only with `allow_private_urls`), seed-IP cap,
+  sticky attempt ordering, proxy target hosts, `bot_api_urls` normalization; JSON Bot API calls
+  retry fallback clients whose resolver maps the API host to each IPv4 while keeping Host/SNI,
+  primary hostname last, sticky last-good IP; fallback disabled under a proxy. `with_fallback_ips`
+  test/config seam. Loopback fake-API test exercises the fallback hop without real DNS.
+- **Albums/media groups**: inbound `media_group_id` buffering/debounce (`media_group_wait_seconds`)
+  merging media lists and distinct captions into one event; outbound `send_media_group` using
+  multipart `sendMediaGroup` in chunks of 10 with per-item policy checks, caption/reply/topic
+  fields, message-id aggregation and per-item `send_media` fallback on refusal.
+- **Document text inlining**: cached text-readable Telegram documents (<=100 KiB, configured text
+  extensions) prepend `[Content of name]: ...` unless the caption is a slash command.
+- **DM topic routing**: `direct_messages_topic_id` / `telegram_direct_messages_topic_id` metadata
+  routes text, drafts and media with `direct_messages_topic_id` and suppresses `message_thread_id`;
+  forum General topic `thread_id == "1"` is omitted from sends (typing keeps it).
+- **MarkdownV2 blockquotes**: line-start `>` regular and `**>` expandable quote openers stay
+  unescaped, expandable closing `||` is preserved only on the block's last line and escaped
+  otherwise; mid-line `>` remains escaped; plain unformatted bodies still return `None`.
+
+### Matrix (`crates/gateway/src/matrix.rs`)
+- Reaction-driven approval prompts (`send_approval_card`,
+  `attach_approval_registry`/`retire_approval_card`, `renders_approval_buttons`): posts the command
+  with ✅ once / 🌀 session / ♾️ always / ❌ deny legend, seeds the bot reactions, resolves the live
+  `ApprovalRegistry` waiter from inbound `m.reaction` events in `/sync` with allowlist authorization
+  and requester/approver authority checks, refuses outsiders, redacts bot reaction controls on
+  resolution/retirement and posts timeout/cancel notices. Inbound reaction events are deduped and
+  scoped to the prompt room/event.
+
+### Signal (`crates/gateway/src/signal.rs`, `signal/sse.rs`)
+- Optional SSE inbound transport (`receive_mode: sse` / `SIGNAL_RECEIVE_MODE`): authenticated
+  `/api/v1/events?account=...` streaming with line-buffered SSE decoder (keepalive comments count
+  as activity, `data:` JSON envelopes reuse envelope dedup/filtering), bounded reconnect backoff
+  (`sse_retry_initial_ms`/`sse_retry_max_ms`), fatal 401/403 bail, and a fake-clock-testable
+  `SseHealth` stale monitor that probes `/api/v1/check` and reconnects on daemon failure.
+  Polling remains the default.
+- Inbound attachment download failures/oversized attachments now append a bounded
+  `[Signal attachment notice]` block to the event body instead of silently dropping attachments.
+
+### WhatsApp Cloud (`crates/gateway/src/whatsapp_cloud.rs`)
+- Interactive prompts and live waiters: `send_approval` (Approve/Deny buttons bound to a live
+  approval card/request), `send_clarify` (<=3 choices quick-reply buttons, 4+ list rows with Other;
+  multi-select/empty uses the numbered text fallback), bounded per-chat prompt state, inbound
+  `cl:`/`appr:` button/list tap routing with allowlist authorization, stale-tap text fallback,
+  live `ApprovalRegistry`/`ClarifyRegistry` resolution, Other -> `mark_awaiting_text`, refusal/
+  expiry replies and card retirement notices. Claimed taps record wamid dedup so retries cannot
+  re-dispatch button titles.
+- `Retry-After` / Meta `x-business-use-case-usage` header parsing (max positive
+  `estimated_time_to_regain_access` minutes -> retry seconds) wired into Graph error mapping.
+
+### Google Chat (`crates/gateway/src/google_chat.rs`)
+- Cards v2 approval and clarify prompts (`send_approval_card`, `send_clarify_card`,
+  `retire_approval_card`, `retire_clarify_card`) plus `CARD_CLICKED` handling in the HTTP event
+  handler and `handle_card_action`: native Chat API and Workspace Add-on action shapes, allowlist
+  authorization fail-closed, live approval/clarify registry resolution with authority checks,
+  Other text capture, invalid/expired decisions, original card text patch on resolution/retirement.
+- Streaming drafts: `send_draft` creates a message on the first frame and patches the same message
+  for later frames (bounded draft map; 404 drops stale mapping and recreates); capability advertises
+  draft streaming.
+- Proxy bootstrap via `GOOGLE_CHAT_PROXY` / `proxy_url` (and rebuilt verifier/client when config
+  supplies `proxy_url`).
+
+### Teams (`crates/gateway/src/teams.rs`)
+- Streaming drafts: `send_draft` creates a message activity on the first frame and PUTs the same
+  activity id for later frames (bounded draft map; 404 recreates; markdown text); capability
+  advertises draft streaming.
+
+### IRC (`crates/gateway/src/irc.rs`)
+- Bounded automatic reconnect loop after unexpected disconnect with configurable exponential
+  backoff (`auto_reconnect`, `reconnect_initial_ms`, `reconnect_max_ms`), clearing state and
+  re-registering/joining on reconnect while cancellation exits cleanly.
+- Comma-separated channel JOIN in one line, optional `nickserv_settle_ms` delay and configurable
+  inter-chunk flood pacing (`send_delay_ms`, default 300ms, only between chunks).
+
+### ntfy (`crates/gateway/src/ntfy.rs`)
+- Message-id dedup now has a configurable TTL (`dedup_window_ms` / `NTFY_DEDUP_WINDOW_MS`, default
+  300s) with fake-clock `normalize_event_at`, keeping the bounded FIFO cap.
+- Configurable reconnect backoff schedule (`reconnect_backoff_ms` / `NTFY_RECONNECT_BACKOFF_MS`)
+  and proxy bootstrap (`NTFY_PROXY` / `proxy_url` / `NTFY_PROXY_URL`) with proxy credential
+  redaction in errors.
+
+## Tests
+- Telegram: webhook config/secret/HTTP server auth + update dispatch, fallback IP normalization/
+  attempt order + loopback fallback client, watchdog fake-clock state machine + pending-probe
+  restart loop, album merge/debounce + outbound `sendMediaGroup` upload/fallback, document text
+  inlining, DM topic routing/General omission, blockquote MarkdownV2.
+- Matrix: reaction approval prompt resolution/authority refusal/control redaction/retirement.
+- Signal: SSE decoder/health fake-clock, loopback SSE listener dispatch, attachment failure notice,
+  SSE config parsing.
+- WhatsApp Cloud: interactive clarify/approval tap resolution + authz + state/retire, retry-after
+  and business-use-case header parsing.
+- Google Chat: card action approval/clarify/Other/authz/retirement, streaming draft create/patch,
+  existing config/format/card tests.
+- Teams: streaming draft create/edit/recreate on 404.
+- IRC: reconnect loop against a loopback server that drops the first connection, config parsing/
+  pacing/multichannel.
+- ntfy: dedup TTL with fake clock, backoff/proxy config parsing and credential redaction.
+
+## Remaining gaps
+- Telegram: inbound `edited_message`/`message_reaction` platform-event triggers are still not
+  dispatched to agent turns; DM topic creation/lane persistence and stale-topic binding pruning are
+  not ported; document inlining covers configured extensions only; live slash-confirm callbacks and
+  pairing-store callback authorization remain as noted above; rich formatted messages
+  (`sendRichMessage` / MarkdownV2 entity splitting) are not ported.
+- Matrix: end-to-end encryption/Olm/Megolm, encrypted media, cross-signing, catch-up replay
+  windows/checkpoint persistence, model/choice reaction pickers, proxies beyond `proxy_url`/env and
+  named-group DM conflict rules remain open.
+- Signal: daemon lock/health-monitor jitter parity (SSE health probe is bounded, no SSE event
+  reconnection jitter), AAC->M4A remux, full attachment error notice parity for authorization
+  failures, typing stop RPC and profile/group display-name caches remain open.
+- WhatsApp Cloud: group chats, templates, voice-note transcoding, shared ingress/profile prefixes
+  and full upstream interactive-list copy/state details remain open.
+- Google Chat: Cloud Pub/Sub pull inbound, per-user OAuth `media.upload`/`/setup-files` token store,
+  visible typing cards, persisted thread/bot-id caches, ADC fallback and proxy error-helpers beyond
+  client wiring remain open.
+- Teams: meeting-summary incoming-webhook/Graph writer, file-consent/SharePoint uploads,
+  typing-indicator clearing and proactive conversation references remain open.
+- IRC: live TLS integration tests, standalone out-of-process sender and scoped credential identity
+  lock remain open; NickServ settle defaults to 0ms for fast tests.
+- ntfy: attachment/thread primitives do not exist upstream; standalone sender remains open.
