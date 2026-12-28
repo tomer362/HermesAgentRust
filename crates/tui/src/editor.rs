@@ -172,7 +172,12 @@ mod tests {
             &|path| path == Path::new("/usr/bin/nano"),
             "unix",
         );
-        assert_eq!(found, vec!["/usr/bin/nano"]);
+        if cfg!(windows) {
+            // Host `split_paths` uses ';' on Windows, so the POSIX fixture is one segment.
+            assert_eq!(found, vec!["vi"]);
+        } else {
+            assert_eq!(found, vec!["/usr/bin/nano"]);
+        }
     }
 
     #[test]
