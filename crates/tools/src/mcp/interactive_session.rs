@@ -29,6 +29,10 @@ use super::interactive::{
     format_elicitation_summary, validate_elicitation_content,
 };
 use super::sampling::{ModelSamplingHandler, SamplingCallContext, SamplingConfig, SamplingMetrics};
+use super::url_elicitation::{
+    BrowserOpener, UrlCompletionOutcome, UrlElicitationOpenRequest, UrlElicitationTracker,
+    elicitation_url_host, validate_elicitation_url,
+};
 use crate::clarify::ClarifyPrompt;
 
 /// Mutable per-turn/session interactive surfaces and hooks.
@@ -39,6 +43,7 @@ pub struct SessionInteractiveContext {
     approval: Mutex<Option<Arc<dyn ApprovalPrompt>>>,
     progress: Mutex<Option<Arc<dyn ProgressHandler>>>,
     host_registry: Mutex<Option<Arc<HostInteractiveRegistry>>>,
+    browser_opener: Mutex<Option<Arc<dyn BrowserOpener>>>,
     cancel: Mutex<Option<CancellationToken>>,
 }
 
@@ -105,6 +110,22 @@ impl SessionInteractiveContext {
 
     pub fn host_registry(&self) -> Option<Arc<HostInteractiveRegistry>> {
         self.host_registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Optional browser opener/consent seam for URL-mode elicitation (overrides the handler's
+    /// configured opener when present).
+    pub fn set_browser_opener(&self, opener: Arc<dyn BrowserOpener>) {
+        *self
+            .browser_opener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(opener);
+    }
+
+    pub fn browser_opener(&self) -> Option<Arc<dyn BrowserOpener>> {
+        self.browser_opener
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -256,7 +277,9 @@ impl SamplingHandler for SessionSamplingHandler {
                     .as_ref()
                     .and_then(|context| context.session_id())
                     .map(|id| id.to_string());
-                let fallback = HostSamplingHandler::new(self.server_name.clone(), registry);
+                let fallback = HostSamplingHandler::new(self.server_name.clone(), registry)
+                    .with_timeout(timeout)
+                    .with_rate_limit(self.model.config().max_rpm);
                 let timed = tokio::time::timeout(timeout, fallback.create_message(request));
                 let result = match cancel {
                     Some(cancel) => tokio::select! {
@@ -374,6 +397,8 @@ pub struct SessionElicitationHandler {
     slot: Arc<CallContextSlot>,
     counters: ElicitationCounters,
     audit_root: Option<PathBuf>,
+    browser_opener: Option<Arc<dyn BrowserOpener>>,
+    url_tracker: Arc<UrlElicitationTracker>,
 }
 
 impl SessionElicitationHandler {
@@ -390,12 +415,68 @@ impl SessionElicitationHandler {
             slot,
             counters: ElicitationCounters::new(),
             audit_root: Some(root),
+            browser_opener: None,
+            url_tracker: UrlElicitationTracker::new(),
         }
     }
 
     pub fn with_audit_root(mut self, root: Option<PathBuf>) -> Self {
         self.audit_root = root;
         self
+    }
+
+    /// Attach the safe browser-open/consent seam and advertise URL-mode capability.
+    pub fn with_browser_opener(mut self, opener: Arc<dyn BrowserOpener>) -> Self {
+        self.browser_opener = Some(opener);
+        self
+    }
+
+    pub fn url_elicitation_tracker(&self) -> Arc<UrlElicitationTracker> {
+        Arc::clone(&self.url_tracker)
+    }
+
+    /// Bounded wait used by tests/embedders after a URL elicitation was accepted.
+    pub async fn wait_for_url_completion(
+        &self,
+        elicitation_id: &str,
+        timeout: std::time::Duration,
+    ) -> UrlCompletionOutcome {
+        self.url_tracker
+            .wait_for_completion(elicitation_id, timeout)
+            .await
+    }
+
+    fn url_decline(
+        &self,
+        session_id: Option<&str>,
+        surface: &str,
+        reason: &str,
+    ) -> ElicitationResponse {
+        self.counters.declined.fetch_add(1, Ordering::SeqCst);
+        self.audit(
+            session_id,
+            "declined",
+            &format!("mode=url surface={surface} action=decline reason={reason}"),
+        );
+        ElicitationResponse::decline()
+    }
+
+    fn url_accept(
+        &self,
+        session_id: Option<&str>,
+        surface: &str,
+        host: &str,
+    ) -> ElicitationResponse {
+        self.counters.accepted.fetch_add(1, Ordering::SeqCst);
+        self.audit(
+            session_id,
+            "accepted",
+            &format!(
+                "mode=url surface={surface} host={} action=accept",
+                sanitize_error(host)
+            ),
+        );
+        ElicitationResponse::accept_url()
     }
 
     pub fn metrics(&self) -> ElicitationMetrics {
@@ -494,8 +575,151 @@ impl SessionElicitationHandler {
     }
 }
 
+impl SessionElicitationHandler {
+    async fn elicit_url(
+        &self,
+        request: &ElicitationRequest,
+        context: Option<&Arc<SessionInteractiveContext>>,
+        session: Option<&str>,
+    ) -> Result<ElicitationResponse, McpError> {
+        let opener = context
+            .and_then(|context| context.browser_opener())
+            .or_else(|| self.browser_opener.clone());
+        let Some(opener) = opener else {
+            return Ok(self.url_decline(session, "none", "url_mode_unsupported"));
+        };
+        if !opener.available() {
+            return Ok(self.url_decline(session, "none", "browser_unavailable"));
+        }
+        let Some(elicitation_id) = request
+            .elicitation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(self.url_decline(session, "none", "missing_elicitation_id"));
+        };
+        let raw_url = request.url.as_deref().unwrap_or("");
+        let url = match validate_elicitation_url(raw_url) {
+            Ok(url) => url,
+            Err(_) => return Ok(self.url_decline(session, "none", "invalid_url")),
+        };
+        let host = match elicitation_url_host(&url) {
+            Ok(host) => host,
+            Err(_) => return Ok(self.url_decline(session, "none", "invalid_url")),
+        };
+        let message = sanitize_error(&request.message);
+        let message: String = message.chars().take(2_000).collect();
+
+        let mut surface = "opener";
+        if let Some(approval) = context.and_then(|context| context.approval())
+            && let Some(session_id) = context.and_then(|context| context.session_id())
+        {
+            let description: String =
+                format!("{message}\n\nOpen this URL in your browser:\n{url}\nTarget host: {host}")
+                    .chars()
+                    .take(4_096)
+                    .collect();
+            let question = ApprovalRequest {
+                tool_name: "mcp_elicitation_url",
+                description: &description,
+                scope: ApprovalScope::Once,
+            };
+            let outcome =
+                tokio::time::timeout(self.config.timeout, approval.ask(&session_id, &question))
+                    .await;
+            match outcome {
+                Err(_) | Ok(PromptChoice::TimedOut) => {
+                    self.counters.cancelled.fetch_add(1, Ordering::SeqCst);
+                    self.counters.errors.fetch_add(1, Ordering::SeqCst);
+                    self.audit(
+                        session,
+                        "timeout",
+                        "mode=url surface=approval action=cancel",
+                    );
+                    return Ok(ElicitationResponse::cancel());
+                }
+                Ok(PromptChoice::Deny | PromptChoice::Unavailable) => {
+                    return Ok(self.url_decline(session, "approval", "user_denied"));
+                }
+                Ok(PromptChoice::Once | PromptChoice::Session | PromptChoice::Always) => {
+                    surface = "approval";
+                }
+            }
+        } else if !opener.presents_consent() {
+            return Ok(self.url_decline(session, "none", "no_consent_surface"));
+        }
+
+        let open_request = UrlElicitationOpenRequest {
+            server_name: self.server_name.clone(),
+            message: message.clone(),
+            url: url.clone(),
+            host: host.clone(),
+            elicitation_id: elicitation_id.to_owned(),
+        };
+        match opener.open(&open_request) {
+            Ok(true) => {}
+            Ok(false) => return Ok(self.url_decline(session, surface, "user_declined")),
+            Err(error) => {
+                let detail = format!(
+                    "mode=url surface={surface} action=decline reason=browser_error error={}",
+                    sanitize_error(&error)
+                );
+                self.counters.declined.fetch_add(1, Ordering::SeqCst);
+                self.counters.errors.fetch_add(1, Ordering::SeqCst);
+                self.audit(session, "declined", &detail);
+                return Ok(ElicitationResponse::decline());
+            }
+        }
+        if !self.url_tracker.expect(elicitation_id) {
+            return Ok(self.url_decline(session, surface, "tracker_unavailable"));
+        }
+        let tracker = Arc::clone(&self.url_tracker);
+        let audit_root = self.audit_root.clone();
+        let server_name = self.server_name.clone();
+        let session_id = session.map(str::to_owned);
+        let id = elicitation_id.to_owned();
+        let timeout = self.config.timeout;
+        tokio::spawn(async move {
+            let outcome = tracker.wait_for_completion(&id, timeout).await;
+            match outcome {
+                UrlCompletionOutcome::Completed => append_interactive_audit(
+                    audit_root.as_deref(),
+                    session_id.as_deref(),
+                    "elicitation",
+                    &server_name,
+                    "completed",
+                    "mode=url action=complete",
+                ),
+                UrlCompletionOutcome::TimedOut => append_interactive_audit(
+                    audit_root.as_deref(),
+                    session_id.as_deref(),
+                    "elicitation",
+                    &server_name,
+                    "timeout",
+                    "mode=url action=timeout",
+                ),
+                UrlCompletionOutcome::Unknown => {}
+            }
+        });
+        Ok(self.url_accept(session, surface, &host))
+    }
+}
+
 #[async_trait]
 impl ElicitationHandler for SessionElicitationHandler {
+    fn elicitation_capability(&self) -> Value {
+        if self.browser_opener.is_some() {
+            serde_json::json!({"form": {}, "url": {}})
+        } else {
+            serde_json::json!({})
+        }
+    }
+
+    fn on_elicitation_complete(&self, elicitation_id: &str) {
+        self.url_tracker.complete(elicitation_id);
+    }
+
     async fn elicit(&self, request: ElicitationRequest) -> Result<ElicitationResponse, McpError> {
         self.counters.requests.fetch_add(1, Ordering::SeqCst);
         let context = self.slot.current();
@@ -505,13 +729,10 @@ impl ElicitationHandler for SessionElicitationHandler {
             .map(|id| id.to_string());
         let session = session_id.as_deref();
         if request.mode == "url" {
-            self.counters.declined.fetch_add(1, Ordering::SeqCst);
-            self.audit(
-                session,
-                "declined",
-                "mode=url action=decline reason=url_mode_unsupported",
-            );
-            return Ok(ElicitationResponse::decline());
+            return self.elicit_url(&request, context.as_ref(), session).await;
+        }
+        if request.mode != "form" {
+            return Ok(self.url_decline(session, "none", "unsupported_mode"));
         }
         let message = sanitize_error(&request.message);
         let message: String = message.chars().take(2_000).collect();

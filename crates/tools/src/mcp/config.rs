@@ -169,6 +169,8 @@ pub struct ServerConfig {
     pub sampling: SamplingConfig,
     /// `mcp_servers.<name>.elicitation` enable/timeout settings.
     pub elicitation: ElicitationConfig,
+    /// `mcp_servers.<name>.elicitation.url` opt-in for URL-mode elicitation (default off).
+    pub elicitation_url: bool,
     /// Profile home used to locate `mcp-tokens/` for OAuth auth. `None` falls back to
     /// `$HERMES_HOME` / `~/.hermes`.
     pub hermes_home: Option<PathBuf>,
@@ -205,6 +207,7 @@ impl ServerConfig {
             lifecycle: LifecycleConfig::default(),
             sampling: SamplingConfig::default(),
             elicitation: ElicitationConfig::default(),
+            elicitation_url: false,
             hermes_home: None,
         }
     }
@@ -434,6 +437,7 @@ fn parse_server(
     let lifecycle = parse_lifecycle(map, env, workspace);
     let sampling = parse_sampling(map, env, workspace);
     let elicitation = parse_elicitation(map, env, workspace);
+    let elicitation_url = parse_elicitation_url(map, env, workspace);
     Some(ServerConfig {
         command,
         args,
@@ -462,6 +466,7 @@ fn parse_server(
         lifecycle,
         sampling,
         elicitation,
+        elicitation_url,
         hermes_home: None,
     })
 }
@@ -555,6 +560,24 @@ fn parse_elicitation(
             Some(seconds) if seconds.is_finite() => seconds.max(1.0),
             _ => 300.0,
         }),
+    }
+}
+
+fn parse_elicitation_url(
+    map: &BTreeMap<String, SchemaValue>,
+    env: &dyn Fn(&str) -> Option<String>,
+    workspace: &Path,
+) -> bool {
+    let Some(nested) = map.get("elicitation").and_then(SchemaValue::as_map) else {
+        return false;
+    };
+    match nested.get("url") {
+        Some(SchemaValue::Str(raw)) => boolish(
+            Some(&SchemaValue::Str(render_text(raw, env, workspace).text)),
+            false,
+        ),
+        Some(value) => boolish(Some(value), false),
+        None => false,
     }
 }
 

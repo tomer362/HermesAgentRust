@@ -135,3 +135,104 @@ async fn a_hanging_server_costs_one_bounded_wait_and_one_warning() {
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(second.problems.is_empty(), "{:?}", second.problems);
 }
+
+#[tokio::test]
+async fn list_changed_refreshes_live_session_tools_without_reconnecting() {
+    let Some(python) = python() else { return };
+    let profile = tempfile::tempdir().unwrap();
+    let trace = profile.path().join("dynamic-trace.jsonl");
+    std::fs::write(
+        profile.path().join("config.yaml"),
+        server(&python, &trace, "dynamic"),
+    )
+    .unwrap();
+    let first = all(profile.path()).await;
+    assert!(first.problems.is_empty(), "{:?}", first.problems);
+    let initial_names: Vec<String> = first
+        .tools
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert!(initial_names.contains(&"mcp__fake__trigger".to_owned()));
+    assert!(!initial_names.contains(&"mcp__fake__dynamic_tool".to_owned()));
+    let trigger = first
+        .tools
+        .iter()
+        .find(|tool| tool.raw_name() == "trigger")
+        .expect("trigger tool");
+    let reply = trigger.call_for_model(&json!({})).await;
+    assert!(reply.contains("triggered:1"), "{reply}");
+
+    let refreshed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let next = all(profile.path()).await;
+            if next
+                .tools
+                .iter()
+                .any(|tool| tool.raw_name() == "dynamic_tool")
+            {
+                return next;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("tools/list_changed refresh timed out");
+    assert_eq!(
+        initializations(&trace),
+        1,
+        "refresh must reuse the connection"
+    );
+    assert!(
+        refreshed
+            .tools
+            .iter()
+            .any(|tool| tool.name() == "mcp__fake__trigger"),
+        "existing registry names stay stable"
+    );
+    let dynamic = refreshed
+        .tools
+        .iter()
+        .find(|tool| tool.raw_name() == "dynamic_tool")
+        .expect("new tool present");
+    assert_eq!(dynamic.name(), "mcp__fake__dynamic_tool");
+
+    let mut live = hermes_tools::dispatcher::Tools::new(false, &[], None, profile.path())
+        .with_mcp_tools(first.tools.clone());
+    assert!(live.has_tool("mcp__fake__trigger"));
+    assert!(!live.has_tool("mcp__fake__dynamic_tool"));
+    assert!(live.replace_mcp_tools(refreshed.tools.clone()));
+    assert!(live.has_tool("mcp__fake__trigger"));
+    assert!(live.has_tool("mcp__fake__dynamic_tool"));
+    let definitions = live.definitions().unwrap();
+    assert!(
+        definitions.iter().any(|definition| {
+            definition["function"]["name"] == json!("mcp__fake__dynamic_tool")
+        })
+    );
+    assert!(!live.replace_mcp_tools(refreshed.tools));
+}
+
+#[tokio::test]
+async fn url_elicitation_capability_is_opt_in_by_profile_config() {
+    let Some(python) = python() else { return };
+    let profile = tempfile::tempdir().unwrap();
+    let trace = profile.path().join("url-caps-trace.jsonl");
+    let config = server(&python, &trace, "interactive") + "    elicitation:\n      url: true\n";
+    std::fs::write(profile.path().join("config.yaml"), config).unwrap();
+    let tools = all(profile.path()).await;
+    assert!(!tools.tools.is_empty(), "{:?}", tools.problems);
+    let entries: Vec<Value> = std::fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let init = entries
+        .iter()
+        .find(|message| message["method"] == "initialize")
+        .unwrap();
+    assert_eq!(
+        init["params"]["capabilities"]["elicitation"],
+        json!({"form": {}, "url": {}})
+    );
+}

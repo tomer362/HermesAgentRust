@@ -3003,6 +3003,131 @@ fn goal_loop_and_subagent_indicators_render_and_update() {
 }
 
 #[test]
+fn mcp_interactive_poll_renders_answers_and_cancels_host_cards() {
+    let mut app = boot_app();
+    let effects = app.poll_mcp_interactive();
+    assert_eq!(
+        effects,
+        vec![Effect::Request {
+            tag: RequestTag::McpInteractivePoll,
+            method: "mcp.interactive.pending".to_owned(),
+            params: json!({}),
+        }]
+    );
+    assert!(
+        app.poll_mcp_interactive().is_empty(),
+        "an in-flight poll must not duplicate requests"
+    );
+    let pending = json!({
+        "requests": [
+            {
+                "id": "mcp-host-1",
+                "server": "fake",
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": "Approve access? token=secret-value",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"approved": {"type": "boolean", "description": "Approve"}},
+                        "required": ["approved"]
+                    }
+                },
+                "created_at": 1.0
+            },
+            {
+                "id": "mcp-host-2",
+                "server": "fake",
+                "method": "sampling/createMessage",
+                "params": {
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "why?"}}],
+                    "maxTokens": 32
+                },
+                "created_at": 2.0
+            }
+        ],
+        "count": 2
+    });
+    assert!(
+        app.on_response(RequestTag::McpInteractivePoll, Ok(pending))
+            .is_empty()
+    );
+    let rendered = render_app_to_string(&app, 90, 30);
+    assert!(rendered.contains("MCP elicitation"), "{rendered}");
+    assert!(rendered.contains("Approve access"), "{rendered}");
+    assert!(
+        rendered.contains("approved: boolean (required)"),
+        "{rendered}"
+    );
+
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let result = json!({"action": "accept", "content": {"approved": true}});
+    assert_eq!(
+        effects,
+        vec![Effect::Request {
+            tag: RequestTag::McpInteractiveRespond {
+                id: "mcp-host-1".to_owned(),
+                result: result.clone(),
+            },
+            method: "mcp.interactive.respond".to_owned(),
+            params: json!({"id": "mcp-host-1", "result": result}),
+        }]
+    );
+    app.on_response(
+        RequestTag::McpInteractiveRespond {
+            id: "mcp-host-1".to_owned(),
+            result: json!({"action": "accept", "content": {"approved": true}}),
+        },
+        Ok(json!({"ok": true, "id": "mcp-host-1"})),
+    );
+
+    let rendered = render_app_to_string(&app, 90, 30);
+    assert!(rendered.contains("MCP sampling"), "{rendered}");
+    assert!(rendered.contains("maxTokens: 32"), "{rendered}");
+    let effects = app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert_eq!(
+        effects,
+        vec![Effect::Request {
+            tag: RequestTag::McpInteractiveCancel {
+                id: "mcp-host-2".to_owned(),
+            },
+            method: "mcp.interactive.cancel".to_owned(),
+            params: json!({"id": "mcp-host-2"}),
+        }]
+    );
+    app.on_response(
+        RequestTag::McpInteractiveCancel {
+            id: "mcp-host-2".to_owned(),
+        },
+        Ok(json!({"ok": true, "id": "mcp-host-2", "cancelled": true})),
+    );
+    assert!(app.prompts.is_empty());
+    assert!(
+        render_app_to_string(&app, 90, 30)
+            .find("MCP sampling")
+            .is_none()
+    );
+
+    // An empty pending poll removes stale host cards and polling continues on the next tick.
+    app.on_response(
+        RequestTag::McpInteractivePoll,
+        Ok(json!({"requests": [], "count": 0})),
+    );
+    assert_eq!(app.poll_mcp_interactive().len(), 1);
+    app.on_response(
+        RequestTag::McpInteractivePoll,
+        Ok(json!({"requests": [], "count": 0})),
+    );
+    // Unsupported backends disable polling after the standard unknown-method reply.
+    assert_eq!(app.poll_mcp_interactive().len(), 1);
+    app.on_response(
+        RequestTag::McpInteractivePoll,
+        Err(RpcError::new(-32601, "unknown method")),
+    );
+    assert!(app.poll_mcp_interactive().is_empty());
+}
+
+#[test]
 fn subagent_roster_dock_tail_steer_and_interrupt_actions() {
     let mut app = boot_app();
     let sid = app.session_id.clone().unwrap();

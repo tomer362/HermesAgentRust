@@ -650,6 +650,7 @@ async fn main() -> anyhow::Result<()> {
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_heartbeat = Instant::now();
+    let mut last_mcp_poll = Instant::now() - Duration::from_millis(750);
 
     loop {
         tokio::select! {
@@ -795,7 +796,11 @@ async fn main() -> anyhow::Result<()> {
                         });
                     }
                 }
-                let effects = app.on_tick(now);
+                let mut effects = app.on_tick(now);
+                if last_mcp_poll.elapsed() >= Duration::from_millis(750) {
+                    last_mcp_poll = Instant::now();
+                    effects.extend(app.poll_mcp_interactive());
+                }
                 if !effects.is_empty() {
                     let ctx = EffectCtx {
                         client: client.clone(),

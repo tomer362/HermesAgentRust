@@ -850,7 +850,7 @@ fn title_color(title: &str) -> Color {
         Color::Yellow
     } else if title.starts_with("Clarify") {
         Color::Cyan
-    } else if title.starts_with("sudo") || title.starts_with("secret") {
+    } else if title.starts_with("sudo") || title.starts_with("secret") || title.starts_with("MCP") {
         Color::Magenta
     } else {
         Color::Blue
@@ -1006,6 +1006,32 @@ fn prompt_content(prompt: &PendingPrompt, width: usize) -> (String, Vec<Line<'st
             ("Approval".to_owned(), lines)
         }
         PromptKind::Clarify(clarify) => clarify_content(clarify, width),
+        PromptKind::McpInteractive(ui) => {
+            let mut lines = Vec::new();
+            let title = ui.title();
+            for line in ui.body_lines() {
+                for wrapped in wrap_text(&line, width.max(1)) {
+                    lines.push(Line::from(Span::raw(wrapped)));
+                }
+            }
+            if ui.accept_result().is_some() {
+                lines.push(Line::from(Span::styled(
+                    "Enter/a accept · d/Esc decline · c cancel",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else if ui.decline_result().is_some() {
+                lines.push(Line::from(Span::styled(
+                    "d/Esc decline · c cancel",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "c cancel",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            (title, lines)
+        }
         PromptKind::Value(value_prompt) => {
             let mut lines = Vec::new();
             for line in wrap_text(&value_prompt.prompt.label, width.max(1)) {
@@ -1934,6 +1960,15 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
                     }
                 }
                 PromptKind::Value(_) => "Enter submit · Esc/Ctrl+C cancel".to_owned(),
+                PromptKind::McpInteractive(ui) => {
+                    if ui.accept_result().is_some() {
+                        "Enter/a accept · d/Esc decline · c cancel".to_owned()
+                    } else if ui.decline_result().is_some() {
+                        "d/Esc decline · c cancel".to_owned()
+                    } else {
+                        "c cancel".to_owned()
+                    }
+                }
             },
             FooterMode::Chat => {
                 if !app.palette_rows().is_empty() {
