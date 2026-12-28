@@ -20,6 +20,7 @@
 //! `toolsets.list`, `skills.manage` (list/inspect), `skills.reload`,
 //! `commands.catalog`, `command.resolve`, `command.dispatch`,
 //! `complete.slash`, `complete.path`, `slash.exec`, `session.events.since`,
+//! `vault.*` (list/add/remove/sources/source.set/unlock/lock/preview.fill),
 //! `session.events.stats`, `prompt.submit` (streaming
 //! `message.start`/`message.delta`/`tool.*`/`message.complete` events) and
 //! server→client request routing (`approval`, `clarify`, `sudo`, `secret`,
@@ -44,6 +45,7 @@ pub mod roomlink;
 pub mod server;
 pub mod server_requests;
 pub mod transport;
+pub mod vault;
 
 pub use backend::{
     ProfileBackend, PromptClient, RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner,

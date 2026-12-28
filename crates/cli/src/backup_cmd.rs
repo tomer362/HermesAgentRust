@@ -856,7 +856,13 @@ pub fn full(root: &Path, output: Option<PathBuf>, keep: usize) -> Result<()> {
 pub(crate) fn is_secret_name(name: &str) -> bool {
     matches!(
         name,
-        ".env" | "auth.json" | "state.db" | "sessions.sqlite3" | "vault.key" | "vault.json.enc"
+        ".env"
+            | "auth.json"
+            | "state.db"
+            | "sessions.sqlite3"
+            | "vault.key"
+            | "vault.keyref"
+            | "vault.json.enc"
     )
 }
 

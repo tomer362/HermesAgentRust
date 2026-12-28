@@ -242,6 +242,8 @@ struct Inner {
     subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
     plugin_tasks: Mutex<Vec<PluginAuxiliaryTask>>,
     groups_broadcast_counter: AtomicU64,
+    vault_runtime: Mutex<Arc<hermes_config::vault::VaultRuntime>>,
+    vault_preview: Mutex<Arc<dyn hermes_config::vault::PreviewPageBackend>>,
 }
 
 #[derive(Clone)]
@@ -300,6 +302,8 @@ impl RpcServer {
             subagents,
             plugin_tasks: Mutex::new(Vec::new()),
             groups_broadcast_counter: AtomicU64::new(1),
+            vault_runtime: Mutex::new(Arc::new(hermes_config::vault::VaultRuntime::new())),
+            vault_preview: Mutex::new(Arc::new(hermes_config::vault::UnavailablePreviewBackend)),
         });
         // One idle poller per server instance; a Weak keeps it from pinning the server after
         // tests/hosts drop every handle.
@@ -357,6 +361,21 @@ impl RpcServer {
         registry: Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>,
     ) -> Self {
         *lock(&self.inner.subagents) = Some(registry);
+        self
+    }
+
+    /// Inject the vault command runtime (external manager CLI runner + in-memory sessions).
+    pub fn with_vault_runtime(self, runtime: Arc<hermes_config::vault::VaultRuntime>) -> Self {
+        *lock(&self.inner.vault_runtime) = runtime;
+        self
+    }
+
+    /// Inject the preview-page transport used by `vault.preview.fill`.
+    pub fn with_vault_preview(
+        self,
+        backend: Arc<dyn hermes_config::vault::PreviewPageBackend>,
+    ) -> Self {
+        *lock(&self.inner.vault_preview) = backend;
         self
     }
 
@@ -665,6 +684,7 @@ impl RpcServer {
             "bot_relay.reply" => self.bot_relay_reply(params)?,
             "bot_relay.deliver" => self.bot_relay_deliver(params)?,
             "bot_delivery.list" => self.bot_delivery_list(params)?,
+            method if method.starts_with("vault.") => self.vault_method(method, params).await?,
             method if method.starts_with("groups.") => {
                 let result =
                     crate::groups::handle(&self.inner.profile_root, method, params).await?;
@@ -684,6 +704,17 @@ impl RpcServer {
             }
         };
         Ok((result, None))
+    }
+
+    async fn vault_method(
+        &self,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        let root = self.inner.profile_root.clone();
+        let runtime = lock(&self.inner.vault_runtime).clone();
+        let preview = lock(&self.inner.vault_preview).clone();
+        crate::vault::handle(root, method.to_owned(), params.clone(), runtime, preview).await
     }
 
     fn client_capabilities(
@@ -7819,6 +7850,13 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "session.active_list" => Some(&["profile", "current_session_id"]),
         "session.events.since" => Some(&["session_id", "profile", "last_seen", "replay_epoch"]),
         "session.events.stats" => Some(&["profile"]),
+        "vault.list" | "vault.sources" => Some(&["profile"]),
+        "vault.source.set" => Some(&["profile", "name", "enabled"]),
+        "vault.unlock" => Some(&["profile", "name", "password"]),
+        "vault.lock" => Some(&["profile", "name"]),
+        "vault.add" => Some(&["profile", "kind", "label", "origin", "secret"]),
+        "vault.remove" => Some(&["profile", "id"]),
+        "vault.preview.fill" => Some(&["profile", "handle", "target"]),
         method if method.starts_with("groups.") => crate::groups::allowed_keys(method),
         "prompt.submit" => Some(&[
             "session_id",

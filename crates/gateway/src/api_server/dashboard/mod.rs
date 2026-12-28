@@ -69,6 +69,7 @@ pub(super) use session_depth::{
 };
 mod skills_admin;
 mod tools_admin;
+mod vault;
 mod webhooks;
 mod workspaces;
 mod ws;
@@ -239,6 +240,10 @@ pub(super) struct DashboardState {
     pricing_prewarmer: Mutex<Option<Arc<hermes_providers::live_pricing::PricingPrewarmer>>>,
     usage_warmer: Mutex<Option<Arc<hermes_providers::usage_windows::warm::UsageWarmer>>>,
     gateway_restart: Mutex<Arc<dyn webhooks::GatewayRestartLauncher>>,
+    /// Shared vault runtime (external manager sessions + injectable CLI runner seam).
+    vault_runtime: Mutex<Arc<hermes_config::vault::VaultRuntime>>,
+    /// Injectable preview-page transport for `vault.preview.fill`.
+    vault_preview: Mutex<Arc<dyn hermes_config::vault::PreviewPageBackend>>,
 }
 
 impl DashboardState {
@@ -315,7 +320,46 @@ impl DashboardState {
             pricing_prewarmer: Mutex::new(None),
             usage_warmer: Mutex::new(None),
             gateway_restart: Mutex::new(webhooks::default_gateway_restart_launcher()),
+            vault_runtime: Mutex::new(Arc::new(hermes_config::vault::VaultRuntime::new())),
+            vault_preview: Mutex::new(Arc::new(hermes_config::vault::UnavailablePreviewBackend)),
         }
+    }
+
+    pub(super) fn vault_runtime(&self) -> Arc<hermes_config::vault::VaultRuntime> {
+        self.vault_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn vault_preview(&self) -> Arc<dyn hermes_config::vault::PreviewPageBackend> {
+        self.vault_preview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Tests inject a deterministic external-manager runner through this seam.
+    #[allow(dead_code)]
+    pub(in crate::api_server::dashboard) fn set_vault_runtime(
+        &self,
+        runtime: Arc<hermes_config::vault::VaultRuntime>,
+    ) {
+        *self
+            .vault_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::api_server::dashboard) fn set_vault_preview(
+        &self,
+        preview: Arc<dyn hermes_config::vault::PreviewPageBackend>,
+    ) {
+        *self
+            .vault_preview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = preview;
     }
 
     pub(super) fn pricing_prewarmer(
@@ -2188,6 +2232,7 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(plugins_admin::router())
         .merge(custom_providers_admin::router())
         .merge(providers_admin::router())
+        .merge(vault::router())
         .with_state(state)
 }
 
@@ -3263,7 +3308,10 @@ mod models_admin_tests;
 
 #[cfg(test)]
 mod ops_tests;
+
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vault_tests;

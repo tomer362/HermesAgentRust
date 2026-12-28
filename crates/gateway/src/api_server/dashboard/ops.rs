@@ -299,6 +299,8 @@ fn vault_status_json(root: &Path) -> Value {
             "item_count": status.item_count,
             "key_present": status.key_present,
             "key_mode": status.key_mode,
+            "keyref_present": status.keyref_present,
+            "keyref_mode": status.keyref_mode,
             "error": status.error.as_deref().map(redact_text),
         }),
         Err(error) => json!({
