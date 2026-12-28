@@ -1,0 +1,1752 @@
+//! Bounded agent-import migration: `hermes migrate [<agent>]` (`hermes_cli/migrate.py` +
+//! `setup_agent_import.py` + the local, offline part of the `agent-importers` plugin).
+//!
+//! Detection mirrors upstream's six sources (OpenClaw, Claude Code, Codex CLI, Cursor, Grok Bot,
+//! OpenBot). Named imports preview a deterministic plan first and only write with `--yes` (or an
+//! interactive confirmation). The importer is deliberately bounded: instructions/memories, skills,
+//! MCP servers (secret-looking env/headers stripped), permission allow/deny rules, a main model
+//! pin, OpenClaw's allowlisted secrets behind `--migrate-secrets`, and an `import-sync.json`
+//! registration for Claude Code / Codex / Cursor. Grok Bot routines and OpenBot's SQLite database
+//! remain explicit gaps.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+pub struct ImportSource {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub dirs: &'static [&'static str],
+    pub exports: &'static [&'static str],
+}
+
+/// Upstream `IMPORT_SOURCES` (`hermes_cli/setup_agent_import.py`).
+pub const IMPORT_SOURCES: [ImportSource; 6] = [
+    ImportSource {
+        name: "openclaw",
+        label: "OpenClaw",
+        dirs: &[".openclaw", ".clawdbot", ".moltbot"],
+        exports: &[],
+    },
+    ImportSource {
+        name: "claude-code",
+        label: "Claude Code",
+        dirs: &[".claude"],
+        exports: &[],
+    },
+    ImportSource {
+        name: "codex",
+        label: "Codex CLI",
+        dirs: &[".codex"],
+        exports: &[],
+    },
+    ImportSource {
+        name: "cursor",
+        label: "Cursor",
+        dirs: &[".cursor"],
+        exports: &[],
+    },
+    ImportSource {
+        name: "grok-bot",
+        label: "Grok Bot",
+        dirs: &[
+            "Library/Application Support/Grok Bot",
+            "/Applications/Grok Bot.app",
+            "Applications/Grok Bot.app",
+            ".config/Grok Bot",
+            "AppData/Roaming/Grok Bot",
+            "AppData/Local/Programs/Grok Bot",
+        ],
+        exports: &["Downloads/grok-bot-export*"],
+    },
+    ImportSource {
+        name: "openbot",
+        label: "OpenBot",
+        dirs: &[
+            "Library/Application Support/OpenBot",
+            ".config/OpenBot",
+            "AppData/Roaming/OpenBot",
+            "OpenBot/Agents",
+        ],
+        exports: &[],
+    },
+];
+
+const OPENCLAW_ALLOWED_ENV: [&str; 10] = [
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY",
+    "ZAI_API_KEY",
+    "MINIMAX_API_KEY",
+    "ELEVENLABS_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
+    "VOICE_TOOLS_OPENAI_KEY",
+];
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn export_matches(home: &Path, pattern: &str) -> Vec<PathBuf> {
+    let path = Path::new(pattern);
+    let Some(prefix) = path.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let Some(stem) = prefix.strip_suffix('*') else {
+        let candidate = home.join(pattern);
+        return candidate
+            .is_file()
+            .then_some(candidate)
+            .into_iter()
+            .collect();
+    };
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let dir = home.join(parent);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|entry| {
+            entry.is_file()
+                && entry
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(stem))
+        })
+        .collect();
+    matches.sort();
+    matches
+}
+
+/// `detect_import_sources`: sources present on this computer, each with the path found.
+pub fn detect_import_sources() -> Vec<(&'static ImportSource, PathBuf)> {
+    let Some(home) = home_dir() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for source in &IMPORT_SOURCES {
+        let dir = source
+            .dirs
+            .iter()
+            .map(|dir| home.join(dir))
+            .find(|path| path.is_dir());
+        let path = dir.or_else(|| {
+            source
+                .exports
+                .iter()
+                .find_map(|pattern| export_matches(&home, pattern).into_iter().next())
+        });
+        if let Some(path) = path {
+            found.push((source, path));
+        }
+    }
+    found
+}
+
+fn is_noninteractive() -> bool {
+    std::env::var("HERMES_NONINTERACTIVE")
+        .ok()
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
+        || !io::stdin().is_terminal()
+}
+
+fn display_home_path(path: &Path) -> String {
+    let shown = path.display().to_string();
+    if let Some(home) = home_dir() {
+        let home = home.display().to_string();
+        if !home.is_empty() && shown.starts_with(&home) {
+            return format!("~{}", &shown[home.len()..]);
+        }
+    }
+    shown
+}
+
+/// Bare `hermes migrate`: detect other agent setups and report them (interactive setup offers
+/// live in `hermes setup`; this slice reports what is present and the named command to run).
+pub fn run_bare(_root: &Path) -> Result<i32> {
+    let found = detect_import_sources();
+    if found.is_empty() {
+        println!(
+            "No other agent setup found on this computer. Import one with: {}",
+            IMPORT_SOURCES
+                .iter()
+                .map(|source| format!("hermes migrate {}", source.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Ok(0);
+    }
+    let labels = found
+        .iter()
+        .map(|(source, path)| format!("{} ({})", source.label, display_home_path(path)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if is_noninteractive() {
+        println!(
+            "Found: {labels}. Import one with: {}",
+            found
+                .iter()
+                .map(|(source, _)| format!("hermes migrate {}", source.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Ok(0);
+    }
+    println!("Found on this computer: {labels}.");
+    println!("Run `hermes migrate <agent>` to preview and import one:");
+    for (source, _) in &found {
+        println!("  hermes migrate {}   Import {}", source.name, source.label);
+    }
+    Ok(0)
+}
+
+pub struct AgentImportArgs {
+    pub source: Option<String>,
+    pub dry_run: bool,
+    pub overwrite: bool,
+    pub yes: bool,
+    pub migrate_secrets: bool,
+    pub activate_routines: bool,
+    pub bots: Vec<String>,
+}
+
+enum SkillSource {
+    Dir(PathBuf),
+    Files(BTreeMap<String, String>),
+}
+
+struct SkillImport {
+    name: String,
+    source: SkillSource,
+}
+
+#[derive(Default)]
+struct ImportPlan {
+    label: &'static str,
+    agent: &'static str,
+    source: PathBuf,
+    memory: Vec<String>,
+    user: Vec<String>,
+    soul: Option<String>,
+    allowlist: Vec<String>,
+    deny: Vec<String>,
+    model: Option<(String, String)>,
+    config_updates: Vec<(String, Value)>,
+    mcp_servers: BTreeMap<String, Value>,
+    env_values: BTreeMap<String, String>,
+    skills: Vec<SkillImport>,
+    warnings: Vec<String>,
+    stripped_secrets: Vec<String>,
+    digest_source: Option<String>,
+    digest: Option<String>,
+}
+
+impl ImportPlan {
+    fn new(agent: &'static str, label: &'static str, source: PathBuf) -> Self {
+        Self {
+            label,
+            agent,
+            source,
+            ..Self::default()
+        }
+    }
+
+    fn add_memory(&mut self, text: &str) {
+        for entry in split_memory_entries(text) {
+            if !self.memory.contains(&entry) {
+                self.memory.push(entry);
+            }
+        }
+    }
+
+    fn add_user(&mut self, text: &str) {
+        for entry in split_memory_entries(text) {
+            if !self.user.contains(&entry) {
+                self.user.push(entry);
+            }
+        }
+    }
+}
+
+fn split_memory_entries(text: &str) -> Vec<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if text.contains('\u{00a7}') {
+        return text
+            .split('\u{00a7}')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    let paragraphs: Vec<String> = text
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if paragraphs.is_empty() {
+        vec![text.to_owned()]
+    } else {
+        paragraphs
+    }
+}
+
+fn is_secret_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "AUTHORIZATION",
+        "COOKIE",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+        || upper.ends_with("_KEY")
+}
+
+fn sanitize_mcp_entry(server: &str, entry: &Value, stripped: &mut Vec<String>) -> Option<Value> {
+    let object = entry.as_object()?;
+    let mut cleaned = Map::new();
+    for (key, value) in object {
+        match key.as_str() {
+            "env" => {
+                if let Some(env) = value.as_object() {
+                    let mut kept = Map::new();
+                    for (name, value) in env {
+                        if is_secret_name(name) {
+                            stripped.push(format!("{server}.env.{name}"));
+                        } else {
+                            kept.insert(name.clone(), value.clone());
+                        }
+                    }
+                    if !kept.is_empty() {
+                        cleaned.insert(key.clone(), Value::Object(kept));
+                    }
+                }
+            }
+            "headers" => {
+                if let Some(headers) = value.as_object() {
+                    let mut kept = Map::new();
+                    for (name, value) in headers {
+                        if is_secret_name(name) {
+                            stripped.push(format!("{server}.headers.{name}"));
+                        } else {
+                            kept.insert(name.clone(), value.clone());
+                        }
+                    }
+                    if !kept.is_empty() {
+                        cleaned.insert(key.clone(), Value::Object(kept));
+                    }
+                }
+            }
+            _ => {
+                cleaned.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Some(Value::Object(cleaned))
+}
+
+fn add_mcp_map(plan: &mut ImportPlan, map: &Map<String, Value>) {
+    for (server, entry) in map {
+        let server = server.trim();
+        if server.is_empty() {
+            continue;
+        }
+        match sanitize_mcp_entry(server, entry, &mut plan.stripped_secrets) {
+            Some(entry) => {
+                plan.mcp_servers.insert(server.to_owned(), entry);
+            }
+            None => plan
+                .warnings
+                .push(format!("MCP server '{server}' is not a mapping; skipped")),
+        }
+    }
+}
+
+fn read_json_optional(path: &Path, plan: &mut ImportPlan) -> Option<Value> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            plan.warnings.push(format!(
+                "could not read {}: {error}",
+                display_home_path(path)
+            ));
+            return None;
+        }
+    };
+    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            plan.warnings.push(format!(
+                "{} is not valid JSON: {error}",
+                display_home_path(path)
+            ));
+            None
+        }
+    }
+}
+
+fn find_skill_dirs(root: &Path, depth: usize, found: &mut Vec<(PathBuf, String)>) {
+    if depth > 8 || !root.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(
+            name.as_str(),
+            ".git" | ".hub" | "node_modules" | "__pycache__" | ".archive"
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        if path.join("SKILL.md").is_file() {
+            found.push((path, name));
+        } else {
+            find_skill_dirs(&path, depth + 1, found);
+        }
+    }
+}
+
+fn collect_skills_from(plan: &mut ImportPlan, root: &Path, hasher: Option<&mut Sha256>) {
+    let mut found = Vec::new();
+    find_skill_dirs(root, 0, &mut found);
+    let mut hasher = hasher;
+    for (path, name) in found {
+        if plan.skills.iter().any(|skill| skill.name == name) {
+            plan.warnings.push(format!(
+                "skill '{name}' appears in more than one source location; first one wins"
+            ));
+            continue;
+        }
+        if let Some(hasher) = hasher.as_deref_mut() {
+            hash_tree(hasher, &path, &name);
+        }
+        plan.skills.push(SkillImport {
+            name,
+            source: SkillSource::Dir(path),
+        });
+    }
+}
+
+fn hash_tree(hasher: &mut Sha256, root: &Path, prefix: &str) {
+    let mut files = Vec::new();
+    collect_files(root, root, &mut files);
+    files.sort();
+    for (relative, path) in files {
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        hasher.update(format!("{prefix}/{relative}\0").as_bytes());
+        if let Ok(bytes) = fs::read(&path) {
+            hasher.update(bytes);
+            hasher.update(b"\0");
+        }
+    }
+}
+
+fn collect_files(root: &Path, directory: &Path, files: &mut Vec<(PathBuf, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(name.as_str(), ".git" | "node_modules" | "__pycache__") {
+                continue;
+            }
+            collect_files(root, &path, files);
+        } else if kind.is_file()
+            && let Ok(relative) = path.strip_prefix(root)
+        {
+            files.push((relative.to_path_buf(), path));
+        }
+    }
+}
+
+fn permission_pattern(rule: &str) -> Option<String> {
+    let rule = rule.trim();
+    let rest = rule.strip_prefix("Bash(")?.strip_suffix(')')?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let converted = rest
+        .strip_suffix(":*")
+        .map_or_else(|| rest.to_owned(), |prefix| format!("{prefix}*"));
+    Some(converted)
+}
+
+fn apply_permissions(plan: &mut ImportPlan, permissions: &Value, hasher: &mut Sha256) {
+    for (key, target) in [("allow", true), ("deny", false)] {
+        let Some(rules) = permissions.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for rule in rules.iter().filter_map(Value::as_str) {
+            hasher.update(format!("permission:{key}:{rule}\0").as_bytes());
+            match permission_pattern(rule) {
+                Some(pattern) if target => {
+                    if !plan.allowlist.contains(&pattern) {
+                        plan.allowlist.push(pattern);
+                    }
+                }
+                Some(pattern) => {
+                    if !plan.deny.contains(&pattern) {
+                        plan.deny.push(pattern);
+                    }
+                }
+                None => plan
+                    .warnings
+                    .push(format!("unmapped permission rule: {rule}")),
+            }
+        }
+    }
+}
+
+fn build_claude_code(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
+    let _ = args;
+    let source = plan.source.clone();
+    let mut hasher = Sha256::new();
+    let instruction = source.join("CLAUDE.md");
+    if let Ok(text) = fs::read_to_string(&instruction) {
+        hasher.update(b"CLAUDE.md\0");
+        hasher.update(text.as_bytes());
+        plan.add_memory(&text);
+    }
+    let mut configs = Vec::new();
+    let settings = source.join("settings.json");
+    if let Some(value) = read_json_optional(&settings, plan) {
+        if let Ok(bytes) = fs::read(&settings) {
+            hasher.update(b"settings.json\0");
+            hasher.update(bytes);
+        }
+        if let Some(permissions) = value.get("permissions") {
+            apply_permissions(plan, permissions, &mut hasher);
+        }
+        configs.push(value);
+    }
+    let sibling = if source.file_name().and_then(|name| name.to_str()) == Some(".claude") {
+        source.parent().map(|parent| parent.join(".claude.json"))
+    } else {
+        Some(source.join(".claude.json"))
+    };
+    if let Some(sibling) = sibling
+        && let Some(value) = read_json_optional(&sibling, plan)
+    {
+        if let Ok(bytes) = fs::read(&sibling) {
+            hasher.update(b".claude.json\0");
+            hasher.update(bytes);
+        }
+        configs.push(value);
+    }
+    for config in &configs {
+        if let Some(map) = config.get("mcpServers").and_then(Value::as_object) {
+            add_mcp_map(plan, map);
+        }
+    }
+    collect_skills_from(plan, &source.join("skills"), Some(&mut hasher));
+    let commands = source.join("commands");
+    if commands.is_dir() {
+        plan.warnings.push(
+            "Claude slash commands (commands/*.md) are skipped — convert them into skills"
+                .to_owned(),
+        );
+    }
+    plan.digest = Some(hex_string(&hasher.finalize()));
+    plan.digest_source = Some(source.display().to_string());
+    Ok(())
+}
+
+fn toml_to_json(value: &toml::Value) -> Value {
+    match value {
+        toml::Value::String(text) => Value::String(text.clone()),
+        toml::Value::Integer(number) => Value::from(*number),
+        toml::Value::Float(number) => {
+            serde_json::Number::from_f64(*number).map_or(Value::Null, Value::Number)
+        }
+        toml::Value::Boolean(flag) => Value::Bool(*flag),
+        toml::Value::Datetime(datetime) => Value::String(datetime.to_string()),
+        toml::Value::Array(items) => Value::Array(items.iter().map(toml_to_json).collect()),
+        toml::Value::Table(table) => Value::Object(
+            table
+                .iter()
+                .map(|(key, value)| (key.clone(), toml_to_json(value)))
+                .collect(),
+        ),
+    }
+}
+
+fn build_codex(plan: &mut ImportPlan) -> Result<()> {
+    let source = plan.source.clone();
+    let mut hasher = Sha256::new();
+    let instructions = source.join("AGENTS.md");
+    if let Ok(text) = fs::read_to_string(&instructions) {
+        hasher.update(b"AGENTS.md\0");
+        hasher.update(text.as_bytes());
+        plan.add_memory(&text);
+    }
+    let memories = source.join("memories");
+    if let Ok(entries) = fs::read_dir(&memories) {
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    hasher.update(format!("memories/{name}\0").as_bytes());
+                }
+                hasher.update(text.as_bytes());
+                plan.add_memory(&text);
+            }
+        }
+    }
+    let config = source.join("config.toml");
+    if config.is_file() {
+        match fs::read_to_string(&config)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| text.parse::<toml::Table>().map_err(anyhow::Error::from))
+        {
+            Ok(table) => {
+                if let Ok(bytes) = fs::read(&config) {
+                    hasher.update(b"config.toml\0");
+                    hasher.update(bytes);
+                }
+                if let Some(servers) = table.get("mcp_servers").and_then(toml::Value::as_table) {
+                    for (server, entry) in servers {
+                        let entry = toml_to_json(entry);
+                        if let Some(cleaned) =
+                            sanitize_mcp_entry(server, &entry, &mut plan.stripped_secrets)
+                        {
+                            plan.mcp_servers.insert(server.clone(), cleaned);
+                        }
+                    }
+                }
+            }
+            Err(error) => plan
+                .warnings
+                .push(format!("config.toml is malformed: {error}")),
+        }
+    }
+    collect_skills_from(plan, &source.join("skills"), Some(&mut hasher));
+    plan.digest = Some(hex_string(&hasher.finalize()));
+    plan.digest_source = Some(source.display().to_string());
+    Ok(())
+}
+
+fn strip_mdc_frontmatter(text: &str) -> String {
+    let trimmed = text.trim_start_matches('\u{feff}');
+    if let Some(rest) = trimmed.strip_prefix("---")
+        && let Some(end) = rest.find("\n---")
+    {
+        return rest[end + 4..].trim_start_matches(['\r', '\n']).to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn build_cursor(plan: &mut ImportPlan) -> Result<()> {
+    let source = plan.source.clone();
+    let mut hasher = Sha256::new();
+    let agents = source.join("AGENTS.md");
+    if let Ok(text) = fs::read_to_string(&agents) {
+        hasher.update(b"AGENTS.md\0");
+        hasher.update(text.as_bytes());
+        plan.add_memory(&text);
+    }
+    let rules = source.join("rules");
+    if let Ok(entries) = fs::read_dir(&rules) {
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| matches!(ext, "md" | "mdc"))
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    hasher.update(format!("rules/{name}\0").as_bytes());
+                }
+                let body = if path.extension().is_some_and(|ext| ext == "mdc") {
+                    strip_mdc_frontmatter(&text)
+                } else {
+                    text
+                };
+                hasher.update(body.as_bytes());
+                plan.add_memory(&body);
+            }
+        }
+    }
+    let mcp = source.join("mcp.json");
+    if let Some(value) = read_json_optional(&mcp, plan) {
+        if let Ok(bytes) = fs::read(&mcp) {
+            hasher.update(b"mcp.json\0");
+            hasher.update(bytes);
+        }
+        if let Some(map) = value.get("mcpServers").and_then(Value::as_object) {
+            add_mcp_map(plan, map);
+        }
+    }
+    collect_skills_from(plan, &source.join("skills"), Some(&mut hasher));
+    plan.digest = Some(hex_string(&hasher.finalize()));
+    plan.digest_source = Some(source.display().to_string());
+    Ok(())
+}
+
+fn json_text<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
+    let source = plan.source.clone();
+    let config_path = ["openclaw.json", "clawdbot.json", "moltbot.json"]
+        .iter()
+        .map(|name| source.join(name))
+        .find(|path| path.is_file());
+    let config = config_path
+        .as_deref()
+        .and_then(|path| read_json_optional(path, plan))
+        .unwrap_or(Value::Null);
+    if config_path.is_none() {
+        plan.warnings
+            .push("no openclaw.json found in the source directory".to_owned());
+    }
+    let workspace = ["workspace", "workspace-main", "workspace.default"]
+        .iter()
+        .map(|name| source.join(name))
+        .find(|path| path.is_dir());
+    if let Some(workspace) = &workspace {
+        if let Ok(soul) = fs::read_to_string(workspace.join("SOUL.md"))
+            && !soul.trim().is_empty()
+        {
+            plan.soul = Some(soul);
+        }
+        if let Ok(text) = fs::read_to_string(workspace.join("MEMORY.md")) {
+            plan.add_memory(&text);
+        }
+        if let Ok(text) = fs::read_to_string(workspace.join("USER.md")) {
+            plan.add_user(&text);
+        }
+        let daily = workspace.join("memory");
+        if let Ok(entries) = fs::read_dir(&daily) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    plan.add_memory(&text);
+                }
+            }
+        }
+        collect_skills_from(plan, &workspace.join("skills"), None);
+        collect_skills_from(plan, &workspace.join(".agents/skills"), None);
+    }
+    collect_skills_from(plan, &source.join("skills"), None);
+    if let Some(home) = home_dir() {
+        collect_skills_from(plan, &home.join(".agents/skills"), None);
+    }
+    // Model mapping (`agents.defaults.model` string or `{primary}` object).
+    let model_raw = config
+        .pointer("/agents/defaults/model")
+        .and_then(|value| {
+            value
+                .as_str()
+                .or_else(|| value.get("primary").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    if let Some(model_raw) = model_raw {
+        let (provider, model) = match model_raw.split_once('/') {
+            Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
+                (provider.to_owned(), model.to_owned())
+            }
+            _ => ("auto".to_owned(), model_raw.to_owned()),
+        };
+        plan.model = Some((provider, model));
+    }
+    // Agent behavior mappings from the migration guide.
+    let defaults = config.pointer("/agents/defaults");
+    if let Some(defaults) = defaults {
+        if let Some(timeout) = defaults.get("timeoutSeconds").and_then(Value::as_u64) {
+            let max_turns = (timeout / 10).clamp(1, 200);
+            plan.config_updates
+                .push(("agent.max_turns".to_owned(), json!(max_turns)));
+        }
+        if let Some(verbose) = json_text(defaults, &["verboseDefault"]) {
+            let verbose = match verbose.to_ascii_lowercase().as_str() {
+                "off" => "off",
+                "full" => "full",
+                _ => "on",
+            };
+            plan.config_updates
+                .push(("agent.verbose".to_owned(), json!(verbose)));
+        }
+        if let Some(thinking) = json_text(defaults, &["thinkingDefault"]) {
+            let effort = match thinking.to_ascii_lowercase().as_str() {
+                "always" | "high" | "xhigh" => "high",
+                "auto" | "medium" | "adaptive" => "medium",
+                "off" | "low" | "none" | "minimal" => "low",
+                _ => "",
+            };
+            if !effort.is_empty() {
+                plan.config_updates
+                    .push(("agent.reasoning_effort".to_owned(), json!(effort)));
+            }
+        }
+        if let Some(compaction) = defaults.get("compaction") {
+            if let Some(mode) = json_text(compaction, &["mode"]) {
+                plan.config_updates.push((
+                    "compression.enabled".to_owned(),
+                    json!(!mode.eq_ignore_ascii_case("off")),
+                ));
+            }
+            if let Some(model) = json_text(compaction, &["model"]) {
+                plan.config_updates
+                    .push(("compression.summary_model".to_owned(), json!(model)));
+            }
+        }
+        if let Some(delay) = defaults.get("humanDelay") {
+            if let Some(mode) = json_text(delay, &["mode"]) {
+                plan.config_updates
+                    .push(("human_delay.mode".to_owned(), json!(mode)));
+            }
+            for (source_key, target) in [
+                ("minMs", "human_delay.min_ms"),
+                ("maxMs", "human_delay.max_ms"),
+            ] {
+                if let Some(value) = delay.get(source_key).and_then(Value::as_u64) {
+                    plan.config_updates.push((target.to_owned(), json!(value)));
+                }
+            }
+        }
+        if let Some(zone) = json_text(defaults, &["userTimezone"]) {
+            plan.config_updates
+                .push(("timezone".to_owned(), json!(zone)));
+        }
+        if config
+            .pointer("/agents/defaults/sandbox/backend")
+            .and_then(Value::as_str)
+            .is_some_and(|backend| backend.eq_ignore_ascii_case("docker"))
+        {
+            plan.config_updates
+                .push(("terminal.backend".to_owned(), json!("docker")));
+            if let Some(image) = config
+                .pointer("/agents/defaults/sandbox/docker/image")
+                .and_then(Value::as_str)
+                .filter(|image| !image.trim().is_empty())
+            {
+                plan.config_updates
+                    .push(("terminal.docker_image".to_owned(), json!(image)));
+            }
+        }
+        if let Some(cwd) = json_text(defaults, &["workspace"]) {
+            plan.config_updates
+                .push(("terminal.cwd".to_owned(), json!(cwd)));
+        }
+    }
+    if let Some(timeout) = config
+        .pointer("/tools/exec/timeoutSec")
+        .and_then(Value::as_u64)
+    {
+        plan.config_updates
+            .push(("terminal.timeout".to_owned(), json!(timeout)));
+    }
+    if let Some(mode) = config
+        .pointer("/approvals/exec/mode")
+        .and_then(Value::as_str)
+    {
+        let mapped = match mode.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some("off"),
+            "always" => Some("manual"),
+            "smart" => Some("smart"),
+            _ => None,
+        };
+        if let Some(mapped) = mapped {
+            plan.config_updates
+                .push(("approvals.mode".to_owned(), json!(mapped)));
+        }
+    }
+    if let Some(cdp) = config.pointer("/browser/cdpUrl").and_then(Value::as_str)
+        && !cdp.trim().is_empty()
+    {
+        plan.config_updates
+            .push(("browser.cdp_url".to_owned(), json!(cdp.trim())));
+    }
+    if let Some(headless) = config.pointer("/browser/headless").and_then(Value::as_bool) {
+        plan.config_updates
+            .push(("browser.headless".to_owned(), json!(headless)));
+    }
+    // MCP servers.
+    for pointer in ["/mcp/servers", "/mcpServers", "/mcp_servers"] {
+        if let Some(map) = config.pointer(pointer).and_then(Value::as_object) {
+            add_mcp_map(plan, map);
+        }
+    }
+    // Allowlisted secrets behind --migrate-secrets.
+    let mut secret_candidates: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(env) = config.get("env") {
+        let sources = [env.get("vars").and_then(Value::as_object), env.as_object()];
+        for source in sources.into_iter().flatten() {
+            for name in OPENCLAW_ALLOWED_ENV {
+                if let Some(value) = source.get(name).and_then(Value::as_str)
+                    && !value.trim().is_empty()
+                {
+                    secret_candidates.insert(name.to_owned(), value.trim().to_owned());
+                }
+            }
+        }
+    }
+    if let Some(providers) = config
+        .pointer("/models/providers")
+        .and_then(Value::as_object)
+    {
+        for (provider, block) in providers {
+            let Some(api_key) = block.get("apiKey").and_then(Value::as_str) else {
+                continue;
+            };
+            let key_name = match provider.to_ascii_lowercase().as_str() {
+                "openrouter" => "OPENROUTER_API_KEY",
+                "openai" => "OPENAI_API_KEY",
+                "anthropic" => "ANTHROPIC_API_KEY",
+                "deepseek" => "DEEPSEEK_API_KEY",
+                "gemini" | "google" => "GEMINI_API_KEY",
+                "zai" => "ZAI_API_KEY",
+                "minimax" => "MINIMAX_API_KEY",
+                "elevenlabs" => "ELEVENLABS_API_KEY",
+                _ => continue,
+            };
+            if !api_key.trim().is_empty() {
+                secret_candidates.insert(key_name.to_owned(), api_key.trim().to_owned());
+            }
+        }
+    }
+    if let Some(token) = config
+        .pointer("/channels/telegram/botToken")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            config
+                .pointer("/channels/telegram/accounts/default/botToken")
+                .and_then(Value::as_str)
+        })
+        .filter(|token| !token.trim().is_empty())
+    {
+        secret_candidates.insert("TELEGRAM_BOT_TOKEN".to_owned(), token.trim().to_owned());
+    }
+    if let Ok(env_text) = fs::read_to_string(source.join(".env")) {
+        let parsed = hermes_config::credentials::parse_env_map(&env_text);
+        for name in OPENCLAW_ALLOWED_ENV {
+            if let Some(value) = parsed.get(name).filter(|value| !value.trim().is_empty()) {
+                secret_candidates.insert(name.to_owned(), value.trim().to_owned());
+            }
+        }
+    }
+    if args.migrate_secrets {
+        plan.env_values = secret_candidates;
+    } else if !secret_candidates.is_empty() {
+        plan.warnings.push(format!(
+            "{} API key/token candidate(s) were not imported (pass --migrate-secrets to copy allowlisted ones)",
+            secret_candidates.len()
+        ));
+    }
+    Ok(())
+}
+
+fn credential_key_in(value: &Value, mcp_depth: u8) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if !(mcp_depth >= 2 && matches!(key.as_str(), "env" | "headers")) {
+                    let is_metadata = mcp_depth == 1;
+                    let next_depth = if matches!(key.as_str(), "mcp_servers" | "mcpServers") {
+                        mcp_depth.max(1)
+                    } else if mcp_depth == 1 {
+                        2
+                    } else {
+                        mcp_depth
+                    };
+                    if !is_metadata && is_secret_name(key) && !value.is_null() {
+                        return Some(key.clone());
+                    }
+                    if let Some(found) = credential_key_in(value, next_depth) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| credential_key_in(item, mcp_depth)),
+        _ => None,
+    }
+}
+
+fn has_credential_looking_keys(value: &Value) -> Option<String> {
+    credential_key_in(value, 0)
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::String(text)) if !text.trim().is_empty() => vec![text.trim().to_owned()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+                Value::Object(map) => map
+                    .get("content")
+                    .or_else(|| map.get("text"))
+                    .or_else(|| map.get("memory"))
+                    .or_else(|| map.get("value"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn build_grok_bot(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
+    if !plan.source.is_file() {
+        bail!(
+            "Grok Bot export not found at {}. Ask a Bot to export itself (it writes grok-bot-export.json), then run `hermes migrate grok-bot --source <file>`.",
+            plan.source.display()
+        );
+    }
+    let text = fs::read_to_string(&plan.source)
+        .with_context(|| format!("read {}", plan.source.display()))?;
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .context("Grok Bot export is not valid JSON")?;
+    if let Some(key) = has_credential_looking_keys(&value) {
+        bail!(
+            "Grok Bot export carries credential-looking key '{key}'; refusing to import it. Remove credentials from the export first."
+        );
+    }
+    let data = if args.bots.is_empty() {
+        &value
+    } else {
+        let wanted = &args.bots[0];
+        value
+            .get("bots")
+            .and_then(Value::as_array)
+            .and_then(|bots| {
+                bots.iter().find(|bot| {
+                    bot.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+                })
+            })
+            .ok_or_else(|| anyhow::anyhow!("Grok Bot export has no bot named '{wanted}'"))?
+    };
+    if let Some(instructions) = json_text(data, &["instructions", "soul", "role", "system_prompt"])
+        .or_else(|| data.pointer("/bot/instructions").and_then(Value::as_str))
+    {
+        plan.soul = Some(instructions.to_owned());
+    }
+    for key in ["memories", "memory"] {
+        for entry in string_list(data.get(key)) {
+            if !plan.memory.contains(&entry) {
+                plan.memory.push(entry);
+            }
+        }
+    }
+    for key in ["user_facts", "facts", "user", "user_profile"] {
+        for entry in string_list(data.get(key)) {
+            if !plan.user.contains(&entry) {
+                plan.user.push(entry);
+            }
+        }
+    }
+    for key in ["mcp_servers", "mcpServers"] {
+        if let Some(map) = data.get(key).and_then(Value::as_object) {
+            add_mcp_map(plan, map);
+        }
+    }
+    let routines_warning = if args.activate_routines {
+        "Grok Bot routine(s) are not imported by this bounded port (--activate-routines ignored)"
+    } else {
+        "Grok Bot routine(s) are not imported by this bounded port; they stay in Grok Bot"
+    };
+    if let Some(routines) = data
+        .get("routines")
+        .or_else(|| data.get("scheduled_routines"))
+        .and_then(Value::as_array)
+        .filter(|routines| !routines.is_empty())
+    {
+        plan.warnings
+            .push(format!("{} {routines_warning}", routines.len()));
+    }
+    if let Some(skills) = data.get("skills").and_then(Value::as_array) {
+        for skill in skills {
+            let Some(item) = skill.as_object() else {
+                continue;
+            };
+            let Some(name) = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            if let Some(files) = item.get("files").and_then(Value::as_object) {
+                let mut entries = BTreeMap::new();
+                for (path, content) in files {
+                    if let Some(content) = content.as_str() {
+                        if safe_relative_path(path).is_some() {
+                            entries.insert(path.clone(), content.to_owned());
+                        } else {
+                            plan.warnings
+                                .push(format!("skipped unsafe skill file path '{path}'"));
+                        }
+                    }
+                }
+                if !entries.is_empty() {
+                    plan.skills.push(SkillImport {
+                        name: name.to_owned(),
+                        source: SkillSource::Files(entries),
+                    });
+                }
+            } else if let Some(path) = item.get("path").and_then(Value::as_str) {
+                let dir = Path::new(path);
+                let dir = if dir.is_absolute() {
+                    dir.to_path_buf()
+                } else {
+                    plan.source
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(dir)
+                };
+                if dir.is_dir() {
+                    plan.skills.push(SkillImport {
+                        name: name.to_owned(),
+                        source: SkillSource::Dir(dir),
+                    });
+                }
+            } else {
+                plan.warnings.push(format!(
+                    "Grok Bot skill '{name}' carries no files or path; skipped"
+                ));
+            }
+        }
+    }
+    plan.digest_source = Some(plan.source.display().to_string());
+    Ok(())
+}
+
+fn build_openbot(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
+    let source = plan.source.clone();
+    let agents_root = if source.join("Agents").is_dir() {
+        source.join("Agents")
+    } else if source.join("openbot.db").is_file() {
+        bail!(
+            "OpenBot database import is not ported; point --source at an exported OpenBot Agents workspace directory"
+        );
+    } else {
+        source.clone()
+    };
+    let entries =
+        fs::read_dir(&agents_root).with_context(|| format!("read {}", agents_root.display()))?;
+    let mut agents: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    agents.sort();
+    if agents.is_empty() {
+        bail!(
+            "No OpenBot agent workspaces found under {}",
+            agents_root.display()
+        );
+    }
+    for agent in agents {
+        let Some(name) = agent.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !args.bots.is_empty()
+            && !args
+                .bots
+                .iter()
+                .any(|wanted| wanted.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(agent.join("AGENTS.md"))
+            .or_else(|_| fs::read_to_string(agent.join("SOUL.md")))
+        {
+            if plan.soul.is_none() {
+                plan.soul = Some(text);
+            } else {
+                plan.add_memory(&text);
+            }
+        }
+        for relative in ["MEMORY.md", "memories/MEMORY.md"] {
+            if let Ok(text) = fs::read_to_string(agent.join(relative)) {
+                plan.add_memory(&text);
+            }
+        }
+        if let Ok(text) = fs::read_to_string(agent.join("USER.md")) {
+            plan.add_user(&text);
+        }
+        collect_skills_from(plan, &agent.join("skills"), None);
+        if let Some(config) = read_json_optional(&agent.join("config.json"), plan)
+            && let Some(map) = config.get("mcpServers").and_then(Value::as_object)
+        {
+            add_mcp_map(plan, map);
+        }
+    }
+    if args.activate_routines {
+        plan.warnings
+            .push("OpenBot routine activation is not imported by this bounded port".to_owned());
+    }
+    if source.join("openbot.db").is_file() {
+        plan.warnings
+            .push("OpenBot database chats and schedules are not imported".to_owned());
+    }
+    Ok(())
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn safe_relative_path(path: &str) -> Option<PathBuf> {
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        out.push(part);
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn plan_for(root: &Path, agent: &'static str, args: &AgentImportArgs) -> Result<ImportPlan> {
+    let source = IMPORT_SOURCES
+        .iter()
+        .find(|source| source.name == agent)
+        .ok_or_else(|| anyhow::anyhow!("unknown agent '{agent}'"))?;
+    let explicit_source = args
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|source| !source.is_empty())
+        .map(expand_tilde);
+    let detected = if let Some(path) = explicit_source {
+        path
+    } else {
+        let home = home_dir().context("HOME is not set")?;
+        source
+            .dirs
+            .iter()
+            .map(|dir| home.join(dir))
+            .find(|path| path.is_dir())
+            .or_else(|| {
+                source
+                    .exports
+                    .iter()
+                    .find_map(|pattern| export_matches(&home, pattern).into_iter().next())
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No {} setup found on this computer. Use --source <path> to point at one.",
+                    source.label
+                )
+            })?
+    };
+    if !detected.exists() {
+        bail!(
+            "Source for {} does not exist at {}",
+            source.label,
+            detected.display()
+        );
+    }
+    let _ = root;
+    let mut plan = ImportPlan::new(source.name, source.label, detected);
+    match source.name {
+        "claude-code" => build_claude_code(&mut plan, args)?,
+        "codex" => build_codex(&mut plan)?,
+        "cursor" => build_cursor(&mut plan)?,
+        "openclaw" => build_openclaw(&mut plan, args)?,
+        "grok-bot" => build_grok_bot(&mut plan, args)?,
+        "openbot" => build_openbot(&mut plan, args)?,
+        _ => bail!("unknown agent '{}'", source.name),
+    }
+    Ok(plan)
+}
+
+fn print_preview(plan: &ImportPlan) {
+    println!("\n\u{25c6} Import preview ({})", plan.label);
+    println!("  Source: {}", display_home_path(&plan.source));
+    if !plan.memory.is_empty() {
+        println!("  \u{2713} memory: {} entry(ies)", plan.memory.len());
+    }
+    if !plan.user.is_empty() {
+        println!("  \u{2713} user profile: {} entry(ies)", plan.user.len());
+    }
+    if plan.soul.is_some() {
+        println!("  \u{2713} SOUL.md persona");
+    }
+    if !plan.allowlist.is_empty() {
+        println!(
+            "  \u{2713} command_allowlist: {}",
+            plan.allowlist.join(", ")
+        );
+    }
+    if !plan.deny.is_empty() {
+        println!("  \u{2713} approvals.deny: {}", plan.deny.join(", "));
+    }
+    if let Some((provider, model)) = &plan.model {
+        println!("  \u{2713} model: {provider}/{model}");
+    }
+    for (key, value) in &plan.config_updates {
+        if !matches!(value, Value::String(text) if text.is_empty()) {
+            println!("  \u{2713} config: {key} = {}", compact_value(value));
+        }
+    }
+    for server in plan.mcp_servers.keys() {
+        println!("  \u{2713} MCP server: {server}");
+    }
+    for skill in &plan.skills {
+        println!("  \u{2713} skill: {}", skill.name);
+    }
+    if !plan.env_values.is_empty() {
+        println!(
+            "  \u{2713} .env keys: {}",
+            plan.env_values
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    for stripped in &plan.stripped_secrets {
+        println!("  \u{26a0} stripped secret-like MCP value: {stripped}");
+    }
+    for warning in &plan.warnings {
+        println!("  \u{26a0} {warning}");
+    }
+}
+
+fn compact_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn confirm_apply(args: &AgentImportArgs) -> bool {
+    if args.yes {
+        return true;
+    }
+    if is_noninteractive() {
+        println!("Re-run with --yes to apply.");
+        return false;
+    }
+    print!("Proceed with import? [y/N] ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn merge_memory_file(path: &Path, new_entries: &[String]) -> Result<usize> {
+    if new_entries.is_empty() {
+        return Ok(0);
+    }
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut entries: Vec<String> = existing
+        .split("\n\u{00a7}\n")
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut added = 0usize;
+    for entry in new_entries {
+        if !entries.contains(entry) {
+            entries.push(entry.clone());
+            added += 1;
+        }
+    }
+    if added > 0 {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut temp =
+            tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        temp.write_all(entries.join("\n\u{00a7}\n").as_bytes())?;
+        temp.persist(path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("write {}", path.display()))?;
+    }
+    Ok(added)
+}
+
+fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        let to = destination.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &to)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_inline_skill(destination: &Path, files: &BTreeMap<String, String>) -> Result<()> {
+    fs::create_dir_all(destination)?;
+    for (relative, content) in files {
+        let Some(relative) = safe_relative_path(relative) else {
+            continue;
+        };
+        let target = destination.join(relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(target, content)?;
+    }
+    Ok(())
+}
+
+fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
+    fs::create_dir_all(root)?;
+    let mut warnings = Vec::new();
+    let added_memory = merge_memory_file(&root.join("memories/MEMORY.md"), &plan.memory)?;
+    let added_user = merge_memory_file(&root.join("memories/USER.md"), &plan.user)?;
+    if let Some(soul) = &plan.soul {
+        let target = root.join("SOUL.md");
+        let existing = fs::read_to_string(&target).unwrap_or_default();
+        if existing.trim().is_empty()
+            || existing == hermes_config::profile_config::DEFAULT_SOUL_MD
+            || overwrite
+        {
+            hermes_config::profile_config::write_soul(root, soul)?;
+        } else {
+            warnings
+                .push("SOUL.md already customized; kept (use --overwrite to replace)".to_owned());
+            merge_memory_file(&root.join("memories/MEMORY.md"), &[soul.trim().to_owned()])?;
+        }
+    }
+    // Skills.
+    let mut imported_skills = Vec::new();
+    for skill in &plan.skills {
+        let destination = root
+            .join("skills")
+            .join(format!("{}-imports", plan.agent))
+            .join(&skill.name);
+        if destination.exists() && !overwrite {
+            warnings.push(format!(
+                "skill '{}' already exists; kept (use --overwrite to replace)",
+                skill.name
+            ));
+            continue;
+        }
+        if destination.exists() {
+            fs::remove_dir_all(&destination)?;
+        }
+        match &skill.source {
+            SkillSource::Dir(source) => copy_tree(source, &destination)?,
+            SkillSource::Files(files) => write_inline_skill(&destination, files)?,
+        }
+        imported_skills.push(skill.name.clone());
+    }
+    // Config updates (one atomic config write).
+    let mut config_text = hermes_config::profile_config::read_config(root)?;
+    if config_text.trim().is_empty() {
+        config_text = "model:\n  provider: auto\n  default: \"\"\n".to_owned();
+    }
+    let mut updated = config_text.trim_start_matches('\u{feff}').to_owned();
+    if let Some((provider, model)) = &plan.model {
+        updated = hermes_config::document::set_text(
+            &updated,
+            "model.provider",
+            &Value::String(provider.clone()),
+            false,
+        )?;
+        updated = hermes_config::document::set_text(
+            &updated,
+            "model.default",
+            &Value::String(model.clone()),
+            false,
+        )?;
+    }
+    for (path, value) in &plan.config_updates {
+        updated = hermes_config::document::set_text(&updated, path, value, false)?;
+    }
+    for (path, incoming) in [
+        ("command_allowlist", &plan.allowlist),
+        ("approvals.deny", &plan.deny),
+    ] {
+        if incoming.is_empty() {
+            continue;
+        }
+        let parsed = hermes_config::document::parse_document(&updated).unwrap_or(Value::Null);
+        let mut merged: Vec<String> = hermes_config::document::get_path(&parsed, path)
+            .ok()
+            .flatten()
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for item in incoming {
+            if !merged.contains(item) {
+                merged.push(item.clone());
+            }
+        }
+        updated = hermes_config::document::set_text(
+            &updated,
+            path,
+            &Value::Array(merged.into_iter().map(Value::String).collect()),
+            false,
+        )?;
+    }
+    if !plan.mcp_servers.is_empty() {
+        let parsed = hermes_config::document::parse_document(&updated).unwrap_or(Value::Null);
+        let mut mcp = parsed
+            .get("mcp_servers")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut wrote = false;
+        for (server, entry) in &plan.mcp_servers {
+            if mcp.contains_key(server) && !overwrite {
+                warnings.push(format!(
+                    "MCP server '{server}' already exists; kept (use --overwrite to replace)"
+                ));
+                continue;
+            }
+            mcp.insert(server.clone(), entry.clone());
+            wrote = true;
+        }
+        if wrote {
+            updated = hermes_config::document::set_text(
+                &updated,
+                "mcp_servers",
+                &Value::Object(mcp),
+                false,
+            )?;
+        }
+    }
+    if updated != config_text {
+        hermes_config::profile_config::write_config_text(root, &updated)?;
+    }
+    for (key, value) in &plan.env_values {
+        if let Err(error) = hermes_config::env_file::set_env_value(root, key, value) {
+            warnings.push(format!("could not set {key}: {error}"));
+        }
+    }
+    // Register the external source for sync (Claude Code / Codex / Cursor).
+    if let Some(digest) = &plan.digest
+        && let Some(source) = &plan.digest_source
+    {
+        let manifest_path = root.join("import-sync.json");
+        let mut manifest = fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        manifest
+            .entry("version".to_owned())
+            .or_insert_with(|| json!(1));
+        let agents = manifest
+            .entry("agents".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !agents.is_object() {
+            *agents = Value::Object(Map::new());
+        }
+        let last_import = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        if let Some(agents) = agents.as_object_mut() {
+            agents.insert(
+                plan.agent.to_owned(),
+                json!({
+                    "source": source,
+                    "digest": digest,
+                    "overwrite": overwrite,
+                    "last_import": last_import,
+                    "imported_skills": imported_skills,
+                }),
+            );
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(root)?;
+        temp.write_all(
+            (serde_json::to_string_pretty(&Value::Object(manifest))? + "\n").as_bytes(),
+        )?;
+        temp.persist(&manifest_path).map_err(|error| error.error)?;
+    }
+    println!(
+        "\u{2713} Imported {} setup into {} ({} memory, {} user, {} MCP server(s), {} skill(s))",
+        plan.label,
+        display_home_path(root),
+        added_memory,
+        added_user,
+        plan.mcp_servers.len(),
+        imported_skills.len()
+    );
+    for warning in warnings {
+        println!("  \u{26a0} {warning}");
+    }
+    println!();
+    Ok(())
+}
+
+/// `hermes migrate <agent>`: preview, confirm (unless `--yes`) and apply a bounded local import.
+pub fn run_named(root: &Path, agent: &str, args: AgentImportArgs) -> Result<i32> {
+    let Some(source) = IMPORT_SOURCES.iter().find(|source| source.name == agent) else {
+        bail!("unknown agent '{agent}'");
+    };
+    let plan = plan_for(root, source.name, &args)?;
+    print_preview(&plan);
+    if args.dry_run {
+        println!("Dry run \u{2014} no changes written.");
+        return Ok(0);
+    }
+    if !confirm_apply(&args) {
+        println!("Import cancelled.");
+        return Ok(0);
+    }
+    apply_plan(root, &plan, args.overwrite)?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_patterns_convert_bash_prefix_rules() {
+        assert_eq!(
+            permission_pattern("Bash(npm run test:*)").as_deref(),
+            Some("npm run test*")
+        );
+        assert_eq!(
+            permission_pattern("Bash(git status)").as_deref(),
+            Some("git status")
+        );
+        assert_eq!(permission_pattern("Read(./secret)"), None);
+    }
+
+    #[test]
+    fn mcp_sanitizer_strips_secret_like_env_and_headers() {
+        let mut stripped = Vec::new();
+        let entry = sanitize_mcp_entry(
+            "demo",
+            &json!({
+                "command": "npx",
+                "env": {"API_KEY": "secret", "MODE": "safe", "GITHUB_TOKEN": "t"},
+                "headers": {"Authorization": "Bearer x", "X-Trace": "1"},
+            }),
+            &mut stripped,
+        )
+        .unwrap();
+        assert_eq!(entry["env"], json!({"MODE": "safe"}));
+        assert_eq!(entry["headers"], json!({"X-Trace": "1"}));
+        assert!(stripped.contains(&"demo.env.API_KEY".to_owned()));
+        assert!(stripped.contains(&"demo.env.GITHUB_TOKEN".to_owned()));
+        assert!(stripped.contains(&"demo.headers.Authorization".to_owned()));
+        assert!(!entry.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn memory_entries_split_delimiter_and_paragraphs() {
+        assert_eq!(split_memory_entries("a\n\u{00a7}\nb"), vec!["a", "b"]);
+        assert_eq!(split_memory_entries("one\n\ntwo"), vec!["one", "two"]);
+        assert!(split_memory_entries("  ").is_empty());
+    }
+}

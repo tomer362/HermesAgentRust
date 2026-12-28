@@ -29,6 +29,9 @@ pub struct TuiState {
     pub theme: Option<String>,
     #[serde(default)]
     pub queues: BTreeMap<String, Vec<String>>,
+    /// Footer status-bar mode (`full` / `compact` / `off`); missing means full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_bar: Option<String>,
 }
 
 fn state_version() -> u32 {
@@ -41,6 +44,7 @@ impl TuiState {
             version: STATE_VERSION,
             theme: None,
             queues: BTreeMap::new(),
+            status_bar: None,
         }
     }
 
@@ -68,6 +72,14 @@ impl TuiState {
 
     pub fn set_theme(&mut self, name: ThemeName) {
         self.theme = Some(name.label().to_owned());
+    }
+
+    pub fn status_bar_mode(&self) -> Option<&str> {
+        self.status_bar.as_deref()
+    }
+
+    pub fn set_status_bar(&mut self, mode: &str) {
+        self.status_bar = Some(mode.to_owned());
     }
 
     pub fn queue_for(&self, key: &str) -> Vec<String> {
@@ -214,11 +226,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = TuiState::new();
         state.set_theme(ThemeName::Light);
+        state.set_status_bar("compact");
         state.set_queue("sess-a", &["one".to_owned(), "two".to_owned()]);
         state.set_queue("sess-b", &[]);
         state.save(dir.path()).unwrap();
         let loaded = TuiState::load(dir.path());
         assert_eq!(loaded.theme_name(), Some(ThemeName::Light));
+        assert_eq!(loaded.status_bar_mode(), Some("compact"));
         assert_eq!(loaded.queue_for("sess-a"), vec!["one", "two"]);
         assert!(loaded.queue_for("sess-b").is_empty());
         assert!(!loaded.queues.contains_key("sess-b"));

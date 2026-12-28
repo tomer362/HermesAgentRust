@@ -291,6 +291,8 @@ pub(crate) fn clone_config_into(source: &Path, staging: &Path, sync_imports: boo
         )?;
     }
     if sync_imports {
+        // A plain file at the profile root written by the agent-importers plugin; it points at
+        // external agent trees, never at the source profile.
         copy_file_if_present(source, staging, "import-sync.json")?;
     }
     Ok(())

@@ -32,6 +32,7 @@ hermes-gateway.workspace = true
 hermes-acp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml = { version = "0.8.23", default-features = false, features = ["parse"] }
 saphyr = { version = "0.4.1", default-features = false }
 saphyr-parser = "0.4.1"
 sha2.workspace = true
@@ -39,7 +40,6 @@ subtle = "2.6"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
-toml = { version = "0.8.23", default-features = false, features = ["parse"] }
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
