@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use hermes_config::terminal::TerminalConfig;
 
 use crate::backend::{BACKEND_NAMES, ExecError};
-use crate::docker::{DockerBackend, DockerConfig};
+use crate::docker::{docker_runtime_name, docker_runtime_start_hint};
 use crate::remote::vercel::{DEFAULT_DISK_MB, SUPPORTED_RUNTIMES, is_supported_runtime};
 
 pub const DEFAULT_MODAL_MODE: &str = "auto";
@@ -28,6 +28,11 @@ pub trait RequirementProbe {
     /// True when an injected runner/adapter exists for this backend (tests / custom hosts).
     fn has_runner(&self, _backend: &str) -> bool {
         false
+    }
+    /// Resolve the Docker/Podman executable (`find_docker` install-location fallback on hosts).
+    fn find_docker(&self) -> Option<PathBuf> {
+        self.find_binary("docker")
+            .or_else(|| self.find_binary("podman"))
     }
     fn home_file_exists(&self, relative: &str) -> bool {
         home_dir().join(relative).exists()
@@ -64,6 +69,10 @@ impl RequirementProbe for HostProbe {
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    fn find_docker(&self) -> Option<PathBuf> {
+        crate::docker::find_docker()
     }
 }
 
@@ -335,8 +344,37 @@ fn check_daytona(config: &TerminalConfig, probe: &dyn RequirementProbe) -> Resul
     Ok(())
 }
 
-fn check_docker() -> Result<(), ExecError> {
-    DockerBackend::new(DockerConfig::default()).check_requirements()
+fn check_docker(probe: &dyn RequirementProbe) -> Result<(), ExecError> {
+    let Some(docker) = probe.find_docker() else {
+        return Err(ExecError::Unavailable {
+            reason: "Docker is not installed — no docker executable in PATH or the usual install locations".to_owned(),
+            hint: "Install Docker or Podman, or run `hermes setup terminal` to switch backend.".to_owned(),
+        });
+    };
+    if !probe.probe_binary(&docker, "version") {
+        let runtime = docker_runtime_name(&docker);
+        let hint = docker_runtime_start_hint(&docker);
+        let reason = if runtime == "Docker" {
+            format!(
+                "Docker is installed but the Docker daemon is not running (`{} version` failed)",
+                docker.display()
+            )
+        } else {
+            format!(
+                "{runtime} is installed but not reachable (`{} version` failed)",
+                docker.display()
+            )
+        };
+        return Err(ExecError::Unavailable {
+            reason,
+            hint: format!(
+                "{}{}, or run `hermes setup terminal` to switch backend.",
+                hint[..1].to_uppercase(),
+                &hint[1..]
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Structured requirement status for doctor and `hermes tools terminal`: the backend, whether
@@ -403,7 +441,7 @@ fn requirement_details(
             } else {
                 config.ssh_key.trim().to_owned()
             };
-            vec![
+            let mut details = vec![
                 ("SSH target".into(), target),
                 ("SSH key".into(), key),
                 (
@@ -422,7 +460,14 @@ fn requirement_details(
                         }
                     ),
                 ),
-            ]
+            ];
+            if !config.ssh_agent.trim().is_empty() {
+                details.push(("SSH agent".into(), config.ssh_agent.trim().to_owned()));
+            }
+            if !config.ssh_options.is_empty() {
+                details.push(("SSH options".into(), config.ssh_options.join(", ")));
+            }
+            details
         }
         "modal" => {
             let state = modal_state_for(config, probe);
@@ -522,8 +567,11 @@ fn requirement_details(
         "docker" => vec![
             (
                 "Docker CLI".into(),
-                if probe.find_binary("docker").is_some() {
-                    "found (daemon probe runs on requirement check)".into()
+                if let Some(docker) = probe.find_docker() {
+                    format!(
+                        "found ({}, daemon probe runs on requirement check)",
+                        docker_runtime_name(&docker)
+                    )
                 } else {
                     "missing".into()
                 },
@@ -567,7 +615,7 @@ pub fn check_requirements_with(
     let name = if name.is_empty() { "local" } else { name };
     match name {
         "local" => Ok(()),
-        "docker" => check_docker(),
+        "docker" => check_docker(probe),
         "ssh" => check_ssh(config, probe),
         "modal" => check_modal(config, probe),
         "vercel_sandbox" => check_vercel(config, probe),
@@ -661,6 +709,8 @@ mod tests {
             ssh_host: "box".into(),
             ssh_user: "dev".into(),
             ssh_port: 2222,
+            ssh_agent: "/run/agent.sock".into(),
+            ssh_options: vec!["ServerAliveInterval=30".into()],
             ..TerminalConfig::default()
         };
         let error = check_requirements_with("ssh", &config, &probe).unwrap_err();
@@ -696,6 +746,69 @@ mod tests {
                 .detail_lines()
                 .iter()
                 .any(|line| line == "SSH client: ssh found, scp found"),
+            "{:?}",
+            report.details
+        );
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line == "SSH agent: /run/agent.sock"),
+            "{:?}",
+            report.details
+        );
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line == "SSH options: ServerAliveInterval=30"),
+            "{:?}",
+            report.details
+        );
+    }
+
+    #[test]
+    fn docker_requirements_use_injectable_binary_and_version_probe() {
+        let config = TerminalConfig::default();
+        let probe = FakeProbe::default();
+        let error = check_requirements_with("docker", &config, &probe).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Docker is not installed — no docker executable"),
+            "{error}"
+        );
+        let mut stopped = FakeProbe::default();
+        stopped.binaries.insert("docker".into(), true);
+        let error = check_requirements_with("docker", &config, &stopped).unwrap_err();
+        assert!(
+            error.to_string().contains("Docker daemon is not running"),
+            "{error}"
+        );
+        let report = check_requirement_report_with("docker", &config, &stopped);
+        assert!(!report.available);
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line
+                    == "Docker CLI: found (Docker, daemon probe runs on requirement check)"),
+            "{:?}",
+            report.details
+        );
+        let mut ready = FakeProbe::default();
+        ready.binaries.insert("podman".into(), true);
+        ready
+            .probe_results
+            .insert("/fake/podman version".into(), true);
+        assert!(check_requirements_with("docker", &config, &ready).is_ok());
+        let report = check_requirement_report_with("docker", &config, &ready);
+        assert!(report.available);
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line.starts_with("Docker CLI: found (Podman,")),
             "{:?}",
             report.details
         );

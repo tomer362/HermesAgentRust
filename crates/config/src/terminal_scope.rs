@@ -204,6 +204,9 @@ fn default_env_value(config: &TerminalConfig, key: &str) -> String {
         "ssh_port" => config.ssh_port.to_string(),
         "ssh_key" => config.ssh_key.clone(),
         "ssh_persistent" => bool_text(config.ssh_persistent),
+        "ssh_agent" => config.ssh_agent.clone(),
+        "ssh_options" => json_text(&config.ssh_options),
+        "credential_files" => json_text(&config.credential_files),
         "env_passthrough" => json_text(&config.env_passthrough),
         "shell_init_files" => json_text(&config.shell_init_files),
         "auto_source_bashrc" => bool_text(config.auto_source_bashrc),
@@ -390,7 +393,7 @@ mod tests {
             ),
             (
                 "config.yaml",
-                "terminal:\n  backend: ssh\n  ssh_host: box\n  ssh_user: dev\n  docker_forward_env: [TOKEN, HOME]\n  docker_env:\n    FOO: bar\n  docker_image: pinned/img:1\n",
+                "terminal:\n  backend: ssh\n  ssh_host: box\n  ssh_user: dev\n  ssh_agent: /run/agent.sock\n  ssh_options: [ServerAliveInterval=15]\n  credential_files: [creds/oauth.json]\n  docker_forward_env: [TOKEN, HOME]\n  docker_env:\n    FOO: bar\n  docker_image: pinned/img:1\n",
             ),
         ]);
         let scope = build_profile_terminal_scope(home.path(), None).unwrap();
@@ -399,6 +402,12 @@ mod tests {
         assert_eq!(scope["TERMINAL_SSH_PORT"], "22");
         assert_eq!(scope["TERMINAL_SSH_USER"], "dev");
         assert_eq!(scope["TERMINAL_SSH_KEY"], "");
+        assert_eq!(scope["TERMINAL_SSH_AGENT"], "/run/agent.sock");
+        assert_eq!(
+            scope["TERMINAL_SSH_OPTIONS"],
+            "[\"ServerAliveInterval=15\"]"
+        );
+        assert_eq!(scope["TERMINAL_CREDENTIAL_FILES"], "[\"creds/oauth.json\"]");
         assert_eq!(scope["TERMINAL_DOCKER_IMAGE_PINNED"], "1");
         assert_eq!(scope["TERMINAL_DOCKER_IMAGE"], "pinned/img:1");
         assert_eq!(
@@ -417,6 +426,9 @@ mod tests {
         let other = profile(&[("config.yaml", "terminal:\n  backend: local\n")]);
         let other_scope = build_profile_terminal_scope(other.path(), None).unwrap();
         assert_eq!(other_scope["TERMINAL_SSH_HOST"], "");
+        assert_eq!(other_scope["TERMINAL_SSH_AGENT"], "");
+        assert_eq!(other_scope["TERMINAL_SSH_OPTIONS"], "[]");
+        assert_eq!(other_scope["TERMINAL_CREDENTIAL_FILES"], "[]");
         assert_eq!(other_scope["TERMINAL_DOCKER_VOLUMES"], "[]");
         assert_eq!(other_scope["TERMINAL_DOCKER_SHARED_CONTAINER_KEY"], "");
         assert_eq!(other_scope["TERMINAL_DOCKER_IMAGE_PINNED"], "0");

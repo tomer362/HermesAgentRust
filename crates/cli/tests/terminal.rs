@@ -116,6 +116,42 @@ impl Fixture {
 }
 
 #[test]
+fn chat_startup_surfaces_unavailable_terminal_backend_reason() {
+    let fixture = Fixture::new("terminal:\n  backend: ssh\n");
+    let reply = fixture.root.join("startup-reply.json");
+    std::fs::write(
+        &reply,
+        json!([{"reply":{"type":"text","chunks":["done"]}}]).to_string(),
+    )
+    .unwrap();
+    let output = fixture
+        .command()
+        .args(["chat", "-q", "go", "--fixture"])
+        .arg(&reply)
+        .args(["--toolset", "terminal", "--workspace"])
+        .arg(&fixture.home)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Terminal tool disabled"), "{stderr}");
+    assert!(
+        stderr.contains("the 'ssh' backend is not usable"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("SSH host and user are not configured"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("hermes doctor"), "{stderr}");
+}
+
+#[test]
 fn allowed_command_runs_in_the_workspace_and_reports_its_exit() {
     let fixture = Fixture::new("{}\n");
     let result = fixture.run(json!({"command": "pwd; echo out; echo err >&2; exit 3"}));

@@ -705,6 +705,150 @@ async fn degraded_mode_fail_returns_error_envelope_instead_of_warn() {
 }
 
 #[tokio::test]
+async fn durable_session_cwd_is_written_to_disk_and_reloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    let sub = workspace.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let first = terminal(&workspace, &profile);
+    first.use_session_scope("sess-cwd-disk");
+    let session = SessionId::try_from("sess-cwd-disk".to_owned()).unwrap();
+    let changed = run(
+        &first,
+        &session,
+        "d1",
+        json!({"command": format!("cd {}", sub.display())}),
+    )
+    .await;
+    assert_eq!(changed["exit_code"], 0, "{changed}");
+    let cwd_dir = profile.join("cache").join("terminal").join("session-cwd");
+    let records: Vec<PathBuf> = std::fs::read_dir(&cwd_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let body = std::fs::read_to_string(&records[0]).unwrap();
+    assert!(body.contains("sess-cwd-disk"), "{body}");
+    assert!(body.contains(&sub.display().to_string()), "{body}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&records[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let rebuilt = terminal(&workspace, &profile);
+    rebuilt.use_session_scope("sess-cwd-disk");
+    assert_eq!(
+        std::fs::canonicalize(rebuilt.session_cwd()).unwrap(),
+        sub.canonicalize().unwrap()
+    );
+    let other = terminal(&workspace, &profile);
+    other.use_session_scope("sess-other");
+    assert_eq!(
+        std::fs::canonicalize(other.session_cwd()).unwrap(),
+        workspace.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn startup_availability_notice_surfaces_backend_reason_and_hint_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "terminal:\n  backend: ssh\n").unwrap();
+    let notice = hermes_tools::terminal::startup_availability_notice(&profile).unwrap();
+    assert!(notice.contains("Terminal tool disabled"), "{notice}");
+    assert!(
+        notice.contains("the 'ssh' backend is not usable"),
+        "{notice}"
+    );
+    assert!(
+        notice.contains("SSH host and user are not configured"),
+        "{notice}"
+    );
+    assert!(notice.contains("hermes doctor"), "{notice}");
+    assert!(notice.contains("hermes setup terminal"), "{notice}");
+
+    std::fs::write(profile.join("config.yaml"), "terminal:\n  backend: local\n").unwrap();
+    assert!(hermes_tools::terminal::startup_availability_notice(&profile).is_none());
+}
+
+struct ProfileSyncRunner {
+    uploads: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+#[async_trait::async_trait]
+impl hermes_exec::SandboxRunner for ProfileSyncRunner {
+    async fn execute(
+        &self,
+        _request: &hermes_exec::RemoteRequest,
+    ) -> std::io::Result<hermes_exec::RemoteOutput> {
+        Ok(hermes_exec::RemoteOutput {
+            output: "remote-ok".to_owned(),
+            exit_code: 0,
+        })
+    }
+
+    fn remote_home(&self) -> Option<String> {
+        Some("/home/agent".to_owned())
+    }
+
+    async fn upload_file(
+        &self,
+        host_path: &std::path::Path,
+        remote_path: &str,
+    ) -> std::io::Result<()> {
+        self.uploads
+            .lock()
+            .unwrap()
+            .push((remote_path.to_owned(), std::fs::read(host_path)?));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cloud_backend_wires_profile_sync_into_injected_runner() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(profile.join("skills/demo")).unwrap();
+    std::fs::write(profile.join("skills/demo/SKILL.md"), "# cloud skill").unwrap();
+    std::fs::write(profile.join("cred.json"), "secret").unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "terminal:\n  backend: modal\n  modal_mode: direct\n  credential_files: [cred.json]\n",
+    )
+    .unwrap();
+    let runner = Arc::new(ProfileSyncRunner {
+        uploads: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut terminal = terminal(&workspace, &profile);
+    terminal.use_backend_runner("modal", runner.clone());
+    let session = SessionId::try_from("sess-cloud-sync".to_owned()).unwrap();
+    let result = run(&terminal, &session, "sync1", json!({"command": "echo hi"})).await;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    let uploads = runner.uploads.lock().unwrap();
+    assert!(
+        uploads.iter().any(|(path, bytes)| {
+            path == "/home/agent/.hermes/skills/demo/SKILL.md" && bytes == b"# cloud skill"
+        }),
+        "{uploads:?}"
+    );
+    assert!(
+        uploads
+            .iter()
+            .any(|(path, bytes)| path == "/home/agent/.hermes/cred.json" && bytes == b"secret"),
+        "{uploads:?}"
+    );
+}
+
+#[tokio::test]
 async fn verification_ledger_records_pipeline_evidence_and_persists_status() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("work");

@@ -17,6 +17,7 @@ pub mod registry;
 pub mod registry_output;
 pub mod remote;
 pub mod requirements;
+pub mod session_cwd;
 pub mod shell_secrets;
 pub mod shell_state;
 
@@ -58,6 +59,9 @@ pub use remote::daytona::{
     sandbox_name as daytona_sandbox_name, shaped_resources as daytona_shaped_resources,
 };
 pub use remote::modal::ModalConfig;
+pub use remote::profile_sync::{
+    ProfileSyncPlan, profile_sync_plan, profile_sync_plan as enumerate_profile_sync_files,
+};
 pub use remote::snapshots::SnapshotStore;
 pub use remote::ssh::{
     ControlSocketDir, SshBackend, SshConfig, coerce_ssh_remote_cwd, control_socket_path,
@@ -79,6 +83,7 @@ pub use requirements::{
     HostProbe, ModalBackendState, RequirementProbe, RequirementReport, coerce_modal_mode,
     resolve_modal_backend_state,
 };
+pub use session_cwd::{SESSION_CWD_MAX_AGE_SECONDS, SessionCwdStore};
 pub use shell_secrets::{SecretHandoff, secret_shaped_name};
 pub use shell_state::{
     ParsedOutput, ShellState, prepend_shell_init, resolve_shell_init_files,

@@ -1504,10 +1504,23 @@ impl Registry {
             .count()
     }
 
-    /// Refresh detached/recovered sessions and emit due heartbeats.
+    /// Refresh detached/recovered sessions, emit due heartbeats and prune expired finished
+    /// entries / receipts / output logs (deterministic tick seam for periodic hosts).
     pub fn tick(&self) {
         self.refresh_detached();
         self.heartbeat_tick();
+        let settings = self.shared.settings();
+        let now = settings.clock.now();
+        {
+            let mut inner = lock(&self.shared.inner);
+            prune(&mut inner, now);
+        }
+        if let Some(directory) = settings.results_dir.as_deref() {
+            self.shared.prune_results(directory, now);
+        }
+        if let Some(directory) = settings.output_dir.as_deref() {
+            prune_output_logs(directory, now);
+        }
     }
 
     fn detached_fate(
@@ -4495,5 +4508,66 @@ mod depth_tests {
                 .unwrap()
                 .contains("serving")
         );
+    }
+
+    #[tokio::test]
+    async fn tick_prunes_expired_finished_processes_receipts_and_output_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let results = dir.path().join("logs").join("process-results");
+        let outputs = dir.path().join("logs").join("process-output");
+        ensure_output_dir(&outputs).unwrap();
+        fs::create_dir_all(&results).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let old_receipt = results.join("proc_old.json");
+        fs::write(
+            &old_receipt,
+            serde_json::to_string(
+                &json!({"session_id":"proc_old","completed_at": now - RESULT_RETENTION_SECONDS - 100.0}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let fresh_receipt = results.join("proc_fresh.json");
+        fs::write(
+            &fresh_receipt,
+            serde_json::to_string(&json!({"session_id":"proc_fresh","completed_at": now})).unwrap(),
+        )
+        .unwrap();
+        let old_log = outputs.join("proc_old.log");
+        crate::registry_output::append_log(&old_log, "old\n").unwrap();
+        crate::registry_output::write_exit_marker(&old_log, 0).unwrap();
+        let old_time =
+            SystemTime::now() - Duration::from_secs((RESULT_RETENTION_SECONDS as u64) + 120);
+        for path in [&old_log, &exit_path(&old_log)] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+
+        let clock = Arc::new(ManualClock::new(now));
+        let registry = Registry::default()
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_results_dir(&results)
+            .with_output_dir(&outputs);
+        let backend = FakeBackend::new("fake", 801);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = registry
+            .spawn(&dyn_backend, "old-finished", Path::new("/tmp"))
+            .unwrap();
+        backend.exit(0);
+        wait_exit(&process).await;
+        assert_eq!(registry.poll(process.id())["status"], "exited");
+        clock.advance(FINISHED_TTL_SECONDS + 1.0);
+        registry.tick();
+        assert_eq!(registry.poll(process.id())["status"], "not_found");
+        assert!(!old_receipt.exists());
+        assert!(fresh_receipt.exists());
+        assert!(!old_log.exists(), "expired exited output log pruned");
     }
 }

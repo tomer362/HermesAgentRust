@@ -4,13 +4,14 @@
 
 pub mod daytona;
 pub mod modal;
+pub mod profile_sync;
 pub mod snapshots;
 pub mod ssh;
 pub mod ssh_sync;
 pub mod vercel;
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -18,6 +19,8 @@ use async_trait::async_trait;
 
 use crate::backend::{CommandSpec, ExecBackend, ExecError, RawOutcome, Signal, Spawned};
 use crate::capture::Collector;
+use crate::remote::profile_sync::{now_secs, profile_sync_plan};
+use crate::remote::ssh_sync::{FileSyncManager, SyncTransport};
 
 /// One command sent to a remote sandbox runner.
 #[derive(Clone, Debug)]
@@ -88,6 +91,67 @@ pub trait SandboxRunner: Send + Sync {
     async fn stop(&self, _persistent: bool) -> io::Result<()> {
         Ok(())
     }
+
+    /// Detected remote home used to place the synced `.hermes` tree; `None` falls back to the
+    /// backend's configured default home.
+    fn remote_home(&self) -> Option<String> {
+        None
+    }
+
+    /// Upload one host file to a remote path (profile sync). Runners without file APIs say so.
+    async fn upload_file(&self, _host_path: &Path, _remote_path: &str) -> io::Result<()> {
+        Err(file_sync_unsupported("upload_file"))
+    }
+
+    /// Upload many files in one operation; default loops [`Self::upload_file`].
+    async fn bulk_upload_files(&self, files: &[(PathBuf, String)]) -> io::Result<()> {
+        for (host_path, remote_path) in files {
+            self.upload_file(host_path, remote_path).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_files(&self, _remote_paths: &[String]) -> io::Result<()> {
+        Err(file_sync_unsupported("delete_files"))
+    }
+
+    /// Download the remote `.hermes` tree as a tar archive to `dest` (sync-back).
+    async fn download_archive(&self, _dest: &Path) -> io::Result<()> {
+        Err(file_sync_unsupported("download_archive"))
+    }
+}
+
+fn file_sync_unsupported(operation: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("this sandbox runner has no file sync ({operation})"),
+    )
+}
+
+struct SandboxTransport {
+    runner: Arc<dyn SandboxRunner>,
+}
+
+#[async_trait]
+impl SyncTransport for SandboxTransport {
+    async fn upload(&self, host_path: &Path, remote_path: &str) -> io::Result<()> {
+        self.runner.upload_file(host_path, remote_path).await
+    }
+
+    async fn delete(&self, remote_paths: &[String]) -> io::Result<()> {
+        self.runner.delete_files(remote_paths).await
+    }
+
+    async fn bulk_upload(&self, files: &[(PathBuf, String)]) -> io::Result<()> {
+        self.runner.bulk_upload_files(files).await
+    }
+
+    async fn bulk_download(&self, dest: &Path) -> io::Result<()> {
+        self.runner.download_archive(dest).await
+    }
+
+    /// Retry backoff is host-driven (no implicit wall-clock sleeps in sandbox tests).
+    async fn sleep(&self, _seconds: u64) {}
 }
 
 /// Runner used when no SDK adapter is injected: reports the actionable requirement error.
@@ -135,6 +199,14 @@ pub enum SnapshotStyle {
     None,
 }
 
+#[derive(Clone, Debug)]
+struct ProfileSyncConfig {
+    profile: PathBuf,
+    credential_files: Vec<String>,
+    fallback_remote_home: String,
+    max_bytes: u64,
+}
+
 /// Generic cloud sandbox backend: command execution and lifecycle delegate to its runner.
 pub struct SandboxBackend {
     name: &'static str,
@@ -147,6 +219,9 @@ pub struct SandboxBackend {
     spec: Option<SandboxPrepare>,
     prepared: AtomicBool,
     prepare_lock: Mutex<()>,
+    profile_sync: Mutex<Option<ProfileSyncConfig>>,
+    sync_manager: Mutex<Option<Arc<FileSyncManager>>>,
+    sync_lock: tokio::sync::Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -176,6 +251,9 @@ impl SandboxBackend {
             spec: None,
             prepared: AtomicBool::new(false),
             prepare_lock: Mutex::new(()),
+            profile_sync: Mutex::new(None),
+            sync_manager: Mutex::new(None),
+            sync_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -183,6 +261,96 @@ impl SandboxBackend {
     pub fn with_spec(mut self, spec: SandboxPrepare) -> Self {
         self.spec = Some(spec);
         self
+    }
+
+    /// Mirror profile skills, configured credential files and cache dirs under
+    /// `<remote_home>/.hermes` before commands and sync changed remote state back on cleanup.
+    pub fn with_profile_sync(
+        self,
+        profile: PathBuf,
+        credential_files: Vec<String>,
+        fallback_remote_home: impl Into<String>,
+        max_bytes: u64,
+    ) -> Self {
+        if let Ok(mut guard) = self.profile_sync.lock() {
+            *guard = Some(ProfileSyncConfig {
+                profile,
+                credential_files,
+                fallback_remote_home: fallback_remote_home.into(),
+                max_bytes,
+            });
+        }
+        self
+    }
+
+    fn sync_manager(&self) -> Option<Arc<FileSyncManager>> {
+        self.sync_manager
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn remote_sync_base(&self, config: &ProfileSyncConfig) -> String {
+        let detected = self
+            .runner
+            .remote_home()
+            .map(|home| home.trim().to_owned())
+            .filter(|home| home.starts_with('/') && home != "/");
+        let home = detected.unwrap_or_else(|| {
+            let fallback = config.fallback_remote_home.trim().trim_end_matches('/');
+            if fallback.is_empty() {
+                "/root".to_owned()
+            } else {
+                fallback.to_owned()
+            }
+        });
+        format!("{home}/.hermes")
+    }
+
+    async fn ensure_profile_sync(&self) -> Option<Arc<FileSyncManager>> {
+        if let Some(manager) = self.sync_manager() {
+            return Some(manager);
+        }
+        let config = self
+            .profile_sync
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())?;
+        let _guard = self.sync_lock.lock().await;
+        if let Some(manager) = self.sync_manager() {
+            return Some(manager);
+        }
+        self.prepare_once().ok()?;
+        let remote_base = self.remote_sync_base(&config);
+        let plan = profile_sync_plan(
+            &config.profile,
+            &remote_base,
+            &config.credential_files,
+            now_secs(),
+        );
+        let transport: Arc<dyn SyncTransport> = Arc::new(SandboxTransport {
+            runner: Arc::clone(&self.runner),
+        });
+        let profile = config.profile.clone();
+        let credentials = config.credential_files.clone();
+        let base = remote_base.clone();
+        let mut manager = FileSyncManager::new(
+            move || profile_sync_plan(&profile, &base, &credentials, now_secs()).files,
+            transport,
+        )
+        .with_max_bytes(config.max_bytes);
+        manager.set_upload_only_host_paths(plan.upload_only);
+        let manager = Arc::new(manager);
+        if let Ok(mut guard) = self.sync_manager.lock() {
+            *guard = Some(Arc::clone(&manager));
+        }
+        Some(manager)
+    }
+
+    async fn sync_profile(&self) {
+        if let Some(manager) = self.ensure_profile_sync().await {
+            let _ = manager.sync(false).await;
+        }
     }
 
     /// Whether the one-time sandbox prepare/restore ran successfully.
@@ -285,6 +453,7 @@ impl ExecBackend for SandboxBackend {
 
     async fn run(&self, spec: &CommandSpec) -> io::Result<RawOutcome> {
         self.prepare_once()?;
+        self.sync_profile().await;
         let request = self.request(spec);
         let result = self.runner.execute(&request).await?;
         let mut collector = Collector::with_spill(spec.spill_path.clone());
@@ -324,6 +493,9 @@ impl ExecBackend for SandboxBackend {
     }
 
     async fn cleanup(&self) {
+        if let Some(manager) = self.sync_manager() {
+            let _ = manager.sync_back().await;
+        }
         if self.is_prepared()
             && self.persistent
             && matches!(
@@ -681,5 +853,124 @@ mod tests {
         backend.cleanup().await;
         assert!(runner.snapshots.lock().unwrap().is_empty());
         assert_eq!(*runner.stops.lock().unwrap(), vec![true]);
+    }
+
+    #[derive(Default)]
+    struct SyncRunner {
+        uploads: Mutex<Vec<(String, Vec<u8>)>>,
+        deletes: Mutex<Vec<String>>,
+        archive: Mutex<Option<Vec<u8>>>,
+        commands: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SandboxRunner for SyncRunner {
+        async fn execute(&self, request: &RemoteRequest) -> io::Result<RemoteOutput> {
+            self.commands.lock().unwrap().push(request.command.clone());
+            Ok(RemoteOutput {
+                output: "ok".into(),
+                exit_code: 0,
+            })
+        }
+
+        fn remote_home(&self) -> Option<String> {
+            Some("/home/vercel".into())
+        }
+
+        async fn upload_file(&self, host_path: &Path, remote_path: &str) -> io::Result<()> {
+            let bytes = std::fs::read(host_path)?;
+            self.uploads
+                .lock()
+                .unwrap()
+                .push((remote_path.to_owned(), bytes));
+            Ok(())
+        }
+
+        async fn delete_files(&self, remote_paths: &[String]) -> io::Result<()> {
+            self.deletes
+                .lock()
+                .unwrap()
+                .extend(remote_paths.iter().cloned());
+            Ok(())
+        }
+
+        async fn download_archive(&self, dest: &Path) -> io::Result<()> {
+            let archive = self.archive.lock().unwrap().clone().unwrap_or_default();
+            std::fs::write(dest, archive)
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_profile_sync_uploads_under_runner_home_and_syncs_back_skills_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(profile.join("skills/demo")).unwrap();
+        std::fs::write(profile.join("skills/demo/SKILL.md"), "v1").unwrap();
+        std::fs::write(profile.join("oauth.json"), "host-token").unwrap();
+        let runner = Arc::new(SyncRunner::default());
+        let backend = SandboxBackend::new(
+            "vercel_sandbox",
+            "/vercel/sandbox",
+            "task-1",
+            false,
+            runner.clone(),
+            None,
+            SnapshotStyle::Vercel,
+        )
+        .with_profile_sync(
+            profile.clone(),
+            vec!["oauth.json".into()],
+            "/root",
+            1024 * 1024,
+        );
+        backend
+            .run(&CommandSpec {
+                command: "echo hi".into(),
+                cwd: PathBuf::from("/vercel/sandbox"),
+                timeout: 5,
+                ..CommandSpec::default()
+            })
+            .await
+            .unwrap();
+        {
+            let uploads = runner.uploads.lock().unwrap();
+            let skill = uploads
+                .iter()
+                .find(|(path, _)| path == "/home/vercel/.hermes/skills/demo/SKILL.md")
+                .expect("skill uploaded under detected remote home");
+            assert_eq!(skill.1, b"v1");
+            let credential = uploads
+                .iter()
+                .find(|(path, _)| path == "/home/vercel/.hermes/oauth.json")
+                .expect("credential uploaded");
+            assert_eq!(credential.1, b"host-token");
+        }
+        // Remote edits a skill and the upload-only credential; sync-back applies only the skill.
+        let stage = dir.path().join("remote");
+        std::fs::create_dir_all(stage.join("home/vercel/.hermes/skills/demo")).unwrap();
+        std::fs::write(stage.join("home/vercel/.hermes/skills/demo/SKILL.md"), "v2").unwrap();
+        std::fs::write(stage.join("home/vercel/.hermes/oauth.json"), "remote-evil").unwrap();
+        let archive = crate::remote::ssh_sync::build_tar_archive(&[
+            (
+                stage.join("home/vercel/.hermes/skills/demo/SKILL.md"),
+                "home/vercel/.hermes/skills/demo/SKILL.md".into(),
+            ),
+            (
+                stage.join("home/vercel/.hermes/oauth.json"),
+                "home/vercel/.hermes/oauth.json".into(),
+            ),
+        ])
+        .unwrap();
+        *runner.archive.lock().unwrap() = Some(archive);
+        backend.cleanup().await;
+        assert_eq!(
+            std::fs::read_to_string(profile.join("skills/demo/SKILL.md")).unwrap(),
+            "v2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(profile.join("oauth.json")).unwrap(),
+            "host-token"
+        );
+        assert_eq!(runner.commands.lock().unwrap().len(), 1);
     }
 }
