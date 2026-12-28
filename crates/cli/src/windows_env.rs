@@ -394,6 +394,12 @@ pub fn remove_managed_bin_launchers(bin_dir: &Path) -> Vec<PathBuf> {
         if metadata.is_dir() {
             continue;
         }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !is_managed_launcher_name(name) {
+            continue;
+        }
         if fs::remove_file(&path).is_ok() {
             removed.push(path);
             continue;
@@ -408,6 +414,23 @@ pub fn remove_managed_bin_launchers(bin_dir: &Path) -> Vec<PathBuf> {
     }
     let _ = fs::remove_dir(bin_dir);
     removed
+}
+
+fn is_managed_launcher_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "hermes"
+            | "hermes.exe"
+            | "hermes.cmd"
+            | "hermes.ps1"
+            | "hermes-acp"
+            | "hermes-acp.exe"
+            | "hermes-acp.cmd"
+            | "hermes-acp.ps1"
+            | "hermes-agent"
+            | "hermes-agent.exe"
+            | "hermes-agent.cmd"
+    )
 }
 
 /// Result of Windows update/repair launcher and PATH restoration.
