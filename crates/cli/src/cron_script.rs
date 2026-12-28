@@ -1516,6 +1516,7 @@ mod tests {
         assert_eq!(output, "from-profile:unset:unset");
     }
 
+    #[cfg(unix)]
     #[test]
     fn managed_store_posix_bootstrap_uses_committed_venv_and_env_overlay() {
         let dir = tempfile::tempdir().unwrap();
