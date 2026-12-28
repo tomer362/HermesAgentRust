@@ -54,6 +54,11 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   `groups.peer.register`, `groups.attachment.upload`, `groups.attachment.download`,
   `groups.authority.claim` and `groups.driver` (lease/task state machine over SQLite; see
   `crates/rpc/src/groups.rs` and `crates/rpc/src/groups_discussion.rs`).
+- Background subagent methods (`subagent.list`/`roster`/`tail`/`steer`/
+  `interrupt`/`continue`): live registry snapshots plus persisted SQLite status
+  records, bounded transcript tails, steering queues and hard interrupts,
+  owner-scoped by parent session; `subagent.roster` reports live counts per
+  session.
 - Server→client JSON-RPC requests (`server_requests.rs`): `approval`,
   `clarify`, `sudo`, `secret`, `vault.unlock_prompt`, `vault.save_login`,
   `vault.code` share one `srq-<12 hex>` id space, are pinned to the answerable
@@ -76,8 +81,11 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   `file`/`terminal`/`code_execution` toolsets.
 - Chat events: `gateway.ready`, `message.start`, `message.delta`,
   `tool.start`, `tool.complete` (runtime TurnEvent only exposes call
-  id/name), `message.complete` (text, usage, status, error, recoverable,
-  response_previewed) and per-session replay.
+  id/name), `todo.updated` (history-derived snapshot emitted at turn
+  completion when a todo result exists), `message.complete` (text, usage,
+  context gauge fields, status, error, recoverable, response_previewed) and
+  per-session replay. `session.create`/`session.resume` attach `todo_state`
+  when history contains a todo snapshot.
 - `ProfileBackend` drives the existing `hermes-runtime` turn loop
   (`run_turn_steered`), `hermes-sqlite::SqliteSession`,
   `hermes-providers::ChatModel` (profile route or scripted `FixtureModel`),
@@ -146,8 +154,10 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   `session.usage`/`session.stats` read `session_metadata` counters and model
   config; cost/rate-limit/plan gauges, per-route usage rows, compressions and live
   subagent counts remain absent. `session.stats` now includes the shared local context
-  breakdown/budget (`context_breakdown`, `context_budget`) but not upstream's full desktop
-  context panel or prompt-cache line. `session.undo`
+  breakdown/budget (`context_breakdown`, `context_budget`, effective
+  `context_length` = policy length) but not upstream's full desktop context
+  panel or prompt-cache line; `message.complete` copies the bounded context
+  gauge fields so clients update without a poll. `session.undo`
   maps to the SQLite soft-delete rewind (one turn, or `/undo N` via
   `slash.exec`), with no checkpoint `undo_hint` or composer prefill on the
   direct RPC. `session.activate` only attaches to a live session.
@@ -155,9 +165,12 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   slash catalog and `prompt.submit` truncation/rewind fields still fail closed
   with an explicit unsupported error.
 - `session.resume`: cold/live snapshots only; `lazy`, `defer_history` and
-  `eager_build` are accepted and ignored. `open_requests` and
-  `pending_approval` are projected and a waiting prompt makes status `waiting`;
-  `inflight`, `queued`, `todo_state` and `auto_continue` remain absent/null.
+  `eager_build` are accepted and ignored. `open_requests`,
+  `pending_approval` and a history-derived `todo_state` are projected and a
+  waiting prompt makes status `waiting`; `inflight`, `queued` and
+  `auto_continue` remain absent/null. Todo updates are emitted at turn
+  completion (`todo.updated`), not per tool call mid-turn because
+  `tool.start`/`tool.complete` runtime events still expose only call id/name.
   While a turn runs, the snapshot carries the last completed transcript, not
   live deltas.
 - `prompt.submit`: busy admission honors `queued: true` or
@@ -259,8 +272,7 @@ Inventory methods not registered by this crate:
 `session.compress`, `session.foreign.import`, `session.foreign.list`,
 `session.foreign.preview`, `setup.runtime_check`, `setup.status`,
 `shared_metrics.*`, `shell.exec`, `spawn_tree.list`,
-`spawn_tree.load`, `spawn_tree.save`, `subagent.interrupt`, `subagent.list`,
-`subagent.roster`, `subagent.steer`, `subagent.tail`, `subscription.preview`,
+`spawn_tree.load`, `spawn_tree.save`, `subscription.preview`,
 `system.battery`, `vault.add`, `vault.list`, `vault.lock`,
 `vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`,
 `vault.unlock`, `verification.status`, `voice.record`, `voice.toggle`,

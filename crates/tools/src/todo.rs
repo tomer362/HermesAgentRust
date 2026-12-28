@@ -270,6 +270,20 @@ fn sanitize_parents(items: &mut [Item]) {
     }
 }
 
+/// Authoritative client-safe todo snapshot derived from stored/current
+/// history (upstream `tool_progress._normalize_todo_state` +
+/// `_todo_state_from_history`). `None` when there is no snapshot yet.
+pub fn snapshot_from_history(history: &[Message]) -> Option<Value> {
+    let snapshot = Snapshot::from_history(history);
+    if snapshot.todos.is_empty() && snapshot.revision == 0 {
+        return None;
+    }
+    Some(json!({
+        "todos": snapshot.todos,
+        "revision": snapshot.revision,
+    }))
+}
+
 pub fn invoke(arguments: &Value, history: &[Message]) -> String {
     let mut snapshot = Snapshot::from_history(history);
     match arguments.get("todos") {

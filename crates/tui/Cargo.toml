@@ -25,6 +25,7 @@ unicode-width = "0.2"
 uuid.workspace = true
 
 [dev-dependencies]
+hermes-runtime.workspace = true
 tempfile.workspace = true
 
 [[bin]]

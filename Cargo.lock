@@ -1291,6 +1291,7 @@ dependencies = [
  "futures-util",
  "hermes-contracts",
  "hermes-rpc",
+ "hermes-runtime",
  "ratatui",
  "serde",
  "serde_json",
