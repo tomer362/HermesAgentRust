@@ -639,7 +639,11 @@ fn gui_uninstall_and_summary_clean_artifacts_keep_agent_data_and_respect_keep_da
             .as_array()
             .unwrap()
             .iter()
-            .any(|value| value.as_str().unwrap().contains("apps/desktop/dist")),
+            .any(|value| value
+                .as_str()
+                .unwrap()
+                .replace('\\', "/")
+                .contains("apps/desktop/dist")),
         "{parsed}"
     );
 
