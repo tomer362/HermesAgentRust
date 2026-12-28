@@ -385,6 +385,23 @@ impl RpcServer {
         &self.inner.profile_root
     }
 
+    async fn invoke_plugin_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        self.inner.runner.invoke_hook(name, payload).await
+    }
+
+    async fn emit_session_open(&self, session_id: &str, platform: &str, reason: &str) {
+        let _ = self
+            .invoke_plugin_hook(
+                "on_session_open",
+                json!({
+                    "session_id": session_id,
+                    "platform": platform,
+                    "reason": reason,
+                }),
+            )
+            .await;
+    }
+
     pub fn replay_epoch(&self) -> &str {
         self.inner.replay.epoch()
     }
@@ -593,10 +610,10 @@ impl RpcServer {
             "session.undo" => self.session_undo(params).await?,
             "session.cwd.set" => self.session_cwd_set(params).await?,
             "session.workspace.move" => self.session_workspace_move(params).await?,
-            "session.interrupt" => self.session_interrupt(params)?,
+            "session.interrupt" => self.session_interrupt(params).await?,
             "session.steer" => self.session_steer(params)?,
             "session.redirect" => self.session_redirect(params)?,
-            "session.close" => self.session_close(params)?,
+            "session.close" => self.session_close(params).await?,
             "session.delete" => self.session_delete(params).await?,
             "session.active_list" => self.session_active_list(params)?,
             "session.events.since" => self.session_events_since(params)?,
@@ -1049,6 +1066,7 @@ impl RpcServer {
                 explicit
             }
         };
+        let hook_platform = source.clone();
         let title = params
             .get("title")
             .and_then(Value::as_str)
@@ -1097,6 +1115,7 @@ impl RpcServer {
             lock(&self.inner.idempotency).insert(idempotency_key, (id.clone(), now));
         }
         self.subscribe(peer, &id);
+        self.emit_session_open(&id, &hook_platform, "create").await;
         Ok(self.session_create_result(&session))
     }
 
@@ -1163,6 +1182,9 @@ impl RpcServer {
                 }
             }
             self.subscribe(peer, &session.id);
+            let platform = lock(&session.state).source.clone();
+            self.emit_session_open(&session.id, &platform, "resume")
+                .await;
             return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
         }
         let live_by_title = {
@@ -1181,6 +1203,9 @@ impl RpcServer {
                 }
             }
             self.subscribe(peer, &session.id);
+            let platform = lock(&session.state).source.clone();
+            self.emit_session_open(&session.id, &platform, "resume")
+                .await;
             return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
         }
         let root = self.inner.profile_root.clone();
@@ -1207,6 +1232,9 @@ impl RpcServer {
                 }
             }
             self.subscribe(peer, &session.id);
+            let platform = lock(&session.state).source.clone();
+            self.emit_session_open(&session.id, &platform, "resume")
+                .await;
             return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
         }
         let session_id: SessionId = stored_id
@@ -1257,6 +1285,7 @@ impl RpcServer {
             .and_then(|metadata| metadata.started_at.or(metadata.last_active))
             .unwrap_or(now);
         let show_reasoning = self.default_show_reasoning();
+        let session_platform = source.clone();
         let session = Arc::new(LiveSession {
             id: stored_id.clone(),
             state: Mutex::new(LiveState {
@@ -1288,6 +1317,8 @@ impl RpcServer {
         });
         self.insert_live_session(stored_id.clone(), Arc::clone(&session))?;
         self.subscribe(peer, &stored_id);
+        self.emit_session_open(&stored_id, &session_platform, "resume")
+            .await;
         Ok(self.session_snapshot(&session, Some(&target), omit_messages))
     }
 
@@ -2618,6 +2649,28 @@ impl RpcServer {
                 .ok_or_else(|| RpcError::new(SESSION_NOT_LIVE, "no active session"))
         };
         let exec = |output: String| Ok(json!({"type": "exec", "output": output}));
+        if !matches!(command.name, "stop" | "quit") {
+            let (session_key, platform) = live
+                .as_ref()
+                .map(|session| {
+                    let state = lock(&session.state);
+                    (Some(session.id.clone()), state.source.clone())
+                })
+                .unwrap_or((None, "tui".to_owned()));
+            let _ = self
+                .invoke_plugin_hook(
+                    "pre_command",
+                    json!({
+                        "surface": "rpc",
+                        "command": command.name,
+                        "alias_used": name,
+                        "args_raw": arg,
+                        "session_key": session_key,
+                        "platform": platform,
+                    }),
+                )
+                .await;
+        }
         match command.name {
             "help" => {
                 let filter = arg.trim().to_ascii_lowercase();
@@ -2646,7 +2699,7 @@ impl RpcServer {
                 let session = require_live()?;
                 let mut scoped = Map::new();
                 scoped.insert("session_id".to_owned(), json!(session.id));
-                let result = self.session_interrupt(&scoped)?;
+                let result = self.session_interrupt(&scoped).await?;
                 let status = result
                     .get("status")
                     .and_then(Value::as_str)
@@ -4525,7 +4578,7 @@ impl RpcServer {
         }))
     }
 
-    fn session_interrupt(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    async fn session_interrupt(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session = self.resolve_live(params)?;
         if params
             .get("expected_hosted_task_id")
@@ -4534,18 +4587,33 @@ impl RpcServer {
         {
             return Ok(json!({"status": "not_interrupted", "interrupted": false}));
         }
-        let cancel = {
+        let (cancel, platform, was_running) = {
             let mut state = lock(&session.state);
             state.last_active = now_secs();
             state.queued.clear();
-            if state.running {
+            let was_running = state.running;
+            let cancel = if state.running {
                 state.cancel.clone()
             } else {
                 None
-            }
+            };
+            (cancel, state.source.clone(), was_running)
         };
         if let Some(cancel) = cancel {
             cancel.cancel();
+        }
+        if was_running {
+            let _ = self
+                .invoke_plugin_hook(
+                    "agent_loop_stopped",
+                    json!({
+                        "session_key": session.id,
+                        "platform": platform,
+                        "reason": "user_stop",
+                        "invalidation_reason": "session_interrupt",
+                    }),
+                )
+                .await;
         }
         let notices = self
             .inner
@@ -4599,7 +4667,7 @@ impl RpcServer {
         Ok(json!({ "status": status, "text": text }))
     }
 
-    fn session_close(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    async fn session_close(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session_id = param_string(params, "session_id");
         if session_id.is_empty() {
             return Ok(json!({ "closed": false, "messages": [] }));
@@ -4614,16 +4682,54 @@ impl RpcServer {
             .cancel_session(&session.id, "session_closed");
         self.emit_cancels(notices);
         lock(&self.inner.sessions).remove(&session_id);
-        {
+        let (platform, was_running) = {
             let mut state = lock(&session.state);
+            let was_running = state.running;
             if let Some(cancel) = state.cancel.take() {
                 cancel.cancel();
             }
             state.queued.clear();
             state.subscribers.clear();
-        }
+            (state.source.clone(), was_running)
+        };
         self.inner.replay.forget_session(&session.id);
-        Ok(json!({ "closed": true, "messages": [] }))
+        let results = self
+            .invoke_plugin_hook(
+                "on_session_finalize",
+                json!({
+                    "session_id": session.id,
+                    "platform": platform,
+                    "reason": "session_close",
+                }),
+            )
+            .await;
+        if was_running {
+            let _ = self
+                .invoke_plugin_hook(
+                    "on_session_end",
+                    json!({
+                        "session_id": session.id,
+                        "completed": false,
+                        "failed": true,
+                        "interrupted": true,
+                        "turn_exit_reason": "session_closed",
+                        "platform": platform,
+                    }),
+                )
+                .await;
+        }
+        let mut messages = Vec::new();
+        for result in results {
+            let text = match &result {
+                Value::String(text) => Some(text.as_str()),
+                Value::Object(object) => object.get("message").and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
+                messages.push(Value::String(text.to_owned()));
+            }
+        }
+        Ok(json!({ "closed": true, "messages": messages }))
     }
 
     async fn session_delete(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -4673,6 +4779,33 @@ impl RpcServer {
         if resolved != target {
             self.inner.replay.forget_session(&target);
         }
+        let profile = if self
+            .inner
+            .profile_root
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            == Some("profiles")
+        {
+            self.inner
+                .profile_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("default")
+                .to_owned()
+        } else {
+            "default".to_owned()
+        };
+        let _ = self
+            .invoke_plugin_hook(
+                "on_session_delete",
+                json!({
+                    "session_id": resolved,
+                    "reason": "delete",
+                    "profile": profile,
+                }),
+            )
+            .await;
         Ok(json!({ "deleted": target }))
     }
 

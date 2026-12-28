@@ -1246,6 +1246,10 @@ struct PreparedGatewayTurn {
     pending_notices: Vec<String>,
     /// Parks the session's provider manager back in the gateway cache when the turn drops.
     _memory_lease: Option<memory_sessions::MemorySessionLease>,
+    /// Shared or per-turn plugin/shell-hook runtime kept alive for the turn's tools and hooks.
+    _plugin_runtime: Arc<hermes_tools::plugins::ProfileHookRuntime>,
+    /// Keeps the plugin worker alive while the turn's plugin tools/skills/hooks are in use.
+    _plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
 }
 
 impl PreparedGatewayTurn {
@@ -1302,6 +1306,8 @@ struct TurnSurfaces {
     bot_mode: Option<Arc<hermes_tools::messaging::BotModeRuntime>>,
     /// Gateway conversation routing key for spawned background processes.
     process_session_key: Option<String>,
+    /// Shared profile plugin/shell-hook runtime for messaging turns (loaded once per runner).
+    plugin_runtime: Option<Arc<hermes_tools::plugins::ProfileHookRuntime>>,
 }
 
 /// The platform toolsets this port implements for `platform`. Upstream resolves
@@ -1827,8 +1833,19 @@ async fn prepare_gateway_turn_with_surfaces(
     for problem in &mcp.problems {
         eprintln!("warning: {problem}");
     }
-    let mut tools =
-        gateway_tools(profile_root, &tools_source, platform, &surfaces)?.with_mcp_tools(mcp.tools);
+    let plugin_runtime = match surfaces.plugin_runtime.clone() {
+        Some(runtime) => runtime,
+        None => Arc::new(
+            hermes_tools::plugins::ProfileHookRuntime::load_profile(profile_root, false).await,
+        ),
+    };
+    let mut tools = plugin_runtime
+        .attach_tools(
+            platform,
+            gateway_tools(profile_root, &tools_source, platform, &surfaces)?
+                .with_mcp_tools(mcp.tools),
+        )
+        .await;
     if let Some(prompt) = surfaces.clarify.as_ref() {
         tools = tools.with_clarify_prompt(Arc::clone(prompt));
     }
@@ -2004,7 +2021,8 @@ async fn prepare_gateway_turn_with_surfaces(
         .sessions
         .as_ref()
         .and_then(|sessions| sessions.lease(profile_root, &session_id, memory_manager.clone()));
-    let mut hook_layers: Vec<Arc<dyn hermes_runtime::TurnHooks>> = Vec::new();
+    let mut hook_layers: Vec<Arc<dyn hermes_runtime::TurnHooks>> =
+        plugin_runtime.turn_hook_layers();
     if let Some(manager) = &memory_manager {
         tools = tools.with_memory_manager(Arc::clone(manager));
         hook_layers.push(Arc::new(
@@ -2213,6 +2231,8 @@ async fn prepare_gateway_turn_with_surfaces(
         show_reasoning: config.display.show_for_platform(Some(platform)),
         pending_notices,
         _memory_lease: memory_lease,
+        _plugin_host: plugin_runtime.plugin_host().cloned(),
+        _plugin_runtime: plugin_runtime,
     })
 }
 
@@ -2351,6 +2371,7 @@ pub struct AgentTurnRunner {
     memory_registry: hermes_tools::memory_provider::MemoryProviderRegistry,
     messenger: Option<Arc<dyn hermes_tools::messaging::PlatformMessenger>>,
     bot_mode: Arc<hermes_tools::messaging::BotModeRuntime>,
+    hook_runtime: tokio::sync::OnceCell<Arc<hermes_tools::plugins::ProfileHookRuntime>>,
 }
 
 impl AgentTurnRunner {
@@ -2368,7 +2389,25 @@ impl AgentTurnRunner {
             memory_registry: Default::default(),
             messenger: None,
             bot_mode: Arc::new(hermes_tools::messaging::BotModeRuntime::system()),
+            hook_runtime: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// Shared plugin/shell-hook runtime for this runner: loaded lazily once per profile.
+    async fn hook_runtime(&self) -> Arc<hermes_tools::plugins::ProfileHookRuntime> {
+        Arc::clone(
+            self.hook_runtime
+                .get_or_init(|| async {
+                    Arc::new(
+                        hermes_tools::plugins::ProfileHookRuntime::load_profile(
+                            &self.profile_root,
+                            false,
+                        )
+                        .await,
+                    )
+                })
+                .await,
+        )
     }
 
     /// Inject a provider registry for messaging-platform turn tests/embedders.
@@ -2459,6 +2498,7 @@ impl AgentTurnRunner {
             messaging_context: Some(messaging),
             bot_mode: Some(Arc::clone(&self.bot_mode)),
             process_session_key: Some(process_session_key),
+            plugin_runtime: Some(self.hook_runtime().await),
         };
         let turn_route = request.model_override.as_ref().map(|override_| TurnRoute {
             model: override_.model.clone(),
@@ -2535,6 +2575,10 @@ impl crate::router::TurnRunner for AgentTurnRunner {
     fn tick_background(&self) {
         self.processes.refresh_detached();
         self.processes.heartbeat_tick();
+    }
+
+    async fn invoke_hook(&self, name: &str, payload: serde_json::Value) -> Vec<serde_json::Value> {
+        self.hook_runtime().await.invoke_hook(name, payload).await
     }
 }
 
@@ -3258,6 +3302,9 @@ pub(crate) async fn shutdown_signal() {
 }
 
 #[cfg(test)]
+mod plugin_hooks_tests;
+
+#[cfg(test)]
 mod surface_tests;
 
 #[cfg(test)]
@@ -3369,6 +3416,7 @@ mod tests {
             }),
             bot_mode: None,
             process_session_key: None,
+            plugin_runtime: None,
         };
         let tools = super::gateway_tools(temporary.path(), "", "telegram", &surfaces).unwrap();
         assert!(tools.has_tool("clarify"));

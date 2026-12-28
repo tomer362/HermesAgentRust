@@ -21,6 +21,11 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   never imports plugin code in the host process. Under `plugins.isolation: host` an entry point
   (`module:attr`) loads in the external Python worker; `PluginHost::discovered_plugins()` exposes
   discovered manifests for the in-process seam without spawning a worker.
+- **Manifest `platforms` runtime gating**: `platforms:` parses into `PluginManifest.platforms`
+  with upstream aliases (`windows`/`macos` -> `win32`/`darwin`); `PluginHost` filters enabled
+  manifests against the current OS family before dependency ordering/worker load and records a
+  diagnostic for skipped plugins. Empty `platforms` admits every OS; manifest metadata passed to
+  the worker includes the declared list.
 - **Selection and ordering**: `plugins.enabled` / `plugins.disabled` (disabled wins), manifest
   name/key/leaf aliases, advisory `requires_plugins` dependency order with missing-dependency
   warnings and cycle fallback to alphabetical order.
@@ -103,6 +108,32 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `Tools` through `with_plugin_tools`, appears in definitions, participates in `prepare`,
   `approve_external` (fail-closed when approval-required) and `invoke`, and can replace a
   built-in slot only when the override was granted.
+  `PluginToolRegistration`, aggregated by `PluginHost::toolset_default_platforms` using the
+  upstream union/everywhere rule; `plugin_tools_for_platform`, `attach_host_to_tools` and
+  `attach_profile_plugins` filter plugin tools per platform and attach read-only plugin skills
+  to `Tools` for gateway/RPC/ACP turns.
+- **Shared profile hook runtime and host lifecycle wiring**: `plugins::ProfileHookRuntime`
+  composes the external plugin host (plugin callbacks in load order) with the shell-hook layer
+  (config order), exposes `attach_tools` / `turn_hook_layers` / `invoke_hook`, and is used by
+  the CLI chat/one-shot path (`memory_host::attach` also adds shell hooks), gateway API turn
+  preparation, the messaging `AgentTurnRunner` (shared per profile), and RPC `ProfileBackend`
+  (which ACP and desktop RPC hosts share; `hermes acp --accept-hooks` reaches the shell layer).
+  Native turns receive pre/post tool-call and pre/post LLM-turn hooks through `Tools::with_turn_hooks`;
+  gateway lifecycle hooks wire `pre_gateway_dispatch` (skip/rewrite before auth),
+  `post_gateway_admission` (`handled`/`reply` consume), `pre_command` (observer), session
+  `on_session_finalize`/`on_session_reset` and `agent_loop_stopped`; RPC session/command
+  events wire `on_session_open` (create/resume), `pre_command`, `on_session_finalize`
+  (finalize messages returned by `session.close`), `on_session_delete` and
+  `agent_loop_stopped`. Errors/timeouts are isolated per callback/component; plugin `pre_tool_call`
+  fails closed.
+- **Shell hooks runtime**: `plugins::shell_hooks` parses `hooks:` (shared with
+  `hermes hooks list|test|revoke|doctor`), enforces per-`(event, command)` allowlist consent or
+  `HERMES_ACCEPT_HOOKS` / `hooks_auto_accept`, honors `HERMES_SAFE_MODE`, runs commands with a
+  bounded timeout and JSON stdin payload, and parses Hermes/Claude-Code response dialects
+  (`action`/`decision` block/modify/approve, exit code 2 blocks `pre_tool_call`, `fail_closed`
+  blocking on spawn error/timeout/bad output, `pre_llm_call` context/block). Observer failures
+  fail open; shell hooks never block a missing allowlist entry. Tool matchers use fullmatch regex
+  with literal fallback, matching upstream.
 - **Lifecycle hook dispatch and native turn-loop wiring**: `invoke_hook` /
   `invoke_hook_with_cancel` iterate plugins that registered a hook in load order, isolate
   callback failures per plugin, treat observer hooks fail-open, and fail closed
@@ -174,10 +205,18 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   SyntaxError note; unload cleanup of redaction patterns runs at host shutdown (per-plugin
   unload is not exposed by this bounded host API).
 - **Hook integration coverage**: the native `run_turn` loop fires the documented pre/post tool,
-  pre/post LLM-turn and session hooks through `TurnHooks`, and the CLI chat path loads the host
-  and attaches it to `Tools`. The gateway/RPC/desktop hosts do not yet load a plugin host into
-  their model routes, and hooks such as API-request, streaming, gateway-dispatch, approval,
-  kanban, cron and auxiliary-call hooks are not wired (host dispatch can be called directly).
+  pre/post LLM-turn and session hooks through `TurnHooks`, and CLI/gateway/RPC/ACP turns load
+  `ProfileHookRuntime` (plugin host + shell hooks) into their model routes. Gateway messaging
+  lifecycle hooks (`pre_gateway_dispatch`, `post_gateway_admission`, `pre_command`,
+  `on_session_reset`/`on_session_finalize`, `agent_loop_stopped`) and RPC lifecycle hooks
+  (`on_session_open`, `pre_command`, `on_session_finalize`, `on_session_delete`,
+  `agent_loop_stopped`) are wired; remaining hooks such as API-request, streaming,
+  gateway platform-event, approval, kanban, cron, auxiliary-call, `pre_verify` transforms and
+  `transform_terminal_output`/`transform_llm_output` are not wired (host dispatch can be called
+  directly). Gateway API server turns load the runtime per turn while the messaging runner
+  shares one lazily; shell hooks have no 30-second live config/allowlist sync and
+  `--accept-hooks` auto-consent is process-local (not persisted to the allowlist). Desktop is
+  covered through the RPC `ProfileBackend` seam; there is no standalone desktop shell host.
 - **Python dependency installation/admission and package manager** (`pm/*`), full upstream
   security scanner patterns, capability consent UI, auto-update gateway cadence/auto-apply
   ticks beyond the boot pass, full upstream scanner context heuristics, a default remote catalog
@@ -191,7 +230,9 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   version-gated (the port's version axis differs); `python_dependencies` are surfaced only and
   never installed; `kind` special discovery (`model-provider`, `exclusive`, `platform`) is not
   routed to dedicated loaders; portable `plugin.json` packages are discovered/listed but their
-  skills/MCP adaptation is not executed by this runtime.
+  skills/MCP adaptation is not executed by this runtime. `platforms` is now enforced by the
+  host at load time (port policy; upstream's manifest parser only recognizes the field and gates
+  catalogs on it).
 - **OS isolation/sandboxing**: the worker receives a filtered env and can run under a configured
   launcher prefix, but this crate does not create a container/seccomp/namespace sandbox, and
   process-group termination is not forced (child kill + kill_on_drop only).

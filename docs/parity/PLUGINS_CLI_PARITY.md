@@ -121,6 +121,18 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   backoff/newer-pin merge, PyPI entry-point probe + results fingerprints, opt-in project/entry-
   point discovery, per-plugin lock refusal during update-all, cadence results and `/plugins`
   slash commands.
+- `crates/cli/tests/plugin_hooks_runtime.rs`: CLI one-shot turn with an allowlisted shell
+  `pre_tool_call` modify hook rewriting `fixture_echo` args via the shared runtime.
+- `crates/tools/tests/plugins_hooks_lifecycle.rs`: real external plugin host pre/post tool and
+  `pre_llm_call` hooks across native `run_turn` (modify/block/context/order) plus shell hook
+  modify/block/context and allowlist gating.
+- `crates/tools/tests/plugins_host.rs`: manifest `platforms` runtime gating, `default_platforms`
+  toolset scoping and `attach_profile_plugins` skills/tools filtering.
+- `crates/gateway/src/router/plugin_hooks_tests.rs`,
+  `crates/gateway/src/api_server/plugin_hooks_tests.rs` and
+  `crates/rpc/tests/plugin_lifecycle.rs`: gateway pre-dispatch rewrite/skip, post-admission
+  handled reply, `pre_command`/session reset/finalize payloads, plugin+shell hook ordering and
+  RPC session/command lifecycle hooks plus `accept_hooks`.
 
 ## Known gaps / parity notes
 
@@ -158,3 +170,23 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
 - Project plugins are discovered/listed when `HERMES_ENABLE_PROJECT_PLUGINS=1` (project wins on
   key collision); entry-point imports still run only in the external worker under
   `plugins.isolation: host`.
+- **Shell hooks** (`crates/tools/src/plugins/shell_hooks.rs`, shared with `cli/src/hooks_cmd.rs`):
+  `hooks:` config parsing/allowlist consent (`HERMES_ACCEPT_HOOKS`, `hooks_auto_accept`,
+  `HERMES_SAFE_MODE`), bounded subprocess execution with JSON stdin and Hermes/Claude-Code wire
+  response parsing (block/modify/approve/context, exit-2 `pre_tool_call` blocks, `fail_closed`),
+  fullmatch tool matchers, and runtime `TurnHooks` integration in CLI/gateway/RPC/ACP turns plus
+  gateway/RPC lifecycle hooks. Timeout kill is child-only (`kill_on_drop`) without a Unix process
+  group tree reaper; live gateway config/allowlist re-sync and allowlist persistence for
+  `--accept-hooks` are gaps.
+- **Plugin lifecycle and host depth** (`crates/tools/src/plugins/runtime.rs`): shared
+  `ProfileHookRuntime` composes plugin host then shell hooks; manifest `platforms` runtime gating
+  with `win32`/`darwin` aliases and skip diagnostics; `register_tool(default_platforms=...)`
+  captured and platform-filtered (`plugin_tools_for_platform`, `attach_profile_plugins`); plugin
+  skills attached for gateway/RPC/ACP turns; gateway messaging hooks (`pre_gateway_dispatch`
+  skip/rewrite, `post_gateway_admission` handled/reply, `pre_command`, `on_session_reset`,
+  `on_session_finalize`, `agent_loop_stopped`); RPC hooks (`on_session_open`, `pre_command`,
+  `on_session_finalize` messages on `session.close`, `on_session_delete`,
+  `agent_loop_stopped`); `hermes acp --accept-hooks` propagated through `ProfileTurnRunner` into
+  `ProfileBackend`. Remaining hooks listed in `crates/tools/src/plugins/GAPS.md` (API-request,
+  streaming, approval, kanban, cron, auxiliary-call, platform events) and gateway API per-turn
+  host reload remain bounded gaps.

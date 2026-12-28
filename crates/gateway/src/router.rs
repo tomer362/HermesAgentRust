@@ -123,6 +123,17 @@ pub trait TurnRunner: Send + Sync {
 
     /// Advance background process heartbeats/detached liveness for this host.
     fn tick_background(&self) {}
+
+    /// Invoke one plugin/shell lifecycle hook for gateway events (`pre_gateway_dispatch`,
+    /// `post_gateway_admission`, `pre_command`, session boundaries). The default runner has no
+    /// hook host; results are ignored except where a caller consumes a documented directive.
+    async fn invoke_hook(
+        &self,
+        _name: &str,
+        _payload: serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
 }
 
 pub type SharedEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -222,6 +233,57 @@ fn bot_conversation(profile: Option<&str>, source: &SessionSource) -> String {
         source.platform,
         source.chat_id
     )
+}
+
+fn source_hook_payload(source: &SessionSource) -> serde_json::Value {
+    json!({
+        "platform": source.platform.as_str(),
+        "chat_id": source.chat_id,
+        "chat_type": source.chat_type.as_str(),
+        "chat_name": source.chat_name,
+        "thread_id": source.thread_id,
+        "user_id": source.user_id,
+        "user_name": source.user_name,
+        "message_id": source.message_id,
+        "is_bot": source.is_bot,
+        "profile": source.profile,
+    })
+}
+
+fn event_hook_payload(event: &MessageEvent) -> serde_json::Value {
+    let mut payload = source_hook_payload(&event.source);
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("text".to_owned(), json!(event.text));
+        object.insert("message_id".to_owned(), json!(event.message_id));
+        object.insert("media_count".to_owned(), json!(event.media.len()));
+        object.insert(
+            "event".to_owned(),
+            serde_json::to_value(event).unwrap_or_else(|_| json!({})),
+        );
+    }
+    payload
+}
+
+fn is_escape_hatch_command(command: &str) -> bool {
+    matches!(command, "/approve" | "/deny" | "/stop")
+}
+
+fn canonical_command(command: &str, reset_triggers: &[String]) -> Option<String> {
+    if is_escape_hatch_command(command) {
+        return None;
+    }
+    if matches!(command, "/new" | "/reset")
+        || reset_triggers
+            .iter()
+            .any(|trigger| trigger.eq_ignore_ascii_case(command))
+    {
+        return Some("new".to_owned());
+    }
+    match command {
+        "/status" | "/model" | "/approvals" | "/help" | "/whoami" | "/version" | "/rollback"
+        | "/queue" | "/steer" => Some(command.trim_start_matches('/').to_owned()),
+        _ => None,
+    }
 }
 
 fn approval_mode_name(mode: hermes_config::approval::ApprovalMode) -> &'static str {
@@ -563,6 +625,41 @@ impl GatewayRouter {
         {
             event.source.is_bot = true;
         }
+        // Upstream `pre_gateway_dispatch`: at ingress, before auth, so plugins can skip/rewrite
+        // or handle unauthorized senders. Replayed admitted rows never re-fire it.
+        if !resumed {
+            let results = self
+                .runner
+                .invoke_hook("pre_gateway_dispatch", event_hook_payload(&event))
+                .await;
+            for result in results {
+                let Some(object) = result.as_object() else {
+                    continue;
+                };
+                match object.get("action").and_then(serde_json::Value::as_str) {
+                    Some("skip") => {
+                        eprintln!(
+                            "[gateway] pre_gateway_dispatch skipped message on {}: {}",
+                            event.source.platform,
+                            object
+                                .get("reason")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("plugin skip")
+                        );
+                        self.drop_event(&key, &event, "pre_gateway_dispatch");
+                        return;
+                    }
+                    Some("rewrite") => {
+                        if let Some(text) = object.get("text").and_then(serde_json::Value::as_str) {
+                            event.text = text.to_owned();
+                        }
+                        break;
+                    }
+                    Some("allow") => break,
+                    _ => {}
+                }
+            }
+        }
         if !is_authorized_with_config(
             &event.source,
             &names,
@@ -645,6 +742,23 @@ impl GatewayRouter {
             return;
         }
         if let Some((command, args)) = parse_command(&event.text) {
+            if !resumed
+                && let Some(canonical) = canonical_command(&command, &self.settings.reset_triggers)
+            {
+                self.runner
+                    .invoke_hook(
+                        "pre_command",
+                        json!({
+                            "surface": "gateway",
+                            "command": canonical,
+                            "alias_used": command.trim_start_matches('/'),
+                            "args_raw": args,
+                            "session_key": key,
+                            "platform": event.source.platform.as_str(),
+                        }),
+                    )
+                    .await;
+            }
             if command == "/approve" || command == "/deny" {
                 self.answer_pending_approval(&key, &platform, &event, &command, &args)
                     .await;
@@ -794,6 +908,20 @@ impl GatewayRouter {
             )
             .await;
         }
+        let _ = self
+            .runner
+            .invoke_hook(
+                "on_session_reset",
+                json!({
+                    "session_id": reset.current.as_str(),
+                    "old_session_id": reset.previous.as_str(),
+                    "new_session_id": reset.current.as_str(),
+                    "reason": format!("session_reset_{}", reset.reason),
+                    "session_key": key,
+                    "platform": event.source.platform.as_str(),
+                }),
+            )
+            .await;
         Some(match reset.reason {
             "daily" => "[System note: The user's session was automatically reset by the daily schedule. This is a fresh conversation with no prior context.]".to_owned(),
             _ => "[System note: The user's previous session expired due to inactivity. This is a fresh conversation with no prior context.]".to_owned(),
@@ -1320,14 +1448,31 @@ impl GatewayRouter {
         self.clarify.clear_session(key);
         self.cancel_session_approvals(key, platform, "stopped")
             .await;
-        {
+        let was_active = {
             let mut sessions = self.lock_sessions();
-            if let Some(busy) = sessions.get_mut(key) {
-                busy.queue.clear();
-                busy.steered.clear();
-                busy.steer.drain();
-                busy.cancel.cancel();
+            match sessions.get_mut(key) {
+                Some(busy) => {
+                    busy.queue.clear();
+                    busy.steered.clear();
+                    busy.steer.drain();
+                    busy.cancel.cancel();
+                    true
+                }
+                None => false,
             }
+        };
+        if was_active {
+            self.runner
+                .invoke_hook(
+                    "agent_loop_stopped",
+                    json!({
+                        "session_key": key,
+                        "platform": event.source.platform.as_str(),
+                        "reason": "user_stop",
+                        "invalidation_reason": "stop",
+                    }),
+                )
+                .await;
         }
         let _ = self.routes.clear_pending(key);
         if let Err(error) =
@@ -1679,6 +1824,56 @@ impl GatewayRouter {
         ) {
             eprintln!("[gateway] could not record session identity for {key}: {error}");
         }
+        // Upstream `post_gateway_admission`: once per admitted message inside the claimed
+        // session slot, before the agent turn. `{"action":"handled","reply":...}` consumes it.
+        let admission_results = self
+            .runner
+            .invoke_hook(
+                "post_gateway_admission",
+                json!({
+                    "session_key": key,
+                    "session_id": session_id.as_str(),
+                    "platform": source.platform.as_str(),
+                    "source": source_hook_payload(source),
+                    "message_id": event.message_id,
+                    "text": event.text,
+                    "message_type": format!("{:?}", event.message_type).to_ascii_lowercase(),
+                }),
+            )
+            .await;
+        for result in admission_results {
+            let Some(object) = result.as_object() else {
+                continue;
+            };
+            if object.get("action").and_then(serde_json::Value::as_str) == Some("handled") {
+                if let Some(reply) = object
+                    .get("reply")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|reply| !reply.is_empty())
+                {
+                    self.send(
+                        platform,
+                        &source.chat_id,
+                        reply,
+                        event.message_id.as_deref(),
+                        thread,
+                    )
+                    .await;
+                }
+                if let Some(seq) = event.admission_seq
+                    && !self.shutdown.is_cancelled()
+                {
+                    let _ = hermes_sqlite::settle_gateway_admission(
+                        &self.profile_root,
+                        seq,
+                        hermes_sqlite::AdmissionStatus::Done,
+                        Some("handled"),
+                    );
+                }
+                return true;
+            }
+        }
         self.lifecycle
             .turn_started(key, session_id.as_str(), source, queued_for_turn);
         let clarify: Option<Arc<dyn hermes_tools::clarify::ClarifyPrompt>> =
@@ -1821,14 +2016,49 @@ impl GatewayRouter {
             eprintln!("[gateway] could not cancel admissions for {key}: {error:#}");
         }
         let thread = event.source.thread_id.as_deref();
-        let text = match self.routes.reset(key) {
-            Ok((_, Some(_))) => RESET_EXISTING_REPLY,
-            Ok((_, None)) => RESET_NEW_REPLY,
+        let (text, reset_ids) = match self.routes.reset(key) {
+            Ok((new_id, previous)) => (
+                if previous.is_some() {
+                    RESET_EXISTING_REPLY
+                } else {
+                    RESET_NEW_REPLY
+                },
+                Some((new_id, previous)),
+            ),
             Err(error) => {
                 eprintln!("[gateway] could not reset the session for {key}: {error}");
-                TURN_ERROR_REPLY
+                (TURN_ERROR_REPLY, None)
             }
         };
+        if let Some((new_id, previous)) = reset_ids {
+            if let Some(old_id) = previous.as_ref() {
+                let _ = self
+                    .runner
+                    .invoke_hook(
+                        "on_session_finalize",
+                        json!({
+                            "session_id": old_id.as_str(),
+                            "platform": event.source.platform.as_str(),
+                            "reason": "new_session",
+                        }),
+                    )
+                    .await;
+            }
+            let _ = self
+                .runner
+                .invoke_hook(
+                    "on_session_reset",
+                    json!({
+                        "session_id": new_id.as_str(),
+                        "old_session_id": previous.as_ref().map(|id| id.as_str()),
+                        "new_session_id": new_id.as_str(),
+                        "reason": "new_session",
+                        "session_key": key,
+                        "platform": event.source.platform.as_str(),
+                    }),
+                )
+                .await;
+        }
         self.send(platform, &event.source.chat_id, text, None, thread)
             .await;
     }
@@ -2002,5 +2232,7 @@ impl GatewayRouter {
     }
 }
 
+#[cfg(test)]
+mod plugin_hooks_tests;
 #[cfg(test)]
 mod tests;

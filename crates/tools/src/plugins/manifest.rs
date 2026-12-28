@@ -109,6 +109,9 @@ pub struct PluginManifest {
     pub api_version: Option<i64>,
     pub requires_hermes: String,
     pub requires_plugins: Vec<PluginDependency>,
+    /// Declared host operating-system families (`platforms:` in the manifest). Empty means
+    /// every OS, matching the catalog platform gate.
+    pub platforms: Vec<String>,
     pub python_dependencies: Vec<String>,
     pub python_runtime: String,
     pub provides_tools: Vec<String>,
@@ -130,6 +133,11 @@ pub struct PluginManifest {
 impl PluginManifest {
     pub fn is_entrypoint(&self) -> bool {
         self.entrypoint.is_some()
+    }
+
+    /// Whether this plugin declares support for `platform` (empty `platforms` means every OS).
+    pub fn supports_platform(&self, platform: &str) -> bool {
+        platform_matches(&self.platforms, platform)
     }
 
     /// Effective plugin id used for `plugins.enabled` / `plugins.entries` lookups.
@@ -185,6 +193,36 @@ impl PluginManifest {
         }
         names
     }
+}
+
+/// Current host OS family in upstream `os_family()` vocabulary (`darwin`, `win32`, `linux`).
+pub fn current_platform() -> String {
+    match std::env::consts::OS {
+        "macos" => "darwin".to_owned(),
+        "windows" => "win32".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Normalize a platform name for comparisons (mirrors upstream `_PLATFORM_ALIASES`).
+pub fn normalize_platform(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win32" => "win32".to_owned(),
+        "macos" | "osx" | "darwin" => "darwin".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Whether `platforms` admits `current` (empty list means all platforms).
+pub fn platform_matches(platforms: &[String], current: &str) -> bool {
+    if platforms.is_empty() {
+        return true;
+    }
+    let current = normalize_platform(current);
+    platforms
+        .iter()
+        .map(|platform| normalize_platform(platform))
+        .any(|platform| platform == current)
 }
 
 /// Manifest file lookup, in upstream priority order.
@@ -403,6 +441,7 @@ pub fn parse_manifest(dir: &Path, source: &str, prefix: &str) -> Result<PluginMa
             .trim()
             .to_owned(),
         requires_plugins: parse_dependencies(raw.get("requires_plugins")),
+        platforms: string_list(raw.get("platforms")),
         python_dependencies: string_list(
             raw.get("python_dependencies")
                 .or_else(|| raw.get("pip_dependencies")),
@@ -704,6 +743,7 @@ pub fn discover_entrypoint_manifests(
                     api_version: None,
                     requires_hermes: String::new(),
                     requires_plugins: Vec::new(),
+                    platforms: Vec::new(),
                     python_dependencies: Vec::new(),
                     python_runtime: String::new(),
                     provides_tools: Vec::new(),
@@ -1286,6 +1326,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manifest_platforms_parse_with_aliases_and_gate_support() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("platform-plugin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.yaml"),
+            "name: platform-plugin\nversion: 1.0\nplatforms: [macos, Windows]\n",
+        )
+        .unwrap();
+        let manifest = parse_manifest(&dir, "user", "").unwrap();
+        assert_eq!(manifest.platforms, ["macos", "Windows"]);
+        assert!(manifest.supports_platform("darwin"));
+        assert!(manifest.supports_platform("win32"));
+        assert!(!manifest.supports_platform("linux"));
+
+        let all = PluginManifest {
+            platforms: Vec::new(),
+            ..manifest
+        };
+        assert!(all.supports_platform("plan9"));
+        assert_eq!(normalize_platform("Windows"), "win32");
+        assert_eq!(normalize_platform("MacOS"), "darwin");
+        assert!(platform_matches(&["linux".to_owned()], " Linux "));
+        assert!(!platform_matches(&["linux".to_owned()], "darwin"));
+        assert!(!current_platform().is_empty());
+    }
+
+    #[test]
     fn version_spec_checks_clauses() {
         assert!(version_spec_valid(">=0.19, <1.0"));
         assert!(!version_spec_valid(">=soon"));
@@ -1309,6 +1377,7 @@ mod tests {
             api_version: None,
             requires_hermes: String::new(),
             requires_plugins: Vec::new(),
+            platforms: Vec::new(),
             python_dependencies: Vec::new(),
             python_runtime: String::new(),
             provides_tools: Vec::new(),

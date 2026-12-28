@@ -138,6 +138,11 @@ pub trait TurnRunner: Send + Sync {
     fn drain_turn_notifications(&self, _session_id: &str) -> Vec<(Value, String)> {
         Vec::new()
     }
+
+    /// Invoke one plugin/shell lifecycle hook for RPC session and command events.
+    async fn invoke_hook(&self, _name: &str, _payload: Value) -> Vec<Value> {
+        Vec::new()
+    }
 }
 
 /// Default runner for one profile's `sessions.sqlite3` and config.
@@ -154,6 +159,10 @@ pub struct ProfileBackend {
     subagent_runner: std::sync::Mutex<Option<Arc<HostBackgroundRunner>>>,
     /// Shared host/UI registry for server-initiated MCP sampling/elicitation requests.
     mcp_host: Option<Arc<hermes_tools::mcp::HostInteractiveRegistry>>,
+    /// `--accept-hooks` (ACP) propagated to the runtime shell-hook layer.
+    accept_hooks: bool,
+    /// Lazily loaded profile plugin/shell-hook runtime (shared by RPC turns and session hooks).
+    hook_runtime: tokio::sync::OnceCell<Arc<hermes_tools::plugins::ProfileHookRuntime>>,
 }
 
 impl ProfileBackend {
@@ -169,7 +178,35 @@ impl ProfileBackend {
             subagent_registry_slot: None,
             subagent_runner: std::sync::Mutex::new(None),
             mcp_host: None,
+            accept_hooks: false,
+            hook_runtime: tokio::sync::OnceCell::new(),
         }
+    }
+
+    pub fn with_accept_hooks(mut self, accept_hooks: bool) -> Self {
+        self.accept_hooks = accept_hooks;
+        self
+    }
+
+    /// Update `--accept-hooks` before or after fixture wiring without dropping the fixture.
+    pub fn set_accept_hooks(&mut self, accept_hooks: bool) {
+        self.accept_hooks = accept_hooks;
+    }
+
+    pub async fn hook_runtime(&self) -> Arc<hermes_tools::plugins::ProfileHookRuntime> {
+        Arc::clone(
+            self.hook_runtime
+                .get_or_init(|| async {
+                    Arc::new(
+                        hermes_tools::plugins::ProfileHookRuntime::load_profile(
+                            &self.profile_root,
+                            self.accept_hooks,
+                        )
+                        .await,
+                    )
+                })
+                .await,
+        )
     }
 
     pub fn with_fixture(mut self, fixture: PathBuf) -> Self {
@@ -292,6 +329,10 @@ impl TurnRunner for ProfileBackend {
         self.processes.drain_for_turn(session_id, false)
     }
 
+    async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        self.hook_runtime().await.invoke_hook(name, payload).await
+    }
+
     async fn run(
         &self,
         request: TurnRunRequest,
@@ -317,7 +358,10 @@ impl TurnRunner for ProfileBackend {
             route,
             approval_timeout,
             clarify_timeout,
+            _plugin_runtime,
+            _plugin_host,
         } = prepared;
+        let _keep_alive = (_plugin_runtime, _plugin_host);
         if let Some(prompt) = request.prompts.as_ref() {
             tools = tools.with_clarify_prompt(Arc::new(ClientClarifyPrompt {
                 prompt: Arc::clone(prompt),
@@ -398,6 +442,10 @@ struct Prepared {
     route: RouteInfo,
     approval_timeout: Duration,
     clarify_timeout: Option<Duration>,
+    /// Keeps the plugin/shell-hook runtime alive while the turn's plugin tools/hooks are in use.
+    _plugin_runtime: Arc<hermes_tools::plugins::ProfileHookRuntime>,
+    /// Keeps the plugin worker alive while the turn's plugin tools/skills are in use.
+    _plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
 }
 
 struct ClientApprovalPrompt {
@@ -645,8 +693,14 @@ impl ProfileBackend {
         let process_view = self
             .processes
             .scoped_with_session(request.session_id.as_str(), request.session_id.as_str());
-        let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
-            .with_mcp_tools(mcp.tools);
+        let plugin_runtime = self.hook_runtime().await;
+        let mut tools = plugin_runtime
+            .attach_tools(
+                &self.platform,
+                Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
+                    .with_mcp_tools(mcp.tools),
+            )
+            .await;
         if let Some(manager) = hermes_tools::checkpoints::CheckpointManager::from_profile_config(
             &root,
             &raw_config,
@@ -920,6 +974,17 @@ impl ProfileBackend {
                 prompt: Arc::clone(prompt),
             }));
         }
+        let mut hook_layers = plugin_runtime.turn_hook_layers();
+        if !hook_layers.is_empty() {
+            let hooks: Arc<dyn hermes_runtime::TurnHooks> = if hook_layers.len() == 1 {
+                hook_layers.remove(0)
+            } else {
+                Arc::new(hermes_tools::memory_turn::CompositeTurnHooks::new(
+                    hook_layers,
+                ))
+            };
+            tools = tools.with_turn_hooks(hooks);
+        }
         Ok(Prepared {
             session,
             model,
@@ -933,6 +998,8 @@ impl ProfileBackend {
             },
             approval_timeout,
             clarify_timeout,
+            _plugin_host: plugin_runtime.plugin_host().cloned(),
+            _plugin_runtime: plugin_runtime,
         })
     }
 }

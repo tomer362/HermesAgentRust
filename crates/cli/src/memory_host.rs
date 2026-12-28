@@ -95,6 +95,9 @@ pub fn attach_with_registry(
     if let Some(host) = plugin_host {
         layers.push(host);
     }
+    if let Some(shell_hooks) = hermes_tools::plugins::ShellHookHooks::for_profile(profile, false) {
+        layers.push(Arc::new(shell_hooks) as Arc<dyn TurnHooks>);
+    }
     if let Some(manager) = &manager {
         tools = tools.with_memory_manager(Arc::clone(manager));
         layers.push(Arc::new(MemoryTurnHooks::with_profile(

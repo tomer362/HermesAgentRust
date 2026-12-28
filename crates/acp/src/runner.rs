@@ -50,23 +50,49 @@ pub trait AcpRunner: Send + Sync {
 pub struct ProfileTurnRunner {
     backend: Arc<ProfileBackend>,
     profile_root: PathBuf,
+    accept_hooks: bool,
 }
 
 impl ProfileTurnRunner {
     pub fn new(profile_root: PathBuf) -> Self {
         Self {
-            backend: Arc::new(ProfileBackend::new(profile_root.clone()).with_platform("acp")),
+            backend: Arc::new(
+                ProfileBackend::new(profile_root.clone())
+                    .with_platform("acp")
+                    .with_accept_hooks(false),
+            ),
             profile_root,
+            accept_hooks: false,
         }
+    }
+
+    /// Thread `hermes acp --accept-hooks` into the profile's runtime shell-hook layer.
+    pub fn with_accept_hooks(mut self, accept_hooks: bool) -> Self {
+        self.accept_hooks = accept_hooks;
+        if let Some(backend) = Arc::get_mut(&mut self.backend) {
+            backend.set_accept_hooks(accept_hooks);
+        } else {
+            self.rebuild_backend();
+        }
+        self
     }
 
     pub fn with_fixture(mut self, fixture: PathBuf) -> Self {
         self.backend = Arc::new(
             ProfileBackend::new(self.profile_root.clone())
                 .with_platform("acp")
-                .with_fixture(fixture),
+                .with_fixture(fixture)
+                .with_accept_hooks(self.accept_hooks),
         );
         self
+    }
+
+    fn rebuild_backend(&mut self) {
+        self.backend = Arc::new(
+            ProfileBackend::new(self.profile_root.clone())
+                .with_platform("acp")
+                .with_accept_hooks(self.accept_hooks),
+        );
     }
 
     pub fn profile_root(&self) -> &std::path::Path {

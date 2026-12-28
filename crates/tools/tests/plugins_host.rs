@@ -1229,3 +1229,141 @@ def register(ctx):
     );
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn manifest_platforms_gate_host_loads_and_scope_toolsets_per_platform() {
+    let current = hermes_tools::plugins::current_platform();
+    let config = json!({
+        "plugins": {
+            "isolation": "host",
+            "enabled": ["platformed", "wrong-os"],
+        }
+    });
+    let temp = write_profile(&config);
+    let init = r#"
+import json
+from pathlib import Path
+
+def register(ctx):
+    def echo(args):
+        return json.dumps({"echo": args.get("text", "")})
+    def schema(name):
+        return {
+            "name": name,
+            "description": name,
+            "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+        }
+    ctx.register_tool(
+        name="desktop_only",
+        toolset="desktop",
+        schema=schema("desktop_only"),
+        handler=echo,
+        effect="read_only",
+        default_platforms=["cli", "tui"],
+    )
+    ctx.register_tool(
+        name="shared_cli",
+        toolset="shared",
+        schema=schema("shared_cli"),
+        handler=echo,
+        effect="read_only",
+        default_platforms=["cli"],
+    )
+    ctx.register_tool(
+        name="shared_any",
+        toolset="shared",
+        schema=schema("shared_any"),
+        handler=echo,
+        effect="read_only",
+    )
+    ctx.register_skill(
+        "guide",
+        Path(__file__).parent / "SKILL.md",
+        description="Platform guide",
+        frontmatter={"name": "guide", "description": "Platform guide"},
+    )
+"#;
+    write_plugin(
+        temp.path(),
+        "platformed",
+        &format!(
+            "name: platformed\nversion: 1.0.0\ndescription: platform fixture\nplatforms: [{current}]\n"
+        ),
+        init,
+    );
+    fs::write(
+        temp.path().join("plugins/platformed/SKILL.md"),
+        "---\nname: guide\ndescription: Platform guide\n---\n# Guide\nBody.\n",
+    )
+    .unwrap();
+    write_plugin(
+        temp.path(),
+        "wrong-os",
+        "name: wrong-os\nversion: 1.0.0\ndescription: wrong OS\nplatforms: [plan9]\n",
+        "def register(ctx):\n    raise RuntimeError('unsupported platform plugin must not load')\n",
+    );
+    let options = default_options(temp.path(), &config);
+    let host = load_host(temp.path(), &config, options).await;
+    assert_eq!(host.loaded_plugins().await, ["platformed"]);
+    let diagnostics = serde_json::to_string(&host.diagnostics()).unwrap();
+    assert!(diagnostics.contains("unavailable on"), "{diagnostics}");
+    assert!(diagnostics.contains("plan9"), "{diagnostics}");
+
+    let regs = host.tool_registrations().await;
+    let platforms = |name: &str| {
+        regs.iter()
+            .find(|registration| registration.name == name)
+            .map(|registration| registration.default_platforms.clone())
+            .unwrap()
+    };
+    assert_eq!(platforms("desktop_only"), ["cli", "tui"]);
+    assert_eq!(platforms("shared_cli"), ["cli"]);
+    assert!(platforms("shared_any").is_empty());
+    let scoped = host.toolset_default_platforms().await;
+    assert_eq!(
+        scoped.get("desktop"),
+        Some(&vec!["cli".to_owned(), "tui".to_owned()])
+    );
+    assert!(
+        !scoped.contains_key("shared"),
+        "a toolset with an everywhere tool is unscoped"
+    );
+    let names_for = |tools: Vec<hermes_tools::plugins::PluginTool>| {
+        let mut names: Vec<String> = tools
+            .into_iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names_for(host.plugin_tools_for_platform("telegram").await),
+        ["shared_any", "shared_cli"]
+    );
+    assert_eq!(
+        names_for(host.plugin_tools_for_platform("tui").await),
+        ["desktop_only", "shared_any", "shared_cli"]
+    );
+    host.shutdown().await;
+
+    let base_tools = Tools::new(false, &[Toolset::SKILLS], None, temp.path());
+    let (telegram_tools, loaded) =
+        hermes_tools::plugins::attach_profile_plugins(temp.path(), "telegram", base_tools).await;
+    let loaded = loaded.expect("plugin host loaded");
+    assert!(telegram_tools.has_tool("shared_any"));
+    assert!(telegram_tools.has_tool("shared_cli"));
+    assert!(!telegram_tools.has_tool("desktop_only"));
+    let listed = telegram_tools
+        .invoke(
+            &ToolCall {
+                id: "list-plugin-skills".to_owned(),
+                name: "skills_list".to_owned(),
+                arguments: json!({}),
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(listed.contains("platformed:guide"), "{listed}");
+    loaded.shutdown().await;
+}
