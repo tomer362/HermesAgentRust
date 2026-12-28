@@ -2,7 +2,9 @@
 //! archive extraction, atomic publication with rollback and user-file carrying.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use hermes_config::document as doc;
@@ -49,6 +51,93 @@ pub(crate) fn install_metadata_path(root: &Path) -> PathBuf {
     root.join("plugins").join(INSTALL_METADATA_FILE)
 }
 
+fn install_metadata_lock_path(root: &Path) -> PathBuf {
+    root.join("plugins")
+        .join(format!("{INSTALL_METADATA_FILE}.lock"))
+}
+
+fn env_seconds(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(default)
+}
+
+fn epoch_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+/// Cross-process lock for read-modify-write of `.install-metadata.json`, matching upstream
+/// `_install_metadata_lock` (parallel installs/updates must not drop each other's records).
+struct InstallMetadataLock {
+    path: PathBuf,
+}
+
+impl InstallMetadataLock {
+    fn acquire(root: &Path) -> Result<Self> {
+        let path = install_metadata_lock_path(root);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).context("create plugins directory")?;
+        }
+        let timeout = Duration::from_secs_f64(env_seconds(
+            "HERMES_PLUGIN_METADATA_LOCK_TIMEOUT_SECONDS",
+            10.0,
+        ));
+        let stale = env_seconds("HERMES_PLUGIN_METADATA_LOCK_STALE_SECONDS", 60.0);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    // One write so a concurrent reader sees either an empty/partial file or both
+                    // fields (a partial parse must fall back to the file mtime, never pid=stale).
+                    let stamp = format!("{} {}\n", std::process::id(), epoch_now());
+                    let _ = file.write_all(stamp.as_bytes());
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let now = epoch_now();
+                    let text = fs::read_to_string(&path).unwrap_or_default();
+                    let recorded = match text.split_whitespace().collect::<Vec<_>>().as_slice() {
+                        [_, stamp] => stamp.parse::<f64>().ok(),
+                        _ => None,
+                    };
+                    let modified = fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                        .map_or(now, |elapsed| elapsed.as_secs_f64());
+                    let held_for = now - recorded.unwrap_or(modified);
+                    if stale > 0.0 && held_for > stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "Timed out waiting for the plugin install metadata lock ({}). Another Hermes process is updating plugin install metadata; try again when it finishes.",
+                            path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error).context("create plugin install metadata lock"),
+            }
+        }
+    }
+}
+
+impl Drop for InstallMetadataLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub(crate) fn read_install_metadata(root: &Path) -> Result<Map<String, Value>> {
     let path = install_metadata_path(root);
     let Ok(text) = fs::read_to_string(&path) else {
@@ -62,7 +151,7 @@ pub(crate) fn read_install_metadata(root: &Path) -> Result<Map<String, Value>> {
     }
 }
 
-pub(crate) fn write_install_metadata(root: &Path, metadata: &Map<String, Value>) -> Result<()> {
+fn write_install_metadata_unlocked(root: &Path, metadata: &Map<String, Value>) -> Result<()> {
     let path = install_metadata_path(root);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("create plugins directory")?;
@@ -73,11 +162,46 @@ pub(crate) fn write_install_metadata(root: &Path, metadata: &Map<String, Value>)
     ));
     let text = serde_json::to_string_pretty(&Value::Object(metadata.clone()))? + "\n";
     fs::write(&temp, text).context("write plugin install metadata")?;
-    if path.exists() {
-        fs::remove_file(&path).context("replace plugin install metadata")?;
+    if let Err(error) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&path);
+        if let Err(second) = fs::rename(&temp, &path) {
+            let _ = fs::remove_file(&temp);
+            return Err(second).context(format!("publish plugin install metadata: {error}"));
+        }
     }
-    fs::rename(&temp, &path).context("publish plugin install metadata")?;
     Ok(())
+}
+
+/// Read-modify-write the metadata sidecar under the cross-process lock. The closure returns
+/// `true` when it changed the mapping; no write happens otherwise.
+pub(crate) fn modify_install_metadata<F>(root: &Path, change: F) -> Result<()>
+where
+    F: FnOnce(&mut Map<String, Value>) -> Result<bool>,
+{
+    let _lock = InstallMetadataLock::acquire(root)?;
+    let mut metadata = read_install_metadata(root)?;
+    if change(&mut metadata)? {
+        write_install_metadata_unlocked(root, &metadata)?;
+    }
+    Ok(())
+}
+
+/// Update one record under the lock from the current on-disk snapshot, as upstream
+/// `_update_install_record` (returns the new record, `None` removes it).
+pub(crate) fn modify_install_record<F>(root: &Path, name: &str, update: F) -> Result<()>
+where
+    F: FnOnce(Option<Value>) -> Result<Option<Value>>,
+{
+    modify_install_metadata(root, |metadata| {
+        let next = update(metadata.get(name).cloned())?;
+        match next {
+            Some(record) => {
+                metadata.insert(name.to_owned(), record);
+                Ok(true)
+            }
+            None => Ok(metadata.remove(name).is_some()),
+        }
+    })
 }
 
 pub(crate) fn update_install_metadata(
@@ -85,18 +209,7 @@ pub(crate) fn update_install_metadata(
     name: &str,
     record: Option<Value>,
 ) -> Result<()> {
-    let mut metadata = read_install_metadata(root)?;
-    let changed = match record {
-        Some(record) => {
-            metadata.insert(name.to_owned(), record);
-            true
-        }
-        None => metadata.remove(name).is_some(),
-    };
-    if changed {
-        write_install_metadata(root, &metadata)?;
-    }
-    Ok(())
+    modify_install_record(root, name, |_| Ok(record))
 }
 
 pub(crate) fn read_record(root: &Path, name: &str) -> Option<Map<String, Value>> {
@@ -777,4 +890,57 @@ pub(crate) fn write_catalog_sidecar(
     )
     .context("write catalog sidecar")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_metadata_updates_serialize_across_threads() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let mut threads = Vec::new();
+        for index in 0..8 {
+            let root = root.clone();
+            threads.push(std::thread::spawn(move || {
+                update_install_metadata(
+                    &root,
+                    &format!("plugin-{index}"),
+                    Some(serde_json::json!({"source": format!("local:/plugin-{index}")})),
+                )
+                .unwrap();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let metadata = read_install_metadata(&root).unwrap();
+        assert_eq!(metadata.len(), 8);
+        for index in 0..8 {
+            assert_eq!(
+                metadata[&format!("plugin-{index}")]["source"],
+                format!("local:/plugin-{index}")
+            );
+        }
+        assert!(!install_metadata_lock_path(&root).exists());
+    }
+
+    #[test]
+    fn stale_install_metadata_lock_is_reclaimed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        let lock = install_metadata_lock_path(root);
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        // A lock stamped at epoch 0 is far older than the stale window and is reclaimed.
+        fs::write(&lock, "999999 0\n").unwrap();
+        update_install_metadata(
+            root,
+            "reclaimed",
+            Some(serde_json::json!({"source": "local:/reclaimed"})),
+        )
+        .unwrap();
+        assert_eq!(read_install_metadata(root).unwrap().len(), 1);
+        assert!(!lock.exists());
+    }
 }

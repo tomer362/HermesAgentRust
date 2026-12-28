@@ -97,6 +97,9 @@ fn scan_level_source(
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
+        if hermes_tools::plugins::is_skipped_plugin_dir(dir_name) {
+            continue;
+        }
         if depth == 0 && skip.contains(&dir_name) {
             continue;
         }
