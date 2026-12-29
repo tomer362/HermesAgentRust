@@ -564,8 +564,8 @@ fn marker_balanced(marker: &str) -> bool {
     for ch in marker.chars() {
         match ch {
             '\'' | '"' => quotes = quotes.saturating_add(1),
-            '(' if quotes % 2 == 0 => parens += 1,
-            ')' if quotes % 2 == 0 => {
+            '(' if quotes.is_multiple_of(2) => parens += 1,
+            ')' if quotes.is_multiple_of(2) => {
                 parens -= 1;
                 if parens < 0 {
                     return false;
@@ -574,7 +574,7 @@ fn marker_balanced(marker: &str) -> bool {
             _ => {}
         }
     }
-    parens == 0 && quotes % 2 == 0
+    parens == 0 && quotes.is_multiple_of(2)
 }
 
 /// Result of dependency admission for one plugin/declaration.
@@ -934,13 +934,12 @@ impl PmOptions {
 
     /// Resolve `HERMES_PM_TIMEOUT_SECONDS` with the same bounded clamping as plugin timeouts.
     pub fn with_env_timeout(mut self) -> Self {
-        if let Ok(value) = std::env::var("HERMES_PM_TIMEOUT_SECONDS") {
-            if let Ok(seconds) = value.trim().parse::<f64>()
-                && seconds.is_finite()
-                && seconds > 0.0
-            {
-                self.timeout = Duration::from_secs_f64(seconds.min(MAX_PM_TIMEOUT_SECONDS as f64));
-            }
+        if let Ok(value) = std::env::var("HERMES_PM_TIMEOUT_SECONDS")
+            && let Ok(seconds) = value.trim().parse::<f64>()
+            && seconds.is_finite()
+            && seconds > 0.0
+        {
+            self.timeout = Duration::from_secs_f64(seconds.min(MAX_PM_TIMEOUT_SECONDS as f64));
         }
         self
     }
@@ -1117,6 +1116,7 @@ fn env_for_plan(profile: &Path, options: &PmOptions) -> BTreeMap<String, String>
     build_pm_env(profile, options, &ambient)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step(
     profile: &Path,
     options: &PmOptions,

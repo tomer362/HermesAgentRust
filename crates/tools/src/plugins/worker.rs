@@ -306,16 +306,14 @@ impl WorkerConfig {
                 let script = self.worker_script_path()?;
                 // Prefer the profile-local PM environment when the bounded package manager has
                 // created one, so admitted plugin dependencies are importable.
-                let python = super::pm::pm_venv_python(&self.profile)
-                    .is_file()
-                    .then(|| super::pm::pm_venv_python(&self.profile))
-                    .unwrap_or_else(|| {
-                        if cfg!(windows) {
-                            PathBuf::from("python")
-                        } else {
-                            PathBuf::from("python3")
-                        }
-                    });
+                let pm_python = super::pm::pm_venv_python(&self.profile);
+                let python = if pm_python.is_file() {
+                    pm_python
+                } else if cfg!(windows) {
+                    PathBuf::from("python")
+                } else {
+                    PathBuf::from("python3")
+                };
                 vec![
                     python.to_string_lossy().into_owned(),
                     "-I".to_owned(),
