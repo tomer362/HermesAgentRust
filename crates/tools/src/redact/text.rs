@@ -79,6 +79,8 @@ static DOCKER_LOGIN_P: LazyLock<Regex> = LazyLock::new(|| {
         r#"\b((?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p\s*)("(?:\\.|[^"\\]){1,512}"|'[^']{1,512}'|\S+)"#,
     )
 });
+static BEARER: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=\-]{8,})"));
 static DB_CONNSTR: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r"(?i)((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:\s]*:)([^@\s:]+(?::[^@\s:/][^@\s:]*)*)(@)",
@@ -2991,6 +2993,24 @@ fn redact_cli_flags(text: &str, masker: &Masker) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn redact_standalone_bearer_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.to_ascii_lowercase().contains("authorization:") {
+            out.push_str(line);
+        } else {
+            out.push_str(&BEARER.replace_all(line, |c: &Captures<'_>| {
+                if is_marker(&c[2]) {
+                    c[0].to_owned()
+                } else {
+                    format!("{}{}", &c[1], mask_token(&c[2]))
+                }
+            }));
+        }
+    }
+    out
+}
+
 fn redact_impl(
     text: &str,
     force: bool,
@@ -3036,6 +3056,7 @@ fn redact_impl(
     if force && text.contains('=') {
         text = redact_basic_pairs(&text);
     }
+    text = redact_standalone_bearer_tokens(&text);
     text = redact_authorization(&text);
     if text.contains(':') {
         text = redact_headers(&text);
@@ -3103,9 +3124,9 @@ mod tests {
             redact_file_text("Authorization: Bearer DemoOpaque1234567890", false),
             "Authorization: Bearer DemoOp...7890"
         );
-        assert_eq!(
-            redact("token: Bearer Opaque12345678901234567890", false),
-            "token: Bearer Opaque12345678901234567890"
+        assert!(
+            !redact("token: Bearer Opaque12345678901234567890", false)
+                .contains("Opaque12345678901234567890")
         );
         assert_eq!(redact("KEYBOARD=us", true), "KEYBOARD=us");
         assert_eq!(
