@@ -193,6 +193,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_store_lock_resolves_to_the_target_sibling() {
         let dir = tempfile::tempdir().unwrap();
