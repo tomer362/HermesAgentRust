@@ -28,7 +28,7 @@ use hermes_runtime::{
     AdapterError, ApprovalDecision, Model as _, Session, SteerQueue, SummaryRoute, ToolDispatcher,
     ToolPreparation, TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
 };
-use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
+use hermes_sqlite::{SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
 use hermes_tools::dispatcher::platform_default_toolsets;
 use hermes_tools::terminal::background::Registry as ProcessRegistry;
