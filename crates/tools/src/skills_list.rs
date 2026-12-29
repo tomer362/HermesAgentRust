@@ -24,7 +24,7 @@ const MAX_PREVIEW_CHARS: usize = 16 * 1024;
 const MAX_PREVIEW_LINES: usize = 50;
 const SKILL_FILE: &str = "SKILL.md";
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct SkillMetadata {
     pub(crate) name: String,
     pub(crate) description: String,
@@ -34,6 +34,10 @@ pub(crate) struct SkillMetadata {
     /// Root directory the skill was discovered under (profile skills, create_dir, or external).
     #[serde(skip)]
     pub(crate) root: PathBuf,
+    /// Original declared name retained when a same-tier collision exposes this row under its
+    /// exact relative path as `name`.
+    #[serde(skip)]
+    pub(crate) declared_name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,6 +45,31 @@ struct SkillDetails {
     #[serde(flatten)]
     metadata: SkillMetadata,
     skill_md_preview: String,
+}
+
+/// Catalog rows for every profile skill (disabled included) with an explicit optional platform
+/// override. Used by `hermes skills config` and scripting surfaces.
+pub fn catalog_rows(profile_root: &Path, platform: Option<&str>) -> Result<Vec<serde_json::Value>> {
+    let path = profile_root.join("config.yaml");
+    let config_text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(anyhow::Error::new(error)),
+    };
+    let disabled = disabled_skill_names(&config_text, platform);
+    let skills = read_profile_skills(profile_root, "all", false, &disabled)?;
+    Ok(skills
+        .into_iter()
+        .map(|skill| {
+            serde_json::json!({
+                "name": skill.name,
+                "description": skill.description,
+                "category": skill.category,
+                "path": skill.path,
+                "enabled": skill.enabled,
+            })
+        })
+        .collect())
 }
 
 /// List profile-local skills without invoking, installing, or modifying skill files.
@@ -97,6 +126,10 @@ pub fn inspect(profile_root: &Path, identifier: &str, json: bool) -> Result<()> 
         .filter(|skill| {
             skill.name.eq_ignore_ascii_case(identifier)
                 || skill.path.eq_ignore_ascii_case(identifier)
+                || skill
+                    .declared_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(identifier))
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -122,6 +155,7 @@ pub fn inspect(profile_root: &Path, identifier: &str, json: bool) -> Result<()> 
             path: metadata.path.clone(),
             enabled: metadata.enabled,
             root: metadata.root.clone(),
+            declared_name: metadata.declared_name.clone(),
         },
         skill_md_preview: preview,
     };
@@ -268,11 +302,80 @@ pub(crate) fn read_profile_skills(
     read_profile_skills_with_cwd(profile_root, source, enabled_only, disabled, None)
 }
 
+struct RankedSkill {
+    tier: u8,
+    meta: SkillMetadata,
+}
+
+fn tier_for(kind: hermes_config::skills::SkillRootKind) -> u8 {
+    match kind {
+        hermes_config::skills::SkillRootKind::Project => 0,
+        hermes_config::skills::SkillRootKind::Local => 1,
+        hermes_config::skills::SkillRootKind::CreateDir => 2,
+        hermes_config::skills::SkillRootKind::External => 3,
+    }
+}
+
+fn provably_same_skill(a: &SkillMetadata, b: &SkillMetadata) -> bool {
+    let origin_a = a.root.join(&a.path);
+    let origin_b = b.root.join(&b.path);
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(&origin_a),
+        std::fs::canonicalize(&origin_b),
+    ) && a == b
+    {
+        return true;
+    }
+    match (
+        std::fs::read(origin_a.join(SKILL_FILE)),
+        std::fs::read(origin_b.join(SKILL_FILE)),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn pick_skill_winner(candidates: &[RankedSkill], indexes: &[usize]) -> Option<usize> {
+    let top = indexes.iter().map(|index| candidates[*index].tier).min()?;
+    let contenders: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| candidates[*index].tier == top)
+        .collect();
+    if contenders.len() == 1 {
+        return contenders.first().copied();
+    }
+    let first_root = &candidates[contenders[0]].meta.root;
+    if contenders
+        .iter()
+        .all(|index| &candidates[*index].meta.root == first_root)
+        && contenders
+            .windows(2)
+            .all(|pair| provably_same_skill(&candidates[pair[0]].meta, &candidates[pair[1]].meta))
+    {
+        let rank = |index: usize| -> (usize, usize) {
+            let meta = &candidates[index].meta;
+            let skill_md = meta.root.join(&meta.path).join(SKILL_FILE);
+            let depth = skill_md
+                .strip_prefix(&meta.root)
+                .map(|relative| relative.components().count())
+                .unwrap_or(usize::MAX);
+            (0, depth)
+        };
+        let mut ranked = contenders;
+        ranked.sort_by_key(|index| rank(*index));
+        if rank(ranked[0]) != rank(ranked[1]) {
+            return Some(ranked[0]);
+        }
+    }
+    None
+}
+
 /// `read_profile_skills` with an explicit project working directory (tests / session-scoped
-/// surfaces). Project-local roots are loaded only when the repo root is listed in
-/// `skills.trusted_project_dirs` and `skills.project_discovery` is not disabled, and every
-/// project SKILL.md is scanned with Skills Guard (dangerous verdicts are quarantined; scanner
-/// failures fail closed).
+/// surfaces). Roots resolve in shared precedence order (`skills::skill_roots_for`): trusted
+/// project-local roots, local profile `skills/`, `skills.create_dir`, then `skills.external_dirs`.
+/// Dangerous project skills are quarantined (scanner failures fail closed); symlinked skill
+/// directories/files are never followed, confining reads to each root.
 pub(crate) fn read_profile_skills_with_cwd(
     profile_root: &Path,
     source: &str,
@@ -284,95 +387,98 @@ pub(crate) fn read_profile_skills_with_cwd(
         return Ok(Vec::new());
     }
     let config = hermes_config::skills::read_skills_config(profile_root);
+    let local_root_path = profile_root.join("skills");
     let profile = Dir::open_ambient_dir(profile_root, ambient_authority())
         .context("open selected profile directory")?;
-    let local_root_path = profile_root.join("skills");
-    let mut project_skills = Vec::new();
-    for project_dir in
-        hermes_config::skills::project_skill_dirs_for(profile_root, &config, project_cwd)
-    {
-        let Ok(dir) = Dir::open_ambient_dir(&project_dir, ambient_authority()) else {
-            continue;
-        };
-        let mut visited = 0;
-        let mut scanned = Vec::new();
-        let _ = scan_directory(
-            &dir,
-            Path::new(""),
-            0,
-            &mut visited,
-            &mut scanned,
-            disabled,
-            &project_dir,
-        );
-        for skill in scanned {
-            let skill_dir = project_dir.join(&skill.path);
-            if !is_quarantined_project_skill(profile_root, &skill_dir) {
-                project_skills.push(skill);
+    let mut candidates: Vec<RankedSkill> = Vec::new();
+    for root in hermes_config::skills::skill_roots_for(profile_root, &config, project_cwd) {
+        let tier = tier_for(root.kind);
+        match root.kind {
+            hermes_config::skills::SkillRootKind::Local => {
+                let metadata = match profile.symlink_metadata(OsStr::new("skills")) {
+                    Ok(metadata) => Some(metadata),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error).context("inspect profile skills directory"),
+                };
+                if let Some(metadata) = metadata {
+                    ensure!(
+                        metadata.is_dir() && !metadata.is_symlink(),
+                        "profile skills path must be a real directory"
+                    );
+                    let directory = profile
+                        .open_dir_nofollow(OsStr::new("skills"))
+                        .context("open profile skills directory without following links")?;
+                    let mut visited = 0;
+                    let mut scanned = Vec::new();
+                    scan_directory(
+                        &directory,
+                        Path::new(""),
+                        0,
+                        &mut visited,
+                        &mut scanned,
+                        disabled,
+                        &local_root_path,
+                    )?;
+                    for meta in scanned {
+                        candidates.push(RankedSkill { tier, meta });
+                    }
+                }
+            }
+            hermes_config::skills::SkillRootKind::Project => {
+                let Ok(directory) = Dir::open_ambient_dir(&root.path, ambient_authority()) else {
+                    continue;
+                };
+                let mut visited = 0;
+                let mut scanned = Vec::new();
+                let _ = scan_directory(
+                    &directory,
+                    Path::new(""),
+                    0,
+                    &mut visited,
+                    &mut scanned,
+                    disabled,
+                    &root.path,
+                );
+                for meta in scanned {
+                    let skill_dir = root.path.join(&meta.path);
+                    if !is_quarantined_project_skill(profile_root, &skill_dir) {
+                        candidates.push(RankedSkill { tier, meta });
+                    }
+                }
+            }
+            hermes_config::skills::SkillRootKind::CreateDir
+            | hermes_config::skills::SkillRootKind::External => {
+                // External/create roots are best-effort: an unreadable/broken root is skipped
+                // rather than making the whole profile catalog fail. The scanner never follows
+                // symlinked entries, so a skill cannot escape the configured root.
+                let Some(root_path) = (if root.path.is_dir() {
+                    std::fs::canonicalize(&root.path).ok()
+                } else {
+                    None
+                }) else {
+                    continue;
+                };
+                let Ok(directory) = Dir::open_ambient_dir(&root_path, ambient_authority()) else {
+                    continue;
+                };
+                let mut visited = 0;
+                let mut scanned = Vec::new();
+                let _ = scan_directory(
+                    &directory,
+                    Path::new(""),
+                    0,
+                    &mut visited,
+                    &mut scanned,
+                    disabled,
+                    &root_path,
+                );
+                for meta in scanned {
+                    candidates.push(RankedSkill { tier, meta });
+                }
             }
         }
     }
-    let project_names: HashSet<String> = project_skills
-        .iter()
-        .map(|skill| skill.name.clone())
-        .collect();
-    let mut result = Vec::new();
-    let metadata = match profile.symlink_metadata(OsStr::new("skills")) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context("inspect profile skills directory"),
-    };
-    if let Some(metadata) = metadata {
-        ensure!(
-            metadata.is_dir() && !metadata.is_symlink(),
-            "profile skills path must be a real directory"
-        );
-        let root = profile
-            .open_dir_nofollow(OsStr::new("skills"))
-            .context("open profile skills directory without following links")?;
-        let mut visited = 0;
-        scan_directory(
-            &root,
-            Path::new(""),
-            0,
-            &mut visited,
-            &mut result,
-            disabled,
-            &local_root_path,
-        )?;
-    }
-    let local_absolute = std::path::absolute(&local_root_path).unwrap_or(local_root_path);
-    for skill_root in hermes_config::skills::skill_roots(profile_root, &config) {
-        if matches!(
-            skill_root.kind,
-            hermes_config::skills::SkillRootKind::Local
-                | hermes_config::skills::SkillRootKind::Project
-        ) || !skill_root.path.is_dir()
-            || skill_root.path == local_absolute
-        {
-            continue;
-        }
-        let Ok(dir) = Dir::open_ambient_dir(&skill_root.path, ambient_authority()) else {
-            continue;
-        };
-        let mut visited = 0;
-        // External roots are best-effort: an unreadable/broken root is skipped rather than
-        // making the whole profile catalog fail.
-        let _ = scan_directory(
-            &dir,
-            Path::new(""),
-            0,
-            &mut visited,
-            &mut result,
-            disabled,
-            &skill_root.path,
-        );
-    }
-    // Trusted project-local skills outrank profile/create_dir/external skills of the same name.
-    if !project_names.is_empty() {
-        result.retain(|skill| !project_names.contains(&skill.name));
-    }
-    result.splice(0..0, project_skills);
+    let mut result = resolve_catalog(candidates);
     result.retain(|skill| !enabled_only || skill.enabled);
     result.sort_by(|a, b| {
         a.category
@@ -381,6 +487,61 @@ pub(crate) fn read_profile_skills_with_cwd(
             .then_with(|| a.path.cmp(&b.path))
     });
     Ok(result)
+}
+
+fn resolve_catalog(candidates: Vec<RankedSkill>) -> Vec<SkillMetadata> {
+    use std::collections::BTreeMap;
+    let tiers: Vec<u8> = candidates.iter().map(|candidate| candidate.tier).collect();
+    let names: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.meta.name.clone())
+        .collect();
+    let mut owners: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let meta = &candidate.meta;
+        let mut aliases = vec![meta.name.clone()];
+        if let Some(dir_name) = meta.path.rsplit('/').next() {
+            aliases.push(dir_name.to_owned());
+        }
+        aliases.push(meta.path.clone());
+        aliases.sort();
+        aliases.dedup();
+        for alias in aliases {
+            if alias.is_empty() {
+                continue;
+            }
+            owners.entry(alias).or_default().push(index);
+        }
+    }
+    let mut winners: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    for (alias, indexes) in &owners {
+        winners.insert(alias.clone(), pick_skill_winner(&candidates, indexes));
+    }
+    let mut output = Vec::new();
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let declared = names[index].clone();
+        let higher = owners
+            .get(&declared)
+            .is_some_and(|indexes| indexes.iter().any(|other| tiers[*other] < tiers[index]));
+        if higher {
+            continue; // shadowed by a higher-precedence root
+        }
+        let winner = winners.get(&declared).copied().flatten();
+        if winner == Some(index) {
+            output.push(candidate.meta);
+        } else if winner.is_none() {
+            // Same-tier different skills sharing a declared name: keep them loadable under their
+            // exact relative path when that path uniquely identifies each copy.
+            let relative = candidate.meta.path.clone();
+            if winners.get(&relative).copied().flatten() == Some(index) {
+                let mut meta = candidate.meta;
+                meta.declared_name = Some(declared);
+                meta.name = relative;
+                output.push(meta);
+            }
+        }
+    }
+    output
 }
 
 /// True when a project-local skill's Skills Guard verdict is `dangerous` (scan failures fail
@@ -634,6 +795,7 @@ fn read_skill_file(
         category,
         path: relative.to_string_lossy().replace('\\', "/"),
         root: root.to_path_buf(),
+        declared_name: None,
     }))
 }
 
@@ -999,5 +1161,155 @@ mod tests {
             read_profile_skills_with_cwd(&profile, "all", false, &Default::default(), Some(&repo))
                 .unwrap();
         assert!(skills.iter().any(|skill| skill.name == "evil"));
+    }
+
+    #[test]
+    fn root_precedence_same_tier_ambiguity_and_symlink_confinement() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let repo = temporary.path().join("repo");
+        let external = temporary.path().join("external");
+        let create_dir = profile.join("brain");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&create_dir).unwrap();
+        write_skill(
+            &profile.join("skills"),
+            "ops/shared",
+            "shared",
+            "local version",
+            "Local.",
+        );
+        write_skill(
+            &repo,
+            ".hermes/skills/shared",
+            "shared",
+            "project version",
+            "Project.",
+        );
+        write_skill(
+            &create_dir,
+            "shared",
+            "shared",
+            "create_dir version",
+            "Create.",
+        );
+        write_skill(
+            &external,
+            "shared",
+            "shared",
+            "external version",
+            "External.",
+        );
+        std::fs::write(
+            profile.join("config.yaml"),
+            format!(
+                "skills:\n  create_dir: {}\n  external_dirs:\n    - {}\n  trusted_project_dirs:\n    - {}\n",
+                create_dir.display(),
+                external.display(),
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let descriptions = |cwd: Option<&Path>| -> Vec<(String, String)> {
+            read_profile_skills_with_cwd(&profile, "all", false, &Default::default(), cwd)
+                .unwrap()
+                .into_iter()
+                .filter(|skill| {
+                    skill.name == "shared" || skill.declared_name.as_deref() == Some("shared")
+                })
+                .map(|skill| (skill.name, skill.description))
+                .collect()
+        };
+        assert_eq!(
+            descriptions(Some(&repo)),
+            vec![("shared".to_owned(), "project version".to_owned())]
+        );
+        // Project discovery off: local shadows create_dir shadows external.
+        std::fs::write(
+            profile.join("config.yaml"),
+            format!(
+                "skills:\n  project_discovery: false\n  create_dir: {}\n  external_dirs:\n    - {}\n  trusted_project_dirs:\n    - {}\n",
+                create_dir.display(),
+                external.display(),
+                repo.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            descriptions(Some(&repo)),
+            vec![("shared".to_owned(), "local version".to_owned())]
+        );
+        std::fs::remove_dir_all(profile.join("skills/ops/shared")).unwrap();
+        assert_eq!(
+            descriptions(Some(&repo)),
+            vec![("shared".to_owned(), "create_dir version".to_owned())]
+        );
+        std::fs::remove_dir_all(create_dir.join("shared")).unwrap();
+        assert_eq!(
+            descriptions(Some(&repo)),
+            vec![("shared".to_owned(), "external version".to_owned())]
+        );
+
+        // Same-tier different skills sharing a declared name stay loadable under their exact
+        // relative path (and remember their declared name for ambiguity reporting).
+        write_skill(
+            &profile.join("skills"),
+            "writing/dup",
+            "dup",
+            "first copy",
+            "One.",
+        );
+        write_skill(
+            &profile.join("skills"),
+            "research/dup",
+            "dup",
+            "second copy",
+            "Two.",
+        );
+        let skills =
+            read_profile_skills_with_cwd(&profile, "all", false, &Default::default(), Some(&repo))
+                .unwrap();
+        let dups: Vec<_> = skills
+            .iter()
+            .filter(|skill| {
+                skill.name.contains("dup") || skill.declared_name.as_deref() == Some("dup")
+            })
+            .map(|skill| (skill.name.clone(), skill.declared_name.clone()))
+            .collect();
+        assert_eq!(
+            dups,
+            vec![
+                ("research/dup".to_owned(), Some("dup".to_owned())),
+                ("writing/dup".to_owned(), Some("dup".to_owned())),
+            ]
+        );
+
+        // A symlinked skill directory or SKILL.md under an external root is never followed.
+        #[cfg(unix)]
+        {
+            let outside = temporary.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(
+                outside.join("SKILL.md"),
+                "---\nname: escaped\ndescription: escaped\n---\nBody.\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, external.join("escaped-link")).unwrap();
+            let linked_content = external.join("linked-file");
+            std::fs::create_dir_all(&linked_content).unwrap();
+            std::os::unix::fs::symlink(outside.join("SKILL.md"), linked_content.join("SKILL.md"))
+                .unwrap();
+            let skills = read_profile_skills_with_cwd(
+                &profile,
+                "all",
+                false,
+                &Default::default(),
+                Some(&repo),
+            )
+            .unwrap();
+            assert!(skills.iter().all(|skill| skill.name != "escaped"
+                && !skill.path.contains("escaped-link")
+                && !skill.path.contains("linked-file")));
+        }
     }
 }

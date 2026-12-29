@@ -4,11 +4,12 @@
 //! SKILL.md body, then linked files) and `agent.prompt_builder.build_skills_system_prompt`.
 //! The profile-local catalog comes from `skills_list`; every file open is no-follow and
 //! sandboxed to the skill directory. `skill_manage` lives in `skill_manage.rs`.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -22,6 +23,8 @@ use crate::skills_list::{
     MAX_SKILL_BYTES, SkillMetadata, disabled_skill_names, read_profile_skills_with_cwd,
     read_skill_bytes, selected_platform,
 };
+use crate::skills_preprocessing::{InlineShellRunner, PreprocessConfig};
+use crate::skills_readiness::SecretCapture;
 
 pub const LIST_TOOL: &str = "skills_list";
 pub const VIEW_TOOL: &str = "skill_view";
@@ -181,8 +184,15 @@ pub struct SkillsTool {
     project_cwd: Option<PathBuf>,
     /// Per-task dedup registry key. `None` (background review, unscoped tools) never dedups.
     dedup_task_id: Option<String>,
+    /// Optional secret-prompt callback for skill readiness.
+    secret_capture: Option<SecretCapture>,
+    /// Optional inline-shell runner seam for preprocessing tests / hosts.
+    inline_shell_runner: Option<Arc<InlineShellRunner>>,
+    /// Catalog cache TTL (`skills._SKILLS_CACHE_TTL_SECONDS` = 30s). Zero disables reuse.
+    catalog_cache_ttl: Duration,
 }
 
+#[derive(Clone)]
 struct Entry {
     meta: SkillMetadata,
     /// What `skill_view` accepts: the declared name, or the exact path when names collide.
@@ -195,6 +205,129 @@ struct Entry {
     /// Plugin namespace/bare name for bundle-context banners.
     plugin_namespace: Option<String>,
     plugin_bare_name: Option<String>,
+}
+
+const CATALOG_SIGNATURE_MAX_DEPTH: usize = 6;
+const CATALOG_EXCLUDED_DIRS: [&str; 13] = [
+    ".git",
+    ".github",
+    ".hub",
+    ".archive",
+    ".curator_backups",
+    ".locks",
+    ".venv",
+    "venv",
+    "node_modules",
+    "site-packages",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+];
+const CATALOG_SUPPORT_DIRS: [&str; 4] = ["references", "templates", "assets", "scripts"];
+
+struct CatalogCacheEntry {
+    signature: Vec<String>,
+    fetched_at: Instant,
+    entries: Vec<Entry>,
+}
+
+fn catalog_cache() -> &'static Mutex<HashMap<(String, String, String), CatalogCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String, String), CatalogCacheEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop every cached per-session skill catalog so an explicit reload re-scans immediately.
+pub fn clear_skills_cache() {
+    let cache = catalog_cache();
+    cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
+fn push_catalog_tree_signature(root: &Path, depth: usize, out: &mut Vec<String>) {
+    let metadata = match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.is_symlink() => metadata,
+        Ok(metadata) if metadata.is_symlink() => {
+            out.push(format!("{}:symlink", root.display()));
+            return;
+        }
+        _ => {
+            out.push(format!("{}:missing", root.display()));
+            return;
+        }
+    };
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        out.push(format!("{}:unreadable", root.display()));
+        return;
+    };
+    let mut dirs: Vec<String> = Vec::new();
+    let mut has_skill_md = false;
+    let mut skill_md_signature = String::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "SKILL.md" {
+            if let Ok(file_meta) = std::fs::symlink_metadata(entry.path()) {
+                if file_meta.is_file() && !file_meta.is_symlink() {
+                    has_skill_md = true;
+                    let file_mtime = file_meta
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_nanos())
+                        .unwrap_or(0);
+                    skill_md_signature = format!("{file_mtime}:{}", file_meta.len());
+                }
+            }
+            continue;
+        }
+        if let Ok(file_type) = entry.file_type()
+            && file_type.is_dir()
+            && !file_type.is_symlink()
+        {
+            dirs.push(name);
+        }
+    }
+    dirs.sort();
+    out.push(format!(
+        "{}|{mtime}|{skill_md_signature}|{dirs:?}",
+        root.display()
+    ));
+    if depth == 0 {
+        return;
+    }
+    for name in dirs {
+        if CATALOG_EXCLUDED_DIRS.contains(&name.as_str())
+            || (has_skill_md && CATALOG_SUPPORT_DIRS.contains(&name.as_str()))
+        {
+            continue;
+        }
+        push_catalog_tree_signature(&root.join(&name), depth - 1, out);
+    }
+}
+
+fn catalog_signature(
+    roots: &[hermes_config::skills::SkillRoot],
+    disabled: &std::collections::HashSet<String>,
+    platform: Option<&str>,
+) -> Vec<String> {
+    let mut signature = Vec::new();
+    for root in roots {
+        signature.push(format!("{}:{}", root.kind.label(), root.path.display()));
+        push_catalog_tree_signature(&root.path, CATALOG_SIGNATURE_MAX_DEPTH, &mut signature);
+    }
+    let mut disabled: Vec<&str> = disabled.iter().map(String::as_str).collect();
+    disabled.sort_unstable();
+    signature.push(format!("disabled={disabled:?}"));
+    signature.push(format!("platform={}", platform.unwrap_or("")));
+    signature
 }
 
 impl Entry {
@@ -217,6 +350,9 @@ impl SkillsTool {
             plugin_skills: Arc::new(Vec::new()),
             project_cwd: None,
             dedup_task_id: None,
+            secret_capture: None,
+            inline_shell_runner: None,
+            catalog_cache_ttl: Duration::from_secs(30),
         }
     }
 
@@ -231,6 +367,27 @@ impl SkillsTool {
     #[must_use]
     pub fn with_task_id(mut self, task_id: Option<String>) -> Self {
         self.dedup_task_id = task_id;
+        self
+    }
+
+    /// Attach a secret-prompt callback used by `skill_view` readiness for missing env vars.
+    #[must_use]
+    pub fn with_secret_capture(mut self, capture: SecretCapture) -> Self {
+        self.secret_capture = Some(capture);
+        self
+    }
+
+    /// Inject the inline-shell runner used by SKILL.md preprocessing (tests / hosts).
+    #[must_use]
+    pub fn with_inline_shell_runner(mut self, runner: Arc<InlineShellRunner>) -> Self {
+        self.inline_shell_runner = Some(runner);
+        self
+    }
+
+    /// Override the per-session catalog cache TTL (`Duration::ZERO` re-scans every call).
+    #[must_use]
+    pub fn with_catalog_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.catalog_cache_ttl = ttl;
         self
     }
 
@@ -270,35 +427,10 @@ impl SkillsTool {
         disabled_skill_names(&source, selected_platform().as_deref())
     }
 
-    /// Every skill under the profile, disabled and incompatible ones included.
+    /// Every skill under the profile, disabled and incompatible ones included. Disk scans are
+    /// cached per session identity + directory-tree signature for the configured TTL.
     fn catalog(&self) -> Result<Vec<Entry>, String> {
-        let disabled = self.disabled();
-        let skills = read_profile_skills_with_cwd(
-            &self.profile,
-            "all",
-            false,
-            &disabled,
-            self.project_cwd.as_deref(),
-        )
-        .map_err(|error| format!("{error:#}"))?;
-        let mut entries: Vec<Entry> = skills
-            .into_iter()
-            .map(|meta| {
-                let frontmatter = self
-                    .read_skill_text(&meta.root, &meta.path)
-                    .map(|text| split_frontmatter(&text).0)
-                    .unwrap_or_default();
-                Entry {
-                    load_name: meta.name.clone(),
-                    meta,
-                    frontmatter,
-                    plugin_dir: None,
-                    plugin_path: None,
-                    plugin_namespace: None,
-                    plugin_bare_name: None,
-                }
-            })
-            .collect();
+        let mut entries = self.catalog_disk()?;
         for skill in self.plugin_skills.iter() {
             let Some(directory) = skill.directory() else {
                 continue;
@@ -311,6 +443,7 @@ impl SkillsTool {
                     category: Some("plugin".to_owned()),
                     path: format!("{}/{}", skill.namespace, skill.name),
                     root: self.profile.join("skills"),
+                    declared_name: None,
                 },
                 load_name: skill.qualified_name.clone(),
                 frontmatter: skill.frontmatter.clone(),
@@ -330,6 +463,79 @@ impl SkillsTool {
             {
                 entry.load_name.clone_from(&entry.meta.path);
             }
+        }
+        Ok(entries)
+    }
+
+    fn catalog_disk(&self) -> Result<Vec<Entry>, String> {
+        let config = self.config();
+        let disabled = self.disabled();
+        let platform = selected_platform();
+        let roots = hermes_config::skills::skill_roots_for(
+            &self.profile,
+            &config,
+            self.project_cwd.as_deref(),
+        );
+        let signature = catalog_signature(&roots, &disabled, platform.as_deref());
+        let key = (
+            self.profile.display().to_string(),
+            self.project_cwd
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            self.dedup_task_id.clone().unwrap_or_default(),
+        );
+        let now = Instant::now();
+        if !self.catalog_cache_ttl.is_zero() {
+            let cache = catalog_cache();
+            let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = guard.get(&key)
+                && entry.signature == signature
+                && now.duration_since(entry.fetched_at) < self.catalog_cache_ttl
+            {
+                return Ok(entry.entries.clone());
+            }
+        }
+        let skills = read_profile_skills_with_cwd(
+            &self.profile,
+            "all",
+            false,
+            &disabled,
+            self.project_cwd.as_deref(),
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        let entries: Vec<Entry> = skills
+            .into_iter()
+            .map(|meta| {
+                let frontmatter = self
+                    .read_skill_text(&meta.root, &meta.path)
+                    .map(|text| split_frontmatter(&text).0)
+                    .unwrap_or_default();
+                Entry {
+                    load_name: meta.name.clone(),
+                    meta,
+                    frontmatter,
+                    plugin_dir: None,
+                    plugin_path: None,
+                    plugin_namespace: None,
+                    plugin_bare_name: None,
+                }
+            })
+            .collect();
+        if !self.catalog_cache_ttl.is_zero() {
+            let cache = catalog_cache();
+            let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+            if guard.len() > 512 {
+                guard.clear();
+            }
+            guard.insert(
+                key,
+                CatalogCacheEntry {
+                    signature,
+                    fetched_at: now,
+                    entries: entries.clone(),
+                },
+            );
         }
         Ok(entries)
     }
@@ -671,6 +877,30 @@ impl SkillsTool {
         };
         let local_root = self.profile.join("skills");
         let is_local = entry.plugin_dir.is_none() && entry.meta.root == local_root;
+        let skill_dir_path = match &entry.plugin_dir {
+            Some(directory) => directory.clone(),
+            None if is_local => skills_dir.join(&entry.meta.path),
+            None => entry.meta.root.join(&entry.meta.path),
+        };
+        let display_skill_name = match frontmatter.get("name") {
+            Some(value) => value_text(value),
+            None => dir_name(&entry.meta.path),
+        };
+        let readiness = crate::skills_readiness::resolve_readiness(
+            &self.profile,
+            &display_skill_name,
+            &frontmatter,
+            self.secret_capture.as_ref(),
+        );
+        let preprocess_config = PreprocessConfig::from_value(&self.config());
+        let rendered_content = crate::skills_preprocessing::preprocess_skill_content(
+            &content,
+            &self.profile,
+            Some(&skill_dir_path),
+            self.dedup_task_id.as_deref(),
+            &preprocess_config,
+            self.inline_shell_runner.clone(),
+        );
         let plugin_banner = match (&entry.plugin_namespace, &entry.plugin_bare_name) {
             (Some(namespace), Some(bare)) => {
                 let mut siblings: Vec<String> = self
@@ -694,7 +924,7 @@ impl SkillsTool {
             }
             _ => String::new(),
         };
-        let rendered_content = format!("{plugin_banner}{content}");
+        let rendered_content = format!("{plugin_banner}{rendered_content}");
         let mut result = vec![
             ("success", J::B(true)),
             ("name", J::S(resolved.clone())),
@@ -724,25 +954,11 @@ impl SkillsTool {
                         .to_string(),
                 }),
             ),
-            (
-                "skill_dir",
-                J::S(match &entry.plugin_dir {
-                    Some(directory) => directory.display().to_string(),
-                    None if is_local => skills_dir.join(&entry.meta.path).display().to_string(),
-                    None => entry.meta.root.join(&entry.meta.path).display().to_string(),
-                }),
-            ),
+            ("skill_dir", J::S(skill_dir_path.display().to_string())),
             ("linked_files", linked_json),
             ("usage_hint", opt(usage_hint.as_deref())),
-            ("required_environment_variables", J::A(Vec::new())),
-            ("required_commands", J::A(Vec::new())),
-            ("missing_required_environment_variables", J::A(Vec::new())),
-            ("missing_credential_files", J::A(Vec::new())),
-            ("missing_required_commands", J::A(Vec::new())),
-            ("setup_needed", J::B(false)),
-            ("setup_skipped", J::B(false)),
-            ("readiness_status", J::S("available".to_owned())),
         ];
+        result.extend(readiness.pairs());
         if let Some(compat) = frontmatter.get("compatibility").filter(|v| truthy(v)) {
             result.push(("compatibility", J::from_value(compat)));
         }
@@ -882,28 +1098,38 @@ fn locate<'a>(
     entries: &'a [Entry],
     name: &str,
     fallthrough: Option<&str>,
-    skills_dir: &Path,
+    _skills_dir: &Path,
     disabled: &std::collections::HashSet<String>,
 ) -> Result<&'a Entry, String> {
     let matches_candidate = |e: &Entry, candidate: &str| {
         e.meta.path == candidate
             || e.load_name == candidate
             || e.meta.name == candidate
+            || e.meta.declared_name.as_deref() == Some(candidate)
             || dir_name(&e.meta.path) == candidate
             || e.meta.path.replace(':', "/") == candidate
     };
-    let direct = entries.iter().find(|e| {
-        matches_candidate(e, name) || fallthrough.is_some_and(|f| matches_candidate(e, f))
-    });
-    if let Some(entry) = direct {
-        return Ok(entry);
-    }
     let matches: Vec<&Entry> = entries
         .iter()
         .filter(|e| {
             matches_candidate(e, name) || fallthrough.is_some_and(|f| matches_candidate(e, f))
         })
         .collect();
+    if matches.len() > 1 {
+        // An exact relative path or load name disambiguates same-tier duplicates.
+        let exact: Vec<&Entry> = matches
+            .iter()
+            .copied()
+            .filter(|e| {
+                e.meta.path == name
+                    || e.load_name == name
+                    || fallthrough.is_some_and(|f| e.meta.path == f || e.load_name == f)
+            })
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0]);
+        }
+    }
     match matches.as_slice() {
         [one] => Ok(one),
         [] => {
@@ -935,7 +1161,8 @@ fn locate<'a>(
             let paths: Vec<String> = many
                 .iter()
                 .map(|e| {
-                    skills_dir
+                    e.meta
+                        .root
                         .join(&e.meta.path)
                         .join("SKILL.md")
                         .display()
@@ -1921,5 +2148,252 @@ mod tests {
                 .contains("no longer exists"),
             "{stale}"
         );
+    }
+
+    #[test]
+    fn skill_view_reports_readiness_and_captures_missing_secrets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            root,
+            "skills/setup-demo/SKILL.md",
+            "---\nname: setup-demo\ndescription: Needs setup.\nrequired_environment_variables:\n  - name: RDM_SKILL_DEPTH_KEY\n    prompt: Depth key\n    help: Get a key at https://example.test/key\n    required_for: full functionality\n---\nBody.\n",
+        );
+        let tool = SkillsTool::new(root);
+        let missing = parse(&tool.view(&json!({"name": "setup-demo"})));
+        assert_eq!(missing["success"], true);
+        assert_eq!(missing["setup_needed"], true);
+        assert_eq!(missing["setup_skipped"], false);
+        assert_eq!(missing["readiness_status"], "setup_needed");
+        assert_eq!(
+            missing["required_environment_variables"],
+            json!([{
+                "name": "RDM_SKILL_DEPTH_KEY",
+                "prompt": "Depth key",
+                "help": "Get a key at https://example.test/key",
+                "required_for": "full functionality"
+            }])
+        );
+        assert_eq!(
+            missing["missing_required_environment_variables"],
+            json!(["RDM_SKILL_DEPTH_KEY"])
+        );
+        assert!(
+            missing["setup_note"]
+                .as_str()
+                .unwrap()
+                .contains("missing env $RDM_SKILL_DEPTH_KEY")
+        );
+        assert!(
+            missing["setup_note"]
+                .as_str()
+                .unwrap()
+                .contains("Get a key")
+        );
+
+        let root_path = root.to_path_buf();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let tool = SkillsTool::new(root).with_secret_capture(Arc::new(move |request| {
+            captured
+                .lock()
+                .unwrap()
+                .push((request.name.clone(), request.prompt.clone()));
+            hermes_config::env_file::set_env_value(&root_path, &request.name, "stored-value")
+                .unwrap();
+            crate::skills_readiness::SecretCaptureResponse::stored()
+        }));
+        let ready = parse(&tool.view(&json!({"name": "setup-demo"})));
+        assert_eq!(ready["success"], true);
+        assert_eq!(ready["setup_needed"], false);
+        assert_eq!(ready["readiness_status"], "available");
+        assert_eq!(ready["missing_required_environment_variables"], json!([]));
+        assert!(ready.get("setup_note").is_none());
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![("RDM_SKILL_DEPTH_KEY".to_owned(), "Depth key".to_owned())]
+        );
+    }
+
+    #[test]
+    fn skill_view_preprocesses_templates_and_trust_scopes_inline_shell() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            root,
+            "config.yaml",
+            "skills:\n  inline_shell: true\n  inline_shell_timeout: 5\n",
+        );
+        write(
+            root,
+            "skills/ops/sample/SKILL.md",
+            "---\nname: sample\ndescription: Demo.\n---\nDir=${HERMES_SKILL_DIR} Session=${HERMES_SESSION_ID}\nRun: !`echo hi`\n",
+        );
+        let runner: Arc<crate::skills_preprocessing::InlineShellRunner> =
+            Arc::new(|command, cwd, timeout| {
+                assert_eq!(command, "echo hi");
+                assert_eq!(timeout, 5);
+                assert!(cwd.is_some());
+                crate::skills_preprocessing::InlineShellResult {
+                    stdout: "ran-inline".to_owned(),
+                    stderr: String::new(),
+                    code: 0,
+                    timed_out: false,
+                    error: None,
+                }
+            });
+        let tool = SkillsTool::new(root)
+            .with_task_id(Some("session-42".to_owned()))
+            .with_inline_shell_runner(Arc::clone(&runner));
+        let rendered = parse(&tool.view(&json!({"name": "sample"})));
+        let content = rendered["content"].as_str().unwrap();
+        assert!(
+            content.contains(&format!(
+                "Dir={} Session=session-42",
+                root.join("skills/ops/sample").display()
+            )),
+            "{content}"
+        );
+        assert!(content.contains("Run: ran-inline"), "{content}");
+
+        // A community hub lock entry keeps the raw DSL while trusted/local skills expand.
+        std::fs::create_dir_all(root.join("skills/.hub")).unwrap();
+        std::fs::write(
+            root.join("skills/.hub/lock.json"),
+            json!({"version": 1, "installed": {"sample": {
+                "trust_level": "community", "install_path": "ops/sample"
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let blocked = parse(&tool.view(&json!({"name": "sample"})));
+        let content = blocked["content"].as_str().unwrap();
+        assert!(content.contains("Run: !`echo hi`"), "{content}");
+        assert!(!content.contains("ran-inline"), "{content}");
+    }
+
+    #[test]
+    fn per_session_catalog_cache_hits_and_invalidates_on_tree_or_content_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            root,
+            "skills/ops/alpha/SKILL.md",
+            "---\nname: alpha\ndescription: One.\n---\nBody.\n",
+        );
+        clear_skills_cache();
+        let tool = SkillsTool::new(root).with_task_id(Some("session-a".to_owned()));
+        let listed = parse(&tool.list(&json!({})));
+        assert_eq!(listed["count"], 1);
+        let cache_len = |profile: &Path, session: &str| {
+            catalog_cache()
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(key_profile, _, key_session)| {
+                    key_profile == &profile.display().to_string() && key_session == session
+                })
+                .count()
+        };
+        assert_eq!(cache_len(root, "session-a"), 1);
+        let first_timestamp = {
+            let cache = catalog_cache();
+            let guard = cache.lock().unwrap();
+            guard
+                .iter()
+                .find(|((profile, _, session), _)| {
+                    profile == &root.display().to_string() && session == "session-a"
+                })
+                .unwrap()
+                .1
+                .fetched_at
+        };
+        assert_eq!(parse(&tool.list(&json!({}))).get("count"), Some(&json!(1)));
+        assert_eq!(
+            catalog_cache()
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|((profile, _, session), _)| {
+                    profile == &root.display().to_string() && session == "session-a"
+                })
+                .unwrap()
+                .1
+                .fetched_at,
+            first_timestamp
+        );
+        // A new session identity gets its own slot.
+        let other_session = SkillsTool::new(root).with_task_id(Some("session-b".to_owned()));
+        assert_eq!(parse(&other_session.list(&json!({})))["count"], 1);
+        assert_eq!(cache_len(root, "session-b"), 1);
+
+        // A nested install changes the category directory's child names; no TTL wait needed.
+        write(
+            root,
+            "skills/ops/beta/SKILL.md",
+            "---\nname: beta\ndescription: Two.\n---\nBody.\n",
+        );
+        let listed = parse(&tool.list(&json!({})));
+        assert_eq!(listed["count"], 2);
+        assert!(
+            listed["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "beta")
+        );
+        // Editing SKILL.md changes its mtime/size, refreshing cached metadata/frontmatter.
+        write(
+            root,
+            "skills/ops/alpha/SKILL.md",
+            "---\nname: alpha\ndescription: Changed description.\n---\nBody.\n",
+        );
+        let listed = parse(&tool.list(&json!({})));
+        let alpha = listed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "alpha")
+            .unwrap();
+        assert_eq!(alpha["description"], "Changed description.");
+
+        clear_skills_cache();
+        assert_eq!(cache_len(root, "session-a"), 0);
+        assert_eq!(cache_len(root, "session-b"), 0);
+        let uncached = SkillsTool::new(root).with_catalog_cache_ttl(Duration::ZERO);
+        assert_eq!(parse(&uncached.list(&json!({})))["count"], 2);
+        assert_eq!(cache_len(root, ""), 0);
+    }
+
+    #[test]
+    fn same_tier_duplicate_names_require_an_exact_relative_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            root,
+            "skills/writing/dup/SKILL.md",
+            "---\nname: dup\ndescription: First.\n---\nFirst body.\n",
+        );
+        write(
+            root,
+            "skills/research/dup/SKILL.md",
+            "---\nname: dup\ndescription: Second.\n---\nSecond body.\n",
+        );
+        let tool = SkillsTool::new(root);
+        let ambiguous = parse(&tool.view(&json!({"name": "dup"})));
+        assert_eq!(ambiguous["success"], false);
+        assert!(
+            ambiguous["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Ambiguous skill name 'dup'")
+        );
+        assert_eq!(
+            ambiguous["load_names"],
+            json!(["research/dup", "writing/dup"])
+        );
+        let exact = parse(&tool.view(&json!({"name": "writing/dup"})));
+        assert_eq!(exact["success"], true);
+        assert!(exact["content"].as_str().unwrap().contains("First body."));
     }
 }

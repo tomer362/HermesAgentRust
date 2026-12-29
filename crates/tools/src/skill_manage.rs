@@ -978,13 +978,7 @@ impl SkillManage {
         }
         let location = self.skills.find_location(name)?;
         let refuse = "Refusing background curator delete for";
-        let pinned = skill_usage::get_record(&self.profile, name)
-            .get("pinned")
-            .is_some_and(truthy)
-            || skill_usage::get_record(&self.profile, &location.dir_name)
-                .get("pinned")
-                .is_some_and(truthy);
-        if pinned {
+        if self.is_pinned(name, &location) {
             return Some(refusal(format!(
                 "{refuse} pinned skill '{name}': pinned skills are off-limits to autonomous maintenance. Ask the user to run `hermes curator unpin {name}` if they want it changed."
             )));
@@ -1326,7 +1320,7 @@ impl SkillManage {
         ));
         roots.iter().any(|root| {
             let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            root == target
+            target.starts_with(&root)
         })
     }
 
@@ -1633,25 +1627,38 @@ impl SkillManage {
         {
             return None;
         }
-        let key = |finding: &skills_guard::Finding| {
+        // Findings whose full source line is unchanged must cancel, while a kept prefix with a
+        // new tail (same truncated match text) is a new finding. Key on the complete trimmed line,
+        // pattern id, severity and file like upstream `_finding_keys`.
+        let key = |finding: &skills_guard::Finding, source: &str| {
+            let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+            let lines: Vec<&str> = normalized.lines().collect();
+            let line_text = finding
+                .line
+                .checked_sub(1)
+                .and_then(|index| lines.get(index))
+                .map(|line| line.trim().to_owned())
+                .filter(|line| !line.is_empty())
+                .unwrap_or_else(|| finding.match_text.clone());
             (
                 finding.pattern_id.clone(),
                 finding.severity.clone(),
-                finding.match_text.clone(),
+                finding.file.clone(),
+                line_text,
             )
         };
-        let known: Vec<(String, String, String)> = before
+        let known: Vec<(String, String, String, String)> = before
             .map(|text| {
                 skills_guard::scan_content(text, label, true)
                     .iter()
-                    .map(key)
+                    .map(|finding| key(finding, text))
                     .collect()
             })
             .unwrap_or_default();
         let introduced: Vec<skills_guard::Finding> =
             skills_guard::scan_content(content, label, true)
                 .into_iter()
-                .filter(|finding| !known.contains(&key(finding)))
+                .filter(|finding| !known.contains(&key(finding, content)))
                 .collect();
         if introduced.is_empty() {
             return None;
@@ -2025,12 +2032,16 @@ impl SkillManage {
 
     /// The usage sidecar's `pinned` flag; unreadable means not pinned, as upstream.
     fn is_pinned(&self, name: &str, location: &SkillLocation) -> bool {
-        let record = skill_usage::get_record(&self.profile, name);
-        if record.get("pinned").is_some_and(truthy) {
-            return true;
+        for candidate in [name, location.dir_name.as_str(), location.rel.as_str()] {
+            if !candidate.is_empty()
+                && skill_usage::get_record(&self.profile, candidate)
+                    .get("pinned")
+                    .is_some_and(truthy)
+            {
+                return true;
+            }
         }
-        let record = skill_usage::get_record(&self.profile, &location.dir_name);
-        record.get("pinned").is_some_and(truthy)
+        false
     }
 
     fn write_file(&self, op: &Op) -> Reply {

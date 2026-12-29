@@ -6,7 +6,10 @@
 //! uncontrolled network calls; library callers construct a router directly with any
 //! [`super::http::HttpClient`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use serde_json::{Value, json};
 
@@ -139,6 +142,16 @@ pub struct HubRouter {
     sources: Vec<Box<dyn SkillSource>>,
 }
 
+/// One paginated browse result across selected adapters (`browse_skills` / `do_browse`).
+#[derive(Clone, Debug)]
+pub struct BrowsePage {
+    pub items: Vec<SkillMeta>,
+    pub page: usize,
+    pub total_pages: usize,
+    pub total: usize,
+    pub source_counts: BTreeMap<String, usize>,
+}
+
 impl HubRouter {
     pub fn new(sources: Vec<Box<dyn SkillSource>>) -> Self {
         Self { sources }
@@ -173,11 +186,10 @@ impl HubRouter {
                             .map(|dir| dir.join("hermes-index.json")),
                     );
             sources.push(Box::new(index));
-            sources.push(Box::new(SkillsShSource::new(
-                client.clone(),
-                &settings.skills_sh_base,
-                github.clone(),
-            )));
+            sources.push(Box::new(
+                SkillsShSource::new(client.clone(), &settings.skills_sh_base, github.clone())
+                    .with_cache(cache.clone()),
+            ));
             sources.push(Box::new(WellKnownSource::new(client.clone())));
             sources.push(Box::new(UrlSource::new(client.clone())));
             sources.push(Box::new(github));
@@ -245,44 +257,10 @@ impl HubRouter {
         known.contains(&value.as_str()).then_some(value)
     }
 
-    /// Search every selected source, dedupe by identifier keeping higher trust, and sort with
-    /// higher-trust entries first (stable within rank).
+    /// Search every selected source in parallel (bounded worker pool), dedupe by identifier
+    /// keeping higher trust, and sort with higher-trust entries first (stable within rank).
     pub fn search(&self, query: &str, source_filter: &str, limit: usize) -> Vec<SkillMeta> {
-        let query_lower = query.trim().to_lowercase();
-        let provider = Self::provider_filter_of(source_filter);
-        let effective = provider.as_deref().unwrap_or(source_filter);
-        let mut all = Vec::new();
-        for source in &self.sources {
-            let id = source.source_id();
-            let selected = if provider.is_some() {
-                // Provider filter narrows mixed-provider sources; every adapter is consulted and
-                // results are narrowed to the exact `extra.provider` label below (official is not
-                // injected unless it carries the provider label).
-                true
-            } else {
-                Self::source_matches_filter(effective, id)
-            };
-            if !selected {
-                continue;
-            }
-            let results = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                source.search_with_provider(
-                    &query_lower,
-                    limit.max(1),
-                    provider.as_deref().unwrap_or(""),
-                )
-            }))
-            .unwrap_or_default();
-            all.extend(results);
-        }
-        if let Some(want) = provider.as_deref() {
-            all.retain(|meta| {
-                meta.extra
-                    .get("provider")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case(want))
-            });
-        }
+        let (all, _) = self.search_with_progress(query, source_filter, limit, None);
         let mut deduped = dedupe_by_trust(all.iter());
         deduped.sort_by_key(|meta| match meta.trust_level.as_str() {
             "builtin" => 0,
@@ -291,6 +269,182 @@ impl HubRouter {
         });
         deduped.truncate(limit.max(1));
         deduped
+    }
+
+    fn provider_matches(meta: &SkillMeta, want: &str) -> bool {
+        meta.extra
+            .get("provider")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case(want))
+    }
+
+    fn run_selected_sources(
+        &self,
+        selected: &[(usize, usize)],
+        query_lower: &str,
+        provider: Option<&str>,
+    ) -> Vec<(usize, String, Vec<SkillMeta>)> {
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        let next = AtomicUsize::new(0);
+        let (sender, receiver) = mpsc::channel();
+        let workers = selected.len().min(8);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let sender = sender.clone();
+                let next = &next;
+                let selected = selected;
+                scope.spawn(move || {
+                    loop {
+                        let slot = next.fetch_add(1, Ordering::Relaxed);
+                        if slot >= selected.len() {
+                            break;
+                        }
+                        let (source_index, limit) = selected[slot];
+                        let source = &self.sources[source_index];
+                        let results =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                source.search_with_provider(
+                                    query_lower,
+                                    limit,
+                                    provider.unwrap_or(""),
+                                )
+                            }))
+                            .unwrap_or_default();
+                        let _ = sender.send((slot, source.source_id().to_owned(), results));
+                    }
+                });
+            }
+            drop(sender);
+        });
+        let mut slots: Vec<Option<(String, Vec<SkillMeta>)>> = vec![None; selected.len()];
+        while let Ok((slot, id, results)) = receiver.recv() {
+            if slot < slots.len() {
+                slots[slot] = Some((id, results));
+            }
+        }
+        slots
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, value)| value.map(|(id, results)| (slot, id, results)))
+            .collect()
+    }
+
+    /// Search selected sources concurrently and report per-source completion counts through
+    /// `on_source_done` (the deterministic seam used by CLI progress surfaces/tests).
+    pub fn search_with_progress(
+        &self,
+        query: &str,
+        source_filter: &str,
+        limit: usize,
+        on_source_done: Option<&(dyn Fn(&str, usize) + Sync)>,
+    ) -> (Vec<SkillMeta>, BTreeMap<String, usize>) {
+        let query_lower = query.trim().to_lowercase();
+        let provider = Self::provider_filter_of(source_filter);
+        let effective = provider.as_deref().unwrap_or(source_filter);
+        let selected: Vec<(usize, usize)> = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| {
+                let selected = if provider.is_some() {
+                    true
+                } else {
+                    Self::source_matches_filter(effective, source.source_id())
+                };
+                selected.then_some((index, limit.max(1)))
+            })
+            .collect();
+        let completed = self.run_selected_sources(&selected, &query_lower, provider.as_deref());
+        let mut all = Vec::new();
+        let mut counts = BTreeMap::new();
+        for (_slot, id, results) in completed {
+            let results: Vec<SkillMeta> = if let Some(want) = provider.as_deref() {
+                results
+                    .into_iter()
+                    .filter(|meta| Self::provider_matches(meta, want))
+                    .collect()
+            } else {
+                results
+            };
+            if let Some(callback) = on_source_done {
+                callback(&id, results.len());
+            }
+            counts.insert(id, results.len());
+            all.extend(results);
+        }
+        (all, counts)
+    }
+
+    fn browse_source_limit(source_id: &str) -> usize {
+        match source_id {
+            "hermes-index" => 1_000_000,
+            "official" | "skills-sh" | "github" => 200,
+            "well-known" => 50,
+            "clawhub" | "lobehub" | "browse-sh" => 500,
+            _ => 200,
+        }
+    }
+
+    /// Paginated browse over all selected adapters, official entries first (`browse_skills`).
+    pub fn browse(&self, source_filter: &str, page: usize, page_size: usize) -> BrowsePage {
+        let page_size = page_size.clamp(1, 100);
+        let provider = Self::provider_filter_of(source_filter);
+        let effective = provider.as_deref().unwrap_or(source_filter);
+        let selected: Vec<(usize, usize)> = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| {
+                let selected = if provider.is_some() {
+                    true
+                } else {
+                    Self::source_matches_filter(effective, source.source_id())
+                };
+                selected.then_some((index, Self::browse_source_limit(source.source_id())))
+            })
+            .collect();
+        let completed = self.run_selected_sources(&selected, "", provider.as_deref());
+        let mut all = Vec::new();
+        let mut source_counts = BTreeMap::new();
+        for (_slot, id, results) in completed {
+            let results: Vec<SkillMeta> = if let Some(want) = provider.as_deref() {
+                results
+                    .into_iter()
+                    .filter(|meta| Self::provider_matches(meta, want))
+                    .collect()
+            } else {
+                results
+            };
+            source_counts.insert(id, results.len());
+            all.extend(results);
+        }
+        let mut deduped = dedupe_by_trust(all.iter());
+        deduped.sort_by(|a, b| {
+            let rank = |meta: &SkillMeta| match meta.trust_level.as_str() {
+                "builtin" => 2,
+                "trusted" => 1,
+                _ => 0,
+            };
+            rank(b)
+                .cmp(&rank(a))
+                .then_with(|| (a.source != "official").cmp(&(b.source != "official")))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.identifier.cmp(&b.identifier))
+        });
+        let total = deduped.len();
+        let total_pages = (total.max(1) + page_size - 1) / page_size;
+        let page = page.clamp(1, total_pages);
+        let start = (page - 1) * page_size;
+        let items = deduped.into_iter().skip(start).take(page_size).collect();
+        BrowsePage {
+            items,
+            page,
+            total_pages,
+            total,
+            source_counts,
+        }
     }
 
     /// Batch owner enrichment across adapters that support it (ClawHub detail API).

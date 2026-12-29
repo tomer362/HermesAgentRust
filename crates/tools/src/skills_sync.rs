@@ -273,6 +273,70 @@ fn external_names(profile: &Path) -> BTreeSet<String> {
     names
 }
 
+/// Whether an external root provides a skill by this name (directory or frontmatter).
+pub fn is_external_skill_name(profile: &Path, name: &str) -> bool {
+    external_names(profile).contains(name)
+}
+
+fn seed_category_descriptions(
+    profile: &Path,
+    bundled_dir: &Path,
+    essential_only: bool,
+    bundled: &[(String, PathBuf)],
+) {
+    let skills_dir = profile.join("skills");
+    let mut allowed_parents = BTreeSet::new();
+    if essential_only {
+        for (_, source) in bundled {
+            if let Ok(relative) = source.strip_prefix(bundled_dir) {
+                if let Some(parent) = relative.parent() {
+                    allowed_parents.insert(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    let mut stack = vec![bundled_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                if !TRANSIENT_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
+                    stack.push(path);
+                }
+            } else if metadata.is_file() && name == "DESCRIPTION.md" {
+                let Ok(relative) = path.strip_prefix(bundled_dir) else {
+                    continue;
+                };
+                if essential_only
+                    && !relative
+                        .parent()
+                        .is_some_and(|parent| allowed_parents.contains(parent))
+                {
+                    continue;
+                }
+                let dest = skills_dir.join(relative);
+                if dest.exists() {
+                    continue;
+                }
+                if let Some(parent) = dest.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::copy(&path, &dest);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SyncSummary {
     pub copied: Vec<String>,
@@ -375,6 +439,14 @@ pub fn sync_skills(profile: &Path, bundled_dir: &Path, quiet: bool) -> Result<Sy
         };
         let dest = skills_dir.join(relative);
         let source_hash = dir_hash(source);
+        if !dest.exists() {
+            // Recover an interrupted update's orphaned `.bak` copy before treating the skill
+            // as user-deleted.
+            let orphan = dest.with_extension("bak");
+            if orphan.exists() {
+                let _ = fs::rename(&orphan, &dest);
+            }
+        }
         if external.contains(name) {
             summary.shadowed_by_external.push(name.clone());
             summary.skipped += 1;
@@ -474,15 +546,27 @@ pub fn sync_skills(profile: &Path, bundled_dir: &Path, quiet: bool) -> Result<Sy
             .filter(|name| !bundled_names.contains(name.as_str()))
             .cloned()
             .collect();
+        let active_names: BTreeSet<String> = discover_bundled(&skills_dir)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let archived_names: BTreeSet<String> = fs::read_dir(skills_dir.join(".archive"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+                    .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         for name in removed {
-            let dest = skills_dir.join(&name);
-            let archived = skills_dir.join(".archive").join(&name);
-            if !dest.exists() && !archived.exists() {
+            if !active_names.contains(&name) && !archived_names.contains(&name) {
                 manifest.remove(&name);
                 summary.cleaned.push(name);
             }
         }
     }
+    seed_category_descriptions(profile, bundled_dir, opted_out, &bundled);
     write_manifest(profile, &manifest)?;
     Ok(summary)
 }
@@ -888,5 +972,162 @@ mod tests {
         let mut manifest = read_manifest(profile);
         manifest.insert(name.to_owned(), hash.to_owned());
         write_manifest(profile, &manifest).unwrap();
+    }
+
+    #[test]
+    fn sync_seeds_category_descriptions_and_recovers_orphan_backups() {
+        let bundled = tempfile::tempdir().unwrap();
+        let profile = profile_dir();
+        source_skill(bundled.path(), "demo", "Original.");
+        std::fs::write(
+            bundled.path().join("cat/DESCRIPTION.md"),
+            "---\ndescription: Category demo\n---\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(bundled.path().join("autonomous-ai-agents/hermes-agent")).unwrap();
+        std::fs::write(
+            bundled
+                .path()
+                .join("autonomous-ai-agents/hermes-agent/SKILL.md"),
+            "---\nname: hermes-agent\ndescription: Guide.\n---\nGuide.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bundled.path().join("autonomous-ai-agents/DESCRIPTION.md"),
+            "---\ndescription: Agent category\n---\n",
+        )
+        .unwrap();
+        let summary = sync_skills(profile.path(), bundled.path(), true).unwrap();
+        assert_eq!(summary.copied, ["demo", "hermes-agent"]);
+        assert!(profile.path().join("skills/cat/DESCRIPTION.md").is_file());
+        assert!(
+            profile
+                .path()
+                .join("skills/autonomous-ai-agents/DESCRIPTION.md")
+                .is_file()
+        );
+
+        // Opted-out profiles only seed essential skills and their category descriptions.
+        let opted = profile_dir();
+        std::fs::create_dir_all(opted.path().join("skills")).unwrap();
+        std::fs::write(opted.path().join(".no-bundled-skills"), "opt out\n").unwrap();
+        let summary = sync_skills(opted.path(), bundled.path(), true).unwrap();
+        assert!(summary.opted_out);
+        assert!(
+            opted
+                .path()
+                .join("skills/autonomous-ai-agents/hermes-agent/SKILL.md")
+                .is_file()
+        );
+        assert!(
+            opted
+                .path()
+                .join("skills/autonomous-ai-agents/DESCRIPTION.md")
+                .is_file()
+        );
+        assert!(!opted.path().join("skills/cat/DESCRIPTION.md").exists());
+        assert!(!opted.path().join("skills/cat/demo").exists());
+
+        // An interrupted update's orphan `.bak` copy is recovered before classification.
+        let recovered = profile_dir();
+        let orphan_dest = recovered.path().join("skills/cat/demo");
+        std::fs::create_dir_all(orphan_dest.parent().unwrap()).unwrap();
+        let backup = orphan_dest.with_extension("bak");
+        std::fs::create_dir_all(backup.join("references")).unwrap();
+        std::fs::write(
+            backup.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo bundled skill.\n---\nOriginal.\n",
+        )
+        .unwrap();
+        let origin = dir_hash(&backup);
+        std::fs::write(backup.join("references/notes.md"), "user note\n").unwrap();
+        write_manifest(
+            recovered.path(),
+            &[("demo".to_owned(), origin)].into_iter().collect(),
+        )
+        .unwrap();
+        // Upstream ships a changed version; the recovered edited copy is kept as user-modified.
+        std::fs::write(
+            bundled.path().join("cat/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo bundled skill.\n---\nNew stock.\n",
+        )
+        .unwrap();
+        let summary = sync_skills(recovered.path(), bundled.path(), true).unwrap();
+        assert_eq!(summary.user_modified, ["demo"]);
+        assert!(
+            std::fs::read_to_string(orphan_dest.join("references/notes.md"))
+                .unwrap()
+                .contains("user note")
+        );
+    }
+
+    #[test]
+    fn cleanup_keeps_manifest_provenance_while_bundled_copy_remains_active_or_archived() {
+        let bundled = tempfile::tempdir().unwrap();
+        let profile = profile_dir();
+        source_skill(bundled.path(), "demo", "Stock.");
+        let summary = sync_skills(profile.path(), bundled.path(), true).unwrap();
+        assert_eq!(summary.copied, ["demo"]);
+        // Upstream drops the skill; the active categorized copy still relies on the manifest as
+        // its only built-in provenance record, so cleanup must keep the entry.
+        fs::remove_dir_all(bundled.path().join("cat/demo")).unwrap();
+        let summary = sync_skills(profile.path(), bundled.path(), true).unwrap();
+        assert!(summary.cleaned.is_empty(), "{:?}", summary.cleaned);
+        assert!(read_manifest(profile.path()).contains_key("demo"));
+        // Archiving keeps provenance too.
+        fs::create_dir_all(profile.path().join("skills/.archive")).unwrap();
+        fs::rename(
+            profile.path().join("skills/cat/demo"),
+            profile.path().join("skills/.archive/demo"),
+        )
+        .unwrap();
+        let summary = sync_skills(profile.path(), bundled.path(), true).unwrap();
+        assert!(summary.cleaned.is_empty());
+        assert!(read_manifest(profile.path()).contains_key("demo"));
+        // Once no active or archived copy remains, the manifest entry is cleaned.
+        fs::remove_dir_all(profile.path().join("skills/.archive/demo")).unwrap();
+        let summary = sync_skills(profile.path(), bundled.path(), true).unwrap();
+        assert_eq!(summary.cleaned, ["demo"]);
+        assert!(!read_manifest(profile.path()).contains_key("demo"));
+    }
+
+    #[test]
+    fn ensure_bundled_skill_defers_to_external_and_refuses_leftover_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let bundled = temp.path().join("bundled");
+        let source = source_skill(&bundled, "demo", "Stock.");
+        let _ = source;
+        let external = temp.path().join("external");
+        std::fs::create_dir_all(external.join("demo")).unwrap();
+        std::fs::write(
+            external.join("demo/SKILL.md"),
+            "---\nname: demo\ndescription: External.\n---\nBody.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(profile.join("skills")).unwrap();
+        std::fs::write(
+            profile.join("config.yaml"),
+            format!("skills:\n  external_dirs:\n    - {}\n", external.display()),
+        )
+        .unwrap();
+        let present = ops::ensure_bundled_skill(&profile, &bundled, "demo");
+        assert_eq!(present["action"], "present");
+        assert!(present["path"].is_null());
+
+        // A leftover directory containing a symlink (or category symlink) is refused rather
+        // than copied through outside the skills tree.
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            source_skill(&bundled, "fresh", "Stock.");
+            std::fs::create_dir_all(profile.join("skills/cat/fresh")).unwrap();
+            std::os::unix::fs::symlink(&outside, profile.join("skills/cat/fresh/link")).unwrap();
+            let refused = ops::ensure_bundled_skill(&profile, &bundled, "fresh");
+            assert_eq!(refused["ok"], false, "{refused}");
+            assert_eq!(refused["action"], "not_restored");
+            assert!(refused["message"].as_str().unwrap().contains("symlink"));
+        }
     }
 }

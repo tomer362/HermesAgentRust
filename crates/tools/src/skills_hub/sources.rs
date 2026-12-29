@@ -71,7 +71,7 @@ impl SkillBundle {
     }
 }
 
-pub trait SkillSource {
+pub trait SkillSource: Send + Sync {
     fn source_id(&self) -> &str;
 
     fn search(&self, query: &str, limit: usize) -> Vec<SkillMeta>;
@@ -969,6 +969,7 @@ pub struct SkillsShSource {
     client: HubClient,
     base_url: String,
     github: GitHubSource,
+    cache: Option<IndexCache>,
 }
 
 impl SkillsShSource {
@@ -977,7 +978,33 @@ impl SkillsShSource {
             client,
             base_url: base_url.trim_end_matches('/').to_owned(),
             github,
+            cache: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_cache(mut self, cache: Option<IndexCache>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    fn cache_metas(&self, key: &str, metas: &[SkillMeta]) {
+        if let Some(cache) = &self.cache {
+            let rows: Vec<Value> = metas.iter().map(meta_to_cache_json).collect();
+            cache.write_json(key, &Value::Array(rows));
+        }
+    }
+
+    fn cached_metas(&self, key: &str) -> Option<Vec<SkillMeta>> {
+        let cache = self.cache.as_ref()?;
+        let rows = cache.read_json(key)?;
+        let items = rows.as_array()?;
+        Some(
+            items
+                .iter()
+                .filter_map(meta_from_cache_json)
+                .collect::<Vec<_>>(),
+        )
     }
 
     fn normalize_identifier(identifier: &str) -> String {
@@ -1194,9 +1221,21 @@ impl SkillsShSource {
     }
 
     fn fetch_detail_page(&self, canonical: &str) -> Option<Map<String, Value>> {
+        let key = format!("skills_sh_detail_{canonical}");
+        if let Some(cache) = &self.cache
+            && let Some(cached) = cache.read_json(&key)
+            && let Some(object) = cached.as_object()
+            && !object.is_empty()
+        {
+            return Some(object.clone());
+        }
         let url = format!("{}/{canonical}", self.base_url);
         let html = self.client.get_text(&url, &BTreeMap::new())?;
-        self.parse_detail_page(canonical, &html)
+        let detail = self.parse_detail_page(canonical, &html)?;
+        if let Some(cache) = &self.cache {
+            cache.write_json(&key, &Value::Object(detail.clone()));
+        }
+        Some(detail)
     }
 
     fn detail_to_metadata(
@@ -1257,6 +1296,11 @@ impl SkillSource for SkillsShSource {
         if query.trim().is_empty() {
             return self.sitemap_catalog(limit);
         }
+        let cache_key = format!("skills_sh_search_{}|{}", query.trim(), limit.max(1));
+        if let Some(mut cached) = self.cached_metas(&cache_key) {
+            cached.truncate(limit.max(1));
+            return cached;
+        }
         let url = format!("{}/api/search", self.base_url);
         let limit_text = limit.max(1).to_string();
         let Some(data) = self.client.json(
@@ -1269,11 +1313,15 @@ impl SkillSource for SkillsShSource {
         let Some(items) = data.get("skills").and_then(Value::as_array) else {
             return Vec::new();
         };
-        items
+        let results: Vec<SkillMeta> = items
             .iter()
-            .take(limit)
+            .take(limit.max(1))
             .filter_map(|item| self.meta_from_search_item(item))
-            .collect()
+            .collect();
+        if !results.is_empty() {
+            self.cache_metas(&cache_key, &results);
+        }
+        results
     }
 
     fn inspect(&self, identifier: &str) -> Option<SkillMeta> {
@@ -1380,7 +1428,74 @@ impl SkillSource for SkillsShSource {
 }
 
 impl SkillsShSource {
+    fn featured_skills(&self, limit: usize) -> Vec<SkillMeta> {
+        const CACHE_KEY: &str = "skills_sh_featured";
+        if let Some(mut cached) = self.cached_metas(CACHE_KEY) {
+            if limit > 0 {
+                cached.truncate(limit);
+            }
+            return cached;
+        }
+        let Some(html) = self.client.get_text(&self.base_url, &BTreeMap::new()) else {
+            return Vec::new();
+        };
+        static LINK: OnceLock<Regex> = OnceLock::new();
+        let link = LINK.get_or_init(|| {
+            Regex::new(r#"href=["']/([^"'/]+/[^"'/]+/[^"'/]+)["']"#).expect("featured link regex")
+        });
+        let mut seen = BTreeSet::new();
+        let mut results = Vec::new();
+        for caps in link.captures_iter(&html) {
+            let canonical = caps[1].trim().to_owned();
+            if canonical.starts_with("agents/")
+                || canonical.starts_with("_next/")
+                || canonical.starts_with("api/")
+                || !seen.insert(canonical.clone())
+            {
+                continue;
+            }
+            let Some((repo, skill_path)) = split_repo_id(&canonical) else {
+                continue;
+            };
+            let name = skill_path.rsplit('/').next().unwrap_or("skill").to_owned();
+            let mut extra = Map::new();
+            extra.insert(
+                "detail_url".into(),
+                json!(format!("{}/{canonical}", self.base_url)),
+            );
+            extra.insert(
+                "repo_url".into(),
+                json!(format!("https://github.com/{repo}")),
+            );
+            results.push(SkillMeta {
+                name,
+                description: format!("Featured on skills.sh from {repo}"),
+                source: "skills.sh".into(),
+                identifier: Self::wrap_identifier(&canonical),
+                trust_level: self.github.trust_level_for(&canonical),
+                repo: Some(repo),
+                path: Some(skill_path),
+                tags: Vec::new(),
+                extra,
+            });
+            if limit > 0 && results.len() >= limit {
+                break;
+            }
+        }
+        if !results.is_empty() {
+            self.cache_metas(CACHE_KEY, &results);
+        }
+        results
+    }
+
     fn sitemap_catalog(&self, limit: usize) -> Vec<SkillMeta> {
+        const CACHE_KEY: &str = "skills_sh_sitemap_v1";
+        if let Some(cached) = self.cached_metas(CACHE_KEY) {
+            if limit > 0 {
+                return cached.into_iter().take(limit).collect();
+            }
+            return cached;
+        }
         let headers = BTreeMap::new();
         let index_url = "https://www.skills.sh/sitemap.xml".to_owned();
         let index_url = if self.base_url.starts_with("http://127.0.0.1") {
@@ -1389,7 +1504,7 @@ impl SkillsShSource {
             index_url
         };
         let Some(index_xml) = self.client.get_text(&index_url, &headers) else {
-            return Vec::new();
+            return self.featured_skills(limit);
         };
         let loc_re = Regex::new(r"<loc>([^<]+)</loc>").unwrap();
         let skill_re = Regex::new(
@@ -1403,44 +1518,61 @@ impl SkillsShSource {
             .map(|caps| caps[1].trim().to_owned())
             .filter(|url| url.contains("sitemap-skills"))
             .collect();
+        if shard_urls.is_empty() {
+            return self.featured_skills(limit);
+        }
+        let mut partial = false;
         for shard_url in shard_urls {
-            if let Some(xml) = self.client.get_text(&shard_url, &headers) {
-                for caps in loc_re.captures_iter(&xml) {
-                    let loc = caps[1].trim();
-                    let Some(parsed) = skill_re.captures(loc) else {
-                        continue;
-                    };
-                    let repo = format!("{}/{}", &parsed["owner"], &parsed["repo"]);
-                    let skill = parsed["skill"].to_owned();
-                    let canonical = format!("{repo}/{skill}");
-                    if !seen.insert(canonical.clone()) {
-                        continue;
-                    }
-                    let mut extra = Map::new();
-                    extra.insert(
-                        "detail_url".into(),
-                        json!(format!("{}/{}", self.base_url, canonical)),
-                    );
-                    extra.insert(
-                        "repo_url".into(),
-                        json!(format!("https://github.com/{repo}")),
-                    );
-                    results.push(SkillMeta {
-                        name: skill,
-                        description: format!("Indexed by skills.sh from {repo}"),
-                        source: "skills.sh".into(),
-                        identifier: Self::wrap_identifier(&canonical),
-                        trust_level: self.github.trust_level_for(&canonical),
-                        repo: Some(repo),
-                        path: Some(canonical.rsplit('/').next().unwrap_or("").to_owned()),
-                        tags: Vec::new(),
-                        extra,
-                    });
-                    if limit > 0 && results.len() >= limit {
-                        return results;
-                    }
+            let Some(xml) = self.client.get_text(&shard_url, &headers) else {
+                partial = true;
+                continue;
+            };
+            for caps in loc_re.captures_iter(&xml) {
+                let loc = caps[1].trim();
+                let Some(parsed) = skill_re.captures(loc) else {
+                    continue;
+                };
+                let repo = format!("{}/{}", &parsed["owner"], &parsed["repo"]);
+                let skill = parsed["skill"].to_owned();
+                let canonical = format!("{repo}/{skill}");
+                if !seen.insert(canonical.clone()) {
+                    continue;
+                }
+                let mut extra = Map::new();
+                extra.insert(
+                    "detail_url".into(),
+                    json!(format!("{}/{}", self.base_url, canonical)),
+                );
+                extra.insert(
+                    "repo_url".into(),
+                    json!(format!("https://github.com/{repo}")),
+                );
+                results.push(SkillMeta {
+                    name: skill,
+                    description: format!("Indexed by skills.sh from {repo}"),
+                    source: "skills.sh".into(),
+                    identifier: Self::wrap_identifier(&canonical),
+                    trust_level: self.github.trust_level_for(&canonical),
+                    repo: Some(repo),
+                    path: Some(canonical.rsplit('/').next().unwrap_or("").to_owned()),
+                    tags: Vec::new(),
+                    extra,
+                });
+                if limit > 0 && results.len() >= limit {
+                    // A bounded walk is partial: never publish a truncated catalog to disk.
+                    partial = true;
+                    break;
                 }
             }
+            if limit > 0 && results.len() >= limit {
+                break;
+            }
+        }
+        if results.is_empty() {
+            return self.featured_skills(limit);
+        }
+        if !partial {
+            self.cache_metas(CACHE_KEY, &results);
         }
         results
     }

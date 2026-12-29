@@ -6,6 +6,7 @@
 //! never blocks a mutation; `rollback_entry` fails closed when its safety capture or blobs fail.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -173,12 +174,174 @@ fn normalized_key(path: &Path) -> String {
     }
 }
 
+const PACKAGE_RESTORE_ACTIONS: [&str; 3] = ["delete", "archive", "purge"];
+const NON_PACKAGE_TOPS: [&str; 4] = [".curator_backups", ".hub", ".archive", ".locks"];
+
+fn relative_to_skills(profile: &Path, path: &Path) -> Option<String> {
+    let skills = skills_dir(profile);
+    let relative = path.strip_prefix(&skills).ok()?;
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn package_prefixes(
+    profile: &Path,
+    root: Option<&Path>,
+    skill: Option<&str>,
+    existing: &[Value],
+) -> Vec<String> {
+    let mut prefixes: Vec<String> = Vec::new();
+    if let Some(root) = root
+        && let Some(relative) = relative_to_skills(profile, root)
+    {
+        let top = relative.split('/').next().unwrap_or("");
+        if !NON_PACKAGE_TOPS.contains(&top) {
+            prefixes.push(relative);
+        }
+    }
+    for item in existing {
+        let Some(path) = item.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = Path::new(path);
+        if path.file_name().is_some_and(|name| name == "SKILL.md")
+            && let Some(parent) = path.parent()
+            && let Some(relative) = relative_to_skills(profile, parent)
+        {
+            prefixes.push(relative);
+        }
+    }
+    if let Some(skill) = skill.filter(|skill| !skill.trim().is_empty()) {
+        prefixes.push(skill.trim().to_owned());
+        if let Some((base, suffix)) = skill.trim().rsplit_once('-')
+            && suffix.len() == 14
+            && suffix.chars().all(|ch| ch.is_ascii_digit())
+        {
+            prefixes.push(base.to_owned());
+        }
+    }
+    let mut deduped = Vec::new();
+    for prefix in prefixes {
+        let prefix = prefix.trim_matches('/').to_owned();
+        if !prefix.is_empty() && !deduped.contains(&prefix) {
+            deduped.push(prefix);
+        }
+    }
+    deduped
+}
+
+fn normalize_for_compare(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_is_within(root: &Path, path: &Path) -> bool {
+    let root = normalize_for_compare(root);
+    let path = normalize_for_compare(path);
+    path.starts_with(&root)
+}
+
+fn fill_snapshot_from_curator_backup(
+    profile: &Path,
+    root: Option<&Path>,
+    existing: Vec<Value>,
+    skill: Option<&str>,
+) -> Vec<Value> {
+    let prefixes = package_prefixes(profile, root, skill, &existing);
+    if prefixes.is_empty() {
+        return existing;
+    }
+    let extra = crate::curator_backup::latest_backup_package_files(profile, &prefixes);
+    if extra.is_empty() {
+        return existing;
+    }
+    let skills = skills_dir(profile);
+    let home = profile;
+    let package_names: Vec<String> = root
+        .map(|root| {
+            let name = root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let stripped = name
+                .rsplit_once('-')
+                .filter(|(_, suffix)| {
+                    suffix.len() == 14 && suffix.chars().all(|ch| ch.is_ascii_digit())
+                })
+                .map(|(base, _)| base.to_owned())
+                .unwrap_or_else(|| name.clone());
+            vec![name, stripped]
+        })
+        .unwrap_or_default();
+    let mut have: BTreeSet<String> = existing
+        .iter()
+        .filter_map(|item| relative_to_skills(profile, Path::new(item.get("path")?.as_str()?)))
+        .collect();
+    let mut out = existing;
+    for (rel, bytes) in extra {
+        let mut parts: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
+        if !package_names.is_empty()
+            && parts
+                .first()
+                .is_some_and(|first| package_names.iter().any(|name| name == first))
+        {
+            parts.remove(0);
+        }
+        if parts.is_empty()
+            || parts
+                .iter()
+                .any(|part| *part == "." || *part == ".." || part.contains('\0'))
+        {
+            continue;
+        }
+        let destination = match root {
+            Some(root) => root.join(parts.join("/")),
+            None => skills.join(parts.join("/")),
+        };
+        if !path_is_within(&skills, &destination) || !path_is_within(home, &destination) {
+            continue;
+        }
+        let Some(rel_key) = relative_to_skills(profile, &destination) else {
+            continue;
+        };
+        if have.contains(&rel_key) {
+            continue;
+        }
+        if let Ok(digest) = store_blob(profile, &bytes) {
+            out.push(json!({
+                "path": normalize_for_compare(&absolute(&destination)).to_string_lossy(),
+                "sha256": digest,
+            }));
+            have.insert(rel_key);
+        }
+    }
+    out
+}
+
 /// `{path, sha256}` for every regular file under `root`, each stored as a blob.
 pub fn capture_before(
     profile: &Path,
     root: Option<&Path>,
-    _complete_package: bool,
-    _skill: Option<&str>,
+    complete_package: bool,
+    skill: Option<&str>,
 ) -> Option<Vec<Value>> {
     if !ledger_enabled(profile) {
         return None;
@@ -195,6 +358,9 @@ pub fn capture_before(
             "path": absolute(&path).to_string_lossy(),
             "sha256": digest,
         }));
+    }
+    if complete_package {
+        entries = fill_snapshot_from_curator_backup(profile, Some(root), entries, skill);
     }
     Some(entries)
 }
@@ -354,12 +520,26 @@ pub fn record_mutation(
     profile: &Path,
     action: &str,
     skill: &str,
-    before: Vec<Value>,
+    mut before: Vec<Value>,
     after_root: Option<&Path>,
     evidence: Option<Value>,
 ) -> Option<String> {
     if !ledger_enabled(profile) {
         return None;
+    }
+    if PACKAGE_RESTORE_ACTIONS.contains(&action) {
+        let before_root = before
+            .iter()
+            .find_map(|item| item.get("path").and_then(Value::as_str))
+            .map(Path::new)
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf);
+        if let Some(before_root) = before_root {
+            before =
+                fill_snapshot_from_curator_backup(profile, Some(&before_root), before, Some(skill));
+        } else if !before.is_empty() {
+            before = fill_snapshot_from_curator_backup(profile, None, before, Some(skill));
+        }
     }
     let after = snapshot_root(profile, after_root);
     append_raw(
@@ -492,8 +672,38 @@ pub fn rollback_entry(profile: &Path, entry_id: &str) -> (bool, String) {
     if let Some(error) = validate_entry_paths(profile, &entry) {
         return (false, format!("refusing rollback: {error}"));
     }
-    let before = entry_items(&entry, "before");
+    let mut before = entry_items(&entry, "before");
     let after = entry_items(&entry, "after");
+    let action = entry.get("action").and_then(Value::as_str).unwrap_or("");
+    if PACKAGE_RESTORE_ACTIONS.contains(&action) {
+        let before_values: Vec<Value> = before
+            .iter()
+            .map(|(path, sha)| json!({"path": path, "sha256": sha}))
+            .collect();
+        let root = before.iter().find_map(|(path, _)| {
+            let path = Path::new(path);
+            (path.file_name().is_some_and(|name| name == "SKILL.md"))
+                .then(|| path.parent().map(Path::to_path_buf))
+                .flatten()
+        });
+        let filled = fill_snapshot_from_curator_backup(
+            profile,
+            root.as_deref(),
+            before_values,
+            entry.get("skill").and_then(Value::as_str),
+        );
+        before = entry_items(&json!({"before": filled}), "before");
+        let mut combined = entry.clone();
+        combined["before"] = json!(
+            before
+                .iter()
+                .map(|(path, sha)| json!({"path": path, "sha256": sha}))
+                .collect::<Vec<_>>()
+        );
+        if let Some(error) = validate_entry_paths(profile, &combined) {
+            return (false, format!("refusing rollback: {error}"));
+        }
+    }
     for (path, sha) in &before {
         if read_blob(profile, sha).is_none() {
             return (
@@ -951,6 +1161,50 @@ mod tests {
             list_entries(profile, None, None)
                 .iter()
                 .any(|row| row["action"] == "patch")
+        );
+    }
+
+    #[test]
+    fn complete_package_fill_restores_support_files_from_curator_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let skill = seed(profile, "demo", "Original body.");
+        fs::create_dir_all(skill.join("references")).unwrap();
+        fs::write(skill.join("references/notes.md"), "notes\n").unwrap();
+        assert!(crate::curator_backup::snapshot_skills(profile, "pre-ledger").is_some());
+        fs::remove_file(skill.join("references/notes.md")).unwrap();
+
+        // Complete-package before capture unions the missing support file back in from the
+        // newest curator snapshot, even though it is gone from disk.
+        let captured = capture_before(profile, Some(&skill), true, Some("demo")).unwrap();
+        let paths: Vec<&str> = captured
+            .iter()
+            .filter_map(|item| item["path"].as_str())
+            .collect();
+        assert!(
+            paths.iter().any(|path| path.ends_with("SKILL.md")),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.ends_with("references/notes.md")),
+            "{paths:?}"
+        );
+
+        // A historical hollow archive entry (SKILL.md only) is filled from the backup before
+        // rollback, so the support file is restored too.
+        let hollow = capture_before(profile, Some(&skill), false, None).unwrap();
+        assert_eq!(hollow.len(), 1);
+        let entry_id = append_entry(profile, "archive", "demo", hollow, vec![], None).unwrap();
+        fs::remove_dir_all(&skill).unwrap();
+        assert!(!skill.exists());
+        let (ok, message) = rollback_entry(profile, &entry_id);
+        assert!(ok, "{message}");
+        assert!(skill.join("SKILL.md").is_file());
+        assert_eq!(
+            fs::read_to_string(skill.join("references/notes.md")).unwrap(),
+            "notes\n"
         );
     }
 }
