@@ -78,7 +78,7 @@ fn pid_exists(pid: i64) -> bool {
     {
         // Prefer /proc on Linux (offline, no subprocess); fall back to `kill -0` elsewhere.
         #[cfg(target_os = "linux")]
-        if Path::new(&format!("/proc/{pid}")).exists() {
+        if std::path::Path::new(&format!("/proc/{pid}")).exists() {
             return true;
         }
         match std::process::Command::new("kill")
