@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hermes_config::document as doc;
+#[cfg(unix)]
+use hermes_tools::plugins::process_exists;
 use hermes_tools::plugins::{
     DiagnosticLevel, InProcessRuntimeStatus, IsolationMode, PluginHost, PluginRuntimeOptions,
-    process_exists,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
