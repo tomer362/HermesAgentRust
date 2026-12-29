@@ -11,7 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{
     AgentsPanelState, App, ClarifyUi, ConnectionState, ModelPickerState, PaletteRow, PanelState,
     PendingPrompt, PickerEditor, PromptKind, Role, SessionPickerState, StatusBarMode,
-    SubagentTailView, TranscriptSearchState, help_text, short_id,
+    StatusBarPlacement, SubagentTailView, TranscriptSearchState, short_id,
 };
 use crate::dock::{
     AGENTS_DOCK_MAX_ROWS, activity_indicator, agent_status_glyph, compact_number, context_bar,
@@ -44,20 +44,26 @@ pub fn render_app(frame: &mut Frame, app: &App) {
 
     let footer_height = area.height.min(2);
     let body_height = area.height.saturating_sub(footer_height);
+    let (footer_y, body_y) = if matches!(app.status_bar_placement, StatusBarPlacement::Top) {
+        (area.y, area.y.saturating_add(footer_height))
+    } else {
+        (area.y.saturating_add(body_height), area.y)
+    };
     let footer_area = Rect {
         x: area.x,
-        y: area.y + body_height,
+        y: footer_y,
         width: area.width,
         height: footer_height,
     };
+    let body_area = Rect {
+        x: area.x,
+        y: body_y,
+        width: area.width,
+        height: body_height,
+    };
 
     if panel_active {
-        let body = Rect {
-            x: area.x,
-            y: area.y,
-            width: area.width,
-            height: body_height,
-        };
+        let body = body_area;
         match app.panel.as_ref() {
             Some(PanelState::ModelPicker(picker)) => render_model_picker(frame, body, picker, app),
             Some(PanelState::TranscriptSearch(search)) => {
@@ -72,12 +78,7 @@ pub fn render_app(frame: &mut Frame, app: &App) {
     }
 
     if picker_active {
-        let body = Rect {
-            x: area.x,
-            y: area.y,
-            width: area.width,
-            height: body_height,
-        };
+        let body = body_area;
         if let Some(picker) = app.overlay.as_ref() {
             render_picker(frame, body, picker, app);
         }
@@ -87,7 +88,8 @@ pub fn render_app(frame: &mut Frame, app: &App) {
 
     if let Some(index) = prompt_index {
         let prompt = &app.prompts[index];
-        let (title, lines) = prompt_content(prompt, area.width.saturating_sub(2).max(1) as usize);
+        let (title, lines) =
+            prompt_content(prompt, body_area.width.saturating_sub(2).max(1) as usize);
         let desired = (lines.len() as u16).saturating_add(2);
         let prompt_height = desired
             .min(body_height)
@@ -95,15 +97,15 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             .max(body_height.min(3));
         let main_height = body_height.saturating_sub(prompt_height);
         let main_area = Rect {
-            x: area.x,
-            y: area.y,
-            width: area.width,
+            x: body_area.x,
+            y: body_area.y,
+            width: body_area.width,
             height: main_height,
         };
         let prompt_area = Rect {
-            x: area.x,
-            y: area.y + main_height,
-            width: area.width,
+            x: body_area.x,
+            y: body_area.y.saturating_add(main_height),
+            width: body_area.width,
             height: prompt_height,
         };
         render_transcript(frame, main_area, app);
@@ -114,7 +116,7 @@ pub fn render_app(frame: &mut Frame, app: &App) {
 
     let palette_height = palette.len().min(MAX_PALETTE_ROWS) as u16;
     let input_lines = app.input.split('\n').count().clamp(1, MAX_INPUT_LINES) as u16;
-    let dock = dock_lines(app, area.width as usize);
+    let dock = dock_lines(app, body_area.width as usize);
     let desired_dock = (dock.len() as u16).min(MAX_DOCK_ROWS);
     let fixed = palette_height
         .saturating_add(input_lines)
@@ -137,27 +139,34 @@ pub fn render_app(frame: &mut Frame, app: &App) {
     };
 
     let main_area = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
+        x: body_area.x,
+        y: body_area.y,
+        width: body_area.width,
         height: main_height,
     };
     let dock_area = Rect {
-        x: area.x,
-        y: area.y + main_height,
-        width: area.width,
+        x: body_area.x,
+        y: body_area.y.saturating_add(main_height),
+        width: body_area.width,
         height: dock_height,
     };
     let palette_area = Rect {
-        x: area.x,
-        y: area.y + main_height + dock_height,
-        width: area.width,
+        x: body_area.x,
+        y: body_area
+            .y
+            .saturating_add(main_height)
+            .saturating_add(dock_height),
+        width: body_area.width,
         height: palette_height,
     };
     let input_area = Rect {
-        x: area.x,
-        y: area.y + main_height + dock_height + palette_height,
-        width: area.width,
+        x: body_area.x,
+        y: body_area
+            .y
+            .saturating_add(main_height)
+            .saturating_add(dock_height)
+            .saturating_add(palette_height),
+        width: body_area.width,
         height: input_height,
     };
 
@@ -326,6 +335,53 @@ fn dock_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             }
         }
     }
+    let background: Vec<&crate::protocol::SessionRow> = app
+        .active_sessions
+        .iter()
+        .filter(|row| app.session_id.as_deref() != Some(row.id.as_str()))
+        .collect();
+    if !background.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(
+                &format!(
+                    "Background ({} live) · /active or /resume to switch",
+                    background.len()
+                ),
+                width,
+            ),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for row in background.iter().take(AGENTS_DOCK_MAX_ROWS) {
+            let glyph = match row.status.as_str() {
+                "working" | "running" => "▶",
+                "waiting" => "?",
+                "starting" => "…",
+                "idle" => "✓",
+                _ => "·",
+            };
+            let title = if row.title.trim().is_empty() {
+                short_id(&row.id)
+            } else {
+                one_line_preview(&row.title, 32)
+            };
+            let status = if row.status.trim().is_empty() {
+                "live"
+            } else {
+                row.status.trim()
+            };
+            let model = if row.model.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", row.model.trim())
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_chars(&format!("  {glyph} {title} · {status}{model}"), width),
+                Style::default().fg(palette.system_text),
+            )));
+        }
+    }
     if !app.queued.is_empty() {
         let window = queue_window(app.queued.len(), app.queue_edit);
         let mut header = format!("Queued ({}", app.queued.len());
@@ -405,6 +461,9 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
 
 fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
     let palette = &app.theme.palette;
+    let branding = app.branding();
+    let assistant_prefix = format!("{} › ", branding.response_label_or_default());
+    let assistant_continuation = " ".repeat(UnicodeWidthStr::width(assistant_prefix.as_str()));
     let mut lines = Vec::new();
     let mut entry_starts = Vec::new();
     for (entry_index, entry) in app.transcript.iter().enumerate() {
@@ -436,8 +495,8 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
                     push_markdown_prefixed(
                         &mut lines,
                         &entry.text,
-                        "hermes › ",
-                        "         ",
+                        &assistant_prefix,
+                        &assistant_continuation,
                         width,
                         Style::default()
                             .fg(palette.assistant)
@@ -487,7 +546,7 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
         if streaming.text.is_empty() && app.running {
             lines.push(Line::from(vec![
                 Span::styled(
-                    "hermes › ",
+                    assistant_prefix.clone(),
                     Style::default()
                         .fg(palette.assistant)
                         .add_modifier(Modifier::BOLD),
@@ -498,8 +557,8 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
             push_markdown_prefixed(
                 &mut lines,
                 &streaming.text,
-                "hermes › ",
-                "         ",
+                &assistant_prefix,
+                &assistant_continuation,
                 width,
                 Style::default()
                     .fg(palette.assistant)
@@ -511,7 +570,7 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
     } else if app.running {
         lines.push(Line::from(vec![
             Span::styled(
-                "hermes › ",
+                assistant_prefix,
                 Style::default()
                     .fg(palette.assistant)
                     .add_modifier(Modifier::BOLD),
@@ -521,15 +580,18 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Hermes TUI",
+            format!("{} TUI", branding.agent_name_or_default()),
             Style::default()
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         )));
-        for line in wrap_text(
-            "Send a message to start. /help shows local commands, /resume lists stored sessions.",
-            width.max(1),
-        ) {
+        let welcome = if branding.welcome.trim().is_empty() {
+            "Send a message to start. /help shows local commands, /resume lists stored sessions."
+                .to_owned()
+        } else {
+            branding.welcome.clone()
+        };
+        for line in wrap_text(&welcome, width.max(1)) {
             lines.push(Line::from(Span::styled(
                 line,
                 Style::default().fg(palette.muted),
@@ -780,24 +842,33 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
+    let branding = app.branding();
+    let prompt_prefix = format!("{} ", branding.prompt_symbol_or_default());
+    let prompt_prefix_width = UnicodeWidthStr::width(prompt_prefix.as_str());
+    let continuation_prefix = " ".repeat(prompt_prefix_width);
     let all_lines: Vec<&str> = app.input.split('\n').collect();
     let visible_count = area.height as usize;
     let start = all_lines.len().saturating_sub(visible_count);
     let mut lines = Vec::new();
     for (offset, line) in all_lines.iter().skip(start).enumerate() {
         let absolute = start + offset;
-        let prefix = if absolute == 0 { "> " } else { "  " };
+        let prefix = if absolute == 0 {
+            prompt_prefix.clone()
+        } else {
+            continuation_prefix.clone()
+        };
+        let palette = &app.theme.palette;
         if absolute == 0 && app.input.is_empty() {
             lines.push(Line::from(vec![
                 Span::styled(
                     prefix,
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(palette.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    "Message Hermes… (/help)",
-                    Style::default().fg(Color::DarkGray),
+                    format!("Message {}… (/help)", branding.agent_name_or_default()),
+                    Style::default().fg(palette.muted),
                 ),
             ]));
         } else {
@@ -805,7 +876,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
                 Span::styled(
                     prefix,
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(palette.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw((*line).to_owned()),
@@ -819,7 +890,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     let cursor_line = before.matches('\n').count();
     let line_start = before.rfind('\n').map_or(0, |index| index + 1);
     let column_text = &before[line_start..];
-    let column = 2 + UnicodeWidthStr::width(column_text);
+    let column = prompt_prefix_width + UnicodeWidthStr::width(column_text);
     if cursor_line >= start {
         let row = area.y + (cursor_line - start) as u16;
         let col = area.x + (column as u16).min(area.width.saturating_sub(1));
@@ -1068,6 +1139,7 @@ fn prompt_content(prompt: &PendingPrompt, width: usize) -> (String, Vec<Line<'st
                 "sudo" => "sudo password".to_owned(),
                 "secret" => "secret value".to_owned(),
                 "vault.unlock_prompt" => "vault unlock".to_owned(),
+                "vault.save_login" => "vault save login".to_owned(),
                 "vault.code" => "verification code".to_owned(),
                 other => other.to_owned(),
             };
@@ -1336,7 +1408,7 @@ fn render_help_panel(frame: &mut Frame, area: Rect, app: &App) {
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
     let inner_height = area.height.saturating_sub(2).max(1) as usize;
     let mut lines = Vec::new();
-    for raw in help_text().lines() {
+    for raw in app.help_text().lines() {
         for wrapped in wrap_text(raw, inner_width) {
             if lines.len() < inner_height {
                 let style = if raw.ends_with(":") || raw.starts_with("Local commands") {
@@ -1375,11 +1447,18 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app
         format!("Search: {}▌", picker.query)
     } else if !picker.query.trim().is_empty() {
         format!("Filter: {}", picker.query)
+    } else if picker.include_archived && picker.include_hidden {
+        "Showing archived and hidden sessions".to_owned()
     } else if picker.include_archived {
         "Showing archived sessions too".to_owned()
+    } else if picker.include_hidden {
+        "Showing hidden sessions too".to_owned()
     } else {
         format!("{} session(s)", visible.len())
     };
+    if picker.group_lineage {
+        header.push_str(" · lineage grouped");
+    }
     if !picker.marked.is_empty() {
         header.push_str(&format!(" · {} marked", picker.marked.len()));
     }
@@ -1410,7 +1489,7 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app
         )));
     } else if visible.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No matching sessions. Backspace search, o toggles archived, Esc cancel.",
+            "No matching sessions. Backspace search, o archived, h hidden, g group, Esc cancel.",
             Style::default().fg(Color::Gray),
         )));
     } else {
@@ -1433,8 +1512,28 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app
             };
             let pinned = if row.pinned { "★ " } else { "" };
             let archived = if row.archived { " (archived)" } else { "" };
+            let live = if row.live {
+                match row.status.as_str() {
+                    "working" | "running" => " ▶ live",
+                    "waiting" => " ? live",
+                    "idle" => " ✓ live",
+                    _ => " · live",
+                }
+            } else {
+                ""
+            };
+            let lineage = if picker.group_lineage && row.parent_id.is_some() {
+                "↳ "
+            } else {
+                ""
+            };
+            let child = if picker.include_hidden && row.hidden {
+                " (hidden)"
+            } else {
+                ""
+            };
             let mut text = format!(
-                "{mark}{}. {pinned}{title}{archived} · {} msgs · {}",
+                "{mark}{}. {pinned}{lineage}{title}{archived}{live}{child} · {} msgs · {}",
                 slot + 1,
                 row.message_count,
                 short_id(&row.id)
@@ -1822,10 +1921,41 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
             };
             spans.push(Span::raw(model));
         }
-        if !app.session_info.version.trim().is_empty() {
+        if let Some(branch) = app
+            .git_branch
+            .as_deref()
+            .filter(|branch| !branch.trim().is_empty())
+        {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             spans.push(Span::styled(
-                format!(" v{}", app.session_info.version.trim()),
+                format!("⎇ {}", truncate_chars(branch.trim(), 28)),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+        if app.session_info.mcp_connected > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{} MCP", app.session_info.mcp_connected),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+        if !app.session_info.version.trim().is_empty() {
+            let mut badge = format!(" v{}", app.session_info.version.trim());
+            if let Some(behind) = app.session_info.update_behind.filter(|behind| *behind > 0) {
+                badge.push_str(&format!(" ↑{behind}"));
+            }
+            spans.push(Span::styled(badge, Style::default().fg(Color::DarkGray)));
+        } else if !app.session_info.release_date.trim().is_empty() {
+            spans.push(Span::styled(
+                format!(" {}", app.session_info.release_date.trim()),
                 Style::default().fg(Color::DarkGray),
+            ));
+        }
+        if app.active_sessions.len() > 1 {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{} live", app.active_sessions.len()),
+                Style::default().fg(Color::Cyan),
             ));
         }
         spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
@@ -1896,6 +2026,17 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             spans.push(Span::raw(app.session_info.model.clone()));
         }
+        if let Some(branch) = app
+            .git_branch
+            .as_deref()
+            .filter(|branch| !branch.trim().is_empty())
+        {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("⎇ {}", truncate_chars(branch.trim(), 20)),
+                Style::default().fg(Color::Gray),
+            ));
+        }
         if let Some((context, color)) = context_footer_span(app) {
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             spans.push(Span::styled(context, Style::default().fg(color)));
@@ -1925,7 +2066,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
     } else {
         let hints = match mode {
             FooterMode::Picker => {
-                "↑/↓ select · Enter resume · 1-9 quick pick · / search · Space mark · r rename · a/u archive · d delete · e export · o archived · n new · Esc cancel".to_owned()
+                "↑/↓ select · Enter resume/switch · 1-9 quick pick · / search · Space mark · r rename · a/u archive · H hide · h hidden · g group · c/Ctrl+D close live · d delete · e export · o archived · n new · Esc cancel".to_owned()
             }
             FooterMode::Panel => match &app.panel {
                 Some(PanelState::ModelPicker(_)) => {
@@ -1959,7 +2100,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
                             .to_owned()
                     }
                 }
-                PromptKind::Value(_) => "Enter submit · Esc/Ctrl+C cancel".to_owned(),
+                PromptKind::Value(_) => {
+                    "Enter submit/save · Esc/Ctrl+C decline".to_owned()
+                }
                 PromptKind::McpInteractive(ui) => {
                     if ui.accept_result().is_some() {
                         "Enter/a accept · d/Esc decline · c cancel".to_owned()

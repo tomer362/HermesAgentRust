@@ -58,7 +58,7 @@ pub fn resolve(word: &str) -> Option<&'static CommandDef> {
         .find(|command| command.name == word || command.aliases.contains(&word.as_str()))
 }
 
-pub fn catalog(skills: Vec<(String, String)>) -> Value {
+pub fn catalog(skills: Vec<(String, String)>, quick_commands: &[(String, String)]) -> Value {
     let mut pairs: Vec<Value> = Vec::new();
     let mut canon: Map<String, Value> = Map::new();
     let mut commands: Map<String, Value> = Map::new();
@@ -112,6 +112,23 @@ pub fn catalog(skills: Vec<(String, String)>) -> Value {
         skills_map.insert(key, json!({"usage": 0, "origin": "local"}));
     }
     let skill_count = skills_map.len();
+    for (name, description) in quick_commands {
+        let key = format!("/{}", name.trim().trim_start_matches('/'));
+        if name.trim().is_empty() || canon.contains_key(&key.to_ascii_lowercase()) {
+            continue;
+        }
+        let row = json!([key, description]);
+        pairs.push(row.clone());
+        canon.insert(key.to_ascii_lowercase(), json!(key));
+        if let Some((_, rows)) = categories
+            .iter_mut()
+            .find(|(name, _)| *name == "User commands")
+        {
+            rows.push(row);
+        } else {
+            categories.push(("User commands", vec![row]));
+        }
+    }
     let categories: Vec<Value> = categories
         .into_iter()
         .map(|(name, rows)| json!({"name": name, "pairs": rows}))
@@ -132,7 +149,11 @@ pub fn catalog(skills: Vec<(String, String)>) -> Value {
     })
 }
 
-pub fn completions(text: &str, skills: &[(String, String)]) -> Value {
+pub fn completions(
+    text: &str,
+    skills: &[(String, String)],
+    quick_commands: &[(String, String)],
+) -> Value {
     if !text.starts_with('/') {
         return json!({"items": []});
     }
@@ -173,6 +194,20 @@ pub fn completions(text: &str, skills: &[(String, String)]) -> Value {
     }
     skill_items.truncate(LIMIT);
     items.extend(skill_items);
+    let mut quick_items: Vec<Value> = Vec::new();
+    for (name, description) in quick_commands {
+        let bare = name.trim_start_matches('/');
+        if bare.to_ascii_lowercase().starts_with(&token_lower) {
+            quick_items.push(json!({
+                "text": format!("/{bare}"),
+                "display": format!("/{bare}"),
+                "meta": description,
+                "kind": "command",
+            }));
+        }
+    }
+    quick_items.truncate(LIMIT);
+    items.extend(quick_items);
     let replace_from = if text.contains(' ') {
         Some(text.rfind(' ').map_or(1, |index| index + 1))
     } else {
