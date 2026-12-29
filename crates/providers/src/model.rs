@@ -328,6 +328,16 @@ impl ChatModel {
         }
     }
 
+    /// Aggregate Responses summary calls as SSE events (Codex routes enable this automatically;
+    /// generic routes stay buffered unless a host opts in).
+    #[must_use]
+    pub fn with_streamed_summary(self, streamed: bool) -> Self {
+        match self {
+            Self::Responses(inner) => Self::Responses(inner.with_streamed_summary(streamed)),
+            other => other,
+        }
+    }
+
     /// Inject the LM Studio published-options probe (default is the HTTP `/api/v1/models` probe).
     #[must_use]
     pub fn with_lmstudio_probe(
@@ -784,6 +794,21 @@ impl Completions {
             .unwrap_or("max_tokens");
             body[param] = json!(cap);
         }
+        // Summary reasoning controls (`auxiliary.compression.reasoning_effort` folded on the
+        // task route): auxiliary calls never inherit a profile default reasoning config.
+        let reasoning_request =
+            crate::request_policy::ReasoningRequest::from_config(self.reasoning.as_ref());
+        let policy_context = crate::request_policy::ProviderRequestContext {
+            provider: self.provider.as_deref(),
+            base_url: &self.base_url,
+            model: &self.model,
+            reasoning: reasoning_request.as_ref(),
+            session_id: self.session_scope.as_deref(),
+            is_auxiliary: true,
+            ..Default::default()
+        };
+        let reasoning_plan = crate::request_policy::build_request_plan(&policy_context);
+        reasoning_plan.apply_to_body(&mut body);
         apply_extra_body(&mut body, &self.extra_body);
         record_request_trace(
             &self.request_trace,

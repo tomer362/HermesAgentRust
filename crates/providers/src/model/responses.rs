@@ -66,6 +66,7 @@ pub struct Responses {
     pub(super) native_compaction_checkpoint_required: bool,
     pub(super) native_compaction_rejected: AtomicBool,
     pub(super) output_tokens_cap: Option<u32>,
+    pub(super) summary_stream: bool,
 }
 
 impl Responses {
@@ -80,6 +81,16 @@ impl Responses {
     /// Apply the profile's `agent.reasoning_effort`.
     pub fn with_reasoning(mut self, reasoning: Option<ReasoningConfig>) -> Self {
         self.reasoning = reasoning;
+        self
+    }
+
+    /// Consume summary Responses as SSE events (`response.output_text.delta` /
+    /// `response.output_item.done` + `response.completed`) instead of one JSON body. Codex
+    /// auxiliary routes opt in automatically; generic loopback/relay endpoints stay buffered
+    /// unless a host explicitly opts in.
+    #[must_use]
+    pub fn with_streamed_summary(mut self, streamed: bool) -> Self {
+        self.summary_stream = streamed;
         self
     }
 
@@ -165,6 +176,7 @@ impl Responses {
             native_compaction_checkpoint_required: false,
             native_compaction_rejected: AtomicBool::new(false),
             output_tokens_cap: None,
+            summary_stream: false,
         })
     }
 
@@ -344,25 +356,73 @@ impl Responses {
     }
 
     /// The summary request body (`_CodexCompletionsAdapter._build_responses_kwargs`).
+    /// Includes the task reasoning controls, content-addressed `prompt_cache_key` (scoped by
+    /// the session cache scope) and default prompt-cache retention when applicable.
     pub fn summary_body(&self, wire: &[Value]) -> io::Result<Value> {
         let (system, history) = super::summary_history(wire)?;
         let mut input = responses_input(&history, true, false, true, true, None, None)?;
         if input.is_empty() {
             input.push(json!({"type":"message","role":"user","content":""}));
         }
+        let (is_xai, _, quirks, _) = self.route();
+        let instructions = system.unwrap_or_else(|| "You are a helpful assistant.".to_owned());
         let mut body = json!({
             "model": self.model,
-            "instructions": system.unwrap_or_else(|| "You are a helpful assistant.".to_owned()),
+            "instructions": instructions,
             "input": input,
             "store": false,
         });
         apply_extra_body(&mut body, &self.extra_body);
+        let extra_reasoning = self.extra_body.get("reasoning");
+        let (reasoning_field, include) = reasoning::summary_fields_for_provider(
+            &self.model,
+            &self.base_url,
+            self.reasoning.as_ref(),
+            extra_reasoning,
+            is_xai,
+            self.provider.as_deref(),
+            self.router_efforts.as_ref(),
+        );
+        match reasoning_field {
+            Some(field) => body["reasoning"] = field,
+            None if extra_reasoning.is_some() || self.reasoning.is_some() => {
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("reasoning");
+                }
+            }
+            None => {}
+        }
+        if !include.is_empty() {
+            body["include"] = json!(include);
+        }
+        if let Some(scope) = self.cache_scope.as_deref()
+            && !is_xai
+            && quirks.prompt_cache_key
+            && !body
+                .as_object()
+                .is_some_and(|object| object.contains_key("prompt_cache_key"))
+        {
+            let scope = cache_scope_from_session_id(scope);
+            if let Some(cache_key) =
+                content_cache_key(body["instructions"].as_str().unwrap_or(""), &[], &scope)
+            {
+                body["prompt_cache_key"] = json!(cache_key);
+            }
+        }
+        if !body
+            .as_object()
+            .is_some_and(|object| object.contains_key("prompt_cache_retention"))
+            && let Some(retention) = default_prompt_cache_retention(&self.model, &self.base_url)
+        {
+            body["prompt_cache_retention"] = json!(retention);
+        }
         Ok(body)
     }
 
-    /// One non-streaming, tool-less summary call: upstream's `_CodexCompletionsAdapter` body
-    /// (`instructions` from the system message, shared chat-to-Responses input, `store: false`;
-    /// no reasoning, `include`, tools or output cap).
+    /// One tool-less summary call: upstream's `_CodexCompletionsAdapter` body (`instructions`
+    /// from the system message, shared chat-to-Responses input, `store: false`; reasoning
+    /// controls and `prompt_cache_key` when configured, no tools or output cap added by
+    /// default). Codex/opt-in routes stream SSE and aggregate the final text + usage.
     pub async fn summarize(
         &self,
         route: SummaryRoute,
@@ -373,6 +433,11 @@ impl Responses {
         body["model"] = json!(summary_model);
         if let Some(cap) = self.output_tokens_cap {
             body["max_output_tokens"] = json!(cap);
+        }
+        let (_, is_codex, _, _) = self.route();
+        let streamed = self.summary_stream || is_codex;
+        if streamed {
+            body["stream"] = json!(true);
         }
         super::record_request_trace(
             &self.request_trace,
@@ -388,6 +453,9 @@ impl Responses {
         let response = request.send().await.map_err(super::transport_failure)?;
         if !response.status().is_success() {
             return Err(super::http_failure(response.status()));
+        }
+        if streamed {
+            return read_summary_stream(response).await;
         }
         let bytes = read_response(response).await?;
         let response: ApiResponse = serde_json::from_slice(&bytes).map_err(|_| {
@@ -407,7 +475,12 @@ impl Responses {
             .as_deref()
             .is_some_and(|status| status.eq_ignore_ascii_case("completed"))
         {
-            return Err(io::Error::other("summary response was not completed").into());
+            return Err(summary_terminal_failure(
+                response.status.as_deref(),
+                response.incomplete_details.as_ref(),
+                response.error.as_ref(),
+                usage,
+            ));
         }
         let parts: Vec<String> = response
             .output
@@ -2003,6 +2076,212 @@ fn terminal_failure(
     }
 }
 
+fn summary_terminal_failure(
+    status: Option<&str>,
+    incomplete_details: Option<&Value>,
+    _error: Option<&Value>,
+    usage: Option<hermes_contracts::TokenUsage>,
+) -> AdapterError {
+    let status = status.map(|s| s.trim().to_ascii_lowercase());
+    match status.as_deref() {
+        Some("incomplete") => {
+            let reason = incomplete_details
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str)
+                .map(|reason| reason.trim().to_ascii_lowercase());
+            if reason.as_deref() == Some("content_filter") {
+                super::summary_failure(
+                    FailureKind::Refusal,
+                    "summary response was blocked by the provider (content_filter)",
+                    usage,
+                )
+            } else {
+                super::summary_failure(FailureKind::Truncated, super::TRUNCATED_SUMMARY, usage)
+            }
+        }
+        Some(kind @ ("failed" | "cancelled")) => super::summary_failure(
+            FailureKind::Http,
+            &format!("Responses API response {kind}"),
+            usage,
+        ),
+        _ => super::summary_failure(
+            FailureKind::Http,
+            "Responses API did not return a completed response",
+            usage,
+        ),
+    }
+}
+
+fn output_text_from_item(item: &OutputItem) -> (String, bool) {
+    let mut text = String::new();
+    let mut refused = false;
+    for part in item.content.iter().flatten() {
+        match part.kind.as_str() {
+            "output_text" => {
+                if let Some(body) = &part.text {
+                    text.push_str(body);
+                }
+            }
+            "refusal" => {
+                refused = true;
+                if let Some(body) = part.refusal.as_ref().or(part.text.as_ref()) {
+                    text.push_str(body);
+                }
+            }
+            _ => {}
+        }
+    }
+    (text, refused)
+}
+
+/// Aggregate a streamed Responses summary: text deltas (or completed message items when a host
+/// only sends `output_item.done`) plus the terminal usage/status.
+async fn read_summary_stream(
+    response: reqwest::Response,
+) -> Result<(String, Option<hermes_contracts::TokenUsage>), AdapterError> {
+    let mut events = Box::pin(crate::model::response_events(response));
+    let mut streamed = String::new();
+    let mut item_text = String::new();
+    let mut refused = false;
+    let mut usage_value: Option<Value> = None;
+    let mut served_tier: Option<String> = None;
+    let mut terminal = false;
+    while let Some(event) = events.next().await {
+        let event = event?;
+        if event.event.eq_ignore_ascii_case("error") {
+            return Err(super::summary_failure(
+                FailureKind::Http,
+                "Responses API stream emitted an error event",
+                None,
+            ));
+        }
+        let frame: Value = serde_json::from_str(&event.data).map_err(|_| {
+            super::summary_failure(
+                FailureKind::InvalidJson,
+                "invalid Responses API stream event",
+                None,
+            )
+        })?;
+        let kind = frame
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(&event.event);
+        match kind {
+            "response.output_text.delta" => {
+                if let Some(delta) = frame.get("delta").and_then(Value::as_str) {
+                    streamed.push_str(delta);
+                }
+            }
+            "response.refusal.delta" => {
+                refused = true;
+                if let Some(delta) = frame.get("delta").and_then(Value::as_str) {
+                    streamed.push_str(delta);
+                }
+            }
+            "response.output_item.done" => {
+                if let Some(item_value) = frame.get("item")
+                    && let Ok(item) = serde_json::from_value::<OutputItem>(item_value.clone())
+                    && item
+                        .role
+                        .as_deref()
+                        .is_none_or(|role| role == "assistant")
+                {
+                    let (text, item_refused) = output_text_from_item(&item);
+                    item_text.push_str(&text);
+                    refused |= item_refused;
+                }
+            }
+            "response.completed" => {
+                let status = frame.pointer("/response/status").and_then(Value::as_str);
+                usage_value = frame.pointer("/response/usage").cloned();
+                served_tier = frame
+                    .pointer("/response/service_tier")
+                    .and_then(Value::as_str)
+                    .or_else(|| frame.get("service_tier").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|tier| !tier.is_empty())
+                    .map(str::to_owned);
+                if !status.is_some_and(|status| status.eq_ignore_ascii_case("completed")) {
+                    let usage = super::normalize_usage_with_tier(
+                        usage_value.as_ref(),
+                        super::UsageMode::Responses,
+                        served_tier.as_deref(),
+                    );
+                    return Err(summary_terminal_failure(
+                        status,
+                        frame.pointer("/response/incomplete_details"),
+                        frame.pointer("/response/error"),
+                        usage,
+                    ));
+                }
+                terminal = true;
+                break;
+            }
+            "response.failed" | "response.incomplete" => {
+                let status = frame
+                    .pointer("/response/status")
+                    .and_then(Value::as_str)
+                    .or(Some(if kind == "response.failed" {
+                        "failed"
+                    } else {
+                        "incomplete"
+                    }));
+                usage_value = frame.pointer("/response/usage").cloned();
+                served_tier = frame
+                    .pointer("/response/service_tier")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|tier| !tier.is_empty())
+                    .map(str::to_owned);
+                let usage = super::normalize_usage_with_tier(
+                    usage_value.as_ref(),
+                    super::UsageMode::Responses,
+                    served_tier.as_deref(),
+                );
+                return Err(summary_terminal_failure(
+                    status,
+                    frame.pointer("/response/incomplete_details"),
+                    frame.pointer("/response/error"),
+                    usage,
+                ));
+            }
+            _ => {}
+        }
+    }
+    if !terminal {
+        return Err(super::summary_failure(
+            FailureKind::Connection,
+            "Responses API stream ended before response.completed",
+            None,
+        ));
+    }
+    let usage = super::normalize_usage_with_tier(
+        usage_value.as_ref(),
+        super::UsageMode::Responses,
+        served_tier.as_deref(),
+    );
+    if refused {
+        return Err(super::summary_failure(
+            FailureKind::Refusal,
+            "summary response was refusal content",
+            usage,
+        ));
+    }
+    let text = if streamed.trim().is_empty() {
+        item_text
+    } else {
+        streamed
+    };
+    if text.trim().is_empty() {
+        return Err(super::summary_failure(
+            FailureKind::Empty,
+            "summary response was empty",
+            usage,
+        ));
+    }
+    Ok((text, usage))
+}
+
 /// `_cache_scope_from_session_id`: strip cron per-fire timestamp so repeat fires share a scope.
 fn cache_scope_from_session_id(session_id: &str) -> String {
     let sid = session_id.trim();
@@ -2612,6 +2891,220 @@ mod policy_tests {
             .unwrap()
             .insert("gpt-5.5".to_owned());
         assert!(!client.sends_all_turns(false, "gpt-5.5"));
+    }
+
+    #[test]
+    fn summary_body_applies_reasoning_controls_cache_key_and_defaults() {
+        let wire = vec![
+            json!({"role": "system", "content": "Summarize compactly."}),
+            json!({"role": "user", "content": "TURNS TO SUMMARIZE"}),
+        ];
+        // Default: no reasoning/include/stream and no cache key without a scope.
+        let plain = Responses::with_system_prompt(
+            "http://127.0.0.1:9/v1",
+            "test-model".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let body = plain.summary_body(&wire).unwrap();
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("include").is_none());
+        assert!(body.get("prompt_cache_key").is_none());
+        assert!(body.get("stream").is_none());
+
+        let reasoning = Responses::with_system_prompt(
+            "https://api.openai.com/v1",
+            "gpt-5.6".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+        .with_reasoning(Some(ReasoningConfig::Effort("high".into())))
+        .with_cache_scope(Some("sess-1".into()));
+        let body = reasoning.summary_body(&wire).unwrap();
+        assert_eq!(body["reasoning"], json!({"effort":"high","summary":"auto"}));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        let key = body["prompt_cache_key"].as_str().unwrap();
+        assert!(key.starts_with("pck_") && key.len() == 28, "{key}");
+        // Same scope + static instructions hash to the same key; a new scope rotates it.
+        assert_eq!(
+            reasoning.summary_body(&wire).unwrap()["prompt_cache_key"],
+            json!(key)
+        );
+        let other_scope = Responses::with_system_prompt(
+            "https://api.openai.com/v1",
+            "gpt-5.6".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+        .with_reasoning(Some(ReasoningConfig::Effort("high".into())))
+        .with_cache_scope(Some("sess-2".into()));
+        assert_ne!(
+            other_scope.summary_body(&wire).unwrap()["prompt_cache_key"],
+            json!(key)
+        );
+
+        let disabled = Responses::with_system_prompt(
+            "https://api.openai.com/v1",
+            "gpt-5.1".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+        .with_reasoning(Some(ReasoningConfig::Disabled));
+        let body = disabled.summary_body(&wire).unwrap();
+        assert_eq!(body["reasoning"], json!({"effort":"none"}));
+        assert!(body.get("include").is_none());
+
+        // Chat-era OpenAI models reject any reasoning field.
+        let chat_era = Responses::with_system_prompt(
+            "https://api.openai.com/v1",
+            "gpt-4o".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+        .with_reasoning(Some(ReasoningConfig::Effort("high".into())));
+        let body = chat_era.summary_body(&wire).unwrap();
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("include").is_none());
+
+        // Task extra_body reasoning wins and falsey effort defaults to medium.
+        let mut extra = Responses::with_system_prompt(
+            "https://relay.example/v1",
+            "gpt-5.6".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+        .with_cache_scope(Some("sess-1".into()));
+        extra.extra_body = json!({"reasoning": {"effort": null}, "prompt_cache_key": "caller"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let body = extra.summary_body(&wire).unwrap();
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort":"medium","summary":"auto"})
+        );
+        assert_eq!(body["prompt_cache_key"], json!("caller"));
+
+        // xAI keeps prompt_cache_key off the top-level body.
+        let xai = Responses::with_system_prompt(
+            "https://api.x.ai/v1",
+            "grok-4.6".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+        .with_provider(Some("xai".into()))
+        .with_cache_scope(Some("sess-1".into()));
+        let body = xai.summary_body(&wire).unwrap();
+        assert!(body.get("prompt_cache_key").is_none());
+        assert!(body.get("prompt_cache_retention").is_none());
+    }
+
+    #[test]
+    fn summary_body_sets_default_cache_retention_for_meta_routes() {
+        let wire = vec![json!({"role":"user","content":"TURNS"})];
+        let meta = Responses::with_system_prompt(
+            "https://api.meta.ai/v1",
+            "muse-spark".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            meta.summary_body(&wire).unwrap()["prompt_cache_retention"],
+            json!("24h")
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_summary_aggregates_sse_text_and_usage() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + length {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let request: Value = serde_json::from_slice(&bytes[header_end..]).unwrap();
+            let sse = concat!(
+                "event: response.output_text.delta\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"STREAMED \"}\n\n",
+                "event: response.output_text.delta\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"SUMMARY\"}\n\n",
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":2}}}}\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            )
+            .unwrap();
+            request
+        });
+        let client = Responses::with_system_prompt(
+            &format!("http://{address}/v1"),
+            "test-model".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+        .with_streamed_summary(true);
+        let wire = vec![
+            json!({"role":"system","content":"SYS"}),
+            json!({"role":"user","content":"TURNS TO SUMMARIZE"}),
+        ];
+        let (text, usage) = client.summarize(SummaryRoute::Main, &wire).await.unwrap();
+        assert_eq!(text, "STREAMED SUMMARY");
+        let usage = usage.expect("usage");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.cache_read_tokens, 2);
+        assert_eq!(usage.output_tokens, 5);
+        let request = server.join().unwrap();
+        assert_eq!(request["stream"], json!(true));
+        assert!(request["input"].is_array());
     }
 
     #[test]
