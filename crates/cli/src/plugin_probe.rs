@@ -472,6 +472,8 @@ fn configure_probe_command(command: &mut Command) {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(not(unix))]
+    let _ = command;
 }
 
 fn terminate_probe_child(child: &mut std::process::Child) {
