@@ -10,6 +10,7 @@ pub mod cron_planning;
 pub mod goal;
 pub mod heartbeat;
 pub mod loops;
+pub mod manual_compress;
 pub mod monitoring;
 pub mod pricing;
 pub mod reasoning_timeout;
