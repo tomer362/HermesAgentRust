@@ -20,7 +20,7 @@ use crate::backup_archive::{
     is_sqlite_name, relative_archive_path, sha256_hex, snapshot_sqlite_file,
 };
 use crate::backup_external::collect_external_entries;
-pub use crate::backup_restore::restore;
+pub use crate::backup_restore::{RestoreOptions, restore_with_options};
 
 /// Files the quick snapshot protects, mapped to the Rust profile store and upstream
 /// `_QUICK_STATE_FILES`.

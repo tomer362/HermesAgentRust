@@ -131,6 +131,136 @@ fn systemd_unit_dirs(user_home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+fn system_systemd_unit_dir() -> PathBuf {
+    std::env::var_os("HERMES_SYSTEMD_SYSTEM_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("/etc/systemd/system"))
+}
+
+fn plist_unescape(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn plist_value_after_key(content: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let start = content.find(&needle)? + needle.len();
+    let rest = &content[start..];
+    let value_start = rest.find("<string>")? + "<string>".len();
+    let value_end = rest[value_start..].find("</string>")? + value_start;
+    Some(plist_unescape(rest[value_start..value_end].trim()))
+}
+
+fn plist_array_after_key(content: &str, key: &str) -> Option<Vec<String>> {
+    let needle = format!("<key>{key}</key>");
+    let start = content.find(&needle)? + needle.len();
+    let rest = &content[start..];
+    let array_start = rest.find("<array>")? + "<array>".len();
+    let array_end = rest[array_start..].find("</array>")? + array_start;
+    let array = &rest[array_start..array_end];
+    let mut values = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(open) = array[cursor..].find("<string>") {
+        let value_start = cursor + open + "<string>".len();
+        let close = array[value_start..].find("</string>")?;
+        values.push(plist_unescape(
+            array[value_start..value_start + close].trim(),
+        ));
+        cursor = value_start + close + "</string>".len();
+    }
+    Some(values)
+}
+
+/// Parse a dashboard/serve LaunchAgent plist (bounded label + ProgramArguments XML support) and
+/// return its label when its arguments launch `hermes dashboard` or `hermes serve`.
+fn dashboard_launchd_label(content: &str) -> Option<String> {
+    let label = plist_value_after_key(content, "Label")?;
+    if label.trim().is_empty() {
+        return None;
+    }
+    let args = plist_array_after_key(content, "ProgramArguments")?;
+    if args.is_empty() {
+        return None;
+    }
+    let mut runs_hermes = false;
+    for (index, arg) in args.iter().enumerate() {
+        let normalized = arg.replace('\\', "/").to_ascii_lowercase();
+        let basename = normalized.rsplit('/').next().unwrap_or(&normalized);
+        if basename.contains("hermes") {
+            runs_hermes = true;
+        }
+        if index > 0 && args[index - 1] == "-m" && normalized.ends_with("hermes_cli.main") {
+            runs_hermes = true;
+        }
+    }
+    if !runs_hermes {
+        return None;
+    }
+    let dashboard = args.iter().any(|arg| arg == "dashboard" || arg == "serve");
+    dashboard.then_some(label)
+}
+
+fn dashboard_plist_paths(user_home: &Path) -> Vec<(PathBuf, String)> {
+    let launch_agents = user_home.join("Library").join("LaunchAgents");
+    let Ok(entries) = fs::read_dir(&launch_agents) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    let mut jobs = Vec::new();
+    for path in paths {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("plist") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(label) = dashboard_launchd_label(&content) else {
+            continue;
+        };
+        jobs.push((path, label));
+    }
+    jobs
+}
+
+fn systemd_system_artifacts(
+    state_root: &Path,
+    home: &Path,
+    system_dir: &Path,
+) -> Vec<(PathBuf, String)> {
+    let exact_unit = derived_service_name(state_root, home);
+    let Ok(entries) = fs::read_dir(system_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    let mut artifacts = Vec::new();
+    for path in paths {
+        let Some(name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !name.starts_with("hermes-gateway") || !name.ends_with(".service") {
+            continue;
+        }
+        let unit_name = name.strip_suffix(".service").unwrap_or(&name).to_owned();
+        let content = fs::read_to_string(&path).unwrap_or_default();
+        if unit_name == exact_unit
+            || artifact_matches_state(&content, state_root, home, &exact_unit)
+        {
+            artifacts.push((path, name));
+        }
+    }
+    artifacts
+}
+
 fn artifact_matches_state(content: &str, state_root: &Path, home: &Path, exact_unit: &str) -> bool {
     if content.trim().is_empty() {
         return false;
@@ -246,6 +376,53 @@ pub(crate) fn uninstall_gateway_service_with_home(
     home: &Path,
     runner: &dyn ServiceRunner,
 ) -> bool {
+    let mut removed = uninstall_gateway_service_with_home_and_system_dir(
+        user_home,
+        state_root,
+        home,
+        runner,
+        &system_systemd_unit_dir(),
+        uid(),
+    );
+    if uninstall_dashboard_launchd_jobs(user_home, runner) > 0 {
+        removed = true;
+    }
+    removed
+}
+
+fn uninstall_dashboard_launchd_jobs(user_home: &Path, runner: &dyn ServiceRunner) -> usize {
+    let mut removed = 0usize;
+    for (path, label) in dashboard_plist_paths(user_home) {
+        for domain in [format!("gui/{}", uid()), format!("user/{}", uid())] {
+            if let Err(error) = runner.run(
+                "launchctl",
+                &["bootout".to_owned(), format!("{domain}/{label}")],
+            ) {
+                println!("\u{26a0} Could not boot out {domain}/{label}: {error}");
+            }
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                println!(
+                    "\u{2713} Removed macOS dashboard/serve service ({})",
+                    path.display()
+                );
+                removed += 1;
+            }
+            Err(error) => println!("\u{26a0} Could not remove {}: {error}", path.display()),
+        }
+    }
+    removed
+}
+
+fn uninstall_gateway_service_with_home_and_system_dir(
+    user_home: &Path,
+    state_root: &Path,
+    home: &Path,
+    runner: &dyn ServiceRunner,
+    system_systemd_dir: &Path,
+    euid: u32,
+) -> bool {
     let mut removed = false;
     let pid_file_home = if home.exists() { home } else { state_root };
     if let Some(pid) = hermes_config::gateway_pid::read(pid_file_home)
@@ -343,6 +520,42 @@ pub(crate) fn uninstall_gateway_service_with_home(
             }
         }
     }
+    for (path, unit) in systemd_system_artifacts(state_root, home, system_systemd_dir) {
+        if euid != 0 {
+            println!(
+                "\u{26a0} System gateway service exists at {} but needs sudo to remove",
+                path.display()
+            );
+            continue;
+        }
+        let mut spawn_error = None;
+        for verb in ["stop", "disable"] {
+            if spawn_error.is_some() {
+                break;
+            }
+            if let Err(error) = runner.run("systemctl", &[verb.to_owned(), unit.clone()]) {
+                spawn_error = Some(error);
+            }
+        }
+        if let Some(error) = spawn_error {
+            println!("\u{26a0} Could not stop system gateway service: {error}");
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                println!(
+                    "\u{2713} Removed system gateway service ({})",
+                    path.display()
+                );
+                removed = true;
+            }
+            Err(error) => {
+                println!("\u{26a0} Could not remove {}: {error}", path.display());
+                continue;
+            }
+        }
+        let _ = runner.run("systemctl", &["daemon-reload".to_owned()]);
+    }
     removed
 }
 
@@ -352,6 +565,8 @@ pub fn gateway_service_installed(state_root: &Path, home: &Path) -> bool {
         return false;
     };
     !service_artifacts(&user_home, state_root, home, false).is_empty()
+        || !dashboard_plist_paths(&user_home).is_empty()
+        || !systemd_system_artifacts(state_root, home, &system_systemd_unit_dir()).is_empty()
 }
 
 /// Restart installed gateway service definitions belonging to `state_root` after an update.
@@ -512,6 +727,134 @@ mod tests {
             "{calls}"
         );
         assert!(calls.contains("systemctl --user daemon-reload"), "{calls}");
+    }
+
+    #[test]
+    fn uninstall_sweeps_dashboard_launchd_plists_and_keeps_unrelated_jobs() {
+        let temporary = tempfile::tempdir().unwrap();
+        let user_home = temporary.path().join("home");
+        let state_root = temporary.path().join("state");
+        let launch_agents = user_home.join("Library/LaunchAgents");
+        fs::create_dir_all(&launch_agents).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        let plist = |label: &str, args: &[&str]| {
+            let mut items = String::new();
+            for arg in args {
+                items.push_str(&format!("<string>{arg}</string>"));
+            }
+            format!(
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\
+                 <key>Label</key><string>{label}</string>\
+                 <key>ProgramArguments</key><array>{items}</array>\
+                 </dict></plist>"
+            )
+        };
+        fs::write(
+            launch_agents.join("com.user.hermes-dashboard.plist"),
+            plist(
+                "com.user.hermes-dashboard",
+                &["/Users/u/.hermes/bin/hermes", "dashboard", "--port", "9200"],
+            ),
+        )
+        .unwrap();
+        fs::write(
+            launch_agents.join("com.user.hermes-serve.plist"),
+            plist("com.user.hermes-serve", &["hermes_cli.main", "serve"]),
+        )
+        .unwrap();
+        fs::write(
+            launch_agents.join("com.user.keep.plist"),
+            plist("com.user.keep", &["/usr/bin/say", "hello"]),
+        )
+        .unwrap();
+        fs::write(launch_agents.join("broken.plist"), "<plist><dict>&").unwrap();
+        let log = temporary.path().join("runner.log");
+        let runner = LogRunner { path: log.clone() };
+        assert!(uninstall_gateway_service_with_home(
+            &user_home,
+            &state_root,
+            &state_root,
+            &runner,
+        ));
+        assert!(
+            !launch_agents
+                .join("com.user.hermes-dashboard.plist")
+                .exists()
+        );
+        assert!(!launch_agents.join("com.user.hermes-serve.plist").exists());
+        assert!(launch_agents.join("com.user.keep.plist").exists());
+        assert!(launch_agents.join("broken.plist").exists());
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("launchctl bootout gui/")
+                && calls.contains("/com.user.hermes-dashboard"),
+            "{calls}"
+        );
+        assert!(calls.contains("/com.user.hermes-serve"), "{calls}");
+        assert!(!calls.contains("com.user.keep"), "{calls}");
+    }
+
+    #[test]
+    fn uninstall_removes_system_scope_gateway_unit_only_with_root_and_matching_state() {
+        let temporary = tempfile::tempdir().unwrap();
+        let user_home = temporary.path().join("home");
+        let state_root = temporary.path().join("state");
+        let system_dir = temporary.path().join("etc-systemd");
+        fs::create_dir_all(&user_home).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&system_dir).unwrap();
+        fs::write(
+            system_dir.join("hermes-gateway.service"),
+            format!(
+                "[Service]\nEnvironment=HERMES_HOME={}\n",
+                state_root.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            system_dir.join("hermes-gateway-other.service"),
+            "[Service]\nEnvironment=HERMES_HOME=/elsewhere\n",
+        )
+        .unwrap();
+        fs::write(system_dir.join("unrelated.service"), "[Service]\n").unwrap();
+        let log = temporary.path().join("runner.log");
+        let runner = LogRunner { path: log.clone() };
+        // Non-root leaves the unit and prints the sudo warning.
+        assert!(!uninstall_gateway_service_with_home_and_system_dir(
+            &user_home,
+            &state_root,
+            &state_root,
+            &runner,
+            &system_dir,
+            501,
+        ));
+        assert!(system_dir.join("hermes-gateway.service").is_file());
+        // Root stops/disables/removes the matching system unit and reloads.
+        assert!(uninstall_gateway_service_with_home_and_system_dir(
+            &user_home,
+            &state_root,
+            &state_root,
+            &runner,
+            &system_dir,
+            0,
+        ));
+        assert!(!system_dir.join("hermes-gateway.service").exists());
+        assert!(system_dir.join("hermes-gateway-other.service").exists());
+        assert!(system_dir.join("unrelated.service").exists());
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("systemctl stop hermes-gateway.service"),
+            "{calls}"
+        );
+        assert!(
+            calls.contains("systemctl disable hermes-gateway.service"),
+            "{calls}"
+        );
+        assert!(
+            calls.lines().any(|line| line == "systemctl daemon-reload"),
+            "{calls}"
+        );
+        assert!(!calls.contains("--user"), "{calls}");
     }
 
     #[test]

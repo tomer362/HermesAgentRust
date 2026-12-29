@@ -1,10 +1,12 @@
-//! `hermes uninstall` — bounded planning and execution of profile/data removal.
+//! `hermes uninstall` — bounded planning and execution of profile/data/code/GUI removal.
 //!
-//! Ports the safety and confirmation slice of upstream `hermes_cli/uninstall.py` and
-//! `hermes_cli/data_cleanup.py`: prove the directory is a Hermes home, plan data-only or full
-//! removal without touching sibling named profiles by default, support `--dry-run`,
-//! `--gui-summary` and `--yes`, and require a typed `yes` confirmation otherwise. Code-tree,
-//! launcher, PATH and service removal remain open (see the parity notes).
+//! Ports the safety, cleanup and confirmation slice of upstream `hermes_cli/uninstall.py`,
+//! `hermes_cli/data_cleanup.py` and `hermes_cli/gui_uninstall.py`: prove the directory is a
+//! Hermes home, plan data-only or full removal without touching sibling named profiles by default,
+//! remove a git checkout (refusing sealed steward trees), legacy runtime trees and desktop GUI
+//! artifacts, support `--dry-run`, `--gui`, `--gui-summary`, `--yes`, and require a typed `yes`
+//! confirmation otherwise. `--mode gui|lite|full|data` mirrors the non-interactive Python module
+//! entrypoint.
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -17,11 +19,15 @@ use serde_json::json;
 
 use crate::backup_archive::verify_sqlite_file;
 use crate::gateway_service;
+use crate::gateway_service::paths::TargetOs;
 use crate::uninstall_cleanup;
+use crate::uninstall_gui::{self, GuiEnvironment};
+use crate::uninstall_windows;
+use crate::windows_env::{RegExeStore, RegistryStore};
 
 const DATA_REMOVED_RECORD: &str = ".hermes-data-removed";
 const LOCK_FILES: [&str; 3] = [".backup.lock", "gateway.lock", ".tick.lock"];
-const SHARED_PROTECTED: [&str; 12] = [
+const SHARED_PROTECTED: [&str; 13] = [
     "profiles",
     "tools",
     "bin",
@@ -29,6 +35,7 @@ const SHARED_PROTECTED: [&str; 12] = [
     "node",
     "runtimes",
     "models",
+    "hermes-agent",
     "active_profile",
     ".backup.lock",
     "gateway.lock",
@@ -44,6 +51,8 @@ pub struct UninstallArgs {
     pub yes: bool,
     pub dry_run: bool,
     pub remove_profiles: bool,
+    pub mode: Option<String>,
+    pub desktop_userdata: Option<PathBuf>,
 }
 
 struct Plan {
@@ -233,68 +242,291 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn build_plan(
+/// The installed code tree this uninstall may remove: explicit `HERMES_INSTALL_ROOT`, or the
+/// upstream installer layout `<state-root>/hermes-agent`. Never the running executable's directory
+/// (a test or development binary must not delete its own build tree).
+fn code_root(state_root: &Path) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("HERMES_INSTALL_ROOT")
+        && !explicit.is_empty()
+    {
+        let path = PathBuf::from(explicit);
+        if fs::symlink_metadata(&path).is_ok() {
+            return Some(path);
+        }
+        return None;
+    }
+    let candidate = state_root.join("hermes-agent");
+    fs::symlink_metadata(&candidate).ok().map(|_| candidate)
+}
+
+fn read_install_stamp(root: &Path) -> serde_json::Value {
+    fs::read_to_string(root.join("install-stamp.json"))
+        .ok()
+        .and_then(|text| {
+            serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok()
+        })
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Upstream `steward.sealed_steward`: `.git` (directory or worktree gitfile) means a checkout the
+/// uninstaller may mutate; everything else is sealed under the stamped distribution or `unknown`.
+fn sealed_steward(root: &Path) -> Option<String> {
+    if root.join(".git").exists() {
+        return None;
+    }
+    let distribution = read_install_stamp(root)
+        .get("distribution")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Some(distribution.unwrap_or_else(|| "unknown".to_owned()))
+}
+
+fn classify_install(root: &Path) -> (String, bool) {
+    match sealed_steward(root) {
+        Some(steward) => (steward, false),
+        None => ("git".to_owned(), true),
+    }
+}
+
+fn steward_uninstall_message(steward: &str) -> String {
+    match steward {
+        "docker" => [
+            "✗ This Hermes runs from a Docker image.",
+            "",
+            "There is no code to uninstall — remove the container and image:",
+            "  docker rm <container> && docker rmi nousresearch/hermes-agent",
+            "",
+            "To delete your Hermes data (chats, configuration, etc),",
+            "run:",
+            "$ hermes uninstall --data",
+        ]
+        .join("\n"),
+        "apt-termux" => [
+            "✗ This Hermes was installed by a Termux APT package.",
+            "",
+            "The package manager owns the code tree — uninstall it with:",
+            "  pkg uninstall hermes-agent",
+            "",
+            "To delete your Hermes data (chats, configuration, etc),",
+            "run:",
+            "$ hermes uninstall --data",
+        ]
+        .join("\n"),
+        "nix" => [
+            "✗ This Hermes was installed by Nix.",
+            "",
+            "The store path is immutable — uninstall it the same way you",
+            "installed it: remove hermes-agent from your flake / profile",
+            "(e.g. `nix profile remove`), then rebuild.",
+            "",
+            "To delete your Hermes data (chats, configuration, etc),",
+            "run:",
+            "$ hermes uninstall --data",
+        ]
+        .join("\n"),
+        "desktop-app" => {
+            let platform = if cfg!(target_os = "windows") {
+                "win32"
+            } else if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                "linux"
+            };
+            let removal = match platform {
+                "win32" => "Remove the app from Windows Settings → Apps → Installed apps.",
+                "darwin" => "Quit the app and drag Hermes.app from Applications to the Trash.",
+                _ => "Delete the Hermes AppImage (or app directory) from wherever you\nsaved it.",
+            };
+            format!(
+                "✗ Hermes is managed by the desktop app.\n\n{removal}\nTo delete your Hermes data (chats, configuration, etc),\nOpen Hermes Desktop, go to Settings -> About, and delete your data from there."
+            )
+        }
+        other => format!(
+            "✗ Hermes is managed by {other}.\n\nThe tree has no git checkout, so the uninstaller will not remove it.\nRemove it with the tool that installed it.\n\nTo delete your Hermes data (chats, configuration, etc),\nrun:\n$ hermes uninstall --data"
+        ),
+    }
+}
+
+fn refuse_sealed_code_root(state_root: &Path) -> Result<()> {
+    let Some(root) = code_root(state_root) else {
+        return Ok(());
+    };
+    if let Some(steward) = sealed_steward(&root) {
+        bail!(steward_uninstall_message(&steward));
+    }
+    Ok(())
+}
+
+/// Managed runtime trees a pre-split install left under HERMES_HOME: `node/` and `bin/uv(.exe)`.
+/// Profile data and user scripts in `bin/` are never touched.
+fn legacy_runtime_trees(home: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let node = home.join("node");
+    if let Ok(metadata) = fs::symlink_metadata(&node)
+        && (metadata.file_type().is_symlink() || metadata.is_dir())
+    {
+        targets.push(node);
+    }
+    for name in ["uv", "uv.exe"] {
+        let uv = home.join("bin").join(name);
+        if let Ok(metadata) = fs::symlink_metadata(&uv)
+            && (metadata.file_type().is_symlink() || metadata.is_file())
+        {
+            targets.push(uv);
+        }
+    }
+    targets
+}
+
+fn push_unique(targets: &mut Vec<PathBuf>, path: PathBuf) {
+    if !targets.contains(&path) {
+        targets.push(path);
+    }
+}
+
+fn path_is_covered(remove: &[PathBuf], target: &Path) -> bool {
+    remove.iter().any(|path| {
+        path == target || (path.is_dir() && target.starts_with(path)) || (same_path(path, target))
+    })
+}
+
+fn guard_desktop_userdata(
+    userdata: &Path,
     state_root: &Path,
     home: &Path,
+    user_home: Option<&Path>,
+) -> Result<()> {
+    let resolved = fs::canonicalize(userdata).unwrap_or_else(|_| userdata.to_path_buf());
+    let contains_state = fs::canonicalize(state_root)
+        .unwrap_or_else(|_| state_root.to_path_buf())
+        .starts_with(&resolved);
+    let contains_home = fs::canonicalize(home)
+        .unwrap_or_else(|_| home.to_path_buf())
+        .starts_with(&resolved);
+    let is_user_home = user_home.is_some_and(|user_home| {
+        fs::canonicalize(user_home).unwrap_or_else(|_| user_home.to_path_buf()) == resolved
+    });
+    if is_user_home || contains_state || contains_home {
+        bail!(
+            "desktop data directory must not contain the Hermes or user home: {}",
+            userdata.display()
+        );
+    }
+    Ok(())
+}
+
+struct PlanRequest<'a> {
+    state_root: &'a Path,
+    home: &'a Path,
     full: bool,
     data: bool,
     remove_profiles: bool,
-) -> Result<Plan> {
+    code_root: Option<&'a Path>,
+    platform: TargetOs,
+    desktop_userdata: Option<&'a Path>,
+    user_home: Option<&'a Path>,
+}
+
+fn build_plan(request: &PlanRequest<'_>) -> Result<Plan> {
+    let PlanRequest {
+        state_root,
+        home,
+        full,
+        data,
+        remove_profiles,
+        code_root,
+        platform,
+        desktop_userdata,
+        user_home,
+    } = *request;
     let is_default = same_path(state_root, home);
     let profiles = if is_default {
         named_profiles(state_root)
     } else {
         Vec::new()
     };
-    if !home.exists() {
-        return Ok(Plan {
-            remove: Vec::new(),
-            keep: Vec::new(),
-            named_profiles: profiles,
-        });
-    }
     let mut remove = Vec::new();
     let mut keep = Vec::new();
-    if data {
-        for child in list_children(home)? {
-            let name = child
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_owned();
-            let protected = if is_default {
-                SHARED_PROTECTED.contains(&name.as_str())
-            } else {
-                LOCK_FILES.contains(&name.as_str())
-            };
-            if protected {
-                keep.push(child);
-            } else {
-                remove.push(child);
-            }
-        }
-    } else if full {
-        let profiles_dir = home.join("profiles");
-        if is_default && profiles_dir.exists() && !remove_profiles {
-            keep.push(profiles_dir.clone());
+    if home.exists() {
+        if data {
             for child in list_children(home)? {
-                if child == profiles_dir {
-                    continue;
+                let name = child
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let protected = if is_default {
+                    SHARED_PROTECTED.contains(&name.as_str())
+                } else {
+                    LOCK_FILES.contains(&name.as_str())
+                };
+                if protected {
+                    keep.push(child);
+                } else {
+                    remove.push(child);
                 }
-                remove.push(child);
+            }
+        } else if full {
+            let profiles_dir = home.join("profiles");
+            if is_default && profiles_dir.exists() && !remove_profiles {
+                keep.push(profiles_dir.clone());
+                for child in list_children(home)? {
+                    if child == profiles_dir {
+                        continue;
+                    }
+                    remove.push(child);
+                }
+            } else {
+                remove.push(home.to_path_buf());
             }
         } else {
-            remove.push(home.to_path_buf());
+            keep.push(home.to_path_buf());
+        }
+    }
+    if data {
+        if is_default && let Some(userdata) = desktop_userdata {
+            guard_desktop_userdata(userdata, state_root, home, user_home)?;
+            let inside_home = userdata.starts_with(home) || same_path_prefix(userdata, home);
+            if !inside_home && fs::symlink_metadata(userdata).is_ok() {
+                push_unique(&mut remove, userdata.to_path_buf());
+            }
+        }
+    } else if !full {
+        // Keep-data uninstall: remove installed code and managed runtime tooling only.
+        if let Some(code_root) = code_root {
+            push_unique(&mut remove, code_root.to_path_buf());
+        }
+        if home.exists() {
+            for target in legacy_runtime_trees(home) {
+                push_unique(&mut remove, target);
+            }
+            for target in uninstall_windows::portable_tooling_dirs(home, platform) {
+                push_unique(&mut remove, target);
+            }
         }
     } else {
-        // Keep-data code uninstall: this port does not remove installed code yet.
-        keep.push(home.to_path_buf());
+        if let Some(code_root) = code_root
+            && !path_is_covered(&remove, code_root)
+        {
+            push_unique(&mut remove, code_root.to_path_buf());
+        }
     }
+    remove.sort();
+    keep.sort();
     Ok(Plan {
         remove,
         keep,
         named_profiles: profiles,
     })
+}
+
+fn same_path_prefix(candidate: &Path, base: &Path) -> bool {
+    let candidate = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    candidate.starts_with(base)
 }
 
 fn print_plan(home: &Path, plan: &Plan, full: bool, data: bool) {
@@ -307,7 +539,7 @@ fn print_plan(home: &Path, plan: &Plan, full: bool, data: bool) {
         );
     } else {
         println!(
-            "Keep-data uninstall: installed code removal is not ported; configuration and data in {} will be preserved.",
+            "Keep-data uninstall: installed code and managed runtimes will be removed; configuration and data in {} will be preserved.",
             home.display()
         );
     }
@@ -373,6 +605,39 @@ fn print_cleanup_plan(plan: &uninstall_cleanup::CleanupPlan) {
         for path in &plan.preserved {
             println!("    {}", path.display());
         }
+    }
+    if !plan.windows.is_empty() {
+        if !plan.windows.removed_path_entries.is_empty() {
+            println!("  Windows User PATH entries:");
+            for entry in &plan.windows.removed_path_entries {
+                println!("    {entry}");
+            }
+        }
+        if !plan.windows.env_vars_removed.is_empty() {
+            println!("  Windows User environment variables:");
+            for name in &plan.windows.env_vars_removed {
+                println!("    {name}");
+            }
+        }
+        if let Some(dir) = &plan.windows.launcher_dir {
+            println!("  Windows managed launchers:");
+            println!("    {}", dir.display());
+        }
+    }
+}
+
+fn print_gui_plan(paths: &[PathBuf], userdata_kept: Option<&Path>) {
+    if !paths.is_empty() {
+        println!("  Desktop Chat GUI artifacts:");
+        for path in paths {
+            println!("    {}", path.display());
+        }
+    }
+    if let Some(path) = userdata_kept
+        && fs::symlink_metadata(path).is_ok()
+    {
+        println!("  Preserved desktop app data:");
+        println!("    {}", path.display());
     }
 }
 
@@ -491,34 +756,142 @@ fn execute_plan(home: &Path, plan: &Plan, full: bool, data: bool) -> Result<()> 
     Ok(())
 }
 
-fn gui_summary(profiles: &[(String, PathBuf)], state_root: &Path) -> serde_json::Value {
-    json!({
-        "gui_installed": false,
-        "agent_installed": state_root.join("config.yaml").is_file()
-            || state_root.join(".env").is_file()
-            || !profiles.is_empty(),
-        "state_root": state_root.display().to_string(),
-        "profiles": profiles.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
-        "userdata_exists": false,
-        "source_built_artifacts": [],
-        "packaged_app_paths": [],
-    })
+fn normalize_args(mut args: UninstallArgs) -> Result<UninstallArgs> {
+    if let Some(mode) = args.mode.as_deref() {
+        if args.full || args.data || args.gui {
+            bail!("--mode cannot be combined with --full, --data or --gui");
+        }
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "full" => args.full = true,
+            "data" => args.data = true,
+            "gui" => args.gui = true,
+            "lite" => {}
+            other => bail!("invalid --mode {other:?}: expected gui, lite, full or data"),
+        }
+        // Python `python -m hermes_cli.uninstall --mode ...` is always non-interactive.
+        args.yes = true;
+    }
+    if args.desktop_userdata.is_some() && !args.data {
+        bail!("--desktop-userdata requires --mode data or --data");
+    }
+    Ok(args)
 }
 
-pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
-    let profiles = named_profiles(state_root);
-    if args.gui_summary {
-        println!("{}", gui_summary(&profiles, state_root));
-        return Ok(());
-    }
-    if args.gui {
-        println!();
+fn gui_summary(
+    profiles: &[(String, PathBuf)],
+    state_root: &Path,
+    gui_env: Option<&GuiEnvironment>,
+) -> serde_json::Value {
+    let profile_names: Vec<String> = profiles.iter().map(|(name, _)| name.clone()).collect();
+    let (steward, allowed) = classify_install(&state_root.join("hermes-agent"));
+    let fallback;
+    let env = match gui_env {
+        Some(env) => env,
+        None => {
+            fallback = GuiEnvironment::from_environment(state_root);
+            &fallback
+        }
+    };
+    uninstall_gui::summary_json(state_root, env, &profile_names, &steward, allowed)
+}
+
+fn run_gui_mode(
+    state_root: &Path,
+    args: &UninstallArgs,
+    gui_env: Option<&GuiEnvironment>,
+) -> Result<()> {
+    refuse_sealed_code_root(state_root)?;
+    let Some(env) = gui_env else {
+        bail!("cannot locate the user home directory for desktop GUI cleanup");
+    };
+    let summary = uninstall_gui::discover(state_root, env);
+    println!();
+    println!("┌─────────────────────────────────────────────────────────┐");
+    println!("│         ☤ Hermes Chat GUI Uninstaller                  │");
+    println!("└─────────────────────────────────────────────────────────┘");
+    println!();
+    if !summary.gui_installed {
         println!("No Hermes Chat GUI installation was found.");
         println!(
             "  Checked: {}, and the standard app locations for this OS.",
             state_root.display()
         );
         return Ok(());
+    }
+    let paths = uninstall_gui::uninstall_paths(state_root, env, true);
+    println!("This removes the Chat GUI only. The Hermes agent stays installed.");
+    println!();
+    println!("Will remove:");
+    for path in &paths {
+        if *path == summary.userdata_dir {
+            println!("  • {}  (desktop app data)", path.display());
+        } else if *path == summary.install_record {
+            println!("  • {}  (desktop install record)", path.display());
+        } else {
+            println!("  • {}", path.display());
+        }
+    }
+    if uninstall_gui::agent_artifacts_installed(state_root)
+        || state_root.join("config.yaml").is_file()
+        || state_root.join(".env").is_file()
+    {
+        println!();
+        println!("Kept intact:");
+        println!(
+            "  • The Hermes agent at {}",
+            state_root.join("hermes-agent").display()
+        );
+        println!(
+            "  • Your config, sessions, and secrets under {}",
+            state_root.display()
+        );
+        let shared_modules = state_root.join("hermes-agent").join("node_modules");
+        if shared_modules.exists() {
+            println!(
+                "  • Shared workspace dependencies at {}",
+                shared_modules.display()
+            );
+        }
+        println!();
+    }
+    if args.dry_run {
+        println!("Dry run: no files or processes changed.");
+        return Ok(());
+    }
+    if !args.yes && !confirm_typed("to remove the Chat GUI") {
+        return Ok(());
+    }
+    println!();
+    println!("Uninstalling Chat GUI...");
+    println!();
+    uninstall_gui::execute(&paths);
+    println!();
+    println!("┌─────────────────────────────────────────────────────────┐");
+    println!("│            ✓ Chat GUI Uninstalled!                      │");
+    println!("└─────────────────────────────────────────────────────────┘");
+    println!();
+    println!("The Hermes agent is still installed. Run 'hermes' to use the CLI,");
+    println!("or 'hermes uninstall' to remove the agent too.");
+    println!();
+    Ok(())
+}
+
+pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
+    let args = normalize_args(args)?;
+    let profiles = named_profiles(state_root);
+    let cleanup_user_home = uninstall_cleanup::user_home();
+    let gui_env = cleanup_user_home
+        .as_ref()
+        .map(|user_home| GuiEnvironment::from_environment(user_home));
+    if args.gui_summary {
+        println!("{}", gui_summary(&profiles, state_root, gui_env.as_ref()));
+        return Ok(());
+    }
+    if args.gui {
+        return run_gui_mode(state_root, &args, gui_env.as_ref());
+    }
+    if !args.data {
+        refuse_sealed_code_root(state_root)?;
     }
     let full_flag = args.full;
     let data_flag = args.data;
@@ -561,14 +934,53 @@ pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
         }
     }
 
-    let plan = build_plan(state_root, &guarded, full, data, args.remove_profiles)?;
-    let cleanup_user_home = uninstall_cleanup::user_home();
+    let platform = TargetOs::detect();
+    let registry = RegExeStore;
+    let selected_code_root = if data { None } else { code_root(state_root) };
+    let desktop_userdata = if data {
+        args.desktop_userdata
+            .clone()
+            .or_else(|| gui_env.as_ref().map(GuiEnvironment::userdata_dir))
+    } else {
+        None
+    };
+    let plan = build_plan(&PlanRequest {
+        state_root,
+        home: &guarded,
+        full,
+        data,
+        remove_profiles: args.remove_profiles,
+        code_root: selected_code_root.as_deref(),
+        platform,
+        desktop_userdata: desktop_userdata.as_deref(),
+        user_home: cleanup_user_home.as_deref(),
+    })?;
     let cleanup = if data {
         uninstall_cleanup::CleanupPlan::default()
     } else if let Some(user_home) = &cleanup_user_home {
-        uninstall_cleanup::plan(user_home, state_root, &guarded, full, args.remove_profiles)
+        uninstall_cleanup::plan_with(
+            user_home,
+            state_root,
+            &guarded,
+            full,
+            args.remove_profiles,
+            platform,
+            &registry as &dyn RegistryStore,
+        )
     } else {
         uninstall_cleanup::CleanupPlan::default()
+    };
+    let gui_paths = if data {
+        Vec::new()
+    } else if let Some(env) = &gui_env {
+        uninstall_gui::uninstall_paths(state_root, env, full)
+    } else {
+        Vec::new()
+    };
+    let gui_userdata_kept = if !data && !full {
+        gui_env.as_ref().map(GuiEnvironment::userdata_dir)
+    } else {
+        None
     };
     if !args.yes && !args.dry_run {
         println!();
@@ -580,6 +992,7 @@ pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
         print_plan(&guarded, &plan, full, data);
         if !data {
             print_cleanup_plan(&cleanup);
+            print_gui_plan(&gui_paths, gui_userdata_kept.as_deref());
         }
         println!();
         let suffix = if data {
@@ -596,9 +1009,10 @@ pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
     if args.dry_run {
         print_dry_run(&guarded, &plan, full, data);
         if !data {
-            if !cleanup.is_empty() {
+            if !cleanup.is_empty() || !gui_paths.is_empty() {
                 println!("Would also clean up outside the home:");
                 print_cleanup_plan(&cleanup);
+                print_gui_plan(&gui_paths, gui_userdata_kept.as_deref());
             }
             if let Some(user_home) = &cleanup_user_home
                 && gateway_service::gateway_service_installed(state_root, &guarded)
@@ -610,15 +1024,20 @@ pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
     }
     if !args.yes {
         println!();
-    } else if !args.dry_run && (!plan.remove.is_empty() || !cleanup.is_empty()) {
+    } else if !args.dry_run
+        && (!plan.remove.is_empty() || !cleanup.is_empty() || !gui_paths.is_empty())
+    {
         print_plan(&guarded, &plan, full, data);
         if !data {
             print_cleanup_plan(&cleanup);
+            print_gui_plan(&gui_paths, gui_userdata_kept.as_deref());
         }
     }
     if !data
         && (!plan.remove.is_empty() || guarded.exists())
-        && (!cleanup.is_empty() || gateway_service::gateway_service_installed(state_root, &guarded))
+        && (!cleanup.is_empty()
+            || !gui_paths.is_empty()
+            || gateway_service::gateway_service_installed(state_root, &guarded))
     {
         println!();
         println!("Checking for running gateway...");
@@ -627,7 +1046,10 @@ pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
             println!("No gateway service or processes found");
         }
         if !cleanup.is_empty() {
-            uninstall_cleanup::execute(&cleanup);
+            uninstall_cleanup::execute_with(&cleanup, platform, &registry as &dyn RegistryStore);
+        }
+        if !gui_paths.is_empty() {
+            uninstall_gui::execute(&gui_paths);
         }
     }
     if guarded.exists() || !plan.remove.is_empty() {
