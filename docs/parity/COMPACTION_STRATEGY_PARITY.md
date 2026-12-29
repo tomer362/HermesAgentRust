@@ -124,10 +124,10 @@ Provider integration (`Responses`): `with_native_compaction` attaches the opt-in
 threshold, local trigger and checkpoint gate; `attempt` sends `context_management` only when
 all gates pass, replays persisted compaction checkpoints only when the request is eligible,
 prunes pre-checkpoint input, and `complete` disables native compaction after one structured
-rejection retry. `ChatModel::with_native_compaction` is wired through
-`auxiliary::apply_for_native` / `apply_for_native_with_trigger`; the CLI initial build and
-interactive `/model` switch and the gateway/RPC turn preparation pass the live local trigger
-threshold to it.
+rejection retry. `ChatModel::with_native_compaction` is wired through the
+`auxiliary::apply_for_native*` helpers; the CLI initial build and interactive `/model` switch
+(after `apply_for_native_with_headers`) and the gateway/RPC turn preparation
+(`apply_for_native_with_headers_and_trigger`) pass the live local trigger threshold to it.
 
 ### Request estimates, hygiene timeouts, streamed summaries and host seams
 
@@ -268,8 +268,9 @@ No wall-clock sleeps were added; timeout/cooldown tests use explicit `now`/`Manu
   `MicroCompaction::pass`/`pass_async`. Defrag and per-exchange cursor rehydration remain the
   runtime behavior; a stopped session's cadence counter is stored in the durable guard row.
 - Native Responses compaction local-trigger clamping is wired on the CLI initial model,
-  interactive `/model` switch, gateway/RPC preparation (`apply_for_native_with_trigger`) and
-  background review/aux routes. Pre-checkpoint pruning uses item-only detection in the provider
+  interactive `/model` switch, gateway/RPC preparation
+  (`apply_for_native_with_headers_and_trigger`) and background review/aux routes.
+  Pre-checkpoint pruning uses item-only detection in the provider
   (no parallel `item_sources` mapping from raw chat rows); the helper accepts sources and is
   tested with them directly.
 - Legacy prompt mode still shares the current typed sampling helpers' redaction/serialization

@@ -63,7 +63,9 @@ pub fn policy(config: &ModelConfig) -> CompactionPolicy {
 }
 
 /// Gateway session-hygiene settings from the selected profile.
-pub fn hygiene_settings(config: &ModelConfig) -> hermes_runtime::compaction::hygiene::HygieneSettings {
+pub fn hygiene_settings(
+    config: &ModelConfig,
+) -> hermes_runtime::compaction::hygiene::HygieneSettings {
     policy(config).hygiene_settings()
 }
 
@@ -85,7 +87,10 @@ mod tests {
         assert!(policy.micro_compact);
         assert_eq!(policy.micro_compact_every_n_turns, 3);
         assert_eq!(policy.micro_compact_defrag_threshold_tokens, 900);
-        assert!(!policy.micro_config().enabled, "checkpoint_required disables micro");
+        assert!(
+            !policy.micro_config().enabled,
+            "checkpoint_required disables micro"
+        );
         assert!(policy.codex_responses_native);
         assert_eq!(policy.codex_responses_compact_threshold, Some(50_000));
         assert!(policy.checkpoint_required);

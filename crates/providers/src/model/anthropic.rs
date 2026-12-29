@@ -533,7 +533,7 @@ impl Messages {
         let request = self.authorize(request, &[])?;
         let response = request.send().await.map_err(super::transport_failure)?;
         if !response.status().is_success() {
-            return Err(super::http_failure(response.status()));
+            return Err(super::response_failure(response).await);
         }
         let bytes = read_response(response).await?;
         let reply: SummaryReply = serde_json::from_slice(&bytes).map_err(|_| {
@@ -622,10 +622,9 @@ impl Messages {
             request = self.authorize(request, &betas)?;
             let response = request.send().await.map_err(reqwest::Error::without_url)?;
             if !response.status().is_success() {
-                let status = response.status();
+                let (status, headers, raw) = super::read_error_response(response).await;
                 if status.as_u16() == 400 && !retried_signature {
-                    let bytes = response.bytes().await.unwrap_or_default();
-                    let detail = String::from_utf8_lossy(&bytes);
+                    let detail = String::from_utf8_lossy(&raw);
                     if reasoning_replay::is_thinking_signature_rejection(&detail) {
                         let fingerprints = body["messages"]
                             .as_array()
@@ -657,7 +656,7 @@ impl Messages {
                         continue;
                     }
                 }
-                return Err(super::http_failure(status));
+                return Err(super::http_failure_with_body(status, headers, raw));
             }
             if self.stream {
                 return streaming::complete(response, output, tools_enabled).await;

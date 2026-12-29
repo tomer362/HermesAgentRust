@@ -1797,7 +1797,7 @@ fn build_model(
     warnings: &ReviewWarnings,
 ) -> anyhow::Result<(ChatModel, bool)> {
     if let Some(route) = &config.route {
-        match auxiliary::resolve_for_native(
+        match auxiliary::resolve_for_native_with_headers(
             &setup.root,
             session_id,
             route,
@@ -1806,6 +1806,7 @@ fn build_model(
             definitions.clone(),
             system_prompt.clone(),
             &main.native,
+            &main.default_headers,
         ) {
             Some((model, _label)) => {
                 return Ok((

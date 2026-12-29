@@ -262,6 +262,96 @@ fn poll_interval(interval_ms: Option<i64>) -> f64 {
     (millis as f64 / 1000.0).max(2.0)
 }
 
+/// One non-blocking MiniMax user-code poll result.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UserCodePoll {
+    Pending,
+    Approved(Map<String, Value>),
+}
+
+/// Poll the MiniMax token endpoint once (dashboard flows own their poll cadence).
+pub async fn poll_token_once(
+    client: &reqwest::Client,
+    portal_base_url: &str,
+    client_id: &str,
+    user_code: &str,
+    code_verifier: &str,
+) -> Result<UserCodePoll, AuthError> {
+    let url = format!("{}/oauth/token", portal_base_url.trim_end_matches('/'));
+    let response = client
+        .post(&url)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .form(&[
+            ("grant_type", GRANT_TYPE),
+            ("client_id", client_id),
+            ("user_code", user_code),
+            ("code_verifier", code_verifier),
+        ])
+        .send()
+        .await
+        .map_err(|error| {
+            failure(
+                format!("MiniMax OAuth error: {error}"),
+                "token_exchange_failed",
+                false,
+            )
+        })?;
+    let status = response.status().as_u16();
+    let reason = response.status().canonical_reason().unwrap_or("");
+    let text = response.text().await.unwrap_or_default();
+    if status != 200 {
+        let error_text = response_error_text(status, &text, reason);
+        let message = serde_json::from_str::<Value>(&error_text)
+            .ok()
+            .and_then(|payload| {
+                payload
+                    .get("base_resp")
+                    .and_then(|base| base.get("status_msg"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or(error_text);
+        return Err(failure(
+            format!(
+                "MiniMax OAuth error: {}",
+                if message.is_empty() {
+                    "unknown"
+                } else {
+                    &message
+                }
+            ),
+            "token_exchange_failed",
+            false,
+        ));
+    }
+    let payload: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let payload = payload.as_object().cloned().unwrap_or_default();
+    match payload.get("status").and_then(Value::as_str) {
+        Some("error") => Err(failure(
+            "MiniMax OAuth reported an error. Please try again later.",
+            "authorization_denied",
+            false,
+        )),
+        Some("success") => {
+            for field in ["access_token", "refresh_token", "expired_in"] {
+                if payload
+                    .get(field)
+                    .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+                {
+                    return Err(failure(
+                        "MiniMax OAuth success payload missing required token fields.",
+                        "token_incomplete",
+                        false,
+                    ));
+                }
+            }
+            Ok(UserCodePoll::Approved(payload))
+        }
+        _ => Ok(UserCodePoll::Pending),
+    }
+}
+
 /// `_minimax_poll_token`: poll `{portal}/oauth/token` until status is success/error.
 pub async fn poll_token(
     client: &reqwest::Client,

@@ -33,11 +33,7 @@ pub fn estimate_tools_tokens(tools: &[Value]) -> u64 {
 }
 
 /// `estimate_request_tokens_rough`: system prompt + messages + tool schemas.
-pub fn estimate_request_tokens(
-    messages: &[Message],
-    system_prompt: &str,
-    tools: &[Value],
-) -> u64 {
+pub fn estimate_request_tokens(messages: &[Message], system_prompt: &str, tools: &[Value]) -> u64 {
     let mut total = if system_prompt.is_empty() {
         0
     } else {
@@ -81,7 +77,8 @@ mod tests {
         let bare = vec![json!({"type": "function", "function": {"name": "x", "description": ""}})];
         assert_eq!(estimate_tools_tokens(&bare), 3u64.div_ceil(4));
         // Flat Responses-style tools read name/description/parameters off the root.
-        let flat = vec![json!({"type": "function", "name": "y", "description": "d", "parameters": {}})];
+        let flat =
+            vec![json!({"type": "function", "name": "y", "description": "d", "parameters": {}})];
         assert_eq!(estimate_tools_tokens(&flat), 4u64.div_ceil(4));
     }
 

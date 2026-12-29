@@ -1165,7 +1165,7 @@ impl ProfileBackend {
                 hermes_providers::pool::route_pool_key(config.provider.as_deref(), route.as_ref());
             let built =
                 built.with_pool(hermes_providers::pool::lease(&root, pool_key.as_deref()))?;
-            auxiliary::apply_for_native_with_trigger(
+            auxiliary::apply_for_native_with_headers_and_trigger(
                 &root,
                 Some(request.session_id.as_str()),
                 built,
@@ -1173,6 +1173,7 @@ impl ProfileBackend {
                 &config.compression,
                 &config.custom_providers,
                 &config.native,
+                &config.default_headers,
                 local_trigger_tokens,
             )
         };

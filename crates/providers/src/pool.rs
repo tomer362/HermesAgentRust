@@ -9,12 +9,17 @@
 //! billing) and rotates to the next usable one. A credential whose OAuth grant is gone is `dead`
 //! and stays out of rotation; a manual dead entry is pruned after a day.
 //!
-//! The port re-reads `auth.json` before each change instead of holding upstream's cross-process
-//! lock, so two processes rotating the same pool at the same instant can lose one update.
+//! `auth.json` read-modify-write transactions take the cross-process auth-store lock
+//! (`crate::auth_store::AuthStoreLock`), and `load` seeds environment variables and stored OAuth
+//! singletons into the pool (honoring `suppressed_sources`). Pools also support soft leases
+//! (`acquire_lease`, default `max_concurrent = 1`) and per-model cooldowns recorded from
+//! classifier verdicts (`classifier::classify_failure`).
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use crate::auth_store::AuthStoreLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -213,6 +218,20 @@ impl Credential {
         }
     }
 
+    /// `PooledCredential.runtime_base_url`: Nous routes to its inference URL when recorded;
+    /// other providers use the row's base URL. Trimmed trailing slash, empty ignored.
+    pub fn runtime_base_url(&self, provider: &str) -> Option<String> {
+        let url = match provider {
+            "nous" => self
+                .inference_base_url
+                .as_deref()
+                .or(self.base_url.as_deref()),
+            _ => self.base_url.as_deref(),
+        }?;
+        let trimmed = url.trim().trim_end_matches('/');
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
     fn clear_status(&mut self) {
         self.last_status = None;
         self.last_status_at = None;
@@ -235,11 +254,23 @@ impl Credential {
         if let Some(reset_at) = self.last_error_reset_at {
             return Some(reset_at);
         }
-        let billing = self
+        let failure_reason = self
             .extra
             .get("failure_reason")
             .and_then(Value::as_str)
-            .is_some_and(|reason| reason == "billing");
+            .unwrap_or("");
+        if failure_reason == FAILURE_REASON_BILLING_UNVERIFIED && self.last_error_code != Some(402)
+        {
+            let base = if self.last_error_code == Some(429) {
+                EXHAUSTED_TTL_429_SECONDS
+            } else {
+                EXHAUSTED_TTL_DEFAULT_SECONDS
+            };
+            return self
+                .last_status_at
+                .map(|at| at + base.min(EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS));
+        }
+        let billing = failure_reason == FAILURE_REASON_BILLING;
         self.last_status_at
             .map(|at| at + exhausted_ttl(self.last_error_code, sole_credential, billing))
     }
@@ -278,20 +309,20 @@ impl Credential {
         }
     }
 
-    /// Active per-model cooldown for `model` (or any non-entitlement model window when `None`).
+    /// Active per-model cooldown for `model` (including entitlement benches: the plan cannot
+    /// serve that model), or any active non-entitlement model window when `None` (a model-less
+    /// caller must stay usable on a login whose plan merely lacks one model).
     pub fn model_cooldown_until(&self, model: Option<&str>, now: f64) -> Option<f64> {
         let cooldowns = self.extra.get("model_cooldowns")?.as_object()?;
-        let active =
-            |name: &str, until: f64| until > now && !self.is_entitlement_bench(name, until, now);
         if let Some(model) = model {
             let until = cooldowns.get(model)?.as_f64()?;
-            return active(model, until).then_some(until);
+            return (until > now).then_some(until);
         }
         cooldowns
             .iter()
             .filter_map(|(name, value)| {
                 let until = value.as_f64()?;
-                active(name, until).then_some(until)
+                (until > now && !self.is_entitlement_bench(name, until, now)).then_some(until)
             })
             .fold(None, |max: Option<f64>, until| {
                 Some(max.map_or(until, |m| m.max(until)))
@@ -377,6 +408,7 @@ pub fn clear_provider_auth(
     profile_root: &Path,
     provider: Option<&str>,
 ) -> io::Result<Option<(String, bool)>> {
+    let _lock = AuthStoreLock::acquire(profile_root).ok();
     let path = auth_path(profile_root);
     let mut document = read_document(&path)?;
     let target = match provider {
@@ -421,6 +453,7 @@ pub fn suppress_credential_source(
     provider: &str,
     source: &str,
 ) -> io::Result<()> {
+    let _lock = AuthStoreLock::acquire(profile_root).ok();
     let path = auth_path(profile_root);
     let mut document = read_document(&path)?;
     let section = document
@@ -472,6 +505,7 @@ pub fn unsuppress_credential_source(
     provider: &str,
     source: &str,
 ) -> io::Result<bool> {
+    let _lock = AuthStoreLock::acquire(profile_root).ok();
     let path = auth_path(profile_root);
     let mut document = read_document(&path)?;
     let Some(list) = suppressed_list(&mut document, provider) else {
@@ -609,6 +643,7 @@ pub struct Pool {
     provider: String,
     strategy: Strategy,
     entries: Vec<Credential>,
+    max_concurrent: usize,
 }
 
 fn read_document(path: &Path) -> io::Result<Map<String, Value>> {
@@ -644,17 +679,79 @@ fn write_document(path: &Path, document: &Map<String, Value>) -> io::Result<()> 
 }
 
 impl Pool {
-    /// Load `provider`'s entries (sorted by priority) from the profile's `auth.json`.
+    /// Load `provider`'s entries (sorted by priority) from the profile's `auth.json`, seeding
+    /// environment variables and stored OAuth singletons when present.
     pub fn load(profile_root: &Path, provider: &str, strategy: Strategy) -> io::Result<Self> {
+        Self::load_with_env(profile_root, provider, strategy, &|name| {
+            hermes_config::credentials::secret(name)
+        })
+    }
+
+    /// [`Pool::load`] with an injectable environment resolver (tests use a map instead of the
+    /// process environment).
+    pub fn load_with_env(
+        profile_root: &Path,
+        provider: &str,
+        strategy: Strategy,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> io::Result<Self> {
         let path = auth_path(profile_root);
         let mut pool = Self {
             path,
             provider: provider.to_owned(),
             strategy,
             entries: Vec::new(),
+            max_concurrent: lease::DEFAULT_MAX_CONCURRENT_PER_CREDENTIAL,
         };
-        pool.reload()?;
+        let parse_entries = |document: &Map<String, Value>| {
+            let rows = document
+                .get("credential_pool")
+                .and_then(|pools| pools.get(provider))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut entries: Vec<Credential> = rows
+                .into_iter()
+                .filter(Value::is_object)
+                .filter_map(|row| serde_json::from_value(row).ok())
+                .collect();
+            entries.sort_by_key(|entry| entry.priority);
+            entries
+        };
+        let mut document = read_document(&pool.path)?;
+        pool.entries = parse_entries(&document);
+        if seeding::seed_pool(
+            profile_root,
+            &pool.provider,
+            &mut pool.entries,
+            &document,
+            env,
+        ) {
+            // Re-read under the cross-process lock so concurrent seeders/rotations merge cleanly.
+            let _lock = AuthStoreLock::acquire(profile_root).ok();
+            document = read_document(&pool.path)?;
+            pool.entries = parse_entries(&document);
+            if seeding::seed_pool(
+                profile_root,
+                &pool.provider,
+                &mut pool.entries,
+                &document,
+                env,
+            ) {
+                pool.persist()?;
+            }
+        }
         Ok(pool)
+    }
+
+    /// Soft lease cap per credential (`DEFAULT_MAX_CONCURRENT_PER_CREDENTIAL` by default).
+    pub fn max_concurrent(&self) -> usize {
+        self.max_concurrent
+    }
+
+    /// Override the soft lease cap (values below one are raised to one).
+    pub fn set_max_concurrent(&mut self, value: usize) {
+        self.max_concurrent = value.max(1);
     }
 
     fn reload(&mut self) -> io::Result<()> {
@@ -729,7 +826,11 @@ impl Pool {
         for model in models {
             let waits: Vec<f64> = usable
                 .iter()
-                .filter_map(|entry| entry.model_cooldown_until(Some(model), now))
+                .filter_map(|entry| {
+                    entry
+                        .model_cooldown_until(Some(model), now)
+                        .filter(|until| !entry.is_entitlement_bench(model, *until, now))
+                })
                 .collect();
             if !usable.is_empty()
                 && waits.len() == usable.len()
@@ -757,12 +858,32 @@ impl Pool {
 
     /// The entry a request would use now, without counting or saving anything (`peek`).
     pub fn peek(&self, now: f64) -> Option<&Credential> {
-        let sole = self.entries.len() == 1;
+        self.peek_for(now, None)
+    }
+
+    /// [`Pool::peek`] for a request carrying `model` (skips an active cooldown for that model).
+    pub fn peek_for(&self, now: f64, model: Option<&str>) -> Option<&Credential> {
+        let sole = self.sole_credential();
         self.entries.iter().find(|entry| {
             !entry.runtime_key().trim().is_empty()
                 && entry.last_status.as_deref() != Some(STATUS_DEAD)
                 && !entry.exhausted_until(sole).is_some_and(|until| now < until)
+                && !entry
+                    .model_cooldown_until(model, now)
+                    .is_some_and(|until| now < until)
         })
+    }
+
+    fn sole_credential(&self) -> bool {
+        self.sole_credential_count()
+    }
+
+    fn sole_credential_count(&self) -> bool {
+        self.entries
+            .iter()
+            .filter(|entry| entry.last_status.as_deref() != Some(STATUS_DEAD))
+            .count()
+            <= 1
     }
 
     /// Every pool key `auth.json` holds entries for, sorted.
@@ -779,8 +900,8 @@ impl Pool {
 
     /// Entries not in cooldown. Elapsed cooldowns are cleared and old manual dead entries pruned,
     /// and either change is saved.
-    fn available(&mut self, now: f64) -> io::Result<Vec<usize>> {
-        let sole = self.entries.len() == 1;
+    fn available(&mut self, now: f64, model: Option<&str>) -> io::Result<Vec<usize>> {
+        let sole = self.sole_credential_count();
         let mut changed = false;
         let before = self.entries.len();
         self.entries.retain(|entry| {
@@ -804,6 +925,12 @@ impl Pool {
             {
                 continue;
             }
+            if entry
+                .model_cooldown_until(model, now)
+                .is_some_and(|until| now < until)
+            {
+                continue;
+            }
             if entry.last_status.as_deref() == Some(STATUS_EXHAUSTED) {
                 if entry.exhausted_until(sole).is_some_and(|until| now < until) {
                     continue;
@@ -823,12 +950,23 @@ impl Pool {
     /// Pick the next credential (`select`), counting the pick and saving the pool. `None` when
     /// every entry is in cooldown, dead or empty.
     pub fn select(&mut self, now: f64) -> io::Result<Option<Credential>> {
-        self.select_except(now, &[])
+        self.select_for(now, None)
     }
 
-    fn select_except(&mut self, now: f64, skip: &[String]) -> io::Result<Option<Credential>> {
+    /// [`Pool::select`] scoped to a model: entries cooling down for `model` are skipped.
+    pub fn select_for(&mut self, now: f64, model: Option<&str>) -> io::Result<Option<Credential>> {
+        self.select_except(now, &[], model)
+    }
+
+    fn select_except(
+        &mut self,
+        now: f64,
+        skip: &[String],
+        model: Option<&str>,
+    ) -> io::Result<Option<Credential>> {
+        let _lock = AuthStoreLock::acquire_path(&self.path).ok();
         let available: Vec<usize> = self
-            .available(now)?
+            .available(now, model)?
             .into_iter()
             .filter(|index| !skip.contains(&self.entries[*index].id))
             .collect();
@@ -859,18 +997,38 @@ impl Pool {
         Ok(self.find(&chosen.id).cloned().or(Some(chosen)))
     }
 
-    /// Mark the entry `id` exhausted (or dead) after `status`, then pick another credential
-    /// (`mark_exhausted_and_rotate`). Every entry sharing the failed key is marked too.
+    /// Mark the entry `id` exhausted (or dead) after `failure`, then pick another credential
+    /// (`mark_exhausted_and_rotate`). Model-scoped failures (Anthropic per-model 429s, Codex
+    /// account model entitlement, Nous usage-window 402) record a model cooldown on the entry
+    /// and every key sibling instead of benching the whole credential. Other failures mark every
+    /// entry sharing the failed key.
     pub fn mark_exhausted_and_rotate(
         &mut self,
         id: &str,
         failure: &Failure,
         now: f64,
     ) -> io::Result<Option<Credential>> {
+        let _lock = AuthStoreLock::acquire_path(&self.path).ok();
         self.reload()?;
         let Some(failed_key) = self.find(id).map(|entry| entry.runtime_key().to_owned()) else {
-            return self.select_except(now, &[id.to_owned()]);
+            return self.select_except(now, &[id.to_owned()], failure.model.as_deref());
         };
+        let model_scoped = failure.model.is_some()
+            && if failure.failure_reason.is_some() {
+                failure.model_scoped
+            } else {
+                self.provider == "anthropic" && failure.status == Some(429)
+            };
+        if model_scoped
+            && let Some(model) = failure
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+        {
+            self.cool_down_model(id, &failed_key, model, failure, now)?;
+            return self.select_except(now, &[], Some(model));
+        }
         let mut marked = Vec::new();
         for entry in &mut self.entries {
             if entry.id == id || (!failed_key.is_empty() && entry.runtime_key() == failed_key) {
@@ -882,16 +1040,139 @@ impl Pool {
                 entry.last_error_reason.clone_from(&failure.reason);
                 entry.last_error_message.clone_from(&failure.message);
                 entry.last_error_reset_at = failure.reset_at;
-                entry.extra.remove("failure_reason");
+                if let Some(reason) = failure.failure_reason.as_deref().filter(|r| !r.is_empty()) {
+                    entry.extra.insert(
+                        "failure_reason".to_owned(),
+                        Value::String(reason.to_owned()),
+                    );
+                } else {
+                    entry.extra.remove("failure_reason");
+                }
                 marked.push(entry.id.clone());
             }
         }
         self.persist()?;
-        self.select_except(now, &marked)
+        self.select_except(now, &marked, failure.model.as_deref())
+    }
+
+    /// `_cool_down_model`: record a model-scoped cooldown on the failed entry and every sibling
+    /// sharing its runtime key. Entitlement benches last until an explicit reset; rate/usage
+    /// windows cap at 8/32 days and honor the provider's reset time when present.
+    fn cool_down_model(
+        &mut self,
+        id: &str,
+        failed_key: &str,
+        model: &str,
+        failure: &Failure,
+        now: f64,
+    ) -> io::Result<()> {
+        let reason = failure.failure_reason.as_deref().unwrap_or("");
+        let kind = if reason == FAILURE_REASON_MODEL_ENTITLEMENT {
+            COOLDOWN_KIND_ENTITLEMENT
+        } else {
+            COOLDOWN_KIND_WINDOW
+        };
+        let sole = self.sole_credential();
+        let until = if kind == COOLDOWN_KIND_ENTITLEMENT {
+            now + 365.0 * 24.0 * 60.0 * 60.0
+        } else {
+            let cap = if reason == FAILURE_REASON_USAGE_WINDOW {
+                32.0 * 24.0 * 60.0 * 60.0
+            } else {
+                8.0 * 24.0 * 60.0 * 60.0
+            };
+            let ttl = exhausted_ttl(Some(429), sole, false);
+            let proposed = failure.reset_at.unwrap_or(now + ttl);
+            proposed.min(now + cap)
+        };
+        for entry in &mut self.entries {
+            if entry.id != id && (failed_key.is_empty() || entry.runtime_key() != failed_key) {
+                continue;
+            }
+            let mut cooldowns = entry
+                .extra
+                .get("model_cooldowns")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let existing = cooldowns.get(model).and_then(Value::as_f64).unwrap_or(0.0);
+            cooldowns.insert(model.to_owned(), Value::from(until.max(existing)));
+            entry
+                .extra
+                .insert("model_cooldowns".to_owned(), Value::Object(cooldowns));
+            let mut kinds = entry
+                .extra
+                .get("model_cooldown_kinds")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            kinds.insert(model.to_owned(), Value::String(kind.to_owned()));
+            entry
+                .extra
+                .insert("model_cooldown_kinds".to_owned(), Value::Object(kinds));
+        }
+        self.persist()
+    }
+
+    /// Acquire a soft lease on the least-leased available credential (priority as tie-break).
+    /// When every credential is at `max_concurrent`, still return the least-leased one instead
+    /// of blocking. The returned guard releases the lease when dropped.
+    pub fn acquire_lease(&mut self, now: f64) -> io::Result<Option<PoolLease>> {
+        let _lock = AuthStoreLock::acquire_path(&self.path).ok();
+        let available = self.available(now, None)?;
+        if available.is_empty() {
+            return Ok(None);
+        }
+        let below_cap: Vec<usize> = available
+            .iter()
+            .copied()
+            .filter(|index| {
+                lease::active_count(&self.path, &self.entries[*index].id) < self.max_concurrent
+            })
+            .collect();
+        let pool = if below_cap.is_empty() {
+            &available
+        } else {
+            &below_cap
+        };
+        let chosen = *pool
+            .iter()
+            .min_by_key(|index| {
+                let entry = &self.entries[**index];
+                (lease::active_count(&self.path, &entry.id), entry.priority)
+            })
+            .unwrap_or(&pool[0]);
+        let entry = &self.entries[chosen];
+        Ok(Some(lease::acquire(&self.path, &entry.id)))
+    }
+
+    /// Lease `credential_id` directly (upstream `acquire_lease(credential_id)`).
+    pub fn acquire_lease_for(
+        &mut self,
+        credential_id: &str,
+        now: f64,
+    ) -> io::Result<Option<PoolLease>> {
+        let _lock = AuthStoreLock::acquire_path(&self.path).ok();
+        let _ = now;
+        if self.find(credential_id).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(lease::acquire(&self.path, credential_id)))
+    }
+
+    /// Release one lease previously acquired for `credential_id`.
+    pub fn release_lease(&self, credential_id: &str) {
+        lease::release(&self.path, credential_id);
+    }
+
+    /// Active lease count for `credential_id` in this process.
+    pub fn active_leases(&self, credential_id: &str) -> usize {
+        lease::active_count(&self.path, credential_id)
     }
 
     /// Replace the stored entry with the same id (after a token refresh).
     pub fn update(&mut self, credential: &Credential) -> io::Result<()> {
+        let _lock = AuthStoreLock::acquire_path(&self.path).ok();
         self.reload()?;
         if let Some(entry) = self
             .entries
@@ -908,6 +1189,7 @@ impl Pool {
 
     /// Append `credential` after the existing entries (`add_entry`).
     pub fn add(&mut self, mut credential: Credential) -> io::Result<Credential> {
+        let _lock = AuthStoreLock::acquire_path(&self.path).ok();
         self.reload()?;
         credential.priority = self
             .entries
@@ -961,6 +1243,7 @@ impl Pool {
     /// `move_entry`: place the entry `id` at a clamped zero-based position and persist
     /// contiguous priorities. `None` when no entry has that id.
     pub fn move_entry(&mut self, id: &str, priority: i64) -> io::Result<Option<Credential>> {
+        let _lock = AuthStoreLock::acquire_path(&self.path).ok();
         self.reload()?;
         let Some(from) = self.entries.iter().position(|entry| entry.id == id) else {
             return Ok(None);
@@ -981,6 +1264,7 @@ impl Pool {
 
     /// Remove the entry at `index` and renumber priorities.
     pub fn remove_index(&mut self, index: usize) -> io::Result<Option<Credential>> {
+        let _lock = AuthStoreLock::acquire_path(&self.path).ok();
         self.reload()?;
         if index >= self.entries.len() {
             return Ok(None);
@@ -995,6 +1279,7 @@ impl Pool {
 
     /// Clear the error state of every entry, or of the one at `index`; the number cleared.
     pub fn reset_statuses(&mut self, index: Option<usize>) -> io::Result<usize> {
+        let _lock = AuthStoreLock::acquire_path(&self.path).ok();
         self.reload()?;
         let mut count = 0;
         for (position, entry) in self.entries.iter_mut().enumerate() {
@@ -1020,15 +1305,32 @@ impl Pool {
 #[derive(Clone, Debug, Default)]
 pub struct Failure {
     pub status: Option<u16>,
+    /// Provider error code/type (`last_error_reason`).
     pub reason: Option<String>,
+    /// Normalized human-readable error text (`last_error_message`), already redacted.
     pub message: Option<String>,
     pub reset_at: Option<f64>,
     /// The grant is gone for good (a refused refresh token): never retry the entry.
     pub dead: bool,
+    /// Classifier verdict persisted as `failure_reason` (billing/usage_window/model_entitlement/...).
+    pub failure_reason: Option<String>,
+    /// Requested model for model-scoped failures.
+    pub model: Option<String>,
+    /// Whether the classifier scoped this failure to `model` only.
+    pub model_scoped: bool,
 }
 
 mod binding;
+mod classifier;
+mod lease;
+mod seeding;
 pub use binding::{Binding, rotates_on};
+pub use classifier::{
+    ErrorContext, FAILURE_REASON_AUTH, FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED,
+    FAILURE_REASON_MODEL_ENTITLEMENT, FAILURE_REASON_USAGE_WINDOW, classify_failure,
+    normalize_error_context, redact_error_text, should_rotate_reason,
+};
+pub use lease::{DEFAULT_MAX_CONCURRENT_PER_CREDENTIAL, PoolLease};
 
 #[cfg(test)]
 mod tests;

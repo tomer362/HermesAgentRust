@@ -79,7 +79,10 @@ impl HygieneSettings {
                 policy.hygiene_total_ceiling_seconds,
                 DEFAULT_TOTAL_CEILING_SECONDS,
             )
-            .max(positive_or(policy.hygiene_timeout_seconds, DEFAULT_TIMEOUT_SECONDS)),
+            .max(positive_or(
+                policy.hygiene_timeout_seconds,
+                DEFAULT_TIMEOUT_SECONDS,
+            )),
             max_turn_hold_seconds: positive_or(
                 policy.hygiene_max_turn_hold_seconds,
                 DEFAULT_MAX_TURN_HOLD_SECONDS,
@@ -384,9 +387,10 @@ impl HygieneFence {
     /// `effective_ceiling`: configured ceiling, or longer when prompt reading pushed the fence
     /// deadline back.
     pub fn effective_ceiling(&self, configured_ceiling: f64) -> f64 {
-        self.deadline_monotonic.map_or(configured_ceiling, |deadline| {
-            configured_ceiling.max(deadline - self.wait_started)
-        })
+        self.deadline_monotonic
+            .map_or(configured_ceiling, |deadline| {
+                configured_ceiling.max(deadline - self.wait_started)
+            })
     }
 
     /// `cancel_before_commit`: mark cancelled unless a commit already started.
@@ -432,10 +436,7 @@ impl HygieneFence {
         let idle_left = (settings.timeout_seconds - self.seconds_since_progress(now)).max(0.005);
         let ceiling_left = (ceiling - waited).max(0.005);
         let turn_hold_left = (settings.max_turn_hold_seconds - waited).max(0.005);
-        idle_left
-            .min(ceiling_left)
-            .min(turn_hold_left)
-            .min(0.25)
+        idle_left.min(ceiling_left).min(turn_hold_left).min(0.25)
     }
 }
 
@@ -446,8 +447,7 @@ pub fn compression_made_progress(
     orig_tokens: u64,
     new_tokens: u64,
 ) -> bool {
-    new_len < orig_len
-        || (orig_tokens > 0 && (new_tokens as f64) < (orig_tokens as f64) * 0.95)
+    new_len < orig_len || (orig_tokens > 0 && (new_tokens as f64) < (orig_tokens as f64) * 0.95)
 }
 
 /// `hygiene_compaction_recovered`: no abort, an actual rewrite (rotate or in-place), and
@@ -528,7 +528,16 @@ mod tests {
         let history = vec![Message::User {
             content: "hello".repeat(1_000),
         }];
-        let plan = plan_hygiene(&settings, &history, 4_000, 3_500, Some(3_600), 0.0, 0.0, false);
+        let plan = plan_hygiene(
+            &settings,
+            &history,
+            4_000,
+            3_500,
+            Some(3_600),
+            0.0,
+            0.0,
+            false,
+        );
         assert!(plan.needs_compress);
         assert_eq!(plan.approx_tokens, 3_500);
         assert_eq!(plan.token_source, HygieneTokenSource::Actual);
@@ -547,24 +556,25 @@ mod tests {
                 .needs_compress
         );
         assert!(
-            !plan_hygiene(&settings, &history, 4_000, 3_500, None, 0.0, 50.0, true)
-                .needs_compress
+            !plan_hygiene(&settings, &history, 4_000, 3_500, None, 0.0, 50.0, true).needs_compress
         );
-        let many = vec![Message::User { content: "x".into() }; 10];
+        let many = vec![
+            Message::User {
+                content: "x".into()
+            };
+            10
+        ];
         let hard = HygieneSettings {
             hard_message_limit: 8,
             ..settings.clone()
         };
-        assert!(
-            plan_hygiene(&hard, &many, 1_000_000, 1, None, 0.0, 0.0, false).needs_compress
-        );
+        assert!(plan_hygiene(&hard, &many, 1_000_000, 1, None, 0.0, 0.0, false).needs_compress);
         let disabled = HygieneSettings {
             compression_enabled: false,
             ..settings
         };
         assert!(
-            !plan_hygiene(&disabled, &history, 4_000, 3_500, None, 0.0, 0.0, false)
-                .needs_compress
+            !plan_hygiene(&disabled, &history, 4_000, 3_500, None, 0.0, 0.0, false).needs_compress
         );
     }
 
@@ -619,25 +629,40 @@ mod tests {
         assert!(!wait_should_extend(0.0, 30.0, 0.1, 600.0, true));
 
         let mut fence = HygieneFence::new(1_000.0, 600.0);
-        assert_eq!(fence.wait_outcome(&settings, 1_001.0), HygieneWaitOutcome::Extend);
+        assert_eq!(
+            fence.wait_outcome(&settings, 1_001.0),
+            HygieneWaitOutcome::Extend
+        );
         assert!((fence.next_slice(&settings, 1_001.0) - 0.25).abs() < 1e-9);
         // Progress extends the idle budget within the turn-hold window.
         let mut progress = HygieneFence::new(1_000.0, 600.0);
         progress.touch_progress(1_005.0);
         assert!(progress.progress_observed);
-        assert_eq!(progress.wait_outcome(&settings, 1_008.0), HygieneWaitOutcome::Extend);
-        assert_eq!(progress.wait_outcome(&settings, 1_010.0), HygieneWaitOutcome::TurnHold);
+        assert_eq!(
+            progress.wait_outcome(&settings, 1_008.0),
+            HygieneWaitOutcome::Extend
+        );
+        assert_eq!(
+            progress.wait_outcome(&settings, 1_010.0),
+            HygieneWaitOutcome::TurnHold
+        );
         // Progress after the turn-hold expiry cannot extend the turn wait.
         fence.touch_progress(1_020.0);
         assert!(fence.progress_observed);
-        assert_eq!(fence.wait_outcome(&settings, 1_025.0), HygieneWaitOutcome::TurnHold);
+        assert_eq!(
+            fence.wait_outcome(&settings, 1_025.0),
+            HygieneWaitOutcome::TurnHold
+        );
         // No progress for the idle timeout stops the wait (turn-hold longer than the idle window).
         let idle_settings = HygieneSettings {
             max_turn_hold_seconds: 100.0,
             ..settings.clone()
         };
         let idle = HygieneFence::new(0.0, 600.0);
-        assert_eq!(idle.wait_outcome(&idle_settings, 30.0), HygieneWaitOutcome::IdleTimeout);
+        assert_eq!(
+            idle.wait_outcome(&idle_settings, 30.0),
+            HygieneWaitOutcome::IdleTimeout
+        );
         // Prompt-reading extension pushes the ceiling back.
         let mut extended = HygieneFence::new(100.0, 30.0);
         assert!(extended.extend_deadline(10.0, 105.0));
@@ -646,11 +671,17 @@ mod tests {
             max_turn_hold_seconds: 100.0,
             ..settings.clone()
         };
-        assert_eq!(extended.wait_outcome(&long_hold, 145.0), HygieneWaitOutcome::TotalCeiling);
+        assert_eq!(
+            extended.wait_outcome(&long_hold, 145.0),
+            HygieneWaitOutcome::TotalCeiling
+        );
         // Cancellation is final and blocks future commit admission.
         let mut cancelled = HygieneFence::new(0.0, 600.0);
         assert!(cancelled.cancel_before_commit());
-        assert_eq!(cancelled.wait_outcome(&settings, 5.0), HygieneWaitOutcome::FenceCancelled);
+        assert_eq!(
+            cancelled.wait_outcome(&settings, 5.0),
+            HygieneWaitOutcome::FenceCancelled
+        );
         assert!(!cancelled.extend_deadline(5.0, 1.0));
         cancelled.commit_started = true;
         assert!(!cancelled.cancel_before_commit());

@@ -329,6 +329,7 @@ impl AuxiliaryTaskClient {
             };
             let model = configure_model(
                 model,
+                Some(&label),
                 settings,
                 main_reasoning.clone(),
                 extra_body.as_ref(),
@@ -475,7 +476,7 @@ impl AuxiliaryTaskClient {
         definitions: Vec<Value>,
     ) -> Option<(ChatModel, String)> {
         let main_model = config.model.clone().unwrap_or_default();
-        auxiliary::resolve_for_native(
+        auxiliary::resolve_for_native_with_headers(
             &self.profile_root,
             self.session_id.as_deref(),
             &entry.route,
@@ -484,6 +485,7 @@ impl AuxiliaryTaskClient {
             definitions,
             system_prompt,
             &config.native,
+            &config.default_headers,
         )
     }
 
@@ -507,7 +509,7 @@ impl AuxiliaryTaskClient {
             if route.api_key.is_none() {
                 route.api_key = task_key;
             }
-            if let Some((model, label)) = auxiliary::resolve_for_native(
+            if let Some((model, label)) = auxiliary::resolve_for_native_with_headers(
                 &self.profile_root,
                 self.session_id.as_deref(),
                 &route,
@@ -516,6 +518,7 @@ impl AuxiliaryTaskClient {
                 definitions.clone(),
                 system_prompt.clone(),
                 &config.native,
+                &config.default_headers,
             ) {
                 return Ok((model, label));
             }
@@ -550,7 +553,7 @@ impl AuxiliaryTaskClient {
             project_id: config.native.project_id.clone(),
             entra_scope: config.native.entra_scope.clone(),
         };
-        let Some((model, label)) = auxiliary::resolve_for_native(
+        let Some((model, label)) = auxiliary::resolve_for_native_with_headers(
             &self.profile_root,
             self.session_id.as_deref(),
             &route,
@@ -559,6 +562,7 @@ impl AuxiliaryTaskClient {
             definitions,
             system_prompt,
             &config.native,
+            &config.default_headers,
         ) else {
             return Err(format!(
                 "auxiliary {} unavailable: no provider/key configured in the selected profile",
@@ -611,6 +615,7 @@ fn join_streamed(streamed: String, chunks: String) -> String {
 
 fn configure_model(
     mut model: ChatModel,
+    provider: Option<&str>,
     settings: &AuxiliaryTaskSettings,
     main_reasoning: Option<ReasoningConfig>,
     extra_body: Option<&Value>,
@@ -621,7 +626,16 @@ fn configure_model(
             .as_object()
             .is_none_or(|object| !object.is_empty())
     {
-        model = model.with_extra_body(Some(extra_body.clone()));
+        let mut extra_body = extra_body.clone();
+        let route = model.billing_route();
+        let model_name = model.name().unwrap_or_default().to_owned();
+        crate::request_policy::apply_temperature_policy(
+            &mut extra_body,
+            provider,
+            route.as_ref().map_or("", |route| route.base_url.as_str()),
+            &model_name,
+        );
+        model = model.with_extra_body(Some(extra_body));
     }
     match settings.reasoning_effort.clone() {
         Some(reasoning) => model.set_reasoning(Some(reasoning)),
@@ -1084,6 +1098,96 @@ mod tests {
         // Auxiliary accounting never touches the session's own counters.
         let totals = session.usage_totals().await.unwrap();
         assert_eq!((totals.api_call_count, totals.input_tokens), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn auxiliary_requests_carry_model_headers_and_fixed_temperature_policy() {
+        #[derive(Clone)]
+        struct HeaderCapture {
+            requests: Arc<Mutex<Vec<(HeaderMap, Value)>>>,
+        }
+        async fn capture_headers(
+            State(state): State<HeaderCapture>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            state.requests.lock().unwrap().push((headers, body));
+            Json(json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "done"}
+                }]
+            }))
+        }
+        let capture = HeaderCapture {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(capture_headers))
+            .with_state(capture.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{address}/v1");
+        let dir = tempfile::tempdir().unwrap();
+        let write_config = |model: &str| {
+            std::fs::write(
+                dir.path().join("config.yaml"),
+                format!(
+                    "model:\n  provider: custom\n  base_url: {base_url}\n  default: {model}\n  default_headers:\n    X-Team: blue\n    X-Title: Custom\nauxiliary:\n  mcp:\n    provider: auto\n    model: {model}\n    timeout: 10\n"
+                ),
+            )
+            .unwrap();
+        };
+
+        // Kimi models manage sampling server-side: temperature is omitted even when requested.
+        write_config("kimi-k3");
+        let client = AuxiliaryTaskClient::new(dir.path(), None, "mcp");
+        client
+            .complete_chat(AuxiliaryChatRequest {
+                messages: vec![hermes_contracts::Message::User {
+                    content: "hello".to_owned(),
+                }],
+                temperature: Some(0.4),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Arcee Trinity Large Thinking is pinned to 0.5 even if the caller asks for another value.
+        write_config("trinity-large-thinking");
+        let client = AuxiliaryTaskClient::new(dir.path(), None, "mcp");
+        client
+            .complete_chat(AuxiliaryChatRequest {
+                messages: vec![hermes_contracts::Message::User {
+                    content: "hello".to_owned(),
+                }],
+                temperature: Some(0.9),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].1.get("temperature").is_none(),
+            "{:?}",
+            requests[0].1
+        );
+        assert_eq!(requests[1].1["temperature"], 0.5);
+        for (headers, _) in requests.iter() {
+            assert_eq!(
+                headers.get("x-team").and_then(|v| v.to_str().ok()),
+                Some("blue")
+            );
+            assert_eq!(
+                headers.get("x-title").and_then(|v| v.to_str().ok()),
+                Some("Custom")
+            );
+        }
     }
 
     #[tokio::test]

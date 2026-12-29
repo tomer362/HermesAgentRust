@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, ModelReply, SessionId, ToolCall};
-use hermes_runtime::compaction::{
-    self, Compaction, CompactionGuard, CompactionPolicy, TailMode,
-};
+use hermes_runtime::compaction::{self, Compaction, CompactionGuard, CompactionPolicy, TailMode};
 use hermes_runtime::{
     AdapterError, Model, Session, SummaryRoute, TextOutput, ToolDispatcher, ToolPreparation,
     TurnInput, TurnLimits, run_turn,
@@ -224,7 +222,10 @@ async fn post_turn_micro_compaction_rewrites_the_view_and_keeps_stored_rows() {
                 .unwrap()
                 .contains("summarization assistant")
     );
-    let saved = state.compaction.as_ref().expect("micro compaction persisted");
+    let saved = state
+        .compaction
+        .as_ref()
+        .expect("micro compaction persisted");
     assert_eq!(saved.covered, 10);
     let texts: Vec<String> = saved
         .messages

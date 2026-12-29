@@ -282,10 +282,7 @@ impl CompactionPolicy {
 
     /// In-agent progress-aware compression wait budgets (`compression.context_*`), with the
     /// configured auxiliary compression timeout floor when supplied.
-    pub fn context_timeouts(
-        &self,
-        aux_timeout_seconds: Option<f64>,
-    ) -> hygiene::ContextTimeouts {
+    pub fn context_timeouts(&self, aux_timeout_seconds: Option<f64>) -> hygiene::ContextTimeouts {
         hygiene::resolve_context_timeouts(
             self.context_timeout_seconds,
             self.context_total_ceiling_seconds,

@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 use super::reasoning_replay;
 use super::truncation::{Attempt, Recovery, Step, strip_think_blocks};
 use super::{
-    apply_extra_body, http_failure, merge_headers, model_endpoint, read_response,
-    record_request_trace, transport_failure,
+    apply_extra_body, merge_headers, model_endpoint, read_response, record_request_trace,
+    response_failure, transport_failure,
 };
 use crate::key_cmd::CommandTokenSource;
 use crate::native::{
@@ -438,7 +438,7 @@ impl Bedrock {
         let request = self.authorize_request(request, &url, &bytes, key)?;
         let response = request.send().await.map_err(transport_failure)?;
         if !response.status().is_success() {
-            return Err(http_failure(response.status()));
+            return Err(response_failure(response).await);
         }
         let raw = read_response(response).await?;
         let parsed: Value = serde_json::from_slice(&raw).map_err(|_| {
@@ -505,9 +505,8 @@ impl Bedrock {
             let request = self.authorize_request(request, &url, &bytes, key.clone())?;
             let response = request.send().await.map_err(reqwest::Error::without_url)?;
             if !response.status().is_success() {
-                let status = response.status();
+                let (status, headers, raw) = super::read_error_response(response).await;
                 if status.as_u16() == 400 && !retried_redacted {
-                    let raw = response.bytes().await.unwrap_or_default();
                     let detail = String::from_utf8_lossy(&raw);
                     if is_redacted_reasoning_rejection(&detail)
                         && strip_redacted_reasoning(&mut body)
@@ -516,7 +515,7 @@ impl Bedrock {
                         continue;
                     }
                 }
-                return Err(http_failure(status));
+                return Err(super::http_failure_with_body(status, headers, raw));
             }
             if self.stream {
                 return read_stream(response, output, tools_enabled, &self.model).await;

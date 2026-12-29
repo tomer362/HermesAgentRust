@@ -74,6 +74,7 @@ pub fn save_provider_state(
     state: &Value,
     active: ActiveMode,
 ) -> io::Result<()> {
+    let _lock = crate::auth_store::AuthStoreLock::acquire(profile_root).ok();
     let mut document = read_document(profile_root)?;
     let providers = document
         .entry("providers")
@@ -122,6 +123,7 @@ pub enum ActiveMode {
 
 /// Remove `providers.<provider>` and clear `active_provider` when it names the provider.
 pub fn clear_provider_state(profile_root: &Path, provider: &str) -> io::Result<bool> {
+    let _lock = crate::auth_store::AuthStoreLock::acquire(profile_root).ok();
     let mut document = read_document(profile_root)?;
     let mut cleared = false;
     if let Some(providers) = document.get_mut("providers").and_then(Value::as_object_mut)
@@ -152,6 +154,7 @@ pub fn active_provider(profile_root: &Path) -> Option<String> {
 
 /// Mark `provider` active only when `active_provider` is currently unset/empty.
 pub fn mark_provider_active_if_unset(profile_root: &Path, provider: &str) -> io::Result<bool> {
+    let _lock = crate::auth_store::AuthStoreLock::acquire(profile_root).ok();
     let mut document = read_document(profile_root)?;
     let unset = document
         .get("active_provider")

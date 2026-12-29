@@ -41,6 +41,10 @@ pub struct ModelFailure {
     pub status: Option<u16>,
     pub message: String,
     pub usage: Option<TokenUsage>,
+    /// Bounded provider error body captured from a non-success HTTP response (classifier input).
+    pub body: Option<String>,
+    /// Classifier-relevant response headers (retry/reset hints), names lowercased.
+    pub headers: Vec<(String, String)>,
 }
 
 impl ModelFailure {
@@ -50,6 +54,8 @@ impl ModelFailure {
             status: None,
             message: message.into(),
             usage: None,
+            body: None,
+            headers: Vec::new(),
         }
     }
 
@@ -63,6 +69,18 @@ impl ModelFailure {
     #[must_use]
     pub fn with_usage(mut self, usage: Option<TokenUsage>) -> Self {
         self.usage = usage;
+        self
+    }
+
+    /// Attach the bounded provider error body/headers for classifier verdicts.
+    #[must_use]
+    pub fn with_error_response(
+        mut self,
+        body: Option<String>,
+        headers: Vec<(String, String)>,
+    ) -> Self {
+        self.body = body;
+        self.headers = headers;
         self
     }
 }

@@ -1183,23 +1183,11 @@ mod tests {
         .unwrap();
         assert_eq!(malformed.compression.hygiene_hard_message_limit, None);
         assert_eq!(malformed.compression.hygiene_timeout_seconds, None);
-        assert_eq!(
-            malformed.compression.hygiene_total_ceiling_seconds,
-            None
-        );
-        assert_eq!(
-            malformed.compression.hygiene_failure_cooldown_seconds,
-            None
-        );
-        assert_eq!(
-            malformed.compression.hygiene_max_turn_hold_seconds,
-            None
-        );
+        assert_eq!(malformed.compression.hygiene_total_ceiling_seconds, None);
+        assert_eq!(malformed.compression.hygiene_failure_cooldown_seconds, None);
+        assert_eq!(malformed.compression.hygiene_max_turn_hold_seconds, None);
         assert_eq!(malformed.compression.context_timeout_seconds, None);
-        assert_eq!(
-            malformed.compression.context_total_ceiling_seconds,
-            None
-        );
+        assert_eq!(malformed.compression.context_total_ceiling_seconds, None);
     }
 
     #[test]

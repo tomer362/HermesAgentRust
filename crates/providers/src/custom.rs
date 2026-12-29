@@ -101,7 +101,7 @@ pub fn affinity_key_from_session(session_id: &str) -> String {
 }
 
 /// `has_usable_secret`: not blank, at least four characters, and not a shipped placeholder.
-fn usable_secret(value: &str) -> bool {
+pub(crate) fn usable_secret(value: &str) -> bool {
     let cleaned = value.trim();
     let lowered = cleaned.to_ascii_lowercase();
     let squeezed: String = lowered
@@ -398,25 +398,34 @@ fn azure_foundry_key(config: &ModelConfig) -> String {
 /// The credential upstream sends to a no-auth LM Studio server (`auth_constants.py`).
 pub const LMSTUDIO_NOAUTH_PLACEHOLDER: &str = "dummy-lm-api-key";
 
-/// The endpoint a built-in route uses: the provider's base-URL variable, else its default.
-fn route_base_url(profile: &crate::registry::ProviderProfile) -> String {
+/// The endpoint a built-in route uses: the provider's credential-derived runtime base URL
+/// (Kimi Code keys, LM Studio normalization, Actual `/v1`, cached Z.AI detection), then its
+/// base-URL variable, else its default.
+fn route_base_url(profile: &crate::registry::ProviderProfile, api_key: Option<&str>) -> String {
     if profile.name == "bedrock" {
         return crate::native::resolve_bedrock_base_url(
             None,
             &hermes_config::model::NativeConfig::default(),
         );
     }
-    let url = profile
-        .route_base_url_env
-        .and_then(credentials::secret)
-        .map(|url| url.trim_end_matches('/').to_owned())
-        .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| profile.base_url.to_owned());
-    if profile.name == "lmstudio" {
-        crate::registry::normalize_lmstudio_base_url(&url)
-    } else {
-        url
+    if matches!(profile.name, "gemini" | "vertex") {
+        return crate::native::resolve_gemini_route_base_url(
+            Some(profile.name),
+            None,
+            &hermes_config::model::NativeConfig::default(),
+        );
     }
+    let env_url = profile
+        .route_base_url_env
+        .or(profile.aux_base_url_env)
+        .and_then(credentials::secret)
+        .unwrap_or_default();
+    crate::route_settings::runtime_base_url(
+        Some(profile.name),
+        api_key.unwrap_or(""),
+        profile.base_url,
+        &env_url,
+    )
 }
 
 /// The route a built-in `--provider` slug or alias selects: the provider's public endpoint and
@@ -435,7 +444,7 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
     let found = variables
         .iter()
         .find_map(|variable| credentials::secret(variable).filter(|key| usable_secret(key)));
-    let base_url = route_base_url(profile);
+    let base_url = route_base_url(profile, found.as_deref());
     if canonical == "azure-foundry" && base_url.trim().is_empty() {
         return Err(
             "Azure Foundry requires a base URL. Set model.base_url or AZURE_FOUNDRY_BASE_URL."
@@ -681,16 +690,19 @@ pub fn builtin_route_pooled(
             let Some(profile) = crate::registry::route_profile(&normalized) else {
                 return Err(error);
             };
-            let pooled = crate::pool::Pool::load(
+            let pool = crate::pool::Pool::load(
                 profile_root,
                 profile.name,
                 crate::pool::Strategy::FillFirst,
             )
-            .is_ok_and(|pool| pool.peek(crate::pool::now()).is_some());
-            if !pooled {
+            .ok();
+            let peeked = pool
+                .as_ref()
+                .and_then(|pool| pool.peek(crate::pool::now()).cloned());
+            let Some(peeked) = peeked else {
                 return Err(error);
-            }
-            let base_url = route_base_url(profile);
+            };
+            let base_url = route_base_url(profile, Some(peeked.runtime_key()));
             let mode = crate::registry::declared_api_mode(profile)
                 .unwrap_or_else(|| ApiMode::infer_from_url(&base_url));
             Ok(Some(Route {

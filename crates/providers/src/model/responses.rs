@@ -452,7 +452,7 @@ impl Responses {
         request = self.authorize_request(request, self.request_key()?)?;
         let response = request.send().await.map_err(super::transport_failure)?;
         if !response.status().is_success() {
-            return Err(super::http_failure(response.status()));
+            return Err(super::response_failure(response).await);
         }
         if streamed {
             return read_summary_stream(response).await;
@@ -930,7 +930,7 @@ impl Responses {
                     if !text.trim().is_empty() {
                         text_parts.push(text.trim().to_owned());
                     }
-                    reasoning.extend(capture_message_item(&item, &parts, index, calls.len()));
+                    reasoning.push(capture_message_item(&item, &parts, index, calls.len()));
                 }
                 "function_call" => {
                     if item
@@ -1261,7 +1261,7 @@ impl Responses {
                     if !item_text.is_empty() {
                         terminal_text.push_str(&item_text);
                     }
-                    reasoning.extend(capture_message_item(&item, &parts, index, calls.len()));
+                    reasoning.push(capture_message_item(&item, &parts, index, calls.len()));
                 }
                 "function_call" => {
                     if item
@@ -1550,10 +1550,8 @@ fn responses_input_with_native(
                 let message_items = replay_message_items(
                     imported_items.unwrap_or(reasoning),
                     drop_replay_item_ids,
-                    typed_text_only,
                     issuer_kind,
                     linked_to_reasoning,
-                    imported_items.is_some(),
                 );
                 let mut replay = reasoning_items;
                 replay.extend(message_items);
@@ -1609,10 +1607,8 @@ fn responses_input_with_native(
                 let message_items = replay_message_items(
                     imported_items.unwrap_or(reasoning),
                     drop_replay_item_ids,
-                    typed_text_only,
                     issuer_kind,
                     linked_to_reasoning,
-                    imported_items.is_some(),
                 );
                 let mut replayed = reasoning_items;
                 replayed.extend(message_items);
@@ -1752,23 +1748,20 @@ fn capture_encrypted_item(
     Some(raw)
 }
 
-/// Capture assistant `message` output items with an id/phase so later turns replay the
-/// exact item (prefix-cache hit) subject to endpoint item-id policy.
+/// Capture assistant `message` output items so later turns replay the exact item
+/// (prefix-cache hit) subject to endpoint item-id policy, like upstream `_OutputScan._message`.
 fn capture_message_item(
     item: &OutputItem,
     parts: &[String],
     index: usize,
     calls_before: usize,
-) -> Option<Value> {
+) -> Value {
     let id = item.id.as_deref().filter(|id| !id.trim().is_empty());
     let phase = item
         .phase
         .as_deref()
         .map(|phase| phase.trim().to_ascii_lowercase())
         .filter(|phase| !phase.is_empty());
-    if id.is_none() && phase.is_none() {
-        return None;
-    }
     let status = normalize_message_status(item.status.as_deref());
     let mut raw = json!({
         "type": "message",
@@ -1784,7 +1777,7 @@ fn capture_message_item(
     if let Some(phase) = phase {
         raw["phase"] = json!(phase);
     }
-    Some(raw)
+    raw
 }
 
 fn normalize_message_status(value: Option<&str>) -> String {
@@ -1884,10 +1877,8 @@ fn replay_reasoning(
 fn replay_message_items(
     items: &[Value],
     drop_replay_item_ids: bool,
-    typed_text_only: bool,
     current_issuer_kind: Option<&str>,
     linked_to_reasoning: bool,
-    preserve_content_array: bool,
 ) -> Vec<ReplayItem> {
     let mut replayed = Vec::new();
     for raw_item in items {
@@ -1927,16 +1918,12 @@ fn replay_message_items(
         {
             keep_id = false;
         }
-        let content = if typed_text_only || preserve_content_array {
-            json!(
-                parts
-                    .iter()
-                    .map(|text| json!({"type":"output_text","text":text}))
-                    .collect::<Vec<_>>()
-            )
-        } else {
-            Value::String(parts.concat())
-        };
+        let content = json!(
+            parts
+                .iter()
+                .map(|text| json!({"type":"output_text","text":text}))
+                .collect::<Vec<_>>()
+        );
         let mut wire = json!({
             "type": "message",
             "role": "assistant",
@@ -1950,8 +1937,7 @@ fn replay_message_items(
             .get("phase")
             .and_then(Value::as_str)
             .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .filter(|phase| matches!(phase.as_str(), "commentary" | "final_answer"))
+            .filter(|phase| !phase.is_empty())
         {
             wire["phase"] = json!(phase);
         }
@@ -2181,10 +2167,7 @@ async fn read_summary_stream(
             "response.output_item.done" => {
                 if let Some(item_value) = frame.get("item")
                     && let Ok(item) = serde_json::from_value::<OutputItem>(item_value.clone())
-                    && item
-                        .role
-                        .as_deref()
-                        .is_none_or(|role| role == "assistant")
+                    && item.role.as_deref().is_none_or(|role| role == "assistant")
                 {
                     let (text, item_refused) = output_text_from_item(&item);
                     item_text.push_str(&text);
@@ -2491,7 +2474,10 @@ mod policy_tests {
         assert_eq!(replayed["id"], "msg_short");
         assert_eq!(replayed["phase"], "final_answer");
         assert_eq!(replayed["status"], "completed");
-        assert_eq!(replayed["content"], "pong");
+        assert_eq!(
+            replayed["content"],
+            json!([{"type":"output_text","text":"pong"}])
+        );
 
         let dropped = responses_input(
             &history,
@@ -2562,6 +2548,48 @@ mod policy_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn assistant_message_items_are_captured_without_id_or_phase_and_replay_parts() {
+        let item = OutputItem {
+            kind: "message".to_owned(),
+            role: Some("assistant".to_owned()),
+            status: Some("completed".to_owned()),
+            id: None,
+            call_id: None,
+            name: None,
+            arguments: None,
+            content: None,
+            encrypted_content: None,
+            summary: None,
+            phase: None,
+        };
+        let captured = capture_message_item(&item, &["pong".to_owned()], 1, 0);
+        assert_eq!(captured["status"], "completed");
+        assert!(captured.get("id").is_none());
+        assert!(captured.get("phase").is_none());
+        let history = [user("hi"), assistant("pong", vec![captured]), user("again")];
+        let generic = responses_input(
+            &history,
+            false,
+            false,
+            false,
+            true,
+            Some("other:x"),
+            Some("m"),
+        )
+        .unwrap();
+        let replayed = generic
+            .iter()
+            .find(|item| item["type"] == "message" && item["role"] == "assistant")
+            .unwrap();
+        assert_eq!(
+            replayed["content"],
+            json!([{"type":"output_text","text":"pong"}])
+        );
+        assert_eq!(replayed["status"], "completed");
+        assert!(replayed.get("id").is_none());
     }
 
     #[test]

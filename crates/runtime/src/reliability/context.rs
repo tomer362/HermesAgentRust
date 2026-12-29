@@ -592,7 +592,10 @@ mod tests {
         let plain = context_budget(&policy, &messages, None);
         let request = context_budget_with_request(&policy, &messages, None, "rules", &tools);
         assert!(request.used > plain.used);
-        assert_eq!(request.used, compaction::estimate_request_tokens(&messages, "rules", &tools));
+        assert_eq!(
+            request.used,
+            compaction::estimate_request_tokens(&messages, "rules", &tools)
+        );
         let real = context_budget_with_request(&policy, &messages, Some(60_000), "rules", &tools);
         assert_eq!(real.used, 60_000);
         assert!(real.should_compact);

@@ -81,10 +81,7 @@ struct CompletedTurn {
 const MAX_REQUEST_BYTES: usize = 10_000_000;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8642;
-const VERSION: &str = match option_env!("HERMES_VERSION") {
-    Some(version) => version,
-    None => "unknown",
-};
+pub(crate) use crate::VERSION;
 
 #[derive(Debug)]
 struct RequestedSessionNotFound;
@@ -2185,7 +2182,7 @@ async fn prepare_gateway_turn_with_surfaces(
         session_scope: Some(session_id.clone()),
         native: config.native.clone(),
     };
-    let mut model = auxiliary::apply_for_native_with_trigger(
+    let mut model = auxiliary::apply_for_native_with_headers_and_trigger(
         profile_root,
         Some(&session_id),
         model,
@@ -2193,6 +2190,7 @@ async fn prepare_gateway_turn_with_surfaces(
         &config.compression,
         &config.custom_providers,
         &config.native,
+        &config.default_headers,
         native_local_trigger,
     );
     if let Some(service_tier) = turn_route.and_then(|route| route.service_tier.clone()) {

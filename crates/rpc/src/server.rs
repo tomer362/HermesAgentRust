@@ -1960,11 +1960,7 @@ impl RpcServer {
                 .unwrap_or(1),
             micro_compact_defrag_threshold_tokens: config
                 .as_ref()
-                .and_then(|config| {
-                    config
-                        .compression
-                        .micro_compact_defrag_threshold_tokens
-                })
+                .and_then(|config| config.compression.micro_compact_defrag_threshold_tokens)
                 .unwrap_or(2_000),
             codex_responses_native: config
                 .as_ref()
@@ -2025,9 +2021,8 @@ impl RpcServer {
             max_tokens: policy.max_tokens,
             ..ContextInputs::default()
         });
-        let budget = context::context_budget_with_request(
-            &policy, &messages, None, system_prompt, &[],
-        );
+        let budget =
+            context::context_budget_with_request(&policy, &messages, None, system_prompt, &[]);
         Ok(json!({
             "input_tokens": input,
             "output_tokens": output,
