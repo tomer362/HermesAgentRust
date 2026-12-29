@@ -682,7 +682,7 @@ mod tests {
         );
         // Same bytes rewritten (same-size replacing) still confirms by content, no upload.
         let mtime = fs::metadata(&host).unwrap().modified().unwrap();
-        fs::write(&host, "v2").unwrap();
+        fs::write(&host, "version2").unwrap();
         fs::File::options()
             .write(true)
             .open(&host)
