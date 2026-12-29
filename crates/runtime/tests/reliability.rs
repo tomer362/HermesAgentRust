@@ -214,6 +214,7 @@ fn limits(max_model_calls: usize, compaction: Option<CompactionPolicy>) -> TurnL
         max_model_calls,
         timeout: Duration::from_secs(5),
         compaction,
+        max_input_tokens: None,
     }
 }
 
@@ -324,7 +325,7 @@ async fn truncated_text_continues_with_nudge_and_stitches_request_only_fragments
         model.requests[1],
         vec![
             Message::User {
-                content: "Hi".into()
+                content: "Hi".into(),
             },
             Message::Assistant {
                 content: "Hello ".into(),

@@ -140,21 +140,22 @@ preserving existing text transport behavior.
 
 - Discord: bot-loop guard outer bound beyond the tag window; full approval requester-binding/
   retirement lifecycle beyond the shared gateway approval registry binding
-  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); private archived thread listing (only public
-  archived threads are discovered during missed-message scans); voice-channel playback/libopus
-  loading (voice-message upload + ffmpeg transcode seam are ported); interaction snapshot refresh
-  is host-provided rather than an automatic config-file watcher.
-- Slack: stream continuation after a rejected finalize posts a word-boundary tail as a fresh
-  message (stale preview cannot be deleted through the Web API); full `slack_tokens.json` metadata
-  beyond token/team identity; voice clips are classified and cached as audio (no separate native
-  Slack voice-note upload API).
+  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); voice-channel playback/libopus loading (voice-message
+  upload + ffmpeg transcode seam are ported); interaction snapshot refresh is host-provided rather
+  than an automatic config-file watcher; Discord model-picker expensive-model confirmation,
+  usage-window plan metadata beyond `model_labels`/`plan_line`, and
+  `approvals.discord_prompt_timeout` UI timers are not ported (the shared approval registry timeout
+  still retires cards).
+- Slack: full `slack_tokens.json` metadata beyond token/team identity (upstream itself only reads
+  `token`/`team_name`); voice clips are classified and cached as audio (no separate native Slack
+  voice-note upload API).
 - Shared media: HEIC/AVIF/TIFF/SVG transcoding requires an external ffmpeg/rasterizer
   (`rsvg-convert` or `inkscape`) and returns explicit guidance when absent; remote sandbox
   fetches (SSH/Modal/Daytona/Vercel) are not ported.
 - Tools vision: HEIC/AVIF/TIFF/SVG are structurally validated and rejected with codec-specific
   conversion guidance (no built-in HEIC/AVIF/TIFF/SVG decoder).
-- Approval and clarify interactions are bound to live gateway waiters
-  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); slash-confirm decisions remain local-only.
+- Slash-confirm decisions remain local-only on every adapter (`docs/parity/GATEWAY_APPROVAL_PARITY.md`);
+  approval cards and clarify prompts are bound to live gateway waiters.
 
 ---
 
@@ -240,3 +241,61 @@ above without changing existing transport, authz, streaming or recovery contract
   normalization, native Ogg/Opus voice message + transcode + fallback file.
 - Slack: word-boundary helper/expired reopen/rejected-finalize continuation, mislabeled voice clip
   cache/MIME/routing, workspace-isolated caches; tools media/vision validation and guidance.
+
+---
+
+# Discord interactive prompts and approval/Slack follow-up depth slice
+
+Bounded follow-up closing the remaining prompt/action and approval-card gaps listed above without
+changing existing Discord/Slack transports, Block Kit, interactions, media policy or authz.
+
+## Implemented
+
+### Discord (`crates/gateway/src/discord.rs`, `discord/{model_picker,vault_code,interactions,recovery}.rs`)
+- **Model picker**: `send_model_picker` posts a provider `string_select` with Cancel and stores
+  bounded per-message picker state (`ModelPickerState`); component select/button interactions
+  authorize through the existing component gate, enforce an optional requester id (ephemeral
+  refusal), drill provider -> partitioned model selects (25 options per select, up to 3 selects /
+  75 models so provider tails are not dropped, `model_labels` descriptions and `plan_line` header),
+  support Back/Cancel, edit the original interaction response through webhook PATCH after the
+  async `ModelSelectedCallback`, visibly expire stale controls, skip blank provider lists, and
+  record a `model_picker` decision.
+- **Vault-code modal**: `send_vault_code_prompt` posts an opaque-token card; the author-only
+  `hermes_vault_code_open` button opens a Discord modal (`MODAL` callback type 9), and modal
+  submit (`INTERACTION_CREATE` type 5) validates author/expiry/input, invokes the submit callback
+  with the trimmed code only, retires the card with a buttonless notice, refuses forged or late
+  submits, and never places the code in callbacks, card edits, logs or decisions.
+- **Approval cards**: `approval_mentions` / `DISCORD_APPROVAL_MENTIONS` prepends sorted numeric
+  allowlist `<@id>` mentions with an explicit `allowed_mentions.users` list and a bounded mention
+  line; shared approval cards render the turn deadline; commands that cannot fit the 2000-char
+  cap get an explicit truncation notice and a Deny-only button set (no approval of an unreadable
+  command); a resolved click whose interaction edit fails falls back to a message PATCH that
+  removes the components and still records the answer.
+- **Private archived threads**: missed-message recovery discovers both
+  `channels/{id}/threads/archived/public` and `channels/{id}/threads/archived/private` (bounded,
+  deduplicated, refused private listing ignored), caching metadata before scanning history.
+
+### Slack (`crates/gateway/src/slack.rs`)
+- **Approval refusal + cards**: non-requester approval clicks now receive an ephemeral
+  `chat.postEphemeral` refusal (thread-scoped) while the prompt stays pending; shared cards render
+  the turn deadline and long commands that exceed the 3000-char section cap become Deny-only with
+  a cut notice instead of hiding the tail.
+- **Configurable dedup TTL**: `SLACK_DEDUP_TTL_SECONDS` (env-first) or `dedup_ttl_seconds`
+  (extra) configures the Socket Mode replay dedup window, bounded to 7 days with invalid values
+  falling back to 3600s; `dedup_duplicate_at` exposes an injectable clock for deterministic expiry
+  checks.
+
+### Shared approval transport (`crates/gateway/src/approval.rs`)
+- Added `format_approval_deadline` and `ApprovalCard::deadline_line` so Discord, Slack and future
+  native card adapters render the same "doing nothing means it will NOT run" deadline wording as
+  the typed text fallback.
+
+## Tests
+- Discord loopback/fake-API: model-picker provider/model partition, requester refusal, Back,
+  switching callback + webhook final edit, stale expiry and decision record; vault-code author
+  modal, forged/late/expired submit refusal, card retirement and code non-disclosure across all
+  recorded API bodies and decisions; approval mentions/deny-only long-command/deadline rendering;
+  click-callback failure fallback PATCH + idempotent retirement; private archived thread recovery.
+- Slack fake-API/unit: non-requester ephemeral refusal leaving the request pending, long-command
+  deny-only card + shared deadline, dedup TTL env/extra precedence and fake-clock expiry/bounds.
+- All existing gateway library tests pass unchanged.

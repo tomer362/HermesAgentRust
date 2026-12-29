@@ -428,3 +428,47 @@ fn background_review_task_max_tokens_reaches_the_wire() {
     assert_eq!(seen[1]["model"], "main-model");
     assert_eq!(seen[1]["max_tokens"], 222);
 }
+
+#[test]
+fn memory_notifications_off_silences_summary_and_verbose_shows_preview() {
+    let state = tempdir().unwrap();
+    let (address, task) = server(vec![
+        completion("hello"),
+        memory_add("Prefers terse review notes"),
+        completion("Saved."),
+    ]);
+    config(
+        state.path(),
+        address,
+        "memory:\n  nudge_interval: 1\nskills:\n  creation_nudge_interval: 0\ndisplay:\n  memory_notifications: off\n",
+    );
+    let output = session(state.path(), "Hi there\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Self-improvement review"), "{stderr}");
+    let _ = task.join().unwrap();
+    assert!(
+        std::fs::read_to_string(state.path().join("memories/MEMORY.md"))
+            .unwrap_or_default()
+            .contains("Prefers terse review notes")
+    );
+
+    let state = tempdir().unwrap();
+    let (address, task) = server(vec![
+        completion("hello"),
+        memory_add("Prefers terse review notes"),
+        completion("Saved."),
+    ]);
+    config(
+        state.path(),
+        address,
+        "memory:\n  nudge_interval: 1\nskills:\n  creation_nudge_interval: 0\ndisplay:\n  memory_notifications: verbose\n",
+    );
+    let output = session(state.path(), "Hi there\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Self-improvement review"), "{stderr}");
+    assert!(
+        stderr.contains("Memory \u{2795} Prefers terse review notes"),
+        "{stderr}"
+    );
+    let _ = task.join().unwrap();
+}

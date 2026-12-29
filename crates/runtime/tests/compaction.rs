@@ -245,6 +245,7 @@ async fn turn_with_tools(
             max_model_calls: 4,
             timeout: Duration::from_secs(5),
             compaction: policy,
+            max_input_tokens: None,
         },
     )
     .await
@@ -332,6 +333,7 @@ async fn turn(
             max_model_calls: 4,
             timeout: Duration::from_secs(5),
             compaction: policy,
+            max_input_tokens: None,
         },
     )
     .await

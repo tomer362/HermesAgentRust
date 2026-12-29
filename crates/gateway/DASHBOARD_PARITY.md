@@ -22,8 +22,10 @@ with `include_str!`; CI needs no Node toolchain.
   route. Public paths match upstream `PUBLIC_API_PATHS` (`/api/health`,
   `/api/status`, `/api/config/defaults`, `/api/config/schema`,
   `/api/model/info`, `/api/dashboard/themes`, `/api/dashboard/plugins`,
-  `/api/cron/fire`) plus `/`, `/login`, `/assets/*`, `/favicon.*`, auth
-  bootstrap routes, and `/api/auth/providers`.
+  `/api/cron/fire`) plus `/`, `/login`, `/assets/*`, `/favicon.*`,
+  `/dashboard-plugins/*` (the browser-asset allowlist route is public by design
+  like upstream; the host guard still applies and the suffix allowlist blocks
+  backend source files), auth bootstrap routes, and `/api/auth/providers`.
 - **Credentials**: deployment token from `HERMES_DASHBOARD_SESSION_TOKEN`
   (literal or `file:<path>`, otherwise freshly minted per process), accepted as
   `Authorization: Bearer`, `X-Hermes-Session-Token`, or a login-minted session
@@ -292,6 +294,80 @@ with `include_str!`; CI needs no Node toolchain.
   the essential `hermes-agent` guard), and shared trust/tap management:
   `GET/PUT/DELETE /api/skills/trust` for `skills.trusted_project_dirs` and
   `GET/POST/DELETE /api/skills/taps` for `skills/.hub/taps.json`.
+- **Dashboard themes / fonts / extensions**: `GET /api/dashboard/themes` merges
+  the built-in theme names with normalized user themes from
+  `<profile>/dashboard-themes/*.yaml` (and the host state root's theme directory;
+  palette layers, typography/layout defaults, layout variants, color overrides,
+  assets, component styles and the 32 KiB customCSS cap; malformed/oversized
+  files are skipped). `PUT /api/dashboard/theme`, `GET/PUT /api/dashboard/font`
+  persist `dashboard.theme` / `dashboard.font` comment-preservingly (unknown font
+  ids coerce to `theme`), with `?profile=` sibling scope. Dashboard extension
+  plugins are discovered from each plugin's `dashboard/manifest.json` across
+  profile/root user plugin roots (and opt-in project plugins); `GET
+  /api/dashboard/plugins` lists consented, non-hidden tabs with tab/slots/entry
+  metadata stripped of internal fields, `POST
+  /api/dashboard/plugins/{name}/visibility` persists `dashboard.hidden_plugins`,
+  and `GET /dashboard-plugins/{plugin_name}/{*file_path}` (plus the
+  `/dashboard-plugins/@{profile}/...` prefix form) serves only the browser-asset
+  suffix allowlist from consented plugins with canonical path confinement and
+  traversal blocking. `/api/dashboard/plugins/hub` now reports
+  `dashboard_plugins_supported: true` and `orphan_dashboard_plugins`; rescan adds
+  `dashboard_count`. See `docs/parity/DASHBOARD_ROUTES_DEPTH_PARITY.md`.
+- **Cron UI / blueprints**: dashboard-authenticated `GET/POST /api/cron/jobs`,
+  `GET/PUT/DELETE /api/cron/jobs/{job_id}`, `GET /api/cron/jobs/{job_id}/runs`,
+  `POST /api/cron/jobs/{job_id}/{pause,resume,trigger,cancel}`, `GET
+  /api/cron/delivery-targets`, `GET /api/cron/blueprints` and `POST
+  /api/cron/blueprints/instantiate`. `GET /api/cron/jobs` defaults to
+  `profile=all` and aggregates/dedupes across local profiles (default wins);
+  item routes honor an explicit profile hint and locate the owning profile,
+  annotating rows with `profile`/`profile_name`/`hermes_home`/
+  `is_default_profile`. Create/update validate repeat forms, prompt scanning,
+  profile `scripts/` sandbox paths, no-agent/agent mode requirements,
+  context_from references, skills/list shapes, updatable-field allowlist and the
+  zero-tool allowlist guard; pause maps finished jobs to 409. Delivery targets
+  merge `local`, gateway-configured/env-connected platforms (home-channel
+  presence) and `bot_chat:<profile>` rows. The built-in blueprint catalog ships
+  form schema, prefill, schedule humanization, slash/deep-link values and
+  validated instantiation. The gateway API server keeps the real
+  NAS-JWT-authenticated `/api/cron/fire` handler (the dashboard route remains
+  allowlisted public).
+- **Raw config / credential lifecycle**: `GET /api/config/raw` returns raw
+  `config.yaml` plus its resolved literal path (`?profile=` sibling scope);
+  `PUT /api/config/raw` validates a YAML mapping, refuses administrator-managed
+  keys, and atomically replaces the whole document. `PUT /api/env` rotates
+  matching `config.yaml` literal credential mirrors (`model.api_key`/`api`,
+  `auxiliary.*.api_key`/`api`, `custom_providers` object/array entries,
+  `providers.<id>.api_key`) and returns `config_updates`; `DELETE /api/env`
+  scrubs those mirrors and removes env-seeded `auth.json` `credential_pool`
+  entries (`source=env:<KEY>`) while preserving other credential sources,
+  returning `config_scrubbed`/`pool_pruned`/`providers`.
+- **Profile-scoped logs / ops / analytics**: `GET /api/logs`, `/api/logs/files`,
+  `/api/insights`, `/api/analytics/usage`, `/api/analytics/models`,
+  `/api/ops/health`, `/api/ops/debug-info`, `/api/security/status`,
+  `/api/egress/status`, `/api/ops/checkpoints` and the ops action POSTs accept
+  `?profile=<sibling>` (unknown profiles answer the scope 404) and read/run
+  against that profile's directory/store. Export (`logs` include redaction
+  unchanged).
+- **Git mutations**: authenticated `POST /api/git/review/stage`,
+  `/api/git/review/unstage`, `/api/git/review/revert`,
+  `/api/git/review/commit`, `/api/git/review/push`,
+  `/api/git/worktree/add`, `/api/git/worktree/remove` and
+  `/api/git/branch/switch` complement the read routes. Arguments go directly to
+  git without a shell (prompts disabled), commit identities are probed via
+  `git var` and passed through env, worktree paths must be registered and the
+  main worktree is refused, plain folders initialize with an empty root commit,
+  and `?profile=` guards refuse mutations whose repository lives inside another
+  Hermes profile's directory.
+- **Profile previews / fan-out**: `GET /api/profiles/sessions` aggregates
+  read-only session listings across all local profiles (`profile=all` default,
+  or one profile) with limit/offset/archived/order/source/sources/
+  exclude_sources/min_messages/full filters, per-profile totals, bounded pinned
+  backfill and per-profile `errors`/`storage` instead of one broken store
+  failing the response. `GET /api/profiles/projects/tree` builds a bounded
+  all-profile project preview tree grouped by workspace/cwd with
+  `previewSessions`, session counts, token/cost totals and `scoped_session_ids`
+  (no disk repo discovery or `projects.db` declared-project metadata).
+
 - **Profile administration**: `GET /api/profiles` lists profiles with model/
   provider, `.env`/skill counts and metadata; `POST /api/profiles` creates fresh
   profiles or clones (`clone_from`, `clone_all`, `clone_from_default`,
@@ -501,16 +577,19 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   normalization + catalog probing, dynamic host-isolation plugin auxiliary tasks, and
   persisted top-level reasoning/service-tier session lock options. See
   `docs/parity/MODEL_CATALOG_DEPTH_PARITY.md`.
-- **Config / env write limits**: `PUT /api/config` does not support raw YAML
-  editing/replacement, credential mirror rotation or secret lifecycle sync with
-  `auth.json` credential pools/`config.yaml` mirrors after env set/delete, or
-  dashboard font/theme/plugin persistence. Custom endpoint CRUD/validate and
-  provider OAuth/token status routes are ported as the bounded slices in
-  `docs/parity/MODEL_CATALOG_DEPTH_PARITY.md`. `POST /api/env/reveal` audits to `dashboard-auth.log` rather than an
-  app log. `/api/env` catalog provider metadata is simplified (provider grouping/
-  category metadata are not derived from the unified catalog), and `GET /api/env`
-  keeps its existing layered/process resolution behavior for redacted presence
-  rows.
+- **Config / env write limits**: raw YAML editing/replacement, theme/font
+  persistence, plugin visibility persistence and config-mirror rotation +
+  env-seeded `auth.json` pool pruning are ported. Still unported: credential
+  suppression/unsuppression markers, provider model-cache clearing on env
+  delete, `load_pool()` materialization on env save, raw-editor approval-mode
+  live-session broadcast, and full secret lifecycle across OAuth/provider
+  stores. Custom endpoint CRUD/validate and provider OAuth/token status routes
+  are ported as the bounded slices in
+  `docs/parity/MODEL_CATALOG_DEPTH_PARITY.md`. `POST /api/env/reveal` audits to
+  `dashboard-auth.log` rather than an app log. `/api/env` catalog provider
+  metadata is simplified (provider grouping/category metadata are not derived
+  from the unified catalog), and `GET /api/env` keeps its existing
+  layered/process resolution behavior for redacted presence rows.
 - **Tools / skills limits**: toolset toggles write `platform_toolsets.<platform>` and
   `known_builtin_toolsets.<platform>`, reject platform-restricted toolsets, reconcile
   `agent.disabled_toolsets`, and run the bounded post-setup check/hint hook inline for
@@ -530,14 +609,16 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `--fix` actions or advisory ack mutation); backup/import/hooks/checkpoint
   prune routes are not ported. `/api/logs` is a bounded tail viewer (no follow,
   no arbitrary directory listing, no root-home `desktop.log` beyond profile
-  locations); logs and insights/analytics are served for the listener's profile only
-  (no `?profile=` sibling scope). Insights daily usage series, per-task auxiliary
-  cost breakdown, per-call route attribution, tool-call attribution and model
-  capability metadata are ported; `/api/analytics/models` and `/api/analytics/usage`
-  share the folded report. Git reads do not implement managed
-  file boundary policies, `gh auth`/ship-info/PR routes, or any mutation
-  (stage/unstage/revert/commit/push/worktree/branch switch); `git` filter
-  discovery hardening is simplified.
+  locations). Logs/ops/analytics accept `?profile=<sibling>`; action status
+  records remain process-global keyed by action name. Insights daily usage
+  series, per-task auxiliary cost breakdown, per-call route attribution,
+  tool-call attribution and model capability metadata are ported;
+  `/api/analytics/models` and `/api/analytics/usage` share the folded report.
+  Git mutations are bounded (no managed file boundary policies, no `gh
+  auth`/ship-info/PR-list/create-pr routes, no network fetch before
+  worktree-add base/remote branch resolution, and `git` filter discovery
+  hardening is simplified); profile boundary guards cover Hermes profile homes
+  only, not arbitrary filesystem confinement.
 - **Webhook subscription admin**: `GET /api/webhooks` (redacted route summaries + base URL),
   `POST /api/webhooks` (create/replace with generic default signature pin, explicit
   `generic`/`github`/`gitlab`/`linear` pin validation, stored pin preserved on edit, secret
@@ -547,24 +628,32 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   when it exists. Enabling does not spawn a gateway restart (`needs_restart: true`).
 - **Profile administration limits**: model pinning (`PUT /api/profiles/{name}/model`),
   describe-auto, setup-command/open-terminal, wrapper alias creation/removal on rename/import
-  and live multiplexer hot-serving are not ported. Profile create accepts `clone_channels`,
+  and live multiplexer hot-serving are not ported. Session fan-out and project
+  preview tree are bounded read-only slices without sidebar caching/singleflight,
+  project-tree `repos`/lane grouping, PR-transcript scanning, or declared
+  `projects.db` metadata. Profile create accepts `clone_channels`,
   `sync_imports`, `soul`, `model`/`provider`, `mcp_servers`, `keep_skills` and `hub_skills` (hub
   installs are reported as a warning), but credential mirroring/auth sharing remain unported (see
   `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`).
   The listener still serves one profile per process.
-- **Dashboard plugins / themes**: built-in theme name list and active
-  `dashboard.theme` value are returned; native agent plugin status is covered by
-  the authenticated hub/catalog/rescan routes above, while dashboard theme/font
-  writes, user theme discovery, dashboard-extension plugin discovery/hub/install/
-  assets, remote plugin catalog transport, install/enable/disable/update
-  mutations, Python plugin loading and `/ds-assets/`, `/fonts/`,
-  `/dashboard-plugins/` serving are not ported.
-- **Other web routers**: cron UI, MCP server/catalog management REST routes, files/uploads, audio,
-  messaging, transfer, webapp/relay, portal/cloud, curator, learning graph and
-  SSH ownership routes are not ported. Ops/diagnostics/logs/analytics/git are
-  ported only to the bounded slices above. MCP OAuth start/status/cancel/callback routes are
-  ported to the bounded slice above.
-  Profile session fan-out/tree routes are also not ported; profile
+- **Dashboard plugins / themes**: user theme discovery + theme/font writes,
+  dashboard-extension discovery, visibility persistence and
+  `/dashboard-plugins/` static asset serving (suffix allowlist, consent,
+  traversal guard) are ported. Still unported: remote plugin catalog transport,
+  agent-plugin install/enable/disable/update/update-all/remove mutations,
+  auto-update/plugin-provider persistence, Python plugin backend loading and
+  `/api/plugins/*` backend routes, `/ds-assets/` and `/fonts/` serving, and the
+  active-user-theme bootstrap CSS injection into the embedded page.
+- **Other web routers**: MCP server/catalog management REST routes, files/uploads, audio, messaging, transfer,
+  webapp/relay, portal/cloud, curator, learning graph, UI preferences and SSH
+  ownership routes are not ported. Ops/diagnostics/logs/analytics/git are
+  ported to bounded slices; MCP OAuth start/status/cancel/callback routes are
+  ported to the bounded slice above. Cron UI/blueprints, ops/diagnostics/logs/
+  analytics, git reads/mutations and bounded profile session fan-out/project
+  previews are ported as described above and in
+  `docs/parity/DASHBOARD_ROUTES_DEPTH_PARITY.md`; live cron cancellation,
+  remote scheduler-provider reconcile, plugin-contributed blueprints and cron
+  output-doc/session run reconciliation remain gaps. Profile
   create/clone/list/active/delete are the bounded administration subset.
   Memory-provider status/selection/config/reset routes are ported
   (`GET /api/memory`, `PUT /api/memory/provider`, `POST /api/memory/reset`,
@@ -583,7 +672,7 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `/api/cron/fire` is allowlisted as public on the
   dashboard surface; the gateway API server owns the real NAS-JWT-authenticated
   handler (see `API_SERVER_PARITY.md`), and dashboard cron UI/forwarders are
-  not ported.
+  ported to the bounded slice above.
 - **UI scope**: the embedded client is intentionally lightweight vanilla
   JS/CSS rather than a port of the React `web/` SPA; it does not implement
   theming, i18n, plugin tabs, keyboard shortcuts, attachments/uploads,

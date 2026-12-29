@@ -1,11 +1,11 @@
-//! Authenticated dashboard git read routes (`/api/git/status`, worktrees, branches, base-branches,
-//! review list/diff, file-diff, rev-parse, commit-context).
+//! Authenticated dashboard git read and mutation routes (`/api/git/status`, worktrees, branches,
+//! base-branches, review list/diff, file-diff, rev-parse, commit-context, stage/unstage/revert/
+//! commit/push, worktree add/remove, branch switch).
 //!
-//! Safe read-only subset of upstream `hermes_cli/web_routers/git.py` / `hermes_cli/web_git.py`:
-//! arguments are passed directly to `git` (never a shell), prompts are disabled, file query
-//! parameters are confined to the repository tree, and mutations (stage/unstage/revert/commit/
-//! push/create-pr/worktree add/remove/branch switch) plus `gh` network probes remain explicit
-//! gaps recorded in `DASHBOARD_PARITY.md`.
+//! Bounded port of upstream `hermes_cli/web_routers/git.py` / `hermes_cli/web_git.py`: arguments
+//! are passed directly to `git` (never a shell), prompts are disabled, file query parameters are
+//! confined to the repository tree, profile-home boundaries guard mutations, and `gh` PR/auth/
+//! ship flows remain explicit gaps recorded in `DASHBOARD_PARITY.md`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -13,13 +13,14 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use axum::Json;
-use axum::extract::Query;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::super::GatewayState;
-use super::json_error;
+use super::{json_error, scope};
 
 const MAX_FILES: usize = 200;
 const MAX_UNTRACKED_SCAN: usize = 500;
@@ -970,9 +971,805 @@ pub(super) async fn git_commit_context_route(
     run_git(move || Ok(commit_context(&repo))).await
 }
 
-/// Dashboard router fragment for safe git read actions.
+fn git_write_output(
+    cwd: &Path,
+    args: &[&str],
+    extra_env: &[(String, String)],
+) -> Option<std::process::Output> {
+    let mut command = Command::new("git");
+    command
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_EDITOR", "true")
+        .env("LC_ALL", "C")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command.stdin(Stdio::null()).output().ok()
+}
+
+fn git_write(cwd: &Path, args: &[&str]) -> Result<(), String> {
+    git_write_with_env(cwd, args, &[])
+}
+
+fn git_write_with_env(cwd: &Path, args: &[&str], env: &[(String, String)]) -> Result<(), String> {
+    let Some(output) = git_write_output(cwd, args, env) else {
+        return Err("git invocation failed".to_owned());
+    };
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(if stderr.is_empty() {
+            format!("git {} failed", args.join(" "))
+        } else {
+            stderr
+        })
+    }
+}
+
+fn git_write_probe(cwd: &Path, args: &[&str]) -> (i32, String, String) {
+    match git_write_output(cwd, args, &[]) {
+        Some(output) => (
+            output.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ),
+        None => (1, String::new(), "git invocation failed".to_owned()),
+    }
+}
+
+fn commit_identity_env(cwd: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut env = Vec::new();
+    for role in ["AUTHOR", "COMMITTER"] {
+        let (code, out, err) = git(cwd, &["var", &format!("GIT_{role}_IDENT")]);
+        if code != 0 {
+            let detail = if err.trim().is_empty() {
+                "git identity lookup failed".to_owned()
+            } else {
+                err.trim().to_owned()
+            };
+            return Err(detail);
+        }
+        let line = out.trim();
+        let Some((name, rest)) = line.split_once(" <") else {
+            return Err("git returned an invalid commit identity".to_owned());
+        };
+        let Some((email, _)) = rest.split_once("> ") else {
+            return Err("git returned an invalid commit identity".to_owned());
+        };
+        env.push((format!("GIT_{role}_NAME"), name.to_owned()));
+        env.push((format!("GIT_{role}_EMAIL"), email.to_owned()));
+    }
+    Ok(env)
+}
+
+fn has_staged(repo: &Path) -> Result<bool, String> {
+    Ok(status_entries(repo, &[])?.iter().any(Entry::staged))
+}
+
+fn push_repo(repo: &Path) -> Result<(), String> {
+    let upstream = git_line(
+        repo,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    );
+    if !upstream.is_empty() {
+        return git_write(repo, &["push"]);
+    }
+    let branch = git_line(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    if !branch.is_empty() && branch != "HEAD" {
+        git_write(repo, &["push", "-u", "origin", &branch])?;
+    }
+    Ok(())
+}
+
+fn json_body_object(body: &Bytes) -> Result<Map<String, Value>, Response> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(object)) => Ok(object),
+        Ok(_) => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object",
+        )),
+        Err(_) => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid JSON in request body",
+        )),
+    }
+}
+
+fn body_repo_path(body: &Map<String, Value>) -> Result<PathBuf, Response> {
+    let Some(raw) = body.get("path").and_then(Value::as_str) else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must include a string 'path' field",
+        ));
+    };
+    resolve_repo_path(Some(raw)).map_err(|(status, detail)| json_error(status, detail))
+}
+
+fn body_optional_file(repo: &Path, body: &Map<String, Value>) -> Result<Option<String>, Response> {
+    match body.get("file") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(file)) if file.trim().is_empty() => Ok(None),
+        Some(Value::String(file)) => resolve_repo_file(repo, file)
+            .map(Some)
+            .map_err(|(status, detail)| json_error(status, detail)),
+        Some(_) => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "file must be a string or null",
+        )),
+    }
+}
+
+/// Guard git mutations against crossing Hermes profile homes: a repository inside another
+/// profile's directory is refused unless `?profile=` names that profile; repositories in ordinary
+/// workspace directories stay addressable. The served/default profile home layouts are guarded
+/// when a sibling profile is explicitly selected.
+fn guard_profile_boundary(
+    state: &GatewayState,
+    query: &HashMap<String, String>,
+    repo: &Path,
+) -> Result<(), Response> {
+    let scope = scope::resolve_query(state, query, true)?;
+    let state_root = scope::state_root(&state.profile_root);
+    let state_root_canonical = fs::canonicalize(&state_root).unwrap_or_else(|_| state_root.clone());
+    let repo_canonical = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let profiles_root = state_root_canonical.join("profiles");
+    if let Ok(relative) = repo_canonical.strip_prefix(&profiles_root) {
+        let owner = relative
+            .components()
+            .next()
+            .and_then(|component| match component {
+                Component::Normal(name) => name.to_str().map(str::to_owned),
+                _ => None,
+            });
+        if let Some(owner) = owner
+            && owner != scope.name
+        {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "Repository is inside profile '{owner}', not the selected profile '{}'",
+                    scope.name
+                ),
+            ));
+        }
+    } else if scope.name != "default"
+        && repo_canonical.starts_with(&state_root_canonical)
+        && !repo_canonical.starts_with(&profiles_root)
+    {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Repository is inside another Hermes profile home",
+        ));
+    }
+    Ok(())
+}
+
+fn require_repo_dir(repo: &Path) -> Result<(), Response> {
+    if repo.is_dir() {
+        Ok(())
+    } else {
+        Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Repository path is not a directory",
+        ))
+    }
+}
+
+fn sanitize_branch(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/') {
+            out.push(ch);
+            last_dash = false;
+        } else if ch.is_whitespace() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.contains("--") {
+        out = out.replace("--", "-");
+    }
+    while out.contains("//") {
+        out = out.replace("//", "/");
+    }
+    while out.contains("..") {
+        out = out.replace("..", ".");
+    }
+    let trimmed = out.trim_matches(|ch| matches!(ch, '-' | '.' | '/'));
+    trimmed.chars().take(120).collect()
+}
+
+fn slugify(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for ch in raw.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            if slug.len() < 40 {
+                slug.push(ch);
+            }
+        } else {
+            pending_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').chars().take(40).collect::<String>();
+    if slug.is_empty() {
+        "work".to_owned()
+    } else {
+        slug
+    }
+}
+
+fn unique_dir(base: &Path) -> PathBuf {
+    if !base.exists() {
+        return base.to_path_buf();
+    }
+    for index in 2..10_000u32 {
+        let name = format!(
+            "{}-{}",
+            base.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("work"),
+            index
+        );
+        let candidate = base.with_file_name(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base.to_path_buf()
+}
+
+fn ensure_repo(repo: &Path) -> Result<(), String> {
+    let (code, out, _) = git_write_probe(repo, &["rev-parse", "--is-inside-work-tree"]);
+    let mut needs_root = code != 0 || out.trim() != "true";
+    if needs_root {
+        git_write(repo, &["init"])?;
+        needs_root = true;
+    } else {
+        needs_root = !ref_exists(repo, "HEAD");
+    }
+    if needs_root {
+        git_write(
+            repo,
+            &[
+                "-c",
+                "user.email=hermes@localhost",
+                "-c",
+                "user.name=Hermes",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Initial commit",
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn main_worktree_root(repo: &Path) -> PathBuf {
+    let trees = worktree_list(repo);
+    trees
+        .first()
+        .and_then(|tree| tree.get("path"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.to_path_buf())
+}
+
+fn default_branch_for_worktrees(cwd: &Path) -> String {
+    let origin = origin_head_abbrev(cwd);
+    if !origin.is_empty() && origin != "origin/HEAD" {
+        return origin
+            .split_once('/')
+            .map(|(_, branch)| branch.to_owned())
+            .unwrap_or(origin);
+    }
+    let configured = git_line(cwd, &["config", "--get", "init.defaultBranch"]);
+    if !configured.is_empty() {
+        return configured;
+    }
+    for branch in ["main", "master"] {
+        if ref_exists(cwd, &format!("refs/heads/{branch}")) {
+            return branch.to_owned();
+        }
+    }
+    String::new()
+}
+
+fn worktree_add(repo: &Path, body: &Map<String, Value>) -> Result<Value, String> {
+    ensure_repo(repo)?;
+    let root = main_worktree_root(repo);
+    let option_text = |key: &str| -> Result<Option<String>, String> {
+        match body.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => {
+                let trimmed = text.trim();
+                Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+            }
+            Some(_) => Err(format!("{key} must be a string")),
+        }
+    };
+    if let Some(existing) = option_text("existingBranch")? {
+        let requested = sanitize_branch(&existing);
+        if requested.is_empty() {
+            return Err("Branch name is required.".to_owned());
+        }
+        let remote_ref = format!("refs/remotes/{requested}");
+        let remote = ref_exists(&root, &remote_ref);
+        let branch = if remote {
+            requested
+                .split_once('/')
+                .map(|(_, branch)| branch.to_owned())
+                .unwrap_or_else(|| requested.clone())
+        } else {
+            requested.clone()
+        };
+        if !remote && !ref_exists(&root, &format!("refs/heads/{branch}")) {
+            return Err(format!("Branch '{requested}' does not exist"));
+        }
+        if !remote && branch == default_branch_for_worktrees(&root) {
+            git_write(&root, &["switch", &branch])?;
+            return Ok(json!({
+                "path": root.display().to_string(),
+                "branch": branch,
+                "repoRoot": root.display().to_string(),
+            }));
+        }
+        let target = unique_dir(&root.join(".worktrees").join(slugify(&branch)));
+        if remote {
+            if let Err(error) = git_write(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "--track",
+                    "-b",
+                    &branch,
+                    &target.to_string_lossy(),
+                    &requested,
+                ],
+            ) {
+                if !error.to_lowercase().contains("already exists") {
+                    git_write(
+                        &root,
+                        &[
+                            "worktree",
+                            "add",
+                            "-b",
+                            &branch,
+                            &target.to_string_lossy(),
+                            &requested,
+                        ],
+                    )?;
+                } else {
+                    git_write(
+                        &root,
+                        &["worktree", "add", &target.to_string_lossy(), &branch],
+                    )?;
+                }
+            }
+        } else {
+            git_write(
+                &root,
+                &["worktree", "add", &target.to_string_lossy(), &branch],
+            )?;
+        }
+        return Ok(json!({
+            "path": target.display().to_string(),
+            "branch": branch,
+            "repoRoot": root.display().to_string(),
+        }));
+    }
+    let slug_source = option_text("name")?.unwrap_or_else(|| {
+        let value = uuid::Uuid::new_v4().simple().to_string();
+        format!("work-{}", &value[..8])
+    });
+    let slug = slugify(&slug_source);
+    let branch = option_text("branch")?
+        .map(|branch| sanitize_branch(&branch))
+        .filter(|branch| !branch.is_empty())
+        .unwrap_or_else(|| format!("hermes/{slug}"));
+    let target = unique_dir(&root.join(".worktrees").join(&slug));
+    let target_text = target.to_string_lossy().into_owned();
+    let mut args: Vec<String> = vec![
+        "worktree".to_owned(),
+        "add".to_owned(),
+        "-b".to_owned(),
+        branch.clone(),
+        target_text.clone(),
+    ];
+    if let Some(base) = option_text("base")? {
+        if base.len() > 256
+            || base.contains('\0')
+            || base.chars().any(char::is_control)
+            || base.starts_with('-')
+        {
+            return Err("Invalid base branch".to_owned());
+        }
+        if let Some(remote_branch) = base.strip_prefix("origin/") {
+            let (code, _, _) =
+                git_write_probe(&root, &["check-ref-format", "--branch", remote_branch]);
+            if code == 0 {
+                args.push("--no-track".to_owned());
+            }
+        }
+        args.push(base);
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(error) = git_write(&root, &arg_refs) {
+        if error.to_lowercase().contains("already exists") {
+            git_write(&root, &["worktree", "add", &target_text, &branch])?;
+        } else {
+            return Err(error);
+        }
+    }
+    Ok(json!({
+        "path": target.display().to_string(),
+        "branch": branch,
+        "repoRoot": root.display().to_string(),
+    }))
+}
+
+fn worktree_remove(repo: &Path, raw_path: &str, force: bool) -> Result<Value, String> {
+    let expanded = expand_home(raw_path.trim());
+    let candidate = PathBuf::from(&expanded);
+    let absolute = if candidate.is_absolute() {
+        candidate
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&candidate))
+            .unwrap_or(candidate)
+    };
+    let normalized = normalize_absolute(&absolute);
+    let canonical = fs::canonicalize(&normalized).unwrap_or_else(|_| normalized.clone());
+    let trees = worktree_list(repo);
+    let Some(main_root) = trees
+        .first()
+        .and_then(|tree| tree.get("path"))
+        .and_then(Value::as_str)
+    else {
+        return Err("Repository has no worktrees".to_owned());
+    };
+    let main_canonical = fs::canonicalize(main_root).unwrap_or_else(|_| PathBuf::from(main_root));
+    if canonical == main_canonical {
+        return Err("Cannot remove the main worktree".to_owned());
+    }
+    let listed = trees.iter().any(|tree| {
+        tree.get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| {
+                let listed = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+                listed == canonical
+            })
+    });
+    if !listed {
+        return Err("Worktree path is not registered with this repository".to_owned());
+    }
+    let root = main_worktree_root(repo);
+    let target = canonical.to_string_lossy().into_owned();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&target);
+    git_write(&root, &args)?;
+    Ok(json!({"removed": normalized.display().to_string()}))
+}
+
+fn branch_switch(repo: &Path, raw_branch: &str) -> Result<Value, String> {
+    let branch = sanitize_branch(raw_branch);
+    if branch.is_empty() {
+        return Err("Branch name is required.".to_owned());
+    }
+    git_write(repo, &["switch", &branch])?;
+    Ok(json!({"branch": branch}))
+}
+
+/// `POST /api/git/review/stage`.
+pub(super) async fn git_stage_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_repo_dir(&repo) {
+        return response;
+    }
+    if let Err(response) = guard_profile_boundary(&state, &query, &repo) {
+        return response;
+    }
+    let file = match body_optional_file(&repo, &body) {
+        Ok(file) => file,
+        Err(response) => return response,
+    };
+    run_mutation(move || {
+        let mut args = vec!["add"];
+        if let Some(file) = file.as_deref() {
+            args.push("--");
+            args.push(file);
+        } else {
+            args.push("-A");
+        }
+        git_write(&repo, &args)?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+/// `POST /api/git/review/unstage`.
+pub(super) async fn git_unstage_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_repo_dir(&repo) {
+        return response;
+    }
+    if let Err(response) = guard_profile_boundary(&state, &query, &repo) {
+        return response;
+    }
+    let file = match body_optional_file(&repo, &body) {
+        Ok(file) => file,
+        Err(response) => return response,
+    };
+    run_mutation(move || {
+        let mut args = vec!["reset", "-q", "HEAD"];
+        if let Some(file) = file.as_deref() {
+            args.push("--");
+            args.push(file);
+        }
+        git_write(&repo, &args)?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+/// `POST /api/git/review/revert`.
+pub(super) async fn git_revert_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_repo_dir(&repo) {
+        return response;
+    }
+    if let Err(response) = guard_profile_boundary(&state, &query, &repo) {
+        return response;
+    }
+    let file = match body_optional_file(&repo, &body) {
+        Ok(file) => file,
+        Err(response) => return response,
+    };
+    run_mutation(move || {
+        let target = file.as_deref().unwrap_or(".");
+        // Untracked files make `checkout HEAD --` fail; clean still removes them, matching
+        // upstream's best-effort checkout + clean pair.
+        let _ = git_write_probe(&repo, &["checkout", "HEAD", "--", target]);
+        let (code, _, stderr) = git_write_probe(&repo, &["clean", "-fd", "--", target]);
+        if code != 0 {
+            return Err(if stderr.trim().is_empty() {
+                "git clean failed".to_owned()
+            } else {
+                stderr.trim().to_owned()
+            });
+        }
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+/// `POST /api/git/review/commit`.
+pub(super) async fn git_commit_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_repo_dir(&repo) {
+        return response;
+    }
+    if let Err(response) = guard_profile_boundary(&state, &query, &repo) {
+        return response;
+    }
+    let Some(message) = body
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must include a non-empty string 'message' field",
+        );
+    };
+    if message.len() > 16 * 1024 {
+        return json_error(StatusCode::BAD_REQUEST, "Commit message is too large");
+    }
+    let message = message.to_owned();
+    let push = body.get("push").and_then(Value::as_bool).unwrap_or(false);
+    run_mutation(move || {
+        let env = commit_identity_env(&repo)?;
+        if !has_staged(&repo)? {
+            git_write(&repo, &["add", "-A"])?;
+        }
+        git_write_with_env(&repo, &["commit", "-m", &message], &env)?;
+        if push {
+            push_repo(&repo)?;
+        }
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+/// `POST /api/git/review/push`.
+pub(super) async fn git_push_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_repo_dir(&repo) {
+        return response;
+    }
+    if let Err(response) = guard_profile_boundary(&state, &query, &repo) {
+        return response;
+    }
+    run_mutation(move || {
+        push_repo(&repo)?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+/// `POST /api/git/worktree/add`.
+pub(super) async fn git_worktree_add_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_repo_dir(&repo) {
+        return response;
+    }
+    if let Err(response) = guard_profile_boundary(&state, &query, &repo) {
+        return response;
+    }
+    run_mutation(move || worktree_add(&repo, &body)).await
+}
+
+/// `POST /api/git/worktree/remove`.
+pub(super) async fn git_worktree_remove_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_repo_dir(&repo) {
+        return response;
+    }
+    if let Err(response) = guard_profile_boundary(&state, &query, &repo) {
+        return response;
+    }
+    let Some(worktree_path) = body.get("worktreePath").and_then(Value::as_str) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must include a string 'worktreePath' field",
+        );
+    };
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let worktree_path = worktree_path.to_owned();
+    run_mutation(move || worktree_remove(&repo, &worktree_path, force)).await
+}
+
+/// `POST /api/git/branch/switch`.
+pub(super) async fn git_branch_switch_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_repo_dir(&repo) {
+        return response;
+    }
+    if let Err(response) = guard_profile_boundary(&state, &query, &repo) {
+        return response;
+    }
+    let Some(branch) = body.get("branch").and_then(Value::as_str) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must include a string 'branch' field",
+        );
+    };
+    let branch = branch.to_owned();
+    run_mutation(move || branch_switch(&repo, &branch)).await
+}
+
+async fn run_mutation<F>(work: F) -> Response
+where
+    F: FnOnce() -> Result<Value, String> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "git operation failed"),
+    }
+}
+
+/// Dashboard router fragment for safe git reads and profile-guarded mutations.
 pub(super) fn router() -> axum::Router<GatewayState> {
-    use axum::routing::get;
+    use axum::routing::{get, post};
     axum::Router::new()
         .route("/api/git/status", get(git_status_route))
         .route("/api/git/worktrees", get(git_worktrees_route))
@@ -986,6 +1783,14 @@ pub(super) fn router() -> axum::Router<GatewayState> {
             "/api/git/review/commit-context",
             get(git_commit_context_route),
         )
+        .route("/api/git/review/stage", post(git_stage_route))
+        .route("/api/git/review/unstage", post(git_unstage_route))
+        .route("/api/git/review/revert", post(git_revert_route))
+        .route("/api/git/review/commit", post(git_commit_route))
+        .route("/api/git/review/push", post(git_push_route))
+        .route("/api/git/worktree/add", post(git_worktree_add_route))
+        .route("/api/git/worktree/remove", post(git_worktree_remove_route))
+        .route("/api/git/branch/switch", post(git_branch_switch_route))
 }
 
 #[cfg(test)]

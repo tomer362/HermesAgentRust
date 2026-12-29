@@ -9,14 +9,14 @@
 //! spawning, debug paste uploads and destructive ops (backup/import/hooks/checkpoint prune) are
 //! explicit gaps recorded in `DASHBOARD_PARITY.md`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
@@ -651,9 +651,16 @@ fn diagnostics_payload(root: &Path, profile: &str) -> Value {
 }
 
 /// `GET /api/ops/health` — authenticated diagnostics summary.
-pub(super) async fn health(State(state): State<GatewayState>) -> Response {
-    let root = state.profile_root.clone();
-    let profile = super::scope::served_profile_name(&state);
+pub(super) async fn health(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let scope = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let root = scope.root;
+    let profile = scope.name;
     match tokio::task::spawn_blocking(move || diagnostics_payload(&root, &profile)).await {
         Ok(payload) => Json(payload).into_response(),
         Err(_) => json_error(
@@ -1004,9 +1011,16 @@ fn debug_info_payload(root: &Path, profile: &str) -> Value {
 }
 
 /// `GET /api/ops/debug-info`.
-pub(super) async fn debug_info(State(state): State<GatewayState>) -> Response {
-    let root = state.profile_root.clone();
-    let profile = super::scope::served_profile_name(&state);
+pub(super) async fn debug_info(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let scope = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let root = scope.root;
+    let profile = scope.name;
     match tokio::task::spawn_blocking(move || debug_info_payload(&root, &profile)).await {
         Ok(payload) => Json(payload).into_response(),
         Err(_) => json_error(
@@ -1070,8 +1084,14 @@ pub(super) async fn debug_share(
 }
 
 /// `GET /api/security/status`.
-pub(super) async fn security_status(State(state): State<GatewayState>) -> Response {
-    let root = state.profile_root.clone();
+pub(super) async fn security_status(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let root = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope.root,
+        Err(response) => return response,
+    };
     match tokio::task::spawn_blocking(move || security_status_payload(&root)).await {
         Ok(payload) => Json(payload).into_response(),
         Err(_) => json_error(
@@ -1082,8 +1102,14 @@ pub(super) async fn security_status(State(state): State<GatewayState>) -> Respon
 }
 
 /// `GET /api/egress/status`.
-pub(super) async fn egress_status(State(state): State<GatewayState>) -> Response {
-    let root = state.profile_root.clone();
+pub(super) async fn egress_status(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let root = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope.root,
+        Err(response) => return response,
+    };
     match tokio::task::spawn_blocking(move || hermes_config::egress::status_payload(&root)).await {
         Ok(payload) => Json(payload).into_response(),
         Err(_) => json_error(
@@ -1163,8 +1189,14 @@ fn walk_checkpoint_dir(
 }
 
 /// `GET /api/ops/checkpoints` — read-only checkpoint shadow-store inventory.
-pub(super) async fn checkpoints(State(state): State<GatewayState>) -> Response {
-    let root = state.profile_root.clone();
+pub(super) async fn checkpoints(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let root = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope.root,
+        Err(response) => return response,
+    };
     match tokio::task::spawn_blocking(move || checkpoints_payload(&root)).await {
         Ok(payload) => Json(payload).into_response(),
         Err(_) => json_error(
@@ -1177,13 +1209,14 @@ pub(super) async fn checkpoints(State(state): State<GatewayState>) -> Response {
 async fn execute_action<F>(
     state: GatewayState,
     principal: Principal,
+    root: PathBuf,
     name: &'static str,
     work: F,
 ) -> Response
 where
     F: FnOnce(&Path) -> (i32, Vec<String>) + Send + 'static,
 {
-    let root = state.profile_root.clone();
+    let audit_root = root.clone();
     state.dashboard.actions().begin(name);
     let result = tokio::task::spawn_blocking(move || work(&root)).await;
     let (exit_code, lines) = match result {
@@ -1192,7 +1225,7 @@ where
     };
     state.dashboard.actions().finish(name, exit_code, &lines);
     audit::log(
-        &state.profile_root,
+        &audit_root,
         "ops_action",
         &[
             ("name", json!(name)),
@@ -1216,10 +1249,15 @@ where
 /// `POST /api/ops/doctor`.
 pub(super) async fn run_doctor(
     State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    let profile = super::scope::served_profile_name(&state);
-    execute_action(state, principal, "doctor", move |root| {
+    let scope = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let profile = scope.name;
+    execute_action(state, principal, scope.root, "doctor", move |root| {
         doctor_result(root, &profile)
     })
     .await
@@ -1228,9 +1266,14 @@ pub(super) async fn run_doctor(
 /// `POST /api/ops/security-audit`.
 pub(super) async fn run_security_audit(
     State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    execute_action(state, principal, "security-audit", |root| {
+    let root = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope.root,
+        Err(response) => return response,
+    };
+    execute_action(state, principal, root, "security-audit", |root| {
         let payload = security_status_payload(root);
         let active = payload["advisories"]["active"]
             .as_array()
@@ -1295,18 +1338,28 @@ pub(super) async fn run_security_audit(
 /// `POST /api/ops/prompt-size`.
 pub(super) async fn run_prompt_size(
     State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    execute_action(state, principal, "prompt-size", prompt_size_result).await
+    let root = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope.root,
+        Err(response) => return response,
+    };
+    execute_action(state, principal, root, "prompt-size", prompt_size_result).await
 }
 
 /// `POST /api/ops/dump`.
 pub(super) async fn run_dump(
     State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    let profile = super::scope::served_profile_name(&state);
-    execute_action(state, principal, "dump", move |root| {
+    let scope = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let profile = scope.name;
+    execute_action(state, principal, scope.root, "dump", move |root| {
         let payload = debug_info_payload(root, &profile);
         let text = payload["text"].as_str().unwrap_or_default();
         (0, text.lines().map(str::to_owned).collect())
@@ -1317,9 +1370,21 @@ pub(super) async fn run_dump(
 /// `POST /api/ops/config-migrate`.
 pub(super) async fn run_config_migrate(
     State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    execute_action(state, principal, "config-migrate", config_migrate_result).await
+    let root = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope.root,
+        Err(response) => return response,
+    };
+    execute_action(
+        state,
+        principal,
+        root,
+        "config-migrate",
+        config_migrate_result,
+    )
+    .await
 }
 
 /// Dashboard router fragment for ops, security, egress, debug and action status routes.

@@ -2,8 +2,9 @@
 //! `USER.md`, ported from upstream `tools/memory_tool.py` and `tools/memory_tool_store.py`.
 //!
 //! Entries are joined by `\n§\n`. The prompt snapshot is captured once at load and never
-//! changes when the tool writes. Approval gating, staged writes and the background-review
-//! delete gate are not ported.
+//! changes when the tool writes. Write-approval staging, pinned pending replay and the
+//! background-review delete gate are ported here; `/memory` review commands live in
+//! `memory_review.rs`.
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};

@@ -4,13 +4,15 @@
 //! schema-shaped partial config object, validates known leaf types and credential-shaped writes,
 //! applies each changed leaf through the comment-preserving `document::set_text` editor and
 //! atomically replaces `config.yaml` once. Omitted keys are preserved (deep-merge semantics).
-//! `dry_run` validates and reports the changed keys without touching disk.
+//! `dry_run` validates and reports the changed keys without touching disk. `GET/PUT
+//! /api/config/raw` expose and replace the full raw YAML document (mapping validation, managed-key
+//! refusal, atomic write).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
@@ -19,7 +21,7 @@ use serde_json::{Map, Value, json};
 use super::super::GatewayState;
 use super::{
     is_env_placeholder, is_redacted_credential_preview, is_secret_config_key, json_error,
-    query_bool, read_config, state_write_lock,
+    query_bool, read_config, scope, state_write_lock,
 };
 use hermes_config::document;
 
@@ -362,6 +364,110 @@ pub(super) async fn put_config(
     .await;
     match result {
         Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save config"),
+    }
+}
+
+/// `GET /api/config/raw` — raw `config.yaml` text plus its resolved profile path.
+pub(super) async fn get_config_raw(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let scope = match scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let root = scope.root;
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let path = root.join(hermes_config::profile_config::CONFIG_MARKER);
+        let text = read_config(&root).map_err(|error| format!("{error:#}"))?;
+        Ok(json!({"yaml": text, "path": path.display().to_string()}))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(detail)) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to read config: {detail}"),
+        ),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read config"),
+    }
+}
+
+/// `PUT /api/config/raw` — full-document YAML replacement from the raw editor.
+pub(super) async fn put_config_raw(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if body.len() > MAX_CONFIG_BODY_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Config update body is too large",
+        );
+    }
+    let Ok(Value::Object(payload)) = serde_json::from_slice::<Value>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let Some(yaml_text) = payload.get("yaml_text").and_then(Value::as_str) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must include a string 'yaml_text' field",
+        );
+    };
+    if yaml_text.len() > MAX_CONFIG_BODY_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Config update body is too large",
+        );
+    }
+    let requested_profile = payload
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| query.get("profile").cloned());
+    let scope = match scope::resolve_requested(&state, requested_profile.as_deref(), true) {
+        Ok(scope) => scope,
+        Err(error) => return json_error(error.status(), error.detail()),
+    };
+    let parsed = match document::parse_document(yaml_text) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) => {
+            return json_error(StatusCode::BAD_REQUEST, "YAML must be a mapping");
+        }
+        Err(error) => {
+            return json_error(StatusCode::BAD_REQUEST, format!("Invalid YAML: {error:#}"));
+        }
+    };
+    let _ = parsed;
+    let root = scope.root;
+    let text = yaml_text.to_owned();
+    let result = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
+        let _guard = state_write_lock();
+        // Full-document replacement: the editor owns the whole file; managed (administrator
+        // pinned) leaves are refused rather than silently stripped or overwritten.
+        let (_, stripped) = hermes_config::managed::strip_managed_text(&text)
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("Invalid YAML: {error:#}")))?;
+        if !stripped.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Cannot update managed config key(s): {}",
+                    stripped.join(", ")
+                ),
+            ));
+        }
+        hermes_config::profile_config::write_config_text(&root, &text).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to save config: {error:#}"),
+            )
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({"ok": true})).into_response(),
         Ok(Err((status, detail))) => json_error(status, detail),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save config"),
     }
