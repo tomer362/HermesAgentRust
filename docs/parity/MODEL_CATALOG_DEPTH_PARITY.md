@@ -244,7 +244,8 @@ changed.
   `models_dev_id`, `capabilities`, `model_metadata`, `pricing`, `usage`,
   `credential_pool` and `limit` summaries.
 - `hermes model` human output prints the current model's context window, capability summary
-  and input/output per-Mtok pricing when cached metadata knows it.
+  and input/output per-Mtok pricing when cached metadata knows it; the interactive model menu
+  prints the same cached pricing columns (plus Nous sale chrome) per model row.
 - `hermes model --refresh` clears provider/manifest caches and refreshes configured
   models.dev/model-catalog sources when their config URLs are overrides (local fixture or
   custom URL); default remote URLs stay offline unless explicitly configured.
