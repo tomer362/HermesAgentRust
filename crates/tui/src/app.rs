@@ -28,11 +28,12 @@ use crate::protocol::{
     ApprovalPrompt, ClarifyPrompt, ClarifyQuestion, ContextUsage, ControlSnapshot,
     EventsSinceResult, GatewayEvent, SessionInfo, SessionRow, SubagentEntry, TodoSnapshot,
     ToolStatus, ToolTrace, UsageSummary, ValuePrompt, clarify_revisit_state, compact_args,
-    parse_context_usage, parse_control_snapshot, parse_event_params, parse_events_since,
-    parse_open_requests, parse_server_request, parse_session_create_result, parse_session_history,
-    parse_session_list, parse_session_snapshot, parse_subagent_list, parse_subagent_tail,
-    truncate_chars,
+    parse_active_sessions, parse_context_usage, parse_control_snapshot, parse_event_params,
+    parse_events_since, parse_open_requests, parse_server_request, parse_session_create_result,
+    parse_session_history, parse_session_list, parse_session_snapshot, parse_subagent_list,
+    parse_subagent_tail, truncate_chars,
 };
+use crate::skin::{Skin, SkinBranding};
 use crate::state::{self, TuiState, UNBOUND_QUEUE_KEY};
 use crate::theme::{Theme, ThemeName};
 
@@ -126,7 +127,7 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
     },
     SlashCommandDef {
         name: "rewind",
-        aliases: &[],
+        aliases: &["backtrack"],
         args_hint: "[N | fork N]",
         description: "rewind to an earlier prompt or fork from there",
     },
@@ -239,6 +240,18 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         description: "switch and persist the client color theme",
     },
     SlashCommandDef {
+        name: "skin",
+        aliases: &[],
+        args_hint: "[name]",
+        description: "read or switch the gateway theme skin",
+    },
+    SlashCommandDef {
+        name: "personality",
+        aliases: &[],
+        args_hint: "[name|none]",
+        description: "show or set the session personality overlay",
+    },
+    SlashCommandDef {
         name: "copy",
         aliases: &[],
         args_hint: "[N|all]",
@@ -270,9 +283,21 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
     },
     SlashCommandDef {
         name: "statusbar",
+        aliases: &["sb"],
+        args_hint: "[full|compact|off|top|bottom|toggle]",
+        description: "set the footer status bar mode and placement",
+    },
+    SlashCommandDef {
+        name: "active",
+        aliases: &["switcher"],
+        args_hint: "",
+        description: "switch between live sessions and close background ones",
+    },
+    SlashCommandDef {
+        name: "worktree",
         aliases: &[],
-        args_hint: "[full|compact|off]",
-        description: "set the footer status bar mode",
+        args_hint: "[new [name]|list|prune [--dry-run]]",
+        description: "show, list, create, or prune isolated git worktrees",
     },
     SlashCommandDef {
         name: "export",
@@ -359,6 +384,8 @@ pub struct SessionPickerState {
     pub marked: BTreeSet<String>,
     pub editor: PickerEditor,
     pub include_archived: bool,
+    pub include_hidden: bool,
+    pub group_lineage: bool,
     pub confirm_delete: bool,
     pub status: Option<String>,
 }
@@ -375,21 +402,78 @@ pub enum PickerEditor {
 impl SessionPickerState {
     pub fn visible_indices(&self) -> Vec<usize> {
         let needle = self.query.trim().to_ascii_lowercase();
-        self.rows
+        let filtered: Vec<usize> = self
+            .rows
             .iter()
             .enumerate()
             .filter_map(|(index, row)| {
                 if !self.include_archived && row.archived {
                     return None;
                 }
+                if !self.include_hidden && row.hidden {
+                    return None;
+                }
                 if needle.is_empty() {
                     return Some(index);
                 }
-                let haystack = format!("{} {} {} {}", row.title, row.preview, row.id, row.source)
-                    .to_ascii_lowercase();
+                let haystack = format!(
+                    "{} {} {} {} {}",
+                    row.title, row.preview, row.id, row.source, row.status
+                )
+                .to_ascii_lowercase();
                 haystack.contains(&needle).then_some(index)
             })
-            .collect()
+            .collect();
+        if !self.group_lineage {
+            return filtered;
+        }
+        self.grouped_indices(&filtered)
+    }
+
+    fn grouped_indices(&self, filtered: &[usize]) -> Vec<usize> {
+        let included: BTreeSet<usize> = filtered.iter().copied().collect();
+        let mut children: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut roots: Vec<usize> = Vec::new();
+        for &index in filtered {
+            let row = &self.rows[index];
+            let parent = row.parent_id.as_deref();
+            let parent_present = parent.is_some_and(|parent| {
+                self.rows.iter().enumerate().any(|(other_index, other)| {
+                    other_index != index && other.id == parent && included.contains(&other_index)
+                })
+            });
+            if let Some(parent) = parent.filter(|_| parent_present) {
+                children.entry(parent.to_owned()).or_default().push(index);
+            } else {
+                roots.push(index);
+            }
+        }
+        let mut roots = roots;
+        if roots.is_empty() && !filtered.is_empty() {
+            roots.push(filtered[0]);
+        }
+        let mut ordered = Vec::with_capacity(filtered.len());
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+        while let Some(index) = stack.pop() {
+            if !seen.insert(index) {
+                continue;
+            }
+            ordered.push(index);
+            if let Some(row) = self.rows.get(index)
+                && let Some(kids) = children.get(&row.id)
+            {
+                for &child in kids.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+        for &index in filtered {
+            if seen.insert(index) {
+                ordered.push(index);
+            }
+        }
+        ordered
     }
 
     pub fn visible_rows(&self) -> Vec<&SessionRow> {
@@ -474,6 +558,30 @@ impl StatusBarMode {
             Self::Full => "full",
             Self::Compact => "compact",
             Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatusBarPlacement {
+    #[default]
+    Bottom,
+    Top,
+}
+
+impl StatusBarPlacement {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "bottom" | "down" => Some(Self::Bottom),
+            "top" | "up" | "on" => Some(Self::Top),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
         }
     }
 }
@@ -636,9 +744,17 @@ pub enum PaletteRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValueStage {
+    Single,
+    SaveLoginIdentifier,
+    SaveLoginPassword { identifier: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValueUi {
     pub prompt: ValuePrompt,
     pub buffer: String,
+    pub stage: ValueStage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -699,9 +815,44 @@ pub enum RequestTag {
     },
     ListSessions,
     ListSessionsIncludeArchived,
+    ListSessionsHidden {
+        include_archived: bool,
+    },
+    ActiveSessions {
+        for_picker: bool,
+    },
     RenameSession {
         session_id: String,
         title: String,
+    },
+    Title {
+        session_id: String,
+        title: Option<String>,
+    },
+    Undo {
+        session_id: String,
+    },
+    RewindTurns {
+        session_id: String,
+        turns: usize,
+    },
+    Compress {
+        session_id: String,
+        focus_topic: Option<String>,
+        preview: bool,
+        keep_turns: Option<usize>,
+        here: bool,
+    },
+    BranchSession {
+        session_id: String,
+        name: String,
+    },
+    SetSessionHidden {
+        session_id: String,
+        hidden: bool,
+    },
+    ClosePickerLive {
+        session_id: String,
     },
     ArchiveSession {
         session_id: String,
@@ -731,6 +882,7 @@ pub enum RequestTag {
     Submit {
         session_id: String,
         text: String,
+        display: Option<String>,
     },
     SyncEvents {
         session_id: String,
@@ -775,6 +927,14 @@ pub enum RequestTag {
     ConfigGetTheme,
     ConfigSetTheme {
         theme: String,
+    },
+    ConfigGetSkin,
+    ConfigSetSkin {
+        skin: String,
+    },
+    ConfigGetPersonality,
+    ConfigSetPersonality {
+        name: String,
     },
     AutoResumeConfig,
     MostRecent {
@@ -933,7 +1093,12 @@ pub struct App {
     pub clarify_lock_supported: bool,
     mcp_poll_in_flight: bool,
     mcp_poll_supported: bool,
+    pub skin: Option<Skin>,
+    pub skin_name: Option<String>,
     pub status_bar: StatusBarMode,
+    pub status_bar_placement: StatusBarPlacement,
+    pub active_sessions: Vec<SessionRow>,
+    pub git_branch: Option<String>,
     pub todos: Option<TodoSnapshot>,
     pub todo_collapsed: bool,
     pub context: Option<ContextUsage>,
@@ -946,6 +1111,7 @@ pub struct App {
     pub turn_started_ms: Option<u64>,
     last_agent_poll_ms: Option<u64>,
     last_stats_poll_ms: Option<u64>,
+    last_active_poll_ms: Option<u64>,
     theme_sync_available: bool,
     theme_env_pinned: bool,
     auto_resume_recent: Option<bool>,
@@ -983,6 +1149,11 @@ impl App {
             .status_bar_mode()
             .and_then(StatusBarMode::parse)
             .unwrap_or_default();
+        let status_bar_placement = options
+            .initial_state
+            .status_bar_position()
+            .and_then(StatusBarPlacement::parse)
+            .unwrap_or_default();
         Self {
             connection: ConnectionState::Connecting,
             session_id: None,
@@ -1018,7 +1189,12 @@ impl App {
             clarify_lock_supported: false,
             mcp_poll_in_flight: false,
             mcp_poll_supported: true,
+            skin: None,
+            skin_name: None,
             status_bar,
+            status_bar_placement,
+            active_sessions: Vec::new(),
+            git_branch: None,
             todos: None,
             todo_collapsed: false,
             context: None,
@@ -1031,6 +1207,7 @@ impl App {
             turn_started_ms: None,
             last_agent_poll_ms: None,
             last_stats_poll_ms: None,
+            last_active_poll_ms: None,
             theme_sync_available: false,
             theme_env_pinned: options.theme_env_pinned,
             auto_resume_recent: options.auto_resume_recent,
@@ -1128,8 +1305,22 @@ impl App {
     }
 
     fn open_session_list(&mut self, include_archived: bool) -> Vec<Effect> {
+        self.open_session_list_filtered(include_archived, false)
+    }
+
+    fn open_session_list_filtered(
+        &mut self,
+        include_archived: bool,
+        include_hidden: bool,
+    ) -> Vec<Effect> {
         self.set_notice("Loading sessions…");
-        let (tag, params) = if include_archived {
+        let (tag, params) = if include_hidden {
+            let mut params = json!({ "limit": 200, "include_hidden": true });
+            if include_archived {
+                params["include_archived"] = json!(true);
+            }
+            (RequestTag::ListSessionsHidden { include_archived }, params)
+        } else if include_archived {
             (
                 RequestTag::ListSessionsIncludeArchived,
                 json!({ "limit": 200, "include_archived": true }),
@@ -1137,11 +1328,26 @@ impl App {
         } else {
             (RequestTag::ListSessions, json!({ "limit": 200 }))
         };
-        vec![Effect::Request {
-            tag,
-            method: "session.list".to_owned(),
-            params,
-        }]
+        vec![
+            Effect::Request {
+                tag,
+                method: "session.list".to_owned(),
+                params,
+            },
+            self.active_sessions_effect(true),
+        ]
+    }
+
+    fn active_sessions_effect(&self, for_picker: bool) -> Effect {
+        let mut params = Map::new();
+        if let Some(session_id) = self.session_id.as_deref() {
+            params.insert("current_session_id".to_owned(), json!(session_id));
+        }
+        Effect::Request {
+            tag: RequestTag::ActiveSessions { for_picker },
+            method: "session.active_list".to_owned(),
+            params: Value::Object(params),
+        }
     }
 
     pub fn session_title(&self) -> Option<&str> {
@@ -1150,6 +1356,54 @@ impl App {
         } else {
             None
         }
+    }
+
+    pub fn branding(&self) -> SkinBranding {
+        self.skin
+            .as_ref()
+            .map(Skin::effective_branding)
+            .unwrap_or_default()
+    }
+
+    pub fn help_text(&self) -> String {
+        help_text_with_header(self.branding().help_header_or_default())
+    }
+
+    pub fn apply_skin_value(&mut self, value: &Value) -> bool {
+        let Some(skin) = Skin::from_value(value) else {
+            return false;
+        };
+        if !skin.name.trim().is_empty() {
+            self.skin_name = Some(skin.name.trim().to_owned());
+        }
+        self.skin = Some(skin);
+        self.reapply_theme();
+        true
+    }
+
+    fn reapply_theme(&mut self) {
+        let base = Theme::from_name(self.theme.name);
+        self.theme = match &self.skin {
+            Some(skin) => base.with_skin(skin),
+            None => base,
+        };
+    }
+
+    fn set_theme_name(&mut self, name: ThemeName) {
+        let base = Theme::from_name(name);
+        self.theme = match &self.skin {
+            Some(skin) => base.with_skin(skin),
+            None => base,
+        };
+    }
+
+    fn refresh_git_branch(&mut self) {
+        let from_info = self.session_info.branch.trim();
+        self.git_branch = if !from_info.is_empty() {
+            Some(from_info.to_owned())
+        } else {
+            crate::dock::git_branch_for_dir(&self.session_info.cwd)
+        };
     }
 
     pub fn set_notice(&mut self, text: impl Into<String>) {
@@ -1444,6 +1698,7 @@ impl App {
         self.now_ms = now_ms;
         self.last_agent_poll_ms = None;
         self.last_stats_poll_ms = None;
+        self.last_active_poll_ms = None;
         self.mcp_poll_in_flight = false;
         self.mcp_poll_supported = true;
         self.notice = None;
@@ -1610,6 +1865,13 @@ impl App {
             self.last_stats_poll_ms = Some(now_ms);
             effects.push(Self::session_stats_effect(&session_id));
         }
+        if self
+            .last_active_poll_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= STATS_POLL_INTERVAL_MS)
+        {
+            self.last_active_poll_ms = Some(now_ms);
+            effects.push(self.active_sessions_effect(false));
+        }
         effects
     }
 
@@ -1727,13 +1989,33 @@ impl App {
         if let GatewayEvent::Ready {
             replay_epoch,
             heartbeat,
-            ..
-        } = &event
+            skin,
+        } = event
         {
             if let Some(epoch) = replay_epoch {
-                self.replay_epoch = Some(epoch.clone());
+                self.replay_epoch = Some(epoch);
             }
-            self.heartbeat = *heartbeat;
+            self.heartbeat = heartbeat;
+            if let Some(skin) = skin {
+                let visual = skin_notice_worthy(&skin);
+                if self.apply_skin_value(&skin) && visual {
+                    self.set_notice(format!(
+                        "Theme skin: {}",
+                        self.skin_name.as_deref().unwrap_or("default")
+                    ));
+                }
+            }
+            return Vec::new();
+        }
+        if let GatewayEvent::SkinChanged { skin } = event {
+            if let Some(skin) = skin
+                && self.apply_skin_value(&skin)
+            {
+                self.set_notice(format!(
+                    "Theme skin: {}",
+                    self.skin_name.as_deref().unwrap_or("default")
+                ));
+            }
             return Vec::new();
         }
         if let GatewayEvent::RequestCancel {
@@ -1775,7 +2057,7 @@ impl App {
             }
         }
         match event {
-            GatewayEvent::Ready { .. } => Vec::new(),
+            GatewayEvent::Ready { .. } | GatewayEvent::SkinChanged { .. } => Vec::new(),
             GatewayEvent::MessageStart { .. } => {
                 self.running = true;
                 if self.turn_started_ms.is_none() {
@@ -1999,6 +2281,19 @@ impl App {
         if !info.version.is_empty() {
             self.session_info.version = info.version;
         }
+        if !info.branch.is_empty() {
+            self.session_info.branch = info.branch;
+        }
+        if !info.release_date.is_empty() {
+            self.session_info.release_date = info.release_date;
+        }
+        if info.update_behind.is_some() {
+            self.session_info.update_behind = info.update_behind;
+        }
+        if info.mcp_connected > 0 {
+            self.session_info.mcp_connected = info.mcp_connected;
+        }
+        self.refresh_git_branch();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2130,6 +2425,11 @@ impl App {
                     id,
                     session_id,
                     kind: PromptKind::Value(ValueUi {
+                        stage: if prompt.save_login {
+                            ValueStage::SaveLoginIdentifier
+                        } else {
+                            ValueStage::Single
+                        },
                         prompt,
                         buffer: String::new(),
                     }),
@@ -2163,16 +2463,366 @@ impl App {
                 }
             },
             RequestTag::ListSessions => match result {
-                Ok(value) => self.apply_session_list(&value, false, false),
+                Ok(value) => self.apply_session_list(&value, false, false, false),
                 Err(error) => {
                     self.append_error(format!("failed to list sessions: {error}"));
                     Vec::new()
                 }
             },
             RequestTag::ListSessionsIncludeArchived => match result {
-                Ok(value) => self.apply_session_list(&value, true, true),
+                Ok(value) => self.apply_session_list(&value, true, false, true),
                 Err(error) => {
                     self.append_error(format!("failed to list sessions: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::ListSessionsHidden { include_archived } => match result {
+                Ok(value) => self.apply_session_list(&value, include_archived, true, true),
+                Err(error) => {
+                    self.append_error(format!("failed to list sessions: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::ActiveSessions { .. } => {
+                if let Ok(value) = result {
+                    let live = parse_active_sessions(&value);
+                    self.active_sessions = live.clone();
+                    if let Some(picker) = self.overlay.as_mut() {
+                        Self::merge_live_rows(&mut picker.rows, &live);
+                        let visible = picker.visible_indices().len();
+                        picker.selected = picker.selected.min(visible.saturating_sub(1));
+                    }
+                }
+                Vec::new()
+            }
+            RequestTag::Title { session_id, title } => match result {
+                Ok(value) => {
+                    let next = value
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                        .or(title);
+                    if self.session_id.as_deref() == Some(session_id.as_str()) {
+                        self.session_info.title = next.clone().unwrap_or_default();
+                    }
+                    if let Some(picker) = self.overlay.as_mut()
+                        && let Some(next) = next.as_deref()
+                        && let Some(row) = picker.rows.iter_mut().find(|row| row.id == session_id)
+                    {
+                        row.title = next.to_owned();
+                    }
+                    let notice = match next {
+                        Some(title) => format!("Session title set to {title}."),
+                        None => "Current session has no title.".to_owned(),
+                    };
+                    self.append_system(notice.clone());
+                    self.set_notice(notice);
+                    Vec::new()
+                }
+                Err(error) => {
+                    self.append_error(format!("/title failed: {error}"));
+                    self.set_notice("Title change failed");
+                    Vec::new()
+                }
+            },
+            RequestTag::Undo { session_id } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(value) => {
+                        let removed = value.get("removed").and_then(Value::as_u64).unwrap_or(0);
+                        if removed == 0 {
+                            self.append_system("Nothing to undo.");
+                            self.set_notice("Nothing to undo");
+                            return Vec::new();
+                        }
+                        let prefill = value
+                            .get("prefill")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.trim().is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                self.transcript
+                                    .iter()
+                                    .rev()
+                                    .find(|entry| entry.role == Role::User)
+                                    .map(|entry| entry.text.clone())
+                            });
+                        self.trim_last_exchange();
+                        if let Some(prefill) = prefill {
+                            self.set_input(prefill);
+                        }
+                        let notice = format!(
+                            "↶ Undid 1 turn ({removed} message(s)). Edit and resubmit, or send a new message."
+                        );
+                        self.append_system(notice.clone());
+                        if let Some(hint) = value
+                            .get("undo_hint")
+                            .and_then(|hint| hint.get("text"))
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.trim().is_empty())
+                        {
+                            self.append_system(hint.to_owned());
+                        }
+                        self.set_notice(notice);
+                        Vec::new()
+                    }
+                    Err(error) => {
+                        self.append_error(format!("/undo failed: {error}"));
+                        self.set_notice("/undo not available on this backend");
+                        Vec::new()
+                    }
+                }
+            }
+            RequestTag::RewindTurns { session_id, turns } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(value) => {
+                        let removed = value
+                            .get("removed")
+                            .and_then(Value::as_u64)
+                            .or_else(|| value.get("turns_undone").and_then(Value::as_u64))
+                            .unwrap_or(0);
+                        for _ in 0..turns {
+                            self.trim_last_exchange();
+                        }
+                        let noun = if turns == 1 { "turn" } else { "turns" };
+                        let notice = format!("↶ Undid {turns} {noun} ({removed} message(s)).");
+                        self.append_system(notice.clone());
+                        self.set_notice(notice);
+                        Vec::new()
+                    }
+                    Err(error) => {
+                        self.append_error(format!("/undo failed: {error}"));
+                        self.set_notice("/undo not available on this backend");
+                        Vec::new()
+                    }
+                }
+            }
+            RequestTag::Compress {
+                session_id,
+                focus_topic,
+                preview,
+                keep_turns,
+                here,
+            } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                let _ = (focus_topic, keep_turns, here);
+                match result {
+                    Ok(value) => {
+                        let mut lines = Vec::new();
+                        if let Some(summary) = value.get("summary") {
+                            let headline = summary
+                                .get("headline")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .trim();
+                            if !headline.is_empty() {
+                                let noop = summary
+                                    .get("noop")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                lines.push(if noop {
+                                    headline.to_owned()
+                                } else {
+                                    format!("✓ {headline}")
+                                });
+                            }
+                            if let Some(token_line) = summary
+                                .get("token_line")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                            {
+                                lines.push(format!("  {}", token_line.trim()));
+                            }
+                            if let Some(note) = summary
+                                .get("note")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                            {
+                                lines.push(format!("  {}", note.trim()));
+                            }
+                        }
+                        if let Some(messages) = value.get("messages")
+                            && let Some(messages) = messages.as_array()
+                            && value.get("info").is_some()
+                        {
+                            let wrapped = json!({ "messages": messages });
+                            let history = parse_session_history(&wrapped);
+                            self.transcript = transcript_from_messages(&history.messages);
+                            self.reasoning_by_entry.clear();
+                            if let Some(info) = value.get("info") {
+                                self.merge_session_info(SessionInfo::from_value(info));
+                            }
+                        }
+                        if let Some(usage) = value.get("usage") {
+                            self.usage = Some(UsageSummary::from_value(usage).unwrap_or_default());
+                        }
+                        let removed = value.get("removed").and_then(Value::as_u64).unwrap_or(0);
+                        if lines.is_empty() {
+                            if let Some(message) = value
+                                .get("message")
+                                .or_else(|| value.get("output"))
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                            {
+                                lines.push(message.trim().to_owned());
+                            } else if preview {
+                                lines.push(format!(
+                                    "Compression preview: {removed} message(s) would be removed."
+                                ));
+                            } else if removed > 0 {
+                                lines.push(format!(
+                                    "✓ Compressed {removed} message(s) out of context."
+                                ));
+                            } else {
+                                lines.push("Nothing to compress.".to_owned());
+                            }
+                        }
+                        let text = lines.join("\n");
+                        self.append_system(text.clone());
+                        self.set_notice(
+                            text.lines().next().unwrap_or("Compression done").to_owned(),
+                        );
+                        Vec::new()
+                    }
+                    Err(error) => {
+                        self.append_error(format!("/compress failed: {error}"));
+                        self.set_notice("/compress not available on this backend");
+                        Vec::new()
+                    }
+                }
+            }
+            RequestTag::BranchSession { session_id, name } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(value) => {
+                        let child = value
+                            .get("session_id")
+                            .or_else(|| value.get("branched_session_id"))
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.trim().is_empty())
+                            .map(str::to_owned);
+                        let Some(child) = child else {
+                            self.append_error("branch failed: response carried no session_id");
+                            self.set_notice("Branch failed");
+                            return Vec::new();
+                        };
+                        let title = value
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .filter(|title| !title.trim().is_empty())
+                            .unwrap_or(if name.trim().is_empty() {
+                                "branch"
+                            } else {
+                                name.trim()
+                            });
+                        let count = value
+                            .get("message_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        self.append_system(format!(
+                            "⑂ Branched to {title} ({count} message(s) copied)"
+                        ));
+                        self.set_notice("Switching to branch…");
+                        vec![self.resume_effect(child, false, true)]
+                    }
+                    Err(error) => {
+                        self.append_error(format!("/branch failed: {error}"));
+                        self.set_notice("/branch not available on this backend");
+                        Vec::new()
+                    }
+                }
+            }
+            RequestTag::SetSessionHidden { session_id, hidden } => match result {
+                Ok(value) => {
+                    let hidden = value
+                        .get("hidden")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(hidden);
+                    if let Some(picker) = self.overlay.as_mut() {
+                        if let Some(row) = picker.rows.iter_mut().find(|row| row.id == session_id) {
+                            row.hidden = hidden;
+                            picker.marked.remove(&session_id);
+                        }
+                        let visible = picker.visible_indices().len();
+                        picker.selected = picker.selected.min(visible.saturating_sub(1));
+                        picker.status = Some(format!(
+                            "{} {}",
+                            if hidden { "Hidden" } else { "Unhidden" },
+                            short_id(&session_id)
+                        ));
+                    }
+                    if let Some(row) = self
+                        .active_sessions
+                        .iter_mut()
+                        .find(|row| row.id == session_id)
+                    {
+                        row.hidden = hidden;
+                    }
+                    self.set_notice(format!(
+                        "{} session {}",
+                        if hidden { "Hidden" } else { "Unhidden" },
+                        short_id(&session_id)
+                    ));
+                    Vec::new()
+                }
+                Err(error) => {
+                    if let Some(picker) = self.overlay.as_mut() {
+                        picker.status = Some(format!("Hidden toggle failed: {error}"));
+                    }
+                    self.append_error(format!("session.set_hidden failed: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::ClosePickerLive { session_id } => match result {
+                Ok(value) => {
+                    let closed = value
+                        .get("closed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if closed && self.session_id.as_deref() == Some(session_id.as_str()) {
+                        self.overlay = None;
+                        self.active_sessions.retain(|row| row.id != session_id);
+                        self.set_notice("Closed current live session; starting a new session…");
+                        return self.start_new_session(None);
+                    }
+                    if let Some(picker) = self.overlay.as_mut() {
+                        if closed {
+                            picker.rows.retain(|row| row.id != session_id);
+                            picker.marked.remove(&session_id);
+                        }
+                        picker.status = Some(if closed {
+                            format!("Closed live session {}", short_id(&session_id))
+                        } else {
+                            "Session was not live or already closed".to_owned()
+                        });
+                    }
+                    if closed {
+                        self.active_sessions.retain(|row| row.id != session_id);
+                        self.set_notice(format!("Closed live session {}", short_id(&session_id)));
+                        if let Some(messages) = value.get("messages").and_then(Value::as_array) {
+                            for message in messages.iter().filter_map(Value::as_str) {
+                                self.append_system(message.to_owned());
+                            }
+                        }
+                    }
+                    Vec::new()
+                }
+                Err(error) => {
+                    if let Some(picker) = self.overlay.as_mut() {
+                        picker.status = Some(format!("Close failed: {error}"));
+                    }
+                    self.append_error(format!("session.close failed: {error}"));
                     Vec::new()
                 }
             },
@@ -2348,7 +2998,11 @@ impl App {
                 }
                 Vec::new()
             }
-            RequestTag::Submit { session_id, text } => {
+            RequestTag::Submit {
+                session_id,
+                text,
+                display,
+            } => {
                 if self.session_id.as_deref() != Some(session_id.as_str()) {
                     return Vec::new();
                 }
@@ -2367,6 +3021,9 @@ impl App {
                         Vec::new()
                     }
                     Err(error) => {
+                        if let Some(display) = display.as_deref() {
+                            self.remove_optimistic_user(display);
+                        }
                         self.remove_optimistic_user(&text);
                         if error.code == 4009 {
                             self.queued.push_back(text);
@@ -2406,7 +3063,33 @@ impl App {
                     return Vec::new();
                 }
                 match result {
-                    Ok(value) => self.apply_slash_payload(&value),
+                    Ok(value) => {
+                        if value.get("type").and_then(Value::as_str) == Some("alias")
+                            && let Some(target) = value
+                                .get("target")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|target| !target.is_empty())
+                        {
+                            let mut parts = command.splitn(2, char::is_whitespace);
+                            let original = parts.next().unwrap_or_default();
+                            let arg = parts.next().unwrap_or_default().trim();
+                            if target
+                                .trim_start_matches('/')
+                                .eq_ignore_ascii_case(original)
+                            {
+                                self.append_error(format!("alias loop: /{original} → /{target}"));
+                                return Vec::new();
+                            }
+                            let text = if arg.is_empty() {
+                                format!("/{target}")
+                            } else {
+                                format!("/{target} {arg}")
+                            };
+                            return self.handle_slash(&text);
+                        }
+                        self.apply_slash_payload(&value)
+                    }
                     Err(error) if should_fallback_to_dispatch(&error) => {
                         let body = command.trim_start_matches('/');
                         let mut parts = body.splitn(2, char::is_whitespace);
@@ -2448,9 +3131,28 @@ impl App {
                 if self.session_id.as_deref() != Some(session_id.as_str()) {
                     return Vec::new();
                 }
-                let _ = arg;
                 match result {
-                    Ok(value) => self.apply_slash_payload(&value),
+                    Ok(value) => {
+                        if value.get("type").and_then(Value::as_str) == Some("alias")
+                            && let Some(target) = value
+                                .get("target")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|target| !target.is_empty())
+                        {
+                            if target.trim_start_matches('/').eq_ignore_ascii_case(&name) {
+                                self.append_error(format!("alias loop: /{name} → /{target}"));
+                                return Vec::new();
+                            }
+                            let text = if arg.trim().is_empty() {
+                                format!("/{target}")
+                            } else {
+                                format!("/{target} {}", arg.trim())
+                            };
+                            return self.handle_slash(&text);
+                        }
+                        self.apply_slash_payload(&value)
+                    }
                     Err(error) => {
                         self.append_error(format!("/{name} failed: {error}"));
                         self.set_notice(format!("/{name} not available on this backend"));
@@ -2823,7 +3525,7 @@ impl App {
                         && !self.theme_env_pinned
                         && let Some(name) = ThemeName::parse(&value_word)
                     {
-                        self.theme = Theme::from_name(name);
+                        self.set_theme_name(name);
                         self.persisted_state.set_theme(name);
                         return self.save_state_effects();
                     }
@@ -2838,6 +3540,96 @@ impl App {
                 }
                 Err(error) => {
                     self.append_system(format!("Theme config sync failed: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::ConfigGetSkin => match result {
+                Ok(value) => {
+                    let skin = value
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or("default")
+                        .to_owned();
+                    self.skin_name = Some(skin.clone());
+                    if let Some(payload) = value.get("skin") {
+                        self.apply_skin_value(payload);
+                    }
+                    let notice = format!("Skin: {skin}");
+                    self.append_system(notice.clone());
+                    self.set_notice(notice);
+                    Vec::new()
+                }
+                Err(error) => {
+                    self.append_error(format!("config.get skin failed: {error}"));
+                    self.set_notice("Skin lookup failed");
+                    Vec::new()
+                }
+            },
+            RequestTag::ConfigSetSkin { skin } => match result {
+                Ok(value) => {
+                    let next = value
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or(skin);
+                    self.skin_name = Some(next.clone());
+                    if let Some(payload) = value.get("skin") {
+                        self.apply_skin_value(payload);
+                    }
+                    let notice = format!("Skin → {next}");
+                    self.append_system(notice.clone());
+                    self.set_notice(notice);
+                    Vec::new()
+                }
+                Err(error) => {
+                    self.append_error(format!("config.set skin failed: {error}"));
+                    self.set_notice("Skin switch failed");
+                    Vec::new()
+                }
+            },
+            RequestTag::ConfigGetPersonality => match result {
+                Ok(value) => {
+                    let personality = value
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("none")
+                        .to_owned();
+                    let notice = format!("Personality: {personality}");
+                    self.append_system(notice.clone());
+                    self.set_notice(notice);
+                    Vec::new()
+                }
+                Err(error) => {
+                    self.append_error(format!("config.get personality failed: {error}"));
+                    self.set_notice("Personality lookup failed");
+                    Vec::new()
+                }
+            },
+            RequestTag::ConfigSetPersonality { name } => match result {
+                Ok(value) => {
+                    let next = value
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(if name.trim().is_empty() {
+                            "none"
+                        } else {
+                            name.trim()
+                        })
+                        .to_owned();
+                    let notice = format!("Personality set to {next}.");
+                    self.append_system(notice.clone());
+                    self.set_notice(format!("Personality: {next}"));
+                    Vec::new()
+                }
+                Err(error) => {
+                    self.append_error(format!("config.set personality failed: {error}"));
+                    self.set_notice("Personality change failed");
                     Vec::new()
                 }
             },
@@ -3095,6 +3887,7 @@ impl App {
         self.session_id = Some(created.session_id.clone());
         self.recovery_target = Some(created.session_id.clone());
         self.session_info = created.info;
+        self.refresh_git_branch();
         if self.session_info.title.is_empty() {
             // Keep whatever title came back; `/new [title]` is reflected by the
             // gateway when it assigns one, otherwise the footer falls back to id.
@@ -3323,6 +4116,14 @@ impl App {
     }
 
     pub fn submit_prompt(&mut self, text: String) -> Vec<Effect> {
+        self.submit_prompt_with_display(text, None)
+    }
+
+    pub fn submit_prompt_with_display(
+        &mut self,
+        text: String,
+        display: Option<String>,
+    ) -> Vec<Effect> {
         let Some(session_id) = self.session_id.clone() else {
             self.append_system("No active session yet; wait for connection or run /new.");
             return Vec::new();
@@ -3335,7 +4136,11 @@ impl App {
             ));
             return self.queue_save_effects();
         }
-        self.transcript.push(TranscriptEntry::user(text.clone()));
+        let visible = match display.as_deref() {
+            Some(text) if !text.trim().is_empty() => text.to_owned(),
+            _ => text.clone(),
+        };
+        self.transcript.push(TranscriptEntry::user(visible));
         self.scroll_from_bottom = 0;
         self.focused_entry = None;
         self.set_notice("Sending prompt…");
@@ -3343,10 +4148,26 @@ impl App {
             tag: RequestTag::Submit {
                 session_id: session_id.clone(),
                 text: text.clone(),
+                display,
             },
             method: "prompt.submit".to_owned(),
             params: json!({ "session_id": session_id, "text": text }),
         }]
+    }
+
+    fn trim_last_exchange(&mut self) {
+        let Some(user_index) = self
+            .transcript
+            .iter()
+            .rposition(|entry| entry.role == Role::User)
+        else {
+            return;
+        };
+        self.transcript.truncate(user_index);
+        self.reasoning_by_entry
+            .retain(|index, _| *index < user_index);
+        self.scroll_from_bottom = 0;
+        self.focused_entry = None;
     }
 
     fn start_new_session(&mut self, title: Option<String>) -> Vec<Effect> {
@@ -3660,19 +4481,42 @@ impl App {
         }
     }
 
+    fn merge_live_rows(rows: &mut Vec<SessionRow>, live: &[SessionRow]) {
+        let live_ids: BTreeSet<String> = live.iter().map(|row| row.id.clone()).collect();
+        rows.retain(|row| !row.live && !live_ids.contains(&row.id));
+        let mut merged = live.to_vec();
+        merged.extend(rows.drain(..));
+        *rows = merged;
+    }
+
     fn apply_session_list(
         &mut self,
         value: &Value,
         include_archived: bool,
+        include_hidden: bool,
         preserve: bool,
     ) -> Vec<Effect> {
-        let rows = parse_session_list(value);
+        let mut rows = parse_session_list(value);
+        let existing_live: Vec<SessionRow> = self
+            .overlay
+            .as_ref()
+            .map(|picker| picker.rows.iter().filter(|row| row.live).cloned().collect())
+            .unwrap_or_default();
+        let live_source = if existing_live.is_empty() {
+            &self.active_sessions
+        } else {
+            &existing_live
+        };
+        if !live_source.is_empty() {
+            Self::merge_live_rows(&mut rows, live_source);
+        }
         if preserve {
             if let Some(picker) = self.overlay.as_mut() {
                 let known: BTreeSet<String> = rows.iter().map(|row| row.id.clone()).collect();
                 picker.marked.retain(|id| known.contains(id));
                 picker.rows = rows;
                 picker.include_archived = include_archived;
+                picker.include_hidden = include_hidden;
                 let visible = picker.visible_indices().len();
                 picker.selected = picker.selected.min(visible.saturating_sub(1));
                 picker.status = None;
@@ -3680,6 +4524,7 @@ impl App {
                 self.overlay = Some(SessionPickerState {
                     rows,
                     include_archived,
+                    include_hidden,
                     ..Default::default()
                 });
             }
@@ -3687,11 +4532,12 @@ impl App {
             self.overlay = Some(SessionPickerState {
                 rows,
                 include_archived,
+                include_hidden,
                 ..Default::default()
             });
         }
         self.set_notice(
-            "Pick a stored session (Enter resume · / search · r rename · a archive · d delete · e export · n new · Esc cancel)",
+            "Pick a session (Enter resume/switch · / search · r rename · a archive · H hide · h hidden · g group · c close live · d delete · e export · n new · Esc cancel)",
         );
         Vec::new()
     }
@@ -3822,7 +4668,8 @@ impl App {
         let mut start_new = false;
         let mut resume_target: Option<String> = None;
         let mut rename_start = false;
-        let mut toggle_archived = false;
+        let mut reload_list = false;
+        let mut close_live: Option<String> = None;
         let mut effects: Vec<Effect> = Vec::new();
         {
             let Some(picker) = self.overlay.as_mut() else {
@@ -3877,6 +4724,72 @@ impl App {
                 }
                 KeyCode::Char('r' | 'R') if !ctrl => {
                     rename_start = true;
+                }
+                KeyCode::Char('h') if !ctrl => {
+                    picker.include_hidden = !picker.include_hidden;
+                    picker.selected = 0;
+                    picker.status = Some(if picker.include_hidden {
+                        "Loading hidden sessions…".to_owned()
+                    } else {
+                        "Hidden sessions hidden".to_owned()
+                    });
+                    reload_list = true;
+                }
+                KeyCode::Char('H') if !ctrl => {
+                    let targets = picker.marked_or_selected_rows();
+                    if targets.is_empty() {
+                        picker.status = Some("No session selected".to_owned());
+                    } else {
+                        let hide = targets.iter().any(|row| !row.hidden);
+                        for row in &targets {
+                            effects.push(Effect::Request {
+                                tag: RequestTag::SetSessionHidden {
+                                    session_id: row.id.clone(),
+                                    hidden: hide,
+                                },
+                                method: "session.set_hidden".to_owned(),
+                                params: json!({ "session_id": row.id, "hidden": hide }),
+                            });
+                        }
+                        picker.marked.clear();
+                        picker.status = Some(format!(
+                            "{} {} session{}…",
+                            if hide { "Hiding" } else { "Unhiding" },
+                            targets.len(),
+                            if targets.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                KeyCode::Char('g') if !ctrl => {
+                    picker.group_lineage = !picker.group_lineage;
+                    picker.selected = 0;
+                    picker.status = Some(if picker.group_lineage {
+                        "Lineage grouping on".to_owned()
+                    } else {
+                        "Lineage grouping off".to_owned()
+                    });
+                }
+                KeyCode::Char('c') if !ctrl => {
+                    if let Some(row) = picker.selected_row()
+                        && row.live
+                    {
+                        let id = row.id.clone();
+                        picker.status = Some(format!("Closing live session {}…", short_id(&id)));
+                        close_live = Some(id);
+                    } else {
+                        picker.status = Some("Select a live session to close".to_owned());
+                    }
+                }
+                KeyCode::Char('d' | 'D') if ctrl => {
+                    if let Some(row) = picker.selected_row()
+                        && row.live
+                    {
+                        let id = row.id.clone();
+                        picker.status = Some(format!("Closing live session {}…", short_id(&id)));
+                        close_live = Some(id);
+                    } else {
+                        picker.status = Some("Select a live session to close".to_owned());
+                    }
                 }
                 KeyCode::Char('a' | 'A') if !ctrl => {
                     let targets: Vec<SessionRow> = picker
@@ -3940,7 +4853,7 @@ impl App {
                     } else {
                         "Showing active sessions".to_owned()
                     });
-                    toggle_archived = picker.include_archived;
+                    reload_list = true;
                 }
                 KeyCode::Char('d' | 'D') if !ctrl => {
                     let targets = picker.marked_or_selected_rows();
@@ -4015,8 +4928,22 @@ impl App {
             self.notice = Some(format!("Resuming {}…", short_id(&target)));
             return vec![self.resume_effect(target, false, true)];
         }
-        if toggle_archived {
-            effects.extend(self.open_session_list(true));
+        if let Some(session_id) = close_live {
+            return vec![Effect::Request {
+                tag: RequestTag::ClosePickerLive {
+                    session_id: session_id.clone(),
+                },
+                method: "session.close".to_owned(),
+                params: json!({ "session_id": session_id }),
+            }];
+        }
+        if reload_list {
+            let (include_archived, include_hidden) = self
+                .overlay
+                .as_ref()
+                .map(|picker| (picker.include_archived, picker.include_hidden))
+                .unwrap_or((false, false));
+            effects.extend(self.open_session_list_filtered(include_archived, include_hidden));
             return effects;
         }
         if !effects.is_empty() {
@@ -4445,7 +5372,7 @@ impl App {
                 self.set_notice(notice);
                 Vec::new()
             }
-            Some("send") => {
+            Some("send") | Some("skill") => {
                 let notice = value
                     .get("notice")
                     .and_then(Value::as_str)
@@ -4460,7 +5387,12 @@ impl App {
                     .and_then(Value::as_str)
                     .filter(|text| !text.trim().is_empty())
                 {
-                    self.submit_prompt(message.to_owned())
+                    let display = value
+                        .get("display")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.trim().is_empty())
+                        .map(str::to_owned);
+                    self.submit_prompt_with_display(message.to_owned(), display)
                 } else {
                     Vec::new()
                 }
@@ -5296,12 +6228,223 @@ impl App {
         let args = parts.next().unwrap_or_default().trim().to_owned();
         match command.as_str() {
             "help" => {
-                self.append_system(help_text());
+                self.append_system(self.help_text());
                 Vec::new()
             }
             "keys" | "hotkeys" => self.open_help_panel(),
             "search" | "find" => self.search_panel_effect(args),
             "quit" | "exit" => vec![Effect::Quit],
+            "active" | "switcher" => {
+                if !args.is_empty() {
+                    self.append_system("Usage: /active");
+                    return Vec::new();
+                }
+                self.open_session_list(false)
+            }
+            "title" => {
+                let Some(session_id) = self.session_id.clone() else {
+                    self.append_system("No active session yet.");
+                    return Vec::new();
+                };
+                let title = args.trim();
+                let title = (!title.is_empty()).then(|| title.to_owned());
+                let mut params = json!({ "session_id": session_id });
+                if let Some(title) = title.as_deref() {
+                    params["title"] = json!(title);
+                }
+                self.set_notice(if title.is_some() {
+                    "Updating session title…"
+                } else {
+                    "Reading session title…"
+                });
+                vec![Effect::Request {
+                    tag: RequestTag::Title { session_id, title },
+                    method: "session.title".to_owned(),
+                    params,
+                }]
+            }
+            "undo" => {
+                let Some(session_id) = self.session_id.clone() else {
+                    self.append_system("No active session yet.");
+                    return Vec::new();
+                };
+                let trimmed = args.trim();
+                let turns = if trimmed.is_empty() {
+                    1usize
+                } else {
+                    match trimmed.parse::<usize>() {
+                        Ok(value) if value > 0 => value,
+                        _ => {
+                            self.append_system("Usage: /undo [N]");
+                            return Vec::new();
+                        }
+                    }
+                };
+                if turns == 1 {
+                    self.set_notice("Undoing last turn…");
+                    return vec![Effect::Request {
+                        tag: RequestTag::Undo {
+                            session_id: session_id.clone(),
+                        },
+                        method: "session.undo".to_owned(),
+                        params: json!({ "session_id": session_id }),
+                    }];
+                }
+                self.set_notice(format!("Undoing {turns} turns…"));
+                vec![Effect::Request {
+                    tag: RequestTag::RewindTurns {
+                        session_id: session_id.clone(),
+                        turns,
+                    },
+                    method: "session.mutate".to_owned(),
+                    params: json!({
+                        "session_id": session_id,
+                        "operation": "rewind",
+                        "payload": { "turns": turns },
+                    }),
+                }]
+            }
+            "backtrack" => {
+                let Some(session_id) = self.session_id.clone() else {
+                    self.append_system("No active session yet.");
+                    return Vec::new();
+                };
+                let command = if args.is_empty() {
+                    "rewind".to_owned()
+                } else {
+                    format!("rewind {}", args.trim())
+                };
+                self.set_notice("Backtracking…");
+                vec![Effect::Request {
+                    tag: RequestTag::SlashExec {
+                        session_id: session_id.clone(),
+                        command: command.clone(),
+                    },
+                    method: "slash.exec".to_owned(),
+                    params: json!({
+                        "session_id": session_id,
+                        "command": command,
+                    }),
+                }]
+            }
+            "fork" => {
+                let Some(session_id) = self.session_id.clone() else {
+                    self.append_system("No active session yet.");
+                    return Vec::new();
+                };
+                let name = args.trim().trim_start_matches("--here").trim().to_owned();
+                let mut params = json!({ "session_id": session_id });
+                if !name.is_empty() {
+                    params["name"] = json!(name);
+                }
+                self.set_notice("Creating branch…");
+                vec![Effect::Request {
+                    tag: RequestTag::BranchSession { session_id, name },
+                    method: "session.branch".to_owned(),
+                    params,
+                }]
+            }
+            "skin" => {
+                let value = args.trim();
+                if value.is_empty() {
+                    self.set_notice("Reading skin…");
+                    vec![Effect::Request {
+                        tag: RequestTag::ConfigGetSkin,
+                        method: "config.get".to_owned(),
+                        params: json!({ "key": "skin" }),
+                    }]
+                } else {
+                    let skin = value.to_owned();
+                    self.set_notice(format!("Switching skin to {skin}…"));
+                    vec![Effect::Request {
+                        tag: RequestTag::ConfigSetSkin { skin: skin.clone() },
+                        method: "config.set".to_owned(),
+                        params: json!({ "key": "skin", "value": skin }),
+                    }]
+                }
+            }
+            "personality" => {
+                let value = args.trim();
+                if value.is_empty() {
+                    self.set_notice("Reading personality…");
+                    return vec![Effect::Request {
+                        tag: RequestTag::ConfigGetPersonality,
+                        method: "config.get".to_owned(),
+                        params: json!({ "key": "personality" }),
+                    }];
+                }
+                let name = value.to_owned();
+                let mut params = json!({ "key": "personality", "value": name });
+                if let Some(session_id) = self.session_id.as_deref() {
+                    params["session_id"] = json!(session_id);
+                }
+                self.set_notice(format!("Setting personality to {name}…"));
+                vec![Effect::Request {
+                    tag: RequestTag::ConfigSetPersonality { name: name.clone() },
+                    method: "config.set".to_owned(),
+                    params,
+                }]
+            }
+            "worktree" => {
+                let Some(session_id) = self.session_id.clone() else {
+                    self.append_system("No active session yet.");
+                    return Vec::new();
+                };
+                let command = if args.is_empty() {
+                    "worktree".to_owned()
+                } else {
+                    format!("worktree {}", args.trim())
+                };
+                self.set_notice("Running worktree command…");
+                vec![Effect::Request {
+                    tag: RequestTag::SlashExec {
+                        session_id: session_id.clone(),
+                        command: command.clone(),
+                    },
+                    method: "slash.exec".to_owned(),
+                    params: json!({
+                        "session_id": session_id,
+                        "command": command,
+                    }),
+                }]
+            }
+            "compress" if !args.trim().is_empty() => {
+                let Some(session_id) = self.session_id.clone() else {
+                    self.append_system("No active session yet.");
+                    return Vec::new();
+                };
+                let parsed = parse_compress_request(&args);
+                let mut params = Map::new();
+                params.insert("session_id".to_owned(), json!(session_id));
+                if let Some(focus) = parsed.focus_topic.as_deref() {
+                    params.insert("focus_topic".to_owned(), json!(focus));
+                }
+                if parsed.preview {
+                    params.insert("preview".to_owned(), json!(true));
+                }
+                if parsed.here {
+                    params.insert("here".to_owned(), json!(true));
+                }
+                if let Some(keep) = parsed.keep_turns {
+                    params.insert("keep_turns".to_owned(), json!(keep));
+                }
+                self.set_notice(if parsed.preview {
+                    "Previewing compression…"
+                } else {
+                    "Compressing conversation…"
+                });
+                vec![Effect::Request {
+                    tag: RequestTag::Compress {
+                        session_id,
+                        focus_topic: parsed.focus_topic,
+                        preview: parsed.preview,
+                        keep_turns: parsed.keep_turns,
+                        here: parsed.here,
+                    },
+                    method: "session.compress".to_owned(),
+                    params: Value::Object(params),
+                }]
+            }
             "new" | "clear" | "reset" => self.start_new_session((!args.is_empty()).then_some(args)),
             "resume" | "sessions" => {
                 if args.is_empty() {
@@ -5393,7 +6536,7 @@ impl App {
                 }
                 match ThemeName::parse(value) {
                     Some(name) => {
-                        self.theme = Theme::from_name(name);
+                        self.set_theme_name(name);
                         self.persisted_state.set_theme(name);
                         let label = self.theme.name.label();
                         let resolved = self.theme.resolved.label();
@@ -5582,27 +6725,61 @@ impl App {
                 }
             }
             "statusbar" => {
-                let value = args.trim();
+                let value = args.trim().to_ascii_lowercase();
                 if value.is_empty() {
                     self.append_system(format!(
-                        "Status bar: {} (usage: /statusbar [full|compact|off])",
-                        self.status_bar.label()
+                        "Status bar: {} · {} (usage: /statusbar [full|compact|off|top|bottom|toggle])",
+                        self.status_bar.label(),
+                        self.status_bar_placement.label()
                     ));
                     return Vec::new();
                 }
-                match StatusBarMode::parse(value) {
-                    Some(mode) => {
-                        self.status_bar = mode;
-                        self.persisted_state.set_status_bar(mode.label());
-                        self.set_notice(format!("Status bar: {}", mode.label()));
-                        self.append_system(format!("Status bar set to {}.", mode.label()));
-                        self.save_state_effects()
+                let mut changed = false;
+                match value.as_str() {
+                    "top" | "on" | "up" => {
+                        self.status_bar_placement = StatusBarPlacement::Top;
+                        if matches!(self.status_bar, StatusBarMode::Off) {
+                            self.status_bar = StatusBarMode::Full;
+                        }
+                        changed = true;
                     }
-                    None => {
-                        self.append_system("Usage: /statusbar [full|compact|off]");
-                        Vec::new()
+                    "bottom" | "down" => {
+                        self.status_bar_placement = StatusBarPlacement::Bottom;
+                        if matches!(self.status_bar, StatusBarMode::Off) {
+                            self.status_bar = StatusBarMode::Full;
+                        }
+                        changed = true;
+                    }
+                    "toggle" => {
+                        self.status_bar = if matches!(self.status_bar, StatusBarMode::Off) {
+                            StatusBarMode::Full
+                        } else {
+                            StatusBarMode::Off
+                        };
+                        changed = true;
+                    }
+                    other => {
+                        if let Some(mode) = StatusBarMode::parse(other) {
+                            self.status_bar = mode;
+                            changed = true;
+                        }
                     }
                 }
+                if !changed {
+                    self.append_system("Usage: /statusbar [full|compact|off|top|bottom|toggle]");
+                    return Vec::new();
+                }
+                self.persisted_state.set_status_bar(self.status_bar.label());
+                self.persisted_state
+                    .set_status_bar_position(self.status_bar_placement.label());
+                let notice = format!(
+                    "Status bar: {} · {}",
+                    self.status_bar.label(),
+                    self.status_bar_placement.label()
+                );
+                self.set_notice(notice.clone());
+                self.append_system(format!("{notice}."));
+                self.save_state_effects()
             }
             "model" if args.is_empty() => self.open_model_picker(),
             _ => {
@@ -6155,7 +7332,45 @@ impl ValueUi {
             return Some(json!({ "value": "" }));
         }
         match key.code {
-            KeyCode::Enter => Some(json!({ "value": self.buffer })),
+            KeyCode::Enter => match &self.stage {
+                ValueStage::Single => Some(json!({ "value": self.buffer })),
+                ValueStage::SaveLoginIdentifier => {
+                    let identifier = self.buffer.trim().to_owned();
+                    if identifier.is_empty() {
+                        return Some(json!({ "value": "" }));
+                    }
+                    let site = self
+                        .prompt
+                        .label
+                        .trim()
+                        .strip_prefix("Save login for ")
+                        .or_else(|| self.prompt.label.trim().strip_prefix("Save login"))
+                        .unwrap_or(self.prompt.label.trim())
+                        .to_owned();
+                    self.prompt.label = format!("Password for {identifier}");
+                    self.prompt.detail = Some(if site.is_empty() {
+                        "Save login".to_owned()
+                    } else {
+                        format!("Save login for {site}")
+                    });
+                    self.prompt.masked = true;
+                    self.buffer.clear();
+                    self.stage = ValueStage::SaveLoginPassword { identifier };
+                    None
+                }
+                ValueStage::SaveLoginPassword { identifier } => {
+                    if self.buffer.trim().is_empty() {
+                        return Some(json!({ "value": "" }));
+                    }
+                    let answer = json!({
+                        "identifier": identifier,
+                        "password": self.buffer,
+                    });
+                    let encoded = answer.to_string();
+                    self.buffer.clear();
+                    Some(json!({ "value": encoded }))
+                }
+            },
             KeyCode::Backspace => {
                 self.buffer.pop();
                 None
@@ -6398,7 +7613,11 @@ fn search_transcript_matches(transcript: &[TranscriptEntry], query: &str) -> Vec
 }
 
 pub fn help_text() -> String {
-    let mut lines = vec!["Local commands:".to_owned()];
+    help_text_with_header("Local commands")
+}
+
+pub fn help_text_with_header(header: &str) -> String {
+    let mut lines = vec![format!("{header}:")];
     for command in SLASH_COMMANDS {
         let args = if command.args_hint.is_empty() {
             String::new()
@@ -6427,9 +7646,65 @@ pub fn help_text() -> String {
         "Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · \\+Enter continue line · Tab complete · Up/Down palette, queue edit or history · PgUp/PgDn scroll · Ctrl+Home/End top/bottom · Ctrl+F search · Ctrl+O models · Ctrl+X sessions/remove queue row · Ctrl+P paste chip or palette · Ctrl+R agents dock · Ctrl+G/Alt+G $EDITOR · /keys panel · Ctrl+C interrupt/clear/exit · Ctrl+D exit · Ctrl+L new session".to_owned(),
     );
     lines.push(
-        "Backend slash commands fall through to slash.exec; use /help there for the server catalog. `!cmd` uses shell.exec, which is not ported by hermes-rpc.".to_owned(),
+        "Backend slash commands fall through to slash.exec; use /help there for the server catalog. /compress accepts [here [N] | focus topic | --preview|--dry-run]. /fork branches through session.branch; /worktree delegates to slash.exec. `!cmd` uses shell.exec, which is not ported by hermes-rpc.".to_owned(),
     );
     lines.join("\n")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ParsedCompressRequest {
+    focus_topic: Option<String>,
+    preview: bool,
+    here: bool,
+    keep_turns: Option<usize>,
+}
+
+fn parse_compress_request(raw: &str) -> ParsedCompressRequest {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut parsed = ParsedCompressRequest::default();
+    let mut remaining = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "--preview" | "--dry-run" => parsed.preview = true,
+            "here" => {
+                parsed.here = true;
+                if let Some(next) = tokens.get(index + 1)
+                    && let Ok(count) = next.parse::<usize>()
+                    && count > 0
+                {
+                    parsed.keep_turns = Some(count);
+                    index += 1;
+                } else if parsed.keep_turns.is_none() {
+                    parsed.keep_turns = Some(2);
+                }
+            }
+            "--keep" | "-n" => {
+                if let Some(next) = tokens.get(index + 1)
+                    && let Ok(count) = next.parse::<usize>()
+                    && count > 0
+                {
+                    parsed.keep_turns = Some(count);
+                    index += 1;
+                }
+            }
+            "focus" => {
+                let rest = tokens[index + 1..].join(" ");
+                if !rest.trim().is_empty() {
+                    parsed.focus_topic = Some(rest.trim().to_owned());
+                }
+                break;
+            }
+            _ => remaining.push(token),
+        }
+        index += 1;
+    }
+    if parsed.focus_topic.is_none() && !remaining.is_empty() {
+        parsed.focus_topic = Some(remaining.join(" "));
+    }
+    parsed
 }
 
 pub fn short_id(session_id: &str) -> String {
@@ -6444,6 +7719,22 @@ pub fn short_id(session_id: &str) -> String {
 fn short_agent_id_label(id: &str, agents: &[SubagentEntry]) -> String {
     let ids: Vec<String> = agents.iter().map(|agent| agent.id.clone()).collect();
     crate::dock::short_agent_id(id, &ids)
+}
+
+fn skin_notice_worthy(value: &Value) -> bool {
+    let has_entries = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_object)
+            .is_some_and(|object| !object.is_empty())
+    };
+    has_entries("colors") || has_entries("branding") || {
+        value
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|name| !name.is_empty() && !name.eq_ignore_ascii_case("default"))
+    }
 }
 
 fn byte_index(text: &str, char_index: usize) -> usize {

@@ -157,6 +157,87 @@ impl Theme {
             palette: if light { LIGHT_PALETTE } else { DARK_PALETTE },
         }
     }
+
+    /// Apply a gateway skin palette over the base theme, respecting paired
+    /// light/dark overlays and skin-authored background polarity.
+    pub fn with_skin(self, skin: &crate::skin::Skin) -> Self {
+        let resolved = match skin.background_is_light() {
+            Some(true) => ThemeName::Light,
+            Some(false) => ThemeName::Dark,
+            None => self.resolved,
+        };
+        let base = if resolved == ThemeName::Light {
+            LIGHT_PALETTE
+        } else {
+            DARK_PALETTE
+        };
+        let colors = skin.merged_colors(resolved == ThemeName::Light);
+        let hex = |key: &str| -> Option<Color> {
+            colors
+                .get(key)
+                .and_then(|value| crate::skin::parse_hex(value))
+                .map(|(r, g, b)| Color::Rgb(r, g, b))
+        };
+        let accent = hex("ui_accent").or_else(|| hex("banner_accent"));
+        let label = hex("ui_label");
+        let primary = hex("ui_primary").or_else(|| hex("banner_title"));
+        let muted = hex("banner_dim")
+            .or_else(|| hex("status_bar_dim"))
+            .or_else(|| hex("ui_border"));
+        let palette = Palette {
+            user: hex("session_label")
+                .or(label)
+                .or(accent)
+                .unwrap_or(base.user),
+            assistant: hex("ui_ok")
+                .or_else(|| hex("status_bar_good"))
+                .unwrap_or(base.assistant),
+            system: hex("ui_warn")
+                .or_else(|| hex("status_bar_warn"))
+                .unwrap_or(base.system),
+            system_text: hex("ui_text")
+                .or_else(|| hex("banner_text"))
+                .unwrap_or(base.system_text),
+            tool: hex("ui_tool").or(muted).unwrap_or(base.tool),
+            error: hex("ui_error")
+                .or_else(|| hex("status_bar_critical"))
+                .unwrap_or(base.error),
+            accent: accent.unwrap_or(base.accent),
+            muted: muted.unwrap_or(base.muted),
+            heading: primary.or(accent).unwrap_or(base.heading),
+            bullet: accent.unwrap_or(base.bullet),
+            quote: muted.unwrap_or(base.quote),
+            code: hex("ui_text")
+                .or_else(|| hex("banner_text"))
+                .unwrap_or(base.code),
+            code_border: hex("ui_border")
+                .or_else(|| hex("banner_border"))
+                .unwrap_or(base.code_border),
+            inline_code: hex("ui_accent")
+                .or_else(|| hex("banner_accent"))
+                .unwrap_or(base.inline_code),
+            link: hex("status_bar_strong")
+                .or_else(|| hex("ui_accent"))
+                .unwrap_or(base.link),
+            syntax_keyword: hex("syntax_keyword").unwrap_or(base.syntax_keyword),
+            syntax_string: hex("syntax_string").unwrap_or(base.syntax_string),
+            syntax_number: hex("syntax_number").unwrap_or(base.syntax_number),
+            syntax_comment: hex("syntax_comment")
+                .or(muted)
+                .unwrap_or(base.syntax_comment),
+            diff_added: hex("diff_added")
+                .or_else(|| hex("ui_ok"))
+                .unwrap_or(base.diff_added),
+            diff_removed: hex("diff_removed")
+                .or_else(|| hex("ui_error"))
+                .unwrap_or(base.diff_removed),
+        };
+        Self {
+            name: self.name,
+            resolved,
+            palette,
+        }
+    }
 }
 
 /// Upstream-compatible `HERMES_TUI_LIGHT` / `HERMES_TUI_THEME` precedence with a small

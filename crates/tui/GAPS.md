@@ -52,16 +52,17 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   python, JS/TS, shell, Go, SQL, JSON, YAML, C/C++, Java, TOML, diff);
   plain text is unchanged. `Ctrl+F`/`/search [query]` opens a transcript search
   panel with jump-to-entry, and `/keys` opens a help/keys panel.
-- **Themes**: local dark/light palettes plus `/theme [dark|light|auto]` (alias
-  `/colors`; `HERMES_TUI_LIGHT` / `HERMES_TUI_THEME` / `COLORFGBG` detection
-  for auto). The selected theme is persisted in profile/state
-  `tui-state.json` (via `--state-dir`, `--profile-root`, `HERMES_HOME`, …) and
-  restored on startup, with explicit env pins taking precedence. On connect
-  the client reads `display.tui_theme` through `config.get {key:"theme"}` and
-  applies a configured pin unless an explicit env pin owns the theme; `/theme`
-  also writes `config.set {key:"theme"}` when the gateway supports it.
-  Palette colors drive transcript, tool, prompt, footer, picker and code
-  highlighting styles.
+- **Themes / skins / branding**: local dark/light palettes plus
+  `/theme [dark|light|auto]` (alias `/colors`; `HERMES_TUI_LIGHT` /
+  `HERMES_TUI_THEME` / `COLORFGBG` detection for auto), persisted in
+  `tui-state.json` and synced with `display.tui_theme` through `config.get/set`.
+  `gateway.ready` and `skin.changed` skin payloads apply hex color tokens
+  (`crates/tui/src/skin.rs`, including `light_colors`/`dark_colors` paired
+  overlays and authored `background` polarity) plus branding strings
+  (transcript response label, composer prompt symbol, welcome line, help
+  header) and `/skin [name]` reads/writes `display.skin` through
+  `config.get/set {key:"skin"}`. Palette colors drive transcript, tool, prompt,
+  footer, picker and code highlighting styles.
 - **Queue / steer editing**: `/queue [list|add <text>|edit <N> <text>|remove
   <N>|move <from> <to>|clear|steer <N>]` inspects and edits the local queue;
   `/steer <message>` (and `/queue steer <N>`) sends `session.steer` while a
@@ -117,20 +118,29 @@ recovers a live session after a disconnect with a bounded reconnect budget.
 - **Slash palette**: local `/` completion (`Tab`, `Shift+Tab`, `↑/↓`, `Enter`
   applies a non-exact prefix; footer hints) for `/help`, `/keys` (`/hotkeys`),
   `/search` (`/find`), `/new` (`/clear`, `/reset`), `/resume` (`/sessions`),
-  `/recent` (`/continue`), `/status`, `/stop` (`/interrupt`), `/queue` (`/q`),
-  `/steer` (`/s`), `/models`, `/theme` (`/colors`), `/copy`, `/paste`,
-  `/editor`, `/agents` (`/subagents`), `/todo` (`/tasks`), `/statusbar`,
-  `/export` (`/save`), `/quit` (`/exit`). Matching ranks exact name/alias, name/alias
-  prefix, name/alias substring, description substring and fuzzy subsequence
-  matches, shows aliases in palette rows and help. `commands.catalog` merges
-  non-shadowed backend commands and skills (with canon aliases, retired names
-  hidden, `slash_exec: false` hidden); `complete.slash` supplies command,
-  argument and inline `/skill` completions; `complete.path` supplies trailing
-  path / `@file:` / `@folder:` / `@` directive completions with upstream
-  replacement semantics. Unknown slash commands fall through to `slash.exec`
-  (with a `command.dispatch` retry for upstream's not-mine refusal);
-  `!cmd` falls through to `shell.exec`; unsupported methods surface the
-  gateway's `-32601` gap as an error line.
+  `/active` (`/switcher`), `/recent` (`/continue`), `/status`, `/stop`
+  (`/interrupt`), `/queue` (`/q`), `/steer` (`/s`), `/models`, `/theme`
+  (`/colors`), `/skin`, `/personality`, `/copy`, `/paste`, `/editor`,
+  `/agents` (`/subagents`), `/todo` (`/tasks`), `/statusbar` (`/sb`),
+  `/export` (`/save`), `/worktree`, `/quit` (`/exit`). `/help` renders the
+  active branding help header (default `Local commands`) and reflects new
+  commands/aliases. `/title [name]` and `/undo [N]` (plus `/backtrack`) use
+  `session.title`/`session.undo`/`session.mutate rewind` directly; `/fork`
+  branches through `session.branch` and switches to the child; `/compress` with
+  `--preview|--dry-run`, `focus <topic>`, `here [N]` or `--keep N` sends a
+  `session.compress` seam (bare `/compress` and `/compact` keep the existing
+  `slash.exec` path); `/personality [name|none]` syncs `display.personality`
+  through `config.get/set`; `/worktree` delegates to `slash.exec`; `/skin`
+  syncs `display.skin`. `commands.catalog` merges non-shadowed backend
+  commands, quick commands and skills; `complete.slash` supplies command,
+  argument, quick-command and inline `/skill` completions; `complete.path`
+  supplies trailing path / `@file:` / `@folder:` / `@` directive completions.
+  Unknown slash commands fall through to `slash.exec` (with a
+  `command.dispatch` retry for upstream's not-mine refusal) and handle
+  `exec`/`plugin` output, `alias` re-dispatch, `skill`/`send` message display
+  plus submit, `prefill` and `notice` directives; quick and skill command
+  bodies are executable by `hermes-rpc`. `!cmd` falls through to `shell.exec`;
+  unsupported methods surface the gateway's `-32601` gap as an error line.
 - **Prompts (server→client requests)**: `approval` (choices from explicit
   `choices` / `allow_permanent` / `allow_session` / `smart_denied`, `↑/↓`,
   `1-N`, `o/s/a/d`/`t` quick keys, `Enter`, `Esc`/`Ctrl+C` deny), 10-line
@@ -148,7 +158,9 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   renders settled/abandoned transcript lines and handles expired/timeout
   outcomes; `sudo`, `secret`, `vault.unlock_prompt`, `vault.code` (masked
   where appropriate, `Enter` submits `{value}`, `Esc`/`Ctrl+C` sends empty
-  value). `request.cancel` removes the card. Unsupported request methods are
+  value) and `vault.save_login` (two-step identifier then masked password,
+  answering `{"value":"{\"identifier\":...,\"password\":...}"}` and declining
+  empty/Esc). `request.cancel` removes the card. Unsupported request methods are
   declined immediately with `-32601` using upstream's unknown-method text.
   `client.capabilities` is sent on every connection with `server_requests:
   true` and client identity.
@@ -165,23 +177,30 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   handler, deduplicated by request id.
 - **Status/footer and rich chrome**: connection state
   (connecting/connected/reconnecting n/3/disconnected), session title or short
-  id, model/provider/version, activity spinner/verb with elapsed time while a
-  turn runs, context gauge (`[bar] pct · used/max`, `~` estimated marker, fed by
+  id, model/provider/version with update-behind badge, git branch (from
+  `session.info.branch` or a bounded `.git/HEAD`/gitfile lookup), connected
+  MCP-server count, activity spinner/verb with elapsed time while a turn runs,
+  context gauge (`[bar] pct · used/max`, `~` estimated marker, fed by
   `session.stats`, `message.complete` context fields and `session.usage`
   events), queued count, token total, notice/hints, modal
-  prompt/picker/panel controls, `/statusbar [full|compact|off]` persisted in
-  `tui-state.json`, goal/loop indicators and one-row goal/loop bars with live
-  countdowns/titles/prompts hydrated from `session.control.read` and
-  `session.control.update`, `status.update` activity ring/transcript lines,
-  task checklist panel (`Tasks (done/total)` with nested DFS items and
-  `[x]`/`[>]`/`[ ]`/`[-]` glyphs, hydrated from `session.create`/`resume`
-  `todo_state`, `todo.updated`, and `tool.complete` todo snapshots, toggled by
-  `/todo`), subagent dock (`Ctrl+R` collapse, bounded rows with status glyph,
-  short id, goal, model, tools, elapsed, detail, steer marker), `/agents`
-  roster overlay with transcript tail, steer editor, single/all interrupt,
-  and refresh actions, and periodic `subagent.list`/`session.stats` polling via
-  the client ticker. The session picker shows pinned/archived markers from
-  richer `session.list` rows.
+  prompt/picker/panel controls, `/statusbar [full|compact|off|top|bottom|toggle]`
+  persisted in `tui-state.json` with top/bottom footer placement, goal/loop
+  indicators and one-row goal/loop bars with live countdowns/titles/prompts
+  hydrated from `session.control.read` and `session.control.update`,
+  `status.update` activity ring/transcript lines, task checklist panel
+  (`Tasks (done/total)` with nested DFS items and `[x]`/`[>]`/`[ ]`/`[-]`
+  glyphs, hydrated from `session.create`/`resume` `todo_state`,
+  `todo.updated`, and `tool.complete` todo snapshots, toggled by `/todo`),
+  subagent dock (`Ctrl+R` collapse, bounded rows with status glyph, short id,
+  goal, model, tools, elapsed, detail, steer marker), `/agents` roster overlay
+  with transcript tail, steer editor, single/all interrupt, and refresh
+  actions, periodic `subagent.list`/`session.stats`/`session.active_list`
+  polling via the client ticker, and background-session cards with a live
+  count. The session picker shows pinned/archived/hidden/live markers, filters
+  by text, toggles hidden (`h`) and archived (`o`) stores, hides/unhides rows
+  (`H` → `session.set_hidden`), closes live rows (`c`/`Ctrl+D` →
+  `session.close`), and groups lineage rows (`g` when the gateway supplies
+  `parent_session_id`/`_lineage_root_id`).
 
 ## Unported upstream UI features
 
@@ -189,35 +208,40 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   mouse hit-testing/selection/copy, hyperlinks, focus graph, resize coalescing,
   and terminal-keyboard setup (bracketed-paste input and OSC 52 clipboard
   copy/paste fallback are wired).
-- Full theming/skin pipeline (gateway `gateway.ready` skin colors/branding,
-  OSC 10/11 probes, truecolor forcing), i18n catalogs and locale selection.
-  `display.tui_theme` config sync and local `tui-state.json` persistence are
-  both wired; gateway skin colors/branding remain unported.
+- Full theming pipeline extras: OSC 10/11 probes, truecolor forcing, terminal
+  default painting, user skin YAML engine, and i18n catalogs/locale selection.
+  Gateway skin colors/branding parsing, paired light/dark overlays, local
+  `tui-state.json` persistence and `display.tui_theme`/`display.skin` config
+  sync are wired.
 - Advanced markdown/terminal media beyond the bounded subset: ANSI color
   passthrough, emoji presentation normalization, inline images/kitty/sixel/
   terminal graphics, file/image attachments, clipboard images, startup images;
   transcript search covers rendered entries only and panels are not scrollable.
-- Full slash ecosystem: quick/plugin/bundle commands and skill execution
-  beyond palette listing, skills/plugins hubs, reasoning/fast controls,
-  `/billing` / credits / subscription / free-tier overlays, connectors and
-  vault management overlays, onboarding/setup wizard, `/compress`, `/branch`,
-  `/undo`/`/rewind`/backtrack, `/title`, `/worktree`, `/personality`,
-  voice/wake/pet/battery/usage overlays, debug overlays. Dynamic
-  `commands.catalog` + `complete.slash` + `complete.path` palette entries and
-  argument/path/inline-skill completion are wired; `/help` remains the static
-  local table. The local `/models` picker covers only the flat
-  `model.options` -> `config.set model` path.
+- Full slash ecosystem: plugin command discovery/execution (client handles
+  `plugin` dispatch payloads, but `hermes-rpc` has no plugin-command backend),
+  bundles, skills/plugins hubs, reasoning/fast controls, `/billing` / credits /
+  subscription / free-tier overlays, connectors and vault management overlays,
+  onboarding/setup wizard, voice/wake/pet/battery/usage overlays, debug
+  overlays. Quick commands and skill commands are catalogued and executable
+  through `hermes-rpc` `command.dispatch`/`slash.exec`; `/compress` preview/
+  focus/here forms use the `session.compress` client seam while `hermes-rpc`
+  still has no compression backend; `/worktree` delegates to `slash.exec`
+  (no `hermes-rpc` handler). `/branch` and `/rewind` keep their `slash.exec`
+  path alongside `/fork`'s direct `session.branch` seam. `/help` reflects local
+  commands and branding headers; the local `/models` picker covers only the
+  flat `model.options` -> `config.set model` path.
 - Agent activity charms/kaomoji faces (the bounded ASCII/braille spinner +
-  rotating verbs and goal/loop bars are wired), prompt-cache timers, rich
-  status rule extras (battery, git branch, MCP count, version/update badge),
-  statusbar top/bottom placement (modes are full/compact/off), server-queued
-  `prompt.cancel` rows, inline `{!cmd}` shell interpolation, `!cmd` execution
-  (client sends `shell.exec`, unported in `hermes-rpc`),
-  destructive-command confirmations for slash commands, active-session
-  switcher/background session cards, usage tick notifications, protocol-error
-  gateway diagnostics beyond the notice, hidden-store toggle and
-  compression-lineage grouping in the picker. Live todo updates are emitted at
-  turn completion (`todo.updated`), not per tool call mid-turn.
+  rotating verbs and goal/loop bars are wired), prompt-cache timers, battery
+  indicator (`system.battery` RPC is unported), server-queued `prompt.cancel`
+  rows and admission destinations, inline `{!cmd}` shell interpolation, `!cmd`
+  execution (client sends `shell.exec`, unported in `hermes-rpc`), destructive-
+  command confirmations for slash commands, full active-session switcher
+  controls beyond the picker live rows/background cards, usage tick
+  notifications, protocol-error diagnostics beyond the notice, and RPC-side
+  compression-lineage/parent projection in `session.list` (client grouping
+  works when rows carry `parent_session_id`/`_lineage_root_id`). Live todo
+  updates are emitted at turn completion (`todo.updated`), not per tool call
+  mid-turn.
 - Approval extras still absent: server-side approval queue coalescing, `/approve
   all` queue handling, durable decision history (client history is local per
   session), and non-command approval kinds beyond the gateway payload. Command
@@ -227,14 +251,16 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   one-card-per-question flow, and non-sequential parallel locks (the client
   allows one in-flight lock at a time). Batch question status list, revisit
   restore and multi-select Other answers are wired.
-- Prompt extras: `vault.save_login` (requires structured JSON answer) is
-  declined `-32601`; desktop/window/preview/terminal/tour/theme/connection/
-  setup server requests are declined `-32601`; secret/sudo batch variants and
-  prompt bell/sound are absent.
-- Session picker extras: live-session close/activation, hidden-store toggle,
-  compression-lineage grouping, preview wrapping, large-list virtualization
-  beyond the rendered window (1-9 quick pick and rendered window scroll are
-  bounded), and canonical revision-fenced `session.mutate` delete.
+- Prompt extras: desktop/window/preview/terminal/tour/theme/connection/setup
+  server requests are declined `-32601`; secret/sudo batch variants and prompt
+  bell/sound are absent. `vault.save_login` is answered with the structured
+  JSON string expected by the backend.
+- Session picker extras: large-list virtualization beyond the rendered window
+  (1-9 quick pick and rendered window scroll are bounded), canonical
+  revision-fenced `session.mutate` delete, and server-side compression lineage
+  projection (the client can group rows when fields are present, while
+  `hermes-rpc` still emits `_lineage_root_id: null`). Live-row closing, hidden
+  store toggle/hide RPC, archived toggle and bulk actions are wired.
 - Clipboard/export extras: clipboard-image attachment (`clipboard.paste`
   server RPC and image tokens), JSON/HTML `/save` formats and redaction flags.
   OSC 52 copy fallback and `/paste` text clipboard (including OSC 52 query)
@@ -285,10 +311,16 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   entries. The palette ranks command names/aliases by exact/prefix/substring/
   fuzzy match and descriptions by substring; `/re` can still match both
   `resume` and alias `reset`. Argument/path completions are live via
-  `complete.slash`/`complete.path`; skill command bodies and plugin/quick
-  commands are not executable by `hermes-rpc` yet. `/status` shows only the
-  bounded `session.status` output from `hermes-rpc`, not upstream's full
-  rendered status/billing/context dashboard.
+  `complete.slash`/`complete.path`; quick and skill command bodies execute
+  through `hermes-rpc`, while plugin command discovery/execution remains
+  unported server-side (the client renders `plugin` dispatch payloads). Bare
+  `/compress`, `/branch` and `/rewind` retain the existing `slash.exec` route;
+  `/compress` preview/focus/here forms use `session.compress`, `/fork` uses
+  `session.branch`, `/title` uses `session.title`, `/undo` uses `session.undo`
+  (or `session.mutate` rewind for N>1), `/personality` uses `config.get/set`,
+  and `/worktree` forwards to `slash.exec`. `/status` shows only the bounded
+  `session.status` output from `hermes-rpc`, not upstream's full rendered
+  status/billing/context dashboard.
 - **Theme persistence** uses local `tui-state.json` (`--state-dir` /
   `--profile-root` / `HERMES_HOME` / `~/.hermes`) and syncs with `config.yaml`
   `display.tui_theme` when the gateway exposes `config.get/set theme`;
@@ -304,11 +336,12 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   with locked answers beside the active question.
 - **Status indicators**: dedicated goal/loop bars and todo/agents/queue docks
   sit above the composer within a bounded height; the footer carries compact
-  spans plus the context gauge/activity spinner. The status bar supports
-  full/compact/off locally; top/bottom placement and upstream kaomoji/battery/
-  git/MCP chrome remain unported. Subagent polling runs on the 250 ms ticker
-  (1.5 s list interval, 5 s stats interval) and is suspendable in pure tests
-  via explicit `on_tick(now_ms)` calls.
+  spans plus the context gauge/activity spinner and supports full/compact/off
+  modes with top/bottom placement, git branch, connected MCP count and update
+  badge; battery/kaomoji/prompt-cache extras remain unported. Subagent polling
+  runs on the 250 ms ticker (1.5 s list interval, 5 s stats/active-session
+  interval) and is suspendable in pure tests via explicit `on_tick(now_ms)`
+  calls.
 
 ## Protocol gaps inherited from / interacting with `hermes-rpc`
 
@@ -318,15 +351,17 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   timeout/interrupt/close/disconnect. It advertises only that subset in
   `client.capabilities`; desktop window/preview/tour/theme requests remain
   unsupported and are declined `-32601`.
-- Fallthrough/remaining unported methods (`shell.exec`, voice/connector/
-  billing/etc.) answer `-32601`; the client shows those errors rather than
-  hiding them. `hermes-rpc` supports `commands.catalog`, `complete.slash`,
-  bounded `complete.path`, `slash.exec`/`command.dispatch`, `session.most_recent`,
-  `clarify.lock`, and a bounded `config.get`/`config.set`
-  (model/reasoning/busy/theme/auto_resume_recent) plus `session.branch`/fork/
-  mutate. The TUI uses the catalog/completion/config/control endpoints
-  directly; local `/theme`, `/approvals`, `/goal`, `/loop`, `/cron` etc. still
-  route through `slash.exec`.
+- Fallthrough/remaining unported methods (`shell.exec`, `session.compress`,
+  voice/connector/billing/etc.) answer `-32601`; the client shows those errors
+  rather than hiding them. `hermes-rpc` supports `commands.catalog` (built-ins
+  + quick commands + skills), `complete.slash`, bounded `complete.path`,
+  `slash.exec`/`command.dispatch` (quick alias/exec and skill invocation
+  directives), `session.most_recent`, `clarify.lock`, and a bounded
+  `config.get`/`config.set` (model/reasoning/busy/theme/skin/personality/
+  auto_resume_recent) plus `session.branch`/fork/mutate. The TUI uses the
+  catalog/completion/config/control endpoints directly; local `/theme`,
+  `/approvals`, `/goal`, `/loop`, `/cron`, `/worktree` etc. still route through
+  `slash.exec`.
 - `session.resume` snapshots now carry `pending_approval`, `open_requests` and
   a history-derived `todo_state`, but still omit `inflight`, `queued` and
   auto-continue state; `session.create` rejects seed messages and branching;
@@ -334,47 +369,61 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   call id/name (no call args, result previews, durations or per-tool todo
   snapshots; blocked results can carry `{blocked:true}`) while turn-completion
   emits `todo.updated` and `message.complete` carries context gauge fields;
-  `gateway.ready` carries an empty skin and `change_events: false`; WebSocket
-  has no auth ticket/subprotocol negotiation and no
+  `gateway.ready` carries the configured skin name (`{"name": ...}`) without
+  built-in color/branding maps (the TUI consumes full skin payloads from
+  gateways that supply them) and `change_events: true`; WebSocket has no auth
+  ticket/subprotocol negotiation and no
   `connection.request`/hosted-room/canonical transport surface.
 - `session.status` returns the bounded text summary only; tool/skill/model
   inventories in `session.info` are empty/partial projections. `session.list`
-  accepts `include_archived` and projects `pinned`/`archived`; `session.title`
-  and `session.history` now resolve stored (non-live) sessions as well as live
-  ones, while canonical lineage/cursor/pin fields remain absent.
+  accepts `include_archived`/`include_hidden` and projects
+  `pinned`/`archived`/`hidden`; `session.title`/`session.undo` and
+  `session.history` now resolve stored (non-live) sessions as well as live
+  ones, `session.undo` returns the backed-up prefill, while canonical
+  lineage/cursor/pin fields remain absent (`_lineage_root_id` is null).
 - `request.cancel` and replay `open_requests` are now produced by `hermes-rpc`
   and parsed by the client; the client sends progressive `clarify.lock` calls
   when the gateway advertises `canonical_clarify_batch` and falls back to one
   final response otherwise. `complete.path` is a bounded local filesystem
   listing (no git/fuzzy workspace walk, plugin `@` providers, or remote
-  backend listings); `commands.catalog` now includes skill pairs but skill
-  bodies still are not executable by `hermes-rpc`.
+  backend listings); `commands.catalog` includes quick and skill pairs and
+  skill bodies execute through `command.dispatch`/`slash.exec`, while plugin
+  command discovery/dispatch and manual compression remain unported.
 
 ## Verification
 
 CI needs no real terminal: `crates/tui/tests/app_tests.rs` drives the pure
 `App` state machine and renders through Ratatui `TestBackend` (markdown
-tables/math/images/diff, theme/queue persistence and recovery, picker
-search/bulk/rename/archive/delete/export, transcript search/help panels and
-shortcuts, clipboard/export effects, palette ranking and the model picker,
-dynamic catalog/completion palette + dispatch fallback, approval
+tables/math/images/diff, theme/queue persistence and recovery, gateway skin
+colors/branding + `/skin` sync, statusbar placement/git branch/MCP/version/
+background cards, picker search/bulk/rename/archive/delete/export/hidden/live
+close/lineage grouping, transcript search/help panels and shortcuts,
+clipboard/export effects, palette ranking and the model picker, dynamic
+catalog/completion palette + dispatch fallback, approval
 paging/metadata/tell/history/smart-deny, progressive clarify lock/timeout
 transcripts, recent auto-resume, theme config sync, subagent roster/tail/steer/
 interrupt panel and dock actions, todo panel/goal/loop bars/context gauge/
 activity spinner/statusbar modes, interactive queue editor, paste chips and
-`$EDITOR` effects, and clarify revisit/multi-select Other); new unit tests in
-`crates/tui/src/{dock,editor,paste,clipboard}.rs` cover deterministic
-formatting/window/editor resolution/paste span math and OSC 52 parsing/fallback
-ladder. `crates/tui/tests/loopback.rs` exercises the real client loop and app
+`$EDITOR` effects, clarify revisit/multi-select Other, `/title`/`/undo`/
+`/backtrack`/`/compress` preview/focus/here/`/fork`/`/personality`/`/worktree`
+seams, vault.save_login structured answers and dispatch alias/skill/plugin/
+quick payloads); new unit tests in
+`crates/tui/src/{skin,dock,editor,paste,clipboard}.rs` cover deterministic skin
+parsing/hex colors and git-branch detection plus formatting/window/editor
+resolution/paste span math and OSC 52 parsing/fallback ladder.
+`crates/tui/tests/loopback.rs` exercises the real client loop and app
 driver against `hermes-rpc` servers over stdio duplex and WebSocket loopback,
 including streaming text/tool events, session list/new/resume, catalog/path
-completion, config-driven recent resume/theme sync, progressive clarify and
+completion, config-driven recent resume/theme sync, skin/personality config
+sync, quick-alias and skill command dispatch, progressive clarify and
 tell-then-deny approval, picker search/rename/export/archive/delete,
 server→client request responses, protocol noise, disconnect erroring,
 replay-based reconnect recovery, subagent roster/tail/steer/interrupt actions
 against a live registry; and todo/context projection.
 `crates/rpc/tests/tui_completion_config.rs` covers bounded `complete.path`,
-theme/auto-resume config and `session.most_recent`;
+theme/auto-resume/skin/personality config, ready-frame skin name, hidden
+session listing, `session.undo` prefill, quick/skill command catalog,
+completion, resolve and dispatch plus `session.most_recent`;
 `crates/rpc/tests/todo_projection.rs` covers history-derived `todo_state`,
 `todo.updated`, effective context fields and `session.stats` parity. See
 `docs/parity/TUI_RICH_DEPTH_PARITY.md` for the rich-depth parity details.

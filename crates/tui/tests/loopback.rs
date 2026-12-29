@@ -2096,3 +2096,128 @@ async fn app_driver_todo_panel_and_context_fields_against_rpc() {
     );
     harness.client.close();
 }
+
+#[tokio::test]
+async fn app_driver_skin_personality_quick_alias_and_skill_commands_against_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let skill_dir = root.join("skills/demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo Body\nFollow the steps.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("config.yaml"),
+        "quick_commands:\n  hi:\n    type: alias\n    target: status\n",
+    )
+    .unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[{"reply": {"type": "text", "chunks": ["Skill done"]}}]"#,
+    );
+    let server = RpcServer::with_fixture(root.clone(), fixture);
+    let (client, incoming) = stdio_client(server);
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+
+    type_text(&mut harness.app, "/personality concise");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript
+                .iter()
+                .any(|entry| entry.text.contains("Personality set to concise"))
+        })
+        .await;
+    let personality = harness
+        .client
+        .request("config.get", json!({"key": "personality"}))
+        .await
+        .unwrap();
+    assert_eq!(personality["value"], "concise");
+
+    type_text(&mut harness.app, "/personality");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript
+                .iter()
+                .any(|entry| entry.text.contains("Personality: concise"))
+        })
+        .await;
+
+    type_text(&mut harness.app, "/skin solar");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.notice.as_deref() == Some("Skin → solar")
+        })
+        .await;
+    let skin = harness
+        .client
+        .request("config.get", json!({"key": "skin"}))
+        .await
+        .unwrap();
+    assert_eq!(skin["value"], "solar");
+
+    // Quick alias directives re-dispatch the target slash command locally.
+    type_text(&mut harness.app, "/hi");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript
+                .iter()
+                .any(|entry| entry.text.contains("Session:"))
+        })
+        .await;
+
+    // Skill directives send the expanded scaffold while showing the projected slash line.
+    type_text(&mut harness.app, "/demo-skill check");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text == "Skill done")
+        })
+        .await;
+    assert!(
+        harness
+            .app
+            .transcript
+            .iter()
+            .any(|entry| entry.role == hermes_tui::Role::User && entry.text == "/demo-skill check"),
+        "{:?}",
+        harness.app.transcript
+    );
+    assert!(
+        harness
+            .app
+            .transcript
+            .iter()
+            .any(|entry| entry.text.contains("Loading skill: demo-skill"))
+    );
+    harness.client.close();
+}

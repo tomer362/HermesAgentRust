@@ -35,7 +35,9 @@ use hermes_sqlite::{
     lookup_session_target,
 };
 use hermes_tools::clarify::{ClarifyQuestion as ToolClarifyQuestion, ClarifyReply};
+use hermes_tools::command_runner::{CommandRunner, ProcessCommandRunner, child_env};
 use hermes_tools::registry::{ALL as TOOL_ENTRIES, TOOLSETS};
+use hermes_tools::skills_tool::SkillsTool;
 use serde_json::{Map, Value, json};
 use sha2::Digest;
 use tokio::sync::mpsc;
@@ -429,7 +431,20 @@ impl RpcServer {
     /// `gateway.ready` (WebSocket adds `heartbeat`).
     pub fn ready_frame(&self, websocket: bool) -> Value {
         let mut payload = Map::new();
-        payload.insert("skin".to_owned(), json!({}));
+        let skin_name = hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .ok()
+            .and_then(|raw| hermes_config::document::merged_config(&raw).ok())
+            .and_then(|merged| {
+                hermes_config::document::get_path(&merged, "display.skin")
+                    .ok()
+                    .flatten()
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "default".to_owned());
+        payload.insert("skin".to_owned(), json!({ "name": skin_name }));
         payload.insert("change_events".to_owned(), json!(true));
         payload.insert("replay_epoch".to_owned(), json!(self.replay_epoch()));
         if websocket {
@@ -689,7 +704,7 @@ impl RpcServer {
             "skills.manage" => self.skills_manage(params).await?,
             "skills.reload" => self.skills_reload(params).await?,
             "commands.catalog" => self.commands_catalog(params).await?,
-            "command.resolve" => self.command_resolve(params)?,
+            "command.resolve" => self.command_resolve(params).await?,
             "complete.slash" => self.complete_slash(params).await?,
             "complete.path" => self.complete_path(params)?,
             "command.dispatch" => self.command_dispatch(params, peer).await?,
@@ -1200,6 +1215,7 @@ impl RpcServer {
                     "source": entry.source.unwrap_or_default(),
                     "pinned": entry.pinned,
                     "archived": entry.archived,
+                    "hidden": entry.hidden,
                     "_lineage_root_id": null,
                 })
             })
@@ -2068,8 +2084,14 @@ impl RpcServer {
 
     async fn session_undo(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session = self.resolve_live(params)?;
-        let (removed, _prefill, undo_since) = self.undo_turns(&session, 1).await?;
-        let mut result = json!({"removed": removed});
+        let intent = param_string(params, "intent");
+        let (removed, prefill, undo_since) = self.undo_turns(&session, 1).await?;
+        let mut result = json!({
+            "removed": removed,
+            "prefill": prefill.unwrap_or_default(),
+            "turns_undone": 1,
+            "intent": intent,
+        });
         if let Some(hint) = self.undo_hint_for(&session, undo_since) {
             result["undo_hint"] = hint;
         }
@@ -2541,24 +2563,224 @@ impl RpcServer {
             .collect())
     }
 
-    async fn commands_catalog(&self, _params: &Map<String, Value>) -> Result<Value, RpcError> {
-        let skills = self.skill_pairs().await?;
-        Ok(slash_commands::catalog(skills))
+    async fn quick_command_map(&self) -> BTreeMap<String, Value> {
+        let root = self.inner.profile_root.clone();
+        tokio::task::spawn_blocking(move || {
+            let raw = hermes_config::profile_config::read_config(&root).ok()?;
+            let merged = hermes_config::document::merged_config(&raw).ok()?;
+            let quick = merged.get("quick_commands")?.as_object()?;
+            Some(
+                quick
+                    .iter()
+                    .map(|(name, entry)| (name.clone(), entry.clone()))
+                    .collect(),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
     }
 
-    fn command_resolve(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
-        let name = param_string(params, "name");
-        let Some(command) = slash_commands::resolve(&name) else {
-            return Err(RpcError::new(
-                UNKNOWN_COMMAND,
-                format!("unknown command: {name}"),
-            ));
+    async fn quick_command_pairs(&self) -> Vec<(String, String)> {
+        let map = self.quick_command_map().await;
+        map.iter()
+            .filter(|(_, entry)| entry.is_object())
+            .map(|(name, entry)| (name.clone(), quick_command_description(name, entry)))
+            .collect()
+    }
+
+    async fn find_skill_command(&self, name: &str) -> Option<(String, String, String)> {
+        let wanted = normalize_command_key(name);
+        if wanted.is_empty() {
+            return None;
+        }
+        self.profile_skill_rows()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|(skill_name, _, _)| {
+                skill_name.eq_ignore_ascii_case(name) || normalize_command_key(skill_name) == wanted
+            })
+    }
+
+    async fn dispatch_quick_command(&self, name: &str) -> Option<Result<Value, RpcError>> {
+        let quick = self.quick_command_map().await;
+        let (_, entry) = lookup_quick_command(&quick, name)?;
+        match entry
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
+            "alias" => {
+                let target = entry
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|target| !target.is_empty());
+                Some(match target {
+                    Some(target) => Ok(json!({
+                        "type": "alias",
+                        "target": target.trim_start_matches('/'),
+                    })),
+                    None => Err(RpcError::new(
+                        4018,
+                        format!("quick command alias /{name} has no target"),
+                    )),
+                })
+            }
+            "exec" => {
+                let command = entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty())
+                    .unwrap_or_default()
+                    .to_owned();
+                if command.is_empty() {
+                    return Some(Err(RpcError::new(
+                        4018,
+                        format!("quick command /{name} has no command"),
+                    )));
+                }
+                let env = child_env(&self.inner.profile_root, &[]);
+                let outcome = ProcessCommandRunner
+                    .run(&command, Duration::from_secs(30), &env)
+                    .await;
+                Some(match outcome {
+                    Ok(output) => {
+                        let raw = match (output.stdout.trim(), output.stderr.trim()) {
+                            ("", "") => String::new(),
+                            ("", stderr) => stderr.to_owned(),
+                            (stdout, "") => stdout.to_owned(),
+                            (stdout, stderr) => format!("{stdout}\n{stderr}"),
+                        };
+                        let bounded: String = raw.chars().take(4000).collect();
+                        let redacted = hermes_tools::redact::redact_sensitive_text(&bounded, true);
+                        Ok(json!({"type": "exec", "output": redacted}))
+                    }
+                    Err(error) => {
+                        let message =
+                            hermes_tools::redact::redact_sensitive_text(&error.message(), true);
+                        Err(RpcError::new(4018, message))
+                    }
+                })
+            }
+            other => Some(Err(RpcError::new(
+                4018,
+                format!("unsupported quick command type: {other}"),
+            ))),
+        }
+    }
+
+    async fn dispatch_skill_command(
+        &self,
+        name: &str,
+        arg: &str,
+        _session_id: &str,
+    ) -> Option<Result<Value, RpcError>> {
+        let (skill_name, _, _) = self.find_skill_command(name).await?;
+        let root = self.inner.profile_root.clone();
+        let lookup_name = skill_name.clone();
+        let content = tokio::task::spawn_blocking(move || {
+            let skills = SkillsTool::new(&root);
+            let rendered = skills.view(&json!({"name": lookup_name}));
+            let parsed: Value = serde_json::from_str(&rendered).ok()?;
+            if parsed.get("success").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let name = parsed
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let content = parsed
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Some((name, content))
+        })
+        .await
+        .ok()
+        .flatten();
+        let (loaded_name, content) = match content {
+            Some((loaded_name, content)) if !content.trim().is_empty() => (
+                if loaded_name.is_empty() {
+                    skill_name.clone()
+                } else {
+                    loaded_name
+                },
+                content,
+            ),
+            Some(_) => {
+                return Some(Err(RpcError::new(
+                    4018,
+                    format!("skill command failed to load: /{name}"),
+                )));
+            }
+            None => {
+                return Some(Err(RpcError::new(
+                    4018,
+                    format!("skill command failed to load: /{name}"),
+                )));
+            }
         };
-        Ok(json!({
-            "canonical": command.name,
-            "description": command.description,
-            "category": command.category,
-        }))
+        let instruction = arg.trim();
+        let mut message = format!(
+            "[IMPORTANT: The user has invoked the \"{loaded_name}\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]\n\n{content}"
+        );
+        if !instruction.is_empty() {
+            message.push_str(&format!("\n\nUser instruction: {instruction}"));
+        }
+        let display = if instruction.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {instruction}")
+        };
+        Some(Ok(json!({
+            "type": "skill",
+            "message": message,
+            "display": display,
+            "name": loaded_name,
+            "notice": format!("⚡ Loading skill: {loaded_name}"),
+        })))
+    }
+
+    async fn commands_catalog(&self, _params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let skills = self.skill_pairs().await?;
+        let quick = self.quick_command_pairs().await;
+        Ok(slash_commands::catalog(skills, &quick))
+    }
+
+    async fn command_resolve(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let name = param_string(params, "name");
+        if let Some(command) = slash_commands::resolve(&name) {
+            return Ok(json!({
+                "canonical": command.name,
+                "description": command.description,
+                "category": command.category,
+            }));
+        }
+        let quick = self.quick_command_map().await;
+        if let Some((key, entry)) = lookup_quick_command(&quick, &name) {
+            return Ok(json!({
+                "canonical": key,
+                "description": quick_command_description(&key, &entry),
+                "category": "User commands",
+            }));
+        }
+        if let Some((skill_name, description, category)) = self.find_skill_command(&name).await {
+            return Ok(json!({
+                "canonical": skill_name,
+                "description": description,
+                "category": category,
+            }));
+        }
+        Err(RpcError::new(
+            UNKNOWN_COMMAND,
+            format!("unknown command: {name}"),
+        ))
     }
 
     async fn complete_slash(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -2567,7 +2789,8 @@ impl RpcServer {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let skills = self.skill_pairs().await?;
-        Ok(slash_commands::completions(text, &skills))
+        let quick = self.quick_command_pairs().await;
+        Ok(slash_commands::completions(text, &skills, &quick))
     }
 
     fn complete_path(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -2667,6 +2890,13 @@ impl RpcServer {
     ) -> Result<Value, RpcError> {
         let name = raw_name.trim().trim_start_matches('/').to_ascii_lowercase();
         let Some(command) = slash_commands::resolve(&name) else {
+            if let Some(result) = self.dispatch_quick_command(&name).await {
+                return result;
+            }
+            let session_id = param_string(params, "session_id");
+            if let Some(result) = self.dispatch_skill_command(&name, arg, &session_id).await {
+                return result;
+            }
             if strict {
                 return Err(RpcError::new(
                     4018,
@@ -5420,6 +5650,30 @@ impl RpcServer {
                     "value": value,
                 }))
             }
+            "skin" => {
+                let value = self
+                    .profile_display_config_value("skin")
+                    .await
+                    .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "default".to_owned());
+                Ok(json!({"key": "skin", "value": value}))
+            }
+            "personality" => {
+                let value = self
+                    .profile_display_config_value("personality")
+                    .await
+                    .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+                    .filter(|value| {
+                        !value.is_empty()
+                            && !matches!(
+                                value.to_ascii_lowercase().as_str(),
+                                "none" | "neutral" | "default"
+                            )
+                    })
+                    .unwrap_or_else(|| "none".to_owned());
+                Ok(json!({"key": "personality", "value": value}))
+            }
             other => Err(RpcError::new(
                 TEXT_REQUIRED,
                 format!("unknown config key: {other}"),
@@ -5658,6 +5912,70 @@ impl RpcServer {
                     )
                 })?;
                 Ok(json!({"key": "theme", "value": raw, "scope": "global"}))
+            }
+            "skin" => {
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "skin name required"))?;
+                let root = self.inner.profile_root.clone();
+                let name = raw.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_config_value(&root, "display", "skin", &name)
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("write config failed: {error}"),
+                    )
+                })?;
+                Ok(json!({"key": "skin", "value": raw, "scope": "global"}))
+            }
+            "personality" => {
+                let raw = value.as_str().map(str::trim).unwrap_or_default();
+                if raw.is_empty() {
+                    return Err(RpcError::new(TEXT_REQUIRED, "personality name required"));
+                }
+                let normalized = if matches!(
+                    raw.to_ascii_lowercase().as_str(),
+                    "none" | "neutral" | "default"
+                ) {
+                    String::new()
+                } else {
+                    raw.to_ascii_lowercase()
+                };
+                let root = self.inner.profile_root.clone();
+                let stored = normalized.clone();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_config_value(
+                        &root,
+                        "display",
+                        "personality",
+                        &stored,
+                    )
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("write config failed: {error}"),
+                    )
+                })?;
+                let reported = if normalized.is_empty() {
+                    "none"
+                } else {
+                    normalized.as_str()
+                };
+                Ok(json!({
+                    "key": "personality",
+                    "value": reported,
+                    "scope": "global",
+                    "history_reset": false,
+                }))
             }
             other => Err(RpcError::new(
                 TEXT_REQUIRED,
@@ -7277,6 +7595,57 @@ fn goal_gates_text(state: &Value) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn normalize_command_key(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+        .replace('_', "-")
+}
+
+fn lookup_quick_command(map: &BTreeMap<String, Value>, name: &str) -> Option<(String, Value)> {
+    let trimmed = name.trim().trim_start_matches('/');
+    if let Some((key, entry)) = map
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(trimmed))
+    {
+        return Some((key.clone(), entry.clone()));
+    }
+    let wanted = normalize_command_key(trimmed);
+    map.iter()
+        .find(|(key, _)| normalize_command_key(key) == wanted)
+        .map(|(key, entry)| (key.clone(), entry.clone()))
+}
+
+fn quick_command_description(name: &str, entry: &Value) -> String {
+    if let Some(description) = entry
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+    {
+        return description.to_owned();
+    }
+    match entry.get("type").and_then(Value::as_str) {
+        Some("exec") => format!(
+            "exec: {}",
+            entry
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+        ),
+        Some("alias") => format!(
+            "alias → {}",
+            entry
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+        ),
+        _ => format!("quick command /{name}"),
+    }
 }
 
 fn parse_branch_args(raw: &str) -> (bool, String) {
