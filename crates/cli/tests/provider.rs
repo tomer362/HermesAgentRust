@@ -1090,7 +1090,10 @@ fn custom_provider_ignores_ambient_openai_key() {
         );
         assert_eq!(
             request["messages"][0]["content"],
-            "Model: test\nPlatform: cli"
+            format!(
+                "{}\n\nModel: test\nPlatform: cli",
+                hermes_tools::HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
+            )
         );
         assert_eq!(request["messages"][1]["content"], "Hi");
         assert_eq!(request["stream"], false);

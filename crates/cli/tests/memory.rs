@@ -167,7 +167,13 @@ fn disabled_stores_are_not_offered_or_injected() {
     );
     let request = server.join().unwrap().remove(0);
     let system = system_text("chat_completions", &request);
-    assert_eq!(system, "PERSONA_TEXT\n\nModel: test\nPlatform: cli");
+    assert_eq!(
+        system,
+        format!(
+            "PERSONA_TEXT\n\n{}\n\nModel: test\nPlatform: cli",
+            hermes_tools::HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
+        )
+    );
     assert!(
         request
             .get("tools")
