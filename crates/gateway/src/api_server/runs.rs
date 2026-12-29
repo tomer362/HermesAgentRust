@@ -197,7 +197,20 @@ impl Durable {
     /// Upstream `_durable_run_status`: a stored run whose owner is gone settles as
     /// `interrupted`.
     fn recover(&self, scope: &str, run_id: &str) -> Option<Map<String, Value>> {
-        let record = self.store.status_for_run(scope, run_id).ok()??;
+        let mut record = None;
+        for attempt in 0..25 {
+            match self.store.status_for_run(scope, run_id) {
+                Ok(found) => {
+                    record = found;
+                    break;
+                }
+                Err(_) if attempt < 24 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => return None,
+            }
+        }
+        let record = record?;
         let Value::Object(mut status) = record.status else {
             return None;
         };

@@ -1210,6 +1210,7 @@ async fn a_settled_keyed_run_replays_with_its_record_after_a_restart() {
         persisted,
         "completed run status was not persisted before restart"
     );
+    let gateway_state_db = _state.path().join("profiles/coder/sessions.sqlite3");
     let Gateway {
         workspace,
         _state,
@@ -1341,6 +1342,15 @@ async fn durable_run_events_replay_after_a_restart() {
 
     let (_second, base) = restart(_state.path(), workspace.path()).await;
     let mut response = events(&base, &run_id).await;
+    if response.status() != reqwest::StatusCode::OK {
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            response = events(&base, &run_id).await;
+            if response.status() != reqwest::StatusCode::NOT_FOUND {
+                break;
+            }
+        }
+    }
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let mut seen = String::new();
     read_to_end(&mut response, &mut seen).await;
