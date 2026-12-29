@@ -599,11 +599,11 @@ fn leases_rotate_least_leased_entries_below_and_above_the_cap() {
     let second = pool.acquire_lease(1000.0).unwrap().unwrap();
     assert_eq!(first.credential_id(), pool.entries()[0].id);
     assert_eq!(second.credential_id(), pool.entries()[1].id);
-    assert_eq!(pool.active_leases(&first.credential_id()), 1);
+    assert_eq!(pool.active_leases(first.credential_id()), 1);
     // Every entry is at the soft cap: still return the least-leased (tie: priority).
     let third = pool.acquire_lease(1000.0).unwrap().unwrap();
     assert_eq!(third.credential_id(), first.credential_id());
-    assert_eq!(pool.active_leases(&first.credential_id()), 2);
+    assert_eq!(pool.active_leases(first.credential_id()), 2);
     drop(second);
     assert_eq!(pool.active_leases(&pool.entries()[1].id), 0);
     drop(third);

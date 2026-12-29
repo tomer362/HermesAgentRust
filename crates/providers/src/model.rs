@@ -1304,13 +1304,12 @@ pub(super) fn error_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String
     let mut captured = Vec::new();
     for (name, value) in headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if lower == "retry-after"
+        if (lower == "retry-after"
             || lower == "x-ratelimit-reset"
-            || lower.starts_with("anthropic-ratelimit-unified-")
+            || lower.starts_with("anthropic-ratelimit-unified-"))
+            && let Ok(text) = value.to_str()
         {
-            if let Ok(text) = value.to_str() {
-                captured.push((lower, text.trim().to_owned()));
-            }
+            captured.push((lower, text.trim().to_owned()));
         }
     }
     captured

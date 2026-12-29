@@ -275,13 +275,12 @@ pub fn is_claude_code_credential(credential: &Credential) -> bool {
 
 /// The refreshed credential's `expires_at_ms` (extra field first, else ISO `expires_at`).
 pub fn credential_expires_at_ms(credential: &Credential) -> Option<i64> {
-    if let Some(value) = credential.extra.get("expires_at_ms") {
-        if let Some(millis) = value
+    if let Some(value) = credential.extra.get("expires_at_ms")
+        && let Some(millis) = value
             .as_i64()
             .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
-        {
-            return Some(millis);
-        }
+    {
+        return Some(millis);
     }
     credential.expires_at.as_deref().and_then(|text| {
         chrono::DateTime::parse_from_rfc3339(&text.replace(' ', "T"))

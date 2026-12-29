@@ -164,7 +164,8 @@ Upstream references: `agent/credential_pool.py` (`load_pool`, `_seed_from_env`,
     source spellings, in-place token rotation that clears stale exhaustion and model cooldowns.
   - Anthropic borrowed logins: `.anthropic_oauth.json` (`hermes_pkce`) and Claude Code
     `claude_code` (only when Anthropic is explicitly configured and `auth.adopt_external_logins`
-    is not false), pruned when an API key is the configured auth choice.
+    is not false); their rows are pruned when the explicit source file is gone or an API key is
+    the configured auth choice.
 - **Soft leases / `max_concurrent`** (`crates/providers/src/pool/lease.rs`, `Pool::acquire_lease`,
   `Pool::acquire_lease_for`, `Pool::release_lease`, `PoolLease` RAII guard): process-wide lease
   counts keyed by auth-store path, default cap 1 (`set_max_concurrent` overrides), least-leased

@@ -706,7 +706,7 @@ impl Pool {
         let parse_entries = |document: &Map<String, Value>| {
             let rows = document
                 .get("credential_pool")
-                .and_then(|pools| pools.get(&provider))
+                .and_then(|pools| pools.get(provider))
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();

@@ -122,28 +122,10 @@ fn state_label(state: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn existing_provider_entries(entries: &[Credential], provider: &str) -> bool {
-    entries.iter().any(|entry| {
-        entry.extra.get("provider").and_then(Value::as_str) == Some(provider)
-            || matches!(
-                (provider, entry.source.as_str()),
-                (
-                    "anthropic",
-                    "claude_code" | "hermes_pkce" | "manual:hermes_pkce"
-                ) | ("nous", "device_code" | "manual:device_code")
-                    | ("openai-codex", "device_code" | "manual:device_code")
-                    | ("xai-oauth", "device_code" | "manual:device_code")
-                    | ("minimax-oauth", "manual:minimax_oauth" | "oauth")
-                    | ("qwen-oauth", "qwen-cli" | "manual:qwen_cli")
-            )
-    })
-}
-
 fn provider_explicitly_configured(
     provider: &str,
     config: Option<&ModelConfig>,
     document: &Map<String, Value>,
-    entries: &[Credential],
 ) -> bool {
     if document.get("active_provider").and_then(Value::as_str) == Some(provider) {
         return true;
@@ -156,7 +138,7 @@ fn provider_explicitly_configured(
             return true;
         }
     }
-    existing_provider_entries(entries, provider)
+    false
 }
 
 fn env_value(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
@@ -306,6 +288,7 @@ fn seed_env(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seed_singletons(
     profile_root: &Path,
     provider: &str,
@@ -439,7 +422,7 @@ fn seed_anthropic_singletons(
     config: Option<&ModelConfig>,
     raw_config: Option<&Value>,
 ) {
-    let configured = provider_explicitly_configured("anthropic", config, document, entries)
+    let configured = provider_explicitly_configured("anthropic", config, document)
         || env_value(env, "ANTHROPIC_API_KEY").is_some()
         || env_value(env, "ANTHROPIC_TOKEN").is_some()
         || env_value(env, "CLAUDE_CODE_OAUTH_TOKEN").is_some();
@@ -452,7 +435,11 @@ fn seed_anthropic_singletons(
         seeder.remove_sources(entries, &["hermes_pkce", "claude_code"]);
         return;
     }
-    if let Some((access, refresh, expires_at_ms)) = read_hermes_pkce_file(profile_root) {
+    let hermes_file = read_hermes_pkce_file(profile_root);
+    if hermes_file.is_none() {
+        seeder.remove_sources(entries, &["hermes_pkce"]);
+    }
+    if let Some((access, refresh, expires_at_ms)) = hermes_file {
         let mut payload = Credential::api_key(
             label_from_token(&access, "hermes_pkce"),
             access,
@@ -479,7 +466,10 @@ fn seed_anthropic_singletons(
     }
     let claude = claude_code_file_path(profile_root, env)
         .and_then(|path| anthropic::read_credentials_file(&path))
-        .or_else(|| anthropic::read_claude_code_credentials());
+        .or_else(anthropic::read_claude_code_credentials);
+    if claude.is_none() {
+        seeder.remove_sources(entries, &["claude_code"]);
+    }
     if let Some(creds) = claude {
         let mut payload = Credential::api_key(
             label_from_token(&creds.access_token, "claude_code"),
@@ -498,39 +488,6 @@ fn seed_anthropic_singletons(
         }
         seeder.upsert(entries, "claude_code", payload);
     }
-}
-
-fn prune_stale_seeded(
-    entries: &mut Vec<Credential>,
-    active_sources: &BTreeSet<String>,
-    seeder: &mut Seeder,
-) {
-    let before = entries.len();
-    entries.retain(|entry| {
-        if is_manual_source(&entry.source) {
-            return true;
-        }
-        if entry.source.starts_with("env:") {
-            // Env rows are persistent references: a process without the variable never deletes
-            // another process's row.
-            return true;
-        }
-        if active_sources.contains(&entry.source) {
-            return true;
-        }
-        !matches!(
-            entry.source.as_str(),
-            "claude_code" | "hermes_pkce" | "qwen-cli" | "qwen_cli"
-        )
-    });
-    if entries.len() != before {
-        seeder.changed = true;
-    }
-}
-
-fn is_manual_source(source: &str) -> bool {
-    let normalized = source.trim().to_ascii_lowercase();
-    normalized == super::SOURCE_MANUAL || normalized.starts_with("manual:")
 }
 
 fn merge_seeded(existing: &mut Credential, incoming: Credential) -> bool {
@@ -712,9 +669,9 @@ pub(crate) fn seed_pool(
         raw_config.as_ref(),
     );
     seed_env(provider, entries, &mut seeder, env);
-    let active_sources = seeder.active_sources.clone();
-    prune_stale_seeded(entries, &active_sources, &mut seeder);
-    seeder.changed |= normalize_priorities(provider, entries);
-    entries.sort_by_key(|entry| entry.priority);
+    if seeder.changed {
+        seeder.changed |= normalize_priorities(provider, entries);
+        entries.sort_by_key(|entry| entry.priority);
+    }
     seeder.changed
 }

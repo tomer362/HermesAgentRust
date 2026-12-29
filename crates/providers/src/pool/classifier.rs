@@ -535,10 +535,6 @@ fn account_window_spent(context: &ErrorContext) -> bool {
         .is_some_and(|window| ACCOUNT_WIDE_PLAN_WINDOWS.contains(&window))
 }
 
-fn usage_allowance_spent(message: &str) -> bool {
-    message.contains("usage_limit_reached") || message.contains("usage limit reached")
-}
-
 fn failure(
     reason: &'static str,
     context: ErrorContext,
@@ -608,8 +604,6 @@ pub fn classify_failure(
         .trim()
         .to_ascii_lowercase();
     let provider_lower = provider.unwrap_or("").trim().to_ascii_lowercase();
-    let status = status;
-
     match status {
         Some(400) => {
             if lower_message.contains(CODEX_ACCOUNT_MODEL_ENTITLEMENT_MARKER)
@@ -730,7 +724,6 @@ pub fn classify_failure(
             if quota_wall && !explicit_rate_limit && !transient {
                 return failure(FAILURE_REASON_BILLING, context, status, None, false);
             }
-            let _ = usage_allowance_spent(&lower_message);
             // Anthropic generic 429s are per-model unless a plan window is account-wide; for other
             // providers 429s bench the credential as a whole.
             let model_scoped = provider_lower == "anthropic" && !account_window_spent(&context);
