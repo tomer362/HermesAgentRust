@@ -104,10 +104,40 @@ pub fn is_authorized_with_config(
 ) -> bool {
     // Webhook senders are authenticated at the HTTP edge by the route HMAC secret; the
     // adapter's opaque per-delivery source is trusted here (upstream webhook adapter).
-    if source.platform.as_str() == "webhook" {
+    if matches!(
+        source.platform.as_str(),
+        "webhook" | "raft" | "msgraph_webhook" | "a2a"
+    ) {
         return true;
     }
     let group = is_group_or_forum(source.chat_type);
+    let config_list = config
+        .and_then(|config| config.extra.get("allowed_users"))
+        .map(|value| match value {
+            Value::String(text) => allow_set(text),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(text) => Some(text.trim().to_owned()),
+                    Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                })
+                .filter(|item| !item.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+    let config_allow_all = config
+        .and_then(|config| config.extra.get("allow_all_users"))
+        .is_some_and(|value| match value {
+            Value::Bool(flag) => *flag,
+            Value::String(text) => matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ),
+            Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+            _ => false,
+        });
     let group_chats = if group {
         read(env, names.group_chats_env.as_deref())
     } else {
@@ -143,7 +173,7 @@ pub fn is_authorized_with_config(
     let Some(user_id) = source.user_id.as_deref().filter(|id| !id.is_empty()) else {
         return false;
     };
-    if truthy(env, names.allow_all_env.as_deref()) {
+    if truthy(env, names.allow_all_env.as_deref()) || config_allow_all {
         return true;
     }
     if pairing.is_some_and(|store| store.is_approved(source.platform.as_str(), user_id)) {
@@ -160,6 +190,7 @@ pub fn is_authorized_with_config(
         && group_chats.is_empty()
         && group_users.is_empty()
         && global.is_empty()
+        && config_list.is_empty()
     {
         return truthy(env, Some("GATEWAY_ALLOW_ALL_USERS"));
     }
@@ -177,11 +208,36 @@ pub fn is_authorized_with_config(
             return true;
         }
     }
-    allow_set(&platform_list)
+    let is_buzz = source.platform.as_str() == "buzz";
+    let normalized_user = if is_buzz {
+        crate::buzz::nostr::normalize_user_ref(user_id).unwrap_or_else(|| user_id.to_owned())
+    } else {
+        user_id.to_owned()
+    };
+    let mut platform_entries = if platform_list.is_empty() {
+        config_list
+    } else {
+        allow_set(&platform_list)
+    };
+    if is_buzz {
+        for entry in &mut platform_entries {
+            if let Some(normalized) = crate::buzz::nostr::normalize_user_ref(entry) {
+                *entry = normalized;
+            }
+        }
+    }
+    platform_entries
         .into_iter()
         .chain(allow_set(&group_users))
         .chain(allow_set(&global))
-        .any(|allowed| allowed == "*" || allowed == user_id)
+        .any(|allowed| {
+            allowed == "*"
+                || allowed == normalized_user
+                || (allowed == user_id)
+                || (is_buzz
+                    && crate::buzz::nostr::normalize_user_ref(&allowed).as_deref()
+                        == Some(normalized_user.as_str()))
+        })
 }
 
 /// How an unauthorized DM is answered on `platform` (upstream `_get_unauthorized_dm_behavior`).
@@ -449,5 +505,42 @@ mod tests {
             unauthorized_dm_behavior(&policy, "telegram", &names, &env(&[])),
             DmBehavior::Ignore
         );
+    }
+
+    #[test]
+    fn buzz_npub_allowlist_matches_hex_sender_and_config_allowlist_fallback() {
+        let names = AuthzNames::for_platform("buzz");
+        let mut source = SessionSource::new(PlatformId::new("buzz"), "channel");
+        source.user_id = Some("9fd5c7ba6d3ef224da78f541e0fcb9c50f72cc63edb19aae76ac6a0474dfa860".into());
+        let npub = "npub1nl2u0wnd8mezfknc74q7pl9ec58h9nrrakce4tnk434qgaxl4psqe5twr6";
+        assert!(is_authorized(
+            &source,
+            &names,
+            None,
+            &env(&[("BUZZ_ALLOWED_USERS", npub)])
+        ));
+        assert!(!is_authorized(
+            &source,
+            &names,
+            None,
+            &env(&[("BUZZ_ALLOWED_USERS", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+        ));
+        let config = PlatformConfig {
+            enabled: true,
+            enabled_explicit: true,
+            extra: [("allowed_users".to_owned(), json!(["U1"]))]
+                .into_iter()
+                .collect(),
+        };
+        let line_names = AuthzNames::for_platform("line");
+        let mut line_source = SessionSource::new(PlatformId::new("line"), "U1");
+        line_source.user_id = Some("U1".into());
+        assert!(is_authorized_with_config(
+            &line_source,
+            &line_names,
+            None,
+            &env(&[]),
+            Some(&config)
+        ));
     }
 }

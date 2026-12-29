@@ -66,7 +66,7 @@ const DASHBOARD_UPDATABLE_FIELDS: [&str; 27] = [
     "wrap_response",
 ];
 
-const DELIVERY_PLATFORMS: [(&str, &str, &str); 17] = [
+const DELIVERY_PLATFORMS: [(&str, &str, &str); 25] = [
     ("matrix", "MATRIX_HOME_CHANNEL", "MATRIX_HOME_SERVER"),
     ("telegram", "TELEGRAM_HOME_CHANNEL", "TELEGRAM_BOT_TOKEN"),
     ("discord", "DISCORD_HOME_CHANNEL", "DISCORD_BOT_TOKEN"),
@@ -92,6 +92,14 @@ const DELIVERY_PLATFORMS: [(&str, &str, &str); 17] = [
         "WHATSAPP_CLOUD_ACCESS_TOKEN",
     ),
     ("teams", "TEAMS_HOME_CHANNEL", "TEAMS_APP_ID"),
+    ("line", "LINE_HOME_CHANNEL", "LINE_CHANNEL_ACCESS_TOKEN"),
+    ("simplex", "SIMPLEX_HOME_CHANNEL", "SIMPLEX_WS_URL"),
+    ("bluebubbles", "BLUEBUBBLES_HOME_CHANNEL", "BLUEBUBBLES_SERVER_URL"),
+    ("buzz", "BUZZ_HOME_CHANNEL", "BUZZ_RELAY_URL"),
+    ("photon", "PHOTON_HOME_CHANNEL", "PHOTON_PROJECT_ID"),
+    ("raft", "RAFT_HOME_CHANNEL", "RAFT_PROFILE"),
+    ("a2a", "A2A_HOME_CHANNEL", "A2A_PORT"),
+    ("msgraph_webhook", "MSGRAPH_WEBHOOK_HOME_CHANNEL", "MSGRAPH_WEBHOOK_CLIENT_STATE"),
 ];
 
 fn redacted_message(message: &str) -> String {

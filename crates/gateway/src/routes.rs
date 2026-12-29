@@ -304,6 +304,7 @@ fn parse_origin(value: &Value, key: &str) -> Option<SessionSource> {
         "forum" => ChatType::Forum,
         "channel" => ChatType::Channel,
         "thread" => ChatType::Thread,
+        "webhook" => ChatType::Webhook,
         _ => ChatType::Dm,
     };
     let mut source = SessionSource::new(

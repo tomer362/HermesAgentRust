@@ -81,6 +81,15 @@ impl PlatformRegistry {
         registry.register(crate::webhook::entry());
         registry.register(crate::email::entry());
         registry.register(crate::sms::entry());
+        registry.register(crate::line::entry());
+        registry.register(crate::simplex::entry());
+        registry.register(crate::bluebubbles::entry());
+        registry.register(crate::buzz::entry());
+        registry.register(crate::photon::entry());
+        registry.register(crate::raft::entry());
+        registry.register(crate::a2a::entry());
+        registry.register(crate::msgraph_webhook::entry());
+        registry.register(crate::whatsapp_bridge::entry());
         registry
     }
 
