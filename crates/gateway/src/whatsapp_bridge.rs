@@ -957,7 +957,7 @@ impl WhatsAppBridgePlatform {
                         }
                     }
                 }
-            } else if url.starts_with('/') {
+            } else if Path::new(url).is_absolute() {
                 if self.allowed_bridge_path(url) {
                     accepted.push(MediaAttachment {
                         kind: msg_type,
@@ -1062,7 +1062,7 @@ impl WhatsAppBridgePlatform {
                 .unwrap_or_default()
             {
                 if let Some(path) = path.as_str()
-                    && path.starts_with('/')
+                    && Path::new(path).is_absolute()
                     && self.allowed_bridge_path(path)
                 {
                     media.push(MediaAttachment {
