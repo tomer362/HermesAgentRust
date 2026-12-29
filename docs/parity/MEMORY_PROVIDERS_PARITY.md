@@ -58,7 +58,14 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   `on_profile_created`/`on_profile_renamed` for the effective provider selection (including
   `${VAR}` expansion through the new profile's own scope) with the profile secret scope bound;
   wired into CLI profile create/rename and dashboard profile create/rename. Fresh profiles with
-  no external provider skip hydration/provider loading.
+  no external provider skip hydration/provider loading. The registry now resolves lifecycle and
+  runtime providers through a profile-aware `ProviderLoader` fallback seam when no static factory
+  matches.
+- Parked/dependency/OAuth metadata (`crates/config/src/memory_provider.rs`):
+  `parked_provider_notice`, `declared_dependency_notice`, `provider_oauth_flow_path`, and
+  `ProviderStatusRow.{parked,notice}`; status rows, CLI status/setup, runtime registry errors and
+  dashboard provider resolution surface parked (`plugins.disabled`) and declared-python-dependency
+  guidance without running provider code.
 
 ### Provider abstraction, manager and turn hooks (`crates/tools/src/{memory_provider,memory_context,memory_turn}.rs`)
 
@@ -70,9 +77,10 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   (checkpoint API v1/v2 + `require_checkpoint`), `on_delegation`,
   `on_memory_write`, `get_config_schema`, `save_config`,
   `read_config_fields`/`write_config_fields`.
-- Injectable `MemoryProviderRegistry` (name -> constructor) and profile
-  manager construction with availability warning reason and provider
-  initialization; hosts/tests can register deterministic fake providers.
+- Injectable `MemoryProviderRegistry` (name -> constructor), profile-aware `ProviderLoader`
+  fallback seam, parked-provider refusal before loading, and profile manager construction with
+  availability warning reason and provider initialization; hosts/tests can register deterministic
+  fake providers.
 - `MemoryManager`: reserved `builtin` slot plus at most one external provider;
   schema load before mutation; reserved core tool names skipped; wrapped/bare
   schema normalization; tool gate (`memory_provider_tools_enabled`) and schema
@@ -108,8 +116,13 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 
 - `hermes memory status` reports built-in settings, configured provider config
   values, plugin installed/availability state, missing env vars with URLs, the
-  systemd/gateway `.env` hint, installed plugin list with active marker, and
-  migration notices/install commands for missing providers.
+  systemd/gateway `.env` hint, parked (`turned off`) notices, declared dependency notes,
+  installed plugin list with active marker, and migration notices/install commands for missing
+  providers.
+- `hermes memory setup` renders declared pip-dependency guidance (Python preparation remains a
+  gap) and runs declared manifest `external_dependencies` check commands through the shared
+  bounded `hermes_config::memory_setup` runner, printing install hints for missing sidecars
+  without executing installs.
 - `hermes memory off` clears `memory.provider` (preserving comments).
 - `hermes memory reset [--yes] [--target all|memory|user]` preserves the
   existing confirmation/listing behavior.
@@ -161,26 +174,37 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 - `POST /api/memory/providers/{name}/setup` validates the provider/manifest, optionally
   persists submitted legacy values when a registered provider owns the legacy schema, and runs
   declared manifest `external_dependencies` check/install/verify steps through the injectable
-  `MemorySetupRunner` (default bounded subprocess runner with 20 s check / 300 s install
-  timeouts, 4000-char output trim, shell only for install commands; fake-runner route tests);
-  declared pip deps report a bounded `pip`/`not_run` row; no declared steps stays
+  `MemorySetupRunner` (shared `hermes_config::memory_setup`; default bounded subprocess runner
+  with 20 s check / 300 s install timeouts, 4000-char output trim, shell only for install
+  commands; fake-runner route tests). Declared pip deps use the runner's optional
+  `prepare_python_dependencies` seam when supplied (`installed`/`restart_required`/`failed`),
+  otherwise report a bounded `pip`/`not_run` row; no declared steps stays
   `no_declared_steps`/`executed: false`. Submitted values without a registered provider remain
   refused 400.
+- Legacy `get_config_schema()` PUTs use the default `save_config` sentinel
+  (`CONFIG_SAVE_FALLBACK`) to merge coerced non-secret values into `memory.<name>` when a
+  provider does not override `save_config`, and re-check readiness (`provider_status` +
+  `is_available`) before switching `memory.provider`; not-ready writes return 400 without
+  activation.
 - `GET /api/memory/providers/{name}/oauth/status` and `POST .../oauth/start` run through the
-  injectable `MemoryProviderOAuthFlow` seam (default driver returns 404 unsupported; provider
-  names validated as identifiers); status/start error kinds map 404/500.
+  injectable `MemoryProviderOAuthFlow` seam; provider names are validated as identifiers and the
+  default driver distinguishes unknown providers (404), installed providers without
+  `oauth_flow.py` (404 unsupported), and installed providers declaring `oauth_flow.py` (500:
+  Python provider runtime not loaded); status/start error kinds map 404/500.
 - `/api/config/schema` exposes dynamic `memory.provider` select options: `""` (built-in) plus
   discovered installed providers plus the currently configured provider (even if removed from
   disk).
 
+See `docs/parity/BACKGROUND_REVIEW_PARITY.md` for the background-review depth slice.
+
 ## Remaining gaps (not in this slice)
 
 - **Provider code loading**: external Python provider plugins, project plugin
-  opt-in, pip entry points, catalog installs, parked-provider re-enable and
-  dependency admission/PM repair are not executed/ported. `MemoryProviderRegistry`
-  provides the native injection seam; CLI/gateway default registries register no
-  external providers yet, so a configured name reports unavailable/migration
-  guidance (built-in memory still works).
+  opt-in, pip entry points, catalog installs and dependency admission/PM repair are not
+  executed. `MemoryProviderRegistry` now has a profile-aware `ProviderLoader` fallback in
+  addition to static factories; CLI/gateway default registries still register no external
+  providers, so a configured name reports parked/dependency/unavailable guidance (built-in
+  memory still works).
 - **Background execution and bounds**: provider fan-outs run synchronously;
   upstream's daemon sync executor, queue/drain state, prefetch timeout,
   stuck-call admission gate, spill-on-runaway-recall and profile multiplexing
@@ -193,21 +217,23 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   and is tested, but the runtime compaction loop does not yet call it (no
   `checkpoint_required` memory-provider gate).
 - **Dashboard/provider setup extras**: Python provider dependency preparation
-  (`hermes pm install`, pyproject/manifest admission) is not executed: declared pip deps
-  render a `pip`/`not_run` row; only manifest `external_dependencies` check/install commands
-  run (via the injectable runner). Provider OAuth routes are seams only — provider
-  `oauth_flow` modules are not loaded and the default driver returns 404 unsupported.
-  `storage=provider` and legacy `get_config_schema()` panels require a native provider
-  registered in the dashboard memory registry (the default registry is empty); legacy
-  PUT calls `save_config`, but the config `memory.<name>` fallback for a provider that does
-  not override `save_config` is not distinguished, and legacy readiness re-check after write
-  is not enforced. Secret-scope hydration covers the profile `.env`, configured external
-  secret sources (via existing hydration) and managed `.env`; full upstream multiplex
-  profile-switch/secret-scope transfer semantics are not ported.
+  (`hermes pm install`, pyproject/manifest admission) is exposed only as the optional
+  `MemorySetupRunner::prepare_python_dependencies` seam; default builds still render the
+  `pip`/`not_run` row (declared pip deps are guidance only). Manifest
+  `external_dependencies` check/install commands run via the injectable runner. Provider OAuth
+  routes are seams only — `oauth_flow.py` is detected from installed metadata, but provider
+  modules are not executed and the default driver returns 404/500 as above. `storage=provider`
+  and legacy `get_config_schema()` panels still require a native provider registered in the
+  dashboard memory registry; legacy PUT config fallback/readiness re-check are now enforced,
+  while full upstream multiplex profile-switch/secret-scope transfer semantics are not ported.
 - **Gateway manager cache bounds**: shutdown/eviction runs synchronously inline (no
   background drain thread); cache key uses the turn's initial session id (mid-turn session
   rotation re-keying is not observed); eviction does not re-enter a per-profile runtime scope
   because this port serves one profile per listener.
+- **Background review extras still open**: managed local idle deferral/preempted-review requeue,
+  curator ownership/pin/lock delete guards beyond the outright delete refusal, `/refine`, and
+  parent-tool handler dispatch for configured `extra_tools` (admission/prompt/deny are wired,
+  invocation fails closed without a host handler). See `BACKGROUND_REVIEW_PARITY.md`.
 
 ## Tests added
 
@@ -253,7 +279,21 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 - `crates/gateway/src/api_server/surface_tests.rs` loopback test: gateway cache reuses one
   provider manager across two session turns (single init, queued prefetch recall delivered
   to the second model request).
-- `crates/gateway/src/background_review.rs` unit test: review provider tools and
-  memory-write mirroring through a fake external provider.
+- `crates/gateway/src/background_review.rs` unit tests: review provider tools and
+  memory-write mirroring through a fake external provider; `read_file` profile-skill read marks
+  (full vs partial vs non-skill refusal), input-budget resolution, routed/same-model
+  reasoning-effort tuning and one-shot warnings, extra-tools whitelist/prompt/deny, and
+  off/on/verbose summary formatting.
+- `crates/runtime/tests/model_budget.rs`: aggregate input budget stops before the next provider
+  call while preserving history; disabled budget stays unbounded.
+- `crates/gateway/src/api_server/dashboard/memory_tests.rs`: legacy `save_config` config
+  fallback + readiness refusal/activation, pip dependency preparation seam status/failure.
+- `crates/config/src/memory_provider.rs` / `memory_setup.rs` / `auxiliary_config.rs` / `review.rs`:
+  parked/dependency/OAuth metadata notices, shared setup runner, auxiliary extras/raw effort,
+  notification mode/platform override.
+- `crates/tools/tests/memory_provider.rs`: registry loader runtime/lifecycle resolution and
+  parked/dependency refusal messages.
+- `crates/cli/tests/memory_provider_cli.rs`: parked status output and setup dependency guidance.
+- `crates/cli/tests/background_review.rs`: `display.memory_notifications` off/verbose end-to-end.
 - `crates/cli/src/memory_host.rs` unit test: registry injection, provider tool/prompt
   attachment and memory turn hooks through the CLI host helper.

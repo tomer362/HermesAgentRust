@@ -135,9 +135,7 @@ pub async fn invoke_with_mode(
         return Ok(json!({"error": error}).to_string());
     }
     let path = path(arguments)?;
-    let raw_offset = integer_argument(arguments, "offset", 1);
-    let limit =
-        integer_argument(arguments, "limit", MAX_LINES as i64).clamp(1, MAX_LINES as i64) as usize;
+    let (raw_offset, limit) = requested_range(arguments);
     Ok(tokio::task::spawn_blocking(move || {
         read_sync(
             &workspace,
@@ -149,6 +147,21 @@ pub async fn invoke_with_mode(
         )
     })
     .await??)
+}
+
+/// The validated `(offset, limit)` pair for a `read_file` call.
+pub fn requested_range(arguments: &Value) -> (i64, usize) {
+    let offset = integer_argument(arguments, "offset", 1);
+    let limit =
+        integer_argument(arguments, "limit", MAX_LINES as i64).clamp(1, MAX_LINES as i64) as usize;
+    (offset, limit)
+}
+
+/// Render bytes from a profile skill file outside the workspace in the same bounded page shape
+/// `read_file` returns (line-numbered content, truncation hints, `next_offset`).
+pub fn render_profile_skill_read(bytes: &[u8], offset: i64, limit: usize) -> String {
+    let page = render_with_budget(bytes, offset, limit, false, Some(MAX_OUTPUT_CHARS));
+    serde_json::to_string(&page).unwrap_or_default()
 }
 
 fn read_sync(

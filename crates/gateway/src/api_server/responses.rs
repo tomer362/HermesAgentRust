@@ -922,6 +922,7 @@ async fn run_prepared(
             max_model_calls: prepared.max_model_calls,
             timeout: TURN_TIMEOUT,
             compaction: Some(prepared.compaction.clone()),
+            max_input_tokens: None,
         },
     );
     let drain = async {
@@ -1441,6 +1442,7 @@ fn stream_responses(
                 max_model_calls: prepared.max_model_calls,
                 timeout: TURN_TIMEOUT,
                 compaction: Some(prepared.compaction.clone()),
+                max_input_tokens: None,
             },
         )
         .await;

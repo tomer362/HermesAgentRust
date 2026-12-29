@@ -118,6 +118,7 @@ fn limits() -> TurnLimits {
         max_model_calls: 3,
         timeout: Duration::from_secs(5),
         compaction: None,
+        max_input_tokens: None,
     }
 }
 

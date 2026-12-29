@@ -120,10 +120,10 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
 
 ## Parity notes and documented gaps
 
-- **No browser / computer-use modules on this branch**: `crates/tools/src/browser` and
-  `crates/tools/src/computer_use.rs` are not present in this worktree's base (they live on
-  the separate `feat/browser-computer-use` branch). This slice does not depend on them;
-  `DesktopBackend` is standalone and tools are named `desktop_*`/GUI affordances only.
+- **Browser / computer-use slices**: the browser CDP/use/vault and computer-use tools were
+  later merged in separate slices (#249/#315) and their gaps are tracked in
+  [`BROWSER_COMPUTER_USE_PARITY.md`](BROWSER_COMPUTER_USE_PARITY.md). The desktop/GUI
+  affordances here remain independent and depend on an injected `DesktopBackend`.
 - **Desktop renderer/IPC not bundled**: the desktop gateway is not part of this crate; the
   `DesktopBackend` trait is the seam. The default `NoDesktop` fails closed, and any real
   renderer bridge must implement card answers (`preview.act`, `preview.read`, `tour`,
@@ -145,12 +145,13 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   backend implements `move_workspace` and the tool has a session id; archived-project
   listing, folder add/remove, archive/restore, discovery policy and repo scan cache APIs are
   not exposed as tools (they are not part of `desktop_project`'s upstream schema either).
-- **manage_catalog**: the bundled remote plugin catalog and skills hub are not present in
-  this repo, so search reads existing local plugin manifests/profile skills and install
-  resolves only locally installed plugins/skills. Cloning/installing from the remote catalog
-  or hub, ClawHub identifier aliases, SHA/pin handling, the kill list, runtime activation of
-  newly installed MCP servers and the async live-operation / RPC `connection.respond` retry
-  loop are not ported. The card is one bounded synchronous round-trip; approved local
+- **manage_catalog**: the plugin catalog and Skills Hub now exist in the CLI/tools crates
+  (`docs/parity/PLUGINS_CLI_PARITY.md`, `SKILLS_REMOTE_PROJECT_PARITY.md`) but this tool
+  still reads existing local plugin manifests/profile skills and resolves only locally
+  installed plugins/skills. Cloning/installing through the remote catalog or hub, ClawHub
+  identifier aliases, SHA/pin handling, the kill list, runtime activation of newly installed
+  MCP servers and the async live-operation / RPC `connection.respond` retry loop are not
+  wired into the tool. The card is one bounded synchronous round-trip; approved local
   plugins are enabled in `plugins.enabled` and previously installed skills report
   "already installed".
 - **manage_connections**: the hosted Nous Tool Gateway / portal client and account APIs are

@@ -608,6 +608,7 @@ async fn run_child_turn(
             max_model_calls: limits.max_iterations.max(1),
             timeout,
             compaction,
+            max_input_tokens: None,
         },
         steer,
     );

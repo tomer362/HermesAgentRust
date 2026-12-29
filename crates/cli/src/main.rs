@@ -3022,6 +3022,7 @@ async fn run() -> Result<()> {
                         },
                         main,
                     )
+                    .with_platform("cli")
                 });
                 interactive::run(interactive::Setup {
                     root,
@@ -5188,6 +5189,7 @@ async fn run_one_turn(
             max_model_calls,
             timeout,
             compaction,
+            max_input_tokens: None,
         },
     );
     let output = tokio::task::spawn_blocking(move || render(receiver, json, show_reasoning));

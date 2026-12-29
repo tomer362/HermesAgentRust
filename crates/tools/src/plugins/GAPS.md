@@ -203,19 +203,22 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
 - **Full bidirectional host protocol**: provider object proxies, class/ABC adaptation, callable
   references, `ctx.state`, `ctx.llm`, session RPC, `spawn_task`, `call_mcp`, message injection,
   cards and approval transports are not implemented; the worker rejects their `ctx` attributes
-  with a clear error. `ctx.dispatch_tool` supports hosted plugin tools or an injected host
-  dispatcher; the CLI leaves native tool dispatch to that seam (not wired to the live `Tools`
-  instance yet), and `tool_execution`/`llm_execution` middleware plus `llm_request` middleware
-  application to provider request bodies are host APIs without a native provider call site.
+  with a clear error. `ctx.dispatch_tool` supports hosted plugin tools or an injected
+  `HostToolDispatch` native seam; no production host currently installs a native
+  dispatcher (the seam is tested), and `tool_execution`/`llm_execution` middleware plus
+  `llm_request` middleware application to provider request bodies remain host APIs without a
+  native provider call site (`tool_request` middleware is applied by the native turn loop).
 - **Other PluginContext registration surfaces**: system prompt callable session-info evaluation
-  (callables are evaluated at load with an empty mapping), session env resolvers,
-  redaction patterns, locales, event bus `emit`/`subscribe`, auxiliary tasks, object-taking
-  provider registrars (image/video/web/browser/TTS/STT/memory/context engine/delegation/secret source/
-  terminal env), dashboard APIs, CLI commands (`register_cli_command`), portable package
-  skills/MCP adaptation, `register_automation_blueprint`. Plugin static isolation audit is
-  line-based (no Python AST) and cannot report unparseable Python files like upstream's
-  SyntaxError note; unload cleanup of redaction patterns runs at host shutdown (per-plugin
-  unload is not exposed by this bounded host API).
+  (callables are evaluated at load with an empty mapping), session env resolvers, locales,
+  event bus `emit`/`subscribe`, object-taking provider registrars (image/video/web/browser/TTS/
+  STT/memory/context engine/delegation/secret source/terminal env), dashboard APIs, CLI commands
+  (`register_cli_command`), portable package skills/MCP adaptation and
+  `register_automation_blueprint` remain unported. Ported registration surfaces include
+  `register_redaction_patterns`/`redact_text`, `register_auxiliary_task`, `register_system_prompt_section`,
+  middleware, commands, skills, providers and `ctx.get_config`/`ctx.dispatch_tool`. Plugin static
+  isolation audit is line-based (no Python AST) and cannot report unparseable Python files like
+  upstream's SyntaxError note; unload cleanup of redaction patterns runs at host shutdown
+  (per-plugin unload is not exposed by this bounded host API).
 - **Hook integration coverage**: the native `run_turn` loop fires the documented pre/post tool,
   pre/post LLM-turn and session hooks through `TurnHooks`, and CLI/gateway/RPC/ACP turns load
   `ProfileHookRuntime` (plugin host + shell hooks) into their model routes. Gateway messaging

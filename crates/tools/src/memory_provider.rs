@@ -205,8 +205,11 @@ pub trait MemoryProvider: Send {
         Vec::new()
     }
 
+    /// Write non-secret setup values to the provider's native config. The default reports
+    /// [`CONFIG_SAVE_FALLBACK`] so callers merge values into the profile `memory.<name>` block;
+    /// providers with their own storage override this and return `Ok(())`/an error.
     fn save_config(&mut self, _values: &Value, _hermes_home: &Path) -> Result<(), String> {
-        Ok(())
+        Err(CONFIG_SAVE_FALLBACK.to_owned())
     }
 
     fn read_config_fields(&self, _hermes_home: &Path) -> Result<ProviderConfigValues, String> {
@@ -226,6 +229,10 @@ pub trait MemoryProvider: Send {
     /// is the new directory.
     fn on_profile_renamed(&mut self, _old_name: &str, _new_name: &str, _hermes_home: &Path) {}
 }
+
+/// Sentinel error returned by the base [`MemoryProvider::save_config`] implementation, meaning
+/// the provider owns no native config writer and setup values belong in `memory.<name>`.
+pub const CONFIG_SAVE_FALLBACK: &str = "memory provider does not override save_config";
 
 /// Error text returned by the base `write_config_fields` implementation (upstream
 /// `NotImplementedError`), mapped to HTTP 501 by the dashboard.
@@ -1078,10 +1085,17 @@ fn memory_tool_result_succeeded(result: &Value) -> bool {
 /// Constructor seam for an external memory provider.
 pub type ProviderFactory = Arc<dyn Fn() -> Result<Box<dyn MemoryProvider>, String> + Send + Sync>;
 
+/// Profile-aware runtime loader seam for providers not registered as static factories (for
+/// example native descriptors or an embedder's plugin bridge). Returning `None` means "not
+/// handled by this loader"; `Some(Err(..))` reports a load failure.
+pub type ProviderLoader =
+    Arc<dyn Fn(&Path, &str) -> Option<Result<Box<dyn MemoryProvider>, String>> + Send + Sync>;
+
 /// Injectable provider registry keyed by provider name.
 #[derive(Clone, Default)]
 pub struct MemoryProviderRegistry {
     factories: BTreeMap<String, ProviderFactory>,
+    loader: Option<ProviderLoader>,
 }
 
 impl MemoryProviderRegistry {
@@ -1096,8 +1110,22 @@ impl MemoryProviderRegistry {
         self.factories.insert(name.into(), Arc::new(factory));
     }
 
+    /// Install a profile-aware fallback loader invoked when no static factory matches a name.
+    #[must_use]
+    pub fn with_loader(mut self, loader: ProviderLoader) -> Self {
+        self.loader = Some(loader);
+        self
+    }
+
+    /// Mutating form of [`Self::with_loader`].
+    pub fn set_loader(&mut self, loader: ProviderLoader) {
+        self.loader = Some(loader);
+    }
+
     pub fn registered(&self) -> Vec<&str> {
-        self.factories.keys().map(String::as_str).collect()
+        let mut names: Vec<&str> = self.factories.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -1106,6 +1134,20 @@ impl MemoryProviderRegistry {
 
     pub fn create(&self, name: &str) -> Option<Result<Box<dyn MemoryProvider>, String>> {
         self.factories.get(name).map(|factory| factory())
+    }
+
+    /// Create a provider through a registered factory or the profile-aware loader fallback.
+    pub fn create_for_profile(
+        &self,
+        profile: &Path,
+        name: &str,
+    ) -> Option<Result<Box<dyn MemoryProvider>, String>> {
+        if let Some(factory) = self.factories.get(name) {
+            return Some(factory());
+        }
+        self.loader
+            .as_ref()
+            .and_then(|loader| loader(profile, name))
     }
 
     fn lifecycle_provider(
@@ -1119,8 +1161,8 @@ impl MemoryProviderRegistry {
         // effective config (which may expand `${VAR}` through that scope) and loading the provider.
         let scope = ProfileSecretScope::hydrate(profile_dir);
         let name = profile_memory_config::effective_active_provider(profile_dir, &scope)?;
-        let factory = self.factories.get(&name)?;
-        let provider = match factory() {
+        let created = self.create_for_profile(profile_dir, &name)?;
+        let provider = match created {
             Ok(provider) => provider,
             Err(error) => {
                 eprintln!(
@@ -1188,12 +1230,28 @@ impl MemoryProviderRegistry {
         let Some(provider_name) = config.provider.as_deref() else {
             return Ok(None);
         };
-        let Some(factory) = self.factories.get(provider_name) else {
+        if hermes_config::memory_provider::is_provider_parked(profile, provider_name) {
+            let reason = hermes_config::memory_provider::parked_provider_notice(
+                profile,
+                provider_name,
+            )
+            .unwrap_or_else(|| {
+                format!(
+                    "Memory provider '{provider_name}' is turned off: plugins.disabled lists it."
+                )
+            });
+            return Err(format!("{reason} Built-in memory still works."));
+        }
+        let Some(created) = self.create_for_profile(profile, provider_name) else {
+            let notice =
+                hermes_config::memory_provider::declared_dependency_notice(profile, provider_name)
+                    .map(|notice| format!(" {notice}"))
+                    .unwrap_or_default();
             return Err(format!(
-                "Memory provider '{provider_name}' is selected but not available in this build (external provider plugins are not loaded). Built-in memory still works."
+                "Memory provider '{provider_name}' is selected but not available in this build (external provider plugins are not loaded). Built-in memory still works.{notice}"
             ));
         };
-        let provider = factory()?;
+        let provider = created?;
         if !provider.is_available() {
             let reason = provider.unavailable_reason();
             return Err(format!(

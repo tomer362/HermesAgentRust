@@ -8,6 +8,8 @@
 //! * `POST /api/env/reveal` — rate-limited, audited read of one profile `.env` value.
 //!
 //! Reveals never consult the process environment and redacted previews can never be written back.
+//! Env writes rotate/delete matching `config.yaml` literal credential mirrors and delete prunes
+//! env-seeded `auth.json` `credential_pool` entries while preserving other credential sources.
 
 use std::time::{Duration, Instant};
 
@@ -24,6 +26,7 @@ use super::{
     ClientAddr, audit, is_redacted_credential_preview, json_error, query_value, state_write_lock,
 };
 use hermes_config::env_file;
+use hermes_config::{document, profile_config};
 
 const REVEAL_MAX_PER_WINDOW: usize = 5;
 const REVEAL_WINDOW: Duration = Duration::from_secs(30);
@@ -122,6 +125,192 @@ fn validate_write_key(key: &str) -> Result<String, Response> {
     Ok(normalized)
 }
 
+fn escape_config_segment(segment: &str) -> String {
+    segment.replace('.', "\\.")
+}
+
+fn mirror_candidate_paths(raw: &Value) -> Vec<(String, String)> {
+    let mut paths = Vec::new();
+    let mut add_fields = |prefix: &str, value: Option<&Value>, fields: &[&str]| {
+        let Some(object) = value.and_then(Value::as_object) else {
+            return;
+        };
+        for field in fields {
+            if let Some(current) = object.get(*field).and_then(Value::as_str)
+                && !current.is_empty()
+            {
+                let path = if prefix.is_empty() {
+                    (*field).to_owned()
+                } else {
+                    format!("{prefix}.{}", escape_config_segment(field))
+                };
+                paths.push((path, current.to_owned()));
+            }
+        }
+    };
+    let root = raw.as_object();
+    add_fields(
+        "model",
+        root.and_then(|map| map.get("model")),
+        &["api_key", "api"],
+    );
+    if let Some(tasks) = root
+        .and_then(|map| map.get("auxiliary"))
+        .and_then(Value::as_object)
+    {
+        for (task, slot) in tasks {
+            add_fields(
+                &format!("auxiliary.{}", escape_config_segment(task)),
+                Some(slot),
+                &["api_key", "api"],
+            );
+        }
+    }
+    match root.and_then(|map| map.get("custom_providers")) {
+        Some(Value::Object(entries)) => {
+            for (name, entry) in entries {
+                add_fields(
+                    &format!("custom_providers.{}", escape_config_segment(name)),
+                    Some(entry),
+                    &["api_key", "api"],
+                );
+            }
+        }
+        Some(Value::Array(entries)) => {
+            for (index, entry) in entries.iter().enumerate() {
+                add_fields(
+                    &format!("custom_providers.{index}"),
+                    Some(entry),
+                    &["api_key", "api"],
+                );
+            }
+        }
+        _ => {}
+    }
+    if let Some(providers) = root
+        .and_then(|map| map.get("providers"))
+        .and_then(Value::as_object)
+    {
+        for (provider_id, entry) in providers {
+            add_fields(
+                &format!("providers.{}", escape_config_segment(provider_id)),
+                Some(entry),
+                &["api_key"],
+            );
+        }
+    }
+    paths
+}
+
+/// Reconcile `config.yaml` literal credential mirrors holding `old_value`: rotate them to
+/// `new_value` or remove the field. Value-matched and comment-preserving; malformed configs are
+/// left untouched (the `.env` write still succeeds).
+fn scrub_config_mirrors(
+    root: &std::path::Path,
+    old_value: &str,
+    new_value: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if old_value.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Ok(raw) = profile_config::read_config(root) else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let Ok(parsed) = document::parse_document(&raw) else {
+        return Ok(Vec::new());
+    };
+    let mut updated = raw.clone();
+    let mut touched = Vec::new();
+    for (path, value) in mirror_candidate_paths(&parsed) {
+        if value != old_value {
+            continue;
+        }
+        let next: Result<String, String> = match new_value {
+            Some(replacement) => document::set_text(
+                &updated,
+                &path,
+                &Value::String(replacement.to_owned()),
+                false,
+            )
+            .map_err(|error| error.to_string()),
+            None => document::unset_text(&updated, &path)
+                .map(|next| next.unwrap_or_else(|| updated.clone()))
+                .map_err(|error| error.to_string()),
+        };
+        match next {
+            Ok(next) => {
+                updated = next;
+                touched.push(path);
+            }
+            Err(_) => continue,
+        }
+    }
+    if !touched.is_empty() && updated != raw {
+        profile_config::write_config_text(root, &updated).map_err(|error| format!("{error:#}"))?;
+    }
+    Ok(touched)
+}
+
+/// Remove env-seeded `credential_pool` entries (`source == "env:<KEY>"`) from `auth.json`.
+fn prune_auth_pool_env(root: &std::path::Path, key: &str) -> Vec<String> {
+    let path = root.join("auth.json");
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if !metadata.file_type().is_file() || metadata.len() > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(mut store) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let source = format!("env:{key}");
+    let mut pruned = Vec::new();
+    let Some(pool) = store
+        .as_object_mut()
+        .and_then(|object| object.get_mut("credential_pool"))
+        .and_then(Value::as_object_mut)
+    else {
+        return Vec::new();
+    };
+    let providers: Vec<String> = pool.keys().cloned().collect();
+    for provider in providers {
+        let Some(entries) = pool.get(&provider).and_then(Value::as_array) else {
+            continue;
+        };
+        let kept: Vec<Value> = entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .as_object()
+                    .and_then(|object| object.get("source"))
+                    .and_then(Value::as_str)
+                    != Some(source.as_str())
+            })
+            .cloned()
+            .collect();
+        if kept.len() == entries.len() {
+            continue;
+        }
+        pruned.push(provider.clone());
+        if kept.is_empty() {
+            pool.remove(&provider);
+        } else {
+            pool.insert(provider, Value::Array(kept));
+        }
+    }
+    if !pruned.is_empty() {
+        pruned.sort();
+        let _ = hermes_tools::profile_store::write_private_json(&path, &store);
+    }
+    pruned
+}
+
 /// `PUT /api/env`.
 pub(super) async fn put_env(State(state): State<GatewayState>, body: Bytes) -> Response {
     let Some((raw_key, Some(value))) = parse_env_body(&body) else {
@@ -145,13 +334,27 @@ pub(super) async fn put_env(State(state): State<GatewayState>, body: Bytes) -> R
     }
     let root = state.profile_root.clone();
     let key_for_write = key.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let result = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
         let _guard = state_write_lock();
-        env_file::set_env_value(&root, &key_for_write, &value).map_err(|error| format!("{error:#}"))
+        let previous = env_file::profile_env_value(&root, &key_for_write)
+            .map_err(|error| format!("{error:#}"))?
+            .unwrap_or_default();
+        env_file::set_env_value(&root, &key_for_write, &value)
+            .map_err(|error| format!("{error:#}"))?;
+        if !previous.is_empty() && previous != value {
+            scrub_config_mirrors(&root, &previous, Some(&value))
+        } else {
+            Ok(Vec::new())
+        }
     })
     .await;
     match result {
-        Ok(Ok(())) => Json(json!({"ok": true, "key": key, "config_updates": []})).into_response(),
+        Ok(Ok(config_updates)) => Json(json!({
+            "ok": true,
+            "key": key,
+            "config_updates": config_updates,
+        }))
+        .into_response(),
         Ok(Err(message)) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to save environment variable: {message}"),
@@ -191,21 +394,37 @@ pub(super) async fn delete_env(
     };
     let root = state.profile_root.clone();
     let key_for_remove = key.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<bool, String> {
-        let _guard = state_write_lock();
-        env_file::remove_env_value(&root, &key_for_remove).map_err(|error| format!("{error:#}"))
-    })
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<(bool, Vec<String>, Vec<String>), String> {
+            let _guard = state_write_lock();
+            let previous = env_file::profile_env_value(&root, &key_for_remove)
+                .map_err(|error| format!("{error:#}"))?
+                .unwrap_or_default();
+            let removed = env_file::remove_env_value(&root, &key_for_remove)
+                .map_err(|error| format!("{error:#}"))?;
+            if !removed {
+                return Ok((false, Vec::new(), Vec::new()));
+            }
+            let scrubbed = scrub_config_mirrors(&root, &previous, None)?;
+            let pruned = prune_auth_pool_env(&root, &key_for_remove);
+            Ok((true, scrubbed, pruned))
+        },
+    )
     .await;
     match result {
-        Ok(Ok(true)) => Json(json!({
+        Ok(Ok((true, scrubbed, pruned))) => Json(json!({
             "ok": true,
             "key": key,
             "removed": true,
             "found": true,
-            "config_scrubbed": [],
+            "config_scrubbed": scrubbed,
+            "pool_pruned": pruned,
+            "providers": pruned,
         }))
         .into_response(),
-        Ok(Ok(false)) => json_error(StatusCode::NOT_FOUND, format!("{key} not found in .env")),
+        Ok(Ok((false, _, _))) => {
+            json_error(StatusCode::NOT_FOUND, format!("{key} not found in .env"))
+        }
         Ok(Err(message)) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to remove environment variable: {message}"),

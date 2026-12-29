@@ -29,20 +29,19 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   `session.events.since` and `session.events.stats`.
 - Methods: `ping`, `gateway.ping`, `gateway.capabilities`,
   `client.capabilities`, `session.create`, `session.list`, `session.resume`,
-  `bot_relay.roster.sync`, `bot_relay.outbox.drain`, `bot_relay.reply`,
-  `bot_relay.deliver` (bounded fail-closed authority refusal), `bot_delivery.list`,
   `session.activate`, `session.status`, `session.active_list`,
   `session.title`, `session.set_hidden`, `session.archive`,
   `session.most_recent`, `session.history`, `session.usage`,
-  `session.stats`, `session.undo`, `session.cwd.set`,
+  `session.stats`, `session.undo`, `session.cwd.set`, `session.workspace.move`,
   `session.interrupt`, `session.steer`,
   `session.redirect`, `session.close`, `session.delete`,
   `session.events.since`, `session.events.stats`, `session.branch`,
   `session.branch_whole`, `session.branch_stored`, `session.fork` (port alias
   of `session.branch`), `session.mutate` (model/reasoning/branch/rewind/
   rename/archive/workspace subset), `session.control.read`/`session.control`
-  (goal/subgoal subset), `config.get`/`config.set` (model/reasoning/busy/
-  theme/skin/personality/auto_resume_recent subset), `config.show`, `profiles.list`, `model.options`, `tools.list`,
+  (persisted goal/subgoal/gate/wait-barrier/loop/heartbeat subset),
+  `config.get`/`config.set` (model/reasoning/busy/theme/skin/personality/
+  auto_resume_recent subset), `config.show`, `profiles.list`, `model.options`, `tools.list`,
   `toolsets.list`, `skills.manage` (list/inspect), `skills.reload`,
   `commands.catalog`, `command.resolve`, `command.dispatch` (ported subset),
   `complete.slash`, `complete.path` (bounded local filesystem subset),
@@ -51,9 +50,22 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   `session.compress`, `session.foreign.list`/`preview`/`import`,
   `spawn_tree.save`/`list`/`load`, `project.facts`, `verification.status`,
   `machine.facts`, `setup.status`, `setup.runtime_check`, `paste.collapse`,
-  `vault.list`/`sources`/`source.set`/`unlock`/`lock`/`add`/`remove`/`preview.fill`
-  (from the merged vault slice; see `crates/rpc/src/vault.rs`),
-  `approval.pending`, `approval.received`, `approval.respond`, and hosted-room
+  `approval.pending`, `approval.received`, `approval.respond`,
+  `clarify.lock`, `request.answer`,
+  `subagent.list`, `subagent.roster`, `subagent.tail`, `subagent.steer`,
+  `subagent.interrupt`, `subagent.continue` (port extension; background
+  registry/live controls over SQLite),
+  `bot_relay.roster.sync`, `bot_relay.outbox.drain`, `bot_relay.reply`,
+  `bot_relay.deliver` (bounded fail-closed authority refusal), `bot_delivery.list`,
+  `rollback.list`, `rollback.diff`, `rollback.restore`,
+  `mcp.catalog`, `mcp.servers.list`/`add`/`set_api_key`/`test`/`remove`/`status`,
+  `mcp.servers.oauth.start`/`poll`/`cancel`/`callback`, and port extensions
+  `mcp.interactive.pending`/`respond`/`cancel` (lazy MCP schema startup,
+  supervisor and interactive host seam),
+  `vault.list`, `vault.sources`, `vault.source.set`, `vault.unlock`,
+  `vault.lock`, `vault.add`, `vault.remove`, `vault.preview.fill`
+  (`crates/rpc/src/vault.rs`; local ChaCha20-Poly1305 vault and external
+  manager runtime), and hosted-room
   `groups.capabilities`, `groups.list`, `groups.create`, `groups.state`, `groups.send`,
   `groups.rename`, `groups.context`, `groups.log`, `groups.disband`, `groups.stop`,
   `groups.continue`, `groups.retry`, `groups.approve` (exact-coordinate/fail-closed without a
@@ -98,6 +110,15 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   `hermes-providers::ChatModel` (profile route or scripted `FixtureModel`),
   `hermes-tools::Tools` and the profile system prompt/tool pin helpers.
 
+- **Parity audit**: the pinned upstream `tui_gateway` handlers/contracts expose
+  294 contract-declared method names (the generated `rpc_methods.tsv` only
+  captures 148 static `@method(...)` decorators). This crate implements 104 of
+  those upstream names plus port extensions (`gateway.ping`, `session.fork`,
+  `session.mutate`, `session.stats`, `subagent.continue`, `mcp.interactive.*`,
+  `groups.authority.claim`, `groups.driver`). The remaining 190 contract-listed
+  names are listed below; inventory row statuses are tracked in
+  `PORT_SPEC/inventory/rpc_methods.tsv`.
+
 ## Behavioral gaps within implemented methods
 
 - The server serves one profile root; `profile` is accepted but not used to
@@ -115,9 +136,10 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   `/approve all` queue, `approval.cancelled` broadcast or desktop
   `NOT_SHOWN_CODE` window decline quorum). `vault.save_login` is wire-supported
   and the TUI answers it with a two-step identifier/password card and the
-  structured JSON string; no current tool invokes the sudo/secret/vault prompt
-  hooks (the terminal tool still reads `SUDO_PASSWORD` from the profile env
-  and vault tools are unported).
+  structured JSON string; vault RPC/tools are implemented (`crates/rpc/src/vault.rs`
+  and `crates/config/src/vault/`), but no current terminal flow invokes the
+  sudo/secret prompt hooks (the terminal tool still reads `SUDO_PASSWORD` from
+  the profile env and browser/dashboard vault unlock prompt cards remain bounded).
 - Clarify `owner` routing, batch answer locks in a separate authority and
   clarify timeout config parity beyond `agent.clarify_timeout` are not ported.
 - A live session ID equals its stored ID (upstream mints a fresh runtime ID on
@@ -213,7 +235,7 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   and todo snapshots because the runtime `TurnEvent` carries only call id/name.
 - `session.delete` only deletes SQLite rows (no transcript/media directory
   cleanup or onboarding cleanup); active-session refusal code `4023` and
-  missing-row `4007` match upstream. `session.close` returns upstream's
+  missing-row `4007` match upstream, and `on_session_delete` hooks fire. `session.close` returns upstream's
   `{closed, messages}` shape and invokes plugin `on_session_finalize` hooks
   (plus `on_session_end` when the session was running) through the shared
   `ProfileHookRuntime`/shell-hook path (result string/`message` fields become
@@ -256,13 +278,13 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   receipts (`docs/parity/BOT_MODE_PEER_MESSAGING_PARITY.md`). `bot_relay.deliver` validates the
   envelope id/profile/message and answers the typed `runtime_unavailable` refusal for a live
   target profile because this port has no long-lived target-profile authority process.
-- Goal support is a bounded persisted subset: `slash.exec /goal` and
-  `session.control`/`session.control.read` persist and mutate the `goal:<id>`
-  `state_meta` JSON (create/show/status/pause/resume/clear, subgoals and the
-  goal control snapshot/update event). The auxiliary-judge loop, automatic
-  turn continuation, completion contracts, quality gates, wait barriers,
-  loop and heartbeat state/actions remain unported (`loop.*`/`heartbeat.*`
-  control actions answer `4004`).
+- Goal/loop/heartbeat support is a bounded persisted subset: `slash.exec /goal`,
+  `session.control`/`session.control.read` persist and mutate goal/subgoal/gate,
+  wait-barrier, loop and heartbeat state with control snapshots/events; the
+  production auxiliary goal judge and CLI/RPC auto-continuation/idle drivers are
+  wired (#313). Remaining gaps: gateway pollers/cross-process handoff,
+  per-platform loop routes and completion/quality-gate edge cases are listed in
+  `docs/parity/AUX_GOAL_DRIVERS_PARITY.md`.
 - System prompt refresh epochs and full prompt identity/rebuild semantics are
   simplified; stored prompts are reused and first-turn prompts pinned.
 - `gateway.ready` advertises `change_events: true` and a resolved skin payload
@@ -306,29 +328,69 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
 
 ## Unported upstream methods (answer `-32601`)
 
-Inventory methods not registered by this crate:
+Inventory rows not registered by this crate (the generated TSV has 148
+static-decorator rows; the list below also includes methods declared through
+dynamic handlers/contracts in pinned upstream: 190 contract-listed names in
+total):
 
-`billing.state`,
-`billing.step_up`,
-`browser.manage`, `cli.exec`, `client.activity`,
-`clipboard.paste`, `connection.respond`, `connectors.accounts`,
-`connectors.accounts.remove`, `connectors.accounts.rename`,
-`connectors.catalog`, `connectors.connect`, `connectors.list`,
-`connectors.operation.status`, `connectors.operation.wake`,
-`connectors.policy.get`, `connectors.policy.set`, `connectors.tools`,
-`delegation.pause`, `delegation.status`, `diagnostics.share_nous`,
-`display.install`, `display.lease.acquire`, `display.lease.release`,
-`display.observe`, `display.start`, `display.status`, `display.stop`,
-`display.switchSandboxImage`, `display.thumbnail`, `file.attach`,
-`free_tier.ack_notice`, `free_tier.challenge_result`, `free_tier.claim_nudge`,
-`free_tier.provision`, `free_tier.status`,
-`handoff.fail`, `handoff.state`, `i18n.catalog`, `i18n.languages`,
-`image.attach`, `image.attach_bytes`, `image.detach`, `image.generate`,
-`image.render`, `input.detect_drop`, `llm.oneshot`,
-`model.disconnect`, `model.save_key`, `onboarding.set_run`,
-`onboarding.skip`, `onboarding.start`, `onboarding.state`,
-`pdf.attach`, `pet.cancel`, `plugins.catalog.lookup`, `preview.restart`,
-`profiles.create`, `shared_metrics.*`, `shell.exec`, `subscription.preview`,
-`system.battery`, `voice.record`, `voice.toggle`,
-`voice.tts`, `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`,
-`wake.status`, `wake.stop`.
+- **Billing / subscription / free tier**: `billing.auto_reload`,
+  `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`,
+  `billing.state`, `billing.step_up`, `free_tier.ack_notice`,
+  `free_tier.challenge_result`, `free_tier.claim_nudge`, `free_tier.provision`,
+  `free_tier.status`, `subscription.change`, `subscription.preview`,
+  `subscription.resume`, `subscription.state`, `subscription.upgrade`,
+  `usage.bars`.
+- **Connectors / hosted tools**: `connectors.accounts`,
+  `connectors.accounts.remove`, `connectors.accounts.rename`,
+  `connectors.catalog`, `connectors.connect`, `connectors.list`,
+  `connectors.operation.status`, `connectors.operation.wake`,
+  `connectors.policy.get`, `connectors.policy.set`, `connectors.tools`,
+  `connection.respond`.
+- **Display / desktop / pets / system**: `display.install`,
+  `display.lease.acquire`, `display.lease.release`, `display.observe`,
+  `display.start`, `display.status`, `display.stop`,
+  `display.switchSandboxImage`, `display.thumbnail`, `pet.cancel`, `pet.cells`,
+  `pet.disable`, `pet.export`, `pet.gallery`, `pet.generate`,
+  `pet.generate.status`, `pet.hatch`, `pet.info`, `pet.info.meta`,
+  `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb`,
+  `preview.restart`, `system.battery`, `diagnostics.share_nous`,
+  `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`,
+  `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`,
+  `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`,
+  `shared_metrics.set`, `shared_metrics.slash_command`,
+  `shared_metrics.startup_latency`, `shared_metrics.status`,
+  `shared_metrics.update_run`, `i18n.catalog`, `i18n.languages`.
+- **Attachments / media / input**: `file.attach`, `image.attach`,
+  `image.attach_bytes`, `image.detach`, `image.generate`, `image.render`,
+  `clipboard.paste`, `input.detect_drop`, `pdf.attach`,
+  `terminal.resize`, `voice.record`, `voice.toggle`, `voice.tts`,
+  `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`,
+  `wake.stop`.
+- **Voice / browser / shell / CLI**: `browser.manage`, `cli.exec`, `shell.exec`,
+  `client.activity`, `llm.oneshot`, `reload.env`, `reload.mcp`,
+  `tools.configure`, `tools.show`, `command.observe`, `process.kill`, `process.list`,
+  `process.stop`, `runtime.describe`.
+- **Sessions / prompts / handoff / projects / onboarding**:
+  `session.account_usage`, `session.automation`,
+  `session.context_breakdown`, `session.detach`, `session.export`,
+  `session.info`, `session.prune`, `session.save`,
+  `session.transcript`, `prompt.cancel`,
+  `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`,
+  `prompt.steer_queued`, `clarify.respond`, `rollback.session_diff`, `delegation.pause`,
+  `delegation.status`, `handoff.fail`, `handoff.request`, `handoff.state`,
+  `projects.add_folder`, `projects.archive`, `projects.create`,
+  `projects.delete`, `projects.discover_repos`, `projects.for_cwd`,
+  `projects.get`, `projects.list`, `projects.project_sessions`,
+  `projects.record_repos`, `projects.remove_folder`, `projects.set_active`,
+  `projects.set_primary`, `projects.tree`, `projects.update`,
+  `onboarding.set_run`, `onboarding.skip`, `onboarding.start`,
+  `onboarding.state`, `insights.get`, `learning.delete`, `learning.detail`,
+  `learning.edit`, `learning.frames`, `message.react`, `agents.list`,
+  `cron.cancel`, `cron.manage`, `cron.recover`, `cron.status`, `cron.submit`,
+  `kanban.run`, `inbox.list`, `inbox.read`, `a2a.forward`.
+- **Profiles / plugins / groups replication / workers**: `profiles.configure`,
+  `profiles.create`, `profiles.describe`, `profiles.get_asset`,
+  `profiles.set_asset`, `plugins.catalog.lookup`, `plugins.list`,
+  `plugins.manage`, `groups.demote`, `groups.promote`, `groups.replica_state`,
+  `groups.replicate`, `model.disconnect`, `model.save_key`, `worker.adopt`,
+  `worker.persist`, `worker.register`.
