@@ -231,9 +231,10 @@ struct CatalogCacheEntry {
     entries: Vec<Entry>,
 }
 
-fn catalog_cache() -> &'static Mutex<HashMap<(String, String, String), CatalogCacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String, String), CatalogCacheEntry>>> =
-        OnceLock::new();
+type CatalogCache = Mutex<HashMap<(String, String, String), CatalogCacheEntry>>;
+
+fn catalog_cache() -> &'static CatalogCache {
+    static CACHE: OnceLock<CatalogCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -274,17 +275,18 @@ fn push_catalog_tree_signature(root: &Path, depth: usize, out: &mut Vec<String>)
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "SKILL.md" {
-            if let Ok(file_meta) = std::fs::symlink_metadata(entry.path()) {
-                if file_meta.is_file() && !file_meta.is_symlink() {
-                    has_skill_md = true;
-                    let file_mtime = file_meta
-                        .modified()
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|duration| duration.as_nanos())
-                        .unwrap_or(0);
-                    skill_md_signature = format!("{file_mtime}:{}", file_meta.len());
-                }
+            if let Ok(file_meta) = std::fs::symlink_metadata(entry.path())
+                && file_meta.is_file()
+                && !file_meta.is_symlink()
+            {
+                has_skill_md = true;
+                let file_mtime = file_meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0);
+                skill_md_signature = format!("{file_mtime}:{}", file_meta.len());
             }
             continue;
         }

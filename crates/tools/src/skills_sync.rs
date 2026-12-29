@@ -288,10 +288,10 @@ fn seed_category_descriptions(
     let mut allowed_parents = BTreeSet::new();
     if essential_only {
         for (_, source) in bundled {
-            if let Ok(relative) = source.strip_prefix(bundled_dir) {
-                if let Some(parent) = relative.parent() {
-                    allowed_parents.insert(parent.to_path_buf());
-                }
+            if let Ok(relative) = source.strip_prefix(bundled_dir)
+                && let Some(parent) = relative.parent()
+            {
+                allowed_parents.insert(parent.to_path_buf());
             }
         }
     }

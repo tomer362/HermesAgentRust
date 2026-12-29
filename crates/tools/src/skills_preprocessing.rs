@@ -38,10 +38,10 @@ impl Default for PreprocessConfig {
 fn config_bool(value: Option<&Value>, default: bool) -> bool {
     match value {
         Some(Value::Bool(flag)) => *flag,
-        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
-            "false" | "0" | "no" | "off" | "" => false,
-            _ => true,
-        },
+        Some(Value::String(text)) => !matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off" | ""
+        ),
         Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
         _ => default,
     }

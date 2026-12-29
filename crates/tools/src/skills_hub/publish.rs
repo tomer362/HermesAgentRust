@@ -325,10 +325,13 @@ mod tests {
 
     use super::super::http::{HttpClient, HttpRequest, HttpResponse};
 
+    type FakeResponse = (String, String, u16, Vec<u8>);
+    type FakeRequest = (String, String, String);
+
     #[derive(Default)]
     struct FakeUser {
-        responses: Mutex<Vec<(String, String, u16, Vec<u8>)>>,
-        requests: Mutex<Vec<(String, String, String)>>,
+        responses: Mutex<Vec<FakeResponse>>,
+        requests: Mutex<Vec<FakeRequest>>,
     }
 
     impl FakeUser {

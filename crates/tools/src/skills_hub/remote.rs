@@ -54,6 +54,8 @@ fn env_value(name: &str) -> Option<String> {
 }
 
 #[derive(Clone, Debug)]
+type SourceDoneCallback<'a> = &'a (dyn Fn(&str, usize) + Sync);
+
 pub struct HubSettings {
     pub api_base: String,
     pub raw_base: String,
@@ -294,7 +296,6 @@ impl HubRouter {
             for _ in 0..workers {
                 let sender = sender.clone();
                 let next = &next;
-                let selected = selected;
                 scope.spawn(move || {
                     loop {
                         let slot = next.fetch_add(1, Ordering::Relaxed);
@@ -338,7 +339,7 @@ impl HubRouter {
         query: &str,
         source_filter: &str,
         limit: usize,
-        on_source_done: Option<&(dyn Fn(&str, usize) + Sync)>,
+        on_source_done: Option<SourceDoneCallback<'_>>,
     ) -> (Vec<SkillMeta>, BTreeMap<String, usize>) {
         let query_lower = query.trim().to_lowercase();
         let provider = Self::provider_filter_of(source_filter);
@@ -434,7 +435,7 @@ impl HubRouter {
                 .then_with(|| a.identifier.cmp(&b.identifier))
         });
         let total = deduped.len();
-        let total_pages = (total.max(1) + page_size - 1) / page_size;
+        let total_pages = total.max(1).div_ceil(page_size);
         let page = page.clamp(1, total_pages);
         let start = (page - 1) * page_size;
         let items = deduped.into_iter().skip(start).take(page_size).collect();

@@ -1593,9 +1593,9 @@ fn decode_python_codec(bytes: &[u8], codec: &str) -> Option<String> {
             };
             let data = if skip { &bytes[2..] } else { bytes };
             let mut units = Vec::new();
-            let mut chunks = data.chunks_exact(2);
-            for chunk in &mut chunks {
-                let pair = [chunk[0], chunk[1]];
+            let (chunks, _) = data.as_chunks::<2>();
+            for chunk in chunks {
+                let pair = *chunk;
                 units.push(if be && normalized != "utf-16-le" {
                     u16::from_be_bytes(pair)
                 } else if normalized == "utf-16" || normalized == "utf16" {
