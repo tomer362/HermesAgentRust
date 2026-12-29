@@ -407,3 +407,74 @@ fn session_setup_failure_releases_claim_before_dispatch() {
         .success()
     );
 }
+
+#[test]
+fn numeric_cron_occurrence_is_verified_before_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+    let mut job = one_shot();
+    job["schedule"] = json!({"kind":"cron", "expr":"0 12 * * *"});
+    job["next_run_at"] = json!("2030-01-01T12:00:00Z");
+    prepare(root, job.clone());
+    let fixture = root.join("fixture.json");
+    let args = run_args(root, "job", fixture.to_str().unwrap());
+    let run = cli(root, &args);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stdout).ends_with("done\n"),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+
+    for (expr, next_run, timezone) in [
+        ("0 13 * * *", "2030-01-01T12:00:00Z", Some("UTC")),
+        ("0 12 * * *", "2030-01-01T12:00:30Z", Some("UTC")),
+        ("0 12 * * *", "2030-01-01T12:00:00Z", None),
+        (
+            "0 9 * * 1-5",
+            "2030-01-06T09:00:00-05:00",
+            Some("America/New_York"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if timezone.is_some() {
+            fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+        }
+        let mut invalid = one_shot();
+        invalid["schedule"] = json!({"kind":"cron", "expr":expr});
+        invalid["next_run_at"] = json!(next_run);
+        if let Some(timezone) = timezone {
+            invalid["timezone"] = json!(timezone);
+        }
+        prepare(root, invalid);
+        let fixture = root.join("fixture.json");
+        let result = cli(root, &run_args(root, "job", fixture.to_str().unwrap()));
+        assert!(
+            !result.status.success(),
+            "accepted {expr} at {next_run}: {}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(!root.join("sessions.sqlite3").exists());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut pinned = one_shot();
+    pinned["schedule"] = json!({"kind":"cron", "expr":"0 9 * * 1-5"});
+    pinned["timezone"] = json!("America/New_York");
+    pinned["next_run_at"] = json!("2030-01-07T09:00:00-05:00");
+    prepare(root, pinned);
+    let fixture = root.join("fixture.json");
+    let run = cli(root, &run_args(root, "job", fixture.to_str().unwrap()));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

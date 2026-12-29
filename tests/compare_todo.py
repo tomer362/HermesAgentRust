@@ -50,7 +50,7 @@ def main():
     parser.add_argument("--rust-binary", type=Path, required=True)
     args = parser.parse_args()
     sys.path.insert(0, str(args.upstream.resolve()))
-    from tools.deferral import unavailable_in_session_reason
+    from agent.conversation_loop import _invalid_tool_name_error_content
     from tools.todo_tool import TodoStore, todo_tool
 
     binary = str(args.rust_binary.resolve())
@@ -108,7 +108,9 @@ def main():
         blocked = transcript[-2]
         assert blocked["tool_call_id"] == "todo-1"
         assert blocked["effect_disposition"] == "none"
-        assert json.loads(blocked["content"]) == {"error": unavailable_in_session_reason("todo_list")}
+        assert json.loads(blocked["content"]) == {
+            "error": _invalid_tool_name_error_content("todo_list", ["fixture_echo"])
+        }
 
     print("Native todo_list results, session resume, and session isolation agree with pinned Python.")
 

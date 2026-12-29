@@ -52,6 +52,14 @@ def run(*args, **kwargs):
     return subprocess.check_output([str(arg) for arg in args], text=True, timeout=30, **kwargs).strip()
 
 
+FIELDS = ("id", "state", "enabled", "name", "schedule", "next_run_at")
+
+
+def projection(jobs):
+    """The parity fields of the extended `cron list --json` records."""
+    return [{field: job[field] for field in FIELDS} for job in jobs]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, type=Path)
@@ -79,11 +87,11 @@ def main():
         env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
         env.update(HERMES_HOME=str(py_profile), HOME=str(py_home), USERPROFILE=str(py_home))
         expected = json.loads(run(sys.executable, "-c", REFERENCE, cwd=upstream, env=env))
-        actual = json.loads(run(binary, "--state-dir", rust_root, "-p", "work", "cron", "list", "--json"))
+        actual = projection(json.loads(run(binary, "--state-dir", rust_root, "-p", "work", "cron", "list", "--json")))
         check_equal("default cron list projection", actual, expected)
         expected_all = json.loads(run(sys.executable, "-c", REFERENCE.replace(
             'if enabled or state == "paused":', 'if True:'), cwd=upstream, env=env))
-        actual_all = json.loads(run(binary, "--state-dir", rust_root, "-p", "work", "cron", "list", "--all", "--json"))
+        actual_all = projection(json.loads(run(binary, "--state-dir", rust_root, "-p", "work", "cron", "list", "--all", "--json")))
         check_equal("--all cron list projection", actual_all, expected_all)
         assert not (rust_root / "cron").exists(), "selected-profile listing escaped its profile"
     print("Rust cron list projection agrees with pinned Python fixtures.")

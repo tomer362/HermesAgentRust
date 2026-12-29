@@ -305,3 +305,22 @@ fn warns_when_no_gateway_runs_and_reports_the_pause() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+#[test]
+fn json_projection_normalizes_missing_next_run_and_effective_state() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(
+        &state,
+        json!([
+            {"id": "missing", "name": "Missing", "enabled": true, "state": "paused"},
+            {"id": "null", "name": "Null", "enabled": true, "next_run_at": null},
+        ]),
+    );
+    let output = cli(&state, &["cron", "list", "--json"]);
+    assert!(output.status.success());
+    let jobs: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(jobs[0]["state"], "scheduled");
+    assert_eq!(jobs[0]["next_run_at"], "?");
+    assert_eq!(jobs[1]["next_run_at"], "?");
+}

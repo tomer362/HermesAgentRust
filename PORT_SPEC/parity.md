@@ -4124,48 +4124,55 @@ instruction checklist and inventory statuses live in [TODO.md](TODO.md) and
 
 ### Differential harness verification
 
-Environment used: the repository has no provisioned upstream Python venv. System Python
-3.14.3 lacked `ruamel.yaml`, `openai`, `croniter`, `pytest`, etc.; `/usr/local/bin/python3`
-(Python 3.10) lacked `datetime.UTC` and `ruamel.yaml`. A temporary venv was created in the
-approved temp directory (`uv venv --python 3.14` plus upstream core dependencies from
-`pyproject.toml`, excluding `browser-harness`/Pillow/pillow-heif/resvg-py/nemo-relay because
-of a Pillow resolver conflict, plus `aiosqlite`, `pyyaml`, `anthropic` and `pytest`). The
-Rust side used the prebuilt shared binary
-`/Users/rachelbernadsky/tmp/HermesAgentRust/target/debug/hermes` at HEAD `5b80529` (no
-workspace rebuild was performed for this doc-only reconciliation). Each script ran with an
-isolated `TMPDIR` and loopback/fixture modes only; the temp venv was removed afterward.
+Environment used: a temporary upstream Python 3.14 venv under the approved temp
+directory, with upstream core dependencies from `pyproject.toml` (excluding
+`browser-harness`/Pillow/pillow-heif/resvg-py/nemo-relay because of the Pillow
+resolver conflict) plus `aiosqlite`, `pyyaml`, `anthropic` and `pytest`. The
+Rust side was built from this branch with `cargo build --locked -p hermes-cli`
+(`CARGO_INCREMENTAL=0`, shared workspace target directory). Each script ran with
+an isolated `TMPDIR` and loopback/fixture modes only; the temp venv was removed
+afterward.
 
-**Pass (16/27):** `compare_approval_policy.py`, `compare_approval_write_gate.py`,
+**Pass (27/27):** all differential scripts passed at `403e2102`:
+`compare_anthropic_messages.py`, `compare_approval_policy.py`,
+`compare_approval_write_gate.py`, `compare_chat_completions.py`,
+`compare_codex_responses.py`, `compare_codex_responses_stream.py`,
 `compare_compaction.py`, `compare_compaction_native.py`, `compare_cron_due.py`,
-`compare_cron_expression_due.py`, `compare_mcp_list.py`, `compare_patch_file.py`,
+`compare_cron_expression_due.py`, `compare_cron_list.py`,
+`compare_cron_run_numeric.py`, `compare_gateway_chat.py`,
+`compare_gateway_http.py`, `compare_mcp_list.py`, `compare_patch_file.py`,
 `compare_patch_v4a.py`, `compare_profile_selection.py`, `compare_profile_show.py`,
-`compare_scripted_turn.py`, `compare_skills_list.py`, `compare_turn_budget.py`,
-`compare_write_file.py`, `provider_usage_differential.py`.
+`compare_read_file.py`, `compare_scripted_turn.py`, `compare_session_import.py`,
+`compare_skills_list.py`, `compare_todo.py`, `compare_turn_budget.py`,
+`compare_write_file.py`, and `provider_usage_differential.py`. The affected
+optional modes also passed: Anthropic streamed/`--soul`/`--from-profile`,
+Chat Completions streamed/`--fixture-tools`/`--soul`, buffered and streamed
+Responses `--soul`/`--reasoning-effort` and the `order`/`thinking-only`
+scenarios.
 
-**Failed/open (11/27; fixtures or real drift — to be resolved before release sign-off):**
+**Resolved (11/27; prior failures):**
 
-| Script | Observed result |
+| Script | Resolution |
 | --- | --- |
-| `compare_anthropic_messages.py` | request system block differs: Rust adds `Model: ...\nPlatform: cli` runtime identity text to the system block while upstream fixture expects the prior system text. |
-| `compare_chat_completions.py` | Rust without SOUL sends a system message (`Model: fake-model\nPlatform: cli`) where upstream expects no system message (`[]`). |
-| `compare_codex_responses.py` | `Responses keeps prior no-SOUL body: [True, True, True] != [False, False, False]` (same system-message/body drift). |
-| `compare_codex_responses_stream.py` | streamed Responses input replay differs (assistant/reasoning/message item shape/order). |
-| `compare_cron_list.py` | default cron list projection fields differ from pinned Python projection. |
-| `compare_cron_run_numeric.py` | Rust `cron run` accepts/executes a numeric occurrence the pinned guard rejects (`valid: False` case returned exit 0 with `Ran now: succeeded.`). |
-| `compare_gateway_chat.py` | first request system content includes appended `Model: profile-model\nPlatform: api_server` runtime identity line vs upstream persona-only system message. |
-| `compare_gateway_http.py` | gateway health/auth/model-listing/startup-guard payload shape differs. |
-| `compare_read_file.py` | header redaction mask shape differs (`Authorization: Bearer ***` vs upstream partial `DemoOp...7890` style). |
-| `compare_session_import.py` | active SQLite WAL sidecar was not refused on import (`active SQLite WAL sidecar was not refused`). |
-| `compare_todo.py` | blocked `todo_list` result payload differs from upstream `unavailable_in_session_reason("todo_list")` copy/shape. |
+| `compare_anthropic_messages.py` | Harness now compares the persisted runtime identity trailer (`Model`/`Platform`) after #213 and applies upstream's static-prefix cache split for persona sessions; Rust prompt unchanged. |
+| `compare_chat_completions.py` | Harness expects the persisted runtime identity system message with and without SOUL; Rust prompt unchanged. |
+| `compare_codex_responses.py` | Harness passes the runtime identity system prompt as instructions and replays captured `codex_message_items`; Rust captures every assistant message item like upstream `_OutputScan._message` and replays `output_text` content arrays and status. |
+| `compare_codex_responses_stream.py` | Same message-item capture/replay and `codex_message_items` harness fix; streamed instructions are compared in both persona modes. |
+| `compare_cron_list.py` | Rust normalizes missing/null `next_run_at` to `"?"`; harness projects the six parity fields from the extended `--json` records added in #190. |
+| `compare_cron_run_numeric.py` | Restored pre-claim numeric cron occurrence validation against the expression/timezone lattice in `cron run`; added Rust regression tests. |
+| `compare_gateway_chat.py` | Harness expects the profile system prompt with its runtime identity trailer and strips it when isolating request-level ephemeral system text; Rust behavior unchanged. |
+| `compare_gateway_http.py` | Gateway compatibility `VERSION` now falls back to the pinned upstream base version `0.23.6` (`HERMES_VERSION` override preserved). |
+| `compare_read_file.py` | Removed the extra generic Bearer pass so `Authorization` headers use upstream's single partial-mask pass (`DemoOp...7890`); egress residue sweep retained. |
+| `compare_session_import.py` | Harness verifies real committed WAL snapshot frames import with unchanged source entries/bytes (matching #333's WAL support), while retaining `-journal` sidecar refusal coverage. |
+| `compare_todo.py` | Harness compares the direct out-of-scope tool refusal to upstream `_invalid_tool_name_error_content` (matching Rust `invalid_tool_name_error`), not the bridge-only `unavailable_in_session_reason` text. |
 
-**Limitations:** the remaining scripts also require live credentials/network/daemon surfaces
-not available here (Docker/SSH/cloud, Telegram/Discord/Slack/email/SMS loopback servers with
-credentials, real model providers, macOS Arm64 release build/CI). The upstream Python
-dependencies were installed from network into a temporary venv with exact pyproject pins for
-the included packages; excluded optional packages were not needed by these 27 scripts (no
-script reached a failure from those imports). The prebuilt Rust binary was shared from the
-main checkout; a fresh isolated release build and platform CI matrix remain required before
-release.
+**Limitations:** live credential/network/daemon and platform surfaces (Docker/SSH/
+cloud, Telegram/Discord/Slack/email/SMS loopback servers with credentials, real
+model providers, macOS Arm64 release build/CI) were not exercised here. The
+upstream Python dependencies were installed into a temporary venv with exact
+pyproject pins for the included packages; excluded optional packages were not
+needed by these scripts. A fresh isolated release build and platform CI matrix
+remain required before release.
 
 ### Ordered remaining gap list (concise)
 

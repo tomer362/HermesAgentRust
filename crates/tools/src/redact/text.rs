@@ -79,8 +79,6 @@ static DOCKER_LOGIN_P: LazyLock<Regex> = LazyLock::new(|| {
         r#"\b((?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p\s*)("(?:\\.|[^"\\]){1,512}"|'[^']{1,512}'|\S+)"#,
     )
 });
-static BEARER: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=\-]{8,})"));
 static DB_CONNSTR: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r"(?i)((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:\s]*:)([^@\s:]+(?::[^@\s:/][^@\s:]*)*)(@)",
@@ -3038,15 +3036,6 @@ fn redact_impl(
     if force && text.contains('=') {
         text = redact_basic_pairs(&text);
     }
-    text = BEARER
-        .replace_all(&text, |c: &Captures<'_>| {
-            if is_marker(&c[2]) {
-                c[0].to_owned()
-            } else {
-                format!("{}{}", &c[1], mask_token(&c[2]))
-            }
-        })
-        .into_owned();
     text = redact_authorization(&text);
     if text.contains(':') {
         text = redact_headers(&text);
@@ -3092,7 +3081,7 @@ fn redact_impl(
 
 #[cfg(test)]
 mod tests {
-    use super::redact_sensitive_text as redact;
+    use super::{redact_file_text, redact_sensitive_text as redact};
 
     #[test]
     fn masks_credential_shapes_and_keeps_configuration() {
@@ -3110,6 +3099,14 @@ mod tests {
             "tool --password ***"
         );
         assert!(!redact("Authorization: Bearer abcdefghijkl", true).contains("abcdefghijkl"));
+        assert_eq!(
+            redact_file_text("Authorization: Bearer DemoOpaque1234567890", false),
+            "Authorization: Bearer DemoOp...7890"
+        );
+        assert_eq!(
+            redact("token: Bearer Opaque12345678901234567890", false),
+            "token: Bearer Opaque12345678901234567890"
+        );
         assert_eq!(redact("KEYBOARD=us", true), "KEYBOARD=us");
         assert_eq!(
             redact("SSH_AUTH_SOCK=$HOME/agent.sock", true),

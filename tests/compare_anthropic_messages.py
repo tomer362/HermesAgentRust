@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 from compare_profile_selection import run
-from compare_scripted_turn import UPSTREAM, check_equal
+from compare_scripted_turn import UPSTREAM, check_equal, profile_system_prompt
 from compare_write_file import reference_env
 
 MODEL = "claude-3-5-haiku-20241022"
@@ -34,7 +34,7 @@ import sys
 from types import SimpleNamespace
 from agent.prompt_caching import build_prompt_cache_plan
 from agent.transports.anthropic import AnthropicTransport
-model, tool_reply, text_reply, soul = json.loads(sys.argv[1])
+model, tool_reply, text_reply, soul, system_prompt = json.loads(sys.argv[1])
 base_url = sys.argv[2]
 from hermes_cli.runtime_provider import _detect_api_mode_for_url
 assert _detect_api_mode_for_url(base_url) == "anthropic_messages"
@@ -52,11 +52,13 @@ tools = [{"type": "function", "function": {
 def response(reply):
     return SimpleNamespace(stop_reason=reply["stop_reason"],
                            content=[SimpleNamespace(**block) for block in reply["content"]])
-history = ([{"role": "system", "content": soul}] if soul else [])
-history.append({"role": "user", "content": "Hi"})
+history = [{"role": "system", "content": system_prompt}, {"role": "user", "content": "Hi"}]
 def planned(messages):
     # The loopback host is a Claude gateway: native layout, system-and-3 breakpoints, 5m tier.
-    plan = build_prompt_cache_plan(messages, tools, cache_ttl="5m", native_anthropic=True)
+    plan = build_prompt_cache_plan(
+        messages, tools, cache_ttl="5m", native_anthropic=True,
+        static_system_prefix=soul or None,
+        session_system_prompt=system_prompt if soul else None)
     return plan.messages
 initial = transport.build_kwargs(model, planned(history), tools, max_tokens=None)
 normalized = transport.normalize_response(response(tool_reply))
@@ -150,8 +152,10 @@ def compare(upstream, binary, root, stream, from_profile, with_soul):
         finally:
             server.shutdown()
             thread.join()
-    expected = json.loads(run(sys.executable, "-c", REFERENCE, json.dumps([MODEL, TOOL_REPLY, TEXT_REPLY, SOUL if with_soul else None]),
-                              base_url, *([json.dumps(config)] if from_profile else []),
+    expected = json.loads(run(sys.executable, "-c", REFERENCE, json.dumps([
+        MODEL, TOOL_REPLY, TEXT_REPLY, SOUL if with_soul else None,
+        profile_system_prompt(SOUL if with_soul else None, MODEL, "cli"),
+    ]), base_url, *([json.dumps(config)] if from_profile else []),
                               cwd=upstream, env=reference_env(root)))
     if stream:
         for request in expected["requests"]:
