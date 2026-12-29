@@ -397,7 +397,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let command = script.display().to_string();
+        let command = script.display().to_string().replace('\\', "/");
         std::fs::write(
             root.join("config.yaml"),
             format!("hooks:\n  pre_tool_call:\n    - command: {}\n      matcher: terminal\n      timeout: 5\n", command.replace('\\', "\\\\")),

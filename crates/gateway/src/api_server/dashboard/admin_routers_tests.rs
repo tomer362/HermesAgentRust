@@ -1214,7 +1214,7 @@ async fn dashboard_credentials_hooks_curator_and_host_identity_routes() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let command = script.display().to_string();
+    let command = script.display().to_string().replace('\\', "/");
     std::fs::write(
         root.join("config.yaml"),
         "curator:\n  enabled: true\n  interval_hours: 6\n  min_idle_hours: 2\n  stale_after_days: 3\n  archive_after_days: 9\n",

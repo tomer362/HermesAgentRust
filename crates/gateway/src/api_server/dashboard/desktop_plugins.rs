@@ -603,6 +603,7 @@ mod tests {
         assert_eq!(pruned["touched"].as_array().unwrap().len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn reconcile_refuses_symlinked_tree_and_leaves_user_plugin_alone() {
         let dir = tempfile::tempdir().unwrap();
