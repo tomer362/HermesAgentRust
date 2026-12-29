@@ -5,7 +5,8 @@
 //! report over the existing `hermes_sqlite::insights_report` and `usage_analytics_report` cores.
 //! Supports `days` (1-365, default 30) and optional `source` filtering, daily usage series,
 //! per-call route attribution with auxiliary-usage folding and per-task cost breakdown;
-//! corrupt/unavailable stores answer a structured 503 `state_db_corrupt` instead of a traceback.
+//! corrupt/unavailable stores answer a structured 503 `state_db_corrupt` instead of a traceback;
+//! `?profile=<sibling>` scopes the read to that profile's store.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -299,7 +300,11 @@ pub(super) async fn get_insights(
     State(state): State<GatewayState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    match report_for(state.profile_root.clone(), &query).await {
+    let root = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope.root,
+        Err(response) => return response,
+    };
+    match report_for(root, &query).await {
         Ok(report) => Json(report_json(&report)).into_response(),
         Err(response) => response,
     }
@@ -310,11 +315,15 @@ pub(super) async fn get_usage_analytics(
     State(state): State<GatewayState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let analytics = match analytics_for(state.profile_root.clone(), &query).await {
+    let root = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope.root,
+        Err(response) => return response,
+    };
+    let analytics = match analytics_for(root.clone(), &query).await {
         Ok(report) => report,
         Err(response) => return response,
     };
-    match report_for(state.profile_root.clone(), &query).await {
+    match report_for(root, &query).await {
         Ok(report) => {
             let overview = overview_json(&report.overview);
             let totals = json!({
@@ -365,19 +374,22 @@ pub(super) async fn get_models_analytics(
     State(state): State<GatewayState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let analytics = match analytics_for(state.profile_root.clone(), &query).await {
+    let root = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope.root,
+        Err(response) => return response,
+    };
+    let analytics = match analytics_for(root.clone(), &query).await {
         Ok(report) => report,
         Err(response) => return response,
     };
-    match report_for(state.profile_root.clone(), &query).await {
+    match report_for(root.clone(), &query).await {
         Ok(report) => {
             let capability_pairs: Vec<(String, String)> = analytics
                 .by_model
                 .iter()
                 .map(|row| (row.model.clone(), row.billing_provider.clone()))
                 .collect();
-            let capabilities =
-                model_capabilities(state.profile_root.clone(), capability_pairs).await;
+            let capabilities = model_capabilities(root, capability_pairs).await;
             let models: Vec<Value> = analytics
                 .by_model
                 .iter()
