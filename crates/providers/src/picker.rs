@@ -70,17 +70,122 @@ pub fn parse_choice(raw: &str, model_count: usize) -> PickerChoice {
 
 /// Render the numbered picker text (used by `hermes model` and tests).
 pub fn render_numbered_menu(models: &[String], current: &str, title: &str) -> String {
+    render_numbered_menu_with_pricing(models, current, title, None)
+}
+
+/// Numbered model menu with optional cached pricing columns
+/// (`auth_model_picker.ModelPicker`): input/output per-Mtok prices, `★` sale rows with the
+/// discount percent and original prices. Without pricing the output is identical to
+/// [`render_numbered_menu`].
+pub fn render_numbered_menu_with_pricing(
+    models: &[String],
+    current: &str,
+    title: &str,
+    pricing: Option<&Value>,
+) -> String {
     let ordered = picker_order(models, current);
+    let pricing_object = pricing.and_then(Value::as_object);
+    let price_text = |model: &str, key: &str| -> String {
+        pricing_object
+            .and_then(|map| map.get(model))
+            .and_then(|row| row.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("?")
+            .to_owned()
+    };
+    let has_pricing = pricing_object.is_some_and(|map| {
+        ordered.iter().any(|model| {
+            map.get(model).is_some_and(|row| {
+                ["input", "output"].iter().any(|key| {
+                    row.get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+            })
+        })
+    });
+    let discount_for = |model: &str| -> Option<i64> {
+        pricing_object
+            .and_then(|map| map.get(model))
+            .and_then(|row| row.get("discount_percent"))
+            .and_then(Value::as_i64)
+    };
+    let any_sale = has_pricing && ordered.iter().any(|model| discount_for(model).is_some());
+    let price_column = |model: &str| {
+        let input = price_text(model, "input");
+        let output = price_text(model, "output");
+        (input, output)
+    };
+    let in_width = ordered
+        .iter()
+        .map(|model| {
+            let (input, output) = price_column(model);
+            input.len().max(output.len()).max("In".len()).max(3)
+        })
+        .max()
+        .unwrap_or(3);
+    let out_width = in_width;
+    let name_width = ordered
+        .iter()
+        .map(|model| model.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+
     let mut out = String::new();
     out.push_str(title);
     out.push('\n');
+    if has_pricing {
+        out.push_str(&format!(
+            "  {:<name_width$}  {:>in_width$}  {:>out_width$}  $/Mtok",
+            "Model", "In", "Out"
+        ));
+        if any_sale {
+            out.push_str("  \u{2605} = on sale");
+        }
+        out.push('\n');
+    }
     for (index, model) in ordered.iter().enumerate() {
         let marker = if model == current {
             "  \u{2190} currently in use"
         } else {
             ""
         };
-        out.push_str(&format!("  {}. {model}{marker}\n", index + 1));
+        let line = if has_pricing {
+            let (input, output) = price_column(model);
+            let sale = discount_for(model);
+            let prefix = if sale.is_some() { "\u{2605} " } else { "  " };
+            let name = format!("{prefix}{}", model);
+            let mut line = format!(
+                "  {}. {name:<name_width$}  {input:>in_width$}  {output:>out_width$}",
+                index + 1
+            );
+            if let Some(percent) = sale {
+                line.push_str(&format!("  -{percent}%"));
+                let row = pricing_object.and_then(|map| map.get(model));
+                let was = |key: &str| {
+                    row.and_then(|row| row.get(key))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                let was_input = was("was_input");
+                let was_output = was("was_output");
+                if !was_input.is_empty() || !was_output.is_empty() {
+                    line.push_str(&format!("  was {was_input}/{was_output}"));
+                }
+            }
+            line.push_str(marker);
+            line
+        } else {
+            format!("  {}. {model}{marker}", index + 1)
+        };
+        out.push_str(&line);
+        out.push('\n');
     }
     out.push_str(&format!(
         "  {}. Enter custom model name\n",
@@ -217,6 +322,42 @@ mod tests {
         );
         assert_eq!(resolve_selection(&models, "b", None, Some("\n")), None);
         assert_eq!(resolve_selection(&models, "b", None, None), None);
+    }
+
+    #[test]
+    fn pricing_columns_and_sale_chrome_render_without_changing_unpriced_output() {
+        let models = vec!["b".to_owned(), "a".to_owned()];
+        let plain = render_numbered_menu(&models, "a", "Select default model:");
+        assert_eq!(
+            plain,
+            render_numbered_menu_with_pricing(&models, "a", "Select default model:", None)
+        );
+        let pricing = json!({
+            "a": {"input": "$1.00", "output": "$2.00", "discount_percent": 50,
+                  "was_input": "$2.00", "was_output": "$4.00"},
+            "b": {"input": "$3.00", "output": "$6.00"}
+        });
+        let menu = render_numbered_menu_with_pricing(
+            &models,
+            "a",
+            "Select default model:",
+            Some(&pricing),
+        );
+        assert!(menu.contains("Model"), "{menu}");
+        assert!(menu.contains("$/Mtok"), "{menu}");
+        assert!(menu.contains("\u{2605} = on sale"), "{menu}");
+        assert!(menu.contains("\u{2605} a"), "{menu}");
+        assert!(menu.contains("$1.00"), "{menu}");
+        assert!(menu.contains("$2.00"), "{menu}");
+        assert!(menu.contains("-50%"), "{menu}");
+        assert!(menu.contains("was $2.00/$4.00"), "{menu}");
+        assert!(menu.contains("currently in use"), "{menu}");
+        assert!(menu.contains("b"), "{menu}");
+        // A model missing from the pricing map still renders with unknown-price cells.
+        let partial = json!({"a": {"input": "$1.00", "output": ""}});
+        let menu =
+            render_numbered_menu_with_pricing(&models, "", "Select default model:", Some(&partial));
+        assert!(menu.contains("?"), "{menu}");
     }
 
     #[test]

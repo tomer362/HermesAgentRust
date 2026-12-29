@@ -38,6 +38,11 @@ configuration surfaces on top of the existing non-interactive commands and confi
 - Model menu keeps current-first deduplicated ordering, custom model entry and skip; direct model
   aliases resolve from `model_aliases:` (objects) then `model.aliases:` (objects/strings), carrying
   the alias endpoint and `${VAR}`/inline credential. The custom-model prompt also accepts aliases.
+- Model menu pricing columns: when the profile's cached models.dev catalog has cost data for the
+  offered models, the numbered menu prints `In`/`Out` per-Mtok columns, `★`/discount percent and
+  `was input/output` sale chrome for Nous rows (upstream `auth_model_picker.ModelPicker`); cold
+  catalogs render the existing unpriced menu byte-for-byte. `hermes fallback add` and the
+  auxiliary-model provider picker reuse the same cached-pricing renderer.
 - Custom endpoint wizard: URL validation (`http://`/`https://`), current URL/key defaults,
   local `/v1` hint, API compatibility mode picker (auto/chat/codex/anthropic), model name, context
   length parsing (`128k`, `128,000`, invalid warning), display name, endpoint-scoped `.env` key
@@ -50,6 +55,32 @@ configuration surfaces on top of the existing non-interactive commands and confi
   a standalone "Reasoning effort for the current model..." action updates it without changing the
   model route. `moa` provider entry lists presets and selects one.
 - `fallback add` reuses the picker with reasoning disabled so it never mutates the primary route.
+
+### Auxiliary-model menu (`crates/cli/src/model_setup/aux_config.rs`)
+
+- `hermes model`'s provider menu includes `Configure auxiliary models...` (`aux-config` /
+  `auxiliary` aliases), opening a looping numbered task menu for the 14 upstream built-in
+  auxiliary tasks (`vision`, `compression`, `approval`, `mcp`, `title_generation`, `review`,
+  `memory_query_rewrite`, `tts_audio_tags`, `voice_chat`, `triage_specifier`,
+  `kanban_decomposer`, `profile_describer`, `curator`, `group_router`), a top-level `delegation`
+  row, `Reset all to auto` and `Back`. Current routes render like `_format_aux_current`
+  (`auto`, `provider · model`, `custom (host/path)`, reasoning suffix with YAML `false` shown as
+  `none`).
+- Selecting a task offers `auto` (marked when current), configured providers with model counts,
+  `Custom endpoint (direct URL)` and `Back`. Provider picks reuse the cached pricing menu and
+  persist `provider`/`model`/empty `base_url`/`api_key`, clearing stale `key_env`/`api_key_env`/
+  `api_mode`/`api` pointers when the route changes. Reasoning effort (minimal..ultra, disable,
+  provider default / inherit parent, skip) is prompted only for tasks whose defaults carry
+  `reasoning_effort` (not `review` or `memory_query_rewrite`); `delegation` writes its top-level
+  block with `auto` stored as an empty provider.
+- Custom endpoints prompt base URL, optional model and API key; a literal key is saved to the
+  profile `.env` under `secret_refs::aux_api_key_env(task)` and config stores only the
+  `${ENV}` reference, while existing references stay intact. All writes go through the
+  comment-preserving editor and preserve timeouts and other task/delegation settings.
+- `Reset all to auto` clears routing fields for changed built-ins plus delegation while keeping
+  tuned timeout/concurrency settings, and reports the changed task count or the all-clear
+  message. EOF/`Back` leave config untouched; `hermes fallback add` still discards the
+  auxiliary menu action without adding a fallback.
 
 ### MoA configure (`crates/cli/src/moa_cmd/configure.rs`, `moa_cmd.rs`)
 
@@ -92,15 +123,19 @@ configuration surfaces on top of the existing non-interactive commands and confi
 - `crates/cli/tests/interactive_pickers.rs`: scripted-stdin subprocess tests covering provider
   alias/auth status/key entry/clear/replace, custom endpoint URL/key/mode/model/context/reasoning,
   raw env-reference preservation for legacy and keyed custom providers, model aliases and custom
-  models, excluded providers and logged-out OAuth, loopback Nous device-code login flags and
-  persistence, MoA configure (preserve extras/enabled, add named preset, missing providers),
-  fallback add (duplicates/primary/custom model/custom endpoint reload), config migrate optional
-  env and skill prompts, setup model/agent/telemetry/terminal/tools/reset/non-interactive/errors,
-  and the `model --json` non-interactive surface.
-- Unit tests in `prompt.rs`, `model_setup.rs`, `config_interactive.rs`, `setup_cmd.rs`,
-  `setup_terminal.rs` (backend prompts, env/config writes, secret non-echo, SSH binary override,
-  Vercel project discovery) and `tools_ui.rs` (console stream adapter) exercise injected
-  `Console` input/output without global stdio or sleeps.
+  models, cached pricing columns, excluded providers and logged-out OAuth, loopback Nous
+  device-code login flags and persistence, auxiliary-model task pinning/custom endpoint env
+  reference/delegation top-level writes/memory_query_rewrite no-reasoning/reset-all preserving
+  settings/task auto reset, MoA configure (preserve extras/enabled, add named preset, missing
+  providers), fallback add (duplicates/primary/custom model/custom endpoint reload), config
+  migrate optional env and skill prompts, setup model/agent/telemetry/terminal/tools/reset/
+  non-interactive/errors, and the `model --json` non-interactive surface.
+- Unit tests in `prompt.rs`, `model_setup.rs`, `model_setup/aux_config.rs` (current-route
+  formatting, reasoning-capability task list, custom-origin comparison), `config_interactive.rs`,
+  `setup_cmd.rs`, `setup_terminal.rs` (backend prompts, env/config writes, secret non-echo, SSH
+  binary override, Vercel project discovery), `tools_ui.rs` (shared metrics row, console stream
+  adapter) and `providers/src/picker.rs` (pricing/sale rendering preserving unpriced output)
+  exercise injected `Console` input/output without global stdio or sleeps.
 
 ## Remaining gaps
 
@@ -109,8 +144,11 @@ configuration surfaces on top of the existing non-interactive commands and confi
 - `model --ca-bundle` / `--insecure` are accepted by the CLI parser but the shared OAuth client
   owns its TLS trust store, so they are not forwarded to the device-code client yet.
 - Codex CLI ambient-login detection/import during `hermes model`, Anthropic OAuth/Claude Code
-  submenu, Auxiliary-model config menu (`aux-config`), model pricing columns/sale chrome, Portal
-  free/paid tier partitioning, and live `/v1/models` probing for custom endpoints remain open.
+  submenu, plugin-registered auxiliary tasks in the aux-config menu, Portal free/paid tier
+  partitioning and live `/v1/models` probing for custom endpoints remain open. The model
+  picker's pricing columns read the cached models.dev registry offline only; live pricing
+  fetchers feed `--json`/dashboard refresh as before, and cached usage-gauge window rows
+  (`model_picker_usage`) remain a separate dashboard/JSON surface.
 - `hermes setup tts|gateway` and the full setup summary/Tool Gateway opt-in remain open.
 - `hermes setup terminal` does not install Python SDK extras or offer Modal managed-subscription
   mode; plugin-registered terminal backends are not listed. Vercel's existing Vercel access token

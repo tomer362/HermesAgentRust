@@ -20,11 +20,16 @@ without changing its validation, comment-preserving writes or per-runtime defaul
   prompts flush on both paths (EOF on a TTY prints a newline).
 - **Numbered UI**: the main menu lists `Configure CLI`, `Configure API Server`, any
   platform keys already present in `platform_toolsets`, `Configure all platforms (global)`
-  (when more than one platform exists), `Reconfigure an existing tool's provider or API key`
-  and `Done`. The checklist lists registry toolsets allowed on the platform as numbered rows
+  (when more than one platform exists), `Reconfigure an existing tool's provider or API key`,
+  `Configure shared metrics  (off|collecting locally|sending to Nous)` and `Done`. The checklist lists registry toolsets allowed on the platform as numbered rows
   with `[x]`/`[ ]` marks; numbers (comma/space separated) toggle; `s`/`save` saves and
   returns; `b`/`back` discards; `q`/`quit` exits; EOF backs out cleanly. EOF on the main
   menu exits without writing.
+- **Shared metrics row**: reuses the `hermes setup telemetry` consent helpers
+  (`crates/cli/src/setup_cmd.rs`): the intro text, default from current collect/send state,
+  `telemetry.shared_metrics.enabled`/`send` writes through the comment-preserving writer, and
+  collect-only profiles keep their state and are labelled `collecting locally`. EOF at the
+  prompt leaves config untouched.
 - **Saving**: writes `platform_toolsets.<platform>` (and `known_builtin_toolsets.<platform>`)
   through the comment-preserving config editor, drops composite platform aliases and
   restricted toolsets, preserves passthrough/MCP server entries, prints `+`/`-` diffs, and
@@ -101,6 +106,20 @@ without changing its validation, comment-preserving writes or per-runtime defaul
   toolset list as "all toolsets enabled"; explicit `[]` is fail-closed (`#82010`). `enable`
   rejects a restricted toolset on another platform with upstream's
   `Toolset '<name>' is not available on platform '<platform>' (only: ...)` message.
+- **Non-interactive MCP filters and targets** (`crates/cli/src/tools_cmd.rs`):
+  `hermes tools list` prints the upstream `MCP servers:` section for configured servers
+  (`[include only: ...]` including an explicit empty include list, `[excluded: ...]`, or
+  `all tools enabled`). `hermes tools enable|disable` accepts `server:tool` targets alongside
+  toolset names: disable appends the literal tool to `tools.exclude`, enable removes an exact
+  literal match (leaving glob patterns untouched), unknown servers fail with
+  `MCP server '<name>' not found in config`, and toolset targets keep their existing
+  validation, comment-preserving write and no-op messages. Mixed target lists write once.
+- **Partial-strip warnings**: `hermes tools list` mirrors
+  `tools_config.py::toolsets_partially_stripped` for enabled toolsets whose tools are only
+  partially removed by `agent.disabled_toolsets` (e.g. `search` stripping `web_search` from
+  `web`), printing the stripped tools/entries and the `hermes tools enable <toolset>` hint.
+  Enabling an already-present toolset reconciles matching disabled entries in the same write,
+  so the hint is actionable.
 
 ## Evidence
 
@@ -114,10 +133,13 @@ without changing its validation, comment-preserving writes or per-runtime defaul
 - `crates/cli/src/tools_ui.rs` tests (scripted in-memory pseudo-terminal, TTY and non-TTY):
   numbered toggle/save with comment preservation, back/EOF no-op, no-changes save, provider +
   env + post-setup selection, skipped provider still saves toolset, disabled reconciliation,
-  global save, reconfigure menu, single-provider hook.
+  global save, reconfigure menu, single-provider hook, shared metrics row toggling consent and
+  updating its label.
 - `crates/cli/tests/tools_cli.rs`: existing list/enable/disable behavior plus restriction and
-  disabled gating, post-setup success/unknown exit 2, bare UI with piped stdio and
-  deterministic toggle/back/provider-env scripts (`interactive_stdio_*`).
+  disabled gating, partial-strip warnings + enable reconciliation, MCP server filter display
+  and `server:tool` enable/disable/list/no-op/unknown-server validation, bare UI with piped
+  stdio and deterministic toggle/back/provider-env/shared-metrics scripts
+  (`interactive_stdio_*`).
 - `crates/rpc/src/server.rs` unit tests: explicit-empty fail-closed, disabled/restricted gating,
   composite expansion.
 - `crates/gateway/src/api_server/mod.rs` test: gateway turn restriction + disabled gating.
@@ -126,13 +148,15 @@ without changing its validation, comment-preserving writes or per-runtime defaul
 
 ## Open gaps
 
-- MCP `server:tool` targets in `hermes tools list|enable|disable` and the interactive MCP
-  checklist, plus upstream's MCP server filter display.
+- MCP `server:tool` targets work in the non-interactive command and `list` shows server filters;
+  the interactive MCP server tool checklist (probing each server and editing
+  `tools.include`/`tools.exclude` from `hermes tools`) and upstream's MCP server filter menu
+  remain open, as does MCP catalog/picker tool checklist editing.
 - Full upstream `TOOL_CATEGORIES`/plugin provider catalogs, Nous subscription managed rows,
-  provider model pickers (image/video/STT/vision model catalogs), shared-metrics menu row and
-  voice/model configuration panels. Media plugin-provider rows are not injected into the
-  interactive picker; configured media toolsets default on in CLI resolution but provider/model
-  selection still requires config/edit or the existing provider rows.
+  provider model pickers (image/video/STT/vision model catalogs), voice/model configuration
+  panels and plugin-registered provider rows. Media plugin-provider rows are not injected into
+  the interactive picker; configured media toolsets default on in CLI resolution but
+  provider/model selection still requires config/edit or the existing provider rows.
 - Bundle expansion beyond `hermes`, `hermes-cli` and `hermes-<platform>` aliases (composite
   `debugging`/`safe`/`hermes-gateway` definitions), plugin toolsets, `known_plugin_toolsets`
   bookkeeping and the recently-shipped toolset auto-enable rule (`_RECENTLY_SHIPPED_TOOLSETS`

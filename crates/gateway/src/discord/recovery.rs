@@ -832,21 +832,11 @@ impl DiscordPlatform {
         messages
     }
 
-    /// Fetch public archived child threads for a parent channel (`archived_threads(limit=...)` in
-    /// upstream), caching each thread's metadata before the scan so recovered messages normalize
-    /// as thread sources.
+    /// Fetch archived child threads for a parent channel (public and private listings, bounded by
+    /// `limit` each), caching each thread's metadata before the scan so recovered messages
+    /// normalize as thread sources. A refused private listing (missing permission) is ignored.
     async fn discover_archived_threads(&self, channel_id: &str, limit: usize) -> Vec<String> {
         let limit = limit.clamp(1, 100);
-        let path = format!("channels/{channel_id}/threads/archived/public?limit={limit}");
-        let Ok(payload) = self
-            .request(reqwest::Method::GET, &path, None, Duration::from_secs(30))
-            .await
-        else {
-            return Vec::new();
-        };
-        let Some(threads) = payload.get("threads").and_then(Value::as_array) else {
-            return Vec::new();
-        };
         let parent = self
             .channels
             .lock()
@@ -856,12 +846,28 @@ impl DiscordPlatform {
         let guild_id = parent.as_ref().and_then(|info| info.guild_id.clone());
         let guild_name = parent.as_ref().and_then(|info| info.guild_name.clone());
         let mut ids = Vec::new();
-        for thread in threads {
-            let Some(id) = super::id_text(thread.get("id")) else {
+        let mut seen = HashSet::new();
+        for scope in ["public", "private"] {
+            let path = format!("channels/{channel_id}/threads/archived/{scope}?limit={limit}");
+            let Ok(payload) = self
+                .request(reqwest::Method::GET, &path, None, Duration::from_secs(30))
+                .await
+            else {
                 continue;
             };
-            self.cache_channel(thread, guild_id.as_deref(), guild_name.as_deref());
-            ids.push(id);
+            let Some(threads) = payload.get("threads").and_then(Value::as_array) else {
+                continue;
+            };
+            for thread in threads {
+                let Some(id) = super::id_text(thread.get("id")) else {
+                    continue;
+                };
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                self.cache_channel(thread, guild_id.as_deref(), guild_name.as_deref());
+                ids.push(id);
+            }
         }
         ids
     }

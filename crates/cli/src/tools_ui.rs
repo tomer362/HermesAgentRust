@@ -105,6 +105,7 @@ impl<'a> ToolsUi<'a> {
 
         loop {
             let raw = read_config(root)?;
+            let merged = doc::merged_config_for_profile(root, &raw).unwrap_or(Value::Null);
             let platforms = tools_cmd::known_platforms(&raw)?;
             let mut choices: Vec<MenuChoice> = platforms
                 .iter()
@@ -115,6 +116,7 @@ impl<'a> ToolsUi<'a> {
                 choices.push(MenuChoice::Global);
             }
             choices.push(MenuChoice::Reconfigure);
+            choices.push(MenuChoice::SharedMetrics);
             choices.push(MenuChoice::Done);
 
             let mut rows = Vec::new();
@@ -131,6 +133,7 @@ impl<'a> ToolsUi<'a> {
                 rows.push("Configure all platforms (global)".to_owned());
             }
             rows.push("Reconfigure an existing tool's provider or API key".to_owned());
+            rows.push(crate::setup_cmd::shared_metrics_label(&merged));
             rows.push("Done".to_owned());
 
             self.say("Select an option:")?;
@@ -171,6 +174,7 @@ impl<'a> ToolsUi<'a> {
                     self.configure_platforms(root, &platforms, true)?;
                 }
                 MenuChoice::Reconfigure => self.reconfigure_tool(root)?,
+                MenuChoice::SharedMetrics => self.configure_shared_metrics(root)?,
                 MenuChoice::Done => break,
             }
             self.say("")?;
@@ -381,6 +385,36 @@ impl<'a> ToolsUi<'a> {
         }
     }
 
+    fn configure_shared_metrics(&mut self, root: &Path) -> Result<()> {
+        let raw = read_config(root)?;
+        let merged = doc::merged_config_for_profile(root, &raw).unwrap_or(Value::Null);
+        let (enabled, send) = crate::setup_cmd::shared_metrics_state(&merged);
+        let sharing = enabled && send;
+        for line in crate::setup_cmd::shared_metrics_intro() {
+            self.say(line)?;
+        }
+        self.say("")?;
+        let default_str = if sharing { "Y/n" } else { "y/N" };
+        let Some(answer) =
+            self.prompt(&format!("Send shared metrics to Nous? [{default_str}]: "))?
+        else {
+            return Ok(());
+        };
+        let share = match answer.to_lowercase().as_str() {
+            "" => sharing,
+            "y" | "yes" => true,
+            "n" | "no" => false,
+            _ => sharing,
+        };
+        crate::setup_cmd::apply_shared_metrics(root, share)?;
+        if share {
+            self.say("  \u{2713} Shared metrics sent to Nous once a day.")?;
+        } else {
+            self.say("  Shared metrics off.")?;
+        }
+        Ok(())
+    }
+
     fn configure_toolset(&mut self, root: &Path, toolset: &str) -> Result<bool> {
         let Some(category) = post_setup::category(toolset) else {
             return Ok(false);
@@ -586,6 +620,7 @@ enum MenuChoice {
     Platform(String),
     Global,
     Reconfigure,
+    SharedMetrics,
     Done,
 }
 
@@ -873,6 +908,33 @@ mod tests {
         assert!(config.contains("provider: mistral"), "{config}");
         let env = std::fs::read_to_string(root.join(".env")).unwrap();
         assert!(env.contains("MISTRAL_API_KEY=mistral-secret"), "{env}");
+    }
+
+    #[test]
+    fn shared_metrics_menu_row_toggles_consent_and_updates_its_label() {
+        let (_dir, root) = fixture("# keep\nmodel:\n  default: x\n");
+        // Menu: 1 CLI, 2 API Server, 3 Global, 4 Reconfigure, 5 shared metrics, 6 Done.
+        let output = run_ui(&root, "5\ny\n6\n", false);
+        assert!(
+            output.contains("Configure shared metrics  (off)"),
+            "{output}"
+        );
+        assert!(
+            output.contains("Configure shared metrics  (sending to Nous)"),
+            "{output}"
+        );
+        assert!(output.contains("Shared metrics sent to Nous"), "{output}");
+        let text = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+        assert!(text.contains("# keep"), "{text}");
+        let parsed = doc::parse_document(&text).unwrap();
+        assert_eq!(
+            doc::get_path(&parsed, "telemetry.shared_metrics.enabled").unwrap(),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            doc::get_path(&parsed, "telemetry.shared_metrics.send").unwrap(),
+            Some(&Value::Bool(true))
+        );
     }
 
     #[test]
