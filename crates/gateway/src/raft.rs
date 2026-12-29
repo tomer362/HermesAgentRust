@@ -111,7 +111,8 @@ impl RaftConfig {
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         let defaults = Self::default();
-        let path = extra_text(extra, "path", "RAFT_PATH", env).unwrap_or_else(|| defaults.path.clone());
+        let path =
+            extra_text(extra, "path", "RAFT_PATH", env).unwrap_or_else(|| defaults.path.clone());
         let path = if path.starts_with('/') {
             path
         } else {
@@ -253,7 +254,9 @@ pub fn validate_activity_event(value: &Value) -> std::result::Result<Value, Stri
     }
     for key in ["eventId", "sessionId", "hookEventName", "occurredAt"] {
         if object.get(key).and_then(safe_scalar).is_none() {
-            return Err(format!("activity event {key} must be a safe non-empty string"));
+            return Err(format!(
+                "activity event {key} must be a safe non-empty string"
+            ));
         }
     }
     if !matches!(
@@ -285,7 +288,10 @@ pub fn validate_activity_event(value: &Value) -> std::result::Result<Value, Stri
         }
     }
     let mut event = object.clone();
-    if event.get("durationMs").is_some_and(|value| !value.is_null()) {
+    if event
+        .get("durationMs")
+        .is_some_and(|value| !value.is_null())
+    {
         let normalized = duration_ms(event.get("durationMs").unwrap()).unwrap_or(0);
         event.insert("durationMs".into(), json!(normalized));
     }
@@ -461,9 +467,17 @@ async fn raft_health(State(inner): State<Arc<RaftInner>>) -> Response {
     .into_response()
 }
 
-async fn raft_wake(State(inner): State<Arc<RaftInner>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn raft_wake(
+    State(inner): State<Arc<RaftInner>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !authorized(&inner, &headers) {
-        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     if body.len() > inner.config.max_body_bytes {
         return (
@@ -524,13 +538,11 @@ async fn raft_wake(State(inner): State<Arc<RaftInner>>, headers: HeaderMap, body
             Value::Number(number) => Some(number.to_string()),
             _ => None,
         })
-        .unwrap_or_else(|| {
-            format!(
-                "raft-wake-{}",
-                crate::platform_support::now_millis()
-            )
-        });
-    let mut source = SessionSource::new(PlatformId::new("raft"), inner.config.runtime_session.clone());
+        .unwrap_or_else(|| format!("raft-wake-{}", crate::platform_support::now_millis()));
+    let mut source = SessionSource::new(
+        PlatformId::new("raft"),
+        inner.config.runtime_session.clone(),
+    );
     source.chat_name = Some("Raft channel".to_owned());
     source.chat_type = ChatType::Dm;
     source.user_id = Some("raft-bridge".to_owned());
@@ -556,7 +568,11 @@ async fn raft_wake(State(inner): State<Arc<RaftInner>>, headers: HeaderMap, body
         .into_response()
 }
 
-async fn raft_activity(State(inner): State<Arc<RaftInner>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn raft_activity(
+    State(inner): State<Arc<RaftInner>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !authorized(&inner, &headers) {
         return (
             StatusCode::UNAUTHORIZED,

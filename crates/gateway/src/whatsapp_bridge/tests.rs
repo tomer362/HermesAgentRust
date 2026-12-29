@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -53,7 +53,8 @@ async fn fake_handler(
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     if method == Method::GET && path == "/health" {
-        return axum::Json(json!({"status": "connected", "session": "/tmp/session"})).into_response();
+        return axum::Json(json!({"status": "connected", "session": "/tmp/session"}))
+            .into_response();
     }
     if method == Method::GET && path == "/messages" {
         let messages: Vec<Value> = fake.messages.lock().unwrap().drain(..).collect();
@@ -126,8 +127,14 @@ fn config_at(profile: &Path, extra: Value) -> WhatsAppBridgeConfig {
 
 #[test]
 fn jid_helpers_markdown_formatting_and_prefix_budget() {
-    assert_eq!(to_whatsapp_jid("+50766715226"), "50766715226@s.whatsapp.net");
-    assert_eq!(to_whatsapp_jid("+1 (555) 123-4567"), "15551234567@s.whatsapp.net");
+    assert_eq!(
+        to_whatsapp_jid("+50766715226"),
+        "50766715226@s.whatsapp.net"
+    );
+    assert_eq!(
+        to_whatsapp_jid("+1 (555) 123-4567"),
+        "15551234567@s.whatsapp.net"
+    );
     assert_eq!(
         to_whatsapp_jid("123456789-987654321@g.us"),
         "123456789-987654321@g.us"
@@ -142,7 +149,10 @@ fn jid_helpers_markdown_formatting_and_prefix_budget() {
         "15551234567@s.whatsapp.net"
     );
     assert_eq!(normalize_whatsapp_mention_jid("123@g.us"), "");
-    assert_eq!(normalize_whatsapp_identifier("6012:47@s.whatsapp.net"), "6012");
+    assert_eq!(
+        normalize_whatsapp_identifier("6012:47@s.whatsapp.net"),
+        "6012"
+    );
     assert!(is_broadcast_chat("status@broadcast"));
     assert!(is_broadcast_chat("123@newsletter"));
     assert!(!is_broadcast_chat("123@g.us"));
@@ -184,7 +194,8 @@ fn dm_and_group_policies_allowlists_lid_aliases_and_mentions() {
     // `open` requires the explicit allow-all opt-in.
     let open_closed = make(json!({"dm_policy": "open", "group_policy": "disabled"}));
     assert!(!open_closed.dm_intake_allowed("1555@s.whatsapp.net"));
-    let open = make(json!({"dm_policy": "open", "allow_all_users": true, "group_policy": "pairing"}));
+    let open =
+        make(json!({"dm_policy": "open", "allow_all_users": true, "group_policy": "pairing"}));
     assert!(open.dm_intake_allowed("1555@s.whatsapp.net"));
     assert!(!open.is_group_allowed("123@g.us"));
 
@@ -237,8 +248,14 @@ fn dm_and_group_policies_allowlists_lid_aliases_and_mentions() {
         value
     };
     assert!(!gated.should_process_message(&group("hello everyone", json!({}))));
-    assert!(gated.should_process_message(&group("hi", json!({"mentionedIds": ["15551230000@s.whatsapp.net"]}))));
-    assert!(gated.should_process_message(&group("replying", json!({"quotedParticipant": "15551230000@lid"}))));
+    assert!(gated.should_process_message(&group(
+        "hi",
+        json!({"mentionedIds": ["15551230000@s.whatsapp.net"]})
+    )));
+    assert!(gated.should_process_message(&group(
+        "replying",
+        json!({"quotedParticipant": "15551230000@lid"})
+    )));
     assert!(gated.should_process_message(&group("/status", json!({}))));
     assert!(gated.should_process_message(&group("chompy status", json!({}))));
     assert!(!gated.should_process_message(&group("hey chompy", json!({}))));
@@ -265,7 +282,10 @@ fn dm_and_group_policies_allowlists_lid_aliases_and_mentions() {
     assert!(env_platform.is_group_allowed("120363001234567890@g.us"));
     let config_wins = WhatsAppBridgeConfig::from_extra(
         &BTreeMap::from([
-            ("group_allow_from".to_owned(), json!(["120363001234567890@g.us"])),
+            (
+                "group_allow_from".to_owned(),
+                json!(["120363001234567890@g.us"]),
+            ),
             ("group_policy".to_owned(), json!("allowlist")),
         ]),
         &|name| (name == "WHATSAPP_GROUP_ALLOWED_USERS").then(|| "111@g.us".to_owned()),
@@ -313,7 +333,7 @@ async fn bridge_auth_proof_health_and_failure_modes() {
     let rotated = load_or_create_bridge_token(&session, true).unwrap();
     assert_ne!(rotated, token);
     assert_eq!(read_bridge_token(&session), rotated);
-    assert_eq!(bridge_auth_proof("tok", "a") == bridge_auth_proof("tok", "b"), false);
+    assert_ne!(bridge_auth_proof("tok", "a"), bridge_auth_proof("tok", "b"));
 }
 
 #[tokio::test]
@@ -388,7 +408,7 @@ async fn poll_once_normalizes_messages_media_owner_and_read_receipts() {
             "senderId": "1555@s.whatsapp.net", "body": "[video received]",
             "hasMedia": true, "mediaType": "video", "mediaUrls": []
         }),
-        json!({"event": "delivery_status", "messageId": "out", "status": "read"})
+        json!({"event": "delivery_status", "messageId": "out", "status": "read"}),
     ];
     fake.messages.lock().unwrap().extend(messages);
     assert_eq!(platform.poll_once().await, 4);
@@ -430,16 +450,16 @@ async fn poll_once_normalizes_messages_media_owner_and_read_receipts() {
         .unwrap();
     assert_eq!(bad_path.message_id.as_deref(), Some("m-badpath"));
     assert!(bad_path.media.is_empty());
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     let calls = fake.calls.lock().unwrap().clone();
-    assert!(
-        calls
-            .iter()
-            .any(|(method, path, body)| method == "POST"
-                && path == "/read"
-                && body["key"]["id"] == json!("m1"))
-    );
+    assert!(calls.iter().any(|(method, path, body)| method == "POST"
+        && path == "/read"
+        && body["key"]["id"] == json!("m1")));
 
     // chat_info queries the bridge.
     let info = platform.chat_info("120363001234567890@g.us").await;
@@ -473,10 +493,7 @@ async fn send_edit_media_poll_clarify_typing_and_reply_routing() {
         .await;
     assert!(result.success);
     let calls = fake.calls.lock().unwrap().clone();
-    let first_send = calls
-        .iter()
-        .find(|(_, path, _)| path == "/send")
-        .unwrap();
+    let first_send = calls.iter().find(|(_, path, _)| path == "/send").unwrap();
     assert_eq!(first_send.2["chatId"], json!("15551234567@s.whatsapp.net"));
     assert_eq!(first_send.2["message"], json!("*hello*"));
     assert_eq!(first_send.2["replyTo"], json!("q1"));
@@ -502,8 +519,7 @@ async fn send_edit_media_poll_clarify_typing_and_reply_routing() {
     assert!(sends[2].2.get("replyTo").is_none());
     for (_, _, body) in &sends {
         assert!(
-            body["message"].as_str().unwrap().chars().count()
-                <= platform.outgoing_chunk_limit()
+            body["message"].as_str().unwrap().chars().count() <= platform.outgoing_chunk_limit()
         );
     }
 

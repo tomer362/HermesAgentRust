@@ -632,7 +632,10 @@ mod tests {
             "msgraph_webhook",
             "whatsapp",
         ] {
-            assert!(registry.is_registered(name), "missing registry entry {name}");
+            assert!(
+                registry.is_registered(name),
+                "missing registry entry {name}"
+            );
         }
         let none = |_: &str| None;
         let case = |extra: serde_json::Value| {
@@ -645,12 +648,16 @@ mod tests {
             block
         };
         assert!(platform_enabled(
-            Some(&case(json!({"channel_access_token": "t", "channel_secret": "s"}))),
+            Some(&case(
+                json!({"channel_access_token": "t", "channel_secret": "s"})
+            )),
             &[],
             &none
         ));
         assert!(platform_enabled(
-            Some(&case(json!({"server_url": "http://127.0.0.1:1", "password": "p"}))),
+            Some(&case(
+                json!({"server_url": "http://127.0.0.1:1", "password": "p"})
+            )),
             &[],
             &none
         ));
@@ -660,7 +667,9 @@ mod tests {
             &none
         ));
         assert!(platform_enabled(
-            Some(&case(json!({"relay_url": "https://relay", "private_key": "k"}))),
+            Some(&case(
+                json!({"relay_url": "https://relay", "private_key": "k"})
+            )),
             &[],
             &none
         ));
@@ -690,10 +699,22 @@ mod tests {
             &none
         ));
         let whatsapp_env = |name: &str| (name == "WHATSAPP_ENABLED").then(|| "true".to_owned());
-        assert!(platform_enabled(None, &["WHATSAPP_ENABLED".to_owned()], &whatsapp_env));
+        assert!(platform_enabled(
+            None,
+            &["WHATSAPP_ENABLED".to_owned()],
+            &whatsapp_env
+        ));
         let whatsapp_off = |name: &str| (name == "WHATSAPP_ENABLED").then(|| "false".to_owned());
-        assert!(!platform_enabled(None, &["WHATSAPP_ENABLED".to_owned()], &whatsapp_off));
+        assert!(!platform_enabled(
+            None,
+            &["WHATSAPP_ENABLED".to_owned()],
+            &whatsapp_off
+        ));
         let raft_env = |name: &str| (name == "RAFT_PROFILE").then(|| "agent".to_owned());
-        assert!(platform_enabled(None, &["RAFT_PROFILE".to_owned()], &raft_env));
+        assert!(platform_enabled(
+            None,
+            &["RAFT_PROFILE".to_owned()],
+            &raft_env
+        ));
     }
 }

@@ -19,7 +19,6 @@ use super::*;
 #[derive(Clone, Debug)]
 struct Call {
     path: String,
-    token: String,
     body: Value,
 }
 
@@ -55,13 +54,12 @@ async fn fake_handler(
     let token = headers
         .get("x-hermes-sidecar-token")
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or("");
     if token != "tok" {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     if method == Method::GET && path == "/inbound" {
-        let mut rx = fake.events.subscribe();
+        let rx = fake.events.subscribe();
         fake.connected.notify_one();
         let stream = stream::unfold(rx, |mut rx| async move {
             match rx.recv().await {
@@ -81,7 +79,6 @@ async fn fake_handler(
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     fake.calls.lock().unwrap().push(Call {
         path: path.clone(),
-        token,
         body: parsed,
     });
     if path == "/send-richlink" && fake.fail_richlink.load(Ordering::SeqCst) {
@@ -148,8 +145,14 @@ fn config_helpers_and_formatting() {
         format_richlink_content(&json!({"url": "https://e.test", "title": "T", "summary": "T"})),
         "T\nhttps://e.test"
     );
-    assert_eq!(format_richlink_content(&json!({})), "[Photon rich link received with no URL]");
-    assert_eq!(url_only_candidate("https://example.test/a"), Some("https://example.test/a".to_owned()));
+    assert_eq!(
+        format_richlink_content(&json!({})),
+        "[Photon rich link received with no URL]"
+    );
+    assert_eq!(
+        url_only_candidate("https://example.test/a"),
+        Some("https://example.test/a".to_owned())
+    );
     assert_eq!(url_only_candidate("see https://example.test"), None);
 
     let mut extra = BTreeMap::new();
@@ -164,7 +167,12 @@ async fn start_platform(
     url: &str,
     profile: &Path,
     extra: Value,
-) -> (PhotonPlatform, mpsc::Receiver<MessageEvent>, CancellationToken, tokio::task::JoinHandle<anyhow::Result<()>>) {
+) -> (
+    PhotonPlatform,
+    mpsc::Receiver<MessageEvent>,
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
     let platform = PhotonPlatform::new(photon_config(url, profile, extra)).unwrap();
     assert!(platform.connect().await.unwrap());
     let (tx, rx) = mpsc::channel(16);
@@ -223,7 +231,11 @@ async fn inbound_normalization_dedup_mentions_media_and_replies() {
         .unwrap()
         .unwrap();
     assert_eq!(event.text, "[Photon content type not handled: mystery]");
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     // Poll vote becomes text; deselection is dropped.
     let _ = fake.events.send(
@@ -247,7 +259,11 @@ async fn inbound_normalization_dedup_mentions_media_and_replies() {
         })
         .to_string(),
     );
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     // Group mention gate and stripping.
     let _ = fake.events.send(
@@ -257,7 +273,11 @@ async fn inbound_normalization_dedup_mentions_media_and_replies() {
         })
         .to_string(),
     );
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
     let _ = fake.events.send(
         json!({
             "messageId": "g1", "space": {"id": "group-1", "type": "group"},
@@ -311,7 +331,9 @@ async fn inbound_normalization_dedup_mentions_media_and_replies() {
     assert_eq!(event.media.len(), 1);
 
     // Outbound send records the sent id/text; threaded reply resolves quoted text.
-    let sent = platform.send("any;-;+1555", "hello from bot", None, None).await;
+    let sent = platform
+        .send("any;-;+1555", "hello from bot", None, None)
+        .await;
     assert!(sent.success);
     assert_eq!(sent.message_id.as_deref(), Some("ph-1"));
     let _ = fake.events.send(
@@ -356,7 +378,11 @@ async fn inbound_normalization_dedup_mentions_media_and_replies() {
         })
         .to_string(),
     );
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     drop(fake);
     shutdown.cancel();
@@ -368,12 +394,8 @@ async fn inbound_normalization_dedup_mentions_media_and_replies() {
 async fn outbound_send_media_poll_reactions_and_error_mapping() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, url) = fake_sidecar().await;
-    let (platform, _rx, shutdown, listener) = start_platform(
-        &url,
-        dir.path(),
-        json!({"allowed_users": ["+1555"]}),
-    )
-    .await;
+    let (platform, _rx, shutdown, listener) =
+        start_platform(&url, dir.path(), json!({"allowed_users": ["+1555"]})).await;
 
     let result = platform
         .send("any;-;+1555", "hello **world**", None, None)
@@ -385,15 +407,22 @@ async fn outbound_send_media_poll_reactions_and_error_mapping() {
     assert_eq!(calls[0].body["text"], json!("hello **world**"));
     assert_eq!(calls[0].body["format"], json!("markdown"));
 
-    let result = platform.send("any;-;+1555", "https://example.test/page", None, None).await;
+    let result = platform
+        .send("any;-;+1555", "https://example.test/page", None, None)
+        .await;
     assert!(result.success);
     let calls = fake.calls.lock().unwrap().clone();
     assert_eq!(calls.last().unwrap().path, "/send-richlink");
-    assert_eq!(calls.last().unwrap().body["url"], json!("https://example.test/page"));
+    assert_eq!(
+        calls.last().unwrap().body["url"],
+        json!("https://example.test/page")
+    );
 
     // Richlink failure falls back to plain /send without markdown.
     fake.fail_richlink.store(true, Ordering::SeqCst);
-    let result = platform.send("any;-;+1555", "https://example.test/page", None, None).await;
+    let result = platform
+        .send("any;-;+1555", "https://example.test/page", None, None)
+        .await;
     assert!(result.success);
     let calls = fake.calls.lock().unwrap().clone();
     let fallback = calls.last().unwrap();
@@ -448,12 +477,25 @@ async fn outbound_send_media_poll_reactions_and_error_mapping() {
     assert_eq!(calls.last().unwrap().path, "/send-poll");
     assert_eq!(calls.last().unwrap().body["options"], json!(["A", "B"]));
     let result = platform
-        .send_clarify("any;-;+1555", "Only one", &["A".into()], false, "cid", "sk", None)
+        .send_clarify(
+            "any;-;+1555",
+            "Only one",
+            &["A".into()],
+            false,
+            "cid",
+            "sk",
+            None,
+        )
         .await;
     assert!(result.success);
     let calls = fake.calls.lock().unwrap().clone();
     assert_eq!(calls.last().unwrap().path, "/send");
-    assert!(calls.last().unwrap().body["text"].as_str().unwrap().contains("Reply with a number"));
+    assert!(
+        calls.last().unwrap().body["text"]
+            .as_str()
+            .unwrap()
+            .contains("Reply with a number")
+    );
 
     // Reactions/typing/unreact and processing lifecycle.
     let result = platform.react("any;-;+1555", "ph-1", "👍").await;
@@ -476,8 +518,20 @@ async fn outbound_send_media_poll_reactions_and_error_mapping() {
     event.message_id = Some("m-life".into());
     platform.on_processing_start(&event).await;
     platform.on_processing_complete(&event, true).await;
-    assert!(fake.calls.lock().unwrap().iter().any(|call| call.path == "/react"));
-    assert!(fake.calls.lock().unwrap().iter().any(|call| call.path == "/unreact"));
+    assert!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.path == "/react")
+    );
+    assert!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.path == "/unreact")
+    );
     // Missing media path rejected before contacting the sidecar.
     let result = platform
         .send_media(

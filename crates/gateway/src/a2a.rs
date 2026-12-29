@@ -111,12 +111,13 @@ impl A2AConfig {
                     .filter(|value| !value.is_empty())
             })
             .unwrap_or_else(|| defaults.requested_host.clone());
-        let agent_name = extra_text(extra, "agent_name", "A2A_AGENT_NAME", env).unwrap_or_else(|| {
-            env("HOSTNAME")
-                .map(|host| format!("hermes-{}", host.trim()))
-                .filter(|name| name != "hermes-")
-                .unwrap_or_else(|| defaults.agent_name.clone())
-        });
+        let agent_name =
+            extra_text(extra, "agent_name", "A2A_AGENT_NAME", env).unwrap_or_else(|| {
+                env("HOSTNAME")
+                    .map(|host| format!("hermes-{}", host.trim()))
+                    .filter(|name| name != "hermes-")
+                    .unwrap_or_else(|| defaults.agent_name.clone())
+            });
         let advertised_toolsets = if let Some(value) = extra.get("advertised_toolsets") {
             crate::platform_support::parse_list(Some(value))
         } else {
@@ -137,7 +138,8 @@ impl A2AConfig {
                 .map(|raw| parse_csv(&raw))
                 .unwrap_or_default()
         };
-        let allow_all_users = extra_bool(extra, "allow_all_users", "A2A_ALLOW_ALL_USERS", false, env);
+        let allow_all_users =
+            extra_bool(extra, "allow_all_users", "A2A_ALLOW_ALL_USERS", false, env);
         let rate_limit = extra_text(extra, "rate_limit", "A2A_RATE_LIMIT", env)
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or(defaults.rate_limit)
@@ -186,7 +188,8 @@ impl A2AConfig {
     }
 
     pub fn orphan_timeout(&self) -> f64 {
-        self.reply_timeout().clamp(MIN_ORPHAN_TIMEOUT, MAX_ORPHAN_TIMEOUT)
+        self.reply_timeout()
+            .clamp(MIN_ORPHAN_TIMEOUT, MAX_ORPHAN_TIMEOUT)
     }
 }
 
@@ -326,16 +329,19 @@ impl A2APlatform {
 
     fn base_url(&self, forwarded: Option<&str>) -> String {
         if !self.inner.config.public_url.is_empty() {
-            return self.inner.config.public_url.trim_end_matches('/').to_owned();
+            return self
+                .inner
+                .config
+                .public_url
+                .trim_end_matches('/')
+                .to_owned();
         }
         if let Some(forwarded) = forwarded
             && !forwarded.is_empty()
         {
             return forwarded.trim_end_matches('/').to_owned();
         }
-        let port = self
-            .bound_port()
-            .unwrap_or(self.inner.config.port);
+        let port = self.bound_port().unwrap_or(self.inner.config.port);
         if self.inner.bind_host.contains(':') {
             format!("http://[{}]:{port}/", self.inner.bind_host)
         } else {
@@ -377,7 +383,7 @@ impl A2APlatform {
     }
 
     fn note_forwarded_input(&self, input_id: &str) -> Option<String> {
-        let mut pending = self
+        let pending = self
             .inner
             .pending
             .lock()
@@ -624,20 +630,30 @@ impl A2APlatform {
                 protocol::new_context_id()
             };
         }
-        let input_id = (!message_id.is_empty())
-            .then(|| format!("a2a-msg:{}", hex_sha256(&format!("{context_id}\0{message_id}"))));
+        let input_id = (!message_id.is_empty()).then(|| {
+            format!(
+                "a2a-msg:{}",
+                hex_sha256(&format!("{context_id}\0{message_id}"))
+            )
+        });
         if let Some(input_id) = &input_id
             && let Some(existing_task) = self.note_forwarded_input(input_id)
             && let Some(record) = self.inner.tasks.get(&existing_task, "", "")
         {
-            return Ok(PreparedTask::Terminal(protocol::TaskStore::to_task(&record, true)));
+            return Ok(PreparedTask::Terminal(protocol::TaskStore::to_task(
+                &record, true,
+            )));
         }
         let task_id = protocol::new_task_id();
         let turn = self.inner.turns.track(&context_id);
-        let record = self
-            .inner
-            .tasks
-            .create(&task_id, &context_id, peer, "", "", input_id.as_deref().unwrap_or(&task_id));
+        let record = self.inner.tasks.create(
+            &task_id,
+            &context_id,
+            peer,
+            "",
+            "",
+            input_id.as_deref().unwrap_or(&task_id),
+        );
         if turn > self.inner.config.max_pingpong_turns {
             self.inner
                 .metrics
@@ -700,7 +716,9 @@ impl A2APlatform {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             pending.active.insert(task_id.clone());
-            pending.by_task.insert(task_id.clone(), (context_id.clone(), tx));
+            pending
+                .by_task
+                .insert(task_id.clone(), (context_id.clone(), tx));
             pending
                 .by_context
                 .entry(context_id.clone())
@@ -723,7 +741,9 @@ impl A2APlatform {
                 "Agent gateway not ready to accept A2A tasks.",
             )));
         }
-        self.inner.tasks.set_state(&task_id, protocol::STATE_WORKING);
+        self.inner
+            .tasks
+            .set_state(&task_id, protocol::STATE_WORKING);
         Ok(PreparedTask::Pending(PendingTask {
             task_id,
             context_id,
@@ -743,7 +763,10 @@ impl A2APlatform {
         } = pending;
         let (state, reply) = match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(pair)) => pair,
-            Ok(Err(_)) => (protocol::STATE_FAILED.to_owned(), "[agent did not reply in time]".to_owned()),
+            Ok(Err(_)) => (
+                protocol::STATE_FAILED.to_owned(),
+                "[agent did not reply in time]".to_owned(),
+            ),
             Err(_) => {
                 self.resolve_task(&task_id, protocol::STATE_FAILED, "");
                 (
@@ -753,24 +776,24 @@ impl A2APlatform {
             }
         };
         let (state, reply) = self.finalize_task(&task_id, &context_id, &peer, state, reply);
-        let record = self
-            .inner
-            .tasks
-            .get(&task_id, "", "")
-            .unwrap_or_else(|| protocol::TaskRecord {
-                task_id: task_id.clone(),
-                context_id: context_id.clone(),
-                peer: peer.clone(),
-                agent_slug: String::new(),
-                tenant: String::new(),
-                input_id: String::new(),
-                state: state.clone(),
-                reply: reply.clone(),
-                created_at: Instant::now(),
-                created_iso: protocol::now_iso(),
-                push_url: String::new(),
-                push_config_id: String::new(),
-            });
+        let record =
+            self.inner
+                .tasks
+                .get(&task_id, "", "")
+                .unwrap_or_else(|| protocol::TaskRecord {
+                    task_id: task_id.clone(),
+                    context_id: context_id.clone(),
+                    peer: peer.clone(),
+                    agent_slug: String::new(),
+                    tenant: String::new(),
+                    input_id: String::new(),
+                    state: state.clone(),
+                    reply: reply.clone(),
+                    created_at: Instant::now(),
+                    created_iso: protocol::now_iso(),
+                    push_url: String::new(),
+                    push_config_id: String::new(),
+                });
         let _ = (task_id, context_id, peer, state, reply);
         protocol::TaskStore::to_task(&record, true)
     }
@@ -861,10 +884,7 @@ async fn handle_rpc(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .rate_limit_triggers += 1;
-        return Err((
-            protocol::ERR_RATE_LIMITED,
-            "rate limit exceeded".to_owned(),
-        ));
+        return Err((protocol::ERR_RATE_LIMITED, "rate limit exceeded".to_owned()));
     }
     if !platform.inner.security.is_trusted_peer(&identity) {
         return Err((
@@ -939,11 +959,10 @@ async fn handle_rpc(
                 .get("includeArtifacts")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let (records, next, total) =
-                platform
-                    .inner
-                    .tasks
-                    .list(context_id, state, page_size, offset, "", "");
+            let (records, next, total) = platform
+                .inner
+                .tasks
+                .list(context_id, state, page_size, offset, "", "");
             let tasks: Vec<Value> = records
                 .iter()
                 .map(|record| protocol::TaskStore::to_task(record, include_artifacts))
@@ -982,11 +1001,7 @@ async fn handle_rpc(
                 .complete(task_id, protocol::STATE_CANCELED, "");
             platform.inner.turns.reset(&record.context_id);
             platform.resolve_task(task_id, protocol::STATE_CANCELED, "");
-            let updated = platform
-                .inner
-                .tasks
-                .get(task_id, "", "")
-                .unwrap_or(record);
+            let updated = platform.inner.tasks.get(task_id, "", "").unwrap_or(record);
             Ok(protocol::jsonrpc_result(
                 &req_id,
                 protocol::TaskStore::to_task(&updated, true),
@@ -1118,7 +1133,9 @@ async fn a2a_http(
             .card(Some(&forwarded.clone().unwrap_or_default()));
             let mut card = card;
             if let Some(forwarded) = forwarded {
-                let platform = A2APlatform { inner: inner.clone() };
+                let platform = A2APlatform {
+                    inner: inner.clone(),
+                };
                 let base = platform.base_url(Some(&forwarded));
                 if let Some(object) = card.as_object_mut() {
                     object.insert("url".into(), json!(base));
@@ -1136,12 +1153,12 @@ async fn a2a_http(
             let platform = A2APlatform {
                 inner: inner.clone(),
             };
-            let identity = inner
-                .security
-                .authenticate(
-                    headers.get("authorization").and_then(|value| value.to_str().ok()),
-                    &addr.ip().to_string(),
-                );
+            let identity = inner.security.authenticate(
+                headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok()),
+                &addr.ip().to_string(),
+            );
             let mut payload = json!({"status": "ok", "agent": inner.config.agent_name});
             if localhost_only || identity.is_some() {
                 let forwarded = platform.forwarded_url(&headers);
@@ -1157,14 +1174,20 @@ async fn a2a_http(
             }
             return json_response(payload);
         }
-        return (StatusCode::NOT_FOUND, axum::Json(json!({"error": "not found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": "not found"})),
+        )
+            .into_response();
     }
     if method != Method::POST {
         return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
     }
     let client_ip = addr.ip().to_string();
     let identity = inner.security.authenticate(
-        headers.get("authorization").and_then(|value| value.to_str().ok()),
+        headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok()),
         &client_ip,
     );
     let Some(identity) = identity else {
@@ -1222,10 +1245,7 @@ async fn a2a_http(
         );
     };
     let req_id = object.get("id").cloned().unwrap_or(Value::Null);
-    let method_name = object
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let method_name = object.get("method").and_then(Value::as_str).unwrap_or("");
     let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
     let version = headers
         .get("a2a-version")
@@ -1286,13 +1306,9 @@ async fn a2a_http(
 
 fn sse_response(rx: mpsc::Receiver<String>) -> Response {
     let stream = stream::unfold(rx, |mut rx| async move {
-        match rx.recv().await {
-            Some(line) => Some((
-                Ok::<Bytes, std::io::Error>(Bytes::from(line)),
-                rx,
-            )),
-            None => None,
-        }
+        rx.recv()
+            .await
+            .map(|line| (Ok::<Bytes, std::io::Error>(Bytes::from(line)), rx))
     });
     Response::builder()
         .status(StatusCode::OK)
@@ -1368,12 +1384,8 @@ async fn a2a_stream(
             PreparedTask::Pending(pending) => {
                 let task_id = pending.task_id.clone();
                 let context_id = pending.context_id.clone();
-                let submitted = protocol::build_task(
-                    &task_id,
-                    &context_id,
-                    protocol::STATE_SUBMITTED,
-                    "",
-                );
+                let submitted =
+                    protocol::build_task(&task_id, &context_id, protocol::STATE_SUBMITTED, "");
                 if tx
                     .send(protocol::sse_data(
                         &protocol::stream_task(&submitted),
@@ -1530,7 +1542,9 @@ impl Platform for A2APlatform {
             .bound_addr
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = listener.local_addr().ok();
-        let app = Router::new().fallback(a2a_http).with_state(self.inner.clone());
+        let app = Router::new()
+            .fallback(a2a_http)
+            .with_state(self.inner.clone());
         let shutdown = CancellationToken::new();
         *self
             .inner
@@ -1607,10 +1621,7 @@ impl Platform for A2APlatform {
         if is_final {
             let _ = self.resolve_oldest_for_context(chat_id, protocol::STATE_COMPLETED, content);
         }
-        SendResult::ok(Some(format!(
-            "{}",
-            crate::platform_support::now_millis()
-        )))
+        SendResult::ok(Some(format!("{}", crate::platform_support::now_millis())))
     }
 
     async fn chat_info(&self, chat_id: &str) -> Value {
@@ -1625,11 +1636,7 @@ impl Platform for A2APlatform {
         if success {
             self.resolve_task(task_id, protocol::STATE_COMPLETED, "");
         } else {
-            let _ = self.resolve_task(
-                task_id,
-                protocol::STATE_FAILED,
-                "[agent processing failed]",
-            );
+            let _ = self.resolve_task(task_id, protocol::STATE_FAILED, "[agent processing failed]");
         }
     }
 }

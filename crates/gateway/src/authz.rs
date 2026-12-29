@@ -511,7 +511,8 @@ mod tests {
     fn buzz_npub_allowlist_matches_hex_sender_and_config_allowlist_fallback() {
         let names = AuthzNames::for_platform("buzz");
         let mut source = SessionSource::new(PlatformId::new("buzz"), "channel");
-        source.user_id = Some("9fd5c7ba6d3ef224da78f541e0fcb9c50f72cc63edb19aae76ac6a0474dfa860".into());
+        source.user_id =
+            Some("9fd5c7ba6d3ef224da78f541e0fcb9c50f72cc63edb19aae76ac6a0474dfa860".into());
         let npub = "npub1nl2u0wnd8mezfknc74q7pl9ec58h9nrrakce4tnk434qgaxl4psqe5twr6";
         assert!(is_authorized(
             &source,
@@ -523,7 +524,10 @@ mod tests {
             &source,
             &names,
             None,
-            &env(&[("BUZZ_ALLOWED_USERS", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+            &env(&[(
+                "BUZZ_ALLOWED_USERS",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )])
         ));
         let config = PlatformConfig {
             enabled: true,

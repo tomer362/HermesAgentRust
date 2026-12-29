@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +21,6 @@ struct FakeLine {
     replies: Mutex<Vec<Value>>,
     pushes: Mutex<Vec<Value>>,
     content: Mutex<Vec<u8>>,
-    reply_status: AtomicUsize,
 }
 
 async fn fake_handler(
@@ -48,7 +46,10 @@ async fn fake_handler(
         fake.pushes.lock().unwrap().push(parsed);
         return StatusCode::OK.into_response();
     }
-    if method == axum::http::Method::GET && path.starts_with("/v2/bot/message/") && path.ends_with("/content") {
+    if method == axum::http::Method::GET
+        && path.starts_with("/v2/bot/message/")
+        && path.ends_with("/content")
+    {
         return fake.content.lock().unwrap().clone().into_response();
     }
     if method == axum::http::Method::POST && path == "/v2/bot/chat/loading/start" {
@@ -150,7 +151,11 @@ fn markdown_strip_chunking_and_postback_template() {
     let long = vec!["x".repeat(100); 100].join("\n\n");
     let chunks = split_for_line(&long, LINE_SAFE_BUBBLE_CHARS);
     assert!(chunks.len() <= LINE_MAX_MESSAGES_PER_CALL);
-    assert!(chunks.iter().all(|c| c.chars().count() <= LINE_SAFE_BUBBLE_CHARS));
+    assert!(
+        chunks
+            .iter()
+            .all(|c| c.chars().count() <= LINE_SAFE_BUBBLE_CHARS)
+    );
     for chunk in split_for_line("para1\n\npara2\n\npara3", 8) {
         assert!(chunk.chars().count() <= 8);
     }
@@ -193,13 +198,16 @@ async fn webhook_verifies_signature_dedupes_and_uses_reply_then_push() {
     let (tx, mut rx) = mpsc::channel(8);
     let shutdown = CancellationToken::new();
     let stop = shutdown.clone();
-    let listen_platform = LinePlatform { inner: platform.inner.clone() };
+    let listen_platform = LinePlatform {
+        inner: platform.inner.clone(),
+    };
     let listener = tokio::spawn(async move { listen_platform.listen(tx, stop).await });
     tokio::task::yield_now().await;
 
     let client = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{port}{}", platform.config().webhook_path);
-    let payload = json!({"events": [message_event("evt-1", "U1", "text", json!({"text": "hello"}))]});
+    let payload =
+        json!({"events": [message_event("evt-1", "U1", "text", json!({"text": "hello"}))]});
     let body = serde_json::to_vec(&payload).unwrap();
     let headers = signed_headers("sec", &body);
     let response = client
@@ -219,11 +227,18 @@ async fn webhook_verifies_signature_dedupes_and_uses_reply_then_push() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(event.text, "hello");
     assert_eq!(event.source.chat_id, "U1");
     assert_eq!(event.source.user_id.as_deref(), Some("U1"));
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     // Tampered signature and bad JSON fail closed.
     let resp = client
@@ -287,7 +302,9 @@ async fn inbound_image_media_is_cached_and_slow_postback_delivers_cached_answer(
     let (tx, mut rx) = mpsc::channel(8);
     let shutdown = CancellationToken::new();
     let stop = shutdown.clone();
-    let listen_platform = LinePlatform { inner: platform.inner.clone() };
+    let listen_platform = LinePlatform {
+        inner: platform.inner.clone(),
+    };
     let listener = tokio::spawn(async move { listen_platform.listen(tx, stop).await });
     tokio::task::yield_now().await;
 
@@ -304,7 +321,10 @@ async fn inbound_image_media_is_cached_and_slow_postback_delivers_cached_answer(
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(event.text, "[image]");
     assert_eq!(event.message_type, MessageType::Photo);
     assert_eq!(event.media.len(), 1);
@@ -327,7 +347,10 @@ async fn inbound_image_media_is_cached_and_slow_postback_delivers_cached_answer(
         .send()
         .await
         .unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let request_id = platform.fire_slow_postback("U9").await.unwrap().unwrap();
     // The button send consumed reply-2; simulate the tap with a fresh reply token.
     let cached = platform.send("U9", "final answer", None, None).await;
@@ -353,7 +376,12 @@ async fn inbound_image_media_is_cached_and_slow_postback_delivers_cached_answer(
 
     // Postback from another chat cannot read the cached answer.
     let rid2 = platform.inner.cache.lock().unwrap().register_pending("U9");
-    platform.inner.cache.lock().unwrap().set_ready(&rid2, "secret answer");
+    platform
+        .inner
+        .cache
+        .lock()
+        .unwrap()
+        .set_ready(&rid2, "secret answer");
     let tap_other = json!({"events": [{
         "type": "postback", "webhookEventId": "evt-tap-other", "replyToken": "reply-other",
         "source": {"type": "user", "userId": "U10"},
@@ -369,16 +397,22 @@ async fn inbound_image_media_is_cached_and_slow_postback_delivers_cached_answer(
         .await
         .unwrap();
     let replies = fake.replies.lock().unwrap().clone();
-    assert_ne!(replies.last().unwrap()["messages"][0]["text"], "secret answer");
+    assert_ne!(
+        replies.last().unwrap()["messages"][0]["text"],
+        "secret answer"
+    );
 
     // Media endpoint serves authored file only for a registered token.
-    let path = std::path::Path::new(&replies[0]["messages"][0]["text"].as_str().unwrap_or("")).to_path_buf();
+    let path = std::path::Path::new(&replies[0]["messages"][0]["text"].as_str().unwrap_or(""))
+        .to_path_buf();
     let _ = path;
     let media_file = dir.path().join("photo.png");
     std::fs::write(&media_file, b"png").unwrap();
     let token = platform.register_media_file(&media_file);
     let media_resp = client
-        .get(format!("http://127.0.0.1:{port}/line/media/{token}/photo.png"))
+        .get(format!(
+            "http://127.0.0.1:{port}/line/media/{token}/photo.png"
+        ))
         .send()
         .await
         .unwrap();

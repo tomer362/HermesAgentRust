@@ -81,7 +81,13 @@ impl SimplexConfig {
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         let defaults = Self::default();
-        let mut auto_accept = extra_bool(extra, "auto_accept", "SIMPLEX_AUTO_ACCEPT", defaults.auto_accept, env);
+        let mut auto_accept = extra_bool(
+            extra,
+            "auto_accept",
+            "SIMPLEX_AUTO_ACCEPT",
+            defaults.auto_accept,
+            env,
+        );
         if let Some(raw) = env("SIMPLEX_AUTO_ACCEPT")
             && extra.get("auto_accept").is_none()
         {
@@ -112,9 +118,14 @@ impl SimplexConfig {
                 .to_owned(),
             auto_accept,
             group_allowed,
-            max_message_length: extra_text(extra, "max_message_length", "SIMPLEX_MAX_MESSAGE_LENGTH", env)
-                .and_then(|raw| raw.parse::<usize>().ok())
-                .map_or(defaults.max_message_length, |value| value.max(1)),
+            max_message_length: extra_text(
+                extra,
+                "max_message_length",
+                "SIMPLEX_MAX_MESSAGE_LENGTH",
+                env,
+            )
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .map_or(defaults.max_message_length, |value| value.max(1)),
             command_timeout_ms: extra_text(
                 extra,
                 "command_timeout_ms",
@@ -124,8 +135,19 @@ impl SimplexConfig {
             .and_then(|raw| raw.parse::<u64>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(defaults.command_timeout_ms),
-            allowed_users: crate::platform_support::extra_list(extra, "allowed_users", "SIMPLEX_ALLOWED_USERS", env),
-            allow_all_users: extra_bool(extra, "allow_all_users", "SIMPLEX_ALLOW_ALL_USERS", false, env),
+            allowed_users: crate::platform_support::extra_list(
+                extra,
+                "allowed_users",
+                "SIMPLEX_ALLOWED_USERS",
+                env,
+            ),
+            allow_all_users: extra_bool(
+                extra,
+                "allow_all_users",
+                "SIMPLEX_ALLOW_ALL_USERS",
+                false,
+                env,
+            ),
         }
     }
 
@@ -313,7 +335,12 @@ impl SimplexPlatform {
 
     fn sender_authorized(&self, sender_id: &str, chat_type: ChatType, chat_id: &str) -> bool {
         if self.inner.config.allow_all_users
-            || self.inner.config.allowed_users.iter().any(|entry| entry == "*" || entry == sender_id)
+            || self
+                .inner
+                .config
+                .allowed_users
+                .iter()
+                .any(|entry| entry == "*" || entry == sender_id)
         {
             return true;
         }
@@ -330,7 +357,11 @@ impl SimplexPlatform {
     }
 
     fn group_allowed(&self, group_id: &str) -> bool {
-        self.inner.config.group_allowed.iter().any(|entry| entry == "*" || entry == group_id)
+        self.inner
+            .config
+            .group_allowed
+            .iter()
+            .any(|entry| entry == "*" || entry == group_id)
     }
 
     fn may_receive_file(&self, chat_item: &Value) -> bool {
@@ -360,11 +391,7 @@ impl SimplexPlatform {
                         .and_then(|dir| dir.get("groupMember"))
                         .and_then(|member| member.get("memberId")),
                 );
-                self.sender_authorized(
-                    &sender_id,
-                    ChatType::Group,
-                    &format!("group:{group_id}"),
-                )
+                self.sender_authorized(&sender_id, ChatType::Group, &format!("group:{group_id}"))
             }
             _ => false,
         }
@@ -496,9 +523,15 @@ impl SimplexPlatform {
         let chat_info = chat_item.get("chatInfo").cloned().unwrap_or(Value::Null);
         let chat_item_data = chat_item.get("chatItem").cloned().unwrap_or(Value::Null);
         let chat_type = chat_info.get("type").and_then(Value::as_str).unwrap_or("");
-        let content = chat_item_data.get("content").cloned().unwrap_or(Value::Null);
+        let content = chat_item_data
+            .get("content")
+            .cloned()
+            .unwrap_or(Value::Null);
         let msg_content = content.get("msgContent").cloned().unwrap_or(Value::Null);
-        let chat_dir = chat_item_data.get("chatDir").cloned().unwrap_or(Value::Null);
+        let chat_dir = chat_item_data
+            .get("chatDir")
+            .cloned()
+            .unwrap_or(Value::Null);
         let direction = chat_dir.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(direction, "directSnd" | "groupSnd") {
             return;
@@ -506,7 +539,10 @@ impl SimplexPlatform {
         if content.get("type").and_then(Value::as_str) != Some("rcvMsgContent") {
             return;
         }
-        let msg_type_str = msg_content.get("type").and_then(Value::as_str).unwrap_or("");
+        let msg_type_str = msg_content
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let mut text = if TEXT_BEARING_TYPES.contains(&msg_type_str) {
             msg_content
                 .get("text")
@@ -523,7 +559,12 @@ impl SimplexPlatform {
             let contact = chat_info.get("contact").cloned().unwrap_or(Value::Null);
             let contact_id = contact
                 .get("contactId")
-                .and_then(|value| value.as_str().map(str::to_owned).or_else(|| value.as_i64().map(|n| n.to_string())))
+                .and_then(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| value.as_i64().map(|n| n.to_string()))
+                })
                 .unwrap_or_default();
             let name = display_name(&contact, "profile", &contact_id);
             (contact_id.clone(), contact_id, name.clone(), name, false)
@@ -531,13 +572,23 @@ impl SimplexPlatform {
             let group_info = chat_info.get("groupInfo").cloned().unwrap_or(Value::Null);
             let group_id = group_info
                 .get("groupId")
-                .and_then(|value| value.as_str().map(str::to_owned).or_else(|| value.as_i64().map(|n| n.to_string())))
+                .and_then(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| value.as_i64().map(|n| n.to_string()))
+                })
                 .unwrap_or_default();
             let chat_id = format!("group:{group_id}");
             let member = chat_dir.get("groupMember").cloned().unwrap_or(Value::Null);
             let member_id = member
                 .get("memberId")
-                .and_then(|value| value.as_str().map(str::to_owned).or_else(|| value.as_i64().map(|n| n.to_string())))
+                .and_then(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| value.as_i64().map(|n| n.to_string()))
+                })
                 .unwrap_or_default();
             let sender_name = display_name(&member, "memberProfile", &member_id);
             let chat_name = display_name(&group_info, "groupProfile", &chat_id);
@@ -560,10 +611,7 @@ impl SimplexPlatform {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned);
             let file_id = file_info.get("fileId").and_then(Value::as_i64);
-            let mut ext = file_path
-                .as_deref()
-                .map(path_ext)
-                .unwrap_or_default();
+            let mut ext = file_path.as_deref().map(path_ext).unwrap_or_default();
             if ext.is_empty()
                 && let Some(name) = file_info.get("fileName").and_then(Value::as_str)
             {
@@ -617,7 +665,11 @@ impl SimplexPlatform {
             MessageType::Text
         };
         let mut source = SessionSource::new(PlatformId::new("simplex"), chat_id.clone());
-        source.chat_type = if is_group { ChatType::Group } else { ChatType::Dm };
+        source.chat_type = if is_group {
+            ChatType::Group
+        } else {
+            ChatType::Dm
+        };
         source.chat_name = Some(chat_name);
         source.user_id = Some(sender_id.clone());
         source.user_name = Some(if sender_name.is_empty() {
@@ -676,14 +728,16 @@ impl SimplexPlatform {
         }
         let contacts = self.send_command("/contacts").await?;
         let mut channels = Vec::new();
-        for contact in contacts.get("contacts").and_then(Value::as_array).unwrap_or(&vec![]) {
-            let contact_id = contact
-                .get("contactId")
-                .and_then(|value| match value {
-                    Value::String(text) => Some(text.clone()),
-                    Value::Number(number) => Some(number.to_string()),
-                    _ => None,
-                });
+        for contact in contacts
+            .get("contacts")
+            .and_then(Value::as_array)
+            .unwrap_or(&vec![])
+        {
+            let contact_id = contact.get("contactId").and_then(|value| match value {
+                Value::String(text) => Some(text.clone()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            });
             let name = display_name(contact, "profile", "");
             if contact_id.is_none() && name.is_empty() {
                 continue;
@@ -696,9 +750,18 @@ impl SimplexPlatform {
             channels.push(json!({"id": label, "name": label, "type": "dm"}));
         }
         if let Some(groups) = self.send_command("/groups").await {
-            for group in groups.get("groups").and_then(Value::as_array).unwrap_or(&vec![]) {
+            for group in groups
+                .get("groups")
+                .and_then(Value::as_array)
+                .unwrap_or(&vec![])
+            {
                 let group = if group.is_array() {
-                    group.get(0).and_then(Value::as_array).and_then(|pair| pair.first()).cloned().unwrap_or(Value::Null)
+                    group
+                        .get(0)
+                        .and_then(Value::as_array)
+                        .and_then(|pair| pair.first())
+                        .cloned()
+                        .unwrap_or(Value::Null)
                 } else {
                     group.clone()
                 };
@@ -710,7 +773,9 @@ impl SimplexPlatform {
                     continue;
                 };
                 let name = display_name(&group, "groupProfile", &group_id);
-                channels.push(json!({"id": format!("group:{group_id}"), "name": name, "type": "group"}));
+                channels.push(
+                    json!({"id": format!("group:{group_id}"), "name": name, "type": "group"}),
+                );
             }
         }
         Some(channels)
@@ -741,13 +806,17 @@ impl Platform for SimplexPlatform {
             eprintln!("[simplex] SIMPLEX_WS_URL is required");
             return Ok(false);
         }
-        let (stream, _response) = match tokio_tungstenite::connect_async(&self.inner.config.ws_url).await {
-            Ok(pair) => pair,
-            Err(error) => {
-                eprintln!("[simplex] cannot reach daemon at {}: {error}", self.inner.config.ws_url);
-                return Ok(false);
-            }
-        };
+        let (stream, _response) =
+            match tokio_tungstenite::connect_async(&self.inner.config.ws_url).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!(
+                        "[simplex] cannot reach daemon at {}: {error}",
+                        self.inner.config.ws_url
+                    );
+                    return Ok(false);
+                }
+            };
         let (mut sink, mut source) = stream.split();
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
         let shutdown = CancellationToken::new();
@@ -872,7 +941,10 @@ impl Platform for SimplexPlatform {
                 .to_owned()
         };
         if !text.is_empty() {
-            let command = send_cmd(chat_id, &[json!({"msgContent": {"type": "text", "text": text}})]);
+            let command = send_cmd(
+                chat_id,
+                &[json!({"msgContent": {"type": "text", "text": text}})],
+            );
             self.send_ws(json!({"corrId": self.make_corr_id(), "cmd": command}));
         }
         for path in media_paths {
@@ -908,7 +980,8 @@ impl Platform for SimplexPlatform {
                     "filePath": path,
                     "msgContent": {"type": "image", "image": "", "text": caption.unwrap_or("")}
                 });
-                self.send_items(chat_id, &[item], "Failed to send image").await
+                self.send_items(chat_id, &[item], "Failed to send image")
+                    .await
             }
             _ => self.send_document(chat_id, path, caption).await,
         }
@@ -925,12 +998,18 @@ impl Platform for SimplexPlatform {
 }
 
 impl SimplexPlatform {
-    pub async fn send_document(&self, chat_id: &str, path: &str, caption: Option<&str>) -> SendResult {
+    pub async fn send_document(
+        &self,
+        chat_id: &str,
+        path: &str,
+        caption: Option<&str>,
+    ) -> SendResult {
         if !Path::new(path).is_file() {
             return SendResult::failed("File not found", SendErrorKind::NotFound);
         }
         let item = json!({"filePath": path, "msgContent": {"type": "file", "text": caption.unwrap_or("")}});
-        self.send_items(chat_id, &[item], "Failed to send document").await
+        self.send_items(chat_id, &[item], "Failed to send document")
+            .await
     }
 
     pub async fn send_voice(
@@ -947,7 +1026,8 @@ impl SimplexPlatform {
             "msgContent": {"type": "voice", "text": caption.unwrap_or(""), "duration": duration},
             "fileSource": {"filePath": path}
         });
-        self.send_items(chat_id, &[item], "Failed to send voice message").await
+        self.send_items(chat_id, &[item], "Failed to send voice message")
+            .await
     }
 }
 

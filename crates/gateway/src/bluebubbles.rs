@@ -206,15 +206,10 @@ impl BlueBubblesConfig {
                 .get("profile_root")
                 .and_then(Value::as_str)
                 .map(PathBuf::from),
-            max_body_bytes: extra_text(
-                extra,
-                "max_body_bytes",
-                "BLUEBUBBLES_MAX_BODY_BYTES",
-                env,
-            )
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .unwrap_or(defaults.max_body_bytes)
-            .max(1),
+            max_body_bytes: extra_text(extra, "max_body_bytes", "BLUEBUBBLES_MAX_BODY_BYTES", env)
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .unwrap_or(defaults.max_body_bytes)
+                .max(1),
         }
     }
 
@@ -299,16 +294,14 @@ pub fn is_voice_attachment(att: &Value) -> bool {
 }
 
 fn value_string(candidates: &[Option<&Value>]) -> Option<String> {
-    for candidate in candidates {
-        if let Some(value) = candidate {
-            let text = match value {
-                Value::String(text) => text.trim().to_owned(),
-                Value::Number(number) => number.to_string(),
-                _ => String::new(),
-            };
-            if !text.is_empty() {
-                return Some(text);
-            }
+    for value in candidates.iter().copied().flatten() {
+        let text = match value {
+            Value::String(text) => text.trim().to_owned(),
+            Value::Number(number) => number.to_string(),
+            _ => String::new(),
+        };
+        if !text.is_empty() {
+            return Some(text);
         }
     }
     None
@@ -320,7 +313,10 @@ pub fn extract_payload_record(payload: &Value) -> Value {
         if data.is_object() {
             return data.clone();
         }
-        if let Some(first) = data.as_array().and_then(|items| items.iter().find(|item| item.is_object())) {
+        if let Some(first) = data
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item.is_object()))
+        {
             return first.clone();
         }
     }
@@ -438,7 +434,9 @@ pub fn classify_webhook(payload: &Value) -> Option<BlueBubblesWebhook> {
         .get("isGroup")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-        || chat_guid.as_deref().is_some_and(|guid| guid.contains(";+;"));
+        || chat_guid
+            .as_deref()
+            .is_some_and(|guid| guid.contains(";+;"));
     let attachments: Vec<Value> = record
         .get("attachments")
         .and_then(Value::as_array)
@@ -496,7 +494,9 @@ impl BlueBubblesPlatform {
             .build()
             .context("build the BlueBubbles HTTP client")?;
         let profile_root = config.profile_root.clone();
-        let media_policy = profile_root.as_ref().map(|root| MediaPolicy::from_profile(root));
+        let media_policy = profile_root
+            .as_ref()
+            .map(|root| MediaPolicy::from_profile(root));
         Ok(Self {
             inner: Arc::new(BlueBubblesInner {
                 config,
@@ -646,12 +646,12 @@ impl BlueBubblesPlatform {
                 .guid_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(position) = cache.iter().position(|(key, _)| key == target) {
-                if let Some(entry) = cache.remove(position) {
-                    let guid = entry.1.clone();
-                    cache.push_back(entry);
-                    return Some(guid);
-                }
+            if let Some(position) = cache.iter().position(|(key, _)| key == target)
+                && let Some(entry) = cache.remove(position)
+            {
+                let guid = entry.1.clone();
+                cache.push_back(entry);
+                return Some(guid);
             }
         }
         let response = self
@@ -721,15 +721,7 @@ impl BlueBubblesPlatform {
         } else {
             self.inner.client.post(url)
         };
-        request
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .is_ok()
-    }
-
-    fn webhook_url(&self) -> String {
-        self.inner.config.webhook_url()
+        request.timeout(Duration::from_secs(5)).send().await.is_ok()
     }
 
     fn webhook_register_url(&self) -> String {
@@ -781,14 +773,11 @@ impl BlueBubblesPlatform {
         let url = self.webhook_register_url();
         let mut removed = false;
         for entry in self.find_registered_webhooks(&url).await {
-            let Some(id) = entry
-                .get("id")
-                .and_then(|value| match value {
-                    Value::String(text) => Some(text.clone()),
-                    Value::Number(number) => Some(number.to_string()),
-                    _ => None,
-                })
-            else {
+            let Some(id) = entry.get("id").and_then(|value| match value {
+                Value::String(text) => Some(text.clone()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            }) else {
                 continue;
             };
             if self
@@ -883,10 +872,7 @@ impl BlueBubblesPlatform {
     async fn collect_attachments(&self, attachments: &[Value]) -> Vec<MediaAttachment> {
         let mut media_out = Vec::new();
         for att in attachments {
-            let guid = att
-                .get("guid")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let guid = att.get("guid").and_then(Value::as_str).unwrap_or("");
             if let Some(attachment) = self.download_attachment(guid, att).await {
                 media_out.push(attachment);
             }
@@ -928,7 +914,11 @@ async fn bluebubbles_webhook(
     if inner.config.password.is_empty()
         || !constant_time_eq(token.as_bytes(), inner.config.password.as_bytes())
     {
-        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
     }
     if body.len() > inner.config.max_body_bytes {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -1044,9 +1034,7 @@ async fn bluebubbles_webhook(
         let inner_clone = inner.clone();
         let chat = session_chat_id;
         tokio::spawn(async move {
-            let platform = BlueBubblesPlatform {
-                inner: inner_clone,
-            };
+            let platform = BlueBubblesPlatform { inner: inner_clone };
             let _ = platform.mark_read(&chat).await;
         });
     }
@@ -1100,7 +1088,9 @@ impl Platform for BlueBubblesPlatform {
         {
             let data = info.get("data").cloned().unwrap_or(Value::Null);
             self.inner.private_api.store(
-                data.get("private_api").and_then(Value::as_bool).unwrap_or(false),
+                data.get("private_api")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 Ordering::SeqCst,
             );
             self.inner.helper_connected.store(
@@ -1114,9 +1104,9 @@ impl Platform for BlueBubblesPlatform {
             "{}:{}",
             self.inner.config.webhook_host, self.inner.config.webhook_port
         );
-        let listener = TcpListener::bind(&bind).await.with_context(|| {
-            format!("bind BlueBubbles webhook listener on {bind}")
-        })?;
+        let listener = TcpListener::bind(&bind)
+            .await
+            .with_context(|| format!("bind BlueBubbles webhook listener on {bind}"))?;
         *self
             .inner
             .bound_addr
@@ -1280,7 +1270,11 @@ impl Platform for BlueBubblesPlatform {
         let filename = media
             .file_name
             .clone()
-            .or_else(|| path.file_name().and_then(|name| name.to_str()).map(str::to_owned))
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| "attachment".to_owned());
         let bytes = match tokio::fs::read(path).await {
             Ok(bytes) => bytes,
@@ -1366,7 +1360,8 @@ impl Platform for BlueBubblesPlatform {
                 .await
         {
             let data = response.get("data").cloned().unwrap_or(Value::Null);
-            if let Some(name) = value_string(&[data.get("displayName"), data.get("chatIdentifier")]) {
+            if let Some(name) = value_string(&[data.get("displayName"), data.get("chatIdentifier")])
+            {
                 info["name"] = json!(name);
             }
             let participants: Vec<String> = data

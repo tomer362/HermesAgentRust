@@ -120,7 +120,11 @@ impl DeliveryTarget {
         }
         // Signal group targets (`signal:group:<id>`) and Teams conversation IDs
         // (`19:...@thread.tacv2`) contain `:`; keep the whole remainder as the chat id.
-        for (prefix, platform) in [("signal:", "signal"), ("teams:", "teams"), ("simplex:", "simplex")] {
+        for (prefix, platform) in [
+            ("signal:", "signal"),
+            ("teams:", "teams"),
+            ("simplex:", "simplex"),
+        ] {
             let rest = target.strip_prefix(prefix).or_else(|| {
                 target
                     .get(..prefix.len())

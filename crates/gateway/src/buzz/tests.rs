@@ -162,7 +162,10 @@ fn config_helpers_and_event_parsing() {
         cli_error_message(r#"{"error":"invalid","message":"bad thing"}"#, 2),
         "invalid: bad thing (exit 2)"
     );
-    assert_eq!(parse_send_receipt(r#"{"accepted":true,"event_id":"e1"}"#).unwrap(), "e1");
+    assert_eq!(
+        parse_send_receipt(r#"{"accepted":true,"event_id":"e1"}"#).unwrap(),
+        "e1"
+    );
     assert!(parse_send_receipt(r#"{"accepted":false,"message":"no"}"#).is_err());
     assert_eq!(
         event_reply_parent_id(&js_tags(vec![
@@ -226,10 +229,28 @@ async fn poll_dispatch_mention_allowlist_thread_and_dedupe() {
                 vec!["e", MID_EVT, "", "reply"]
             ])
         ),
-        event("evt-self", SELF_PUBKEY, "@Chip own echo", 9, js_tags(vec![])),
-        event("evt-unauth", &"b".repeat(64), "@Chip ignored", 9, js_tags(vec![])),
+        event(
+            "evt-self",
+            SELF_PUBKEY,
+            "@Chip own echo",
+            9,
+            js_tags(vec![])
+        ),
+        event(
+            "evt-unauth",
+            &"b".repeat(64),
+            "@Chip ignored",
+            9,
+            js_tags(vec![])
+        ),
         event("evt-plain", OTHER_PUBKEY, "unaddressed", 9, js_tags(vec![])),
-        event("evt-forum", OTHER_PUBKEY, "@Chip forum post", 45001, js_tags(vec![]))
+        event(
+            "evt-forum",
+            OTHER_PUBKEY,
+            "@Chip forum post",
+            45001,
+            js_tags(vec![])
+        )
     ]);
     let script = default_script(dir.path(), &events.to_string());
     let config = buzz_config(&script, dir.path(), json!({"require_mention": true}));
@@ -264,11 +285,19 @@ async fn poll_dispatch_mention_allowlist_thread_and_dedupe() {
         .unwrap();
     assert_eq!(second.text, "forum post");
     assert_eq!(second.message_id.as_deref(), Some("evt-forum"));
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     // Second poll returns the same events but dedupe suppresses them.
     platform.poll_once().await.unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     shutdown.cancel();
     let _ = listener.await;
@@ -282,14 +311,14 @@ async fn send_edit_delete_reactions_thread_anchor_and_retry_ladder() {
     let config = buzz_config(&script, dir.path(), json!({}));
     let platform = BuzzPlatform::new(config, None).unwrap();
     assert!(platform.connect().await.unwrap());
-    let result = platform
-        .send(CHANNEL, "hello @Alice", None, None)
-        .await;
+    let result = platform.send(CHANNEL, "hello @Alice", None, None).await;
     assert!(result.success, "{:?}", result.error);
     assert_eq!(result.message_id.as_deref(), Some("out-1"));
     let log = std::fs::read_to_string(dir.path().join("cli.log")).unwrap();
     assert!(log.contains("messages send --channel"));
-    assert!(log.contains("--mention aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert!(
+        log.contains("--mention aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
     assert!(log.contains("STDIN:hello @Alice"));
 
     let edited = platform.edit_message(CHANNEL, "out-1", "new text").await;
@@ -297,7 +326,12 @@ async fn send_edit_delete_reactions_thread_anchor_and_retry_ladder() {
     assert_eq!(edited.message_id.as_deref(), Some("out-1"));
     assert!(platform.delete_message(CHANNEL, "out-1").await);
     assert!(platform.react(CHANNEL, "out-1", "👍").await.success);
-    assert!(platform.remove_reaction(CHANNEL, "out-1", "👍").await.success);
+    assert!(
+        platform
+            .remove_reaction(CHANNEL, "out-1", "👍")
+            .await
+            .success
+    );
 
     // Retry without explicit mentions on "not channel members".
     let result = platform
@@ -367,10 +401,16 @@ impl FakeRelay {
     }
 }
 
-async fn relay_socket(socket: WebSocket, relay: FakeRelay, mut events: broadcast::Receiver<String>) {
+async fn relay_socket(
+    socket: WebSocket,
+    relay: FakeRelay,
+    mut events: broadcast::Receiver<String>,
+) {
     let (mut sink, mut stream) = socket.split();
     let _ = sink
-        .send(WsMessage::Text(json!(["AUTH", "challenge-1"]).to_string().into()))
+        .send(WsMessage::Text(
+            json!(["AUTH", "challenge-1"]).to_string().into(),
+        ))
         .await;
     loop {
         tokio::select! {
@@ -505,7 +545,9 @@ echo '[]'
         9,
         js_tags(vec![]),
     );
-    let _ = relay.events.send(json!(["EVENT", sub_id, event]).to_string());
+    let _ = relay
+        .events
+        .send(json!(["EVENT", sub_id, event]).to_string());
     let inbound = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .unwrap()

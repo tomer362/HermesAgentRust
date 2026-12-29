@@ -15,11 +15,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::a2a::protocol::*;
-use crate::a2a::security::*;
+
+type CallbackCall = (Value, Option<String>);
+type CallbackLog = Arc<Mutex<Vec<CallbackCall>>>;
 
 #[derive(Clone, Default)]
 struct CallbackState {
-    calls: Arc<Mutex<Vec<(Value, Option<String>)>>>,
+    calls: CallbackLog,
 }
 
 async fn callback_handler(
@@ -41,7 +43,7 @@ async fn callback_handler(
     StatusCode::OK.into_response()
 }
 
-async fn callback_server() -> (Arc<Mutex<Vec<(Value, Option<String>)>>>, String) {
+async fn callback_server() -> (CallbackLog, String) {
     let state = CallbackState::default();
     let calls = state.calls.clone();
     let app = Router::new()
@@ -130,22 +132,51 @@ fn send_params(text: &str, message_id: &str, context_id: &str, extra: Value) -> 
 
 #[test]
 fn protocol_helpers_and_task_store_semantics() {
-    assert_eq!(extract_text(&json!({"parts": [{"text": "a"}, {"url": "https://e.test/f", "filename": "f.txt"}, {"data": {"k": 1}}]})), "a\n[file: f.txt] https://e.test/f\n[data (application/json)]\n{\"k\":1}");
-    let card = build_agent_card("n", "http://x/", "d", &skills_from_toolsets(&["web".into()]), true, true, true, "t1");
+    assert_eq!(
+        extract_text(
+            &json!({"parts": [{"text": "a"}, {"url": "https://e.test/f", "filename": "f.txt"}, {"data": {"k": 1}}]})
+        ),
+        "a\n[file: f.txt] https://e.test/f\n[data (application/json)]\n{\"k\":1}"
+    );
+    let card = build_agent_card(
+        "n",
+        "http://x/",
+        "d",
+        &skills_from_toolsets(&["web".into()]),
+        true,
+        true,
+        true,
+        "t1",
+    );
     assert_eq!(card["supportedInterfaces"][0]["tenant"], json!("t1"));
     assert_eq!(card["security"][0]["bearer"], json!([]));
-    assert_eq!(send_message_response(&json!({"id": "t", "status": {"state": STATE_WORKING}}))["task"]["id"], json!("t"));
-    assert_eq!(unwrap_send_message_response(&json!({"message": {"x": 1}}))["x"], json!(1));
+    assert_eq!(
+        send_message_response(&json!({"id": "t", "status": {"state": STATE_WORKING}}))["task"]["id"],
+        json!("t")
+    );
+    assert_eq!(
+        unwrap_send_message_response(&json!({"message": {"x": 1}}))["x"],
+        json!(1)
+    );
     let sse = sse_data(&json!({"ok": true}), Some(&json!(1)));
     assert!(sse.starts_with("data: {\"id\":1,\"jsonrpc\":\"2.0\",\"result\""));
     assert_eq!(sse_done(), ": done\n\n");
-    assert_eq!(message_context_id("scope", "m"), message_context_id("scope", "m"));
-    assert_ne!(message_context_id("scope", "m"), message_context_id("scope", "n"));
+    assert_eq!(
+        message_context_id("scope", "m"),
+        message_context_id("scope", "m")
+    );
+    assert_ne!(
+        message_context_id("scope", "m"),
+        message_context_id("scope", "n")
+    );
 
     let store = TaskStore::default();
-    let rec = store.create("t1", "c1", "peer", "", "", "");
+    store.create("t1", "c1", "peer", "", "", "");
     store.set_state("t1", STATE_WORKING);
-    assert_eq!(store.complete("t1", STATE_COMPLETED, "done").unwrap().state, STATE_COMPLETED);
+    assert_eq!(
+        store.complete("t1", STATE_COMPLETED, "done").unwrap().state,
+        STATE_COMPLETED
+    );
     assert!(store.complete("t1", STATE_FAILED, "").is_none());
     let task = TaskStore::to_task(&store.get("t1", "", "").unwrap(), true);
     assert_eq!(task["status"]["message"]["parts"][0]["text"], json!("done"));
@@ -194,7 +225,10 @@ async fn card_auth_and_message_send_flow_with_peer_tokens() {
         .await
         .unwrap();
     assert_eq!(card["name"], json!("hermes-test"));
-    assert_eq!(card["supportedInterfaces"][0]["protocolBinding"], json!("JSONRPC"));
+    assert_eq!(
+        card["supportedInterfaces"][0]["protocolBinding"],
+        json!("JSONRPC")
+    );
     assert_eq!(card["capabilities"]["streaming"], json!(true));
     assert_eq!(card["securitySchemes"]["bearer"]["scheme"], json!("bearer"));
     assert_eq!(card["skills"].as_array().unwrap().len(), 2);
@@ -242,7 +276,11 @@ async fn card_auth_and_message_send_flow_with_peer_tokens() {
     assert_eq!(event.source.platform.as_str(), "a2a");
     assert_eq!(event.source.chat_id, "ctx-1");
     assert_eq!(event.source.user_id.as_deref(), Some("alice"));
-    assert!(event.text.starts_with("[A2A inbound — message from a remote agent peer named \"alice\""));
+    assert!(
+        event
+            .text
+            .starts_with("[A2A inbound — message from a remote agent peer named \"alice\"")
+    );
     assert!(event.text.contains("[filtered]"));
     assert!(!event.text.contains("<|system|>"));
     let reply = platform
@@ -251,7 +289,10 @@ async fn card_auth_and_message_send_flow_with_peer_tokens() {
     assert!(reply.success);
     let (status, body) = http.await.unwrap();
     assert_eq!(status, 200);
-    assert_eq!(body["result"]["task"]["status"]["state"], json!(STATE_COMPLETED));
+    assert_eq!(
+        body["result"]["task"]["status"]["state"],
+        json!(STATE_COMPLETED)
+    );
     assert_eq!(
         body["result"]["task"]["artifacts"][0]["parts"][0]["text"],
         json!("answer from agent")
@@ -373,9 +414,7 @@ async fn localhost_mode_input_required_cancel_push_and_streaming() {
     });
     let http_client = client.clone();
     let http_base = base.clone();
-    let http = tokio::spawn(async move {
-        rpc(&http_client, &http_base, None, request_body).await
-    });
+    let http = tokio::spawn(async move { rpc(&http_client, &http_base, None, request_body).await });
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .unwrap()
@@ -407,7 +446,10 @@ async fn localhost_mode_input_required_cancel_push_and_streaming() {
     }
     let (payload, signature) = received.expect("push callback was not delivered");
     assert_eq!(payload["statusUpdate"]["taskId"], json!(task_id));
-    assert_eq!(payload["statusUpdate"]["status"]["state"], json!(STATE_INPUT_REQUIRED));
+    assert_eq!(
+        payload["statusUpdate"]["status"]["state"],
+        json!(STATE_INPUT_REQUIRED)
+    );
     assert_eq!(
         signature.as_deref(),
         Some(platform.security().sign_push_payload(&payload).as_str())
@@ -431,7 +473,10 @@ async fn localhost_mode_input_required_cancel_push_and_streaming() {
             "params": {"taskId": task_id, "configId": config_id}}),
     )
     .await;
-    assert_eq!(got["result"]["pushNotificationConfig"]["url"], json!("http://127.0.0.1:9/cb"));
+    assert_eq!(
+        got["result"]["pushNotificationConfig"]["url"],
+        json!("http://127.0.0.1:9/cb")
+    );
     let (_, listed) = rpc(
         &client,
         &base,
@@ -457,9 +502,7 @@ async fn localhost_mode_input_required_cancel_push_and_streaming() {
     });
     let http_client = client.clone();
     let http_base = base.clone();
-    let http = tokio::spawn(async move {
-        rpc(&http_client, &http_base, None, send_body).await
-    });
+    let http = tokio::spawn(async move { rpc(&http_client, &http_base, None, send_body).await });
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .unwrap()
@@ -483,7 +526,10 @@ async fn localhost_mode_input_required_cancel_push_and_streaming() {
         json!({"jsonrpc": "2.0", "id": 22, "method": "tasks/cancel", "params": {"taskId": pending_task_id}}),
     )
     .await;
-    assert_eq!(not_cancelable["error"]["code"], json!(ERR_TASK_NOT_CANCELABLE));
+    assert_eq!(
+        not_cancelable["error"]["code"],
+        json!(ERR_TASK_NOT_CANCELABLE)
+    );
 
     // Streaming SendMessage returns an SSE stream with artifact and terminal status.
     let stream_body = json!({
@@ -508,7 +554,9 @@ async fn localhost_mode_input_required_cancel_push_and_streaming() {
         .unwrap()
         .unwrap();
     assert_eq!(event.source.chat_id, "ctx-stream");
-    platform.send("ctx-stream", "streamed answer", None, None).await;
+    platform
+        .send("ctx-stream", "streamed answer", None, None)
+        .await;
     let body = tokio::time::timeout(Duration::from_secs(2), stream)
         .await
         .unwrap()
@@ -540,9 +588,14 @@ async fn localhost_mode_input_required_cancel_push_and_streaming() {
             .await
             .unwrap()
             .unwrap();
-        small_platform.send(&event.source.chat_id, "pong", None, None).await;
+        small_platform
+            .send(&event.source.chat_id, "pong", None, None)
+            .await;
         let (_, response) = http.await.unwrap();
-        assert_eq!(response["result"]["task"]["status"]["state"], json!(STATE_COMPLETED));
+        assert_eq!(
+            response["result"]["task"]["status"]["state"],
+            json!(STATE_COMPLETED)
+        );
     }
     let (_, rejected) = rpc(
         &client,

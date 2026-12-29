@@ -255,12 +255,18 @@ pub fn mention_patterns_from(
         compile_mention_patterns(Some(&Value::String(raw)))
     } else {
         compile_mention_patterns(Some(&Value::Array(
-            defaults.iter().map(|value| Value::String((*value).to_owned())).collect(),
+            defaults
+                .iter()
+                .map(|value| Value::String((*value).to_owned()))
+                .collect(),
         )))
     };
     if patterns.is_empty() && raw_value.is_none() {
         compile_mention_patterns(Some(&Value::Array(
-            defaults.iter().map(|value| Value::String((*value).to_owned())).collect(),
+            defaults
+                .iter()
+                .map(|value| Value::String((*value).to_owned()))
+                .collect(),
         )))
     } else {
         patterns
@@ -342,7 +348,11 @@ pub fn media_type_for_mime(mime: &str) -> MessageType {
     }
 }
 
-pub fn header_contains_token(headers: &reqwest::header::HeaderMap, name: &str, expected: &str) -> bool {
+pub fn header_contains_token(
+    headers: &reqwest::header::HeaderMap,
+    name: &str,
+    expected: &str,
+) -> bool {
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
@@ -365,7 +375,10 @@ mod tests {
 
     #[test]
     fn markdown_strip_keeps_urls_when_requested() {
-        assert_eq!(strip_markdown("**hi** [x](https://e.test)", true), "hi x (https://e.test)");
+        assert_eq!(
+            strip_markdown("**hi** [x](https://e.test)", true),
+            "hi x (https://e.test)"
+        );
         assert_eq!(strip_markdown("**hi** [x](https://e.test)", false), "hi x");
         assert_eq!(strip_markdown("`code`", true), "code");
     }

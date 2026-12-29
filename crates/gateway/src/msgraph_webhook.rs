@@ -54,7 +54,9 @@ impl Cidr {
             return None;
         }
         let (address, prefix) = match raw.split_once('/') {
-            Some((address, prefix)) => (address.parse::<IpAddr>().ok()?, prefix.parse::<u8>().ok()?),
+            Some((address, prefix)) => {
+                (address.parse::<IpAddr>().ok()?, prefix.parse::<u8>().ok()?)
+            }
             None => {
                 let address = raw.parse::<IpAddr>().ok()?;
                 let bits = if address.is_ipv4() { 32 } else { 128 };
@@ -289,11 +291,16 @@ pub fn render_template(template: &str, payload: &Value) -> String {
             match value {
                 Value::Object(map) => {
                     let ordered: BTreeMap<&String, &Value> = map.iter().collect();
-                    Value::Object(ordered.into_iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                        .to_string()
-                        .chars()
-                        .take(2000)
-                        .collect()
+                    Value::Object(
+                        ordered
+                            .into_iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    )
+                    .to_string()
+                    .chars()
+                    .take(2000)
+                    .collect()
                 }
                 Value::Array(_) => value.to_string().chars().take(2000).collect(),
                 Value::String(text) => text.clone(),
@@ -417,9 +424,14 @@ impl MSGraphPlatform {
         for pattern in &self.inner.config.accepted_resources {
             let mut pattern = pattern.trim().trim_matches('/').to_owned();
             if pattern.ends_with('*') {
-                pattern = pattern.trim_end_matches('*').trim_end_matches('/').to_owned();
+                pattern = pattern
+                    .trim_end_matches('*')
+                    .trim_end_matches('/')
+                    .to_owned();
             }
-            if !pattern.is_empty() && (resource == pattern || resource.starts_with(&format!("{pattern}/"))) {
+            if !pattern.is_empty()
+                && (resource == pattern || resource.starts_with(&format!("{pattern}/")))
+            {
                 return true;
             }
         }
@@ -583,7 +595,10 @@ async fn graph_validation(
     if !source_ip_allowed(&inner.config, Some(addr.ip())) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(token) = query.get("validationToken").filter(|token| !token.is_empty()) else {
+    let Some(token) = query
+        .get("validationToken")
+        .filter(|token| !token.is_empty())
+    else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     Response::builder()
@@ -603,7 +618,10 @@ async fn graph_notification(
     if !source_ip_allowed(&inner.config, Some(addr.ip())) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(token) = query.get("validationToken").filter(|token| !token.is_empty()) {
+    if let Some(token) = query
+        .get("validationToken")
+        .filter(|token| !token.is_empty())
+    {
         return Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/plain")
@@ -674,7 +692,11 @@ impl Platform for MSGraphPlatform {
         if self.inner.config.source_allowlist_required_but_missing() {
             eprintln!(
                 "[msgraph_webhook] Refusing to start: binding to {} requires allowed_source_cidrs (or bind loopback)",
-                self.inner.config.host.as_deref().unwrap_or("<all interfaces>")
+                self.inner
+                    .config
+                    .host
+                    .as_deref()
+                    .unwrap_or("<all interfaces>")
             );
             return Ok(false);
         }

@@ -119,7 +119,7 @@ fn select_allowlist(
         }
     }
     for key in env_keys {
-        if let Some(raw) = env(*key).filter(|value| !value.trim().is_empty()) {
+        if let Some(raw) = env(key).filter(|value| !value.trim().is_empty()) {
             return parse_csv(&raw);
         }
     }
@@ -184,11 +184,19 @@ impl WhatsAppBridgeConfig {
         let require_mention = match extra.get("require_mention") {
             Some(Value::Bool(flag)) => *flag,
             Some(Value::String(text)) => {
-                matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
+                matches!(
+                    text.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                )
             }
             Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
             None => env("WHATSAPP_REQUIRE_MENTION")
-                .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )
+                })
                 .unwrap_or(false),
             _ => false,
         };
@@ -201,7 +209,8 @@ impl WhatsAppBridgeConfig {
         };
         let free_response_chats = if let Some(value) = extra.get("free_response_chats") {
             let parsed = parse_allow_list(value);
-            if !parsed.is_empty() || !matches!(value, Value::String(text) if text.trim().is_empty()) {
+            if !parsed.is_empty() || !matches!(value, Value::String(text) if text.trim().is_empty())
+            {
                 parsed
             } else {
                 env("WHATSAPP_FREE_RESPONSE_CHATS")
@@ -323,7 +332,10 @@ pub fn to_whatsapp_jid(value: &str) -> String {
     }
     let bare = Regex::new(r"^\+?[\d\s().\-]+$").unwrap();
     if bare.is_match(&normalized) {
-        let digits: String = normalized.chars().filter(|ch| ch.is_ascii_digit()).collect();
+        let digits: String = normalized
+            .chars()
+            .filter(|ch| ch.is_ascii_digit())
+            .collect();
         if !digits.is_empty() {
             return format!("{digits}@s.whatsapp.net");
         }
@@ -360,9 +372,7 @@ pub fn normalize_device_id(value: &str) -> String {
 
 pub fn is_broadcast_chat(chat_id: &str) -> bool {
     let lower = chat_id.trim().to_ascii_lowercase();
-    lower == "status@broadcast"
-        || lower.ends_with("@broadcast")
-        || lower.ends_with("@newsletter")
+    lower == "status@broadcast" || lower.ends_with("@broadcast") || lower.ends_with("@newsletter")
 }
 
 fn expand_whatsapp_aliases(identifier: &str, session_dir: &Path) -> HashSet<String> {
@@ -383,7 +393,8 @@ fn expand_whatsapp_aliases(identifier: &str, session_dir: &Path) -> HashSet<Stri
             let Ok(text) = std::fs::read_to_string(path) else {
                 continue;
             };
-            let Ok(value) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+            let Ok(value) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+            else {
                 continue;
             };
             let mapped = value
@@ -423,10 +434,7 @@ fn strip_placeholders(
     saved: &mut Vec<String>,
 ) -> String {
     let mut index = 0usize;
-    loop {
-        let Some(found) = pattern.find(&text) else {
-            break;
-        };
+    while let Some(found) = pattern.find(&text) {
         let placeholder = format!("\u{0}{tag}{index}\u{0}");
         let matched = found.as_str().to_owned();
         text.replace_range(found.start()..found.end(), &placeholder);
@@ -449,8 +457,11 @@ pub fn format_message(content: &str) -> String {
         return String::new();
     }
     let invisible = Regex::new(r"[\u{200b}\u{2060}\u{2063}\u{feff}]").unwrap();
-    let odd_space = Regex::new(r"[\u{00a0}\u{1680}\u{180e}\u{2000}-\u{200a}\u{202f}\u{205f}\u{3000}]").unwrap();
-    let mut text = odd_space.replace_all(&invisible.replace_all(content, ""), " ").into_owned();
+    let odd_space =
+        Regex::new(r"[\u{00a0}\u{1680}\u{180e}\u{2000}-\u{200a}\u{202f}\u{205f}\u{3000}]").unwrap();
+    let mut text = odd_space
+        .replace_all(&invisible.replace_all(content, ""), " ")
+        .into_owned();
     let mut fences = Vec::new();
     text = strip_placeholders(
         text,
@@ -459,12 +470,7 @@ pub fn format_message(content: &str) -> String {
         &mut fences,
     );
     let mut codes = Vec::new();
-    text = strip_placeholders(
-        text,
-        &Regex::new(r"`[^`\n]+`").unwrap(),
-        "CODE",
-        &mut codes,
-    );
+    text = strip_placeholders(text, &Regex::new(r"`[^`\n]+`").unwrap(), "CODE", &mut codes);
     let mut bolds = Vec::new();
     text = strip_placeholders(
         text,
@@ -547,9 +553,7 @@ fn write_private_token(path: &Path, token: &str) -> std::io::Result<()> {
 
 pub fn load_or_create_bridge_token(session_path: &Path, rotate: bool) -> std::io::Result<String> {
     let token_path = session_path.join(".bridge-token");
-    if !rotate
-        && let Ok(existing) = std::fs::read_to_string(&token_path)
-    {
+    if !rotate && let Ok(existing) = std::fs::read_to_string(&token_path) {
         let existing = existing.trim().to_owned();
         if existing.len() >= 32 {
             return Ok(existing);
@@ -651,7 +655,11 @@ impl WhatsAppBridgePlatform {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}/{}", self.inner.config.base_url(), path.trim_start_matches('/'))
+        format!(
+            "{}/{}",
+            self.inner.config.base_url(),
+            path.trim_start_matches('/')
+        )
     }
 
     fn open_dm_opted_in(&self) -> bool {
@@ -703,7 +711,9 @@ impl WhatsAppBridgePlatform {
 
     fn message_is_reply_to_bot(data: &Value) -> bool {
         let participant = normalize_device_id(
-            data.get("quotedParticipant").and_then(Value::as_str).unwrap_or(""),
+            data.get("quotedParticipant")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
         );
         !participant.is_empty() && Self::bot_ids(data).contains(&participant)
     }
@@ -727,7 +737,11 @@ impl WhatsAppBridgePlatform {
         if !bot_ids.is_disjoint(&mentioned) {
             return true;
         }
-        let body = data.get("body").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let body = data
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
         bot_ids.iter().any(|bot_id| {
             let bare = bot_id.split('@').next().unwrap_or("").to_ascii_lowercase();
             !bare.is_empty() && (body.contains(&format!("@{bare}")) || body.contains(&bare))
@@ -753,8 +767,7 @@ impl WhatsAppBridgePlatform {
             if bare.is_empty() {
                 continue;
             }
-            if let Ok(pattern) = Regex::new(&format!(r"@{bare}\b[,:\-]*\s*"))
-            {
+            if let Ok(pattern) = Regex::new(&format!(r"@{bare}\b[,:\-]*\s*")) {
                 cleaned = pattern.replace_all(&cleaned, "").into_owned();
             }
         }
@@ -916,19 +929,25 @@ impl WhatsAppBridgePlatform {
                 default_mime.to_owned()
             };
             if url.starts_with("http://") || url.starts_with("https://") {
-                if matches!(msg_type, MessageType::Photo | MessageType::Voice | MessageType::Audio)
-                    && let Some(root) = &self.inner.config.profile_root
+                if matches!(
+                    msg_type,
+                    MessageType::Photo | MessageType::Voice | MessageType::Audio
+                ) && let Some(root) = &self.inner.config.profile_root
                 {
                     let policy = crate::media::FetchPolicy {
                         max_bytes: 32 * 1024 * 1024,
                         ..crate::media::FetchPolicy::default()
                     };
-                    if let Ok(fetched) = media::fetch_media(&self.inner.client, url, None, &policy).await {
+                    if let Ok(fetched) =
+                        media::fetch_media(&self.inner.client, url, None, &policy).await
+                    {
                         let (media_kind, ext) = match msg_type {
                             MessageType::Photo => (MediaKind::Image, ".jpg"),
                             _ => (MediaKind::Audio, ".ogg"),
                         };
-                        if let Ok(path) = media::cache_media_bytes(root, media_kind, ext, &fetched.bytes) {
+                        if let Ok(path) =
+                            media::cache_media_bytes(root, media_kind, ext, &fetched.bytes)
+                        {
                             accepted.push(MediaAttachment {
                                 kind: msg_type,
                                 location: path.to_string_lossy().into_owned(),
@@ -987,10 +1006,20 @@ impl WhatsAppBridgePlatform {
             .get("chatName")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        source.chat_type = if is_group { ChatType::Group } else { ChatType::Dm };
+        source.chat_type = if is_group {
+            ChatType::Group
+        } else {
+            ChatType::Dm
+        };
         source.user_id = (!sender_id.is_empty()).then(|| sender_id.clone());
-        source.user_name = data.get("senderName").and_then(Value::as_str).map(str::to_owned);
-        source.message_id = data.get("messageId").and_then(Value::as_str).map(str::to_owned);
+        source.user_name = data
+            .get("senderName")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        source.message_id = data
+            .get("messageId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let mut body = data
             .get("body")
             .and_then(Value::as_str)
@@ -1007,13 +1036,13 @@ impl WhatsAppBridgePlatform {
             body.clear();
         }
         let quoted = data.get("hasQuotedMessage").and_then(Value::as_bool) == Some(true);
-        let raw_reply_id = data
-            .get("quotedMessageId")
-            .filter(|_| quoted)
-            .map(|value| match value {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            });
+        let raw_reply_id =
+            data.get("quotedMessageId")
+                .filter(|_| quoted)
+                .map(|value| match value {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                });
         if quoted {
             let quoted_type = data
                 .get("quotedMediaType")
@@ -1050,38 +1079,37 @@ impl WhatsAppBridgePlatform {
                 }
             }
         }
-        if msg_type == MessageType::Document && !media.is_empty() && !body.starts_with('/') {
-            if let Some(path) = media.first().map(|item| item.location.clone())
-                && let Some(root) = &self.inner.config.profile_root
-                && self.allowed_bridge_path(&path)
+        if msg_type == MessageType::Document
+            && !media.is_empty()
+            && !body.starts_with('/')
+            && let Some(path) = media.first().map(|item| item.location.clone())
+            && self.allowed_bridge_path(&path)
+        {
+            let extension = Path::new(&path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let text_exts = [
+                "txt", "md", "csv", "json", "xml", "yaml", "yml", "log", "py", "js", "ts", "html",
+                "css",
+            ];
+            if text_exts.contains(&extension.as_str())
+                && let Ok(bytes) = std::fs::read(&path)
+                && bytes.len() <= MAX_TEXT_INJECT_BYTES
             {
-                let extension = Path::new(&path)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let text_exts = [
-                    "txt", "md", "csv", "json", "xml", "yaml", "yml", "log", "py", "js", "ts",
-                    "html", "css",
-                ];
-                if text_exts.contains(&extension.as_str())
-                    && let Ok(bytes) = std::fs::read(&path)
-                    && bytes.len() <= MAX_TEXT_INJECT_BYTES
-                {
-                    let content = String::from_utf8_lossy(&bytes);
-                    let name = Path::new(&path)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("file")
-                        .to_owned();
-                    let injection = format!("[Content of {name}]:\n{content}");
-                    body = if body.is_empty() {
-                        injection
-                    } else {
-                        format!("{injection}\n\n{body}")
-                    };
-                    let _ = root;
-                }
+                let content = String::from_utf8_lossy(&bytes);
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                let injection = format!("[Content of {name}]:\n{content}");
+                body = if body.is_empty() {
+                    injection
+                } else {
+                    format!("{injection}\n\n{body}")
+                };
             }
         }
         if data.get("fromOwner").and_then(Value::as_bool) == Some(true)
@@ -1093,7 +1121,10 @@ impl WhatsAppBridgePlatform {
             text: body,
             message_type: msg_type,
             source,
-            message_id: data.get("messageId").and_then(Value::as_str).map(str::to_owned),
+            message_id: data
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             media,
             reply_to_message_id: raw_reply_id.clone(),
             reply_to_text: data
@@ -1133,12 +1164,10 @@ impl WhatsAppBridgePlatform {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await.map_err(|error| {
-            (
-                self.redact(&error.to_string()),
-                classify_http_error(&error),
-            )
-        })?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| (self.redact(&error.to_string()), classify_http_error(&error)))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if status == StatusCode::OK {
@@ -1307,7 +1336,10 @@ impl Platform for WhatsAppBridgePlatform {
             Err(error) => {
                 return Ok(self.set_fatal(
                     "whatsapp_bridge_unavailable",
-                    format!("cannot reach WhatsApp bridge at {}: {error}", self.inner.config.base_url()),
+                    format!(
+                        "cannot reach WhatsApp bridge at {}: {error}",
+                        self.inner.config.base_url()
+                    ),
                     true,
                 ));
             }
@@ -1419,10 +1451,7 @@ impl Platform for WhatsAppBridgePlatform {
     ) -> SendResult {
         let path = &media.location;
         if !Path::new(path).is_file() {
-            return SendResult::failed(
-                format!("File not found: {path}"),
-                SendErrorKind::NotFound,
-            );
+            return SendResult::failed(format!("File not found: {path}"), SendErrorKind::NotFound);
         }
         if let Some(policy) = &self.inner.media_policy
             && policy
@@ -1548,7 +1577,9 @@ impl WhatsAppBridgePlatform {
             .client
             .get(self.url("/auth-proof"))
             .header("X-Hermes-Bridge-Challenge", &challenge)
-            .timeout(Duration::from_millis(self.inner.config.bridge_health_timeout_ms))
+            .timeout(Duration::from_millis(
+                self.inner.config.bridge_health_timeout_ms,
+            ))
             .send()
             .await
             .map_err(|error| error.to_string())?;
@@ -1569,7 +1600,9 @@ impl WhatsAppBridgePlatform {
             .client
             .get(self.url("/health"))
             .bearer_auth(token)
-            .timeout(Duration::from_millis(self.inner.config.bridge_health_timeout_ms))
+            .timeout(Duration::from_millis(
+                self.inner.config.bridge_health_timeout_ms,
+            ))
             .send()
             .await
             .map_err(|error| error.to_string())?;

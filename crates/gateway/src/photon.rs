@@ -72,7 +72,9 @@ pub fn is_e164(value: &str) -> bool {
     let Some(rest) = value.strip_prefix('+') else {
         return false;
     };
-    (7..=15).contains(&rest.len()) && rest.chars().all(|ch| ch.is_ascii_digit()) && !rest.starts_with('0')
+    (7..=15).contains(&rest.len())
+        && rest.chars().all(|ch| ch.is_ascii_digit())
+        && !rest.starts_with('0')
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +158,8 @@ impl PhotonConfig {
                 .unwrap_or(defaults.markdown),
         };
         Self {
-            project_id: extra_text(extra, "project_id", "PHOTON_PROJECT_ID", env).unwrap_or_default(),
+            project_id: extra_text(extra, "project_id", "PHOTON_PROJECT_ID", env)
+                .unwrap_or_default(),
             project_secret: extra_text(extra, "project_secret", "PHOTON_PROJECT_SECRET", env)
                 .unwrap_or_default(),
             sidecar_bind: extra_text(extra, "sidecar_bind", "PHOTON_SIDECAR_BIND", env)
@@ -168,8 +171,20 @@ impl PhotonConfig {
             sidecar_url: extra_text(extra, "sidecar_url", "PHOTON_SIDECAR_URL", env)
                 .map(|value| value.trim_end_matches('/').to_owned()),
             allowed_users: extra_list(extra, "allowed_users", "PHOTON_ALLOWED_USERS", env),
-            allow_all_users: extra_bool(extra, "allow_all_users", "PHOTON_ALLOW_ALL_USERS", false, env),
-            require_mention: extra_bool(extra, "require_mention", "PHOTON_REQUIRE_MENTION", false, env),
+            allow_all_users: extra_bool(
+                extra,
+                "allow_all_users",
+                "PHOTON_ALLOW_ALL_USERS",
+                false,
+                env,
+            ),
+            require_mention: extra_bool(
+                extra,
+                "require_mention",
+                "PHOTON_REQUIRE_MENTION",
+                false,
+                env,
+            ),
             mention_patterns: patterns,
             markdown,
             reactions: extra_bool(extra, "reactions", "PHOTON_REACTIONS", false, env),
@@ -211,7 +226,10 @@ impl PhotonConfig {
 
 fn url_only_candidate(text: &str) -> Option<String> {
     let candidate = text.trim();
-    if !Regex::new(r"(?i)^https?://\S+$").unwrap().is_match(candidate) {
+    if !Regex::new(r"(?i)^https?://\S+$")
+        .unwrap()
+        .is_match(candidate)
+    {
         return None;
     }
     let parsed = reqwest::Url::parse(candidate).ok()?;
@@ -220,9 +238,21 @@ fn url_only_candidate(text: &str) -> Option<String> {
 }
 
 pub fn format_richlink_content(content: &Value) -> String {
-    let url = content.get("url").and_then(Value::as_str).unwrap_or("").trim();
-    let title = content.get("title").and_then(Value::as_str).unwrap_or("").trim();
-    let summary = content.get("summary").and_then(Value::as_str).unwrap_or("").trim();
+    let url = content
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let title = content
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let summary = content
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let parts: Vec<&str> = [title, if summary == title { "" } else { summary }, url]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -241,14 +271,22 @@ fn group_item_contents(content: &Value) -> Vec<Value> {
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|item| item.get("content").filter(|inner| inner.is_object()).cloned())
+        .filter_map(|item| {
+            item.get("content")
+                .filter(|inner| inner.is_object())
+                .cloned()
+        })
         .collect()
 }
 
 fn richlink_url_from_content(content: &Value) -> Option<String> {
     match content.get("type").and_then(Value::as_str) {
-        Some("text") => url_only_candidate(content.get("text").and_then(Value::as_str).unwrap_or("")),
-        Some("richlink") => url_only_candidate(content.get("url").and_then(Value::as_str).unwrap_or("")),
+        Some("text") => {
+            url_only_candidate(content.get("text").and_then(Value::as_str).unwrap_or(""))
+        }
+        Some("richlink") => {
+            url_only_candidate(content.get("url").and_then(Value::as_str).unwrap_or(""))
+        }
         Some("group") => group_item_contents(content)
             .iter()
             .find_map(richlink_url_from_content),
@@ -301,13 +339,20 @@ fn is_voice_payload(payload: &Value) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
-    let mime = payload.get("mimeType").and_then(Value::as_str).unwrap_or("");
+    let mime = payload
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     name.ends_with(".caf") || mime == "audio/x-caf"
 }
 
 fn mention_gate_text(content: &Value) -> String {
     match content.get("type").and_then(Value::as_str) {
-        Some("text") => content.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
+        Some("text") => content
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
         Some("richlink") => format_richlink_content(content),
         Some("group") => group_item_contents(content)
             .iter()
@@ -475,9 +520,9 @@ impl PhotonPlatform {
         text: &str,
         data: Option<&Value>,
     ) -> SidecarError {
-        let parsed = data.cloned().unwrap_or_else(|| {
-            serde_json::from_str::<Value>(text).unwrap_or(Value::Null)
-        });
+        let parsed = data
+            .cloned()
+            .unwrap_or_else(|| serde_json::from_str::<Value>(text).unwrap_or(Value::Null));
         let error_class = parsed
             .get("error_class")
             .or_else(|| parsed.get("errorClass"))
@@ -512,7 +557,11 @@ impl PhotonPlatform {
         }
     }
 
-    async fn sidecar_call(&self, path: &str, body: Value) -> std::result::Result<Value, SidecarError> {
+    async fn sidecar_call(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> std::result::Result<Value, SidecarError> {
         if !self.inner.connected.load(Ordering::SeqCst) {
             return Err(SidecarError {
                 message: "Photon adapter not connected".to_owned(),
@@ -596,7 +645,9 @@ impl PhotonPlatform {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .any(|(id, seen)| id == message_id && now.duration_since(*seen) < Duration::from_secs(86_400))
+            .any(|(id, seen)| {
+                id == message_id && now.duration_since(*seen) < Duration::from_secs(86_400)
+            })
     }
 
     fn record_recent_richlink(&self, chat_id: &str, text: &str) {
@@ -639,10 +690,10 @@ impl PhotonPlatform {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         last.insert(normalize_chat_key(chat_id), message_id.to_owned());
-        if last.len() > 200 {
-            if let Some(key) = last.keys().next().cloned() {
-                last.remove(&key);
-            }
+        if last.len() > 200
+            && let Some(key) = last.keys().next().cloned()
+        {
+            last.remove(&key);
         }
     }
 
@@ -721,11 +772,19 @@ impl PhotonPlatform {
     fn normalize_content(&self, content: &Value) -> (String, MessageType, Vec<MediaAttachment>) {
         match content.get("type").and_then(Value::as_str) {
             Some("text") => (
-                content.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
+                content
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
                 MessageType::Text,
                 Vec::new(),
             ),
-            Some("richlink") => (format_richlink_content(content), MessageType::Text, Vec::new()),
+            Some("richlink") => (
+                format_richlink_content(content),
+                MessageType::Text,
+                Vec::new(),
+            ),
             Some("attachment") | Some("voice") => {
                 let is_voice = is_voice_payload(content);
                 let name = content
@@ -733,13 +792,18 @@ impl PhotonPlatform {
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .unwrap_or(if is_voice { "voice" } else { "(unnamed)" });
-                let mime = content.get("mimeType").and_then(Value::as_str).unwrap_or("");
+                let mime = content
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let mtype = if is_voice {
                     MessageType::Voice
                 } else {
                     attachment_message_type(mime)
                 };
-                if let Some(attachment) = self.cache_inline_attachment(content, name, mime, is_voice) {
+                if let Some(attachment) =
+                    self.cache_inline_attachment(content, name, mime, is_voice)
+                {
                     let label = if is_voice { "(voice)" } else { "(attachment)" };
                     return (label.to_owned(), mtype, vec![attachment]);
                 }
@@ -752,7 +816,11 @@ impl PhotonPlatform {
                 (
                     format!(
                         "[Photon {label} received: {name} ({}{duration})]",
-                        if mime.is_empty() { "unknown MIME" } else { mime }
+                        if mime.is_empty() {
+                            "unknown MIME"
+                        } else {
+                            mime
+                        }
                     ),
                     mtype,
                     Vec::new(),
@@ -776,10 +844,15 @@ impl PhotonPlatform {
                             }
                         }
                         Some("text") => text_parts.push(
-                            item.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
+                            item.get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
                         ),
                         Some("richlink") => text_parts.push(format_richlink_content(&item)),
-                        Some(other) => text_parts.push(format!("[Photon content type not handled: {other}]")),
+                        Some(other) => {
+                            text_parts.push(format!("[Photon content type not handled: {other}]"))
+                        }
                         None => {}
                     }
                 }
@@ -885,9 +958,7 @@ impl PhotonPlatform {
                 .filter(|_| target_text.is_none())
                 .and_then(|id| self.lookup_sent_text(space_id, id));
             let is_own = content.get("targetDirection").and_then(Value::as_str) == Some("outbound")
-                || target_id
-                    .as_deref()
-                    .is_some_and(|id| self.is_own_sent(id))
+                || target_id.as_deref().is_some_and(|id| self.is_own_sent(id))
                 || stored.is_some();
             reply_to_message_id = target_id;
             reply_to_text = target_text.or(stored);
@@ -912,7 +983,8 @@ impl PhotonPlatform {
                 .get("targetMessageId")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let is_ours = content.get("targetDirection").and_then(Value::as_str) == Some("outbound")
+            let is_ours = content.get("targetDirection").and_then(Value::as_str)
+                == Some("outbound")
                 || self.is_own_sent(target_id);
             if !is_ours {
                 return;
@@ -995,11 +1067,14 @@ impl PhotonPlatform {
                 return;
             }
         }
-        let (mut text, mut message_type, media) = self.normalize_content(&content);
+        let (mut text, message_type, media) = self.normalize_content(&content);
         if gated {
             text = strip_leading_mention(&text, &self.inner.config.mention_patterns);
         }
-        self.record_recent_richlink(space_id, &richlink_url_from_content(&content).unwrap_or_else(|| text.clone()));
+        self.record_recent_richlink(
+            space_id,
+            &richlink_url_from_content(&content).unwrap_or_else(|| text.clone()),
+        );
         let source = make_source(Some(message_id));
         let mut event = MessageEvent {
             text,
@@ -1015,9 +1090,6 @@ impl PhotonPlatform {
         };
         if event.text.starts_with('/') {
             event.message_type = MessageType::Command;
-        }
-        if matches!(message_type, MessageType::Text) && event.text.starts_with("/audit") {
-            message_type = MessageType::Text;
         }
         let sender_channel = self
             .inner
@@ -1048,7 +1120,10 @@ impl PhotonPlatform {
                 .await
             {
                 Ok(response) => {
-                    let id = response.get("messageId").and_then(Value::as_str).map(str::to_owned);
+                    let id = response
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     self.record_sent_message(id.as_deref());
                     self.record_sent_text(space_id, id.as_deref(), text);
                     return SendResult::ok(id);
@@ -1061,7 +1136,9 @@ impl PhotonPlatform {
         }
         let send_markdown = markdown && self.inner.config.markdown;
         let payload_text = if send_markdown
-            && !Regex::new(r#"https?://[^\s)'"<>]+"#).unwrap().is_match(text)
+            && !Regex::new(r#"https?://[^\s)'"<>]+"#)
+                .unwrap()
+                .is_match(text)
         {
             text.to_owned()
         } else {
@@ -1077,7 +1154,10 @@ impl PhotonPlatform {
         }
         match self.sidecar_call("/send", body).await {
             Ok(response) => {
-                let id = response.get("messageId").and_then(Value::as_str).map(str::to_owned);
+                let id = response
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 self.record_sent_message(id.as_deref());
                 self.record_sent_text(space_id, id.as_deref(), text);
                 SendResult::ok(id)
@@ -1095,7 +1175,12 @@ impl PhotonPlatform {
         }
     }
 
-    async fn sidecar_send_poll(&self, space_id: &str, title: &str, options: &[String]) -> SendResult {
+    async fn sidecar_send_poll(
+        &self,
+        space_id: &str,
+        title: &str,
+        options: &[String],
+    ) -> SendResult {
         let opts: Vec<String> = options
             .iter()
             .map(|option| option.trim().to_owned())
@@ -1114,7 +1199,10 @@ impl PhotonPlatform {
         });
         match self.sidecar_call("/send-poll", body).await {
             Ok(response) => {
-                let id = response.get("messageId").and_then(Value::as_str).map(str::to_owned);
+                let id = response
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 self.record_sent_message(id.as_deref());
                 self.record_sent_text(space_id, id.as_deref(), title.trim());
                 SendResult::ok(id)
@@ -1165,7 +1253,10 @@ impl PhotonPlatform {
             .unwrap_or_else(|| format!("[{}: {}]", kind, name.unwrap_or(path)));
         match self.sidecar_call("/send-attachment", body).await {
             Ok(response) => {
-                let id = response.get("messageId").and_then(Value::as_str).map(str::to_owned);
+                let id = response
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 self.record_sent_message(id.as_deref());
                 self.record_sent_text(space_id, id.as_deref(), &label);
                 SendResult::ok(id)
@@ -1288,12 +1379,16 @@ impl Platform for PhotonPlatform {
                             while let Some(index) = pending.find('\n') {
                                 let line: String = pending[..index].to_owned();
                                 pending = pending[index + 1..].to_owned();
-                                let platform = PhotonPlatform { inner: inner.clone() };
+                                let platform = PhotonPlatform {
+                                    inner: inner.clone(),
+                                };
                                 platform.handle_inbound_line(&line).await;
                             }
                         }
                         if !pending.trim().is_empty() {
-                            let platform = PhotonPlatform { inner: inner.clone() };
+                            let platform = PhotonPlatform {
+                                inner: inner.clone(),
+                            };
                             platform.handle_inbound_line(&pending).await;
                         }
                     }
@@ -1433,10 +1528,9 @@ impl Platform for PhotonPlatform {
                 .typing_last
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if last
-                .get(chat_id)
-                .is_some_and(|seen| now.duration_since(*seen) < Duration::from_secs(TYPING_COOLDOWN_SECONDS))
-            {
+            if last.get(chat_id).is_some_and(|seen| {
+                now.duration_since(*seen) < Duration::from_secs(TYPING_COOLDOWN_SECONDS)
+            }) {
                 return Ok(());
             }
             last.insert(chat_id.to_owned(), now);

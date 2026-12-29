@@ -75,10 +75,7 @@ async fn socket_handler(
     }
 }
 
-async fn upgrade(
-    State(daemon): State<FakeDaemon>,
-    ws: WebSocketUpgrade,
-) -> Response {
+async fn upgrade(State(daemon): State<FakeDaemon>, ws: WebSocketUpgrade) -> Response {
     let events = daemon.events.subscribe();
     ws.on_upgrade(move |socket| socket_handler(socket, daemon, events))
 }
@@ -124,11 +121,17 @@ fn config_helpers_and_send_commands() {
     assert!(!parsed.auto_accept);
 
     assert_eq!(
-        send_cmd("contact-42", &[json!({"msgContent": {"type": "text", "text": "hi"}})]),
+        send_cmd(
+            "contact-42",
+            &[json!({"msgContent": {"type": "text", "text": "hi"}})]
+        ),
         "/_send @contact-42 json [{\"msgContent\":{\"text\":\"hi\",\"type\":\"text\"}}]"
     );
     assert_eq!(
-        send_cmd("group:7", &[json!({"msgContent": {"type": "text", "text": "hi"}})]),
+        send_cmd(
+            "group:7",
+            &[json!({"msgContent": {"type": "text", "text": "hi"}})]
+        ),
         "/_send #7 json [{\"msgContent\":{\"text\":\"hi\",\"type\":\"text\"}}]"
     );
     assert!(is_image_ext(".PNG"));
@@ -145,7 +148,7 @@ fn config_helpers_and_send_commands() {
     );
 }
 
-fn item(chat_type: &str, msg_type: &str, text: &str) -> Value {
+fn item(_chat_type: &str, msg_type: &str, text: &str) -> Value {
     json!({
         "chatInfo": {"type": "direct", "contact": {"contactId": 42, "localDisplayName": "Alice"}},
         "chatItem": {
@@ -187,9 +190,24 @@ async fn sends_structured_commands_and_awaits_media_replies() {
     assert!(result.success);
     tokio::time::sleep(Duration::from_millis(50)).await;
     let commands = daemon.commands.lock().unwrap().clone();
-    assert!(commands[0]["corrId"].as_str().unwrap().starts_with("hermes-"));
-    assert!(commands[0]["cmd"].as_str().unwrap().starts_with("/_send @contact-42 json "));
-    assert!(commands[1]["cmd"].as_str().unwrap().starts_with("/_send #7 json "));
+    assert!(
+        commands[0]["corrId"]
+            .as_str()
+            .unwrap()
+            .starts_with("hermes-")
+    );
+    assert!(
+        commands[0]["cmd"]
+            .as_str()
+            .unwrap()
+            .starts_with("/_send @contact-42 json ")
+    );
+    assert!(
+        commands[1]["cmd"]
+            .as_str()
+            .unwrap()
+            .starts_with("/_send #7 json ")
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let doc = dir.path().join("note.txt");
@@ -265,7 +283,11 @@ async fn inbound_direct_group_and_file_receive_authorization() {
     let _ = daemon
         .events
         .send(json!({"resp": {"type": "newChatItems", "chatItems": [own]}}).to_string());
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     // Group ingress gated by group allowlist.
     let group_item = json!({
@@ -299,7 +321,11 @@ async fn inbound_direct_group_and_file_receive_authorization() {
     let _ = daemon
         .events
         .send(json!({"resp": {"type": "newChatItems", "chatItems": [other_group]}}).to_string());
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     // /freceive is only sent for authorized senders.
     let _ = daemon.events.send(
@@ -348,9 +374,9 @@ async fn inbound_direct_group_and_file_receive_authorization() {
 
     // Deferred voice file: authorized sender gets /freceive and a completed transfer dispatches.
     let voice = file_item(42, 22, None, "note.m4a");
-    let _ = daemon.events.send(
-        json!({"resp": {"type": "newChatItems", "chatItems": [voice]}}).to_string(),
-    );
+    let _ = daemon
+        .events
+        .send(json!({"resp": {"type": "newChatItems", "chatItems": [voice]}}).to_string());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         daemon
@@ -374,7 +400,13 @@ async fn inbound_direct_group_and_file_receive_authorization() {
     assert_eq!(event.message_type, MessageType::Voice);
     assert_eq!(event.media.len(), 1);
     assert_eq!(event.media[0].kind, MessageType::Voice);
-    assert!(event.media[0].mime_type.as_deref().unwrap().starts_with("audio/"));
+    assert!(
+        event.media[0]
+            .mime_type
+            .as_deref()
+            .unwrap()
+            .starts_with("audio/")
+    );
 
     shutdown.cancel();
     let _ = listener.await;

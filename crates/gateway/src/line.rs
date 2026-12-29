@@ -130,9 +130,14 @@ impl LineConfig {
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         let defaults = Self::default();
-        let token = extra_text(extra, "channel_access_token", "LINE_CHANNEL_ACCESS_TOKEN", env)
-            .or_else(|| env("LINE_CHANNEL_ACCESS_TOKEN").map(|v| v.trim().to_owned()))
-            .unwrap_or_default();
+        let token = extra_text(
+            extra,
+            "channel_access_token",
+            "LINE_CHANNEL_ACCESS_TOKEN",
+            env,
+        )
+        .or_else(|| env("LINE_CHANNEL_ACCESS_TOKEN").map(|v| v.trim().to_owned()))
+        .unwrap_or_default();
         let secret = extra_text(extra, "channel_secret", "LINE_CHANNEL_SECRET", env)
             .or_else(|| env("LINE_CHANNEL_SECRET").map(|v| v.trim().to_owned()))
             .unwrap_or_default();
@@ -199,13 +204,8 @@ impl LineConfig {
                 .unwrap_or(defaults.button_label),
             delivered_text: extra_text(extra, "delivered_text", "LINE_DELIVERED_TEXT", env)
                 .unwrap_or(defaults.delivered_text),
-            interrupted_text: extra_text(
-                extra,
-                "interrupted_text",
-                "LINE_INTERRUPTED_TEXT",
-                env,
-            )
-            .unwrap_or(defaults.interrupted_text),
+            interrupted_text: extra_text(extra, "interrupted_text", "LINE_INTERRUPTED_TEXT", env)
+                .unwrap_or(defaults.interrupted_text),
             expired_text: extra_text(extra, "expired_text", "LINE_EXPIRED_TEXT", env)
                 .unwrap_or(defaults.expired_text),
             api_base: extra_text(extra, "api_base", "LINE_API_BASE", env)
@@ -551,7 +551,9 @@ impl LinePlatform {
             .build()
             .context("build the LINE HTTP client")?;
         let profile_root = config.profile_root.clone();
-        let media_policy = profile_root.as_ref().map(|root| MediaPolicy::from_profile(root));
+        let media_policy = profile_root
+            .as_ref()
+            .map(|root| MediaPolicy::from_profile(root));
         Ok(Self {
             inner: Arc::new(LineInner {
                 config,
@@ -722,24 +724,19 @@ impl LinePlatform {
         let mut start = 0usize;
         if let Some(token) = reply_token
             && !force_push
-        {
-            match self
+            && self
                 .post_messages(true, chat_id, &token, &batches[0])
                 .await
-            {
-                Ok(()) => {
-                    if text {
-                        return SendResult::ok(Some(token));
-                    }
-                    start = 1;
-                }
-                Err(_) => {}
+                .is_ok()
+        {
+            if text {
+                return SendResult::ok(Some(token));
             }
+            start = 1;
         }
         for (index, batch) in batches.iter().enumerate().skip(start) {
-            if let Err((error, kind, retry_after)) = self
-                .post_messages(false, chat_id, "", batch)
-                .await
+            if let Err((error, kind, retry_after)) =
+                self.post_messages(false, chat_id, "", batch).await
             {
                 let mut result = SendResult::failed(error, kind);
                 result.retry_after_secs = retry_after;
@@ -766,18 +763,19 @@ impl LinePlatform {
     /// Fire the slow-LLM postback button when a reply token is still stashed for `chat_id`.
     /// Returns the request id when a button was sent.
     pub async fn fire_slow_postback(&self, chat_id: &str) -> Result<Option<String>> {
-        if self.inner.pending_buttons.lock().unwrap().contains_key(chat_id) {
+        if self
+            .inner
+            .pending_buttons
+            .lock()
+            .unwrap()
+            .contains_key(chat_id)
+        {
             return Ok(None);
         }
         let Some(token) = self.consume_reply_token(chat_id) else {
             return Ok(None);
         };
-        let request_id = self
-            .inner
-            .cache
-            .lock()
-            .unwrap()
-            .register_pending(chat_id);
+        let request_id = self.inner.cache.lock().unwrap().register_pending(chat_id);
         self.inner
             .pending_buttons
             .lock()
@@ -1028,16 +1026,14 @@ impl LinePlatform {
             .get("webhookEventId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-        {
-            if !self
+            && !self
                 .inner
                 .dedup
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id)
-            {
-                return;
-            }
+        {
+            return;
         }
         let source_user = source.get("userId").and_then(Value::as_str).unwrap_or("");
         if let Some(bot) = self.bot_user_id().await
@@ -1066,22 +1062,25 @@ impl LinePlatform {
         let message = event.get("message").cloned().unwrap_or(Value::Null);
         let msg_type = message.get("type").and_then(Value::as_str).unwrap_or("");
         let message_id = message.get("id").and_then(Value::as_str).unwrap_or("");
-        let reply_token = event.get("replyToken").and_then(Value::as_str).unwrap_or("");
+        let reply_token = event
+            .get("replyToken")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let source_value = event.get("source").cloned().unwrap_or(Value::Null);
         let (chat_id, chat_type) = resolve_chat(&source_value);
         if chat_id.is_empty() {
             return;
         }
-        if !reply_token.is_empty() {
-            if let Ok(mut tokens) = self.inner.reply_tokens.lock() {
-                tokens.insert(
-                    chat_id.clone(),
-                    (
-                        reply_token.to_owned(),
-                        Instant::now() + Duration::from_secs(LINE_REPLY_TOKEN_TTL_SECONDS),
-                    ),
-                );
-            }
+        if !reply_token.is_empty()
+            && let Ok(mut tokens) = self.inner.reply_tokens.lock()
+        {
+            tokens.insert(
+                chat_id.clone(),
+                (
+                    reply_token.to_owned(),
+                    Instant::now() + Duration::from_secs(LINE_REPLY_TOKEN_TTL_SECONDS),
+                ),
+            );
         }
         let user_id = source_value
             .get("userId")
@@ -1142,9 +1141,7 @@ impl LinePlatform {
             "location" => {
                 let title = message.get("title").and_then(Value::as_str).unwrap_or("");
                 let address = message.get("address").and_then(Value::as_str).unwrap_or("");
-                format!("[location: {title} {address}]")
-                    .trim()
-                    .to_owned()
+                format!("[location: {title} {address}]").trim().to_owned()
             }
             other => format!("[unsupported message type: {other}]"),
         };
@@ -1202,7 +1199,10 @@ impl LinePlatform {
     }
 
     async fn handle_postback_event(&self, event: &Value) {
-        let reply_token = event.get("replyToken").and_then(Value::as_str).unwrap_or("");
+        let reply_token = event
+            .get("replyToken")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let source_value = event.get("source").cloned().unwrap_or(Value::Null);
         let (chat_id, _) = resolve_chat(&source_value);
         if reply_token.is_empty() {
@@ -1497,11 +1497,7 @@ impl Platform for LinePlatform {
         Ok(())
     }
 
-    async fn listen(
-        &self,
-        inbound: InboundSender,
-        shutdown: CancellationToken,
-    ) -> Result<()> {
+    async fn listen(&self, inbound: InboundSender, shutdown: CancellationToken) -> Result<()> {
         *self
             .inner
             .inbound

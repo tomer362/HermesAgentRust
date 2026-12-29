@@ -154,8 +154,12 @@ fn credentials_key(data: &Value) -> String {
     String::new()
 }
 
-fn resolve_credentials(extra: &std::collections::BTreeMap<String, Value>, env: &dyn Fn(&str) -> Option<String>) -> Value {
-    let configured = env_first(extra, "credentials_file", "BUZZ_CREDENTIALS_FILE", env).unwrap_or_default();
+fn resolve_credentials(
+    extra: &std::collections::BTreeMap<String, Value>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Value {
+    let configured =
+        env_first(extra, "credentials_file", "BUZZ_CREDENTIALS_FILE", env).unwrap_or_default();
     let mut candidates: Vec<PathBuf> = Vec::new();
     if !configured.is_empty() {
         candidates.push(PathBuf::from(configured));
@@ -188,22 +192,23 @@ impl BuzzConfig {
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         let credentials = resolve_credentials(extra, env);
-        let private_key = env_first(extra, "private_key", "BUZZ_PRIVATE_KEY", env)
-            .unwrap_or_default();
+        let private_key =
+            env_first(extra, "private_key", "BUZZ_PRIVATE_KEY", env).unwrap_or_default();
         let private_key = if private_key.is_empty() {
             credentials_key(&credentials)
         } else {
             private_key
         };
-        let raw_auth_tag = env_first(extra, "auth_tag", "BUZZ_AUTH_TAG", env).unwrap_or_else(|| {
-            credentials
-                .get("auth_tag")
-                .map(|value| match value {
-                    Value::String(text) => text.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default()
-        });
+        let raw_auth_tag =
+            env_first(extra, "auth_tag", "BUZZ_AUTH_TAG", env).unwrap_or_else(|| {
+                credentials
+                    .get("auth_tag")
+                    .map(|value| match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default()
+            });
         let auth_tag = if raw_auth_tag.trim().is_empty() {
             None
         } else {
@@ -224,7 +229,8 @@ impl BuzzConfig {
             .filter(|value| value.is_finite())
             .unwrap_or(DEFAULT_POLL_INTERVAL)
             .max(MIN_POLL_INTERVAL);
-        let require_mention = match env_first(extra, "require_mention", "BUZZ_REQUIRE_MENTION", env) {
+        let require_mention = match env_first(extra, "require_mention", "BUZZ_REQUIRE_MENTION", env)
+        {
             Some(raw) => !matches!(
                 raw.to_ascii_lowercase().as_str(),
                 "false" | "0" | "no" | "off"
@@ -240,7 +246,10 @@ impl BuzzConfig {
                 })
             });
         let reply_to_mode = if reply_in_thread.as_deref().is_some_and(|value| {
-            matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off")
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            )
         }) {
             "off".to_owned()
         } else {
@@ -280,7 +289,8 @@ impl BuzzConfig {
             auth_tag,
             cli_path: resolve_cli_path(&configured_cli),
             channels,
-            home_channel: env_first(extra, "home_channel", "BUZZ_HOME_CHANNEL", env).unwrap_or_default(),
+            home_channel: env_first(extra, "home_channel", "BUZZ_HOME_CHANNEL", env)
+                .unwrap_or_default(),
             poll_interval,
             require_mention,
             reply_to_mode,
@@ -388,16 +398,18 @@ pub fn cli_error_message(stderr: &str, returncode: i32) -> String {
     let text = stderr.trim();
     if let Ok(data) = serde_json::from_str::<Value>(text)
         && let Some(object) = data.as_object()
+        && let Some(detail) = object
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|detail| !detail.trim().is_empty())
     {
-        if let Some(detail) = object.get("message").and_then(Value::as_str).filter(|detail| !detail.trim().is_empty()) {
-            let category = object
-                .get("error")
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or("error")
-                .trim();
-            return format!("{category}: {} (exit {returncode})", detail.trim());
-        }
+        let category = object
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("error")
+            .trim();
+        return format!("{category}: {} (exit {returncode})", detail.trim());
     }
     if text.is_empty() {
         format!("buzz CLI failed with exit code {returncode}")
@@ -407,7 +419,8 @@ pub fn cli_error_message(stderr: &str, returncode: i32) -> String {
 }
 
 pub fn parse_send_receipt(stdout: &str) -> std::result::Result<String, String> {
-    let data: Value = serde_json::from_str(stdout).map_err(|_| "invalid CLI response".to_owned())?;
+    let data: Value =
+        serde_json::from_str(stdout).map_err(|_| "invalid CLI response".to_owned())?;
     let Some(object) = data.as_object() else {
         return Err("invalid CLI response".to_owned());
     };
@@ -481,9 +494,7 @@ pub fn extract_thread_root(event: &Value) -> Option<String> {
         let marker = marker.to_ascii_lowercase();
         if marker == "root" {
             root = Some(target);
-        } else if marker == "reply" {
-            reply = Some(target);
-        } else if reply.is_none() {
+        } else if marker == "reply" || reply.is_none() {
             reply = Some(target);
         }
     }
@@ -559,12 +570,17 @@ pub fn parse_imeta_attachments(event: &Value) -> (Vec<Value>, usize) {
             }
         }
         let url = fields.get("url").cloned().unwrap_or_default();
-        let digest = fields.get("x").map(|value| value.to_ascii_lowercase()).unwrap_or_default();
+        let digest = fields
+            .get("x")
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_default();
         let Ok(parsed) = reqwest::Url::parse(&url) else {
             rejected += 1;
             continue;
         };
-        let size = fields.get("size").and_then(|value| value.parse::<u64>().ok());
+        let size = fields
+            .get("size")
+            .and_then(|value| value.parse::<u64>().ok());
         let host = parsed.host_str().unwrap_or("");
         if parsed.scheme() != "https"
             || host.is_empty()
@@ -597,7 +613,10 @@ fn attachment_origin(value: &str) -> Option<(String, u16)> {
     } else {
         reqwest::Url::parse(&format!("https://{value}")).ok()?
     };
-    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let port = parsed.port_or_known_default()?;
     Some((host, port))
 }
@@ -631,7 +650,9 @@ impl BuzzPlatform {
             .timeout(Duration::from_secs(30))
             .build()?;
         let effective_root = profile_root.or_else(|| config.profile_root.clone());
-        let media_policy = effective_root.as_ref().map(|root| MediaPolicy::from_profile(root));
+        let media_policy = effective_root
+            .as_ref()
+            .map(|root| MediaPolicy::from_profile(root));
         Ok(Self {
             inner: Arc::new(BuzzInner {
                 config,
@@ -672,16 +693,22 @@ impl BuzzPlatform {
     }
 
     fn websocket_url(&self) -> std::result::Result<String, String> {
-        let parsed = reqwest::Url::parse(&self.inner.config.relay_url)
-            .map_err(|error| error.to_string())?;
+        let parsed =
+            reqwest::Url::parse(&self.inner.config.relay_url).map_err(|error| error.to_string())?;
         let scheme = match parsed.scheme() {
             "http" => "ws",
             "https" => "wss",
             "ws" => "ws",
             "wss" => "wss",
-            other => return Err(format!("Buzz relay URL must use http(s) or ws(s), got {other}")),
+            other => {
+                return Err(format!(
+                    "Buzz relay URL must use http(s) or ws(s), got {other}"
+                ));
+            }
         };
-        let host = parsed.host_str().ok_or_else(|| "missing relay host".to_owned())?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "missing relay host".to_owned())?;
         let mut url = format!("{scheme}://{host}");
         if let Some(port) = parsed.port() {
             url.push_str(&format!(":{port}"));
@@ -694,11 +721,7 @@ impl BuzzPlatform {
         Ok(url)
     }
 
-    async fn run_cli(
-        &self,
-        args: &[String],
-        input_text: Option<&str>,
-    ) -> (i32, String, String) {
+    async fn run_cli(&self, args: &[String], input_text: Option<&str>) -> (i32, String, String) {
         let cli = self.inner.config.cli_path.clone();
         if cli.is_empty() {
             return (127, String::new(), "buzz CLI binary not found".to_owned());
@@ -727,7 +750,9 @@ impl BuzzPlatform {
             let _ = stdin.write_all(text.as_bytes()).await;
             let _ = stdin.shutdown().await;
         }
-        let output = match tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await {
+        let output = match tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+            .await
+        {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => return (1, String::new(), error.to_string()),
             Err(_) => {
@@ -775,7 +800,12 @@ impl BuzzPlatform {
 
     fn sender_authorized(&self, pubkey: &str, chat_type: ChatType, chat_id: &str) -> bool {
         if !self.inner.config.allowed_pubkeys.is_empty() {
-            return self.inner.config.allowed_pubkeys.iter().any(|entry| entry == pubkey);
+            return self
+                .inner
+                .config
+                .allowed_pubkeys
+                .iter()
+                .any(|entry| entry == pubkey);
         }
         let mut source = SessionSource::new(PlatformId::new("buzz"), chat_id.to_owned());
         source.chat_type = chat_type;
@@ -798,7 +828,11 @@ impl BuzzPlatform {
         else {
             return;
         };
-        let name = meta.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let name = meta
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let description = meta
             .get("description")
             .and_then(Value::as_str)
@@ -837,9 +871,7 @@ impl BuzzPlatform {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let lower = content.to_ascii_lowercase();
-        if !identity.self_pubkey.is_empty()
-            && contains_hex_token(&lower, &identity.self_pubkey)
-        {
+        if !identity.self_pubkey.is_empty() && contains_hex_token(&lower, &identity.self_pubkey) {
             return true;
         }
         if !identity.self_npub.is_empty()
@@ -1003,7 +1035,10 @@ impl BuzzPlatform {
         let url = metadata.get("url").and_then(Value::as_str)?;
         let parsed = reqwest::Url::parse(url).ok()?;
         let origin = (
-            parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase(),
+            parsed
+                .host_str()?
+                .trim_end_matches('.')
+                .to_ascii_lowercase(),
             parsed.port_or_known_default()?,
         );
         if !self.allowed_origins().await.contains(&origin) {
@@ -1018,10 +1053,9 @@ impl BuzzPlatform {
             .headers()
             .get("content-length")
             .and_then(|value| value.to_str().ok())
+            && length.trim().parse::<u64>().ok()? != expected_size
         {
-            if length.trim().parse::<u64>().ok()? != expected_size {
-                return None;
-            }
+            return None;
         }
         let bytes = response.bytes().await.ok()?;
         if bytes.len() as u64 != expected_size {
@@ -1082,7 +1116,11 @@ impl BuzzPlatform {
     }
 
     async fn handle_event(&self, channel_id: &str, event: &Value) {
-        let event_id = event.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+        let event_id = event
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         if event_id.is_empty() {
             return;
         }
@@ -1115,7 +1153,9 @@ impl BuzzPlatform {
         let content = event.get("content").and_then(Value::as_str).unwrap_or("");
         let (attachment_metadata, rejected_attachments) = parse_imeta_attachments(event);
         if pubkey.is_empty()
-            || (content.trim().is_empty() && attachment_metadata.is_empty() && rejected_attachments == 0)
+            || (content.trim().is_empty()
+                && attachment_metadata.is_empty()
+                && rejected_attachments == 0)
         {
             return;
         }
@@ -1156,20 +1196,37 @@ impl BuzzPlatform {
                 .channel_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reply_parent_id
-                .as_deref()
-                .and_then(|parent| states.get(channel_id).and_then(|state| state.event_meta.get(parent)).cloned())
+            reply_parent_id.as_deref().and_then(|parent| {
+                states
+                    .get(channel_id)
+                    .and_then(|state| state.event_meta.get(parent))
+                    .cloned()
+            })
         };
         let reply_to_is_own = reply_meta
             .as_ref()
             .is_some_and(|(author, _)| author == &self.self_pubkey());
-        if !is_dm && self.inner.config.require_mention && !self.is_addressed(event) && !reply_to_is_own {
+        if !is_dm
+            && self.inner.config.require_mention
+            && !self.is_addressed(event)
+            && !reply_to_is_own
+        {
             return;
         }
         if !self.inner.config.allowed_pubkeys.is_empty()
-            && !self.inner.config.allowed_pubkeys.iter().any(|entry| entry == &pubkey)
+            && !self
+                .inner
+                .config
+                .allowed_pubkeys
+                .iter()
+                .any(|entry| entry == &pubkey)
         {
-            if self.inner.config.reaction_only_pubkeys.iter().any(|entry| entry == &pubkey)
+            if self
+                .inner
+                .config
+                .reaction_only_pubkeys
+                .iter()
+                .any(|entry| entry == &pubkey)
                 && p_tagged(event, &self.self_pubkey())
                 && self.is_mentioned(content)
             {
@@ -1182,7 +1239,9 @@ impl BuzzPlatform {
         self.record_thread_root(&event_id, event);
         let chat_type_enum = if is_dm { ChatType::Dm } else { ChatType::Group };
         let mut attachments = Vec::new();
-        if !attachment_metadata.is_empty() && self.sender_authorized(&pubkey, chat_type_enum, channel_id) {
+        if !attachment_metadata.is_empty()
+            && self.sender_authorized(&pubkey, chat_type_enum, channel_id)
+        {
             for metadata in &attachment_metadata {
                 if let Some(attachment) = self.download_attachment(metadata).await {
                     attachments.push(attachment);
@@ -1192,7 +1251,11 @@ impl BuzzPlatform {
         if rejected_attachments > 0 {
             let note = format!(
                 "[{} Buzz attachment(s) rejected as malformed or over limits.]",
-                if rejected_attachments > 999 { "999+".to_owned() } else { rejected_attachments.to_string() }
+                if rejected_attachments > 999 {
+                    "999+".to_owned()
+                } else {
+                    rejected_attachments.to_string()
+                }
             );
             dispatch_text = format!("{dispatch_text}\n{note}").trim().to_owned();
         }
@@ -1321,10 +1384,7 @@ impl BuzzPlatform {
 
     async fn discover_dms(&self, seed: bool) {
         let (code, stdout, _) = self
-            .run_cli(
-                &["dms".to_owned(), "list".to_owned()],
-                None,
-            )
+            .run_cli(&["dms".to_owned(), "list".to_owned()], None)
             .await;
         let dms = if code == 0 {
             Self::parse_json_list(&stdout)
@@ -1332,7 +1392,11 @@ impl BuzzPlatform {
             Vec::new()
         };
         for dm in dms {
-            let Some(dm_id) = dm.get("dm_id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+            let Some(dm_id) = dm
+                .get("dm_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
                 continue;
             };
             let watched = self
@@ -1360,10 +1424,7 @@ impl BuzzPlatform {
                 .or_insert_with(|| "DM".to_owned());
         }
         let (code, stdout, _) = self
-            .run_cli(
-                &["channels".to_owned(), "list".to_owned()],
-                None,
-            )
+            .run_cli(&["channels".to_owned(), "list".to_owned()], None)
             .await;
         if code != 0 {
             return;
@@ -1402,7 +1463,11 @@ impl BuzzPlatform {
             {
                 continue;
             }
-            let name = channel.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let name = channel
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             let description = channel
                 .get("description")
                 .and_then(Value::as_str)
@@ -1498,12 +1563,18 @@ impl BuzzPlatform {
         });
     }
 
-    async fn authenticate_websocket(&self, sink: &mut RelaySink, source: &mut RelaySource) -> std::result::Result<(), String> {
+    async fn authenticate_websocket(
+        &self,
+        sink: &mut RelaySink,
+        source: &mut RelaySource,
+    ) -> std::result::Result<(), String> {
         let first = tokio::time::timeout(Duration::from_secs(20), read_ws_json(source))
             .await
             .map_err(|_| "Buzz relay did not send a NIP-42 AUTH challenge".to_owned())?
             .ok_or_else(|| "Buzz relay did not send a NIP-42 AUTH challenge".to_owned())?;
-        let items = first.as_array().ok_or_else(|| "Buzz relay did not send a NIP-42 AUTH challenge".to_owned())?;
+        let items = first
+            .as_array()
+            .ok_or_else(|| "Buzz relay did not send a NIP-42 AUTH challenge".to_owned())?;
         if items.first().and_then(Value::as_str) != Some("AUTH") {
             return Err("Buzz relay did not send a NIP-42 AUTH challenge".to_owned());
         }
@@ -1517,7 +1588,11 @@ impl BuzzPlatform {
             None,
             None,
         )?;
-        let event_id = event.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+        let event_id = event
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         let frame = json!(["AUTH", event]).to_string();
         sink.send(WsMessage::Text(frame.into()))
             .await
@@ -1531,21 +1606,25 @@ impl BuzzPlatform {
                 continue;
             };
             let kind = items.first().and_then(Value::as_str).unwrap_or("");
-            if kind == "OK"
-                && items.get(1).and_then(Value::as_str) == Some(event_id.as_str())
-            {
+            if kind == "OK" && items.get(1).and_then(Value::as_str) == Some(event_id.as_str()) {
                 if items.get(2).and_then(Value::as_bool) == Some(true) {
                     return Ok(());
                 }
                 return Err(format!(
                     "Buzz WebSocket AUTH rejected: {}",
-                    items.get(3).and_then(Value::as_str).unwrap_or("authentication failed")
+                    items
+                        .get(3)
+                        .and_then(Value::as_str)
+                        .unwrap_or("authentication failed")
                 ));
             }
             if matches!(kind, "NOTICE" | "CLOSED") {
                 return Err(format!(
                     "Buzz WebSocket AUTH failed: {}",
-                    items.last().and_then(Value::as_str).unwrap_or("authentication failed")
+                    items
+                        .last()
+                        .and_then(Value::as_str)
+                        .unwrap_or("authentication failed")
                 ));
             }
         }
@@ -1620,8 +1699,12 @@ impl BuzzPlatform {
                 if shutdown.is_cancelled() {
                     break;
                 }
-                let platform = BuzzPlatform { inner: inner.clone() };
-                let Ok(url) = platform.websocket_url() else { break };
+                let platform = BuzzPlatform {
+                    inner: inner.clone(),
+                };
+                let Ok(url) = platform.websocket_url() else {
+                    break;
+                };
                 let connected = tokio::select! {
                     () = shutdown.cancelled() => break,
                     result = tokio_tungstenite::connect_async(&url) => result,
@@ -1638,7 +1721,11 @@ impl BuzzPlatform {
                     continue;
                 };
                 let (mut sink, mut source) = stream.split();
-                if platform.authenticate_websocket(&mut sink, &mut source).await.is_err() {
+                if platform
+                    .authenticate_websocket(&mut sink, &mut source)
+                    .await
+                    .is_err()
+                {
                     if let Some(sender) = ready.take() {
                         let _ = sender.send(false);
                     }
@@ -1684,7 +1771,9 @@ impl BuzzPlatform {
                             let Ok(frame) = serde_json::from_str::<Value>(&text) else {
                                 continue;
                             };
-                            let Some(items) = frame.as_array() else { continue };
+                            let Some(items) = frame.as_array() else {
+                                continue;
+                            };
                             match items.first().and_then(Value::as_str).unwrap_or("") {
                                 "EVENT" if items.len() >= 3 => {
                                     let sub_id = items[1].as_str().unwrap_or("");
@@ -1708,7 +1797,8 @@ impl BuzzPlatform {
                                         || detail.contains("not a channel member")
                                         || detail.contains("auth-required");
                                     if rejected {
-                                        if let Some(Some(channel_id)) = subscriptions.remove(sub_id) {
+                                        if let Some(Some(channel_id)) = subscriptions.remove(sub_id)
+                                        {
                                             inner
                                                 .restricted_channels
                                                 .lock()
@@ -1897,7 +1987,9 @@ impl BuzzPlatform {
                 }
                 current = retry;
             }
-            if current.2.contains("does not match a current channel member")
+            if current
+                .2
+                .contains("does not match a current channel member")
                 && !self.self_pubkey().is_empty()
             {
                 let mut self_args = args.to_vec();
@@ -1922,7 +2014,8 @@ impl BuzzPlatform {
             }
             return retry;
         }
-        if err.contains("does not match a current channel member") && !self.self_pubkey().is_empty() {
+        if err.contains("does not match a current channel member") && !self.self_pubkey().is_empty()
+        {
             let mut self_args = args.to_vec();
             self_args.push("--mention".to_owned());
             self_args.push(self.self_pubkey());
@@ -1933,7 +2026,8 @@ impl BuzzPlatform {
 
     fn send_result(&self, channel_id: &str, code: i32, out: &str, err: &str) -> SendResult {
         if code != 0 {
-            let mut result = SendResult::failed(cli_error_message(err, code), SendErrorKind::Unknown);
+            let mut result =
+                SendResult::failed(cli_error_message(err, code), SendErrorKind::Unknown);
             result.retryable = code == 2;
             return result;
         }
@@ -1982,12 +2076,17 @@ impl BuzzPlatform {
             "-".to_owned(),
         ];
         args.extend(self.reply_args(reply_to));
-        let (code, out, err) = self.run_message_send(&args, caption.unwrap_or(""), &[]).await;
+        let (code, out, err) = self
+            .run_message_send(&args, caption.unwrap_or(""), &[])
+            .await;
         let mut result = self.send_result(chat_id, code, &out, &err);
         if !result.success
             && let Some(error) = &mut result.error
         {
-            *error = error.replace(&path.to_string_lossy().into_owned(), &path.file_name().unwrap_or_default().to_string_lossy());
+            *error = error.replace(
+                &path.to_string_lossy().into_owned(),
+                &path.file_name().unwrap_or_default().to_string_lossy(),
+            );
         }
         result
     }
@@ -2084,7 +2183,8 @@ fn contains_word_token_with(lower: &str, token: &str, ok: impl Fn(char) -> bool)
 }
 
 fn escape_unresolved_mention(content: &str, error: &str) -> Option<String> {
-    let regex = Regex::new(r"mention '@(?P<name>[^']+)' does not match a current channel member").ok()?;
+    let regex =
+        Regex::new(r"mention '@(?P<name>[^']+)' does not match a current channel member").ok()?;
     let caps = regex.captures(error)?;
     let name = caps.name("name")?.as_str();
     let target = format!("@{name}");
@@ -2134,7 +2234,10 @@ impl Platform for BuzzPlatform {
             .run_cli(&["users".to_owned(), "get".to_owned()], None)
             .await;
         if code != 0 {
-            eprintln!("[buzz] failed to fetch own profile: {}", cli_error_message(&stderr, code));
+            eprintln!(
+                "[buzz] failed to fetch own profile: {}",
+                cli_error_message(&stderr, code)
+            );
             return Ok(false);
         }
         let profiles = Self::parse_json_list(&stdout);
@@ -2142,7 +2245,11 @@ impl Platform for BuzzPlatform {
             eprintln!("[buzz] 'users get' returned no profile");
             return Ok(false);
         };
-        let Some(pubkey) = profile.get("pubkey").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
+        let Some(pubkey) = profile
+            .get("pubkey")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        else {
             eprintln!("[buzz] 'users get' returned no pubkey");
             return Ok(false);
         };
@@ -2154,13 +2261,13 @@ impl Platform for BuzzPlatform {
             .to_owned();
         self.set_identity(pubkey, &display_name);
         let (code, stdout, stderr) = self
-            .run_cli(
-                &["channels".to_owned(), "list".to_owned()],
-                None,
-            )
+            .run_cli(&["channels".to_owned(), "list".to_owned()], None)
             .await;
         if code != 0 {
-            eprintln!("[buzz] failed to list channels: {}", cli_error_message(&stderr, code));
+            eprintln!(
+                "[buzz] failed to list channels: {}",
+                cli_error_message(&stderr, code)
+            );
             return Ok(false);
         }
         let mut names = HashMap::new();
@@ -2326,7 +2433,8 @@ impl Platform for BuzzPlatform {
         ];
         let (code, out, err) = self.run_cli(&args, None).await;
         if code != 0 {
-            let mut result = SendResult::failed(cli_error_message(&err, code), SendErrorKind::Unknown);
+            let mut result =
+                SendResult::failed(cli_error_message(&err, code), SendErrorKind::Unknown);
             result.retryable = code == 2;
             return result;
         }
@@ -2337,7 +2445,10 @@ impl Platform for BuzzPlatform {
         {
             state.mark_seen(event_id);
         }
-        let accepted = data.get("accepted").and_then(Value::as_bool).unwrap_or(true);
+        let accepted = data
+            .get("accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         if accepted {
             SendResult::ok(Some(message_id.to_owned()))
         } else {
@@ -2368,12 +2479,17 @@ impl Platform for BuzzPlatform {
         {
             state.mark_seen(event_id);
         }
-        data.get("accepted").and_then(Value::as_bool).unwrap_or(true)
+        data.get("accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
     }
 
     async fn react(&self, _chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
         if emoji.is_empty() || message_id.is_empty() {
-            return SendResult::failed("Buzz reaction needs message id and emoji", SendErrorKind::BadFormat);
+            return SendResult::failed(
+                "Buzz reaction needs message id and emoji",
+                SendErrorKind::BadFormat,
+            );
         }
         let args = vec![
             "reactions".to_owned(),
@@ -2393,7 +2509,10 @@ impl Platform for BuzzPlatform {
 
     async fn remove_reaction(&self, _chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
         if emoji.is_empty() || message_id.is_empty() {
-            return SendResult::failed("Buzz reaction needs message id and emoji", SendErrorKind::BadFormat);
+            return SendResult::failed(
+                "Buzz reaction needs message id and emoji",
+                SendErrorKind::BadFormat,
+            );
         }
         let args = vec![
             "reactions".to_owned(),
@@ -2425,7 +2544,8 @@ impl Platform for BuzzPlatform {
             return self.send(chat_id, &text, None, None).await;
         }
         let path = PathBuf::from(&media.location);
-        self.send_file_attachment(chat_id, &path, caption, None).await
+        self.send_file_attachment(chat_id, &path, caption, None)
+            .await
     }
 
     async fn chat_info(&self, chat_id: &str) -> Value {

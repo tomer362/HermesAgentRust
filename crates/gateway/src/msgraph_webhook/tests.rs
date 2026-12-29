@@ -24,8 +24,7 @@ fn config(extra: Value) -> MSGraphConfig {
             map.insert(key.clone(), value.clone());
         }
     }
-    let parsed = MSGraphConfig::from_extra(&map, &|_| None);
-    parsed
+    MSGraphConfig::from_extra(&map, &|_| None)
 }
 
 fn loopback_config(extra: Value) -> MSGraphConfig {
@@ -68,7 +67,10 @@ fn template_rendering_substitutes_known_and_keeps_unknown() {
             "subscription_id": notification["subscriptionId"],
         }),
     );
-    assert_eq!(rendered, "updated users/1/messages/2 sub-1 msg-2 {missing.key}");
+    assert_eq!(
+        rendered,
+        "updated users/1/messages/2 sub-1 msg-2 {missing.key}"
+    );
 }
 
 #[test]
@@ -92,8 +94,14 @@ fn config_normalizes_paths_and_source_allowlist_rules() {
         "host": "0.0.0.0", "client_state": "x", "allowed_source_cidrs": ["192.0.2.0/24"]
     }));
     assert!(!public_with_cidr.source_allowlist_required_but_missing());
-    assert!(!source_ip_allowed(&public_with_cidr, Some("203.0.113.9".parse().unwrap())));
-    assert!(source_ip_allowed(&public_with_cidr, Some("192.0.2.9".parse().unwrap())));
+    assert!(!source_ip_allowed(
+        &public_with_cidr,
+        Some("203.0.113.9".parse().unwrap())
+    ));
+    assert!(source_ip_allowed(
+        &public_with_cidr,
+        Some("192.0.2.9".parse().unwrap())
+    ));
     assert!(!source_ip_allowed(&public_with_cidr, None));
 }
 
@@ -155,7 +163,10 @@ async fn validation_handshake_and_notification_admission() {
     assert_eq!(event.source.chat_type, ChatType::Webhook);
     assert_eq!(event.source.user_id.as_deref(), Some("msgraph"));
     assert_eq!(event.message_id.as_deref(), Some("id:notif-1"));
-    assert_eq!(event.text, "updated communications/onlineMeetings/meeting-1");
+    assert_eq!(
+        event.text,
+        "updated communications/onlineMeetings/meeting-1"
+    );
 
     // Duplicate receipt is acknowledged but not dispatched again.
     let duplicate = client
@@ -165,7 +176,11 @@ async fn validation_handshake_and_notification_admission() {
         .await
         .unwrap();
     assert_eq!(duplicate.status(), 202);
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
     assert_eq!(platform.accepted_count(), 1);
     assert_eq!(platform.duplicate_count(), 1);
 
@@ -238,7 +253,8 @@ async fn oversized_and_public_bind_behaviour() {
     assert!(response.status().is_success() || response.status() == 413);
     platform.disconnect().await.unwrap();
 
-    let open_public = MSGraphPlatform::new(config(json!({"host": "0.0.0.0", "client_state": "state"})));
+    let open_public =
+        MSGraphPlatform::new(config(json!({"host": "0.0.0.0", "client_state": "state"})));
     assert!(!open_public.connect().await.unwrap());
     let missing_state = MSGraphPlatform::new(loopback_config(json!({})));
     assert!(!missing_state.connect().await.unwrap());

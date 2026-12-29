@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use serde_json::{Value, json};
@@ -19,7 +19,6 @@ use super::*;
 struct Call {
     method: String,
     path: String,
-    query: String,
     body: String,
 }
 
@@ -42,7 +41,6 @@ async fn fake_handler(
     fake.calls.lock().unwrap().push(Call {
         method: method.as_str().to_owned(),
         path: path.clone(),
-        query: query.clone(),
         body: body_text.clone(),
     });
     let authorized = query.contains("password=secret") || body_text.contains("password=secret");
@@ -52,8 +50,10 @@ async fn fake_handler(
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/v1/ping") | ("GET", "/api/v1/server/info") => {
             if path.ends_with("server/info") {
-                return axum::Json(json!({"status": 200, "data": {"private_api": true, "helper_connected": true}}))
-                    .into_response();
+                return axum::Json(
+                    json!({"status": 200, "data": {"private_api": true, "helper_connected": true}}),
+                )
+                .into_response();
             }
             axum::Json(json!({"status": 200})).into_response()
         }
@@ -80,7 +80,9 @@ async fn fake_handler(
             axum::Json(json!({"status": 200, "data": {"guid": "att-sent"}})).into_response()
         }
         ("GET", path) if path.starts_with("/api/v1/attachment/") && path.ends_with("/download") => {
-            b"\x89PNG\r\n\x1a\nbluebubbles-image".to_vec().into_response()
+            b"\x89PNG\r\n\x1a\nbluebubbles-image"
+                .to_vec()
+                .into_response()
         }
         ("POST", path) if path.starts_with("/api/v1/chat/") && path.ends_with("/read") => {
             StatusCode::OK.into_response()
@@ -88,17 +90,15 @@ async fn fake_handler(
         ("POST", path) if path.starts_with("/api/v1/chat/") && path.ends_with("/typing") => {
             StatusCode::OK.into_response()
         }
-        ("GET", path) if path.starts_with("/api/v1/chat/") => {
-            axum::Json(json!({
-                "status": 200,
-                "data": {
-                    "displayName": "Family",
-                    "chatIdentifier": "chat123",
-                    "participants": [{"address": "+1555"}, {"address": "user@example.com"}]
-                }
-            }))
-            .into_response()
-        }
+        ("GET", path) if path.starts_with("/api/v1/chat/") => axum::Json(json!({
+            "status": 200,
+            "data": {
+                "displayName": "Family",
+                "chatIdentifier": "chat123",
+                "participants": [{"address": "+1555"}, {"address": "user@example.com"}]
+            }
+        }))
+        .into_response(),
         _ => (StatusCode::NOT_FOUND, "unknown").into_response(),
     }
 }
@@ -183,7 +183,10 @@ fn payload_classification_ignores_self_echoes_and_tapbacks() {
     let classified = classify_webhook(&parsed).unwrap();
     assert_eq!(classified.text, "hello");
     assert_eq!(classified.sender.as_deref(), Some("user@example.com"));
-    assert_eq!(classified.chat_guid.as_deref(), Some("iMessage;-;user@example.com"));
+    assert_eq!(
+        classified.chat_guid.as_deref(),
+        Some("iMessage;-;user@example.com")
+    );
     assert_eq!(classified.message_id.as_deref(), Some("msg-1"));
     assert!(!classified.is_group);
 
@@ -203,7 +206,10 @@ fn payload_classification_ignores_self_echoes_and_tapbacks() {
 
     let fallback = json!({"data": {"text": "hi", "handle": {"address": "user@example.com"}}});
     let classified = classify_webhook(&fallback).unwrap();
-    assert_eq!(classified.chat_identifier.as_deref(), Some("user@example.com"));
+    assert_eq!(
+        classified.chat_identifier.as_deref(),
+        Some("user@example.com")
+    );
 }
 
 #[tokio::test]
@@ -221,14 +227,24 @@ async fn send_resolves_guid_strictly_and_uses_private_reply() {
         "chatIdentifier": "group-chat",
         "participants": [{"address": "other@example.com"}]
     }]);
-    assert!(platform.resolve_chat_guid("other@example.com").await.is_none());
+    assert!(
+        platform
+            .resolve_chat_guid("other@example.com")
+            .await
+            .is_none()
+    );
 
     *fake.chats.lock().unwrap() = json!([{
         "guid": "iMessage;-;user@example.com",
         "chatIdentifier": "user@example.com"
     }]);
     let result = platform
-        .send("user@example.com", "para one\n\npara two", Some("orig-1"), None)
+        .send(
+            "user@example.com",
+            "para one\n\npara two",
+            Some("orig-1"),
+            None,
+        )
         .await;
     assert!(result.success, "{:?}", result.error);
     let calls = fake.calls.lock().unwrap().clone();
@@ -273,7 +289,9 @@ async fn send_resolves_guid_strictly_and_uses_private_reply() {
 
     // Errors redact the server password.
     *fake.fail_text.lock().unwrap() = true;
-    let failed = platform.send("iMessage;-;user@example.com", "hello", None, None).await;
+    let failed = platform
+        .send("iMessage;-;user@example.com", "hello", None, None)
+        .await;
     assert!(!failed.success);
     assert!(!failed.error.as_deref().unwrap_or("").contains("secret"));
     platform.disconnect().await.unwrap();
@@ -315,9 +333,18 @@ async fn webhook_mention_gate_attachment_authorization_and_read_receipts() {
             "attachments": [{"guid": "att0", "mimeType": "image/png"}]
         }
     });
-    let response = client.post(&webhook_url).json(&unmentioned).send().await.unwrap();
+    let response = client
+        .post(&webhook_url)
+        .json(&unmentioned)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 200);
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     let mentioned = json!({
         "type": "new-message",
@@ -331,7 +358,12 @@ async fn webhook_mention_gate_attachment_authorization_and_read_receipts() {
             "attachments": [{"guid": "att1", "mimeType": "image/png", "transferName": "photo.png"}]
         }
     });
-    let response = client.post(&webhook_url).json(&mentioned).send().await.unwrap();
+    let response = client
+        .post(&webhook_url)
+        .json(&mentioned)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 200);
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
@@ -357,7 +389,12 @@ async fn webhook_mention_gate_attachment_authorization_and_read_receipts() {
             "attachments": [{"guid": "att2", "mimeType": "image/png"}]
         }
     });
-    let response = client.post(&webhook_url).json(&unauthorized).send().await.unwrap();
+    let response = client
+        .post(&webhook_url)
+        .json(&unauthorized)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 200);
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await

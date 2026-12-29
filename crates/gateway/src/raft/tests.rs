@@ -34,18 +34,27 @@ fn merge(base: Value, extra: Value) -> Value {
 fn content_detection_recurses_and_scalars_validate() {
     assert!(has_content_field(&json!({"text": "hello"})));
     assert!(has_content_field(&json!({"nested": {"messages": []}})));
-    assert!(!has_content_field(&json!({"eventId": "evt-1", "messageId": "msg-1"})));
+    assert!(!has_content_field(
+        &json!({"eventId": "evt-1", "messageId": "msg-1"})
+    ));
     assert_eq!(
         validate_activity_event(&json!({"schema": "wrong"})).unwrap_err(),
         "unsupported activity event schema"
     );
     assert!(
-        validate_activity_event(&merge(activity_event("1"), json!({"transcript_path": "/tmp/x"})))
-            .unwrap_err()
-            .contains("not allowed")
+        validate_activity_event(&merge(
+            activity_event("1"),
+            json!({"transcript_path": "/tmp/x"})
+        ))
+        .unwrap_err()
+        .contains("not allowed")
     );
-    assert!(validate_activity_event(&merge(activity_event("1"), json!({"durationMs": -1}))).is_err());
-    assert!(validate_activity_event(&merge(activity_event("1"), json!({"status": "weird"}))).is_err());
+    assert!(
+        validate_activity_event(&merge(activity_event("1"), json!({"durationMs": -1}))).is_err()
+    );
+    assert!(
+        validate_activity_event(&merge(activity_event("1"), json!({"status": "weird"}))).is_err()
+    );
     let truncated = validate_activity_event(&merge(
         activity_event("2"),
         json!({"toolInput": "x".repeat(ACTIVITY_CONTENT_CAP + 10)}),
@@ -178,7 +187,10 @@ async fn wake_and_activity_endpoints_enforce_auth_content_and_size() {
     let bad_activity = client
         .post(format!("{base}/activity"))
         .header(BRIDGE_TOKEN_HEADER, "bridge-secret")
-        .json(&merge(activity_event("evt-1"), json!({"transcript_path": "/tmp/session.jsonl"})))
+        .json(&merge(
+            activity_event("evt-1"),
+            json!({"transcript_path": "/tmp/session.jsonl"}),
+        ))
         .send()
         .await
         .unwrap();

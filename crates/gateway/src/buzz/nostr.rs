@@ -156,7 +156,9 @@ fn convertbits(data: &[u8], from: u32, to: u32, pad: bool) -> Option<Vec<u8>> {
 
 fn decode_bech32(value: &str, expected_hrp: &str) -> Result<Vec<u8>, String> {
     let lowered = value.to_ascii_lowercase();
-    let separator = lowered.rfind('1').ok_or_else(|| "invalid bech32 encoding".to_owned())?;
+    let separator = lowered
+        .rfind('1')
+        .ok_or_else(|| "invalid bech32 encoding".to_owned())?;
     if separator < 1 || separator + 7 > lowered.len() {
         return Err("invalid bech32 encoding".to_owned());
     }
@@ -215,7 +217,8 @@ pub fn decode_private_key(value: &str) -> Result<BigUint, String> {
     let key_bytes = if raw.to_ascii_lowercase().starts_with("nsec1") {
         decode_nsec(raw)?
     } else {
-        let decoded = hex_bytes(raw).ok_or_else(|| "private key must be 64 hex characters or nsec".to_owned())?;
+        let decoded = hex_bytes(raw)
+            .ok_or_else(|| "private key must be 64 hex characters or nsec".to_owned())?;
         if decoded.len() != 32 {
             return Err("private key must be 32 bytes".to_owned());
         }
@@ -233,7 +236,8 @@ pub fn decode_private_key(value: &str) -> Result<BigUint, String> {
 pub fn public_key_hex(private_key: &str) -> Result<String, String> {
     let secret = decode_private_key(private_key)?;
     let p = field_order();
-    let point = point_multiply(secret, generator(), &p).ok_or_else(|| "invalid private key".to_owned())?;
+    let point =
+        point_multiply(secret, generator(), &p).ok_or_else(|| "invalid private key".to_owned())?;
     Ok(hex_string(&biguint_to_32(&point.0)))
 }
 
@@ -295,7 +299,8 @@ pub fn schnorr_sign(
 
 pub fn parse_auth_tag(raw: &Value) -> Result<Vec<String>, String> {
     let parsed = match raw {
-        Value::String(text) => serde_json::from_str::<Value>(text).map_err(|_| "Buzz auth tag is not valid JSON".to_owned())?,
+        Value::String(text) => serde_json::from_str::<Value>(text)
+            .map_err(|_| "Buzz auth tag is not valid JSON".to_owned())?,
         other => other.clone(),
     };
     let Some(items) = parsed.as_array() else {
@@ -304,7 +309,11 @@ pub fn parse_auth_tag(raw: &Value) -> Result<Vec<String>, String> {
     if items.len() != 4 || items[0].as_str() != Some("auth") {
         return Err("Buzz auth tag must be a four-string auth tag".to_owned());
     }
-    let Some(parts) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
+    let Some(parts) = items
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect::<Option<Vec<String>>>()
+    else {
         return Err("Buzz auth tag must be a four-string auth tag".to_owned());
     };
     Ok(parts)
@@ -320,10 +329,7 @@ pub fn build_auth_event(
 ) -> Result<Value, String> {
     let pubkey = public_key_hex(private_key)?;
     let timestamp = created_at.unwrap_or_else(|| chrono::Utc::now().timestamp());
-    let mut tags: Vec<Value> = vec![
-        json!(["relay", relay_url]),
-        json!(["challenge", challenge]),
-    ];
+    let mut tags: Vec<Value> = vec![json!(["relay", relay_url]), json!(["challenge", challenge])];
     if let Some(tag) = auth_tag {
         tags.push(json!(tag));
     }
@@ -387,7 +393,8 @@ fn hex_string(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    const TEST_PRIVATE_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000003";
+    const TEST_PRIVATE_KEY: &str =
+        "0000000000000000000000000000000000000000000000000000000000000003";
     const SELF_PUBKEY: &str = "9fd5c7ba6d3ef224da78f541e0fcb9c50f72cc63edb19aae76ac6a0474dfa860";
     const SELF_NPUB: &str = "npub1nl2u0wnd8mezfknc74q7pl9ec58h9nrrakce4tnk434qgaxl4psqe5twr6";
 
@@ -401,7 +408,9 @@ mod tests {
                 .replace(' ', "")
         );
         assert_eq!(
-            public_key_hex(TEST_PRIVATE_KEY).unwrap().to_ascii_uppercase(),
+            public_key_hex(TEST_PRIVATE_KEY)
+                .unwrap()
+                .to_ascii_uppercase(),
             "F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9"
         );
     }
@@ -411,7 +420,10 @@ mod tests {
         assert_eq!(hex_to_npub(SELF_PUBKEY).as_deref(), Some(SELF_NPUB));
         assert_eq!(npub_to_hex(SELF_NPUB).as_deref(), Some(SELF_PUBKEY));
         assert_eq!(normalize_user_ref(SELF_NPUB).as_deref(), Some(SELF_PUBKEY));
-        assert_eq!(normalize_user_ref(SELF_PUBKEY).as_deref(), Some(SELF_PUBKEY));
+        assert_eq!(
+            normalize_user_ref(SELF_PUBKEY).as_deref(),
+            Some(SELF_PUBKEY)
+        );
         assert_eq!(normalize_user_ref("not-a-key"), None);
         assert!(decode_private_key("not-a-key").is_err());
         assert!(decode_private_key(&"00".repeat(32)).is_err());
@@ -440,7 +452,10 @@ mod tests {
         assert_eq!(event["tags"][1], json!(["challenge", "challenge-1"]));
         assert_eq!(event["tags"][2][0], json!("auth"));
         assert_eq!(event["sig"].as_str().unwrap().len(), 128);
-        assert_eq!(event["pubkey"], json!(public_key_hex(TEST_PRIVATE_KEY).unwrap()));
+        assert_eq!(
+            event["pubkey"],
+            json!(public_key_hex(TEST_PRIVATE_KEY).unwrap())
+        );
         assert!(parse_auth_tag(&json!("not json")).is_err());
         assert!(parse_auth_tag(&json!(["auth", 1, "", ""])).is_err());
     }

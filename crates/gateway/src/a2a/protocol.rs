@@ -47,6 +47,7 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_agent_card(
     name: &str,
     url: &str,
@@ -93,7 +94,10 @@ pub fn build_agent_card(
 }
 
 pub fn skills_from_toolsets(toolsets: &[String]) -> Vec<Value> {
-    let mut names: Vec<&String> = toolsets.iter().filter(|name| !name.trim().is_empty()).collect();
+    let mut names: Vec<&String> = toolsets
+        .iter()
+        .filter(|name| !name.trim().is_empty())
+        .collect();
     names.sort();
     names.dedup();
     let skills: Vec<Value> = names
@@ -203,7 +207,9 @@ fn file_note(name: &str, body: &str, media_type: &str) -> String {
 
 /// Concatenated text from A2A Message/Task/params parts (v1.0, v0.3 and legacy shapes).
 pub fn extract_text(message_or_params: &Value) -> String {
-    let message = message_or_params.get("message").unwrap_or(message_or_params);
+    let message = message_or_params
+        .get("message")
+        .unwrap_or(message_or_params);
     let Some(parts) = message.get("parts").and_then(Value::as_array) else {
         return String::new();
     };
@@ -240,10 +246,7 @@ pub fn extract_text(message_or_params: &Value) -> String {
                 .unwrap_or(media);
             chunks.push(file_note(name, uri, file_media));
         } else if let Some(raw) = object.get("raw").and_then(Value::as_str) {
-            let name = object
-                .get("filename")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let name = object.get("filename").and_then(Value::as_str).unwrap_or("");
             chunks.push(file_note(
                 name,
                 &format!("{} bytes base64-encoded", raw.len()),
@@ -431,7 +434,9 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn snapshot(&self) -> Value {
-        let uptime = self.started.map_or(0.0, |start| start.elapsed().as_secs_f64());
+        let uptime = self
+            .started
+            .map_or(0.0, |start| start.elapsed().as_secs_f64());
         json!({
             "uptime_seconds": (uptime * 10.0).round() / 10.0,
             "inbound_total": self.inbound_total,
@@ -503,12 +508,7 @@ impl TaskStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         tasks.push_back(record.clone());
-        while tasks
-            .iter()
-            .filter(|task| is_terminal(&task.state))
-            .count()
-            > MAX_TERMINAL_TASKS
-        {
+        while tasks.iter().filter(|task| is_terminal(&task.state)).count() > MAX_TERMINAL_TASKS {
             if let Some(position) = tasks.iter().position(|task| is_terminal(&task.state)) {
                 tasks.remove(position);
             } else {
@@ -535,9 +535,7 @@ impl TaskStore {
             .tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let record = tasks
-            .iter_mut()
-            .find(|record| record.task_id == task_id)?;
+        let record = tasks.iter_mut().find(|record| record.task_id == task_id)?;
         if is_terminal(&record.state) {
             return None;
         }
@@ -580,11 +578,7 @@ impl TaskStore {
             .cloned()
             .collect();
         let total = records.len();
-        let page: Vec<TaskRecord> = records
-            .into_iter()
-            .skip(offset)
-            .take(page_size)
-            .collect();
+        let page: Vec<TaskRecord> = records.into_iter().skip(offset).take(page_size).collect();
         let next = if offset + page_size < total {
             offset + page_size
         } else {
@@ -604,9 +598,9 @@ impl TaskStore {
             .tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let record = tasks
-            .iter_mut()
-            .find(|record| record.task_id == task_id && Self::in_scope(record, agent_slug, tenant))?;
+        let record = tasks.iter_mut().find(|record| {
+            record.task_id == task_id && Self::in_scope(record, agent_slug, tenant)
+        })?;
         record.push_url = url.to_owned();
         record.push_config_id = format!("cfg-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         Some(push_config_view(record))
