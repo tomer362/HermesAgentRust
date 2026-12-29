@@ -290,7 +290,7 @@ impl HostedRoomApprovalRegistry {
             .get(request_id)
             .cloned()?;
         let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
-        let resolved = loop {
+        loop {
             if let Some(choice) = waiter.resolved() {
                 if choice == "cancelled" {
                     break None;
@@ -320,8 +320,7 @@ impl HostedRoomApprovalRegistry {
                     }
                 }
             }
-        };
-        resolved
+        }
     }
 
     fn withdraw_room_task(&self, request_id: &str) {
