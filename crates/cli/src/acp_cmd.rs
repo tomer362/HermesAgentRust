@@ -23,7 +23,7 @@ pub struct AcpOptions {
 }
 
 pub async fn run(profile_root: PathBuf, options: AcpOptions) -> Result<()> {
-    let _ = (options.accept_hooks, options.yes);
+    let _ = options.yes;
     if options.version {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -50,7 +50,9 @@ pub async fn run(profile_root: PathBuf, options: AcpOptions) -> Result<()> {
 
     let logger = AcpLogger::default();
     logger.info("Starting hermes-agent ACP adapter");
-    let runner = Arc::new(ProfileTurnRunner::new(profile_root.clone()));
+    let runner = Arc::new(
+        ProfileTurnRunner::new(profile_root.clone()).with_accept_hooks(options.accept_hooks),
+    );
     let config = AcpServerConfig::default()
         .with_profile_root(profile_root)
         .with_logger(logger);

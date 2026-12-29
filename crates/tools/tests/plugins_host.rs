@@ -1287,8 +1287,15 @@ def register(ctx):
 }
 
 #[tokio::test]
-async fn plugin_default_platforms_scope_toolsets_and_attach_helper_loads_skills() {
-    let temp = write_profile(&host_state_config("host", &["platform-plugin"]));
+async fn manifest_platforms_gate_host_loads_and_scope_toolsets_per_platform() {
+    let current = hermes_tools::plugins::current_platform();
+    let config = json!({
+        "plugins": {
+            "isolation": "host",
+            "enabled": ["platformed", "wrong-os"],
+        }
+    });
+    let temp = write_profile(&config);
     let init = r#"
 import json
 from pathlib import Path
@@ -1334,17 +1341,30 @@ def register(ctx):
 "#;
     write_plugin(
         temp.path(),
-        "platform-plugin",
-        "name: platform-plugin\nversion: 1.0.0\ndescription: platform fixture\n",
+        "platformed",
+        &format!(
+            "name: platformed\nversion: 1.0.0\ndescription: platform fixture\nplatforms: [{current}]\n"
+        ),
         init,
     );
     fs::write(
-        temp.path().join("plugins/platform-plugin/SKILL.md"),
+        temp.path().join("plugins/platformed/SKILL.md"),
         "---\nname: guide\ndescription: Platform guide\n---\n# Guide\nBody.\n",
     )
     .unwrap();
-    let config = host_state_config("host", &["platform-plugin"]);
-    let host = load_host(temp.path(), &config, default_options(temp.path(), &config)).await;
+    write_plugin(
+        temp.path(),
+        "wrong-os",
+        "name: wrong-os\nversion: 1.0.0\ndescription: wrong OS\nplatforms: [plan9]\n",
+        "def register(ctx):\n    raise RuntimeError('unsupported platform plugin must not load')\n",
+    );
+    let options = default_options(temp.path(), &config);
+    let host = load_host(temp.path(), &config, options).await;
+    assert_eq!(host.loaded_plugins().await, ["platformed"]);
+    let diagnostics = serde_json::to_string(&host.diagnostics()).unwrap();
+    assert!(diagnostics.contains("unavailable on"), "{diagnostics}");
+    assert!(diagnostics.contains("plan9"), "{diagnostics}");
+
     let regs = host.tool_registrations().await;
     let platforms = |name: &str| {
         regs.iter()
@@ -1382,12 +1402,12 @@ def register(ctx):
     );
     host.shutdown().await;
 
-    // Shared gateway/RPC helper loads both platform-filtered tools and plugin skills.
     let base_tools = Tools::new(false, &[Toolset::SKILLS], None, temp.path());
     let (telegram_tools, loaded) =
         hermes_tools::plugins::attach_profile_plugins(temp.path(), "telegram", base_tools).await;
     let loaded = loaded.expect("plugin host loaded");
     assert!(telegram_tools.has_tool("shared_any"));
+    assert!(telegram_tools.has_tool("shared_cli"));
     assert!(!telegram_tools.has_tool("desktop_only"));
     let listed = telegram_tools
         .invoke(
@@ -1400,7 +1420,7 @@ def register(ctx):
         )
         .await
         .unwrap();
-    assert!(listed.contains("platform-plugin:guide"), "{listed}");
+    assert!(listed.contains("platformed:guide"), "{listed}");
     loaded.shutdown().await;
 
     let base_tools = Tools::new(false, &[Toolset::SKILLS], None, temp.path());
