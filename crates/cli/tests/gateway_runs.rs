@@ -1329,7 +1329,7 @@ async fn durable_run_events_replay_after_a_restart() {
         persisted,
         "run events/status did not persist before restart"
     );
-    let gateway_state_db = _state.path().join("profiles/coder/sessions.sqlite3");
+    let gateway_state_db = gateway._state.path().join("profiles/coder/sessions.sqlite3");
     let Gateway {
         workspace,
         _state,
