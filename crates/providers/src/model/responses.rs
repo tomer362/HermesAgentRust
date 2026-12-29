@@ -387,7 +387,7 @@ impl Responses {
         request = self.authorize_request(request, self.request_key()?)?;
         let response = request.send().await.map_err(super::transport_failure)?;
         if !response.status().is_success() {
-            return Err(super::http_failure(response.status()));
+            return Err(super::response_failure(response).await);
         }
         let bytes = read_response(response).await?;
         let response: ApiResponse = serde_json::from_slice(&bytes).map_err(|_| {

@@ -640,11 +640,12 @@ pub fn refresh_portal(credential: &Credential) -> Option<String> {
         .map(|portal| portal.trim_end_matches('/').to_owned())
 }
 
-/// Whether `credential` can be renewed: a portal grant, a Hermes-minted Anthropic PKCE
-/// login, an OpenAI Codex, xAI, Qwen or MiniMax OAuth grant.
+/// Whether `credential` can be renewed: a portal grant, a Hermes-minted Anthropic PKCE or
+/// Claude Code login, an OpenAI Codex, xAI, Qwen or MiniMax OAuth grant.
 pub fn can_refresh(credential: &Credential) -> bool {
     refresh_portal(credential).is_some()
         || anthropic::is_pkce_credential(credential)
+        || anthropic::is_claude_code_credential(credential)
         || codex::is_codex_credential(credential)
         || xai::is_xai_credential(credential)
         || minimax::is_minimax_credential(credential)
@@ -686,7 +687,9 @@ pub async fn refresh_credential_for_root(
     profile_root: Option<&std::path::Path>,
     credential: &Credential,
 ) -> Result<Credential, AuthError> {
-    let refreshed = if anthropic::is_pkce_credential(credential) {
+    let refreshed = if anthropic::is_pkce_credential(credential)
+        || anthropic::is_claude_code_credential(credential)
+    {
         anthropic::refresh_credential(credential).await
     } else if codex::is_codex_credential(credential) {
         match codex::refresh_credential(credential).await {
@@ -786,7 +789,36 @@ pub fn persist_refreshed(
         }
         return Ok(());
     }
-    if codex::is_codex_credential(previous) {
+    if anthropic::is_claude_code_credential(previous) {
+        let state = anthropic::TokenState {
+            access_token: updated.access_token.clone(),
+            refresh_token: updated
+                .refresh_token
+                .clone()
+                .or_else(|| previous.refresh_token.clone())
+                .unwrap_or_default(),
+            expires_at_ms: anthropic::credential_expires_at_ms(updated).unwrap_or_default(),
+            scopes: Vec::new(),
+        };
+        anthropic::write_claude_code_credentials(
+            &state,
+            previous.refresh_token.as_deref().unwrap_or(""),
+        )
+        .map_err(|error| std::io::Error::other(error.message))?;
+    } else if previous.source == "hermes_pkce" && anthropic::is_pkce_credential(previous) {
+        let state = anthropic::TokenState {
+            access_token: updated.access_token.clone(),
+            refresh_token: updated
+                .refresh_token
+                .clone()
+                .or_else(|| previous.refresh_token.clone())
+                .unwrap_or_default(),
+            expires_at_ms: anthropic::credential_expires_at_ms(updated).unwrap_or_default(),
+            scopes: Vec::new(),
+        };
+        anthropic::write_hermes_pkce_credentials(profile_root, &state)
+            .map_err(|error| std::io::Error::other(error.message))?;
+    } else if codex::is_codex_credential(previous) {
         codex::update_provider_state(profile_root, previous, updated)?;
     } else if xai::is_xai_credential(previous) {
         xai::update_provider_state(profile_root, previous, updated)?;

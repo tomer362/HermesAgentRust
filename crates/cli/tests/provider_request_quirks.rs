@@ -350,3 +350,27 @@ fn custom_profile_declares_the_openai_compat_effort_vocabulary_on_responses() {
         json!(["reasoning.encrypted_content"])
     );
 }
+
+#[test]
+fn provider_default_max_tokens_apply_on_chat_completions() {
+    let (address, task) = server(vec![completion("ok")]);
+    let state = tempdir().unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: kimi-coding\n  default: kimi-k3\n  base_url: http://{address}/v1\n  api_mode: chat_completions\n"
+        ),
+    );
+    std::fs::write(state.path().join(".env"), "KIMI_API_KEY=loopback-key\n").unwrap();
+    let output = one_shot(state.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/v1/chat/completions");
+    assert_eq!(seen[0].body.as_ref().unwrap()["max_tokens"], 32_000);
+    assert!(seen[0].body.as_ref().unwrap().get("temperature").is_none());
+}

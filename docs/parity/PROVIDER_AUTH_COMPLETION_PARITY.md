@@ -133,3 +133,99 @@ cargo test -p hermes-cli --test auth_pool --test auth_priority_logout \
 - Anthropic Claude Code credential refresh/write-through to its credential file, plugin-provider
   OAuth handlers, Z.ai endpoint probing, and env/singleton pool seeding beyond the OAuth
   singletons above remain open.
+
+## Pool depth: seeding, locking, leases, classifiers and OAuth routes (this slice)
+
+Upstream references: `agent/credential_pool.py` (`load_pool`, `_seed_from_env`,
+`_seed_from_singletons`, `_seed_custom_pool`, `_upsert_entry`, `_prune_stale_seeded_entries`,
+`acquire_lease`/`release_lease`, `_cool_down_model`, `_mark_failed_entry`),
+`agent/credential_pool_errors.py`, `agent/credential_pool_model_cooldowns.py`,
+`hermes_cli/auth.py::_auth_store_lock`, `agent/error_classifier.py`,
+`agent/anthropic_credentials.py` (`_write_claude_code_credentials`) and `hermes_cli/web_routers/oauth.py`.
+
+### Added
+
+- **Auth-store cross-process lock** (`crates/providers/src/auth_store.rs`): an exclusive sibling
+  lock file (`auth.json` -> `auth.lock`, resolving a symlinked store to the real target beside it)
+  shared by every read-modify-write transaction in `pool.rs` (`load`, `select`, rotation,
+  add/update/move/remove/reset, suppression and logout) and `oauth/store.rs`
+  (`save_provider_state`, `clear_provider_state`, `mark_provider_active_if_unset`). Locks are
+  reentrant per thread via a depth counter, so nested pool helpers never self-deadlock while
+  threads/processes serialize on the kernel lock.
+- **Seeding on load** (`crates/providers/src/pool/seeding.rs`, called by `Pool::load` /
+  `Pool::load_with_env`):
+  - API-key provider environment variables (`provider profile` aliases + credential vars +
+    provider-data vars), numbered `VAR_2`, `VAR_3`, ... siblings, `env:VAR` source/label,
+    profile-derived base-URL variables, suppression via `suppressed_sources`, and Kimi/Actual/
+    LM Studio/Z.AI credential-derived runtime base URLs.
+  - OAuth singleton logins from `auth.json` `providers.<id>` for Nous, Codex, xAI and MiniMax
+    (Qwen stays available through the existing stored-credential/Qwen CLI fallback), with
+    token-derived JWT labels, duplicate-identity protection across
+    source spellings, in-place token rotation that clears stale exhaustion and model cooldowns.
+  - Anthropic borrowed logins: `.anthropic_oauth.json` (`hermes_pkce`) and Claude Code
+    `claude_code` (only when Anthropic is explicitly configured and `auth.adopt_external_logins`
+    is not false); their rows are pruned when the explicit source file is gone or an API key is
+    the configured auth choice.
+- **Soft leases / `max_concurrent`** (`crates/providers/src/pool/lease.rs`, `Pool::acquire_lease`,
+  `Pool::acquire_lease_for`, `Pool::release_lease`, `PoolLease` RAII guard): process-wide lease
+  counts keyed by auth-store path, default cap 1 (`set_max_concurrent` overrides), least-leased
+  selection with priority tie-break, never blocks when every entry is at the cap.
+- **Classifier verdicts + per-model cooldowns** (`crates/providers/src/pool/classifier.rs`,
+  `pool.rs`, `pool/binding.rs`, `runtime::compaction::ModelFailure`):
+  - Error context extraction from JSON bodies, `Retry-After`/`x-ratelimit-reset`/Anthropic unified
+    plan-window headers and message grammar, with forced redaction of known secrets and
+    credential-shaped text before persistence.
+  - Verdicts: billing (402/403 walls, xAI spending-limit code, unverified `out of extra usage`
+    short bench), auth, 400 model entitlement (`Codex ChatGPT account` marker / account gates),
+    Anthropic/Model 429 rate limits, Nous `usage_window_and_credits_exhausted` 402, OpenCode Go
+    429 `upstream_rate_limit` and overload/service verdicts that leave the key healthy.
+  - Model-scoped cooldowns (`model_cooldowns`, `model_cooldown_kinds`, entitlement/window kinds)
+    on the failed credential and key siblings; selection is model-aware (`select_for`, `peek_for`)
+    and `limit_state` excludes entitlement benches.
+  - `ModelFailure` now carries a bounded error body and classifier headers; all HTTP model
+    adapters attach them, and `ChatModel`'s pooled retry loop feeds them to
+    `Binding::recover_error` with the model name for per-model rotation.
+- **Anthropic token storage** (`crates/providers/src/oauth/anthropic.rs`, `oauth.rs`): Claude Code
+  refreshes write the rotated token triple back to `.credentials.json` (preserving subscription /
+  rate-limit metadata and scopes, atomically, failing closed on corrupt files), and seeded
+  `hermes_pkce` rows write through to `<profile>/.anthropic_oauth.json`.
+- **Dashboard OAuth device flows** (`crates/gateway/src/api_server/dashboard/providers_admin.rs`,
+  `oauth/xai.rs`, `oauth/minimax.rs`): one-shot non-blocking poll helpers (`poll_device_token_once`,
+  `poll_token_once`, `login_from_token_payload`) power the default driver's xAI and MiniMax
+  device-code start/poll routes with singleton + pool persistence; the injectable
+  `ProviderOAuthFlow` seam and Nous implementation are preserved.
+
+### Tests (new)
+
+- `crates/providers/src/auth_store.rs`: reentrant lock, cross-thread serialization, symlinked
+  store lock target.
+- `crates/providers/src/pool/tests.rs`: env/sibling/Kimi seeding, suppression, token
+  rotation clearing state, singleton seeding/dedupe, Anthropic Claude Code + PKCE seeding and
+  API-key pruning, lease rotation/caps/direct leases, model-scoped cooldown selection and
+  `limit_state`, account-wide plan window, entitlement bench, Nous usage-window cap, and
+  `Binding::recover_error` body classification + secret redaction + healthy-key verdicts.
+- `crates/providers/src/pool/classifier.rs`: billing/unverified/auth/entitlement/usage-window,
+  Anthropic model vs account windows, provider-specific 429s, reset parsing, redaction.
+- `crates/providers/src/oauth/anthropic/tests.rs`: rotated Claude Code file write preserving
+  metadata/scopes and rejecting corrupt files.
+- `crates/gateway/src/api_server/dashboard/providers_admin.rs`: loopback default-flow tests for
+  xAI (OIDC discovery + device code + pending/approved) and MiniMax (user code + pending/approved),
+  asserting state and pool persistence.
+- `crates/cli/tests/auth_pool.rs`: profile `.env` key seeds the pool, `auth remove` clears the
+  `.env` line and suppresses re-seeding, `auth add` unsuppresses.
+- `crates/cli/tests/provider_request_quirks.rs`: Kimi Coding default `max_tokens` applied on the
+  Chat Completions wire.
+
+### Remaining gaps (updated)
+
+- Single-use grant fork healing between profiles (`auth_oauth_grants.py` profile copy strip is
+  already covered by profile clone; runtime fork heal at `load_pool`, borrowed root read/write
+  fallback and root pool row merge are not) and root-shared pool ownership across named profiles.
+- Plugin-provider OAuth handlers (`auth_plugin_providers.py`) and plugin credential refresh hooks.
+- Nous invoke-JWT selection/TTL validation, guest minting/connector handoff and Portal billing.
+- Codex usage quota cooldown probe/early reopen; Z.AI active endpoint probing (the cached detected
+  endpoint is honored, but the four-endpoint probe/persist loop is not run).
+- Claude Code Keychain mirroring on macOS (file write-through is implemented; Keychain reads remain
+  supported for seeding/status) and Anthropic profile-to-root `.anthropic_oauth.json` borrowing.
+- Automatic interactive Codex CLI adoption during `hermes model` (still via `auth add --from-cli`
+  and terminal-refresh self-heal) and Codex app-server runtime.

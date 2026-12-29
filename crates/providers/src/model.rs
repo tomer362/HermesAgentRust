@@ -36,6 +36,7 @@ pub use gemini::Gemini;
 pub use responses::Responses;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// `_TRUNCATED_SUMMARY_MARKER` wording: the classifier keys on `finish_reason=length`.
 const TRUNCATED_SUMMARY: &str = "summary was truncated (finish_reason=length): generation hit the output token cap and the summary is incomplete";
@@ -449,14 +450,22 @@ impl ChatModel {
             let Err(error) = &result else {
                 return result;
             };
-            let Some(status) = error
-                .downcast_ref::<ModelFailure>()
-                .and_then(|failure| failure.status)
-            else {
+            let Some(failure) = error.downcast_ref::<ModelFailure>() else {
                 return result;
             };
+            let Some(status) = failure.status else {
+                return result;
+            };
+            let model_name = self.name().map(str::to_owned);
             match pool
-                .recover(status, &error.to_string(), &mut refreshed)
+                .recover_error(
+                    status,
+                    failure.body.as_deref(),
+                    &failure.headers,
+                    model_name.as_deref(),
+                    &error.to_string(),
+                    &mut refreshed,
+                )
                 .await
             {
                 Some(key) => self.set_api_key(&key)?,
@@ -798,7 +807,7 @@ impl Completions {
         request = self.authorize_request(request, self.request_key()?)?;
         let response = request.send().await.map_err(transport_failure)?;
         if !response.status().is_success() {
-            return Err(http_failure(response.status()));
+            return Err(response_failure(response).await);
         }
         let body = read_response(response).await?;
         let completion: Completion = serde_json::from_slice(&body).map_err(|_| {
@@ -933,7 +942,14 @@ impl Completions {
         if tools_enabled {
             body["tools"] = json!(self.tools);
         }
-        if let Some(cap) = max_tokens {
+        let cap = max_tokens.or_else(|| {
+            crate::route_settings::default_max_tokens(
+                self.provider.as_deref(),
+                &self.base_url,
+                &self.model,
+            )
+        });
+        if let Some(cap) = cap {
             let param = crate::request_policy::max_tokens_param(
                 self.provider.as_deref(),
                 &self.base_url,
@@ -973,7 +989,7 @@ impl Completions {
         request = self.authorize_request(request, self.request_key()?)?;
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
-            return Err(http_failure(response.status()));
+            return Err(response_failure(response).await);
         }
         if self.stream {
             return read_stream(response, output, tools_enabled).await;
@@ -1283,9 +1299,56 @@ fn is_certificate_error(error: &reqwest::Error) -> bool {
     false
 }
 
-/// A non-success HTTP status carries its code to the compaction guard.
-pub(super) fn http_failure(status: reqwest::StatusCode) -> AdapterError {
-    ModelFailure::http(status.as_u16(), format!("model HTTP status {status}")).into()
+/// Capture classifier-relevant response headers (`retry-after`, reset hints).
+pub(super) fn error_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    let mut captured = Vec::new();
+    for (name, value) in headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if (lower == "retry-after"
+            || lower == "x-ratelimit-reset"
+            || lower.starts_with("anthropic-ratelimit-unified-"))
+            && let Ok(text) = value.to_str()
+        {
+            captured.push((lower, text.trim().to_owned()));
+        }
+    }
+    captured
+}
+
+/// Read a bounded error body (64 KiB) and its status/headers from a non-success response.
+pub(super) async fn read_error_response(
+    mut response: reqwest::Response,
+) -> (reqwest::StatusCode, Vec<(String, String)>, Vec<u8>) {
+    let status = response.status();
+    let headers = error_headers(response.headers());
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok().flatten() {
+        if chunk.len() > MAX_ERROR_BODY_BYTES.saturating_sub(body.len()) {
+            let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(body.len());
+            body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    (status, headers, body)
+}
+
+/// Build the typed HTTP failure from an already-read error body and headers.
+pub(super) fn http_failure_with_body(
+    status: reqwest::StatusCode,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> AdapterError {
+    let body = String::from_utf8_lossy(&body).trim().to_owned();
+    ModelFailure::http(status.as_u16(), format!("model HTTP status {status}"))
+        .with_error_response((!body.is_empty()).then_some(body), headers)
+        .into()
+}
+
+/// Read the error response body/headers and return the typed HTTP failure.
+pub(super) async fn response_failure(response: reqwest::Response) -> AdapterError {
+    let (status, headers, body) = read_error_response(response).await;
+    http_failure_with_body(status, headers, body)
 }
 
 /// A summary response that arrived but cannot be used. Its usage is kept: upstream records

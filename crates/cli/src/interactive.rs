@@ -4602,7 +4602,7 @@ impl Repl {
                 ))
             })
             .map_err(|e| format!("Could not switch to {target}: {e:#}"))?;
-            let built = crate::auxiliary::apply_for_native(
+            let built = crate::auxiliary::apply_for_native_with_headers(
                 &self.root,
                 Some(&session_id),
                 built,
@@ -4610,6 +4610,7 @@ impl Repl {
                 &config.compression,
                 &config.custom_providers,
                 &config.native,
+                &config.default_headers,
             );
             let built = built.with_native_compaction(
                 config.compression.codex_responses_native.unwrap_or(false),

@@ -407,6 +407,124 @@ async fn sleep_until(seconds: u64, deadline: Instant) {
     tokio::time::sleep_until(wake.min(deadline)).await;
 }
 
+/// One non-blocking device-token poll result for in-app login flows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeviceTokenPoll {
+    Pending,
+    SlowDown,
+    Approved(Map<String, Value>),
+}
+
+/// Poll the device token endpoint once (dashboard/browser flows own their poll cadence).
+pub async fn poll_device_token_once(
+    client: &reqwest::Client,
+    token_endpoint: &str,
+    client_id: &str,
+    device_code: &str,
+) -> Result<DeviceTokenPoll, AuthError> {
+    let response = client
+        .post(token_endpoint)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .form(&[
+            ("grant_type", DEVICE_CODE_GRANT_TYPE),
+            ("client_id", client_id),
+            ("device_code", device_code),
+        ])
+        .send()
+        .await
+        .map_err(|error| transport(&error))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if status == 200 {
+        let payload: Value = serde_json::from_str(&body).map_err(|_| {
+            failure(
+                "xAI device-code token response was not JSON.",
+                "xai_device_token_invalid",
+                false,
+            )
+        })?;
+        let Value::Object(payload) = payload else {
+            return Err(failure(
+                "xAI device-code token response was not a JSON object.",
+                "xai_device_token_invalid",
+                false,
+            ));
+        };
+        for field in ["access_token", "refresh_token"] {
+            if payload
+                .get(field)
+                .and_then(Value::as_str)
+                .is_none_or(|value| value.is_empty())
+            {
+                return Err(failure(
+                    format!("xAI device-code token response did not include {field}."),
+                    "xai_device_token_invalid",
+                    false,
+                ));
+            }
+        }
+        return Ok(DeviceTokenPoll::Approved(payload));
+    }
+    let Some(Value::Object(error)) = serde_json::from_str::<Value>(&body).ok() else {
+        return Err(failure(
+            format!("xAI device-code token polling failed with HTTP {status}."),
+            "xai_device_token_failed",
+            false,
+        ));
+    };
+    match error.get("error").and_then(Value::as_str).unwrap_or("") {
+        "authorization_pending" => Ok(DeviceTokenPoll::Pending),
+        "slow_down" => Ok(DeviceTokenPoll::SlowDown),
+        code => {
+            let description = error
+                .get("error_description")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .or_else(|| error.get("error").and_then(Value::as_str))
+                .unwrap_or("unknown error");
+            Err(failure(
+                format!("xAI device-code token polling failed: {description}"),
+                code,
+                false,
+            ))
+        }
+    }
+}
+
+/// Build an [`XaiLogin`] from a device-token success payload and routing metadata.
+pub fn login_from_token_payload(
+    payload: &Map<String, Value>,
+    token_endpoint: &str,
+    base_url: &str,
+) -> Result<XaiLogin, AuthError> {
+    let access_token = field_text(&Value::Object(payload.clone()), "access_token");
+    let refresh_token = field_text(&Value::Object(payload.clone()), "refresh_token");
+    if access_token.is_empty() || refresh_token.is_empty() {
+        return Err(failure(
+            "xAI device-code token response was missing required tokens.",
+            "xai_device_token_invalid",
+            false,
+        ));
+    }
+    Ok(XaiLogin {
+        access_token,
+        refresh_token,
+        id_token: field_text(&Value::Object(payload.clone()), "id_token"),
+        expires_in: payload.get("expires_in").and_then(Value::as_u64),
+        token_type: payload
+            .get("token_type")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Bearer")
+            .to_owned(),
+        token_endpoint: token_endpoint.to_owned(),
+        base_url: base_url.to_owned(),
+        last_refresh: chrono::Utc::now().to_rfc3339(),
+        source: DEVICE_CODE_SOURCE.to_owned(),
+    })
+}
+
 /// Poll the device token endpoint until approved, denied, or expired.
 pub async fn poll_device_token(
     client: &reqwest::Client,
@@ -602,31 +720,7 @@ pub async fn device_code_login_with(
         device.interval,
     )
     .await?;
-    let access_token = field_text(&Value::Object(payload.clone()), "access_token");
-    let refresh_token = field_text(&Value::Object(payload.clone()), "refresh_token");
-    if access_token.is_empty() || refresh_token.is_empty() {
-        return Err(failure(
-            "xAI device-code token response was missing required tokens.",
-            "xai_device_token_invalid",
-            false,
-        ));
-    }
-    Ok(XaiLogin {
-        access_token,
-        refresh_token,
-        id_token: field_text(&Value::Object(payload.clone()), "id_token"),
-        expires_in: payload.get("expires_in").and_then(Value::as_u64),
-        token_type: payload
-            .get("token_type")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("Bearer")
-            .to_owned(),
-        token_endpoint: discovery.token_endpoint,
-        base_url: base_url(),
-        last_refresh: chrono::Utc::now().to_rfc3339(),
-        source: DEVICE_CODE_SOURCE.to_owned(),
-    })
+    login_from_token_payload(&payload, &discovery.token_endpoint, &base_url())
 }
 
 /// Run the xAI device-code login against the configured endpoints.
@@ -895,6 +989,7 @@ pub fn provider_state(login: &XaiLogin) -> Value {
         "tokens": Value::Object(tokens),
         "last_refresh": login.last_refresh,
         "auth_mode": AUTH_MODE,
+        "base_url": login.base_url,
         "discovery": {"token_endpoint": login.token_endpoint},
     })
 }
