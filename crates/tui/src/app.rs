@@ -448,7 +448,6 @@ impl SessionPickerState {
                 roots.push(index);
             }
         }
-        let mut roots = roots;
         if roots.is_empty() && !filtered.is_empty() {
             roots.push(filtered[0]);
         }
@@ -4496,7 +4495,7 @@ impl App {
         let live_ids: BTreeSet<String> = live.iter().map(|row| row.id.clone()).collect();
         rows.retain(|row| !row.live && !live_ids.contains(&row.id));
         let mut merged = live.to_vec();
-        merged.extend(rows.drain(..));
+        merged.append(rows);
         *rows = merged;
     }
 
