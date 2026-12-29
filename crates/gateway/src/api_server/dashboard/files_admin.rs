@@ -416,18 +416,12 @@ fn json_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Response> 
 
 fn write_text_atomic(target: &Path, content: &[u8]) -> Result<(), String> {
     let parent = target.parent().ok_or_else(|| "Invalid path".to_owned())?;
+    #[cfg(unix)]
     let existing_mode: Option<u32> = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(target)
-                .ok()
-                .map(|metadata| metadata.permissions().mode() & 0o777)
-        }
-        #[cfg(not(unix))]
-        {
-            None
-        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(target)
+            .ok()
+            .map(|metadata| metadata.permissions().mode() & 0o777)
     };
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     staged
