@@ -1423,6 +1423,7 @@ fn update_named_inner(
     bail!("Plugin '{name}' has no recorded install source; reinstall it explicitly.")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_local(
     root: &Path,
     name: &str,
