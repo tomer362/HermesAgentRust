@@ -530,8 +530,11 @@ fn ensure_api_key(root: &Path, slug: &str, label: &str, console: &mut Console<'_
             })
         })
         .unwrap_or_default();
-    let pooled = Pool::load(root, slug, Strategy::for_profile(root, slug))
-        .is_ok_and(|pool| !pool.is_empty());
+    let pooled = Pool::load(root, slug, Strategy::for_profile(root, slug)).is_ok_and(|pool| {
+        pool.entries()
+            .iter()
+            .any(|entry| !entry.source.starts_with("env:"))
+    });
     if existing.is_empty() {
         if pooled {
             console.line(format!("  Using pooled credentials for {label}."));

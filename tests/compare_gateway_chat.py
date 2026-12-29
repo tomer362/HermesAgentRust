@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from compare_scripted_turn import UPSTREAM, check_equal
+from compare_scripted_turn import UPSTREAM, check_equal, profile_system_prompt
 from compare_write_file import reference_env
 
 KEY = "synthetic-gateway-key-32-characters"
@@ -25,6 +25,7 @@ ANSWER = "Hello from provider"
 STREAM_PROMPT = "Stream me"
 STREAM_MODEL = "streamed-client-label"
 SOUL = "Persona: answer clearly and briefly."
+PROFILE_SYSTEM = profile_system_prompt(SOUL, MODEL, "api_server")
 # Earlier comparisons check text-only turns, so the Rust profile disables the default tools.
 NO_TOOLS = "platform_toolsets:\n  api_server: []\n"
 REFERENCE = r"""
@@ -496,11 +497,11 @@ def compare(upstream, binary, root):
         check_equal("configured provider path", calls[0]["path"], "/v1/chat/completions")
         check_equal("configured provider auth", calls[0]["authorization"], "Bearer synthetic-provider-key")
         check_equal("first request uses profile persona and plain user text", calls[0]["body"], {
-            "model": MODEL, "messages": [{"role": "system", "content": SOUL},
+            "model": MODEL, "messages": [{"role": "system", "content": PROFILE_SYSTEM},
                                           {"role": "user", "content": PROMPT}], "stream": False,
         })
         check_equal("continued request replays durable history", calls[1]["body"]["messages"], [
-            {"role": "system", "content": SOUL},
+            {"role": "system", "content": PROFILE_SYSTEM},
             {"role": "user", "content": PROMPT},
             {"role": "assistant", "content": ANSWER},
             {"role": "user", "content": "Follow up"},
@@ -509,7 +510,7 @@ def compare(upstream, binary, root):
                     (calls[2]["body"]["model"], calls[2]["body"]["stream"]),
                     (MODEL, True))
         check_equal("profile SOUL overrides request-level system fields",
-                    calls[2]["body"]["messages"][0], {"role": "system", "content": SOUL})
+                    calls[2]["body"]["messages"][0], {"role": "system", "content": PROFILE_SYSTEM})
         with sqlite3.connect(actual["state"] / "profiles" / PROFILE / "sessions.sqlite3") as connection:
             payloads = connection.execute(
                 "SELECT payload FROM messages WHERE session_id = ? ORDER BY sequence",
@@ -554,7 +555,7 @@ def compare(upstream, binary, root):
                         (call["body"].get("stream"), "tools" not in call["body"]), (True, True))
             persona_field = "system" if mode == "anthropic_messages" else "instructions"
             check_equal(f"{mode} request uses profile SOUL instead of request override",
-                        call["body"].get(persona_field), SOUL)
+                        call["body"].get(persona_field), PROFILE_SYSTEM)
             check_equal(f"{mode} unauthenticated request never reaches provider",
                         len(NativeProviderHandler.requests), 1)
             state = actual["state"]
@@ -633,8 +634,10 @@ def rust_multi_message(binary, root, provider, cases):
                 messages = MultiProviderHandler.requests[before]["body"]["messages"]
                 prompt = messages[0]["content"] if messages[0]["role"] == "system" else None
                 extra = None
-                if prompt is not None and prompt != SOUL:
-                    extra = prompt.removeprefix(SOUL + "\n\n")
+                if prompt is not None and prompt != PROFILE_SYSTEM:
+                    if not prompt.startswith(PROFILE_SYSTEM + "\n\n"):
+                        raise AssertionError(f"unexpected stored system prompt: {prompt!r}")
+                    extra = prompt[len(PROFILE_SYSTEM) + 2:]
                 rest = messages[1:] if prompt is not None else messages
                 sent = {"user_message": rest[-1]["content"], "conversation_history": rest[:-1],
                         "ephemeral_system_prompt": extra}

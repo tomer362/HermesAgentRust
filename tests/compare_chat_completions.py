@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from contextlib import ExitStack
 
-from compare_scripted_turn import UPSTREAM, check_equal
+from compare_scripted_turn import UPSTREAM, check_equal, profile_system_prompt
 
 
 def main():
@@ -172,12 +172,15 @@ def main():
                                      if message["role"] == "system"]
                     if args.soul:
                         check_equal("Rust leading system role", rust_system[0]["role"], "system")
-                        check_equal("Rust profile persona", rust_system[0]["content"], soul_text)
+                        check_equal("Rust profile persona", rust_system[0]["content"],
+                                    profile_system_prompt(soul_text, "fake-model", "cli"))
                         check_equal("Python system role", bool(python_system), True)
                         check_equal("Python persona in system prompt",
                                     any(soul_text in message["content"] for message in python_system), True)
                     else:
-                        check_equal("Rust without SOUL keeps prior wire roles", rust_system, [])
+                        check_equal("Rust without SOUL keeps runtime identity",
+                                    rust_system,
+                                    [{"role": "system", "content": profile_system_prompt(None, "fake-model", "cli")}])
                 resumed = [("user", questions[0])]
                 if args.fixture_tools:
                     resumed.extend([("assistant", [(0, "fixture_echo", {"text": "Echo result"})]),

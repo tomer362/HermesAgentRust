@@ -78,9 +78,7 @@ fn profile_name(profile_root: &Path) -> String {
 }
 
 fn version() -> String {
-    option_env!("HERMES_VERSION")
-        .unwrap_or("unknown")
-        .to_owned()
+    crate::VERSION.to_owned()
 }
 
 fn supervision_mode() -> String {

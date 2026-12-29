@@ -235,11 +235,11 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   and todo snapshots because the runtime `TurnEvent` carries only call id/name.
 - `session.delete` only deletes SQLite rows (no transcript/media directory
   cleanup or onboarding cleanup); active-session refusal code `4023` and
-  missing-row `4007` match upstream, and `on_session_delete` hooks fire. `session.close` returns upstream's
-  `{closed, messages}` shape and invokes plugin `on_session_finalize` hooks
-  (plus `on_session_end` when the session was running) through the shared
-  `ProfileHookRuntime`/shell-hook path (result string/`message` fields become
-  `messages`); automatic reap/disconnect paths and memory commit remain
+  missing-row `4007` match upstream, and `on_session_delete` hooks fire.
+  `session.close` returns upstream's `{closed, messages}` shape and invokes plugin
+  `on_session_finalize` hooks (plus `on_session_end` when the session was running)
+  through the shared `ProfileHookRuntime`/shell-hook path (result string/`message`
+  fields become `messages`); automatic reap/disconnect paths and memory commit remain
   outside this hook.
 - `session.status` renders a richer bounded summary (session/title/model/
   provider/reasoning/cwd/branch/messages/status/created/last activity/tokens/

@@ -192,6 +192,55 @@ async fn refresh_rotates_the_pair() {
 }
 
 #[test]
+fn writing_rotated_claude_code_credentials_preserves_metadata_and_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".credentials.json");
+    std::fs::write(
+        &path,
+        json!({
+            "claudeAiOauth": {
+                "accessToken": "old",
+                "refreshToken": "old-refresh",
+                "expiresAt": 1,
+                "subscriptionType": "max",
+                "rateLimitTier": "tier-1",
+                "scopes": ["user:inference"],
+                "refreshTokenExpiresAt": 5
+            },
+            "other": {"keep": true}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = TokenState {
+        access_token: "new-access".to_owned(),
+        refresh_token: "new-refresh".to_owned(),
+        expires_at_ms: 9_999_999,
+        scopes: vec!["user:inference".to_owned(), "user:profile".to_owned()],
+    };
+    write_claude_code_credentials_at(&path, &state).unwrap();
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written["other"]["keep"], true);
+    assert_eq!(written["claudeAiOauth"]["accessToken"], "new-access");
+    assert_eq!(written["claudeAiOauth"]["refreshToken"], "new-refresh");
+    assert_eq!(written["claudeAiOauth"]["expiresAt"], 9_999_999);
+    assert_eq!(written["claudeAiOauth"]["subscriptionType"], "max");
+    assert_eq!(written["claudeAiOauth"]["rateLimitTier"], "tier-1");
+    assert_eq!(
+        written["claudeAiOauth"]["scopes"],
+        json!(["user:inference", "user:profile"])
+    );
+    assert!(
+        written["claudeAiOauth"]
+            .get("refreshTokenExpiresAt")
+            .is_none()
+    );
+    // Corrupt existing files fail instead of being clobbered.
+    std::fs::write(&path, "not json").unwrap();
+    assert!(write_claude_code_credentials_at(&path, &state).is_err());
+}
+
+#[test]
 fn claude_code_credentials_file_is_read_and_validated() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(".credentials.json");

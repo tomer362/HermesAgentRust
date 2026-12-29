@@ -252,7 +252,14 @@ fn unverified_but_sent(
     issuer_kind: Option<&str>,
     issuer_model: Option<&str>,
 ) -> bool {
-    if item.get("type").and_then(Value::as_str) == Some("compaction") {
+    let item_type = item
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("reasoning");
+    if item_type == "compaction" {
+        return false;
+    }
+    if item_type != "reasoning" {
         return false;
     }
     let kind = canonical_issuer_kind(item.get("_issuer_kind").and_then(Value::as_str));

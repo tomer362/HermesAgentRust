@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api_mode;
+pub mod auth_store;
 pub mod aux_models;
 pub mod auxiliary;
 pub mod auxiliary_client;
@@ -40,6 +41,7 @@ pub mod provider_data;
 pub mod registry;
 pub mod request_policy;
 pub mod request_trace;
+pub mod route_settings;
 pub mod tls;
 pub mod transports;
 pub mod usage_windows;

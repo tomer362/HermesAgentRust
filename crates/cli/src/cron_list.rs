@@ -364,6 +364,11 @@ fn normalize_job(value: Value) -> Option<ListedJob> {
         }
     };
     let next_run_at = text(object.get("next_run_at"));
+    let next_run_at = if next_run_at.trim().is_empty() {
+        "?".to_owned()
+    } else {
+        next_run_at
+    };
     let repeat = object.get("repeat");
     let repeat_times = repeat
         .and_then(|repeat| repeat.get("times"))
