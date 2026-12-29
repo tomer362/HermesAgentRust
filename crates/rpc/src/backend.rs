@@ -838,7 +838,7 @@ impl ProfileBackend {
         mcp_context: &Arc<hermes_tools::mcp::SessionInteractiveContext>,
     ) -> Result<Prepared> {
         let root = self.profile_root.clone();
-        let session = SqliteSession::open_or_create(root.clone(), request.session_id.clone())
+        let (session, _) = SqliteSession::open_or_create(root.clone(), request.session_id.clone())
             .await
             .map_err(anyhow::Error::from_boxed)
             .context("open session")?;
