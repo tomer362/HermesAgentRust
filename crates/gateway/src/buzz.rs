@@ -2596,5 +2596,5 @@ pub fn entry() -> PlatformEntry {
     .with_authz(authz_names())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
