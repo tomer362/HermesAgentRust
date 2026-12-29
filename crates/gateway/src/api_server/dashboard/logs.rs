@@ -3,8 +3,9 @@
 //! Bounded port of the dashboard `/api/logs` route and `hermes_cli/logs.py` tail/filter logic:
 //! known profile log names only, root-home `update`/`handoff` fallback, bounded tail reads for
 //! large files, level/component/since filters with continuation-line carry, case-insensitive
-//! search, and forced secret/URL redaction on every returned line. `follow`/live streaming and
-//! the CLI pretty-print remain CLI-only.
+//! search, and forced secret/URL redaction on every returned line. `?profile=<sibling>` scopes
+//! reads to a local sibling profile's logs. `follow`/live streaming and the CLI pretty-print
+//! remain CLI-only.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -456,7 +457,11 @@ pub(super) async fn get_logs(
             Some(raw.to_owned())
         }
     };
-    let root = state.profile_root.clone();
+    let scope = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let root = scope.root.clone();
     let file_for_read = file.clone();
     let result = tokio::task::spawn_blocking(move || {
         let Some(path) = log_path(&root, &file_for_read) else {
@@ -488,8 +493,15 @@ pub(super) async fn get_logs(
 }
 
 /// `GET /api/logs/files`.
-pub(super) async fn list_log_files(State(state): State<GatewayState>) -> Response {
-    let root = state.profile_root.clone();
+pub(super) async fn list_log_files(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let scope = match super::scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let root = scope.root;
     match tokio::task::spawn_blocking(move || inventory(&root)).await {
         Ok(files) => Json(json!({"files": files, "redacted": true})).into_response(),
         Err(_) => json_error(

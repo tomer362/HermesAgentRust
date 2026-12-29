@@ -44,6 +44,8 @@ mod audit;
 mod browser_admin;
 mod config_admin;
 mod console;
+mod cron_admin;
+mod cron_blueprints;
 mod custom_providers_admin;
 mod env;
 pub(crate) mod event_relay;
@@ -57,6 +59,7 @@ mod oidc;
 mod ops;
 mod plugins_admin;
 mod profiles_admin;
+mod profiles_fanout;
 mod providers_admin;
 mod pty;
 mod redact;
@@ -68,6 +71,7 @@ pub(super) use session_depth::{
     compat_session_messages_around, compat_session_timeline, compat_sessions_search,
 };
 mod skills_admin;
+mod themes_admin;
 mod tools_admin;
 mod webhooks;
 mod workspaces;
@@ -1120,6 +1124,7 @@ fn is_public_path(path: &str) -> bool {
                 | "/api/auth/providers"
         )
         || path.starts_with("/assets/")
+        || path.starts_with("/dashboard-plugins/")
 }
 
 fn is_unsafe(method: &Method) -> bool {
@@ -2022,6 +2027,10 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/health", get(api_health))
         .route("/api/status", get(api_status))
         .route("/api/config", get(get_config).put(config_admin::put_config))
+        .route(
+            "/api/config/raw",
+            get(config_admin::get_config_raw).put(config_admin::put_config_raw),
+        )
         .route("/api/config/defaults", get(config_defaults))
         .route("/api/config/schema", get(config_schema))
         .route(
@@ -2054,8 +2063,10 @@ pub(super) fn router(state: GatewayState) -> Router {
         )
         .route("/api/providers", get(models_admin::model_options))
         .route("/api/models", get(models_admin::model_options))
-        .route("/api/dashboard/themes", get(dashboard_themes))
-        .route("/api/dashboard/plugins", get(dashboard_plugins))
+        .route(
+            "/api/dashboard/plugins",
+            get(plugins_admin::dashboard_plugins),
+        )
         .route("/api/tools/toolsets", get(tools_toolsets))
         .route(
             "/api/tools/toolsets/{name}",
@@ -2185,7 +2196,10 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(logs::router())
         .merge(insights::router())
         .merge(git::router())
+        .merge(themes_admin::router())
         .merge(plugins_admin::router())
+        .merge(cron_admin::router())
+        .merge(profiles_fanout::router())
         .merge(custom_providers_admin::router())
         .merge(providers_admin::router())
         .with_state(state)
@@ -2960,59 +2974,6 @@ pub(super) fn model_options_payload(
     models_admin::model_options_payload(state, include_unconfigured, explicit_only)
 }
 
-const BUILTIN_THEMES: [(&str, &str, &str); 8] = [
-    (
-        "default",
-        "Hermes Teal",
-        "Classic dark teal — the canonical Hermes look",
-    ),
-    (
-        "default-large",
-        "Hermes Teal (Large)",
-        "Hermes Teal with bigger fonts and roomier spacing",
-    ),
-    (
-        "nous-blue",
-        "Nous Blue",
-        "Light mode — vivid Nous-blue accents on cream canvas",
-    ),
-    ("midnight", "Midnight", "Deep blue-violet with cool accents"),
-    ("ember", "Ember", "Warm crimson and bronze — forge vibes"),
-    ("mono", "Mono", "Clean grayscale — minimal and focused"),
-    (
-        "cyberpunk",
-        "Cyberpunk",
-        "Neon green on black — matrix terminal",
-    ),
-    (
-        "rose",
-        "Rosé",
-        "Soft pink and warm ivory — easy on the eyes",
-    ),
-];
-
-async fn dashboard_themes(State(state): State<GatewayState>) -> Json<Value> {
-    let raw = read_config(&state.profile_root).unwrap_or_default();
-    let config = document::merged_config(&raw).unwrap_or_else(|_| json!({}));
-    let active = config
-        .get("dashboard")
-        .and_then(|dashboard| dashboard.get("theme"))
-        .and_then(Value::as_str)
-        .filter(|theme| !theme.trim().is_empty())
-        .unwrap_or("default");
-    let themes: Vec<Value> = BUILTIN_THEMES
-        .iter()
-        .map(|(name, label, description)| {
-            json!({"name": name, "label": label, "description": description})
-        })
-        .collect();
-    Json(json!({"themes": themes, "active": active}))
-}
-
-async fn dashboard_plugins() -> Json<Value> {
-    Json(json!([]))
-}
-
 // ---------------------------------------------------------------------------
 // Tools / skills
 // ---------------------------------------------------------------------------
@@ -3263,6 +3224,8 @@ mod models_admin_tests;
 
 #[cfg(test)]
 mod ops_tests;
+#[cfg(test)]
+mod routes_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
