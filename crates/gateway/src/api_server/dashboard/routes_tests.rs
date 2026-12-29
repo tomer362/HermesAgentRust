@@ -64,6 +64,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
 fn init_repo(repo: &Path) {
     std::fs::create_dir_all(repo).unwrap();
     git(repo, &["init", "-q"]);
+    git(repo, &["config", "core.autocrlf", "false"]);
     git(repo, &["config", "user.email", "t@example.com"]);
     git(repo, &["config", "user.name", "Test"]);
 }
