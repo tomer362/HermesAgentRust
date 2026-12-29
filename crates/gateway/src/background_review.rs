@@ -469,7 +469,8 @@ impl ReviewTools {
             "memory" => self.memory.is_some(),
             skill_manage::TOOL => self.manage.is_some(),
             skills_tool::LIST_TOOL | skills_tool::VIEW_TOOL => true,
-            "read_file" | "search_files" => self.files.is_some(),
+            "read_file" => true,
+            "search_files" => self.files.is_some(),
             name if self.is_provider_tool(name) => true,
             name if self.is_extra_tool(name) => true,
             _ => false,
@@ -497,13 +498,25 @@ impl ToolDispatcher for ReviewTools {
         if !self.allowed(&call.name) {
             return Ok(ToolPreparation::Blocked(self.deny_message(&call.name)));
         }
-        let path = match call.name.as_str() {
-            "read_file" => Some(read_file::path(&call.arguments)),
-            "search_files" => Some(search_files::path(&call.arguments)),
-            _ => None,
-        };
-        if let Some(Err(error)) = path {
-            return Ok(ToolPreparation::Blocked(error.to_string()));
+        match call.name.as_str() {
+            "read_file" => {
+                if call
+                    .arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_none_or(|path| path.trim().is_empty())
+                {
+                    return Ok(ToolPreparation::Blocked(
+                        "expected a path inside the workspace or a profile skill file".to_owned(),
+                    ));
+                }
+            }
+            "search_files" => {
+                if let Err(error) = search_files::path(&call.arguments) {
+                    return Ok(ToolPreparation::Blocked(error.to_string()));
+                }
+            }
+            _ => {}
         }
         Ok(ToolPreparation::Ready(match call.name.as_str() {
             "memory" | skill_manage::TOOL => ToolEffect::External,
