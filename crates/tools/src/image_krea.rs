@@ -432,10 +432,8 @@ async fn submit_job(
                 model.id,
             )
         };
-        if status.as_u16() == 429 || status.is_server_error() {
-            if status.as_u16() == 429 {
-                failure = failure.fallback();
-            }
+        if status.as_u16() == 429 {
+            failure = failure.fallback();
         }
         return Err(failure);
     }

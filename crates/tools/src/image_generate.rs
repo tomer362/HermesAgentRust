@@ -434,12 +434,11 @@ impl ImageGenerate {
         {
             Ok(value) => Ok(value),
             Err(failure) => {
-                let has_sources = collect_sources(
+                let has_sources = !collect_sources(
                     arguments.get("image_url").and_then(Value::as_str),
                     arguments.get("reference_image_urls"),
                 )
-                .is_empty()
-                    == false;
+                .is_empty();
                 if failure.fallback_eligible && config.krea.fallback_to_fal && !has_sources {
                     match self
                         .generate_fal(arguments, config, prompt, aspect_ratio)
