@@ -151,7 +151,11 @@ fn groups_changed_rooms(
         | "groups.retry"
         | "groups.discard"
         | "groups.approve"
-        | "groups.peer.register" => Some(from_params()),
+        | "groups.peer.register"
+        | "groups.replicate" => Some(from_params()),
+        "groups.promote" | "groups.demote" => {
+            Some(from_pointer("/room/room_id").or_else(from_params))
+        }
         "groups.driver" => {
             let action = param_string(params, "action");
             if !matches!(

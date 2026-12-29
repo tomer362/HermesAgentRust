@@ -226,7 +226,10 @@ Follow-up depth over the opt-in cron scheduler daemon / gateway cron ticker
     fencing and no due-job tick, ESTOP skip; `crates/cli/tests/cron_daemon.rs`: hidden
     `cron drain-worker` CLI processes pending rows and fences dead owners.
   - `crates/cli/src/cron_scheduler.rs`: desktop ticker fallback roster/seam ticks local profiles
-    and own-home fallback when enumeration is empty.
+    and own-home fallback when enumeration is empty; standalone daemon queue-watch drain helper
+    (`drain_daemon_queue_watch`) drains handoff rows on queue/WAL movement between real-clock ticks
+    without re-evaluating due jobs, and `daemon_queue_watch_drains_changed_queue_without_ticking_due_jobs`
+    covers it deterministically.
 
 ## Remaining gaps / parity notes
 

@@ -77,15 +77,43 @@ compared with upstream `403e21026342e4fb5856fee10926213e10b9e678` (`approval/gat
 - Existing API integration coverage (`crates/cli/tests/gateway_tools.rs`,
   `gateway_runs.rs`, `gateway_responses.rs`) passes unchanged against the shared registry.
 
+## Follow-up extension: durable projections, coalescing, actor policy and room waiters
+
+- **Durable pending-approval projection** (`crates/sqlite/src/approval_queue.rs`,
+  `crates/gateway/src/approval.rs`): `SqliteApprovalQueue` persists request identity, tool/command,
+  scope flags, authority JSON, platform/chat/thread coordinates, sequence and lifecycle status
+  (`pending`/`resolved`/`timed_out`/`cancelled`) in `sessions.sqlite3`. Gateway router and API
+  server registries attach the projection (`ApprovalRegistry::with_queue`); registration,
+  answer, timeout, withdrawal, turn/session clear and shutdown write the matching transitions with
+  bounded retention/pruning. Live waits remain process-local.
+- **Identical-request coalescing** (`ApprovalRegistry::register_pending_coalesced` /
+  `wait_for_coalesced_leader`, `MessagingApprovalPrompt`): identical concurrent requests in one
+  session with the same answerer authority coalesce behind one card; `session`/`always`/`deny`
+  answers adopt the leader's decision, a `once` answer re-prompts followers exactly once, and a
+  follower timeout/cancel never withdraws the leader's prompt.
+- **`approval_actor` admin/slash policy and `approvers_only`** (`ApprovalAuthority`): parses
+  `approvals.approvers_only` plus platform `allow_admin_from`/`group_allow_admin_from` and
+  `user_allowed_commands`/`group_user_allowed_commands` (DM command fallback, retired command
+  aliases, wildcard vs explicit approver lists, requester-not-implicit-approver, admitted-deny,
+  listed approver/admin checks and admin-only command refusal wording). Exact button/typed choices
+  authorize through `check_for_choice`; `PendingApproval::is_approvers_only` and
+  `ApprovalRefusal::admin_only_command` expose the policy helpers adapters need.
+- **Hosted-room live approval waiters** (`crates/rpc/src/groups_approval.rs`,
+  `crates/rpc/src/groups.rs`): the process-local `HostedRoomApprovalRegistry` registers exact
+  `(room_id, member_id, task_id, execution_generation, request_id)` waiters; `groups.state`
+  projects pending approval actions, `groups.approve` resolves only exact coordinates with
+  `once`/`deny` (fail-closed `room_approval_not_pending` otherwise), and Stop/Retry/Discard/Disband
+  withdraw affected waiters. Async `wait_for_resolution` supports cancellation/timeout.
+
 ## Remaining gaps
 
-- Entries are process-local; durable pending approval projections, session-authority
-  execution generations/epoch fencing, background-child approval leases, coalescing identical
-  concurrent approvals, smart-approval/denial-breaker flows and approval plugin lifecycle hooks
-  are not ported.
-- `approval_actor` slash-policy admin lists and `approvers_only` peer-bot room semantics are not
-  ported; authority checks the requester, `approvals.approvers` and explicit admin ids passed by
-  callers.
+- Entries are process-local live waiters (projections are durable, but a restarted host does not
+  reattach waiters); session-authority execution generations/epoch fencing, background-child
+  approval leases, smart-approval/denial-breaker flows and approval plugin lifecycle hooks are not
+  ported.
+- Slash-policy admin lists are read for the approval's own chat scope on messaging authority
+  resolution; full relay/native platform-extra policy propagation and `approvers_only` silent
+  refusal in every peer-bot UI variant remain bounded.
 - Telegram/Matrix reaction-based approvals, Telegram callback-data "outside chat" validation,
   `approvals.discord_prompt_timeout` UI timers and platform-specific long-command full-command
   pre-send remain bounded; cards reuse the existing truncated preview rendering (long commands are

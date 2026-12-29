@@ -34,6 +34,7 @@ pub mod ntfy;
 pub mod pairing;
 pub mod platform;
 pub mod platform_lock;
+pub mod profile_routing;
 pub mod proxy;
 pub mod registry;
 pub mod router;

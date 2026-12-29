@@ -219,16 +219,36 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   RFC 2231/encoded-word/GBK/nested multipart email parsing, reconnect seen-UID snapshot and fatal
   handler notification; SQLite ledger/queue unit tests; CLI in-process cron event execution.
 
+## Follow-up extension: profile routing, durable admission and outbound lifecycle
+
+- **Profile routing for bare webhook routes** (`crates/gateway/src/profile_routing.rs`,
+  `crates/gateway/src/webhook.rs`): parses `gateway.profile_routes` (conjunctive matching,
+  specificity ordering, bot-profile scope, numeric id coercion, profile-name validation) and
+  resolves a bare route's `webhook:<route>` user id to its routed profile; explicit
+  `/p/<profile>/` prefixes still win. Routes resolve scripts/skills/cron/mirror/gh tokens, rate
+  limits, receipts and admission against that routed profile home. Disabled/malformed entries are
+  skipped.
+- **Atomic durable webhook admission** (`hermes_sqlite::SqliteWebhookLedger::claim_admission`,
+  `webhook.rs`): agent-mode routes claim delivery-id + `admitting` receipt in one SQLite
+  transaction before dispatch so a provider retry answers duplicate across adapter/process
+  restarts; failed admissions release the delivery id and settle `admission_failed` so the retry
+  processes again. `deliver_only`/`cron_job`/coalesced routes keep the in-memory replay guard.
+- **Outbound durable queue failure lifecycle** (`crates/gateway/src/webhook/outbound.rs`):
+  successful deliveries and terminal 3xx/4xx failures delete their durable row, while transport
+  failures, 5xx and retryable 408/425/429 keep the row for the next process's restart restore
+  drain (`outcome_is_terminal`).
+
 ## Remaining gaps
 
 - Webhook ingress: `/p/<profile>/` uses the routed profile home for scripts/skills/home
-  channel/cron/mirror/gh tokens, but the port still serves one launch profile's listener without
-  multiplexed profile adapter registries or shared-bot target routing. Coalescer snapshots live in
-  the base profile's ledger (routed profile is carried in the snapshot); full upstream durable
-  session-authority admission ledger, per-run receipt finalization/generation recovery and
-  paused-profile `profile_routes` refusal are not ported. Legacy body-only V1 signatures are
-  intentionally rejected. Dashboard auto-restart is a seam with a detached default process launcher
-  rather than the upstream restart-watcher PID/log lifecycle and live-session busy refusal.
+  channel/cron/mirror/gh tokens and bare routes now resolve `profile_routes`, but the port still
+  serves one launch profile's listener without multiplexed profile adapter registries or full
+  shared-bot target routing. Coalescer snapshots live in the base profile's ledger (routed profile
+  is carried in the snapshot); full upstream durable session-authority admission ledger, per-run
+  receipt finalization/generation recovery and paused-profile `profile_routes` refusal are not
+  ported. Legacy body-only V1 signatures are intentionally rejected. Dashboard auto-restart is a
+  seam with a detached default process launcher rather than the upstream restart-watcher PID/log
+  lifecycle and live-session busy refusal.
 - Outbound webhooks: idempotent registration bookkeeping across plugin force-reloads and
   multiplexed per-profile plugin managers remains process-local; durable queue rows re-resolve
   secrets from current profile config (a target removed before restart drops its stale rows).

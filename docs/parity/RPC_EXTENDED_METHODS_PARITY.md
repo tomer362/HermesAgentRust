@@ -67,4 +67,5 @@ and adds loopback/in-process tempdir coverage in `crates/rpc/tests/extended_meth
   watcher (`skin.changed` only on RPC config writes), live agent `/btw` fork,
   or stacked skills/bundles.
 - `tools.list` still reports only registry toolsets (no discovered MCP/plugin
-  tools); `groups.approve` remains fail-closed without a live waiter.
+  tools); `groups.approve` resolves a live exact-coordinate waiter and fails closed only when the
+  request no longer matches a pending hosted-room approval (see `crates/rpc/GAPS.md`).
