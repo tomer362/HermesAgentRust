@@ -70,12 +70,14 @@ mod plugin_git;
 mod plugin_install;
 mod plugin_lifecycle;
 mod plugin_packs;
+mod plugin_pm;
 mod plugin_probe;
 mod plugin_scan;
 mod plugin_store;
 mod plugin_updates;
 mod plugin_validate;
 mod plugins_cmd;
+mod pm_cmd;
 mod profile_alias;
 mod profile_cmd;
 mod profile_info;
@@ -715,6 +717,11 @@ enum Action {
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
+    },
+    /// Plan, install, remove, admit or verify Python dependencies through bounded PM.
+    Pm {
+        #[command(subcommand)]
+        action: pm_cmd::PmAction,
     },
     /// List, inspect, enable or disable installed plugins.
     Plugins {
@@ -1946,6 +1953,12 @@ enum PluginsAction {
         /// Exit non-zero when any error finding is reported.
         #[arg(long)]
         ci: bool,
+        /// Prepare declared Python dependencies through the bounded PM before probing.
+        #[arg(long)]
+        install_deps: bool,
+        /// Answer the Python dependency consent question non-interactively for doctor.
+        #[arg(long)]
+        yes_deps: bool,
     },
     /// Remove an installed plugin.
     #[command(visible_aliases = ["rm", "uninstall"])]
@@ -1993,7 +2006,7 @@ enum PluginsAction {
         /// Skip dependency consent (installs disabled).
         #[arg(long, conflicts_with = "yes_deps")]
         no_deps: bool,
-        /// Answer Python dependency consent yourself (Python dependency installation is not ported).
+        /// Answer Python dependency consent yourself (prepares declared Python deps through the bounded PM).
         #[arg(long, conflicts_with = "no_deps")]
         yes_deps: bool,
         /// Enable the plugin after install.
@@ -2013,6 +2026,9 @@ enum PluginsAction {
         /// Apply even when a security scan returns a caution verdict (one named plugin).
         #[arg(long, short = 'f')]
         force: bool,
+        /// Answer Python dependency consent for new/changed requirements on this update.
+        #[arg(long)]
+        yes_deps: bool,
     },
     /// Search the curated plugin catalog (local YAML directory or live JSON catalog).
     Search {
@@ -4514,6 +4530,10 @@ async fn run() -> Result<()> {
                 std::process::exit(code);
             }
         }
+        Action::Pm { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            pm_cmd::run(&root, action)?;
+        }
         Action::Plugins { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             match action {
@@ -4539,8 +4559,19 @@ async fn run() -> Result<()> {
                 PluginsAction::TrustUpdateUrl { name } => {
                     plugins_cmd::trust_update_url(&root, &name)?
                 }
-                PluginsAction::Doctor { target, ci } => {
-                    if !plugins_cmd::doctor(&root, &target, ci)? {
+                PluginsAction::Doctor {
+                    target,
+                    ci,
+                    install_deps,
+                    yes_deps,
+                } => {
+                    if !plugins_cmd::doctor_with_options(
+                        &root,
+                        &target,
+                        ci,
+                        install_deps,
+                        yes_deps,
+                    )? {
                         std::process::exit(1);
                     }
                 }
@@ -4596,8 +4627,13 @@ async fn run() -> Result<()> {
                     no_deps,
                     yes_deps,
                 )?,
-                PluginsAction::Update { name, yes, force } => {
-                    if !plugins_cmd::update(&root, name.as_deref(), yes, force)? {
+                PluginsAction::Update {
+                    name,
+                    yes,
+                    force,
+                    yes_deps,
+                } => {
+                    if !plugins_cmd::update(&root, name.as_deref(), yes, force, yes_deps)? {
                         std::process::exit(1);
                     }
                 }

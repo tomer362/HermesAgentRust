@@ -1171,7 +1171,13 @@ pub(crate) fn install(
     Ok(())
 }
 
-pub(crate) fn update(root: &Path, name: Option<&str>, yes: bool, force: bool) -> Result<bool> {
+pub(crate) fn update(
+    root: &Path,
+    name: Option<&str>,
+    yes: bool,
+    force: bool,
+    yes_deps: bool,
+) -> Result<bool> {
     if let Some(name) = name {
         if yes {
             bail!("--yes only applies to `hermes plugins update` with no name.");
@@ -1185,12 +1191,18 @@ pub(crate) fn update(root: &Path, name: Option<&str>, yes: bool, force: bool) ->
                 entry.name
             );
         }
-        crate::plugin_install::update_named(root, name, force, crate::plugin_install::is_tty())
+        crate::plugin_install::update_named_with_deps(
+            root,
+            name,
+            force,
+            crate::plugin_install::is_tty(),
+            yes_deps,
+        )
     } else {
         if force {
             bail!("--force applies to one named plugin: `hermes plugins update <name> --force`.");
         }
-        crate::plugin_updates::update_all(root, yes)
+        crate::plugin_updates::update_all(root, yes, yes_deps)
     }
 }
 
@@ -1206,8 +1218,19 @@ pub(crate) fn trust_update_url(root: &Path, name: &str) -> Result<()> {
     crate::plugin_updates::trust_update_url(root, name)
 }
 
+#[allow(dead_code)]
 pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
     crate::plugin_doctor::doctor(root, target, ci)
+}
+
+pub(crate) fn doctor_with_options(
+    root: &Path,
+    target: &str,
+    ci: bool,
+    install_deps: bool,
+    yes_deps: bool,
+) -> Result<bool> {
+    crate::plugin_doctor::doctor_with_options(root, target, ci, install_deps, yes_deps)
 }
 
 pub(crate) fn search(root: &Path, term: &str, json: bool) -> Result<()> {

@@ -37,6 +37,40 @@ COMMAND_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 PROVIDER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SECTION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+OBJECT_PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+OBJECT_PROVIDER_KINDS = {
+    "image_gen",
+    "video_gen",
+    "web_search",
+    "browser",
+    "terminal_environment",
+    "secret_source",
+    "tts",
+    "transcription",
+    "delegation",
+    "context_engine",
+    "context_reference",
+    "memory",
+}
+UNSUPPORTED_CTX_METHODS = {
+    "register_login_backend": "browser-vault fills hold a server-local context manager",
+    "register_browser_page_backend": "browser-vault fill scripts carry credentials that stay in the Hermes process",
+    "register_platform": "platform adapters run on the gateway's event loop with native SDK clients",
+    "register_platform_handler": "the handler factory receives the platform's native SDK client",
+    "register_telegram_handler": "the handler factory receives the native Telegram Application",
+    "register_slack_action_handler": "the callback receives native slack_bolt ack/body objects",
+    "register_dashboard_auth_provider": "dashboard auth is owned by the launch process, not a profile",
+    "register_approval_transport": "approval transports hold the live approval request/response channel",
+    "post_message": "the returned handle is bound to the gateway's event loop and live adapter",
+    "apost_message": "the returned handle is bound to the gateway's event loop and live adapter",
+    "fork_session": "the returned handle tracks a fork thread of the live session agent in the Hermes process",
+    "post_card": "the card is admitted on the gateway's event loop into a session it owns",
+    "apost_card": "the card is admitted on the gateway's event loop into a session it owns",
+    "set_config": "config writes are not exposed by the bounded plugin host",
+}
+SKIPPED_CTX_METHODS = {
+    "register_cli_command": "`hermes <command>` subcommands are wired into the local CLI parser",
+}
 
 
 class PluginHostUnsupported(RuntimeError):
@@ -142,6 +176,8 @@ class PluginState:
         self.skill_order: List[str] = []
         self.providers: Dict[str, Dict[str, Any]] = {}
         self.provider_order: List[str] = []
+        self.object_providers: Dict[tuple, Dict[str, Any]] = {}
+        self.object_provider_order: List[tuple] = []
         self.auxiliary_tasks: Dict[str, Dict[str, Any]] = {}
         self.auxiliary_task_order: List[str] = []
         self.sections: Dict[str, Dict[str, Any]] = {}
@@ -155,6 +191,7 @@ class RemotePluginContext:
         self._state = state
         self.manifest = types.SimpleNamespace(**manifest)
         self.plugin_id = state.plugin_key
+        self.profile_name = manifest.get("profile_name") if isinstance(manifest, dict) else None
 
     def _refuse(self, what: str) -> ValueError:
         return ValueError(f"Plugin '{self.manifest.name}' tried to register {what}.")
@@ -409,6 +446,140 @@ class RemotePluginContext:
 
     register_model_provider = register_provider
 
+    def _register_object_provider(
+        self,
+        kind: str,
+        provider: Any,
+        *,
+        name_attr: str = "name",
+        normalize: bool = True,
+    ) -> Registration:
+        if kind not in OBJECT_PROVIDER_KINDS:
+            raise self._refuse(f"unknown provider kind {kind!r}")
+        if provider is None or isinstance(provider, (str, bytes, int, float, bool, list, tuple, dict, set)):
+            raise self._refuse(f"{kind} provider without a provider object")
+        raw_name = getattr(provider, name_attr, None)
+        if callable(raw_name):
+            try:
+                raw_name = raw_name()
+            except Exception:
+                raw_name = None
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise self._refuse(f"{kind} provider with invalid {name_attr}")
+        name = raw_name.strip()
+        if normalize:
+            name = name.lower()
+        if not OBJECT_PROVIDER_NAME_RE.match(name) or ".." in name:
+            raise self._refuse(f"{kind} provider with invalid name {raw_name!r}")
+        methods: List[str] = []
+        for attr in dir(provider):
+            if attr.startswith("_"):
+                continue
+            try:
+                value = getattr(provider, attr)
+            except Exception:
+                continue
+            if callable(value):
+                methods.append(attr)
+        methods = sorted(set(methods))[:128]
+        attributes: Dict[str, Any] = {}
+        try:
+            names = sorted(vars(provider)) if hasattr(provider, "__dict__") else []
+        except Exception:
+            names = []
+        for attr in names[:32]:
+            if attr.startswith("_") or attr in methods:
+                continue
+            try:
+                value = getattr(provider, attr)
+            except Exception:
+                continue
+            if value is None or isinstance(value, (bool, int, float, str)):
+                clean = _json_safe(value)
+                if isinstance(clean, str) and len(clean) > 512:
+                    clean = clean[:512]
+                attributes[attr] = clean
+        descriptor = {
+            "kind": kind,
+            "name": name,
+            "type": type(provider).__name__,
+            "methods": methods,
+            "attributes": attributes,
+        }
+        key = (kind, name)
+        previous = self._state.object_providers.get(key)
+        self._state.object_providers[key] = {"descriptor": descriptor, "object": provider}
+        if previous is None:
+            self._state.object_provider_order.append(key)
+
+        def dispose() -> None:
+            current = self._state.object_providers.get(key)
+            if current is not None and current["object"] is provider:
+                self._state.object_providers.pop(key, None)
+                if key in self._state.object_provider_order:
+                    self._state.object_provider_order.remove(key)
+
+        return Registration(kind, name, dispose)
+
+    def register_image_gen_provider(self, provider: Any) -> Registration:
+        return self._register_object_provider("image_gen", provider)
+
+    def register_video_gen_provider(self, provider: Any) -> Registration:
+        return self._register_object_provider("video_gen", provider)
+
+    def register_web_search_provider(self, provider: Any) -> Registration:
+        return self._register_object_provider("web_search", provider)
+
+    def register_browser_provider(self, provider: Any) -> Registration:
+        return self._register_object_provider("browser", provider)
+
+    def register_terminal_environment_provider(self, provider: Any) -> Registration:
+        return self._register_object_provider("terminal_environment", provider)
+
+    def register_secret_source(self, source: Any) -> Registration:
+        return self._register_object_provider("secret_source", source, normalize=False)
+
+    def register_tts_provider(self, provider: Any) -> Registration:
+        return self._register_object_provider("tts", provider)
+
+    def register_transcription_provider(self, provider: Any) -> Registration:
+        return self._register_object_provider("transcription", provider)
+
+    def register_delegation_provider(self, provider: Any) -> Registration:
+        return self._register_object_provider("delegation", provider)
+
+    def register_context_engine(self, engine: Any) -> Registration:
+        return self._register_object_provider("context_engine", engine)
+
+    def register_context_reference(self, provider: Any) -> Registration:
+        return self._register_object_provider("context_reference", provider, name_attr="prefix")
+
+    def register_memory_provider(self, provider: Any) -> Registration:
+        return self._register_object_provider("memory", provider)
+
+    @property
+    def state(self) -> "RemotePluginState":
+        return RemotePluginState(self)
+
+    def emit(self, event: str, payload: Optional[Dict[str, Any]] = None) -> int:
+        if not isinstance(event, str) or not event.strip():
+            raise ValueError(f"Plugin '{self.plugin_id}' emit() requires a non-empty event name")
+        clean = event.strip()
+        if ":" in clean:
+            raise ValueError(
+                f"Plugin '{self.plugin_id}' may not emit namespaced event {event!r}: emit only the bare event name"
+            )
+        if payload is not None and not isinstance(payload, dict):
+            raise TypeError(f"Plugin '{self.plugin_id}' emit() payload must be a dict or None")
+        return self._runtime.dispatch_event(f"{self.plugin_id}:{clean}", payload or {})
+
+    def subscribe(self, event: str, callback: Callable[..., Any]) -> None:
+        if not isinstance(event, str) or not event.strip():
+            raise ValueError(f"Plugin '{self.manifest.name}' subscribe() requires a non-empty event name")
+        if not callable(callback):
+            raise TypeError(f"Plugin '{self.manifest.name}' subscribe() callback must be callable")
+        self._runtime.subscribe(self._state.plugin_key, event.strip(), callback)
+
     def register_auxiliary_task(
         self,
         key: str,
@@ -545,10 +716,81 @@ class RemotePluginContext:
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
+        if name in UNSUPPORTED_CTX_METHODS:
+            reason = UNSUPPORTED_CTX_METHODS[name]
+
+            def unsupported(*_args: Any, **_kwargs: Any) -> Any:
+                raise PluginHostUnsupported(
+                    f"ctx.{name}() cannot run in the plugin host: {reason}; "
+                    "the plugin loads only with plugins.isolation: in_process"
+                )
+
+            return unsupported
+        if name in SKIPPED_CTX_METHODS:
+            reason = SKIPPED_CTX_METHODS[name]
+
+            def skipped(*_args: Any, **_kwargs: Any) -> None:
+                sys.stderr.write(
+                    f"plugin worker: ctx.{name}() skipped ({reason})\n"
+                )
+                return None
+
+            return skipped
         raise AttributeError(
             f"'RemotePluginContext' object has no attribute {name!r}; this ctx surface is not supported by "
             "the bounded external plugin worker"
         )
+
+
+class RemotePluginState:
+    """``ctx.state``: profile-scoped durable JSON state owned by the host."""
+
+    def __init__(self, ctx: RemotePluginContext):
+        self._ctx = ctx
+        self._plugin_key = ctx._state.plugin_key
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("plugin state key must be a non-empty string")
+        return self._ctx._host_call(
+            "state_get",
+            {"plugin": self._plugin_key, "key": key.strip(), "default": _json_safe(default)},
+        )
+
+    def set(self, key: str, value: Any) -> None:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("plugin state key must be a non-empty string")
+        self._ctx._host_call(
+            "state_set",
+            {"plugin": self._plugin_key, "key": key.strip(), "value": _json_safe(value)},
+        )
+
+    def delete(self, key: str) -> bool:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("plugin state key must be a non-empty string")
+        return bool(
+            self._ctx._host_call(
+                "state_delete", {"plugin": self._plugin_key, "key": key.strip()}
+            )
+        )
+
+    def keys(self) -> List[str]:
+        value = self._ctx._host_call("state_keys", {"plugin": self._plugin_key})
+        return [str(item) for item in value] if isinstance(value, list) else []
+
+    def clear(self) -> None:
+        for key in self.keys():
+            self.delete(key)
+
+    def __getitem__(self, key: str) -> Any:
+        missing = object()
+        value = self.get(key, missing)
+        if value is missing:
+            raise KeyError(key)
+        return value
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self.set(key, value)
 
 
 class HostRuntime:
@@ -567,6 +809,8 @@ class HostRuntime:
         self.host_ids = itertools.count(1)
         self.stopped = threading.Event()
         self.pid = os.getpid()
+        self.event_subscribers: Dict[str, List[tuple]] = {}
+        self.event_lock = threading.Lock()
 
     def send(self, message: Dict[str, Any]) -> None:
         try:
@@ -603,6 +847,20 @@ class HostRuntime:
     def has_plugin(self, plugin_id: str) -> bool:
         with self.state_lock:
             return any(key == plugin_id or state.plugin_key == plugin_id for key, state in self.plugins.items())
+
+    def subscribe(self, plugin_key: str, event: str, callback: Callable[..., Any]) -> None:
+        with self.event_lock:
+            self.event_subscribers.setdefault(event, []).append((plugin_key, callback))
+
+    def dispatch_event(self, event: str, payload: Dict[str, Any]) -> int:
+        with self.event_lock:
+            subscribers = list(self.event_subscribers.get(event, []))
+        for _owner, callback in subscribers:
+            try:
+                _await_if_needed(callback(**payload))
+            except Exception as exc:  # noqa: BLE001 - subscriber failures are isolated
+                sys.stderr.write(f"plugin worker: event subscriber failed: {_bound(exc)}\n")
+        return len(subscribers)
 
     def host_call(self, method: str, params: Dict[str, Any], timeout: float = 30.0) -> Any:
         """Send a nested worker->host request and wait for the host's response."""
@@ -672,6 +930,10 @@ class HostRuntime:
                 result = self.op_command(params, request_id)
             elif method == "middleware":
                 result = self.op_middleware(params, request_id)
+            elif method == "provider_call":
+                result = self.op_provider_call(params, request_id)
+            elif method == "emit_event":
+                result = self.op_emit_event(params)
             elif method == "load":
                 result = self.op_load(params)
             elif method == "unload":
@@ -830,6 +1092,11 @@ class HostRuntime:
             "commands": [state.commands[name]["meta"] for name in state.command_order if name in state.commands],
             "skills": [state.skills[name] for name in state.skill_order if name in state.skills],
             "providers": [state.providers[name] for name in state.provider_order if name in state.providers],
+            "object_providers": [
+                state.object_providers[key]["descriptor"]
+                for key in state.object_provider_order
+                if key in state.object_providers
+            ],
             "auxiliary_tasks": [
                 state.auxiliary_tasks[name]
                 for name in state.auxiliary_task_order
@@ -947,6 +1214,48 @@ class HostRuntime:
                 errors.append(_error_payload(exc))
         return {"payload": _json_safe(current), "results": results, "errors": errors}
 
+    def op_provider_call(self, params: Dict[str, Any], request_id: Any) -> Any:
+        if self.was_cancelled(request_id):
+            raise PluginHostError("cancelled")
+        plugin_key = str(params.get("plugin") or "")
+        kind = str(params.get("kind") or "")
+        name = str(params.get("name") or "")
+        method = str(params.get("method") or "")
+        args = params.get("args")
+        kwargs = params.get("kwargs")
+        if not isinstance(args, list):
+            args = []
+        if not isinstance(kwargs, dict):
+            kwargs = {}
+        with self.state_lock:
+            state = self.plugins.get(plugin_key)
+            entry = None if state is None else state.object_providers.get((kind, name))
+            provider = None if entry is None else entry["object"]
+        if state is None:
+            raise PluginHostError(f"plugin {plugin_key!r} is not loaded")
+        if provider is None:
+            raise PluginHostError(f"plugin {kind} provider {name!r} is not registered")
+        target = getattr(provider, method, None)
+        if not callable(target):
+            raise PluginHostError(f"provider {name!r} has no callable method {method!r}")
+        try:
+            value = _await_if_needed(target(*args, **kwargs))
+        except BaseException as exc:  # noqa: BLE001 - plugin code is untrusted
+            raise PluginHostError(
+                f"Provider method failed: {type(exc).__name__}: {_bound(str(exc))}"
+            ) from exc
+        return _json_safe(value)
+
+    def op_emit_event(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        event = params.get("event")
+        payload = params.get("payload")
+        if not isinstance(event, str) or not event.strip():
+            raise PluginHostError("emit_event requires an event name")
+        if not isinstance(payload, dict):
+            payload = {}
+        count = self.dispatch_event(event.strip(), _json_safe(payload))
+        return {"count": count}
+
     def op_unload(self, params: Dict[str, Any]) -> Dict[str, Any]:
         plugin_key = str(params.get("plugin_key") or "")
         with self.state_lock:
@@ -959,6 +1268,13 @@ class HostRuntime:
                 except BaseException as exc:  # noqa: BLE001
                     errors.append(f"{type(exc).__name__}: {_bound(str(exc))}")
             self._evict_module(state.module_name)
+        with self.event_lock:
+            for event, entries in list(self.event_subscribers.items()):
+                remaining = [entry for entry in entries if entry[0] != plugin_key]
+                if remaining:
+                    self.event_subscribers[event] = remaining
+                else:
+                    self.event_subscribers.pop(event, None)
         return {"errors": errors}
 
     def op_shutdown(self, _params: Dict[str, Any]) -> Dict[str, Any]:

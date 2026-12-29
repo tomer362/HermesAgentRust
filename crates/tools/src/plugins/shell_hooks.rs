@@ -617,7 +617,7 @@ fn windows_script_argv(mut argv: Vec<String>) -> Vec<String> {
 
 async fn spawn(hook: &ShellHookSpec, payload: &Value) -> ShellHookRun {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let argv = match split_command_line(&expand_user(&hook.command)) {
         Some(argv) => argv,
@@ -665,26 +665,79 @@ async fn spawn(hook: &ShellHookSpec, payload: &Value) -> ShellHookRun {
             let _ = stdin.write_all(text.as_bytes()).await;
         });
     }
-    match tokio::time::timeout(Duration::from_secs(hook.timeout), child.wait_with_output()).await {
-        Ok(Ok(output)) => ShellHookRun {
-            returncode: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            timed_out: false,
-            elapsed: started.elapsed().as_secs_f64(),
-            error: None,
-            parsed: None,
-        },
-        Ok(Err(error)) => ShellHookRun::failed(error.to_string()),
-        Err(_) => ShellHookRun {
-            returncode: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: true,
-            elapsed: started.elapsed().as_secs_f64(),
-            error: None,
-            parsed: None,
-        },
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut output = Vec::new();
+        if let Some(mut stdout) = child_stdout {
+            let _ = stdout.read_to_end(&mut output).await;
+        }
+        output
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut output = Vec::new();
+        if let Some(mut stderr) = child_stderr {
+            let _ = stderr.read_to_end(&mut output).await;
+        }
+        output
+    });
+    match tokio::time::timeout(Duration::from_secs(hook.timeout), child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+            ShellHookRun {
+                returncode: status.code(),
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                timed_out: false,
+                elapsed: started.elapsed().as_secs_f64(),
+                error: None,
+                parsed: None,
+            }
+        }
+        Ok(Err(error)) => {
+            let _ = child.start_kill();
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+            ShellHookRun {
+                returncode: None,
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                timed_out: false,
+                elapsed: started.elapsed().as_secs_f64(),
+                error: Some(error.to_string()),
+                parsed: None,
+            }
+        }
+        Err(_) => {
+            let pid = child.id();
+            if let Some(pid) = pid {
+                super::process::signal_process_group(pid, false);
+            }
+            if tokio::time::timeout(Duration::from_millis(250), child.wait())
+                .await
+                .is_err()
+            {
+                if let Some(pid) = pid {
+                    super::process::signal_process_group(pid, true);
+                }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            } else if let Some(pid) = pid {
+                super::process::signal_process_group(pid, true);
+            }
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+            ShellHookRun {
+                returncode: None,
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                timed_out: true,
+                elapsed: started.elapsed().as_secs_f64(),
+                error: None,
+                parsed: None,
+            }
+        }
     }
 }
 

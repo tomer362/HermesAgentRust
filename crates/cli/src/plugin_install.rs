@@ -414,10 +414,12 @@ pub(crate) fn plugin_surface(
     surface.insert("capabilities", capabilities);
     surface.insert("tools", list(manifest, &["provides_tools"]));
     surface.insert("hooks", list(manifest, &["provides_hooks", "hooks"]));
-    surface.insert(
-        "python_dependencies",
-        list(manifest, &["python_dependencies"]),
-    );
+    let python_dependencies: BTreeSet<String> =
+        match hermes_tools::plugins::pm::read_python_declaration(tree) {
+            Ok(declaration) => declaration.install_requirements().into_iter().collect(),
+            Err(_) => list(manifest, &["python_dependencies"]),
+        };
+    surface.insert("python_dependencies", python_dependencies);
     surface.insert("requires_auth", list(manifest, &["requires_auth"]));
     surface.insert("oauth", oauth);
     let mut desktop = BTreeSet::new();
@@ -486,10 +488,16 @@ fn confirm_surface_delta(
     sha: &str,
     delta: &BTreeMap<&'static str, Vec<String>>,
     interactive: bool,
+    allow_python_dependencies: bool,
 ) -> Result<()> {
-    if delta.is_empty() {
+    let mut effective = delta.clone();
+    if allow_python_dependencies {
+        effective.remove("python_dependencies");
+    }
+    if effective.is_empty() {
         return Ok(());
     }
+    let delta = &effective;
     let lines = surface_delta_lines(delta);
     if interactive {
         println!(
@@ -563,35 +571,87 @@ pub(crate) fn check_installed_removed(
 fn print_outcome(
     root: &Path,
     outcome: &InstallOutcome,
-    enable: Option<bool>,
-    no_deps: bool,
-    quiet: bool,
+    options: &InstallOptions<'_>,
 ) -> Result<()> {
-    if quiet {
+    let quiet = options.quiet;
+    if !quiet {
+        println!(
+            "\u{2713} Plugin {} installed to {}",
+            outcome.name,
+            outcome.target.display()
+        );
+    }
+    let enable_now = options.enable == Some(true);
+    if options.no_deps {
+        if enable_now {
+            bail!(
+                "Plugin '{}' was installed but --no-deps cannot enable it; run `hermes plugins enable {}` after resolving dependencies.",
+                outcome.name,
+                outcome.name
+            );
+        }
+        if !quiet {
+            println!("--no-deps: skipping dependency consent; the plugin stays disabled.");
+        }
         return Ok(());
     }
-    println!(
-        "\u{2713} Plugin {} installed to {}",
-        outcome.name,
-        outcome.target.display()
-    );
-    let enable_now = enable == Some(true);
-    if no_deps && enable_now {
-        bail!(
-            "Plugin '{}' was installed but --no-deps cannot enable it; run `hermes plugins enable {}` after resolving dependencies.",
-            outcome.name,
-            outcome.name
-        );
+    if !enable_now && !options.yes_deps {
+        if !quiet {
+            println!(
+                "Plugin installed but not enabled. Run `hermes plugins enable {}` to activate.",
+                outcome.name
+            );
+        }
+        return Ok(());
     }
-    if no_deps {
-        println!("--no-deps: skipping dependency consent; the plugin stays disabled.");
-    } else if enable_now {
-        crate::plugins_cmd::toggle_plugin(root, &outcome.name, true)?;
-    } else {
-        println!(
-            "Plugin installed but not enabled. Run `hermes plugins enable {}` to activate.",
-            outcome.name
-        );
+    let gate = crate::plugin_pm::prepare_install_dependencies(
+        root,
+        &outcome.name,
+        &outcome.target,
+        options.yes_deps,
+        is_tty(),
+    )?;
+    match gate {
+        crate::plugin_pm::DependencyGate::Ready {
+            installed,
+            warnings,
+        } => {
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            if !installed.is_empty() && !quiet {
+                println!(
+                    "\u{2713} Python dependencies admitted: {}",
+                    installed.join(", ")
+                );
+            }
+            if enable_now {
+                crate::plugins_cmd::toggle_plugin(root, &outcome.name, true)?;
+            } else if !quiet {
+                println!(
+                    "Plugin installed but not enabled. Run `hermes plugins enable {}` to activate.",
+                    outcome.name
+                );
+            }
+        }
+        crate::plugin_pm::DependencyGate::Skipped { reason, warnings } => {
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            if !quiet {
+                if enable_now {
+                    println!(
+                        "\u{2717} Cannot enable {}: {reason}. The plugin stays installed but disabled; resolve dependencies and run `hermes plugins enable {}`.",
+                        outcome.name, outcome.name
+                    );
+                } else {
+                    println!(
+                        "Plugin installed but not enabled ({reason}). Run `hermes plugins enable {}` after resolving dependencies.",
+                        outcome.name
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -604,11 +664,6 @@ pub(crate) fn install(
     let identifier = identifier.trim();
     if identifier.is_empty() {
         bail!("hermes plugins install needs a local plugin directory, catalog name, or Git URL.");
-    }
-    if options.yes_deps {
-        bail!(
-            "hermes plugins install --yes-deps is not ported yet: plugin Python dependency installation is not supported by this port. Use --no-deps to install the plugin disabled, or install a dependency-free plugin."
-        );
     }
     if options.reference.is_some() && local_identifier(identifier).is_some() {
         bail!(
@@ -664,13 +719,7 @@ fn install_local_directory(
     }
     let _ = copy_example_files(&target);
     let outcome = InstallOutcome { target, name };
-    print_outcome(
-        root,
-        &outcome,
-        options.enable,
-        options.no_deps,
-        options.quiet,
-    )?;
+    print_outcome(root, &outcome, &options)?;
     Ok(outcome)
 }
 
@@ -714,13 +763,7 @@ fn install_local_archive(
     }
     let _ = copy_example_files(&target);
     let outcome = InstallOutcome { target, name };
-    print_outcome(
-        root,
-        &outcome,
-        options.enable,
-        options.no_deps,
-        options.quiet,
-    )?;
+    print_outcome(root, &outcome, &options)?;
     Ok(outcome)
 }
 
@@ -821,13 +864,7 @@ fn install_catalog_entry(
     }
     let _ = copy_example_files(&target);
     let outcome = InstallOutcome { target, name };
-    print_outcome(
-        root,
-        &outcome,
-        options.enable,
-        options.no_deps,
-        options.quiet,
-    )?;
+    print_outcome(root, &outcome, &options)?;
     Ok(outcome)
 }
 
@@ -926,13 +963,7 @@ fn install_git_source(
     }
     let _ = copy_example_files(&target);
     let outcome = InstallOutcome { target, name };
-    print_outcome(
-        root,
-        &outcome,
-        options.enable,
-        options.no_deps,
-        options.quiet,
-    )?;
+    print_outcome(root, &outcome, &options)?;
     Ok(outcome)
 }
 
@@ -1158,11 +1189,24 @@ fn collect_and_carry(
 
 /// Update one installed plugin under the per-plugin updater lock. Returns `true` when the
 /// installed tree moved.
+#[allow(dead_code)]
 pub(crate) fn update_named(
     root: &Path,
     name: &str,
     force: bool,
     interactive: bool,
+) -> Result<bool> {
+    update_named_with_deps(root, name, force, interactive, false)
+}
+
+/// Update one plugin and run the post-update Python dependency admission gate. `yes_deps`
+/// answers the dependency consent question for non-interactive callers.
+pub(crate) fn update_named_with_deps(
+    root: &Path,
+    name: &str,
+    force: bool,
+    interactive: bool,
+    yes_deps: bool,
 ) -> Result<bool> {
     let Some((dir_name, _dir, _manifest)) =
         crate::plugins_cmd::installed_plugin_for_command(root, name)
@@ -1170,7 +1214,11 @@ pub(crate) fn update_named(
         crate::plugins_cmd::plugin_not_found(name);
     };
     let _lock = crate::plugin_cadence::PluginUpdateLock::acquire(root, &dir_name)?;
-    update_named_inner(root, name, force, interactive)
+    let changed = update_named_inner(root, name, force, interactive, yes_deps)?;
+    if changed {
+        crate::plugin_pm::admit_after_update(root, name, interactive, yes_deps)?;
+    }
+    Ok(changed)
 }
 
 /// Unattended update path (update-all / gateway auto-apply): under the per-plugin lock, refuse a
@@ -1186,10 +1234,16 @@ pub(crate) fn update_named_unattended(root: &Path, name: &str) -> Result<bool> {
     if crate::plugin_cadence::held_with_ref(record_value.as_ref()) {
         bail!("{}", crate::plugin_cadence::held_with_ref_message(name));
     }
-    update_named_inner(root, name, false, false)
+    update_named_inner(root, name, false, false, false)
 }
 
-fn update_named_inner(root: &Path, name: &str, force: bool, interactive: bool) -> Result<bool> {
+fn update_named_inner(
+    root: &Path,
+    name: &str,
+    force: bool,
+    interactive: bool,
+    yes_deps: bool,
+) -> Result<bool> {
     let Some((dir_name, dir, manifest)) =
         crate::plugins_cmd::installed_plugin_for_command(root, name)
     else {
@@ -1212,6 +1266,7 @@ fn update_named_inner(root: &Path, name: &str, force: bool, interactive: bool) -
             &record,
             interactive,
             force,
+            yes_deps,
         );
     }
     if record.get("pinned").and_then(Value::as_bool) == Some(true) {
@@ -1243,6 +1298,7 @@ fn update_named_inner(root: &Path, name: &str, force: bool, interactive: bool) -
             Path::new(local),
             force,
             interactive,
+            yes_deps,
         );
     }
     if let Some(source) = &recorded_source
@@ -1257,6 +1313,7 @@ fn update_named_inner(root: &Path, name: &str, force: bool, interactive: bool) -
             Path::new(archive),
             force,
             interactive,
+            yes_deps,
         );
     }
     if let Some(saved_url) = record
@@ -1275,6 +1332,7 @@ fn update_named_inner(root: &Path, name: &str, force: bool, interactive: bool) -
             saved_url,
             force,
             interactive,
+            yes_deps,
         );
     }
     if dir.join(".git").exists() {
@@ -1287,6 +1345,7 @@ fn update_named_inner(root: &Path, name: &str, force: bool, interactive: bool) -
             &record,
             force,
             interactive,
+            yes_deps,
         );
     }
     if let Some(source) = recorded_source {
@@ -1372,6 +1431,7 @@ fn update_local(
     source_path: &Path,
     force: bool,
     interactive: bool,
+    _yes_deps: bool,
 ) -> Result<bool> {
     if !source_path.is_dir() {
         bail!(
@@ -1423,6 +1483,7 @@ fn update_archive(
     archive: &Path,
     force: bool,
     interactive: bool,
+    _yes_deps: bool,
 ) -> Result<bool> {
     if !archive.is_file() {
         bail!(
@@ -1487,6 +1548,7 @@ fn update_catalog(
     record: &Map<String, Value>,
     interactive: bool,
     force: bool,
+    yes_deps: bool,
 ) -> Result<bool> {
     let block = catalog_block(record).unwrap_or_default();
     let catalog_name = block
@@ -1565,7 +1627,9 @@ fn update_catalog(
     let old_surface = plugin_surface(manifest, dir);
     let new_surface = plugin_surface(&new_manifest, &stage);
     let delta = surface_delta(&old_surface, &new_surface);
-    if let Err(error) = confirm_surface_delta(&catalog_name, &entry_sha, &delta, interactive) {
+    if let Err(error) =
+        confirm_surface_delta(&catalog_name, &entry_sha, &delta, interactive, yes_deps)
+    {
         return Err(cleanup(error));
     }
     let old_revision = block
@@ -1637,6 +1701,7 @@ fn update_git_pull(
     record: &Map<String, Value>,
     force: bool,
     interactive: bool,
+    yes_deps: bool,
 ) -> Result<bool> {
     let plugins_dir = root.join("plugins");
     let temp_parent = plugins_dir.join(format!(".update-{}", uuid::Uuid::new_v4().simple()));
@@ -1672,7 +1737,7 @@ fn update_git_pull(
     let old_surface = plugin_surface(manifest, dir);
     let new_surface = plugin_surface(&new_manifest, &stage);
     let delta = surface_delta(&old_surface, &new_surface);
-    if let Err(error) = confirm_surface_delta(name, "", &delta, interactive) {
+    if let Err(error) = confirm_surface_delta(name, "", &delta, interactive, yes_deps) {
         plugin_store::remove_stage(&temp_parent);
         return Err(error);
     }
@@ -1730,6 +1795,7 @@ fn update_from_feed(
     saved_url: &str,
     force: bool,
     interactive: bool,
+    yes_deps: bool,
 ) -> Result<bool> {
     update_manifest_error(record, manifest)?;
     let feed = fetch_feed(saved_url)?;
@@ -1782,7 +1848,7 @@ fn update_from_feed(
         let old_surface = plugin_surface(manifest, dir);
         let new_surface = plugin_surface(&new_manifest, &stage);
         let delta = surface_delta(&old_surface, &new_surface);
-        if let Err(error) = confirm_surface_delta(name, &feed_git, &delta, interactive) {
+        if let Err(error) = confirm_surface_delta(name, &feed_git, &delta, interactive, yes_deps) {
             plugin_store::remove_stage(&temp_parent);
             return Err(error);
         }
@@ -1870,7 +1936,9 @@ fn update_from_feed(
         let old_surface = plugin_surface(manifest, dir);
         let new_surface = plugin_surface(&new_manifest, &stage);
         let delta = surface_delta(&old_surface, &new_surface);
-        if let Err(error) = confirm_surface_delta(name, &expected_sha, &delta, interactive) {
+        if let Err(error) =
+            confirm_surface_delta(name, &expected_sha, &delta, interactive, yes_deps)
+        {
             plugin_store::remove_stage(&stage);
             return Err(error);
         }
@@ -1936,6 +2004,7 @@ fn update_from_feed(
             record,
             force,
             interactive,
+            yes_deps,
         );
     }
     if let Some(notes) = &feed.notes_url {

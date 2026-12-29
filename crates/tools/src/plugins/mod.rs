@@ -34,8 +34,11 @@
 //! full LLM/state/delegation facades, event-bus emit/subscribe and the remote Git/catalog package
 //! manager remain recorded gaps in `GAPS.md`.
 pub mod host;
+pub mod in_process;
 pub mod isolation;
 pub mod manifest;
+pub mod pm;
+mod process;
 pub mod runtime;
 pub mod shell_hooks;
 pub mod worker;
@@ -45,9 +48,13 @@ mod tests;
 
 pub use host::{
     DiagnosticLevel, HostToolDispatch, MAX_PLUGIN_TOOL_RESULT_CHARS, MiddlewareOutcome,
-    PluginCommandRegistration, PluginDiagnostic, PluginHost, PluginProviderRegistration,
-    PluginRuntimeOptions, PluginSkillRegistration, PluginSystemPromptSection, PluginTool,
-    PluginToolRegistration, attach_host_to_tools, attach_profile_plugins, is_builtin_tool_name,
+    PluginCommandRegistration, PluginDiagnostic, PluginHost, PluginObjectProviderRegistration,
+    PluginProviderRegistration, PluginRuntimeOptions, PluginSkillRegistration,
+    PluginSystemPromptSection, PluginTool, PluginToolRegistration, attach_host_to_tools,
+    attach_profile_plugins, is_builtin_tool_name,
+};
+pub use in_process::{
+    IN_PROCESS_ENV_MARKER, IN_PROCESS_PROTOCOL, InProcessRuntimeStatus, build_in_process_env,
 };
 pub use isolation::{IsolationReport, IsolationVerdict, audit_plugin_dir};
 pub use manifest::{
@@ -57,6 +64,16 @@ pub use manifest::{
     load_order, manifest_file, normalize_platform, parse_manifest, platform_matches,
     validate_plugin_dir,
 };
+pub use pm::{
+    PmAction, PmAdmission, PmCommand, PmCommandOutput, PmError, PmOptions, PmOutcome, PmPlan,
+    PmPlanStep, PmRunner, PmState, ProcessPmRunner, PythonDeclaration, RequirementPolicy,
+    admit_plugin, admit_plugin_dir, admit_requirements, build_pm_env, install_plugin_dependencies,
+    install_requirements, normalized_requirement_name, plan_plugin_install, plan_plugin_verify,
+    plan_requirements, pm_environment_dir, pm_root, pm_state_path, pm_venv_python,
+    read_python_declaration, remove_requirements, validate_requirement_spec,
+    verify_plugin_dependencies, verify_requirements_only,
+};
+pub use process::process_exists;
 pub use runtime::ProfileHookRuntime;
 pub use shell_hooks::{
     ALLOWLIST_FILENAME, ShellHookHooks, ShellHookRun, ShellHookSpec, find_approval, is_tool_event,

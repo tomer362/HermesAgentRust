@@ -551,7 +551,7 @@ fn check_manifest(manifest: &Value, dir: &Path, report: &mut ValidationReport, p
         if init_text.trim().is_empty() {
             report.add("capability probe", true, "skipped (empty __init__.py)");
         } else {
-            match run_capability_probe_in_home(dir, kind, manifest, None) {
+            match run_capability_probe_in_home(dir, kind, manifest, None, None) {
                 Err(error) => report.add("capability probe", false, error),
                 Ok(recorded) => {
                     if recorded.providers.is_empty() {

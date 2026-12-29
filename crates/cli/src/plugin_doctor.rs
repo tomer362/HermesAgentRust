@@ -297,6 +297,7 @@ fn declared_python_requirements(
 fn check_manifest_v2(
     manifest: &Value,
     dir: &Path,
+    root: &Path,
     errors: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) {
@@ -362,7 +363,28 @@ fn check_manifest_v2(
     }
     let requirements = declared_python_requirements(manifest, dir, errors);
     if !requirements.is_empty() {
-        match unsatisfied_python_requirements(&requirements) {
+        let declaration = hermes_tools::plugins::pm::PythonDeclaration {
+            requirements: requirements.clone(),
+            requires_python: None,
+            pyproject: None,
+            pyproject_installs: false,
+            external: valid_python_runtime(manifest),
+        };
+        let plugin_name = manifest.get("name").and_then(Value::as_str);
+        let admission =
+            hermes_tools::plugins::pm::admit_requirements(plugin_name, &declaration, None);
+        for warning in admission.warnings {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        for error in admission.errors {
+            let message = format!("Python dependency admission refused: {error}");
+            if !errors.contains(&message) {
+                errors.push(message);
+            }
+        }
+        match unsatisfied_python_requirements(Some(root), &requirements) {
             Ok(missing) if !missing.is_empty() => errors.push(format!(
                 "Unsatisfied Python requirements in this runtime: {} — install and enable the plugin with hermes plugins. For an enabled plugin, run hermes pm repair, then restart Hermes.",
                 missing.join(", ")
@@ -518,7 +540,19 @@ fn report_probe(
 }
 
 /// Print the doctor report for `target` and return whether it passed.
+#[allow(dead_code)]
 pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
+    doctor_with_options(root, target, ci, false, false)
+}
+
+/// Doctor with explicit Python dependency preparation (`--install-deps` / `--yes-deps`).
+pub(crate) fn doctor_with_options(
+    root: &Path,
+    target: &str,
+    ci: bool,
+    install_deps: bool,
+    yes_deps: bool,
+) -> Result<bool> {
     let path = match resolve_plugin_path(root, target) {
         Ok(path) => path,
         Err(message) => {
@@ -582,6 +616,45 @@ pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
         }
     }
     warnings.extend(report.warnings.iter().cloned());
+    if (install_deps || yes_deps)
+        && let Some(manifest) = &manifest
+    {
+        let name = manifest
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                check_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("plugin")
+                    .to_owned()
+            });
+        match crate::plugin_pm::install_deps_for_doctor(
+            root,
+            &name,
+            &check_dir,
+            crate::plugin_pm::interactive(),
+            yes_deps,
+        ) {
+            Ok(outcome) => {
+                for warning in &outcome.warnings {
+                    if !warnings.contains(warning) {
+                        warnings.push(warning.clone());
+                    }
+                }
+                if !outcome.no_op {
+                    println!(
+                        "  python dependencies: prepared ({} step(s))",
+                        outcome.executed_steps.len()
+                    );
+                }
+            }
+            Err(error) => errors.push(format!("Python dependency install failed: {error:#}")),
+        }
+    }
     if let Some(manifest) = &manifest {
         if let Some(raw) = manifest.get("manifest_version").and_then(Value::as_i64)
             && raw > crate::plugin_store::SUPPORTED_MANIFEST_VERSION
@@ -591,7 +664,7 @@ pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
                 crate::plugin_store::SUPPORTED_MANIFEST_VERSION
             ));
         }
-        check_manifest_v2(manifest, &check_dir, &mut errors, &mut warnings);
+        check_manifest_v2(manifest, &check_dir, root, &mut errors, &mut warnings);
         for key in ["provides_tools", "provides_hooks"] {
             if let Some(value) = manifest.get(key)
                 && !value.is_array()
@@ -641,6 +714,7 @@ pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
                     &kind,
                     &manifest_value,
                     Some(&staged.home),
+                    Some(root),
                 ) {
                     Err(error) => errors.push(error),
                     Ok(recorded) => {
