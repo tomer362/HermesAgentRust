@@ -1700,6 +1700,30 @@ fn metadata_str(meta: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Actionable DCR refusal messages matching upstream `humanize_oauth_registration_error`
+/// (404 = provider has no RFC 7591 registration, typical for Google hosted MCP servers; 403 =
+/// allowlisted/pre-approved clients, with Figma's exact `client_name` quirk called out).
+fn registration_failure_message(
+    server_name: &str,
+    server_url: &str,
+    status: u16,
+    detail: &str,
+) -> String {
+    match status {
+        404 => format!(
+            "'{server_name}' does not support automatic client registration — the registration request returned 404 (typical for Google's hosted Gmail/Drive MCP servers and other providers without RFC 7591 dynamic client registration). Create an OAuth client for this provider and add it under config.yaml as `oauth: {{client_id: ..., client_secret: ...}}`, then re-run:\n  hermes mcp login {server_name}"
+        ),
+        403 if figma_remote_mcp(server_name, server_url) => format!(
+            "'{server_name}' is Figma's remote MCP — DCR is allowlisted by exact client_name (\"{}\" and \"{}\" work; most other names 403). Hermes defaults to client_name: \"{}\" automatically. If you set oauth.client_name yourself, change it to one of those, or clear it and re-run:\n  hermes mcp login {server_name}",
+            FIGMA_DCR_CLIENT_NAME, "Codex", FIGMA_DCR_CLIENT_NAME
+        ),
+        403 => format!(
+            "'{server_name}' only allows pre-approved OAuth clients — it rejected client registration (403), so no browser flow can start. Options: set oauth.client_name to a name the provider allowlists, add a pre-registered client (oauth: {{client_id: ..., client_secret: ...}}), or use the provider's stdio / API-key / local server instead."
+        ),
+        _ => format!("OAuth client registration rejected (HTTP {status}): {detail}"),
+    }
+}
+
 fn cached_client_redirect(info: &Value) -> (Option<String>, Option<u16>) {
     let mut uri = None;
     let mut port = None;
@@ -1731,6 +1755,7 @@ async fn ensure_client_registration(
     oauth: &OAuthConfig,
     meta: &Map<String, Value>,
     client_name: &str,
+    server_url: &str,
     redirect_uri: Option<&str>,
     redirect_uris: &[String],
     grant_types: &[&str],
@@ -1858,22 +1883,12 @@ async fn ensure_client_registration(
             .and_then(Value::as_str)
             .unwrap_or("");
         let detail = super::content::sanitize_error(detail);
-        return Err(if matches!(status.as_u16(), 403 | 404) {
-            format!(
-                "'{client_name}' only allows pre-approved OAuth clients or does not support dynamic client registration (HTTP {}); add oauth.client_id (and client_secret if required), then re-run `hermes mcp login {client_name}`{}",
-                status.as_u16(),
-                if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({detail})")
-                }
-            )
-        } else {
-            format!(
-                "OAuth client registration rejected (HTTP {}): {detail}",
-                status.as_u16()
-            )
-        });
+        return Err(registration_failure_message(
+            client_name,
+            server_url,
+            status.as_u16(),
+            &detail,
+        ));
     }
     if !value.is_object()
         || value
@@ -2417,6 +2432,7 @@ async fn login_browser_inner(
             oauth,
             meta,
             server_name,
+            server_url,
             Some(&redirect_uri),
             &redirect_uris,
             &["authorization_code", "refresh_token"],
@@ -2650,6 +2666,7 @@ async fn login_device_inner(
         oauth,
         meta,
         server_name,
+        server_url,
         None,
         &[redirect_uri],
         &[DEVICE_GRANT, "refresh_token"],
@@ -3165,5 +3182,45 @@ mod tests {
         assert_eq!(none.code.as_deref(), Some("xyz"));
         assert!(parse_pasted_redirect("https://example.test/callback").is_err());
         assert!(parse_pasted_redirect("").is_err());
+    }
+
+    #[test]
+    fn registration_refusal_messages_are_provider_actionable() {
+        let not_found = registration_failure_message(
+            "gmail",
+            "https://gmailmcp.googleapis.com/mcp",
+            404,
+            "not found",
+        );
+        assert!(
+            not_found.contains("does not support automatic client registration"),
+            "{not_found}"
+        );
+        assert!(not_found.contains("hermes mcp login gmail"), "{not_found}");
+
+        let figma =
+            registration_failure_message("figma", "https://mcp.figma.com/mcp", 403, "forbidden");
+        assert!(figma.contains("Claude Code"), "{figma}");
+        assert!(figma.contains("client_name"), "{figma}");
+
+        let generic = registration_failure_message(
+            "other",
+            "https://mcp.example.test/mcp",
+            403,
+            "forbidden secret-body",
+        );
+        assert!(generic.contains("pre-approved OAuth clients"), "{generic}");
+        assert!(!generic.contains("secret-body"), "{generic}");
+
+        let other_status = registration_failure_message(
+            "other",
+            "https://mcp.example.test/mcp",
+            500,
+            "server error",
+        );
+        assert!(
+            other_status.contains("OAuth client registration rejected (HTTP 500)"),
+            "{other_status}"
+        );
     }
 }

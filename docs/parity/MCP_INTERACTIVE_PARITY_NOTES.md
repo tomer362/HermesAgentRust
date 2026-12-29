@@ -364,6 +364,68 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   refresh/fail-closed test; `crates/rpc/tests/mcp_interactive_rpc.rs`
   covers the RPC pending/respond/cancel/error seam; unit tests live in `host.rs`.
 
+## Implemented (lazy schema-cache startup, MCP lifecycle surfaces, dashboard OAuth callbacks and supervisor cooldown)
+
+- **Lazy schema-cache startup** (`tools/src/mcp/lazy.rs`, `config.rs`, `registry.rs`, `session.rs`):
+  - `mcp_servers.<name>.lazy: true` registers filtered cached tools and generated
+    resource/prompt/event utility tools from `HERMES_HOME/cache/mcp_schema_cache.json` without
+    spawning a child or connecting; a missing/stale/corrupt cache entry falls back to eager
+    discovery. Cached schemas pass through the same adaptation/sanitization/built-in collision
+    filtering as live discovery, utility rows are limited to known handler keys allowed by the
+    current config, and cached `trust`/read-only metadata keeps untrusted write approval gates.
+  - `LazyMcpServer` connects single-flight on the first native/utility call (reusing the live
+    client afterwards, replacing a closed client, and reaping it on `shutdown_sessions`), with the
+    session's sampling/elicitation/progress/call-context options attached.
+- **Shared lifecycle/probe surface** (`tools/src/mcp/manage.rs`, `cli/src/mcp_cmd.rs`, `rpc/src/mcp.rs`):
+  - `manage` owns safe server summaries (redacted URLs, args/env key names, quarantine/token
+    presence), validated add from explicit config/catalog id/built-in preset (`4090` duplicate,
+    `4063` config/preset, `4001` suspicious), `.env`-backed `set_api_key` (Bearer normalization,
+    stdio env references), enable toggle, whole-map replace, remove, cached runtime status, and the
+    bounded live probe with per-tool schema size estimates.
+  - `hermes mcp test` now reports advertised resources (URIs/names, bounded to 10) and prompts in
+    addition to tools; the probe honors `tools.resources`/`tools.prompts` and `initialize`
+    capability gates.
+  - RPC adds `mcp.servers.add`, `mcp.servers.set_api_key`, `mcp.servers.test`,
+    `mcp.servers.remove` and `mcp.servers.status` (cached session/lazy state, no spawn, credential
+    safe) with upstream error codes and ok/false test envelopes (OAuth token presence check).
+  - Config manifests parse and validate the additive `suggest` block (`keywords`/`hosts`
+    normalized lowercase, bounded `applications` labels, at most 6 single-line `examples`,
+    `requires_app` requiring applications); it is exposed in CLI/RPC catalog JSON.
+- **Dashboard MCP OAuth callback seam** (`tools/src/mcp/oauth_session.rs`,
+  `gateway/src/api_server/dashboard/mcp_oauth.rs`):
+  - `OAuthFlowRegistry::start_dashboard_flow` accepts a validated public dashboard callback URI
+    without binding loopback; `snapshot_flow_by_id` emits upstream status names
+    (`starting`/`authorization_required`/`approved`/`error`); `cancel_flow_by_id` scopes by profile;
+    `deliver_browser_callback` matches pending flow state in constant time, rejects wrong-state,
+    replay, and code-less callbacks, and relays through the existing paste seam.
+  - Dashboard routes `POST /api/mcp/servers/{name}/auth`, `GET/DELETE /api/mcp/oauth/flows/{flow_id}`
+    and the public `GET /api/mcp/oauth/callback/{server_name}` (dashboard auth gates start/status/
+    cancel; callback returns upstream HTML status codes; pending flow cap/duplicate rejection apply).
+  - DCR refusal humanizers now distinguish 404 (no RFC 7591 registration, Google hosted MCP
+    wording), Figma 403 (exact `client_name` quirk), and generic 403 pre-approved clients without
+    echoing response bodies.
+- **Supervisor hardening** (`tools/src/mcp/supervisor.rs`):
+  - Per-server connect retry cooldown (`SupervisorPolicy::connect_retry_base/max`, defaults
+    30s→600s geometric) armed on `connect`/`connect_all` failure and skipped without spawning;
+    cleared on success/explicit `reset_connect_cooldown`/`reconnect` with `connect_failures` and
+    `connect_cooldown_remaining` observability.
+  - Parked self-probes consult the profile's current `config.yaml` and return
+    `MaintenanceAction::ConfigDisabled` without reconnecting when the server was disabled/removed.
+  - `reconnect_all(max_concurrent)`, `snapshots()` read model, and `remove_server` seams with
+    failure isolation.
+- **Tests**:
+  - `crates/tools/tests/mcp_lazy.rs` (no-spawn cached registration, first-call connect,
+    utility-triggered connect, stale/corrupt cache eager fallback).
+  - `crates/tools/tests/mcp_supervisor_depth.rs` (connect cooldown isolation/doubling/reset,
+    reconnect_all/snapshots/remove_server, parked config-disable gate).
+  - `crates/rpc/tests/mcp_lifecycle_rpc.rs` (add/preset/duplicate/invalid, set_api_key env boundary,
+    test tools+resources+prompts and ok:false failures, status shape, remove, unknown params).
+  - `crates/cli/tests/mcp_probe_depth.rs` (CLI probe resources/prompts output, catalog suggest JSON,
+    bad suggest diagnostics, unknown preset failure).
+  - `crates/gateway/src/api_server/dashboard/mcp_tests.rs` (dashboard OAuth start/PKCE/DCR, public
+    callback state mismatch/success/error/replay, poll/cancel, auth gate and validation errors).
+  - Unit tests in `lazy.rs`, `manage.rs`, `catalog.rs`, `oauth.rs`, `oauth_session.rs`.
+
 ## Implemented (live refresh, URL-mode elicitation, TUI host cards and cron tick tools)
 
 - **Live `tools/list_changed` session refresh** (`tools/src/mcp/{session,registry}.rs`,
@@ -440,12 +502,13 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   otherwise prompt-only (native toolsets/scripts/skills stay in the daemon path).
 
 - **OAuth (remaining gaps)**: session-backed OAuth flow records are process-local (a gateway
-  restart drops pending flows; completed tokens/quarantine remain on disk), dashboard HTTP
-  callback routes (`hermes_cli/web_routers/mcp.py`) are not ported, background "authorize even if
-  anonymous" login probe semantics (login mode), full CIMD document hosting/publishing and
-  cross-process pinned-port reservation (we bind the first available pinned port directly during
-  login), provider-specific token/registration error humanizers beyond Figma, and device flow
-  partial DCR state persistence (deliberately atomic).
+  restart drops pending flows; completed tokens/quarantine remain on disk), dashboard MCP lifecycle/
+  management routes (`/api/mcp/servers` list/add/remove/test/catalog/install beyond the OAuth auth
+  flow) are not ported, background "authorize even if anonymous" login probe semantics (login
+  mode), full CIMD document hosting/publishing and cross-process pinned-port reservation (we bind
+  the first available pinned port directly during login), provider-specific token/registration
+  error humanizers beyond Figma/404/403 DCR classes, and device flow partial DCR state persistence
+  (deliberately atomic).
 - **Interactive capabilities**: TUI renders bounded host-registry pending cards for polling,
   safe consent/decline/cancel and sampling preview/cancel, but typed free-form elicitation and
   URL-mode consent still route through the full `clarify`/`approval` surfaces; the Ink/Desktop
@@ -457,14 +520,13 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   `webhook_subscriptions.json` route execution (the client persists compatible routes/state and
   exposes utilities, but the gateway receiver/delivery modes `poll`/`push` are not ported), a
   subjective event-approval UI bridge (handlers are injectable; the default fails closed), generated
-  resource subscription utility tools, schema-cache lazy startup (`lazy: true` registration without
-  spawning), and prompt/resource content caching / document-cache materialization for binary blobs
-  remain placeholders.
-- **Supervisor (remaining gaps)**: parked self-probe config-disable gate, cross-profile connection
-  adoption/shared-connection identities, per-call in-flight cancellation, restart-storm cooldown,
-  and global snapshot push registry; lifecycle decisions are available synchronously via
+  resource subscription utility tools, and prompt/resource content caching / document-cache
+  materialization for binary blobs remain placeholders.
+- **Supervisor (remaining gaps)**: cross-profile connection adoption/shared-connection identities,
+  per-call in-flight cancellation, and a global snapshot push registry (pull snapshots are
+  available via `snapshots()`); lifecycle decisions are available synchronously via
   `run_maintenance(now)` and an optional background task driven by injectable timers.
-- **CLI/dashboard**: curses/picker tool checklist editing, catalog `suggest` metadata and
-  git-bootstrap catalog installs, and RPC `mcp.servers.add/remove/test/status` lifecycle methods
-  (catalog/list/OAuth start-poll-cancel-callback are wired; CLI add/remove/test/configure/install
-  remain available) are not ported.
+- **CLI/dashboard**: curses/picker tool checklist editing, git-bootstrap catalog installs, and
+  dashboard non-OAuth MCP server/catalog REST routes remain unported. RPC
+  `mcp.servers.add/set_api_key/test/remove/status` lifecycle methods and catalog `suggest` metadata
+  are now wired (CLI add/remove/test/configure/install remain available).

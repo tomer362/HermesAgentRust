@@ -14,6 +14,7 @@ use super::client::{
 use super::config::{ServerConfig, TrustTier};
 use super::content::tool_error_json;
 use super::interactive_session::SessionInteractiveContext;
+use super::lazy::LazyMcpServer;
 use super::schema::{AdaptedTool, adapt_server_tools, adapt_utility_tool};
 use tokio_util::sync::CancellationToken;
 
@@ -36,24 +37,44 @@ enum McpToolInvocation {
 }
 
 #[derive(Clone)]
+enum ToolClient {
+    Live(Arc<McpClient>),
+    Lazy(Arc<LazyMcpServer>),
+}
+
+#[derive(Clone)]
 pub struct McpTool {
     adapted: AdaptedTool,
-    client: Arc<McpClient>,
+    client: ToolClient,
     requires_approval: bool,
     invocation: McpToolInvocation,
     call_context: Option<Arc<SessionInteractiveContext>>,
 }
 
 impl McpTool {
-    pub fn new(adapted: AdaptedTool, client: Arc<McpClient>, trust: TrustTier) -> Self {
+    fn build(
+        adapted: AdaptedTool,
+        client: ToolClient,
+        invocation: McpToolInvocation,
+        trust: TrustTier,
+    ) -> Self {
         let requires_approval = trust == TrustTier::Untrusted && !adapted.read_only_hint;
         Self {
             adapted,
             client,
             requires_approval,
-            invocation: McpToolInvocation::Native,
+            invocation,
             call_context: None,
         }
+    }
+
+    pub fn new(adapted: AdaptedTool, client: Arc<McpClient>, trust: TrustTier) -> Self {
+        Self::build(
+            adapted,
+            ToolClient::Live(client),
+            McpToolInvocation::Native,
+            trust,
+        )
     }
 
     pub fn utility(
@@ -62,14 +83,28 @@ impl McpTool {
         client: Arc<McpClient>,
         trust: TrustTier,
     ) -> Self {
-        let requires_approval = trust == TrustTier::Untrusted && !adapted.read_only_hint;
-        Self {
+        Self::build(
             adapted,
-            client,
-            requires_approval,
-            invocation: McpToolInvocation::Utility(kind),
-            call_context: None,
-        }
+            ToolClient::Live(client),
+            McpToolInvocation::Utility(kind),
+            trust,
+        )
+    }
+
+    /// Build a tool backed by a schema-cache lazy server; the first call connects on demand.
+    /// Pass `Some(kind)` for a generated resource/prompt/event utility.
+    pub fn lazy(
+        adapted: AdaptedTool,
+        kind: Option<UtilityKind>,
+        server: Arc<LazyMcpServer>,
+        trust: TrustTier,
+    ) -> Self {
+        Self::build(
+            adapted,
+            ToolClient::Lazy(server),
+            kind.map_or(McpToolInvocation::Native, McpToolInvocation::Utility),
+            trust,
+        )
     }
 
     pub fn is_utility(&self) -> bool {
@@ -101,8 +136,21 @@ impl McpTool {
         self.requires_approval
     }
 
-    pub fn client(&self) -> Arc<McpClient> {
-        Arc::clone(&self.client)
+    /// The live client for a connected tool, or the client of a lazy tool once its first call
+    /// has connected. `None` before a lazy server's first use.
+    pub fn client(&self) -> Option<Arc<McpClient>> {
+        match &self.client {
+            ToolClient::Live(client) => Some(Arc::clone(client)),
+            ToolClient::Lazy(server) => server.live_client(),
+        }
+    }
+
+    /// The lazy server backing this tool, if it was registered from the schema cache.
+    pub fn lazy_server(&self) -> Option<&Arc<LazyMcpServer>> {
+        match &self.client {
+            ToolClient::Live(_) => None,
+            ToolClient::Lazy(server) => Some(server),
+        }
     }
 
     /// Upstream registry schema shape (`{name, description, parameters}`).
@@ -166,10 +214,21 @@ impl McpTool {
         arguments: Value,
         cancel: Option<CancellationToken>,
     ) -> String {
+        let cancelled_early = cancel.as_ref().is_some_and(CancellationToken::is_cancelled);
+        if cancelled_early {
+            return tool_error_json("MCP call interrupted: user cancelled the turn");
+        }
+        let client = match &self.client {
+            ToolClient::Live(client) => Arc::clone(client),
+            ToolClient::Lazy(server) => match server.client().await {
+                Ok(client) => client,
+                Err(error) => return tool_error_json(&error.model_message()),
+            },
+        };
         let _context_guard = self
             .call_context
             .as_ref()
-            .and_then(|context| self.client.activate_call_context(Arc::clone(context)));
+            .and_then(|context| client.activate_call_context(Arc::clone(context)));
         let _cancel_restore = CancelRestore {
             context: self.call_context.clone(),
             previous: self.call_context.as_ref().map(|context| {
@@ -178,20 +237,16 @@ impl McpTool {
                 previous
             }),
         };
-        let cancelled_early = cancel.as_ref().is_some_and(CancellationToken::is_cancelled);
-        if cancelled_early {
-            return tool_error_json("MCP call interrupted: user cancelled the turn");
-        }
         match self.invocation {
             McpToolInvocation::Native => {
                 let progress = self
                     .call_context
                     .as_ref()
                     .filter(|context| context.progress().is_some())
-                    .map(|_| self.client.fresh_progress_token());
+                    .map(|_| client.fresh_progress_token());
                 let outcome = match progress {
                     Some(token) => {
-                        self.client
+                        client
                             .call_tool_with_progress_and_cancel(
                                 &self.adapted.raw_name,
                                 arguments,
@@ -201,7 +256,7 @@ impl McpTool {
                             .await
                     }
                     None => {
-                        self.client
+                        client
                             .call_tool_with_cancel(
                                 &self.adapted.raw_name,
                                 arguments,
@@ -219,7 +274,7 @@ impl McpTool {
                 }
             }
             McpToolInvocation::Utility(kind) => {
-                self.client
+                client
                     .call_utility_rendered(&self.adapted.server_name, kind, arguments)
                     .await
             }

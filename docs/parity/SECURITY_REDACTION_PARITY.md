@@ -59,7 +59,7 @@ file-write refusals are unchanged when no new option/config is used.
   `redact_code_output`, `redact_derived_text` and `redact_for_egress` expose upstream policy on
   top of the public `RedactOptions` surface.
 
-### Registries and policy helpers (`crates/config/src/vault.rs`, `secret_sources/mod.rs`)
+### Registries and policy helpers (`crates/config/src/vault/mod.rs`, `vault/items.rs`, `secret_sources/mod.rs`)
 
 - Exact-value registry forms are scoped by profile and publisher origin; secret-source publish
   replaces that origin (empty = revoke, so removed/disabled sources stop masking), bounded to 64
@@ -67,7 +67,9 @@ file-write refusals are unchanged when no new option/config is used.
   joins and bare base64 PEM body lines from raw or JSON-embedded `private_key` values.
   `redact_sensitive_text` scrubs active-profile values first (legacy union when no profile is
   activated); `redact_registered_values_for(scope, text)` / `secret_source_values_for(scope)`
-  expose scoped behavior.
+  expose scoped behavior. Autofill vault items register their secret values when resolved/filled
+  (including preview fills and browser fills), while metadata listings never decrypt or register
+  values.
 - `is_secret_file_path` matches upstream `_is_secret_file_arg` (`$HERMES_HOME/`, `${HOME}/`,
   unresolved `$` rejection, Windows/APFS case folding, `.aws/credentials|config`, Hermes home
   `config.yaml` and backup copies).

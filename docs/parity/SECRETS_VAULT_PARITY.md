@@ -25,7 +25,7 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 
 ## Implemented slice
 
-### Local encrypted profile vault (`crates/config/src/vault.rs`)
+### Local encrypted profile vault (`crates/config/src/vault/{mod,items,keychain,backends,preview}.rs`)
 
 - Profile-scoped store at `<profile>/vault/`:
   - `vault.key` — 32-byte random key created `0600`; existing keys are never replaced while
@@ -37,6 +37,24 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   - `vault.lock` — persistent non-interactive lock marker (`0600`); reads, writes, listings and
     reference resolution fail closed with `vault is locked` until `vault unlock` verifies the key
     decrypts the vault and removes the marker.
+  - Opt-in OS keychain mode (`vault.key_storage: keychain`): `vault.keyref` (JSON pointer, `0600`,
+    atomic, `vault_dir` ownership marker) names a per-profile entry (`vault-<random hex>`) in an
+    injectable `KeychainBackend`. The default `CommandKeychain` runs macOS `security` or Linux
+    `secret-tool` (secret on stdin on Linux) through the `CommandRunner` seam; unsupported platforms
+    or an unreachable keychain fall back to the `0600` `vault.key`. `migrate_key` writes and
+    verifies the destination decrypts the vault before removing the source, keeps the file when
+    the keychain cannot return the key, fails closed on a conflicting key, and never deletes a
+    copied pointer's shared entry. `vault key [migrate --to keychain|file]` reports location/mode and
+    persists `vault.key_storage`; doctor/config-check repair loose `vault.key`/`vault.keyref` modes.
+  - The same encrypted payload stores upstream-compatible autofill items (`login`, `payment`,
+    `address`) alongside generic named secrets, preserving older payloads via `serde(default)`.
+    `add_item` validates labels/kinds, normalizes exact origins (`normalize_origin`: lowercase host,
+    default ports stripped, browser-style IPv6), validates login identifier metadata
+    (`email`/`phone`/`username`), requires payment/address fields, and normalizes authenticator
+    seeds (`otpauth://totp/...` or base32; optional `|digits|period|algo` for non-defaults).
+    Metadata listing (`list_items`) never decrypts values; `resolve_secret` is explicit server-side
+    use and registers every resolved value for exact-value redaction; `remove_item` is by handle.
+    RFC 6238 TOTP minting (`totp_now`, injectable timestamp) uses `ring::hmac`.
 - ChaCha20-Poly1305 AEAD via `ring` (already in `Cargo.lock` through rustls), random key/nonce via
   `ring::rand::SystemRandom`, `hex` encoding. No new heavy crypto dependency and no `unsafe`.
 - CRUD API (`init`, `status`, `list`, `get`, `require`, `set`, `rotate`, `remove`, `lock`,
@@ -80,11 +98,63 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
     `--generate` (32-byte secure random hex); outputs never echo values.
   - `rotate` requires an existing name; `resolve` handles `${VAR}`, `${env:VAR}`,
     `${vault:NAME}`, `${secret:NAME}` and fails on unresolved/missing/locked/decrypt errors.
-- `hermes vault init|status|list|set|get|remove|lock|unlock [--json]`:
-  - idempotent `init`, metadata-only `status`/`list`, explicit `get` output, fail-closed
-    `lock`/`unlock`. Key permissions (`0600`) reported and repaired.
+- `hermes secrets bitwarden status|setup|token|sync|disable|install` and
+  `hermes secrets onepassword status|setup|token|set|remove|sync|disable` (aliases `op`,
+  `1password`):
+  - bounded non-interactive replacements for the upstream setup/token/disable/config-mapping
+    wizard flows. `setup`/`token` verify against the manager CLI (`bws project list`, `op whoami`)
+    through the injectable runner seam unless `--no-verify`, store the token in the profile `.env`
+    only after verification succeeds, write comment-preserving config edits (`secrets.<source>.*`),
+    and never print the token. `set`/`remove` validate `op://` references and edit
+    `secrets.onepassword.env.<VAR>`; malformed scalar config sections are coerced safely.
+    `sync` delegates to the shared source preview/apply path (names/statuses only); `disable`
+    writes `enabled: false`; `install` verifies/reports an existing `bws` path (no network
+    downloads). `bitwarden.binary_path` is now honored by the fetch path, and token rotation clears
+    stale `bws_cache.json`/`op_cache.json`.
+- `hermes vault init|status|list|set|get|remove|add|rm|sources|key|lock|unlock [--json]`:
+  - idempotent `init`, metadata-only `status`/`list` (generic secrets + autofill metadata with no
+    values), explicit `get` output, fail-closed `lock`/`unlock`. Key permissions (`0600`) and
+    keychain/keyref state are reported and repaired.
+  - `add` creates login/payment/address items non-interactively: login passwords come from
+    `--password-stdin`, `--password-env` or `--generate-password` (never argv), optional TOTP seed
+    from `--otp-secret-env`, payment/address fields via repeatable `--field KEY=VALUE`; output
+    contains only metadata/handle. `rm <handle>` removes by id.
+  - `sources [--enable NAME|--disable NAME] [--json]` reports local/1Password/Bitwarden status and
+    writes `vault.<name>.enabled` (disabling locks the in-memory manager session; hand-edited
+    scalar `vault: true` is coerced to a mapping).
+  - `key [--json]` prints file/keychain location, configured storage and keychain backend;
+    `key migrate --to keychain|file` migrates verified and persists `vault.key_storage`.
 - `hermes security audit` was inspected; no new behavior changed there. It remains the OSV
   supply-chain audit slice.
+
+### RPC and dashboard vault routes (`crates/rpc/src/vault.rs`, `crates/gateway/src/api_server/dashboard/vault.rs`)
+
+- JSON-RPC methods mirror upstream `tui_gateway/methods_vault.py`: `vault.list`,
+  `vault.add`, `vault.remove`, `vault.sources`, `vault.source.set`, `vault.unlock`,
+  `vault.lock`, `vault.preview.fill`. Error code `5095` covers vault validation/store failures;
+  `vault.add` scrubs submitted secret values from error text; `vault.unlock` scrubs the master
+  password. All methods run on the blocking pool and honor `profile` param validation.
+- Dashboard routes under the existing auth/CSRF gate: `GET /api/vault` (status, metadata-only
+  items, source rows), `POST /api/vault/items`, `DELETE /api/vault/items/{id}`,
+  `POST /api/vault/lock`, `POST /api/vault/unlock`, `POST /api/vault/local/lock`,
+  `POST /api/vault/local/unlock`, `GET/PUT /api/vault/sources`, `POST /api/vault/preview/fill`.
+  Audit rows record metadata/result only (never secrets, passwords or item payloads).
+- External login managers (`VaultRuntime` in `vault/backends.rs`): local + 1Password (`op`) +
+  Bitwarden Password Manager (`bw`) detection from configured `binary_path`/PATH, opt-out
+  `vault.<name>.enabled`, metadata listing (login titles, origins, allowed origins, username
+  identifiers), handle lookup/resolution, TOTP resolution, and per-profile in-memory session
+  tokens with idle TTL and lock-generation fencing. Unlock uses `op signin --raw` with the master
+  password on stdin or `bw unlock --raw --passwordenv HERMES_BW_MASTER` with the password in the
+  child-only environment (never argv, disk or logs); all CLI calls go through `CommandRunner`.
+- Preview fill (`vault/preview.rs`): injectable `PreviewPageBackend` pins the page origin, checks
+  the saved item's exact origin BEFORE resolving the password, runs the guarded fill script and
+  returns only `{success, filled_fields, origin, error_type}`. Backend/eval failures discard
+  backend text and report fixed safe text; the default `UnavailablePreviewBackend` fails closed
+  with `preview_unavailable`. Resolved values register in the redaction registry.
+- Browser tool `browser_vault` (`crates/tools/src/browser/vault.rs`) now uses the encrypted
+  profile `VaultStore` (no plaintext `items.json`), lists metadata only, checks origin before
+  resolving secrets, supports `fill` and stored-seed `enter_code` (TOTP typed into the page,
+  never returned), and keeps its bounded compatibility wrapper for tests.
 
 ### Diagnostics and redaction
 
@@ -156,13 +226,31 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   overlay/config resolution/redaction classification.
 - `crates/cli/tests/secret_sources_cli.rs`: command-source selectors/sync/resolve/doctor/no-leak
   behavior, failing Bitwarden source diagnostics and fail-closed `${bws:...}` resolution.
-- Existing `crates/config/src/vault.rs`, `secret_refs.rs`, `crates/tools/src/mcp/tests.rs`,
+- Existing `crates/config/src/vault/mod.rs`, `secret_refs.rs`, `crates/tools/src/mcp/tests.rs`,
   `crates/tools/src/redact/text.rs`, and `crates/cli/tests/secrets_vault_cli.rs` vault tests remain
   green.
 
-- `crates/config/src/vault.rs`: temp-dir init/modes/0600, CRUD metadata, lock/unlock, tampered
+- `crates/config/src/vault/mod.rs`: temp-dir init/modes/0600, CRUD metadata, lock/unlock, tampered
   ciphertext/missing-key fail-closed, deterministic injected-nonce AEAD roundtrip/tamper, redaction
-  registry bounds.
+  registry bounds, encrypted autofill add/list/resolve/remove validation, keychain mode/migration
+  with an in-memory backend, keychain-unavailable file fallback.
+- `crates/config/src/vault/items.rs`: origin normalization/IPv6/default ports, OTP seed
+  normalization/`otpauth://totp`, deterministic RFC 6238 TOTP vectors, item validation/error
+  scrubbing.
+- `crates/config/src/vault/backends.rs`: injected `CommandRunner` Bitwarden/1Password unlock/list/
+  resolve/lock flows (password only in child env/stdin, never argv), TOTP/handle validation,
+  source toggles + scalar-section coercion.
+- `crates/config/src/vault/preview.rs`: injected `PreviewPageBackend` origin guard before
+  evaluation/secret resolution, metadata-only result, fixed unavailable errors.
+- `crates/gateway/src/api_server/dashboard/vault_tests.rs`: loopback dashboard route lifecycle
+  (auth gate, add/list/remove, sources toggle, local lock/unlock, external unlock with fake runner,
+  preview fill, audit rows with no secrets).
+- `crates/rpc/tests/vault_rpc.rs`: JSON-RPC method contract tests (code 5095 validation,
+  metadata-only listing, remove idempotency, preview origin guard/injected backend, external
+  runner unlock/list/lock/source toggle, scalar config coercion, no secret leakage).
+- `crates/cli/tests/secrets_vault_cli.rs`: adds autofill CLI lifecycle/permissions/key/sources
+  flows and fake-binary `secrets bitwarden|onepassword` setup/status/token/sync/disable/set/remove
+  flows.
 - `crates/config/src/secret_refs.rs`: source classification, vault/env resolution, fail-closed
   locked/missing errors, recursive config values, model/custom-provider/config resolution.
 - `crates/tools/src/mcp/tests.rs`: vault refs in MCP args/env and fail-closed locked/missing.
@@ -172,7 +260,10 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 - `crates/cli/tests/secrets_vault_cli.rs`: non-interactive vault/secrets lifecycle and 0600/0700
   permissions, lock/unlock enforcement across CLI/config, tampered vault no-leak, config/doctor/
   dump redaction & fail-closed behavior, key permission diagnostics/fix, migrate-xai reference
-  preservation.
+  preservation, autofill add/list/rm/lock/sources/key flows, and fake-binary external secret
+  source CLI flows.
+- `crates/tools/src/browser/vault.rs` tests updated for encrypted storage: metadata-only listing
+  and encrypted envelope never containing the password.
 
 All tests use deterministic temp directories; crypto tests use an injected fixed nonce for the
 roundtrip check and real `ring` randomness for storage operations. No network is required.
@@ -183,27 +274,36 @@ roundtrip check and real `ring` randomness for storage operations. No network is
   this port uses ChaCha20-Poly1305 with a 32-byte key and a JSON envelope. Existing upstream
   `vault.json.enc` files are not readable and there is no migration; the key file format also
   differs.
-- **Vault item model**: upstream stores browser-autofill `login`/`payment`/`address` items with
-  origin normalization, identifier metadata, allowed origins and TOTP seeds plus `browser_vault`
-  fill paths and plugin login backends. This slice stores generic named secrets with timestamps;
-  browser autofill/TOTP/origin metadata/plugin backends are not ported.
-- **Key storage**: no OS keychain (`vault.key_storage: keychain`, `vault.keyref`, `vault key
-  migrate --to keychain|file`) or profile-clone key adoption; keychain unavailable paths fail over
-  to the 0600 file in upstream but only the 0600 file exists here.
+- **Vault item model**: login/payment/address items, origin normalization, identifier metadata,
+  allowed origins, TOTP seeds + `enter_code`, and browser autofill fill paths are ported. Remaining
+  gaps: upstream's full login-control classifier/multi-step fill verification and trusted CDP
+  typing, payment-fill user confirmation prompts, plugin login backends, and the browser tool's
+  external-manager backend wiring (external managers are listed/filled via `VaultRuntime` in
+  RPC/dashboard, while `browser_vault action=unlock` still requires a prompt surface).
+- **Key storage**: opt-in `vault.key_storage: keychain` with `vault.keyref` and
+  `vault key migrate --to keychain|file` is ported behind the injectable `KeychainBackend` seam.
+  Default command backend uses macOS `security` (which accepts `-w <key>` in argv as its CLI
+  contract) or Linux `secret-tool` (key on stdin); Windows and headless/unavailable keychains fall
+  back to the `0600` file. Not ported: Python `keyring` package/extra plumbing, profile
+  clone/rename keychain entry adoption/custody rollback (`profile_transfer` still excludes the
+  whole vault directory), and keychain UI prompts.
 - **Lock semantics**: `vault lock` is a persistent marker file and `vault unlock` verifies the
   key; there is no process-session unlock token or interactive master-password prompt. A user with
   file access to `vault.key` can remove the marker; this matches upstream's "0600 files OK" local
   model but is not an OS-isolated secret service.
 - **External secret sources (remaining gaps)**: Bitwarden/1Password/command backends, apply
-  orchestrator, profile overlay/redaction integration, CLI selectors and doctor diagnostics are
-  ported above. Not ported: interactive `setup`/`token`/`disable`/`install` wizard flows, Bitwarden
-  `bws` auto-download/PM install and AES-GCM encrypted cache, progress startup status line
-  provenance formatting, plugin-provided secret sources, and gateway multiplex per-profile
-  hydration/reconciliation/revocation bookkeeping beyond the active-profile overlay. The upstream
-  backends are subprocess-driven (`bws`/`op`/`/bin/sh`); the injectable executable runner seam is
-  used for deterministic tests, with no direct HTTP secret-manager client. `${bws:...}`/`${op:...}`
-  placeholders in `config.yaml` remain verbatim during config expansion (matching upstream startup
-  env injection); direct external references resolve through `hermes secrets resolve`.
+  orchestrator, profile overlay/redaction integration, CLI selectors, doctor diagnostics and
+  bounded non-interactive `hermes secrets bitwarden|onepassword` status/setup/token/sync/disable/
+  set/remove flows are ported above. Not ported: interactive TTY wizards/prompts (non-interactive
+  flags and existing env/token config are required), Bitwarden `bws` auto-download/PM install
+  (`install` only verifies/reports an existing binary) and AES-GCM encrypted cache, progress
+  startup status line provenance formatting, plugin-provided secret sources, and gateway multiplex
+  per-profile hydration/reconciliation/revocation bookkeeping beyond the active-profile overlay.
+  The upstream backends are subprocess-driven (`bws`/`op`/`/bin/sh`); the injectable executable
+  runner seam is used for deterministic tests, with no direct HTTP secret-manager client.
+  `${bws:...}`/`${op:...}` placeholders in `config.yaml` remain verbatim during config expansion
+  (matching upstream startup env injection); direct external references resolve through
+  `hermes secrets resolve`.
 - **Config reference scope**: upstream intentionally does not resolve `${vault:...}` inline in
   `config.yaml` (external sources inject env vars); this port adds inline `${vault:NAME}` /
   `${secret:NAME}` resolution as requested, while keeping env/external behavior compatible.
@@ -214,8 +314,13 @@ roundtrip check and real `ring` randomness for storage operations. No network is
   source stops supplying are unmasked. Log listeners do not yet carry a per-record profile scope in
   this port, so they scrub the process active profile.
 - **Diagnostics**: `config check` reports secret/vault problems as diagnostics without changing
-  its exit status (matching config-check warning behavior); `doctor` fails with issues. No
-  interactive prompts, TUI/dashboard vault unlock cards, or gateway multiplex per-profile secret
-  scope isolation beyond the active-profile resolver are ported.
+  its exit status (matching config-check warning behavior); `doctor` fails with issues and
+  repairs loose `vault.key`/`vault.keyref` modes. Dashboard vault routes are HTTP JSON/loopback
+  endpoints; no interactive prompts, TUI/dashboard vault *unlock prompt cards* (the Settings
+  panel passes the master password directly to `vault.unlock` / `POST /api/vault/unlock`), or
+  gateway multiplex per-profile secret scope isolation beyond the active-profile resolver are
+  ported. Manager session tokens are per process runtime instance (the dashboard state and embedded
+  `RpcServer` do not share manager unlock state across separate server instances), and the browser
+  tool does not resolve external-manager handles.
 - **`security` subcommand**: upstream `hermes security` is the OSV supply-chain audit; no vault
   command is attached there. The existing Rust `security audit` behavior is unchanged.

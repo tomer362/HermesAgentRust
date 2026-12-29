@@ -6,8 +6,9 @@
 //! the native Rust runtime:
 //!
 //! * manifest discovery/loading/validation mirroring the existing `hermes plugins` CLI scan, plus
-//!   opt-in project plugins (`HERMES_ENABLE_PROJECT_PLUGINS`) and Python entry-point metadata
-//!   discovery (`hermes_agent.plugins` from `*.dist-info`/`*.egg-info` without importing code);
+//!   opt-in project plugins (`HERMES_ENABLE_PROJECT_PLUGINS`), Python entry-point metadata
+//!   discovery (`hermes_agent.plugins` from `*.dist-info`/`*.egg-info` without importing code),
+//!   and runtime `platforms` gating against the current OS family;
 //! * enable/disable gating from `plugins.enabled` / `plugins.disabled`;
 //! * advisory `requires_plugins` load ordering with cycle fallback;
 //! * a lazy, explicitly enabled (`plugins.isolation: host`) external Python worker subprocess
@@ -23,7 +24,9 @@
 //!   read-only `ctx.get_config` settings facade;
 //! * lifecycle hook dispatch with per-plugin isolation, fail-closed `pre_tool_call`, and a
 //!   `hermes_runtime::TurnHooks` implementation wired into the native turn loop (pre/post tool,
-//!   pre/post LLM-turn, session start/end and request middleware);
+//!   pre/post LLM-turn, session start/end and request middleware), chained with the shell-hook
+//!   bridge and shared through `ProfileHookRuntime` across CLI/gateway/RPC/ACP turns and
+//!   gateway/RPC lifecycle events;
 //! * data-only provider profiles integrated with the provider registry, read-only plugin skills
 //!   in `skills_list`/`skill_view` and plugin slash commands in interactive chat.
 //!
@@ -33,6 +36,8 @@
 pub mod host;
 pub mod isolation;
 pub mod manifest;
+pub mod runtime;
+pub mod shell_hooks;
 pub mod worker;
 
 #[cfg(test)]
@@ -42,14 +47,20 @@ pub use host::{
     DiagnosticLevel, HostToolDispatch, MAX_PLUGIN_TOOL_RESULT_CHARS, MiddlewareOutcome,
     PluginCommandRegistration, PluginDiagnostic, PluginHost, PluginProviderRegistration,
     PluginRuntimeOptions, PluginSkillRegistration, PluginSystemPromptSection, PluginTool,
-    PluginToolRegistration, attach_profile_plugins, is_builtin_tool_name,
+    PluginToolRegistration, attach_host_to_tools, attach_profile_plugins, is_builtin_tool_name,
 };
 pub use isolation::{IsolationReport, IsolationVerdict, audit_plugin_dir};
 pub use manifest::{
     PluginDependency, PluginDiscoveryOptions, PluginManifest, ValidationCheck, ValidationReport,
-    dedupe_manifests, discover_entrypoint_manifests, discover_plugins,
+    current_platform, dedupe_manifests, discover_entrypoint_manifests, discover_plugins,
     discover_plugins_with_options, enabled_selection, is_enabled, is_skipped_plugin_dir,
-    load_order, manifest_file, parse_manifest, validate_plugin_dir,
+    load_order, manifest_file, normalize_platform, parse_manifest, platform_matches,
+    validate_plugin_dir,
+};
+pub use runtime::ProfileHookRuntime;
+pub use shell_hooks::{
+    ALLOWLIST_FILENAME, ShellHookHooks, ShellHookRun, ShellHookSpec, find_approval, is_tool_event,
+    load_allowlist, parse_shell_hooks,
 };
 pub use worker::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_LOAD_TIMEOUT, DEFAULT_RESTART_BUDGET, DEFAULT_RESTART_WINDOW,

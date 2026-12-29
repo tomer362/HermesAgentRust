@@ -3,7 +3,9 @@
 //! Upstream `hermes_cli/update_cmd.py` updates a git source checkout and fleet services. This
 //! port provides the reviewable verification slice: injectable offline/HTTP metadata, platform
 //! artifact selection, SHA-256/size validation, `--check`/`--plan`/`--verify` read-only modes,
-//! and an atomic confirmed replacement with a pre-update backup. Destructive replacement never
+//! and an atomic confirmed replacement with a pre-update backup. Post-update hooks run config
+//! migration, NeMo Relay migration, per-home state.db emergency snapshots/guards, Windows
+//! launcher/User-PATH repair and the gateway service restart. Destructive replacement never
 //! happens without `--yes` or a typed `yes` confirmation.
 
 use std::fs;
@@ -41,9 +43,36 @@ pub struct UpdateArgs {
 const PRE_UPDATE_SNAPSHOT_KEEP: usize = 1;
 const PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE: u64 = 1 << 30;
 
-fn create_pre_update_snapshots(state_root: &Path) {
+fn profile_homes_for_backup(state_root: &Path) -> Vec<(String, PathBuf)> {
+    let profiles_dir = state_root.join("profiles");
+    let Ok(entries) = fs::read_dir(&profiles_dir) else {
+        return Vec::new();
+    };
+    let mut homes: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            let home = entry.path();
+            (home.join("config.yaml").is_file()
+                || home.join(".env").is_file()
+                || home.join("state.db").is_file())
+            .then_some((name, home))
+        })
+        .collect();
+    homes.sort();
+    homes
+}
+
+struct PreUpdateBackups {
+    /// `(label, home, this-update emergency state.db snapshot)`.
+    homes: Vec<(String, PathBuf, Option<PathBuf>)>,
+}
+
+fn create_pre_update_snapshots(state_root: &Path) -> PreUpdateBackups {
+    let mut backups = PreUpdateBackups { homes: Vec::new() };
     if !state_root.is_dir() {
-        return;
+        return backups;
     }
     match crate::backup_cmd::create_quick_snapshot(
         state_root,
@@ -55,25 +84,11 @@ fn create_pre_update_snapshots(state_root: &Path) {
         Ok(None) => {}
         Err(error) => println!("  \u{26a0} Could not create pre-update snapshot: {error:#}"),
     }
-    let profiles_dir = state_root.join("profiles");
-    let Ok(entries) = fs::read_dir(&profiles_dir) else {
-        return;
-    };
-    let mut homes: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_owned();
-            let home = entry.path();
-            (home.join("config.yaml").is_file() || home.join(".env").is_file())
-                .then_some((name, home))
-        })
-        .collect();
-    homes.sort();
+    let profiles = profile_homes_for_backup(state_root);
     let mut snapshots = Vec::new();
-    for (name, home) in homes {
+    for (name, home) in &profiles {
         match crate::backup_cmd::create_quick_snapshot(
-            &home,
+            home,
             Some("pre-update"),
             Some(PRE_UPDATE_SNAPSHOT_KEEP),
             Some(PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE),
@@ -94,6 +109,33 @@ fn create_pre_update_snapshots(state_root: &Path) {
             snapshots.join(", ")
         );
     }
+    let mut homes = vec![("default home".to_owned(), state_root.to_path_buf())];
+    homes.extend(
+        profiles
+            .into_iter()
+            .map(|(name, home)| (format!("profile {name}"), home)),
+    );
+    for (label, home) in homes {
+        let snapshot = match crate::update_state_db::create_pre_update_emergency_snapshot(&home) {
+            Ok(snapshot) => {
+                if let Some(path) = &snapshot {
+                    println!(
+                        "\u{25c6} Pre-update state.db backup ({label}): {}",
+                        path.display()
+                    );
+                }
+                snapshot
+            }
+            Err(error) => {
+                println!(
+                    "  \u{26a0} Could not create pre-update state.db backup for {label}: {error:#}"
+                );
+                None
+            }
+        };
+        backups.homes.push((label, home, snapshot));
+    }
+    backups
 }
 
 fn migrate_profile_configs(state_root: &Path) {
@@ -126,7 +168,26 @@ fn migrate_profile_configs(state_root: &Path) {
     }
 }
 
-fn run_post_update_hooks(state_root: &Path) {
+fn guard_state_databases(state_root: &Path, backups: Option<&PreUpdateBackups>) {
+    let homes: Vec<(String, PathBuf, Option<PathBuf>)> = match backups {
+        Some(backups) => backups.homes.clone(),
+        None => {
+            let mut homes = Vec::new();
+            if state_root.is_dir() {
+                homes.push(("default home".to_owned(), state_root.to_path_buf(), None));
+                for (name, home) in profile_homes_for_backup(state_root) {
+                    homes.push((format!("profile {name}"), home, None));
+                }
+            }
+            homes
+        }
+    };
+    for (label, home, snapshot) in homes {
+        crate::update_state_db::guard_state_db(&label, &home, snapshot.as_deref());
+    }
+}
+
+fn run_post_update_hooks(state_root: &Path, backups: Option<&PreUpdateBackups>, executable: &Path) {
     migrate_profile_configs(state_root);
     if state_root.is_dir() {
         let homes = crate::migrate_relay::profile_homes(state_root);
@@ -137,6 +198,26 @@ fn run_post_update_hooks(state_root: &Path) {
         {
             crate::migrate_relay::print_report(&results);
         }
+    }
+    guard_state_databases(state_root, backups);
+    let platform = crate::gateway_service::paths::TargetOs::detect();
+    let report = crate::windows_env::repair_windows_update(
+        state_root,
+        executable,
+        platform,
+        &crate::windows_env::RegExeStore,
+    );
+    for path in &report.launchers_written {
+        println!("  \u{2713} Restored Windows launcher {}", path.display());
+    }
+    if report.path_updated {
+        println!(
+            "  \u{2713} Windows User PATH repaired for {}",
+            state_root.join("bin").display()
+        );
+    }
+    for warning in &report.warnings {
+        println!("  \u{26a0} {warning}");
     }
     crate::gateway_service::restart_after_update(state_root);
 }
@@ -644,9 +725,11 @@ pub async fn run(args: UpdateArgs) -> Result<i32> {
 
     let bytes = load_artifact(&artifact, args.artifact.as_deref()).await?;
     let digest = validate_artifact(&bytes, &artifact)?;
-    if !args.no_backup {
-        create_pre_update_snapshots(&args.state_root);
-    }
+    let backups = if !args.no_backup {
+        Some(create_pre_update_snapshots(&args.state_root))
+    } else {
+        None
+    };
     fs::create_dir_all(&install_dir)
         .with_context(|| format!("create install directory {}", install_dir.display()))?;
     #[cfg(unix)]
@@ -689,7 +772,7 @@ pub async fn run(args: UpdateArgs) -> Result<i32> {
     if let Some(backup) = backup {
         println!("Backup: {}", backup.display());
     }
-    run_post_update_hooks(&args.state_root);
+    run_post_update_hooks(&args.state_root, backups.as_ref(), &target);
     Ok(0)
 }
 

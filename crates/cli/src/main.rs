@@ -47,7 +47,7 @@ mod insights_cmd;
 mod interactive;
 mod kanban_cmd;
 mod logs_cmd;
-mod manual_compress;
+pub(crate) use hermes_runtime::manual_compress;
 mod mcp_cmd;
 mod mcp_list;
 mod memory_cmd;
@@ -110,11 +110,15 @@ mod tools_ui;
 mod trace_export;
 mod uninstall_cleanup;
 mod uninstall_cmd;
+mod uninstall_gui;
+mod uninstall_windows;
 mod update_cmd;
+mod update_state_db;
 mod usage_cmd;
 mod vault_cmd;
 mod verify_cmd;
 mod webhook_cmd;
+mod windows_env;
 mod worktree_cmd;
 
 use std::collections::HashMap;
@@ -566,6 +570,9 @@ enum Action {
         /// Validate and print the restore plan without changing files.
         #[arg(long)]
         dry_run: bool,
+        /// Keep the host's root config sections, host-owned .env names and Nous sign-in rows.
+        #[arg(long)]
+        keep_host: bool,
     },
     /// Remove Hermes profile data with safety guards and confirmation.
     Uninstall {
@@ -575,7 +582,7 @@ enum Action {
         /// Remove only the active home's user data, leaving installed code/sibling profiles intact.
         #[arg(long, conflicts_with_all = ["full", "gui"])]
         data: bool,
-        /// Uninstall only the desktop Chat GUI (not available in this port).
+        /// Uninstall only the desktop Chat GUI, leaving the agent intact.
         #[arg(long, conflicts_with_all = ["full", "data"])]
         gui: bool,
         /// Print a JSON summary of installed GUI/agent artifacts and exit.
@@ -590,6 +597,12 @@ enum Action {
         /// Print what uninstall would remove without changing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Compatibility mode matching `python -m hermes_cli.uninstall --mode <gui|lite|full|data>`.
+        #[arg(long, value_name = "MODE", hide = true)]
+        mode: Option<String>,
+        /// Override the desktop userData directory removed with data-only uninstall.
+        #[arg(long, hide = true)]
+        desktop_userdata: Option<PathBuf>,
     },
     /// Check for, verify and install a Hermes update artifact.
     Update {
@@ -4954,9 +4967,18 @@ async fn run() -> Result<()> {
             zipfile,
             force,
             dry_run,
+            keep_host,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            backup_cmd::restore(&root, &zipfile, force, dry_run)?;
+            backup_cmd::restore_with_options(
+                &root,
+                &zipfile,
+                &backup_cmd::RestoreOptions {
+                    force,
+                    dry_run,
+                    keep_host,
+                },
+            )?;
         }
         Action::Uninstall {
             full,
@@ -4966,6 +4988,8 @@ async fn run() -> Result<()> {
             remove_profiles,
             yes,
             dry_run,
+            mode,
+            desktop_userdata,
         } => {
             let state_root = profiles.state_root().to_path_buf();
             let home = profiles.select(cli.profile.as_deref())?;
@@ -4980,6 +5004,8 @@ async fn run() -> Result<()> {
                     yes,
                     dry_run,
                     remove_profiles,
+                    mode,
+                    desktop_userdata,
                 },
             )?;
         }

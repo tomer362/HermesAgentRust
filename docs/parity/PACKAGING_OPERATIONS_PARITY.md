@@ -244,6 +244,77 @@ Upstream references: `hermes_cli/gateway.py` (`_cmd_install`, `_cmd_uninstall`,
   hook after publishing the artifact.
   Hook failures warn but never fail the update.
 
+### Packaging cleanup depth
+
+- `crates/cli/src/uninstall_cmd.rs` / `crates/cli/src/uninstall_cleanup.rs`:
+  - code-checkout removal is bounded to the explicit `HERMES_INSTALL_ROOT` or the upstream
+    installer layout `<state-root>/hermes-agent` (never the running executable's directory);
+    git checkouts/`.git` worktrees are removable, while sealed trees are refused with upstream
+    steward messages derived from `install-stamp.json` (`docker`, `nix`, `apt-termux`,
+    `desktop-app`, or `unknown`); `--data` remains allowed on sealed trees and now protects the
+    canonical `hermes-agent/` tree;
+  - keep-data/full removal covers legacy runtime trees (`node/`, `bin/uv`, `bin/uv.exe`) without
+    touching user scripts in `bin/`, plus Windows installer tooling (`git/`, `node/`,
+    `gateway-service/`); pre-split runtime cleanup and code removal follow upstream keep-data
+    semantics;
+  - `--mode gui|lite|full|data` mirrors the non-interactive Python module entrypoint (forces
+    non-interactive confirmation and rejects combinations with explicit mode flags);
+    hidden `--desktop-userdata <path>` works with data mode, is safety-guarded against containing
+    the Hermes/user home, and named profiles ignore desktop userData;
+  - `crates/cli/src/uninstall_gui.rs` ports desktop GUI discovery/removal: source-built
+    workspace artifacts (`apps/desktop/{dist,release,node_modules}`, `desktop-build-stamp.json`),
+    `desktop-installed-apps.json`, packaged app paths per OS (macOS `Hermes.app`, Windows
+    per-user/per-machine Program dirs, Linux desktop entries + hicolor icons), Electron
+    `userData` paths, `--gui` plan/dry-run/typed confirmation/`--yes`, and a full
+    `--gui-summary` JSON shape (`hermes_home`, `gui_installed`, `agent_installed`,
+    artifacts/app paths, userdata dir/existence, platform, steward/code_removal_allowed, legacy
+    `profiles`). Keep-data removes GUI artifacts and the update install record but preserves
+    userData; full removes userData too; agent source, shared workspace `node_modules`,
+    config/sessions/.env are preserved;
+  - `crates/cli/src/windows_env.rs` + `crates/cli/src/uninstall_windows.rs` provide an injectable
+    HKCU\Environment registry boundary (`RegistryStore`, default `reg.exe`, in-memory test
+    double): User PATH marker stripping (raw `%VARS%` and `REG_SZ`/`REG_EXPAND_SZ` kind
+    preserved), `HERMES_HOME`/`HERMES_GIT_BASH_PATH` removal, managed `<default-root>/bin`
+    launcher sweep (rename-aside fallback) and portable tooling cleanup; full default-mode
+    uninstall also sweeps the managed `bin` PATH entry while keep-data keeps it resolvable;
+  - `crates/cli/src/gateway_service/runtime.rs` also sweeps user LaunchAgents whose
+    `ProgramArguments` run `hermes dashboard`/`hermes serve` (malformed/unrelated plists skipped)
+    and system-scope systemd `hermes-gateway*` units matching the selected home
+    (`/etc/systemd/system` or `HERMES_SYSTEMD_SYSTEM_DIR`), skipping removal with the sudo warning
+    when euid != 0 and running system-scope `systemctl` stop/disable/daemon-reload.
+- `crates/cli/src/update_cmd.rs` + `crates/cli/src/update_state_db.rs`:
+  - before publish, each home (root + sibling profiles) gets a `VACUUM INTO` state.db emergency
+    snapshot (`state.db.pre-update-emergency-<stamp>-<pid>.bak`, owner-only, newest two kept,
+    WAL-safe) alongside the existing quick snapshot; `--no-backup` skips both but still runs the
+    post-update guard;
+  - after publish (apply and repair), each home's `state.db` is integrity-checked; a corrupt DB
+    is restored ONLY from this update's own emergency snapshot, after copying the damaged main
+    file + sidecars aside (`state.db.replaced-*`), with verify/replace errors reported; a
+    locked/unreadable database is treated as indeterminate and left untouched, and a missing
+    snapshot never falls back to an older update's snapshot;
+  - the update/repair tail runs bounded Windows launcher/PATH repair through the injectable
+    registry: stages `bin/hermes.cmd` + `bin/hermes-acp.cmd` pointing at the installed
+    executable, verifies both exist, then prepends `<root>/bin` and strips legacy
+    `<root>/hermes-agent/bin` + `<root>/hermes-agent/venv/Scripts` User PATH entries while
+    preserving value type/raw vars; registry failures warn without failing the update.
+- `crates/cli/src/backup_archive.rs` / `crates/cli/src/backup_restore.rs`:
+  - `restore_sqlite_file`/`restore_sqlite_bytes` validate the snapshot, copy pages through
+    SQLite's online backup API over the destination (preserving inode/WAL state, truncating
+    checkpoints), fall back to sidecar-removal + atomic replacement only after a verified copy,
+    and re-verify the result; used by full import, quick snapshot restore and the update state-db
+    guard, so restoring over a hot WAL never serves old rows;
+  - manifestless upstream ZIP names now normalize leading `./` segments and Windows backslash
+    separators before prefix/path validation (still rejecting absolute/traversal paths and
+    duplicate normalized names) in addition to `.hermes/`/`hermes/` prefix stripping;
+  - `hermes import --keep-host` (bounded upstream `backup_keep_host.py`): on the root home keeps
+    host-owned `config.yaml` top-level sections (`model`, providers/fallback/auxiliary/nous/auth/
+    web/media/dashboard/webapp/cron/session caps) from the destination while merging the
+    archive's other keys (comment-preserving editor with rendered fallback), keeps host-owned
+    `.env` names (`NOUS_*`, `HERMES_*`, `TOOL_GATEWAY_*`, `API_SERVER_KEY`), merges the
+    destination's Nous Portal rows in root `auth.json`, strips Nous rows from profile auth
+    files, and synthesizes the host-owned `.env`/`auth.json` when the archive omits them;
+    symlinked root config/env/auth are refused before writing.
+
 ### Supporting change
 
 - `crates/cli/src/completion.rs` builds clap's command tree on an 8 MiB
@@ -312,7 +383,22 @@ CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/target \
     keep-data XDG data preservation, `--data` global-cleanup exclusion and
     profile alias wrapper removal.
   - `crates/cli/tests/update_cli.rs`: apply/repair pre-update quick snapshot,
-    config version migration and service restart hook.
+    config version migration and service restart hook; state.db emergency snapshot for root +
+    sibling profile, post-update corruption guard wiring (never uses older snapshot);
+  - `crates/cli/tests/uninstall_cli.rs`: code checkout + legacy runtime tree removal (keep-data)
+    and user bin script preservation, sealed steward refusal (`docker`/`unknown`) with allowed
+    `--data`, `--mode` non-interactive compatibility/conflict validation and
+    `--desktop-userdata` data-only handling, GUI summary/`--gui` dry-run/removal/keep-data
+    userData rules, and dashboard LaunchAgent sweep with fake runner;
+  - `crates/cli/tests/backup_cli.rs`: manifestless `./` + backslash prefix normalization and
+    traversal refusal, hot-WAL SQLite restore through the backup API, and bounded `--keep-host`
+    root config/env/Nous-auth merge + profile Nous stripping + dry-run preservation;
+  - unit tests in `windows_env.rs` (percent expansion, User PATH stripping/repair, launcher
+    staging, idempotence), `uninstall_windows.rs` (kind preservation, full vs keep-data PATH
+    sweeps, env vars, launcher removal, portable dirs), `uninstall_gui.rs` (cross-platform
+    paths + artifact preservation), `update_state_db.rs` (WAL-safe emergency snapshot/pruning,
+    corrupt guard restore/replaced copy, deferred non-file DB), and
+    `gateway_service/runtime.rs` (dashboard plist sweep, system-scope unit euid matching).
   - Unit tests in `backup_archive.rs` (ZIP64 counts, mode/symlink metadata,
     member bounds), `backup_cmd.rs` (lock, oversized snapshot pruning),
     `backup_restore.rs` (quick restore OAuth merge/auth refusal), `gateway_service.rs`,
@@ -341,33 +427,45 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
   are not merged; quick snapshot restore still does not roll back already
   restored files when a later file is refused; archives are still built/decoded
   in memory (bounded to 250k members, 8 GiB/member, 16 GiB expanded); restore
-  uses atomic file replacement rather than SQLite page-copy with foreign-holder
-  scans (`.db` members are integrity-checked before publish), does not implement
-  `--keep-host`/deleted-holder checks, does not collect full host-watch/socket
+  does not implement full `--keep-host` replace semantics (destination-only
+  files/profiles/extra auth rows or comments are not deleted/rewritten, no undo
+  point/messaging-off/gateway-pause/revive), does not implement `--keep-host`
+  for whole-tree deletion, does not scan foreign DB holders or runtime-epoch
+  floors (SQLite restore uses backup-API page copy + sidecar-cleaning atomic
+  fallback and relies on the profile gateway.lock reservation), does not
+  implement `--deleted-holder` checks, does not collect full host-watch/socket
   runtime state, and does not auto-revive/install a gateway service after import
   (restore only recreates profile alias wrappers).
-- **Uninstall**: still no code checkout removal, legacy runtime trees
-  (`node/`, `bin/uv`), Windows registry/User PATH/env/launcher handling,
-  desktop GUI userData/app-bundle cleanup (so `--gui`/`--gui-summary` report no
-  GUI), macOS dashboard/serve launchd jobs, system-scope systemd units, or
-  sealed-steward detection/python `--mode` entrypoint; service cleanup uses the
-  injectable runner and only sweeps Hermes-named launchd plists/user systemd
-  units plus pid-file gateway termination; shell rc cleanup only removes
-  Hermes-tagged PATH lines (does not parse arbitrary shell syntax); default
-  root `--full --yes` preserves `profiles/` unless `--remove-profiles` is
-  explicit.
+- **Uninstall**: code checkout removal only targets explicit
+  `HERMES_INSTALL_ROOT` or `<state-root>/hermes-agent` (no auto-detection of an
+  arbitrary running checkout or Python venv/store layout); legacy runtime trees
+  only match `node/` and `bin/uv(.exe)`; Windows cleanup covers HKCU User PATH,
+  `HERMES_HOME`/`HERMES_GIT_BASH_PATH`, managed `bin` launchers and
+  `git/node/gateway-service` tooling but not read-only/chmod forcing,
+  junctions or UAC elevation; launchd dashboard/serve sweep is limited to the
+  user's LaunchAgents (system `/Library/LaunchAgents`/`LaunchDaemons` not
+  swept), system-scope systemd units need euid 0, and Linux desktop cleanup
+  does not refresh application menu caches or advise package-manager removal;
+  Python `--mode` compatibility is the CLI flag mapping only (no Python
+  `-m hermes_cli.uninstall` interpreter), shell rc cleanup remains textual, and
+  default root `--full --yes` preserves `profiles/` unless `--remove-profiles`
+  is explicit.
 - **Update/repair**: not a git source checkout/fleet updater; pre-update hook is
-  quick snapshots only (no full pre-update ZIP mode), sibling snapshots are
-  best-effort; config migration hook runs the non-interactive migration without
-  interactive required-key/new-option prompts or receipts/owed-step tracking;
-  service restart hook only targets discovered launchd/systemd-user artifacts
-  (a manual pid-file gateway only gets a restart recommendation); no
-  state-db post-update auto-restore, git stash/branch/fleet verification,
-  Windows launcher/PATH repair or historical updater takeover; metadata schema
-  is this port's injectable contract (version/channel/artifacts with
-  sha256/size), not upstream's release-channel/git protocol; SHA-256 only (no
-  signature verification); default install directory is the current
-  executable's parent.
+  quick snapshots + `VACUUM INTO` state.db emergency snapshots only (no full
+  pre-update ZIP mode), sibling snapshots are best-effort; config migration hook
+  runs the non-interactive migration without interactive required-key/new-option
+  prompts or receipts/owed-step tracking; service restart hook only targets
+  discovered launchd/systemd-user artifacts (a manual pid-file gateway only gets
+  a restart recommendation); state.db post-update guard covers root + sibling
+  profiles and restores only this update's snapshot but treats locked/unreadable
+  as indeterminate by message classification and has no session-recovery salvage
+  command; Windows repair stages `.cmd` launchers + User PATH but has no
+  store-python EXE trampoline/venv-bound launcher detection, legacy checkout-bin
+  re-staging or historical updater takeover; no git stash/branch/fleet
+  verification; metadata schema is this port's injectable contract
+  (version/channel/artifacts with sha256/size), not upstream's
+  release-channel/git protocol; SHA-256 only (no signature verification); default
+  install directory is the current executable's parent.
 - **Verify**: no `detect_project_facts` command merge; no verification-evidence
   ledger; readiness poll is a minimal IPv4 HTTP probe; no streaming phase output;
   start teardown relies on Unix process-group kill (direct child fallback on

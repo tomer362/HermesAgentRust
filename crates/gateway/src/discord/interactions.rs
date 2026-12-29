@@ -4,8 +4,11 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
+
+use crate::approval::format_approval_deadline;
 
 /// Optional live authorization probe layered over the connect-time allowlist snapshot.
 pub type LiveAuth<'a> = &'a dyn Fn(&str) -> Option<bool>;
@@ -323,7 +326,6 @@ pub(crate) fn truncate_chars(text: &str, limit: usize) -> String {
 }
 
 /// Build the Discord exec-approval card `(content, components)`.
-#[allow(clippy::too_many_arguments)]
 pub fn approval_card(
     command: &str,
     description: Option<&str>,
@@ -332,26 +334,101 @@ pub fn approval_card(
     allow_permanent: bool,
     smart_denied: bool,
 ) -> (String, Vec<Value>) {
+    approval_card_with(
+        command,
+        description,
+        allow_once,
+        allow_session,
+        allow_permanent,
+        smart_denied,
+        None,
+        None,
+    )
+}
+
+/// Discourse exec-approval card with optional deadline line and owner-mention prefix.
+///
+/// A command that cannot fit the 2000-char message cap is previewed with an explicit cut
+/// notice and the card only offers **Deny**: nobody should approve a command they cannot read.
+#[allow(clippy::too_many_arguments)]
+pub fn approval_card_with(
+    command: &str,
+    description: Option<&str>,
+    allow_once: bool,
+    allow_session: bool,
+    allow_permanent: bool,
+    smart_denied: bool,
+    timeout: Option<Duration>,
+    mention_line: Option<&str>,
+) -> (String, Vec<Value>) {
+    const CARD_CAP: usize = 2000;
+    const MIN_PREVIEW: usize = 64;
     let header = "⚠️ **Approval required**\n\n**Command**\n";
-    let reason = description
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| {
-            let text: String = text.chars().take(300).collect();
-            format!("\n\n**Reason:** {text}")
-        })
+    let mention_prefix = mention_line
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("{line}\n"))
         .unwrap_or_default();
     let smart = if smart_denied {
         "\n\n**This approval covers one operation only.**"
     } else {
         ""
     };
-    let fixed = header.chars().count() + reason.chars().count() + smart.chars().count() + 16;
-    let budget = 2000usize.saturating_sub(fixed);
-    let command = truncate_chars(command, budget.max(32));
-    let mut content = format!("{header}```bash\n{command}\n```{reason}{smart}");
-    if content.chars().count() > 2000 {
-        content = truncate_chars(&content, 2000);
-    }
+    let deadline = timeout
+        .filter(|timeout| !timeout.is_zero())
+        .map(|timeout| format!("\n\n⏳ {}", format_approval_deadline(timeout)))
+        .unwrap_or_default();
+    let description_text = description
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(300).collect::<String>())
+        .unwrap_or_default();
+    let compose = |preview: &str, desc: &str, cut_notice: &str| -> String {
+        let reason = if desc.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n**Reason:** {desc}")
+        };
+        format!(
+            "{mention_prefix}{header}```bash\n{preview}\n```{reason}{smart}{deadline}{cut_notice}"
+        )
+    };
+    let full = compose(command, &description_text, "");
+    let (content, truncated) = if full.chars().count() <= CARD_CAP {
+        (full, false)
+    } else {
+        let total = command.chars().count();
+        let cut_notice = format!(
+            "\n\n⚠️ Command preview truncated (full command is {total} characters) — only Deny is available."
+        );
+        let mut desc = description_text;
+        loop {
+            let fixed = compose("", &desc, &cut_notice).chars().count();
+            if CARD_CAP.saturating_sub(fixed) >= MIN_PREVIEW || desc.is_empty() {
+                break;
+            }
+            let keep = desc.chars().count().saturating_sub(MIN_PREVIEW);
+            desc = desc.chars().take(keep).collect();
+            if keep == 0 {
+                desc.clear();
+            }
+        }
+        let fixed = compose("", &desc, &cut_notice).chars().count();
+        let room = CARD_CAP.saturating_sub(fixed).max(1);
+        let preview = if command.chars().count() <= room {
+            command.to_owned()
+        } else {
+            truncate_chars(command, room)
+        };
+        let mut content = compose(&preview, &desc, &cut_notice);
+        if content.chars().count() > CARD_CAP {
+            content = truncate_chars(&content, CARD_CAP);
+        }
+        (content, true)
+    };
+    let allow_once = allow_once && !truncated;
+    let allow_session = allow_session && !truncated;
+    let allow_permanent = allow_permanent && !truncated;
     let mut buttons = Vec::new();
     if allow_once {
         buttons.push(json!({

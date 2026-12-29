@@ -197,6 +197,76 @@ fn missing_binary_error(binary_path: &str) -> String {
     }
 }
 
+/// Resolve the 1Password CLI: explicit configured path or PATH lookup.
+pub fn find_binary(binary_path: &str) -> Option<PathBuf> {
+    find_op(binary_path)
+}
+
+/// Probe `op whoami` through the injectable runner; returns a short identity string or safe error.
+pub fn probe_whoami(
+    runner: Arc<dyn CommandRunner>,
+    binary: &Path,
+    account: &str,
+    token: &str,
+    source_env: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let mut extra = BTreeMap::new();
+    let token = token.trim();
+    if !token.is_empty() {
+        extra.insert("OP_SERVICE_ACCOUNT_TOKEN".to_owned(), token.to_owned());
+    }
+    let mut env = build_minimal_provider_env(source_env, OP_ENV_ALLOW, &extra);
+    if !token.is_empty() {
+        // A candidate token probe must not be vouched for by Connect credentials.
+        env.remove("OP_CONNECT_HOST");
+        env.remove("OP_CONNECT_TOKEN");
+    }
+    let mut args = vec!["whoami".to_owned()];
+    if !account.trim().is_empty() {
+        args.push("--account".to_owned());
+        args.push(account.trim().to_owned());
+    }
+    let output = runner.run(&CommandRequest {
+        program: binary.display().to_string(),
+        args,
+        env,
+        timeout: Duration::from_secs(10),
+        max_output_bytes: 256 * 1024,
+        label: "op".to_owned(),
+        stdin: None,
+    });
+    if output.timed_out {
+        return Err("op whoami timed out after 10s".to_owned());
+    }
+    if output.spawn_error.is_some() {
+        return Err("op binary is not available".to_owned());
+    }
+    if output.status != 0 {
+        let detail: String = scrub(&output.stderr_lossy())
+            .replace('\n', " ")
+            .chars()
+            .take(200)
+            .collect();
+        return Err(if detail.is_empty() {
+            format!("op whoami exited {}", output.status)
+        } else {
+            format!("op did not accept the token: {detail}")
+        });
+    }
+    let identity = output
+        .stdout_lossy()
+        .trim()
+        .replace('\n', " ")
+        .chars()
+        .take(120)
+        .collect::<String>();
+    Ok(if identity.is_empty() {
+        "authenticated".to_owned()
+    } else {
+        identity
+    })
+}
+
 /// Injectable seams for deterministic tests.
 pub struct OnePasswordSource {
     runner: Arc<dyn CommandRunner>,
@@ -277,6 +347,7 @@ impl OnePasswordSource {
             timeout: Duration::from_secs_f64(OP_RUN_TIMEOUT_SECS),
             max_output_bytes: 4 * 1024 * 1024,
             label: "op".to_owned(),
+            stdin: None,
         });
         if output.timed_out {
             return Err(format!(

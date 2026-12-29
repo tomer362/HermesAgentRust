@@ -711,7 +711,9 @@ async fn direct_dispatch_errors_and_fixture_turn_replay() {
         .dispatch(json!({"id": 7, "method": "session.create", "params": {"messages": [{"role": "user", "content": "x"}]}}))
         .await
         .unwrap();
-    assert_eq!(seeds["error"]["code"], 4000);
+    assert!(seeds.get("error").is_none(), "{seeds}");
+    assert_eq!(seeds["result"]["message_count"], 1);
+    assert_eq!(seeds["result"]["messages"][0]["text"], "x");
 
     let close_unknown = server
         .dispatch(json!({"id": 8, "method": "session.close", "params": {"session_id": "nope"}}))

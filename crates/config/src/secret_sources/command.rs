@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::{ErrorKind, FetchContext, FetchResult, SecretSource, SourceShape, is_valid_env_name};
 
 /// One child invocation request for the injectable executable seam.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandRequest {
     pub program: String,
     pub args: Vec<String>,
@@ -24,6 +24,22 @@ pub struct CommandRequest {
     pub timeout: Duration,
     pub max_output_bytes: usize,
     pub label: String,
+    /// Optional stdin bytes (secret prompts/passwords; never logged, never placed in argv).
+    pub stdin: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for CommandRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CommandRequest")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("timeout", &self.timeout)
+            .field("label", &self.label)
+            .field("has_stdin", &self.stdin.is_some())
+            .finish()
+    }
 }
 
 /// Captured child outcome. `spawn_error` is a short structured description (never includes env).
@@ -65,6 +81,7 @@ pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, request: &CommandRequest) -> CommandOutput {
+        use std::io::Write;
         use std::process::{Command, Stdio};
 
         let mut command = Command::new(&request.program);
@@ -72,7 +89,11 @@ impl CommandRunner for SystemCommandRunner {
             .args(&request.args)
             .env_clear()
             .envs(&request.env)
-            .stdin(Stdio::null())
+            .stdin(if request.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -94,6 +115,14 @@ impl CommandRunner for SystemCommandRunner {
                 };
             }
         };
+        if let Some(input) = request.stdin.as_ref()
+            && let Some(mut child_stdin) = child.stdin.take()
+        {
+            let input = input.clone();
+            std::thread::spawn(move || {
+                let _ = child_stdin.write_all(&input);
+            });
+        }
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let cap = request.max_output_bytes;
@@ -283,6 +312,7 @@ pub fn run_secret_cli(
         timeout,
         max_output_bytes: 4 * 1024 * 1024,
         label,
+        stdin: None,
     });
     output.stderr = scrub_ansi(&output.stderr_lossy()).into_bytes();
     output
@@ -381,6 +411,7 @@ impl CommandSource {
             timeout: Duration::from_secs_f64(timeout),
             max_output_bytes: MAX_OUTPUT_BYTES + 1,
             label: "sh".to_owned(),
+            stdin: None,
         });
         if output.timed_out {
             // Structured field only: never the command or helper stderr.

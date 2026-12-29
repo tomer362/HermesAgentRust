@@ -323,3 +323,158 @@ fn interactive_stdio_enabling_web_configures_provider_env_and_hook() {
         "{env}"
     );
 }
+
+#[test]
+fn mcp_server_filters_show_in_list_and_server_tool_targets_toggle() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let mut text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    text.push_str(
+        "mcp_servers:\n  alpha:\n    command: alpha-server\n    tools:\n      include: [one, two]\n  beta:\n    url: https://beta.example/mcp\n    tools:\n      exclude: [bad]\n  gamma:\n    command: gamma-server\n",
+    );
+    std::fs::write(profile.join("config.yaml"), text).unwrap();
+
+    let list = cli(&state, &["tools", "list", "--platform", "cli"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    let text = stdout(&list);
+    assert!(text.contains("MCP servers:"), "{text}");
+    assert!(text.contains("alpha  [include only: one, two]"), "{text}");
+    assert!(text.contains("beta  [excluded: bad]"), "{text}");
+    assert!(text.contains("gamma  all tools enabled"), "{text}");
+
+    let disable = cli(
+        &state,
+        &[
+            "tools",
+            "disable",
+            "beta:other",
+            "alpha:one",
+            "--platform",
+            "cli",
+        ],
+    );
+    assert!(disable.status.success(), "{}", stderr(&disable));
+    assert!(
+        stdout(&disable).contains("Disabled: beta:other, alpha:one"),
+        "{}",
+        stdout(&disable)
+    );
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(config.contains("# keep this comment"), "{config}");
+    let parsed = hermes_config::document::parse_document(&config).unwrap();
+    assert_eq!(
+        hermes_config::document::get_path(&parsed, "mcp_servers.beta.tools.exclude").unwrap(),
+        Some(&serde_json::json!(["bad", "other"]))
+    );
+    assert_eq!(
+        hermes_config::document::get_path(&parsed, "mcp_servers.alpha.tools.exclude").unwrap(),
+        Some(&serde_json::json!(["one"]))
+    );
+
+    let enable = cli(
+        &state,
+        &[
+            "tools",
+            "enable",
+            "beta:bad",
+            "beta:other",
+            "--platform",
+            "cli",
+        ],
+    );
+    assert!(enable.status.success(), "{}", stderr(&enable));
+    assert!(
+        stdout(&enable).contains("Enabled: beta:bad, beta:other"),
+        "{}",
+        stdout(&enable)
+    );
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    let parsed = hermes_config::document::parse_document(&config).unwrap();
+    assert_eq!(
+        hermes_config::document::get_path(&parsed, "mcp_servers.beta.tools.exclude").unwrap(),
+        Some(&serde_json::json!([]))
+    );
+    let list = cli(&state, &["tools", "list", "--platform", "cli"]);
+    assert!(stdout(&list).contains("beta  all tools enabled"));
+
+    let unknown = cli(&state, &["tools", "disable", "bogus:tool"]);
+    assert!(!unknown.status.success());
+    assert!(
+        stderr(&unknown).contains("MCP server 'bogus' not found in config"),
+        "{}",
+        stderr(&unknown)
+    );
+    let invalid = cli(&state, &["tools", "disable", "alpha:"]);
+    assert!(!invalid.status.success());
+    assert!(stderr(&invalid).contains("Invalid MCP target 'alpha:'"));
+
+    let noop = cli(&state, &["tools", "enable", "beta:missing"]);
+    assert!(noop.status.success());
+    assert!(
+        stdout(&noop).contains("Nothing changed: beta:missing already enabled for cli."),
+        "{}",
+        stdout(&noop)
+    );
+}
+
+#[test]
+fn list_warns_about_partially_stripped_toolsets_and_enable_restores() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let mut text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    text.push_str(
+        "platform_toolsets:\n  cli: [web, todo]\nagent:\n  disabled_toolsets: [search]\n",
+    );
+    std::fs::write(profile.join("config.yaml"), text).unwrap();
+
+    let list = cli(&state, &["tools", "list", "--platform", "cli"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    let text = stdout(&list);
+    assert!(
+        text.contains(
+            "web_search removed by agent.disabled_toolsets: search (run `hermes tools enable web` to restore)"
+        ),
+        "{text}"
+    );
+
+    let restored = cli(&state, &["tools", "enable", "web", "--platform", "cli"]);
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    assert!(stdout(&restored).contains("Enabled: web"));
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    let parsed = hermes_config::document::parse_document(&config).unwrap();
+    assert_eq!(
+        hermes_config::document::get_path(&parsed, "agent.disabled_toolsets").unwrap(),
+        Some(&serde_json::json!([]))
+    );
+    let list = cli(&state, &["tools", "list", "--platform", "cli"]);
+    assert!(!stdout(&list).contains("removed by agent.disabled_toolsets"));
+}
+
+#[test]
+fn interactive_stdio_shared_metrics_menu_row_saves_telemetry_consent() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    // 1 CLI, 2 API Server, 3 Global, 4 Reconfigure, 5 shared metrics, 6 Done.
+    let output = cli_with_input(&state, &["tools"], Some("5\ny\n6\n"));
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Configure shared metrics  (off)"), "{text}");
+    assert!(
+        text.contains("Configure shared metrics  (sending to Nous)"),
+        "{text}"
+    );
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(config.contains("# keep this comment"), "{config}");
+    let parsed = hermes_config::document::parse_document(&config).unwrap();
+    assert_eq!(
+        hermes_config::document::get_path(&parsed, "telemetry.shared_metrics.enabled").unwrap(),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        hermes_config::document::get_path(&parsed, "telemetry.shared_metrics.send").unwrap(),
+        Some(&serde_json::json!(true))
+    );
+}

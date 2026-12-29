@@ -708,6 +708,329 @@ fn manifestless_zip_restores_external_memory_provider_state_under_home() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn full_backup_restore_sqlite_replaces_hot_wal_and_does_not_serve_old_rows() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let snapshot_path = temporary.path().join("snapshot-state.db");
+    {
+        let conn = Connection::open(&snapshot_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, content TEXT);",
+        )
+        .unwrap();
+        for index in 0..25 {
+            conn.execute(
+                "INSERT INTO sessions (name) VALUES (?1)",
+                [format!("snap{index}")],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO messages (content) VALUES ('hello')", [])
+            .unwrap();
+    }
+    let snapshot_bytes = std::fs::read(&snapshot_path).unwrap();
+
+    let live = state.join("state.db");
+    let conn = Connection::open(&live).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, content TEXT);
+         INSERT INTO sessions (name) VALUES ('old0'), ('old1'), ('old2');",
+    )
+    .unwrap();
+    let holding = temporary.path().join("holding");
+    std::fs::create_dir_all(&holding).unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let source = state.join(format!("state.db{suffix}"));
+        if source.exists() {
+            std::fs::copy(&source, holding.join(format!("state.db{suffix}"))).unwrap();
+        }
+    }
+    drop(conn);
+    for suffix in ["", "-wal", "-shm"] {
+        let held = holding.join(format!("state.db{suffix}"));
+        if held.exists() {
+            std::fs::copy(&held, state.join(format!("state.db{suffix}"))).unwrap();
+        }
+    }
+    assert!(state.join("state.db-wal").exists());
+
+    let archive = temporary.path().join("restore-db.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[
+            ("config.yaml", b"model:\n  default: restored\n"),
+            ("state.db", snapshot_bytes.as_slice()),
+        ]),
+    )
+    .unwrap();
+    let restored = cli_plain_home(
+        &state,
+        &home,
+        &["import", archive.to_str().unwrap(), "--force"],
+    );
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    let conn = Connection::open(&live).unwrap();
+    let sessions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    let old: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE name LIKE 'old%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sessions, 25);
+    assert_eq!(old, 0);
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 1);
+}
+
+#[test]
+fn manifestless_dot_slash_and_backslash_prefix_restores_and_rejects_traversal() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let archive = temporary.path().join("prefixed.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[
+            ("./hermes/", b""),
+            (r"./hermes\config.yaml", b"model:\n  default: normalized\n"),
+            ("hermes/.env", b"KEY=value\n"),
+            ("hermes/skills/demo/SKILL.md", b"# Demo\n"),
+        ]),
+    )
+    .unwrap();
+    let restored = cli_plain_home(
+        &state,
+        &home,
+        &["import", archive.to_str().unwrap(), "--force"],
+    );
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    let text = stdout(&restored);
+    assert!(
+        text.contains("Detected archive prefix: \"hermes/\""),
+        "{text}"
+    );
+    assert!(
+        std::fs::read_to_string(state.join("config.yaml"))
+            .unwrap()
+            .contains("normalized")
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join(".env")).unwrap(),
+        "KEY=value\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("skills/demo/SKILL.md")).unwrap(),
+        "# Demo\n"
+    );
+
+    let traversal = temporary.path().join("dot-traversal.zip");
+    std::fs::write(
+        &traversal,
+        stored_zip(&[("config.yaml", b"model: {}\n"), ("./../escape.txt", b"bad")]),
+    )
+    .unwrap();
+    let refused = cli_plain_home(
+        &state,
+        &home,
+        &["import", traversal.to_str().unwrap(), "--force"],
+    );
+    assert!(!refused.status.success());
+    assert!(stderr(&refused).contains("unsafe"), "{}", stderr(&refused));
+    assert!(!temporary.path().join("escape.txt").exists());
+}
+
+#[test]
+fn keep_host_import_preserves_root_host_config_env_and_nous_auth() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(state.join("profiles/writer")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let host_config = "# Provisioned by Hermes Cloud\nmodel:\n  provider: nous  # host routing\n  default: Hermes-4\nnous:\n  guest: false\ncron:\n  preflight: true\ndashboard:\n  oauth:\n    client_id: agent:abc\ndisplay:\n  skin: mono  # my pick\n";
+    std::fs::write(state.join("config.yaml"), host_config).unwrap();
+    std::fs::write(
+        state.join(".env"),
+        "NOUS_API_KEY=DST-NOUS\nAPI_SERVER_KEY=DST-API\nOPENROUTER_API_KEY=DST-OR\n",
+    )
+    .unwrap();
+    let host_auth = serde_json::json!({
+        "version": 1,
+        "active_provider": "nous",
+        "providers": {
+            "nous": {"access_token": "DST-NOUS", "refresh_token": "DST-NOUS-RT"},
+            "openai-codex": {"tokens": {"access_token": "DST-CODEX"}}
+        }
+    });
+    std::fs::write(state.join("auth.json"), host_auth.to_string()).unwrap();
+
+    let source_auth = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "active_provider": "openrouter",
+        "providers": {
+            "nous": {"access_token": "SRC-NOUS"},
+            "anthropic": {"access_token": "SRC-ANT"}
+        }
+    }))
+    .unwrap();
+    let source_profile_auth = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "providers": {
+            "nous": {"access_token": "SRC-P-NOUS"},
+            "anthropic": {"access_token": "SRC-P-ANT"}
+        }
+    }))
+    .unwrap();
+    let archive = temporary.path().join("source.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[
+            (
+                "config.yaml",
+                b"# source agent\nmodel:\n  provider: openrouter\n  default: x/y\ndisplay:\n  skin: ares\nplatforms:\n  telegram:\n    enabled: true\n",
+            ),
+            (
+                ".env",
+                b"OPENROUTER_API_KEY=SRC-OR\nTELEGRAM_BOT_TOKEN=SRC-TG\nNOUS_API_KEY=SRC-NOUS\n",
+            ),
+            ("auth.json", source_auth.as_slice()),
+            ("profiles/writer/auth.json", source_profile_auth.as_slice()),
+            ("skills/demo/SKILL.md", b"# Demo\n"),
+        ]),
+    )
+    .unwrap();
+
+    // Dry-run validates the merge without writing anything.
+    let dry = cli_plain_home(
+        &state,
+        &home,
+        &[
+            "import",
+            archive.to_str().unwrap(),
+            "--force",
+            "--keep-host",
+            "--dry-run",
+        ],
+    );
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    assert!(stdout(&dry).contains("Keep-host mode"), "{}", stdout(&dry));
+    assert_eq!(
+        std::fs::read_to_string(state.join("config.yaml")).unwrap(),
+        host_config
+    );
+    assert!(!state.join("skills").exists());
+
+    let restored = cli_plain_home(
+        &state,
+        &home,
+        &[
+            "import",
+            archive.to_str().unwrap(),
+            "--force",
+            "--keep-host",
+        ],
+    );
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    assert!(
+        stdout(&restored).contains("Keep-host mode"),
+        "{}",
+        stdout(&restored)
+    );
+
+    let config_text = std::fs::read_to_string(state.join("config.yaml")).unwrap();
+    assert!(config_text.starts_with("# source agent\n"), "{config_text}");
+    let config = hermes_config::document::parse_document(&config_text).unwrap();
+    assert_eq!(config["model"]["provider"], serde_json::json!("nous"));
+    assert_eq!(config["model"]["default"], serde_json::json!("Hermes-4"));
+    assert_eq!(config["nous"]["guest"], serde_json::json!(false));
+    assert_eq!(config["cron"]["preflight"], serde_json::json!(true));
+    assert_eq!(
+        config["dashboard"]["oauth"]["client_id"],
+        serde_json::json!("agent:abc")
+    );
+    assert_eq!(config["display"]["skin"], serde_json::json!("ares"));
+    assert_eq!(
+        config["platforms"]["telegram"]["enabled"],
+        serde_json::json!(true)
+    );
+
+    let env: std::collections::BTreeMap<String, String> =
+        std::fs::read_to_string(state.join(".env"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once('=')?;
+                Some((name.to_owned(), value.to_owned()))
+            })
+            .collect();
+    assert_eq!(
+        env.get("OPENROUTER_API_KEY").map(String::as_str),
+        Some("SRC-OR")
+    );
+    assert_eq!(
+        env.get("TELEGRAM_BOT_TOKEN").map(String::as_str),
+        Some("SRC-TG")
+    );
+    assert_eq!(
+        env.get("NOUS_API_KEY").map(String::as_str),
+        Some("DST-NOUS")
+    );
+    assert_eq!(
+        env.get("API_SERVER_KEY").map(String::as_str),
+        Some("DST-API")
+    );
+
+    let auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["active_provider"], serde_json::json!("nous"));
+    assert_eq!(
+        auth["providers"]["nous"]["access_token"],
+        serde_json::json!("DST-NOUS")
+    );
+    assert_eq!(
+        auth["providers"]["anthropic"]["access_token"],
+        serde_json::json!("SRC-ANT")
+    );
+    assert!(auth["providers"].get("openai-codex").is_none(), "{auth}");
+    assert!(!auth.to_string().contains("SRC-NOUS"));
+    let profile_auth: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(state.join("profiles/writer/auth.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        profile_auth["providers"]["anthropic"]["access_token"],
+        serde_json::json!("SRC-P-ANT")
+    );
+    assert!(
+        profile_auth["providers"].get("nous").is_none(),
+        "{profile_auth}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("skills/demo/SKILL.md")).unwrap(),
+        "# Demo\n"
+    );
+}
+
 #[test]
 fn full_backup_and_restore_include_external_memory_provider_paths() {
     let temporary = TempDir::new().unwrap();

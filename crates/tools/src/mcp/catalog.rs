@@ -110,6 +110,29 @@ pub struct InstallSpec {
     pub bootstrap: Vec<String>,
 }
 
+/// Composer-suggestion metadata from a manifest `suggest:` block (desktop brand pills).
+/// Every field is bounded data; matching keywords/hosts are normalized lowercase.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SuggestSpec {
+    pub keywords: Vec<String>,
+    pub hosts: Vec<String>,
+    pub applications: Vec<String>,
+    pub examples: Vec<String>,
+    pub requires_app: bool,
+}
+
+impl SuggestSpec {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "keywords": self.keywords,
+            "hosts": self.hosts,
+            "applications": self.applications,
+            "examples": self.examples,
+            "requires_app": self.requires_app,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogEntry {
     pub name: String,
@@ -121,6 +144,7 @@ pub struct CatalogEntry {
     pub tools: ToolsSpec,
     pub install: Option<InstallSpec>,
     pub post_install: String,
+    pub suggest: Option<SuggestSpec>,
     pub manifest_path: PathBuf,
 }
 
@@ -326,6 +350,7 @@ fn parse_manifest_value(path: &Path, value: &Value) -> Result<CatalogEntry, Cata
     let transport = parse_transport(path, root.get("transport"))?;
     let auth = parse_auth(path, root.get("auth"), &name, transport.kind)?;
     let tools = parse_tools(path, root.get("tools"))?;
+    let suggest = parse_suggest(path, root.get("suggest"))?;
     let connector_slug = parse_connector_slug(path, root.get("connector_slug"))?;
     let install = parse_install(path, root.get("install"))?;
     Ok(CatalogEntry {
@@ -347,6 +372,7 @@ fn parse_manifest_value(path: &Path, value: &Value) -> Result<CatalogEntry, Cata
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
+        suggest,
         manifest_path: path.to_path_buf(),
     })
 }
@@ -675,6 +701,121 @@ fn parse_tools(path: &Path, raw: Option<&Value>) -> Result<ToolsSpec, CatalogErr
         default_enabled,
         default_excluded,
     })
+}
+
+fn parse_suggest(path: &Path, raw: Option<&Value>) -> Result<Option<SuggestSpec>, CatalogError> {
+    let Some(raw) = raw.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(map) = raw.as_object() else {
+        return Err(CatalogError::new(format!(
+            "{}: 'suggest' must be a mapping",
+            path.display()
+        )));
+    };
+    let keywords = string_list(path, "suggest.keywords", map.get("keywords"), true)?;
+    let hosts = string_list(path, "suggest.hosts", map.get("hosts"), true)?;
+    let applications = parse_suggest_applications(path, map.get("applications"))?;
+    let examples = string_list(path, "suggest.examples", map.get("examples"), true)?;
+    if examples.len() > 6
+        || examples
+            .iter()
+            .any(|example| example.chars().count() > 240 || example.chars().any(char::is_control))
+    {
+        return Err(CatalogError::new(format!(
+            "{}: suggest.examples allows at most 6 single-line examples of 240 characters",
+            path.display()
+        )));
+    }
+    let requires_app = match map.get("requires_app") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(CatalogError::new(format!(
+                "{}: suggest.requires_app must be a boolean, with applications when true",
+                path.display()
+            )));
+        }
+    };
+    if requires_app && applications.is_empty() {
+        return Err(CatalogError::new(format!(
+            "{}: suggest.requires_app must be a boolean, with applications when true",
+            path.display()
+        )));
+    }
+    if keywords.is_empty() && hosts.is_empty() && applications.is_empty() {
+        return Err(CatalogError::new(format!(
+            "{}: 'suggest' requires at least one keyword, host or application",
+            path.display()
+        )));
+    }
+    Ok(Some(SuggestSpec {
+        keywords: keywords
+            .into_iter()
+            .map(|keyword| keyword.trim().to_lowercase())
+            .collect(),
+        hosts: hosts
+            .into_iter()
+            .map(|host| {
+                host.trim()
+                    .to_lowercase()
+                    .trim_start_matches('.')
+                    .to_owned()
+            })
+            .collect(),
+        applications,
+        examples,
+        requires_app,
+    }))
+}
+
+fn parse_suggest_applications(
+    path: &Path,
+    raw: Option<&Value>,
+) -> Result<Vec<String>, CatalogError> {
+    let Some(raw) = raw.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(CatalogError::new(format!(
+            "{}: suggest.applications must be a list of at most 16 app labels",
+            path.display()
+        )));
+    };
+    if items.len() > 16 {
+        return Err(CatalogError::new(format!(
+            "{}: suggest.applications must be a list of at most 16 app labels",
+            path.display()
+        )));
+    }
+    let mut labels = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(label) = item.as_str() else {
+            return Err(CatalogError::new(format!(
+                "{}: suggest.applications must contain safe app labels (1–80 characters)",
+                path.display()
+            )));
+        };
+        let valid_chars = label.len() <= 80
+            && label == label.trim()
+            && !label.contains("..")
+            && !label.contains(" --")
+            && label
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            && label
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '.' | '_' | '+' | '-'));
+        if !valid_chars {
+            return Err(CatalogError::new(format!(
+                "{}: suggest.applications must contain safe app labels (1–80 characters)",
+                path.display()
+            )));
+        }
+        labels.push(label.to_owned());
+    }
+    Ok(labels)
 }
 
 fn parse_connector_slug(path: &Path, raw: Option<&Value>) -> Result<Option<String>, CatalogError> {
@@ -1107,5 +1248,62 @@ install:
         inline_env_value(&mut config, "PUBLIC_VALUE", "hello");
         assert_eq!(config["env"]["A"], json!("hello"));
         assert_eq!(config["env"]["B"], json!("keep"));
+    }
+
+    #[test]
+    fn suggest_metadata_is_additive_bounded_and_normalized() {
+        let root = tempfile::tempdir().unwrap();
+        write_manifest(
+            root.path(),
+            "demo",
+            r#"
+manifest_version: 1
+name: demo
+description: Demo
+transport: {type: stdio, command: x}
+suggest:
+  keywords: ["Jira ", "confluence"]
+  hosts: [".Atlassian.net", "Example.com"]
+  applications: ["Blender", "Visual Studio Code"]
+  examples: ["Create a scene from this sketch."]
+  requires_app: true
+  future_hint: ignored
+"#,
+        );
+        let entry = get_entry_in(root.path(), "demo").unwrap();
+        let suggest = entry.suggest.as_ref().unwrap();
+        assert_eq!(suggest.keywords, ["jira", "confluence"]);
+        assert_eq!(suggest.hosts, ["atlassian.net", "example.com"]);
+        assert_eq!(suggest.applications, ["Blender", "Visual Studio Code"]);
+        assert!(suggest.requires_app);
+        assert_eq!(suggest.to_json()["requires_app"], json!(true));
+        assert_eq!(suggest.to_json()["keywords"], json!(["jira", "confluence"]));
+
+        for (name, body) in [
+            (
+                "empty",
+                "manifest_version: 1\nname: empty\ndescription: E\ntransport: {type: stdio, command: x}\nsuggest: {}\n",
+            ),
+            (
+                "bad_apps",
+                "manifest_version: 1\nname: bad_apps\ndescription: E\ntransport: {type: stdio, command: x}\nsuggest: {keywords: [x], applications: [\"/Applications/Blender.app\"]}\n",
+            ),
+            (
+                "bad_requires",
+                "manifest_version: 1\nname: bad_requires\ndescription: E\ntransport: {type: stdio, command: x}\nsuggest: {keywords: [x], requires_app: true}\n",
+            ),
+            (
+                "too_many_examples",
+                "manifest_version: 1\nname: too_many_examples\ndescription: E\ntransport: {type: stdio, command: x}\nsuggest: {keywords: [x], examples: [a, b, c, d, e, f, g]}\n",
+            ),
+        ] {
+            write_manifest(root.path(), name, body);
+        }
+        let (entries, diagnostics) = list_catalog_in(root.path());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(diagnostics.len(), 4);
+        for diagnostic in &diagnostics {
+            assert!(diagnostic.message.contains("suggest"), "{diagnostic:?}");
+        }
     }
 }

@@ -644,9 +644,11 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   auto-update/plugin-provider persistence, Python plugin backend loading and
   `/api/plugins/*` backend routes, `/ds-assets/` and `/fonts/` serving, and the
   active-user-theme bootstrap CSS injection into the embedded page.
-- **Other web routers**: MCP OAuth, files/uploads, audio, messaging, transfer,
+- **Other web routers**: MCP server/catalog management REST routes, files/uploads, audio, messaging, transfer,
   webapp/relay, portal/cloud, curator, learning graph, UI preferences and SSH
-  ownership routes are not ported. Cron UI/blueprints, ops/diagnostics/logs/
+  ownership routes are not ported. Ops/diagnostics/logs/analytics/git are
+  ported to bounded slices; MCP OAuth start/status/cancel/callback routes are
+  ported to the bounded slice above. Cron UI/blueprints, ops/diagnostics/logs/
   analytics, git reads/mutations and bounded profile session fan-out/project
   previews are ported as described above and in
   `docs/parity/DASHBOARD_ROUTES_DEPTH_PARITY.md`; live cron cancellation,
@@ -670,7 +672,7 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `/api/cron/fire` is allowlisted as public on the
   dashboard surface; the gateway API server owns the real NAS-JWT-authenticated
   handler (see `API_SERVER_PARITY.md`), and dashboard cron UI/forwarders are
-  not ported.
+  ported to the bounded slice above.
 - **UI scope**: the embedded client is intentionally lightweight vanilla
   JS/CSS rather than a port of the React `web/` SPA; it does not implement
   theming, i18n, plugin tabs, keyboard shortcuts, attachments/uploads,

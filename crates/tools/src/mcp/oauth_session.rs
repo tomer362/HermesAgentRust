@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -105,6 +106,18 @@ impl FlowEntry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 .is_some_and(|task| !task.is_finished())
+    }
+
+    fn expected_state(&self) -> Option<String> {
+        let authorization_url = self
+            .auth_url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let parsed = reqwest::Url::parse(&authorization_url).ok()?;
+        parsed
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
     }
 }
 
@@ -203,10 +216,50 @@ impl OAuthFlowRegistry {
         oauth: &OAuthConfig,
         client_redirect_uri: Option<&str>,
     ) -> Result<FlowStart, String> {
-        let client_redirect = match client_redirect_uri {
+        let callback_redirect = match client_redirect_uri {
             Some(uri) => Some(validate_client_redirect_uri(uri)?),
             None => None,
         };
+        self.start_flow_inner(
+            profile_home,
+            server_name,
+            server_url,
+            oauth,
+            callback_redirect.as_deref(),
+        )
+        .await
+    }
+
+    /// Start a dashboard-mediated browser PKCE flow whose redirect URI is the dashboard's
+    /// public callback route (`/api/mcp/oauth/callback/<server>`). The browser redirect is
+    /// delivered by [`Self::deliver_browser_callback`] after constant-time state matching.
+    pub async fn start_dashboard_flow(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        server_url: &str,
+        oauth: &OAuthConfig,
+        redirect_uri: &str,
+    ) -> Result<FlowStart, String> {
+        let redirect = validate_dashboard_redirect_uri(redirect_uri)?;
+        self.start_flow_inner(
+            profile_home,
+            server_name,
+            server_url,
+            oauth,
+            Some(&redirect),
+        )
+        .await
+    }
+
+    async fn start_flow_inner(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        server_url: &str,
+        oauth: &OAuthConfig,
+        callback_redirect_uri: Option<&str>,
+    ) -> Result<FlowStart, String> {
         self.gc();
         let profile_key = profile_key(profile_home);
         let storage = TokenStorage::new(server_name, Some(profile_home));
@@ -233,8 +286,8 @@ impl OAuthFlowRegistry {
             }
         }
         let mut effective = oauth.clone();
-        let bind_loopback = if let Some(uri) = &client_redirect {
-            effective.redirect_uri = Some(uri.clone());
+        let bind_loopback = if let Some(uri) = callback_redirect_uri {
+            effective.redirect_uri = Some(uri.to_owned());
             effective.redirect_port = None;
             false
         } else {
@@ -414,28 +467,89 @@ impl OAuthFlowRegistry {
                 return json!({"ok": false, "error_message": error});
             }
         };
-        let mut status = entry
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*status {
-            FlowStatus::Approved => json!({"ok": true, "status": "approved"}),
-            FlowStatus::Error(message) => json!({
-                "ok": true,
-                "status": "error",
-                "error_message": message,
-            }),
-            FlowStatus::Pending => {
-                *status = FlowStatus::Error("OAuth cancelled by user".to_owned());
-                drop(status);
-                entry.abort_and_restore();
-                json!({
-                    "ok": true,
-                    "status": "error",
-                    "error_message": "OAuth cancelled by user",
-                })
-            }
+        cancel_entry(&entry)
+    }
+
+    /// Cancel a dashboard-started flow by its id (no server name in the route). `None` when
+    /// the flow is unknown, expired, or owned by another profile.
+    pub fn cancel_flow_by_id(&self, profile_home: &Path, session_id: &str) -> Option<Value> {
+        self.gc();
+        let entry = self.flows().get(session_id).cloned()?;
+        if entry.profile_key != profile_key(profile_home) {
+            return None;
         }
+        Some(cancel_entry(&entry))
+    }
+
+    /// Dashboard-shaped flow snapshot (`flow_id`, `server_name`, upstream status names,
+    /// `authorization_url`, `error`). Never exposes the expected state or response body.
+    pub fn snapshot_flow_by_id(
+        &self,
+        profile_home: &Path,
+        session_id: &str,
+    ) -> Result<Value, String> {
+        self.gc();
+        let entry = self
+            .flows()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| "OAuth flow not found or expired".to_owned())?;
+        if entry.profile_key != profile_key(profile_home) {
+            return Err("OAuth flow not found or expired".to_owned());
+        }
+        Ok(flow_snapshot(&entry, session_id))
+    }
+
+    /// Deliver a browser redirect to the pending dashboard flow for `server_name` after a
+    /// constant-time state match. Used by the public dashboard OAuth callback route.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_browser_callback(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        code: Option<&str>,
+        state: Option<&str>,
+        error: Option<&str>,
+        iss: Option<&str>,
+    ) -> Result<Value, CallbackDeliveryError> {
+        self.gc();
+        let profile_key = profile_key(profile_home);
+        let entry = {
+            let flows = self.flows();
+            flows
+                .values()
+                .find(|entry| {
+                    entry.server_name == server_name
+                        && entry.profile_key == profile_key
+                        && entry.status().is_pending()
+                })
+                .cloned()
+        }
+        .ok_or(CallbackDeliveryError::NotFound)?;
+        let expected = entry
+            .expected_state()
+            .ok_or(CallbackDeliveryError::NotFound)?;
+        let supplied = state
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(CallbackDeliveryError::StateMismatch)?;
+        let equal = expected.len() == supplied.len()
+            && bool::from(expected.as_bytes().ct_eq(supplied.as_bytes()));
+        if !equal {
+            return Err(CallbackDeliveryError::StateMismatch);
+        }
+        let encoded =
+            encode_callback_pairs(code, state, error, iss).ok_or(CallbackDeliveryError::Invalid)?;
+        let sender = entry
+            .callback_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or(CallbackDeliveryError::AlreadyReceived)?;
+        sender
+            .send(encoded)
+            .map_err(|_| CallbackDeliveryError::AlreadyReceived)?;
+        Ok(json!({"ok": true, "server_name": server_name}))
     }
 
     /// Relay a client-captured OAuth redirect into a pending flow's paste seam. The
@@ -504,6 +618,102 @@ impl OAuthFlowRegistry {
     }
 }
 
+/// Errors from the dashboard browser-callback delivery path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallbackDeliveryError {
+    NotFound,
+    StateMismatch,
+    AlreadyReceived,
+    Invalid,
+}
+
+impl CallbackDeliveryError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotFound => "OAuth flow expired",
+            Self::StateMismatch => "OAuth callback state mismatch",
+            Self::AlreadyReceived => "OAuth callback already received",
+            Self::Invalid => "OAuth callback did not include code or error",
+        }
+    }
+}
+
+fn cancel_entry(entry: &Arc<FlowEntry>) -> Value {
+    let mut status = entry
+        .status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*status {
+        FlowStatus::Approved => json!({"ok": true, "status": "approved"}),
+        FlowStatus::Error(message) => json!({
+            "ok": true,
+            "status": "error",
+            "error_message": message,
+        }),
+        FlowStatus::Pending => {
+            *status = FlowStatus::Error("OAuth cancelled by user".to_owned());
+            drop(status);
+            entry.abort_and_restore();
+            json!({
+                "ok": true,
+                "status": "error",
+                "error_message": "OAuth cancelled by user",
+            })
+        }
+    }
+}
+
+fn flow_snapshot(entry: &FlowEntry, session_id: &str) -> Value {
+    let status = entry.status();
+    let auth_url = entry
+        .auth_url
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let (display_status, error) = match status {
+        FlowStatus::Pending if auth_url.is_some() => ("authorization_required", None),
+        FlowStatus::Pending => ("starting", None),
+        FlowStatus::Approved => ("approved", None),
+        FlowStatus::Error(message) => ("error", Some(message)),
+    };
+    json!({
+        "flow_id": session_id,
+        "server_name": entry.server_name,
+        "status": display_status,
+        "authorization_url": auth_url,
+        "error": error,
+    })
+}
+
+fn encode_callback_pairs(
+    code: Option<&str>,
+    state: Option<&str>,
+    error: Option<&str>,
+    iss: Option<&str>,
+) -> Option<String> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (key, value) in [
+        ("code", code),
+        ("state", state),
+        ("error", error),
+        ("iss", iss),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            pairs.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    Some(
+        pairs
+            .iter()
+            .map(|(key, value)| format!("{key}={}", percent_encode(value)))
+            .collect::<Vec<_>>()
+            .join("&"),
+    )
+}
+
 /// Successful flow start payload (`{session_id, auth_url, flow: "pkce"}`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowStart {
@@ -556,6 +766,35 @@ pub fn validate_client_redirect_uri(raw: &str) -> Result<String, String> {
     Ok(normalized.to_string())
 }
 
+/// Validate a dashboard callback redirect URI: http(s), host present, no credentials/query/
+/// fragment, and an absolute path (`/api/mcp/oauth/callback/...`). Loopback is allowed.
+pub fn validate_dashboard_redirect_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("dashboard OAuth redirect URI must not be empty".to_owned());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "dashboard OAuth redirect URI must be a valid http(s) URL".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("dashboard OAuth redirect URI must use http or https".to_owned());
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("dashboard OAuth redirect URI must include a host".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("dashboard OAuth redirect URI must not include credentials".to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("dashboard OAuth redirect URI must not include a query or fragment".to_owned());
+    }
+    if !parsed.path().starts_with('/') || parsed.path() == "/" {
+        return Err(
+            "dashboard OAuth redirect URI must include an absolute callback path".to_owned(),
+        );
+    }
+    Ok(parsed.to_string())
+}
+
 fn profile_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -575,6 +814,33 @@ fn percent_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_dashboard_redirects_reject_unsafe_shapes() {
+        assert_eq!(
+            validate_dashboard_redirect_uri(
+                "https://hermes.example.com/api/mcp/oauth/callback/remote"
+            )
+            .unwrap(),
+            "https://hermes.example.com/api/mcp/oauth/callback/remote"
+        );
+        assert!(
+            validate_dashboard_redirect_uri("http://127.0.0.1:8080/api/mcp/oauth/callback/s")
+                .is_ok()
+        );
+        for raw in [
+            "",
+            "javascript:alert(1)",
+            "ftp://example.com/callback",
+            "https://user:pass@example.com/callback",
+            "https://example.com/callback?x=1",
+            "https://example.com/callback#frag",
+            "https://example.com/",
+            "https://example.com",
+        ] {
+            assert!(validate_dashboard_redirect_uri(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn validates_and_normalizes_loopback_redirects() {

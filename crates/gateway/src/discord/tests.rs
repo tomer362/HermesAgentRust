@@ -39,6 +39,7 @@ struct FakeApi {
     guild_members: Mutex<Vec<Value>>,
     history: Mutex<HashMap<String, Vec<Value>>>,
     archived_threads: Mutex<HashMap<String, Vec<Value>>>,
+    private_archived_threads: Mutex<HashMap<String, Vec<Value>>>,
 }
 
 impl FakeApi {
@@ -126,13 +127,21 @@ async fn api(
             .strip_prefix("channels/")
             .and_then(|rest| rest.split('/').next())
             .unwrap_or("0");
-        let threads = fake
-            .archived_threads
-            .lock()
-            .unwrap()
-            .get(channel)
-            .cloned()
-            .unwrap_or_default();
+        let threads = if path.ends_with("/threads/archived/private") {
+            fake.private_archived_threads
+                .lock()
+                .unwrap()
+                .get(channel)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            fake.archived_threads
+                .lock()
+                .unwrap()
+                .get(channel)
+                .cloned()
+                .unwrap_or_default()
+        };
         return axum::Json(json!({"threads": threads, "members": [], "has_more": false}))
             .into_response();
     }
@@ -330,6 +339,17 @@ async fn api(
     }
     if method_text == "DELETE" && path.starts_with("channels/") && path.contains("/messages/") {
         return StatusCode::NO_CONTENT.into_response();
+    }
+    if method_text == "PATCH"
+        && path.starts_with("webhooks/")
+        && path.ends_with("/messages/@original")
+    {
+        return axum::Json(json!({
+            "id": "original",
+            "content": parsed.get("content").cloned().unwrap_or(Value::Null),
+            "components": parsed.get("components").cloned().unwrap_or(json!([])),
+        }))
+        .into_response();
     }
     if method_text == "POST" && path.starts_with("interactions/") && path.ends_with("/callback") {
         return axum::Json(json!({})).into_response();
@@ -2766,4 +2786,678 @@ async fn voice_media_posts_native_ogg_opus_message_and_falls_back_when_unavailab
     let raw = String::from_utf8_lossy(&post.raw).into_owned();
     assert!(raw.contains("tone.wav"), "{raw}");
     assert!(!raw.contains("\"flags\":8192"), "{raw}");
+}
+
+#[tokio::test]
+async fn approval_cards_mention_owners_and_truncated_commands_are_deny_only() {
+    let (fake, base) = api_server().await;
+    let extra = BTreeMap::from([("approval_mentions".to_owned(), json!(true))]);
+    let config = DiscordConfig::from_extra(&extra, &|name| {
+        (name == "DISCORD_ALLOWED_USERS").then(|| "222,111,alice,7".to_owned())
+    });
+    assert!(config.approval_mentions);
+    let platform = platform_with_bot(&base)
+        .with_allowed_users([
+            "222".to_owned(),
+            "111".to_owned(),
+            "alice".to_owned(),
+            "7".to_owned(),
+        ])
+        .with_config(config);
+    let sent = platform
+        .send_exec_approval("500", "make check", "sess-1", Some("dangerous command"))
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let posted = fake.calls("POST", "/messages").pop().unwrap();
+    let content = posted.body["content"].as_str().unwrap();
+    assert!(content.starts_with("<@111> <@222> <@7>\n"), "{content}");
+    assert!(content.contains("make check"));
+    assert_eq!(posted.body["allowed_mentions"]["parse"], json!([]));
+    assert_eq!(
+        posted.body["allowed_mentions"]["users"],
+        json!(["111", "222", "7"])
+    );
+    assert_eq!(
+        posted.body["components"][0]["components"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // A command that cannot be shown whole produces a cut notice and only a Deny button.
+    let long_command = format!("python deploy.py {}", "x".repeat(4000));
+    let long = platform
+        .send_exec_approval("500", &long_command, "sess-1", Some(&"r".repeat(2000)))
+        .await;
+    assert!(long.success, "{:?}", long.error);
+    let posted = fake.calls("POST", "/messages").pop().unwrap();
+    let content = posted.body["content"].as_str().unwrap();
+    assert!(content.chars().count() <= MAX_MESSAGE_LENGTH);
+    assert!(
+        content.contains("Preview truncated") || content.contains("preview truncated"),
+        "{content}"
+    );
+    assert!(content.contains("only Deny"), "{content}");
+    assert!(content.contains("xxxx"), "{content}");
+    let buttons = posted.body["components"][0]["components"]
+        .as_array()
+        .unwrap();
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0]["custom_id"], "hermes_deny");
+
+    // Shared cards also render the profile turn deadline next to the command.
+    let (fake2, base2) = api_server().await;
+    let platform2 = platform_with_bot(&base2).with_allowed_users(["42".to_owned()]);
+    let registry = Arc::new(crate::approval::ApprovalRegistry::default());
+    let request_id = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-2",
+        tool_name: "terminal",
+        description: "rm -rf /tmp/x",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id,
+        session_key: "sess-2".to_owned(),
+        command: "rm -rf /tmp/x".to_owned(),
+        description: Some("dangerous".to_owned()),
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    assert!(
+        platform2
+            .send_approval_card("500", &card, None)
+            .await
+            .success
+    );
+    let posted = fake2.calls("POST", "/messages").pop().unwrap();
+    let content = posted.body["content"].as_str().unwrap();
+    assert!(content.contains("within 90 seconds"), "{content}");
+    assert!(content.contains("NOT run"), "{content}");
+    let _ = fake;
+}
+
+#[tokio::test]
+async fn approval_click_callback_failure_still_retires_card_and_records_answer() {
+    let (fake, base) = api_server().await;
+    let platform = Arc::new(platform_with_bot(&base).with_allowed_users(["42".to_owned()]));
+    let (sender, _receiver) = mpsc::channel(8);
+    let registry = Arc::new(crate::approval::ApprovalRegistry::default());
+    platform.attach_approval_registry(registry.clone());
+    let request_id = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-fail",
+        tool_name: "terminal",
+        description: "rm -rf /tmp/x",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority {
+            requester_id: "42".to_owned(),
+            requester_name: "Owner".to_owned(),
+            chat_type: "dm".to_owned(),
+            approvers: vec!["42".to_owned()],
+        },
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: request_id.clone(),
+        session_key: "sess-fail".to_owned(),
+        command: "rm -rf /tmp/x".to_owned(),
+        description: None,
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    let sent = platform.send_approval_card("500", &card, None).await;
+    assert!(sent.success);
+    let message_id = sent.message_id.unwrap();
+    fake.fail(
+        "POST interactions/i-fail/tok-fail/callback",
+        500,
+        json!({"message": "interaction edit unavailable"}),
+    );
+    let click = json!({
+        "id": "i-fail", "type": 3, "token": "tok-fail",
+        "data": {"custom_id": "hermes_approve_once"},
+        "channel_id": "500", "guild_id": "700",
+        "member": {"user": {"id": "42", "username": "owner"}, "roles": []},
+        "message": {"id": message_id},
+    });
+    assert!(platform.handle_interaction(&click, &sender).await);
+    assert!(registry.get_pending(&request_id).is_none());
+    let decision = platform.interaction_decisions().pop().unwrap();
+    assert_eq!(decision["choice"], json!("once"));
+    assert_eq!(decision["session_key"], json!("sess-fail"));
+    let patches = fake.calls("PATCH", &format!("/messages/{message_id}"));
+    let patch = patches.last().expect("fallback card retirement patch");
+    assert_eq!(patch.body["components"], json!([]));
+    assert!(
+        patch.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("Approved once by owner")
+    );
+    // Retiring again is a no-op once the click already retired the card.
+    let patches_before = patches.len();
+    platform
+        .retire_approval_card(&card.request_id, "duplicate")
+        .await;
+    assert_eq!(
+        fake.calls("PATCH", &format!("/messages/{message_id}"))
+            .len(),
+        patches_before
+    );
+}
+
+#[tokio::test]
+async fn missed_message_backfill_discovers_archived_private_threads() {
+    let (fake, base) = api_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let extra = BTreeMap::from([
+        (
+            "missed_message_backfill".to_owned(),
+            json!({
+                "enabled": true,
+                "channels": ["123"],
+                "window_seconds": 3600,
+                "limit": 10,
+                "max_dispatches": 10,
+                "max_attempts": 3,
+            }),
+        ),
+        ("require_mention".to_owned(), json!(true)),
+    ]);
+    let platform = platform_with_bot(&base)
+        .with_profile(profile.path())
+        .with_config(DiscordConfig::from_extra(&extra, &|_| None));
+    fake.private_archived_threads.lock().unwrap().insert(
+        "123".to_owned(),
+        vec![json!({
+            "id": "778",
+            "type": 12,
+            "parent_id": "123",
+            "name": "private-thread",
+            "thread_metadata": {"archived": true},
+        })],
+    );
+    let message_id = current_snowflake(0);
+    fake.history.lock().unwrap().insert(
+        "778".to_owned(),
+        vec![json!({
+            "id": message_id,
+            "channel_id": "778",
+            "guild_id": "700",
+            "content": "<@1100> private cry",
+            "type": 0,
+            "author": {"id": "200", "username": "ann", "bot": false},
+            "timestamp": recent_timestamp(),
+        })],
+    );
+    let (sender, mut receiver) = mpsc::channel(8);
+    assert_eq!(platform.run_missed_message_backfill(&sender).await, 1);
+    let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .expect("recovered private-thread event");
+    assert_eq!(event.text, "private cry");
+    assert_eq!(event.source.chat_id, "778");
+    assert_eq!(event.source.chat_type, ChatType::Thread);
+    assert_eq!(event.source.thread_id.as_deref(), Some("778"));
+    assert_eq!(event.source.parent_chat_id.as_deref(), Some("123"));
+    assert_eq!(fake.calls("GET", "/threads/archived/public").len(), 1);
+    let private_calls = fake.calls("GET", "/threads/archived/private");
+    assert_eq!(private_calls.len(), 1);
+    assert!(
+        private_calls[0]
+            .path
+            .starts_with("channels/123/threads/archived/private")
+    );
+}
+
+#[tokio::test]
+async fn model_picker_drills_down_switches_models_and_handles_refusal_expiry() {
+    let (fake, base) = api_server().await;
+    let platform =
+        Arc::new(platform_with_bot(&base).with_allowed_users(["42".to_owned(), "7".to_owned()]));
+    let (sender, _receiver) = mpsc::channel(8);
+    let calls = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let calls_clone = calls.clone();
+    let callback: ModelSelectedCallback = Arc::new(move |chat, model, provider| {
+        let calls = calls_clone.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push((chat, model, provider));
+            Ok("Switched!".to_owned())
+        })
+    });
+    let models: Vec<String> = (0..37)
+        .map(|index| format!("provider/model-{index}"))
+        .collect();
+    let providers = vec![
+        json!({
+            "slug": "nous",
+            "name": "Nous Portal",
+            "models": models,
+            "total_models": 37,
+            "is_current": true,
+            "model_labels": {"provider/model-36": "Free"},
+        }),
+        json!({
+            "slug": "anthropic",
+            "name": "Anthropic",
+            "models": ["claude-sonnet-4"],
+            "total_models": 1,
+        }),
+    ];
+    let sent = platform
+        .send_model_picker(
+            "500",
+            &providers,
+            "gpt-5-mini",
+            "nous",
+            "sess-model",
+            Some(callback),
+            Some(&json!({"thread_id": "500", "user_id": "42"})),
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let message_id = sent.message_id.clone().unwrap();
+    let posted = fake.calls("POST", "/messages").pop().unwrap();
+    let provider_select = &posted.body["components"][0]["components"][0];
+    assert_eq!(provider_select["custom_id"], MODEL_PICKER_PROVIDER_SELECT);
+    assert_eq!(provider_select["options"][0]["value"], "nous");
+    assert_eq!(provider_select["options"][0]["description"], "Current");
+    assert_eq!(
+        posted.body["components"][1]["components"][0]["custom_id"],
+        MODEL_PICKER_CANCEL_BUTTON
+    );
+
+    let component = |id: &str, user: &str, custom_id: &str, values: Value| {
+        json!({
+            "id": id, "type": 3, "token": id, "application_id": "1100",
+            "data": {"custom_id": custom_id, "component_type": 3, "values": values},
+            "channel_id": "500", "guild_id": "700",
+            "member": {"user": {"id": user, "username": "u"}, "roles": []},
+            "message": {"id": message_id},
+        })
+    };
+    // Another user's click is refused privately and leaves the picker intact.
+    assert!(
+        platform
+            .handle_interaction(
+                &component(
+                    "mp0",
+                    "7",
+                    MODEL_PICKER_PROVIDER_SELECT,
+                    json!(["anthropic"])
+                ),
+                &sender,
+            )
+            .await
+    );
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Only <@42>")
+    );
+    assert!(
+        platform
+            .model_picker_state
+            .lock()
+            .unwrap()
+            .contains_key(&message_id)
+    );
+
+    // Provider select advances to partitioned model selects keeping the 37-model tail.
+    assert!(
+        platform
+            .handle_interaction(
+                &component("mp1", "42", MODEL_PICKER_PROVIDER_SELECT, json!(["nous"])),
+                &sender,
+            )
+            .await
+    );
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(7));
+    let rows = callback.body["data"]["components"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[0]["components"][0]["custom_id"],
+        "model_model_select_0"
+    );
+    assert_eq!(
+        rows[0]["components"][0]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        25
+    );
+    assert_eq!(
+        rows[1]["components"][0]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+    assert_eq!(
+        rows[1]["components"][0]["options"][11]["description"],
+        "Free"
+    );
+    assert_eq!(
+        rows[2]["components"][0]["custom_id"],
+        MODEL_PICKER_BACK_BUTTON
+    );
+    assert_eq!(
+        rows[2]["components"][1]["custom_id"],
+        MODEL_PICKER_CANCEL_BUTTON_MODEL
+    );
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Nous Portal")
+    );
+
+    // Back returns to the provider stage; selecting a model switches and records.
+    assert!(
+        platform
+            .handle_interaction(
+                &component("mp2", "42", MODEL_PICKER_BACK_BUTTON, json!([])),
+                &sender,
+            )
+            .await
+    );
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(
+        callback.body["data"]["components"][0]["components"][0]["custom_id"],
+        MODEL_PICKER_PROVIDER_SELECT
+    );
+    assert!(
+        platform
+            .handle_interaction(
+                &component("mp3", "42", MODEL_PICKER_PROVIDER_SELECT, json!(["nous"])),
+                &sender,
+            )
+            .await
+    );
+    let target_model = "provider/model-36";
+    assert!(
+        platform
+            .handle_interaction(
+                &component("mp4", "42", "model_model_select_1", json!([target_model])),
+                &sender,
+            )
+            .await
+    );
+    let callbacks = fake.calls("POST", "/callback");
+    let switching = callbacks.last().unwrap();
+    assert!(
+        switching.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Switching to `provider/model-36`")
+    );
+    let final_edit = fake.calls("PATCH", "/messages/@original").pop().unwrap();
+    assert!(
+        final_edit.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("Model switched")
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[("500".to_owned(), target_model.to_owned(), "nous".to_owned())]
+    );
+    let decision = platform.interaction_decisions().pop().unwrap();
+    assert_eq!(decision["kind"], json!("model_picker"));
+    assert_eq!(decision["model_id"], json!(target_model));
+    assert_eq!(decision["success"], json!(true));
+    assert!(platform.model_picker_state.lock().unwrap().is_empty());
+
+    // Stale controls visibly expire instead of silently doing nothing.
+    let stale = json!({
+        "id": "mp5", "type": 3, "token": "mp5", "application_id": "1100",
+        "data": {"custom_id": MODEL_PICKER_CANCEL_BUTTON, "component_type": 2},
+        "channel_id": "500", "guild_id": "700",
+        "member": {"user": {"id": "42"}, "roles": []},
+        "message": {"id": "999"},
+    });
+    assert!(platform.handle_interaction(&stale, &sender).await);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("expired")
+    );
+    assert_eq!(callback.body["data"]["components"], json!([]));
+}
+
+#[tokio::test]
+async fn vault_code_prompt_opens_author_modal_and_never_echoes_code() {
+    let (fake, base) = api_server().await;
+    let platform =
+        Arc::new(platform_with_bot(&base).with_allowed_users(["42".to_owned(), "7".to_owned()]));
+    let (sender, _receiver) = mpsc::channel(8);
+    let submitted = Arc::new(Mutex::new(None::<String>));
+    let submitted_clone = submitted.clone();
+    let submit: VaultCodeSubmit = Arc::new(move |code| {
+        *submitted_clone.lock().unwrap() = Some(code);
+        true
+    });
+    let sent = platform
+        .send_vault_code_prompt(
+            "500",
+            "login.example.com",
+            "one-time code",
+            "42",
+            submit,
+            60.0,
+            Some(&json!({"thread_id": "500"})),
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let message_id = sent.message_id.clone().unwrap();
+    let posted = fake.calls("POST", "/messages").pop().unwrap();
+    assert!(
+        posted.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("login.example.com")
+    );
+    let button = &posted.body["components"][0]["components"][0];
+    assert_eq!(button["custom_id"], VAULT_CODE_OPEN_BUTTON);
+    let card_token = button["value"].as_str().unwrap().to_owned();
+
+    let component = |id: &str, user: &str| {
+        json!({
+            "id": id, "type": 3, "token": id,
+            "data": {"custom_id": VAULT_CODE_OPEN_BUTTON, "value": card_token.clone()},
+            "channel_id": "500", "guild_id": "700",
+            "member": {"user": {"id": user, "username": "u"}, "roles": []},
+            "message": {"id": message_id},
+        })
+    };
+    // Another allowlisted member cannot open the modal; refused privately.
+    assert!(
+        platform
+            .handle_interaction(&component("v0", "7"), &sender)
+            .await
+    );
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Only the person")
+    );
+    assert!(
+        fake.calls("POST", "/callback")
+            .iter()
+            .all(|call| call.body["type"] != json!(9))
+    );
+
+    // Author opens the private modal; the card token is opaque metadata.
+    assert!(
+        platform
+            .handle_interaction(&component("v1", "42"), &sender)
+            .await
+    );
+    let opened = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(opened.body["type"], json!(9));
+    let modal_custom_id = opened.body["data"]["custom_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(modal_custom_id.starts_with(VAULT_CODE_SUBMIT_MODAL_PREFIX));
+    assert_eq!(opened.body["data"]["title"], json!("Verification code"));
+    assert_eq!(
+        opened.body["data"]["components"][0]["components"][0]["custom_id"],
+        VAULT_CODE_INPUT_ID
+    );
+
+    let modal_submit = |id: &str, user: &str, code: &str| {
+        json!({
+            "id": id, "type": 5, "token": id,
+            "data": {
+                "custom_id": modal_custom_id.clone(),
+                "components": [{
+                    "type": 1,
+                    "components": [{
+                        "type": 4,
+                        "custom_id": VAULT_CODE_INPUT_ID,
+                        "value": code,
+                    }],
+                }],
+            },
+            "channel_id": "500", "guild_id": "700",
+            "member": {"user": {"id": user, "username": "u"}, "roles": []},
+        })
+    };
+    // A forged submitter from another user is refused and cannot reach the callback.
+    assert!(
+        platform
+            .handle_interaction(&modal_submit("v2", "7", "000000"), &sender)
+            .await
+    );
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Only the person")
+    );
+    assert!(submitted.lock().unwrap().is_none());
+
+    // The author's submission reaches the callback, retires the card, and is never echoed.
+    assert!(
+        platform
+            .handle_interaction(&modal_submit("v3", "42", " 123456 "), &sender)
+            .await
+    );
+    assert_eq!(submitted.lock().unwrap().as_deref(), Some("123456"));
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("submitted")
+    );
+    let patch = fake
+        .calls("PATCH", &format!("/messages/{message_id}"))
+        .pop()
+        .unwrap();
+    assert_eq!(patch.body["components"], json!([]));
+    assert!(
+        patch.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("Verification code submitted")
+    );
+    assert!(platform.interaction_decisions().is_empty());
+    assert!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| !call.raw.windows(6).any(|window| window == b"123456"))
+    );
+
+    // A late/duplicate submit after retirement is refused.
+    assert!(
+        platform
+            .handle_interaction(&modal_submit("v4", "42", "123456"), &sender)
+            .await
+    );
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ended")
+    );
+
+    // An expired card refuses the author without opening a modal.
+    let expired_submit: VaultCodeSubmit = Arc::new(|_| true);
+    let expired = platform
+        .send_vault_code_prompt(
+            "500",
+            "login.example.com",
+            "",
+            "42",
+            expired_submit,
+            0.0,
+            None,
+        )
+        .await;
+    assert!(expired.success);
+    let expired_post = fake.calls("POST", "/messages").pop().unwrap();
+    let expired_token = expired_post.body["components"][0]["components"][0]["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let modal_count = fake
+        .calls("POST", "/callback")
+        .iter()
+        .filter(|call| call.body["type"] == json!(9))
+        .count();
+    let expired_click = json!({
+        "id": "v5", "type": 3, "token": "v5",
+        "data": {"custom_id": VAULT_CODE_OPEN_BUTTON, "value": expired_token},
+        "channel_id": "500", "guild_id": "700",
+        "member": {"user": {"id": "42"}, "roles": []},
+        "message": {"id": "900"},
+    });
+    assert!(platform.handle_interaction(&expired_click, &sender).await);
+    assert_eq!(
+        fake.calls("POST", "/callback")
+            .iter()
+            .filter(|call| call.body["type"] == json!(9))
+            .count(),
+        modal_count
+    );
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ended")
+    );
+    let _ = base;
 }

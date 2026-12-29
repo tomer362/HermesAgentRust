@@ -1081,13 +1081,18 @@ fn check(root: &Path) -> Result<()> {
             if let Some(error) = &status.error {
                 diagnostics.push(format!("profile vault is unhealthy: {error}"));
             }
-            if let Some(mode) = status.key_mode
-                && mode != 0o600
-            {
-                diagnostics.push(format!(
-                    "vault.key permissions are {:04o}, expected 0600; run `hermes vault init` or `hermes doctor --fix`",
-                    mode
-                ));
+            for (name, mode) in [
+                ("vault.key", status.key_mode),
+                ("vault.keyref", status.keyref_mode),
+            ] {
+                if let Some(mode) = mode
+                    && mode != 0o600
+                {
+                    diagnostics.push(format!(
+                        "{name} permissions are {:04o}, expected 0600; run `hermes vault init` or `hermes doctor --fix`",
+                        mode
+                    ));
+                }
             }
         }
         Ok(_) => {}
