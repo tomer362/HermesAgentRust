@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Credential, Failure, Pool, STATUS_DEAD, Strategy, now};
+use super::classifier::{classify_failure, should_rotate_reason};
+use super::{Credential, FAILURE_REASON_AUTH, Failure, Pool, STATUS_DEAD, Strategy, now};
 use crate::oauth;
 
 /// The pool a model client draws its key from.
@@ -69,6 +70,11 @@ impl Binding {
         self.current.runtime_key()
     }
 
+    /// The credential-derived base URL for this provider, when the row records one.
+    pub fn base_url(&self) -> Option<String> {
+        self.current.runtime_base_url(&self.provider)
+    }
+
     fn pool(&self) -> std::io::Result<Pool> {
         Pool::load(&self.root, &self.provider, self.strategy)
     }
@@ -103,6 +109,9 @@ impl Binding {
                     message: Some(error.message.clone()),
                     reset_at: None,
                     dead: true,
+                    failure_reason: Some(FAILURE_REASON_AUTH.to_owned()),
+                    model: None,
+                    model_scoped: false,
                 };
                 self.rotate(&failure)
             }
@@ -173,8 +182,83 @@ impl Binding {
         message: &str,
         refreshed: &mut bool,
     ) -> Option<String> {
-        let auth_refusal = crate::auxiliary_recovery::is_refreshable_auth_error(status, message);
-        if !rotates_on(status) && !auth_refusal {
+        let secret_strings = [
+            self.current.runtime_key().to_owned(),
+            self.current.access_token.clone(),
+            self.current.refresh_token.clone().unwrap_or_default(),
+        ];
+        let secrets: Vec<&str> = secret_strings
+            .iter()
+            .map(String::as_str)
+            .filter(|secret| !secret.trim().is_empty())
+            .collect();
+        let failure = classify_failure(
+            Some(status),
+            message,
+            &[],
+            Some(&self.provider),
+            None,
+            now(),
+            &secrets,
+        );
+        self.recover_failure(&failure, refreshed).await
+    }
+
+    /// Recover from a typed adapter failure, using its HTTP status plus response body/headers
+    /// (and the request's model for a model-scoped cooldown).
+    pub async fn recover_error(
+        &mut self,
+        status: u16,
+        body: Option<&str>,
+        headers: &[(String, String)],
+        model: Option<&str>,
+        message: &str,
+        refreshed: &mut bool,
+    ) -> Option<String> {
+        let secrets = [
+            self.current.runtime_key().to_owned(),
+            self.current.access_token.clone(),
+            self.current.refresh_token.clone().unwrap_or_default(),
+        ];
+        let secret_refs: Vec<&str> = secrets
+            .iter()
+            .map(String::as_str)
+            .filter(|secret| !secret.trim().is_empty())
+            .collect();
+        let failure = classify_failure(
+            Some(status),
+            body.unwrap_or(message),
+            headers,
+            Some(&self.provider),
+            model,
+            now(),
+            &secret_refs,
+        );
+        let failure = if failure.message.is_none() && !message.trim().is_empty() {
+            Failure {
+                message: Some(super::redact_error_text(message, &secret_refs)),
+                ..failure
+            }
+        } else {
+            failure
+        };
+        self.recover_failure(&failure, refreshed).await
+    }
+
+    async fn recover_failure(&mut self, failure: &Failure, refreshed: &mut bool) -> Option<String> {
+        let status = failure.status.unwrap_or(0);
+        let message = failure.message.as_deref().unwrap_or("");
+        let auth_refusal = crate::auxiliary_recovery::is_refreshable_auth_error(status, message)
+            || (failure.reason.as_deref().is_some_and(|reason| {
+                reason.eq_ignore_ascii_case("bad-credentials")
+                    || reason.eq_ignore_ascii_case("unauthenticated")
+            }) && status == 403);
+        let rotate = if failure.failure_reason.is_some() {
+            should_rotate_reason(failure.failure_reason.as_deref())
+        } else {
+            rotates_on(status) || auth_refusal
+        };
+        if !rotate && !auth_refusal {
             return None;
         }
         if auth_refusal && !*refreshed && oauth::can_refresh(&self.current) {
@@ -189,12 +273,20 @@ impl Binding {
             }
         }
         *refreshed = false;
-        self.rotate(&Failure {
-            status: Some(status),
-            reason: None,
-            message: Some(message.to_owned()),
-            reset_at: None,
-            dead: false,
-        })
+        self.rotate(failure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotates_on_matches_upstream_statuses() {
+        assert!(rotates_on(401));
+        assert!(rotates_on(402));
+        assert!(rotates_on(429));
+        assert!(!rotates_on(400));
+        assert!(!rotates_on(500));
     }
 }

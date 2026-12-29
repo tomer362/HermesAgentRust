@@ -1367,6 +1367,31 @@ fn push_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
     }
 }
 
+/// Apply the route's fixed/omitted temperature policy to an auxiliary request `extra_body`:
+/// strip `temperature` for routes that ignore/reject sampling, or replace it with a fixed value.
+pub fn apply_temperature_policy(
+    extra_body: &mut Value,
+    provider: Option<&str>,
+    base_url: &str,
+    model: &str,
+) {
+    let Some(object) = extra_body.as_object_mut() else {
+        return;
+    };
+    if !object.contains_key("temperature") {
+        return;
+    }
+    match crate::route_settings::fixed_temperature(provider, base_url, model) {
+        crate::route_settings::TemperaturePolicy::Default => {}
+        crate::route_settings::TemperaturePolicy::Omit => {
+            object.remove("temperature");
+        }
+        crate::route_settings::TemperaturePolicy::Fixed(value) => {
+            object.insert("temperature".to_owned(), json!(value));
+        }
+    }
+}
+
 /// Static client headers for a provider/host (upstream `default_headers`, host route defaults and
 /// `client_headers` hooks). User `model.default_headers` and custom `extra_headers` merge over
 /// these later.

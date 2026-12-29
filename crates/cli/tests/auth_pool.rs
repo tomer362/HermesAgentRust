@@ -309,6 +309,71 @@ async fn a_rate_limited_key_rotates_to_the_next_pooled_credential() {
 }
 
 #[tokio::test]
+async fn env_key_seeds_the_pool_and_remove_suppresses_reseeding() {
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join(".env"),
+        "OPENROUTER_API_KEY=sk-env-seed\n",
+    )
+    .unwrap();
+    let listed = ok(&hermes(state.path(), &["auth", "list", "openrouter"]).await);
+    assert!(
+        listed.contains("OPENROUTER_API_KEY") && listed.contains("env:OPENROUTER_API_KEY"),
+        "{listed}"
+    );
+    let rows = pool_rows(state.path(), "openrouter");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["source"], "env:OPENROUTER_API_KEY");
+    assert_eq!(rows[0]["access_token"], "sk-env-seed");
+    let document: Value =
+        serde_json::from_str(&std::fs::read_to_string(state.path().join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        document["suppressed_sources"],
+        Value::Null,
+        "not suppressed yet"
+    );
+
+    let removed = ok(&hermes(state.path(), &["auth", "remove", "openrouter", "1"]).await);
+    assert!(
+        removed.contains("Removed openrouter credential #1 (OPENROUTER_API_KEY)"),
+        "{removed}"
+    );
+    let dotenv = std::fs::read_to_string(state.path().join(".env")).unwrap();
+    assert!(
+        !dotenv.contains("OPENROUTER_API_KEY=sk-env-seed"),
+        "{dotenv}"
+    );
+    // Re-exporting/re-writing the variable does not resurrect the removed source.
+    std::fs::write(
+        state.path().join(".env"),
+        "OPENROUTER_API_KEY=sk-env-seed\n",
+    )
+    .unwrap();
+    let listed = ok(&hermes(state.path(), &["auth", "list", "openrouter"]).await);
+    assert!(listed.trim().is_empty(), "{listed}");
+    let document: Value =
+        serde_json::from_str(&std::fs::read_to_string(state.path().join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        document["suppressed_sources"]["openrouter"][0],
+        "env:OPENROUTER_API_KEY"
+    );
+
+    // `auth add` re-enables seeded sources and adds the manual credential.
+    ok(&hermes(
+        state.path(),
+        &["auth", "add", "openrouter", "--api-key", "manual-key"],
+    )
+    .await);
+    let listed = ok(&hermes(state.path(), &["auth", "list", "openrouter"]).await);
+    assert!(
+        listed.contains("manual-key") || listed.contains("api-key-1"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
 async fn nous_device_code_login_pools_a_refreshing_oauth_credential() {
     let fake = Arc::new(Fake::default());
     *fake.login_ttl.lock().unwrap() = 60;

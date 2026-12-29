@@ -52,3 +52,10 @@ pub mod unauthorized;
 pub mod warning_notifications;
 pub mod webhook;
 pub mod whatsapp_cloud;
+
+/// Pinned upstream base version reported by gateway compatibility payloads. `HERMES_VERSION`
+/// overrides it for packaged builds, matching upstream's install stamp.
+pub const VERSION: &str = match option_env!("HERMES_VERSION") {
+    Some(version) => version,
+    None => "0.23.6",
+};

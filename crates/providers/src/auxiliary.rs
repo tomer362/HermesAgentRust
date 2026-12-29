@@ -49,6 +49,7 @@ pub fn apply(
         config,
         providers,
         &NativeConfig::default(),
+        &[],
     )
 }
 
@@ -85,6 +86,31 @@ pub fn apply_for_native(
     providers: &CustomProviders,
     native: &NativeConfig,
 ) -> ChatModel {
+    apply_for_native_with_headers(
+        profile_root,
+        session_id,
+        model,
+        main_model,
+        config,
+        providers,
+        native,
+        &[],
+    )
+}
+
+/// [`apply_for_native`] plus the user's `model.default_headers`, merged over every resolved
+/// auxiliary candidate's provider defaults.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_for_native_with_headers(
+    profile_root: &Path,
+    session_id: Option<&str>,
+    model: ChatModel,
+    main_model: &str,
+    config: &CompressionConfig,
+    providers: &CustomProviders,
+    native: &NativeConfig,
+    default_headers: &[(String, String)],
+) -> ChatModel {
     apply_at(
         Some(profile_root),
         session_id,
@@ -93,6 +119,7 @@ pub fn apply_for_native(
         config,
         providers,
         native,
+        default_headers,
     )
 }
 
@@ -105,6 +132,7 @@ fn apply_at(
     config: &CompressionConfig,
     providers: &CustomProviders,
     native: &NativeConfig,
+    default_headers: &[(String, String)],
 ) -> ChatModel {
     let settings = profile_root.and_then(|root| {
         read_config(root)
@@ -133,10 +161,11 @@ fn apply_at(
             Vec::new(),
             None,
             native,
+            default_headers,
         )
     {
         candidates.push(AuxiliaryCandidate {
-            model: configure_summary_model(model, settings.as_ref(), max_tokens),
+            model: configure_summary_model(model, Some(&label), settings.as_ref(), max_tokens),
             provider: label,
             timeout: primary_timeout,
         });
@@ -152,6 +181,7 @@ fn apply_at(
                 Vec::new(),
                 None,
                 native,
+                default_headers,
             ) else {
                 continue;
             };
@@ -160,7 +190,7 @@ fn apply_at(
                 .map(|seconds| Duration::from_secs_f64(seconds.max(0.001)))
                 .or(primary_timeout);
             candidates.push(AuxiliaryCandidate {
-                model: configure_summary_model(model, Some(settings), max_tokens),
+                model: configure_summary_model(model, Some(&label), Some(settings), max_tokens),
                 provider: label,
                 timeout,
             });
@@ -179,6 +209,7 @@ fn apply_at(
 
 fn configure_summary_model(
     mut model: ChatModel,
+    provider: Option<&str>,
     settings: Option<&AuxiliaryTaskSettings>,
     max_tokens: Option<u64>,
 ) -> ChatModel {
@@ -188,7 +219,16 @@ fn configure_summary_model(
                 .as_object()
                 .is_none_or(|object| !object.is_empty())
         {
-            model = model.with_extra_body(Some(extra_body.clone()));
+            let mut extra_body = extra_body.clone();
+            let route = model.billing_route();
+            let model_name = model.name().unwrap_or_default().to_owned();
+            crate::request_policy::apply_temperature_policy(
+                &mut extra_body,
+                provider,
+                route.as_ref().map_or("", |route| route.base_url.as_str()),
+                &model_name,
+            );
+            model = model.with_extra_body(Some(extra_body));
         }
         if let Some(reasoning) = settings.reasoning_effort.clone() {
             model.set_reasoning(Some(reasoning));
@@ -222,6 +262,7 @@ pub fn resolve(
         definitions,
         system_prompt,
         &NativeConfig::default(),
+        &[],
     )
 }
 
@@ -259,6 +300,32 @@ pub fn resolve_for_native(
     system_prompt: Option<String>,
     native: &NativeConfig,
 ) -> Option<(ChatModel, String)> {
+    resolve_for_native_with_headers(
+        profile_root,
+        session_id,
+        route,
+        main_model,
+        providers,
+        definitions,
+        system_prompt,
+        native,
+        &[],
+    )
+}
+
+/// [`resolve_for_native`] with user `model.default_headers` merged over provider defaults.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_for_native_with_headers(
+    profile_root: &Path,
+    session_id: Option<&str>,
+    route: &AuxiliaryRoute,
+    main_model: &str,
+    providers: &CustomProviders,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
+    native: &NativeConfig,
+    default_headers: &[(String, String)],
+) -> Option<(ChatModel, String)> {
     resolve_context(
         Some(profile_root),
         session_id,
@@ -268,6 +335,7 @@ pub fn resolve_for_native(
         definitions,
         system_prompt,
         native,
+        default_headers,
     )
 }
 
@@ -281,6 +349,7 @@ fn resolve_context(
     definitions: Vec<serde_json::Value>,
     system_prompt: Option<String>,
     native: &NativeConfig,
+    default_headers: &[(String, String)],
 ) -> Option<(ChatModel, String)> {
     let effective_root: Option<PathBuf> = profile_root
         .map(Path::to_path_buf)
@@ -302,6 +371,7 @@ fn resolve_context(
             system_prompt,
             None,
             false,
+            default_headers,
         );
     }
 
@@ -317,6 +387,7 @@ fn resolve_context(
                 providers,
                 definitions,
                 system_prompt,
+                default_headers,
             )
         });
     }
@@ -330,6 +401,7 @@ fn resolve_context(
             providers,
             definitions,
             system_prompt,
+            default_headers,
         );
     }
 
@@ -342,6 +414,7 @@ fn resolve_context(
             main_model,
             definitions.clone(),
             system_prompt.clone(),
+            default_headers,
         )
     {
         return Some(resolved);
@@ -360,6 +433,7 @@ fn resolve_context(
             definitions,
             system_prompt,
             native,
+            default_headers,
         );
     }
 
@@ -373,6 +447,7 @@ fn resolve_context(
             providers,
             definitions,
             system_prompt,
+            default_headers,
         );
     }
     None
@@ -427,6 +502,7 @@ fn resolve_custom(
     system_prompt: Option<String>,
     label_override: Option<String>,
     local_alias: bool,
+    default_headers: &[(String, String)],
 ) -> Option<(ChatModel, String)> {
     let explicit_key = route
         .api_key
@@ -464,14 +540,19 @@ fn resolve_custom(
     let chat = transport
         .plain(base_url, model, definitions, system_prompt)
         .ok()?;
-    let default_headers =
+    let provider_headers =
         crate::request_policy::default_headers(Some(&resolved.provider), base_url);
+    let chat = if provider_headers.is_empty() {
+        chat
+    } else {
+        transport.with_headers(chat, &provider_headers).ok()?
+    };
+    let chat = crate::custom::finish(chat, &resolved).ok()?;
     let chat = if default_headers.is_empty() {
         chat
     } else {
-        transport.with_headers(chat, &default_headers).ok()?
+        chat.with_default_headers(default_headers).ok()?
     };
-    let chat = crate::custom::finish(chat, &resolved).ok()?;
     let chat = match binding {
         Some(binding) => chat.with_pool(Some(binding)).ok()?,
         None => chat,
@@ -490,6 +571,7 @@ fn resolve_bare_custom(
     providers: &CustomProviders,
     definitions: Vec<serde_json::Value>,
     system_prompt: Option<String>,
+    default_headers: &[(String, String)],
 ) -> Option<(ChatModel, String)> {
     let base_url = route
         .base_url
@@ -514,6 +596,7 @@ fn resolve_bare_custom(
             system_prompt,
             Some(label),
             local_alias,
+            default_headers,
         );
     }
     let explicit_key = route
@@ -532,11 +615,16 @@ fn resolve_bare_custom(
         chat = transport.with_key(chat, key).ok()?;
     }
     let label = provider_label.map_or_else(|| "custom".to_owned(), str::to_owned);
-    let default_headers =
+    let provider_headers =
         crate::request_policy::default_headers(provider_label.or(Some(&label)), &base_url);
-    if !default_headers.is_empty() {
-        chat = transport.with_headers(chat, &default_headers).ok()?;
+    if !provider_headers.is_empty() {
+        chat = transport.with_headers(chat, &provider_headers).ok()?;
     }
+    let chat = if default_headers.is_empty() {
+        chat
+    } else {
+        chat.with_default_headers(default_headers).ok()?
+    };
     Some((chat, label))
 }
 
@@ -551,6 +639,7 @@ fn resolve_profile_route(
     definitions: Vec<serde_json::Value>,
     system_prompt: Option<String>,
     native_base: &NativeConfig,
+    default_headers: &[(String, String)],
 ) -> Option<(ChatModel, String)> {
     let native = route.merged_native(native_base);
     let explicit_key = route
@@ -619,7 +708,7 @@ fn resolve_profile_route(
         .map(|url| url.trim_end_matches('/').to_owned());
     if base_url.is_none()
         && let Some(binding) = &binding
-        && let Some(url) = credential_base_url(binding.credential())
+        && let Some(url) = binding.base_url()
     {
         base_url = Some(url);
     }
@@ -634,12 +723,17 @@ fn resolve_profile_route(
                 .trim_end_matches('/')
                 .to_owned();
         }
-        profile
+        let env_url = profile
             .aux_base_url_env
+            .or(profile.route_base_url_env)
             .and_then(credentials::secret)
-            .map(|url| url.trim_end_matches('/').to_owned())
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| profile.base_url.to_owned())
+            .unwrap_or_default();
+        crate::route_settings::runtime_base_url(
+            Some(profile.name),
+            &key,
+            profile.base_url,
+            &env_url,
+        )
     });
     let base_url = if profile.name == "lmstudio" {
         crate::registry::normalize_lmstudio_base_url(&base_url)
@@ -675,6 +769,11 @@ fn resolve_profile_route(
     } else {
         transport.with_headers(chat, &headers).ok()?
     };
+    let chat = if default_headers.is_empty() {
+        chat
+    } else {
+        chat.with_default_headers(default_headers).ok()?
+    };
     let chat = match binding {
         Some(binding) => chat.with_pool(Some(binding)).ok()?,
         None => chat,
@@ -693,14 +792,8 @@ fn is_opencode_target(provider: &str, base_url: &str) -> bool {
             .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
 }
 
-fn credential_base_url(credential: &Credential) -> Option<String> {
-    credential
-        .inference_base_url
-        .as_deref()
-        .or(credential.base_url.as_deref())
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(|url| url.trim_end_matches('/').to_owned())
+fn credential_base_url(credential: &Credential, provider: &str) -> Option<String> {
+    credential.runtime_base_url(provider)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -712,6 +805,7 @@ fn resolve_oauth(
     main_model: &str,
     definitions: Vec<serde_json::Value>,
     system_prompt: Option<String>,
+    default_headers: &[(String, String)],
 ) -> Option<(ChatModel, String)> {
     let binding = root.and_then(|root| pool::lease(root, Some(canonical)));
     let mut key = None;
@@ -720,7 +814,7 @@ fn resolve_oauth(
         if !binding.key().trim().is_empty() {
             key = Some(binding.key().trim().to_owned());
         }
-        stored_base = credential_base_url(binding.credential());
+        stored_base = credential_base_url(binding.credential(), canonical);
     }
     if key.is_none() {
         let (state_key, state_base) = oauth_state_credentials(root, canonical);
@@ -806,6 +900,11 @@ fn resolve_oauth(
         chat
     } else {
         transport.with_headers(chat, &headers).ok()?
+    };
+    let chat = if default_headers.is_empty() {
+        chat
+    } else {
+        chat.with_default_headers(default_headers).ok()?
     };
     let chat = match binding {
         Some(binding) => chat.with_pool(Some(binding)).ok()?,

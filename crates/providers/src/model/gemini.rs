@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use super::truncation::{Attempt, Recovery, Step, strip_think_blocks};
 use super::{
-    apply_extra_body, http_failure, merge_headers, model_endpoint, read_response,
-    record_request_trace, response_events, transport_failure,
+    apply_extra_body, merge_headers, model_endpoint, read_response, record_request_trace,
+    response_events, response_failure, transport_failure,
 };
 use crate::key_cmd::CommandTokenSource;
 use crate::native::{
@@ -303,7 +303,7 @@ impl Gemini {
         let response = request.send().await.map_err(transport_failure)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(http_failure(status));
+            return Err(response_failure(response).await);
         }
         let bytes = read_response(response).await?;
         Ok((status, bytes))
@@ -399,7 +399,7 @@ impl Gemini {
         let request = self.authorize(request)?;
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
-            return Err(http_failure(response.status()));
+            return Err(response_failure(response).await);
         }
         if self.stream {
             return read_stream(response, output, tools_enabled).await;
