@@ -256,3 +256,236 @@ async fn config_theme_auto_resume_and_most_recent_round_trip() {
         .await;
     assert_eq!(resumed["info"]["title"], "Recent One");
 }
+
+#[tokio::test]
+async fn config_skin_personality_ready_skin_hidden_and_undo_prefill_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = write_fixture(&dir);
+    let server = RpcServer::with_fixture(root.clone(), fixture);
+    let mut wire = Wire::connect(server.clone()).await;
+
+    let skin = wire.result("config.get", json!({"key": "skin"})).await;
+    assert_eq!(skin["value"], "default");
+    assert_eq!(
+        server.ready_frame(false)["params"]["payload"]["skin"]["name"],
+        "default"
+    );
+    let set = wire
+        .result("config.set", json!({"key": "skin", "value": "ares"}))
+        .await;
+    assert_eq!(set["value"], "ares");
+    assert_eq!(set["scope"], "global");
+    let skin = wire.result("config.get", json!({"key": "skin"})).await;
+    assert_eq!(skin["value"], "ares");
+    assert_eq!(
+        server.ready_frame(true)["params"]["payload"]["skin"]["name"],
+        "ares"
+    );
+    let invalid_skin = wire
+        .error("config.set", json!({"key": "skin", "value": " "}))
+        .await;
+    assert_eq!(invalid_skin["code"], 4002);
+
+    let personality = wire
+        .result("config.get", json!({"key": "personality"}))
+        .await;
+    assert_eq!(personality["value"], "none");
+    let set = wire
+        .result(
+            "config.set",
+            json!({"key": "personality", "value": "Mentor", "session_id": ""}),
+        )
+        .await;
+    assert_eq!(set["value"], "mentor");
+    assert_eq!(set["history_reset"], false);
+    let personality = wire
+        .result("config.get", json!({"key": "personality"}))
+        .await;
+    assert_eq!(personality["value"], "mentor");
+    let set = wire
+        .result("config.set", json!({"key": "personality", "value": "none"}))
+        .await;
+    assert_eq!(set["value"], "none");
+    let personality = wire
+        .result("config.get", json!({"key": "personality"}))
+        .await;
+    assert_eq!(personality["value"], "none");
+    let invalid_personality = wire
+        .error("config.set", json!({"key": "personality", "value": ""}))
+        .await;
+    assert_eq!(invalid_personality["code"], 4002);
+
+    let created = wire
+        .result("session.create", json!({"title": "Undo Prefill"}))
+        .await;
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let submitted = wire
+        .result(
+            "prompt.submit",
+            json!({"session_id": sid, "text": "hello undo"}),
+        )
+        .await;
+    assert_eq!(submitted["status"], "streaming");
+    let completion = wire.wait_completion().await;
+    assert_eq!(completion["text"], "Hello");
+    let hidden = wire
+        .result(
+            "session.set_hidden",
+            json!({"session_id": sid, "hidden": true}),
+        )
+        .await;
+    assert_eq!(hidden["hidden"], true);
+    let default_list = wire.result("session.list", json!({})).await;
+    assert!(
+        !default_list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == sid)
+    );
+    let hidden_list = wire
+        .result("session.list", json!({"include_hidden": true}))
+        .await;
+    let row = hidden_list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == sid)
+        .expect("hidden row");
+    assert_eq!(row["hidden"], true);
+    let unhidden = wire
+        .result(
+            "session.set_hidden",
+            json!({"session_id": sid, "hidden": false}),
+        )
+        .await;
+    assert_eq!(unhidden["hidden"], false);
+    let undo = wire
+        .result("session.undo", json!({"session_id": sid}))
+        .await;
+    assert_eq!(undo["prefill"], "hello undo");
+    assert_eq!(undo["turns_undone"], 1);
+    assert!(undo["removed"].as_u64().unwrap_or(0) >= 1);
+}
+
+#[tokio::test]
+async fn quick_and_skill_commands_catalog_resolve_and_dispatch_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let skill_dir = root.join("skills/demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo Body\nFollow these steps.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("config.yaml"),
+        "quick_commands:\n  hi:\n    type: alias\n    target: status\n  qk:\n    type: exec\n    command: echo quick-ok\n    description: quick echo\n",
+    )
+    .unwrap();
+    let fixture = write_fixture(&dir);
+    let server = RpcServer::with_fixture(root.clone(), fixture);
+    let mut wire = Wire::connect(server).await;
+
+    let catalog = wire.result("commands.catalog", json!({})).await;
+    let pairs = catalog["pairs"].as_array().unwrap();
+    assert!(pairs.iter().any(|pair| pair[0] == "/hi"), "{catalog}");
+    assert!(pairs.iter().any(|pair| pair[0] == "/qk"), "{catalog}");
+    assert!(
+        pairs.iter().any(|pair| pair[0] == "/demo-skill"),
+        "{catalog}"
+    );
+    assert_eq!(catalog["canon"]["/hi"], "/hi");
+    assert!(
+        catalog["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|category| category["name"] == "User commands")
+    );
+    let completions = wire.result("complete.slash", json!({"text": "/qk"})).await;
+    assert!(
+        completions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "/qk" && item["meta"] == "quick echo")
+    );
+
+    let resolved = wire.result("command.resolve", json!({"name": "hi"})).await;
+    assert_eq!(resolved["canonical"], "hi");
+    assert_eq!(resolved["category"], "User commands");
+    let resolved_skill = wire
+        .result("command.resolve", json!({"name": "demo-skill"}))
+        .await;
+    assert_eq!(resolved_skill["canonical"], "demo-skill");
+
+    let alias = wire
+        .result("command.dispatch", json!({"name": "hi", "arg": ""}))
+        .await;
+    assert_eq!(alias["type"], "alias");
+    assert_eq!(alias["target"], "status");
+
+    let quick = wire
+        .result("command.dispatch", json!({"name": "qk", "arg": ""}))
+        .await;
+    assert_eq!(quick["type"], "exec");
+    assert!(
+        quick["output"].as_str().unwrap().contains("quick-ok"),
+        "{quick}"
+    );
+
+    let created = wire
+        .result("session.create", json!({"title": "Commands"}))
+        .await;
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let skill = wire
+        .result(
+            "command.dispatch",
+            json!({"name": "demo-skill", "arg": "focus area", "session_id": sid}),
+        )
+        .await;
+    assert_eq!(skill["type"], "send");
+    assert_eq!(skill["display"], "/demo-skill focus area");
+    let message = skill["message"].as_str().unwrap();
+    assert!(message.contains("Demo Body"), "{message}");
+    assert!(
+        message.contains("instruction alongside the skill invocation: focus area"),
+        "{message}"
+    );
+    assert_eq!(skill["notice"], "Using skill demo-skill");
+
+    // slash.exec surfaces the same quick/skill directives on a live session.
+    let slash_alias = wire
+        .result("slash.exec", json!({"session_id": sid, "command": "hi"}))
+        .await;
+    assert_eq!(slash_alias["type"], "alias");
+    let slash_skill = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "demo-skill now"}),
+        )
+        .await;
+    assert_eq!(slash_skill["type"], "send");
+    assert!(
+        slash_skill["message"]
+            .as_str()
+            .unwrap()
+            .contains("instruction alongside the skill invocation: now")
+    );
+    assert_eq!(slash_skill["display"], "/demo-skill now");
+    let unknown = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "does-not-exist"}),
+        )
+        .await;
+    assert!(
+        unknown["output"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown command /does-not-exist")
+    );
+}

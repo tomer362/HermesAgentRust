@@ -1703,13 +1703,22 @@ async fn shared_approval_blocks_authorize_resolve_and_retire_card() {
             "actions": [{"action_id": "hermes_approve_once", "value": "sess-shared"}],
         })
     };
-    // Allowed member but not the requester: silent refusal leaves the request pending.
+    // Allowed member but not the requester: ephemeral refusal, request stays pending.
     let updates_before = fake.bodies("chat.update").len();
     assert!(
         adapter
             .handle_block_actions(&payload("U_GUEST", "guest"))
             .await
             .is_none()
+    );
+    let ephemeral = fake.bodies("chat.postEphemeral").pop().unwrap();
+    assert_eq!(ephemeral["channel"], json!("C1"));
+    assert_eq!(ephemeral["user"], json!("U_GUEST"));
+    assert!(
+        ephemeral["text"]
+            .as_str()
+            .unwrap()
+            .contains("Only Owner can answer this approval.")
     );
     assert_eq!(fake.bodies("chat.update").len(), updates_before);
     assert!(registry.get_pending(&request_id).is_some());
@@ -1765,6 +1774,85 @@ async fn shared_approval_blocks_authorize_resolve_and_retire_card() {
             .as_str()
             .unwrap()
             .contains(crate::approval::APPROVAL_CANCELLED_NOTICE)
+    );
+}
+
+#[tokio::test]
+async fn approval_cards_make_truncated_commands_deny_only_and_show_shared_deadline() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base);
+    assert!(adapter.connect().await.unwrap());
+    let long_command = format!("python deploy.py {}", "x".repeat(4000));
+    let sent = adapter
+        .send_exec_approval_with(
+            "C1",
+            &long_command,
+            "sess-long",
+            Some(&"r".repeat(1200)),
+            true,
+            true,
+            true,
+            false,
+            None,
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    let section = posted["blocks"][0]["text"]["text"].as_str().unwrap();
+    assert!(section.chars().count() <= MAX_SECTION_TEXT);
+    assert!(section.contains("preview truncated"), "{section}");
+    assert!(section.contains("only Deny"), "{section}");
+    assert!(section.contains("xxxx"), "{section}");
+    let actions = posted["blocks"][1]["elements"].as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["action_id"], json!("hermes_deny"));
+
+    let card = crate::approval::ApprovalCard {
+        request_id: "req-deadline".to_owned(),
+        session_key: "sess-deadline".to_owned(),
+        command: "make check".to_owned(),
+        description: Some("dangerous".to_owned()),
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    assert!(adapter.send_approval_card("C1", &card, None).await.success);
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    let section = posted["blocks"][0]["text"]["text"].as_str().unwrap();
+    assert!(section.contains("within 90 seconds"), "{section}");
+    assert!(section.contains("NOT run"), "{section}");
+    assert_eq!(posted["blocks"][1]["elements"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn dedup_ttl_env_and_extra_are_configurable_and_fake_clock_expires() {
+    let adapter = platform("http://127.0.0.1:1")
+        .with_env(|name| (name == "SLACK_DEDUP_TTL_SECONDS").then(|| "120".to_owned()));
+    assert_eq!(adapter.dedup_ttl(), Duration::from_secs(120));
+    let t0 = std::time::Instant::now();
+    assert!(!adapter.dedup_duplicate_at("T1:event", t0));
+    assert!(adapter.dedup_duplicate_at("T1:event", t0 + Duration::from_secs(119)));
+    assert!(!adapter.dedup_duplicate_at("T1:event", t0 + Duration::from_secs(121)));
+
+    let extra_adapter = platform("http://127.0.0.1:1")
+        .with_env(|_| None)
+        .with_extra(BTreeMap::from([(
+            "dedup_ttl_seconds".to_owned(),
+            json!(300),
+        )]));
+    assert_eq!(extra_adapter.dedup_ttl(), Duration::from_secs(300));
+    assert_eq!(
+        parse_dedup_ttl_seconds(Some(60.0)),
+        Some(Duration::from_secs(60))
+    );
+    assert!(parse_dedup_ttl_seconds(Some(f64::NAN)).is_none());
+    assert!(parse_dedup_ttl_seconds(Some(0.0)).is_none());
+    assert!(parse_dedup_ttl_seconds(Some(-5.0)).is_none());
+    assert_eq!(
+        parse_dedup_ttl_seconds(Some(1e12)),
+        Some(Duration::from_secs(7 * 24 * 3600))
     );
 }
 
@@ -2710,6 +2798,7 @@ async fn workspace_scoped_caches_isolate_same_timestamp_and_threads_across_works
             false,
             Some("req-1"),
             Some(&json!({"team_id": "T1"})),
+            None,
         )
         .await;
     assert!(approval.success);

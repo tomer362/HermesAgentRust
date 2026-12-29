@@ -40,8 +40,12 @@ compared with upstream `403e21026342e4fb5856fee10926213e10b9e678` (`approval/gat
   - Telegram (`ea:<choice>:<id>`), Discord (`hermes_approve_*`/`hermes_deny`) and Slack Block Kit
     cards bind the message to the pending `request_id`. Authorized taps resolve the exact live
     waiter, update/remove the card and record the interaction decision; actor refusals leave the
-    request pending. Existing local-card behavior is preserved when no registry/request id is
-    attached.
+    request pending (Discord answers ephemerally; Slack posts an ephemeral thread-scoped refusal).
+    Existing local-card behavior is preserved when no registry/request id is attached.
+  - Native cards render `ApprovalCard::deadline_line` (`format_approval_deadline`); commands that
+    cannot fit the Discord 2000-char or Slack 3000-char card cap get an explicit cut notice and a
+    Deny-only button set. A resolved Discord click whose interaction edit fails falls back to a
+    message PATCH that removes the buttons and still records the answer.
   - Router slash commands `/approve [all] [session|always]` and `/deny [all] [reason]` select and
     authorize the same pending entries, retire their cards with the decision notice, and reply
     with the upstream confirmation/no-pending/refusal text. Other admitted chat members are
@@ -83,7 +87,8 @@ compared with upstream `403e21026342e4fb5856fee10926213e10b9e678` (`approval/gat
   ported; authority checks the requester, `approvals.approvers` and explicit admin ids passed by
   callers.
 - Telegram/Matrix reaction-based approvals, Telegram callback-data "outside chat" validation,
-  Discord view timeout wiring and platform-specific long-command deny-only/card budget trimming
-  remain bounded; cards reuse the existing truncated preview rendering.
+  `approvals.discord_prompt_timeout` UI timers and platform-specific long-command full-command
+  pre-send remain bounded; cards reuse the existing truncated preview rendering (long commands are
+  Deny-only with a cut notice).
 - Slash-command confirmation callbacks still record locally outside this slice; only approvals
   (and the pre-existing clarify path) are bound to live gateways waiters.

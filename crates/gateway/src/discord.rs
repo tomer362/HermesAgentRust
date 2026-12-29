@@ -20,10 +20,12 @@
 //!
 //! Further extensions: history backfill and missed-message recovery backed by a durable SQLite
 //! ledger, forum-channel posting (text and file starters), username-to-ID allowlist resolution,
-//! bot-tag debounce continuations, and the Gateway WebSocket liveness watchdog.
+//! bot-tag debounce continuations, the Gateway WebSocket liveness watchdog, two-stage
+//! select-menu model picker, browser-vault one-time-code modal, owner-mention approval cards
+//! with Deny-only long-command previews, and public+private archived-thread discovery.
 //!
-//! Remaining gaps: voice/Opus, live interaction authorization callback (snapshot and env reload
-//! only), reaction cleanup on errors, and the cross-process bot-token lock.
+//! Remaining gaps: voice-channel playback, automatic interaction authorization refresh, and
+//! platform-specific UI view timers beyond the shared approval registry timeout.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -54,7 +56,9 @@ mod debounce;
 mod forum;
 mod interactions;
 mod liveness;
+mod model_picker;
 mod recovery;
+mod vault_code;
 
 pub use allowlist::clean_discord_id;
 pub use commands::{
@@ -64,16 +68,24 @@ pub use commands::{
 pub use debounce::{BotTagDebounce, default_text_batch_delays, parse_delay_seconds};
 pub use forum::{DEFAULT_FORUM_TITLE, FORUM_CHANNEL_TYPE, derive_forum_thread_name};
 pub use interactions::{
-    AuthorizationRefresh, LiveAuth, LiveAuthCallback, approval_card, channel_keys_from_interaction,
-    clarify_card, component_chat_context, component_check_auth, interaction_channel_id,
-    interaction_role_ids, interaction_user_id, interaction_user_name, slash_authorization,
-    slash_confirm_card,
+    AuthorizationRefresh, LiveAuth, LiveAuthCallback, approval_card, approval_card_with,
+    channel_keys_from_interaction, clarify_card, component_chat_context, component_check_auth,
+    interaction_channel_id, interaction_role_ids, interaction_user_id, interaction_user_name,
+    slash_authorization, slash_confirm_card,
 };
 pub use liveness::{
     ConnectionHealth, LivenessConfig, WatchdogState, parse_liveness_f64, parse_liveness_u32,
     read_websocket_health,
 };
+pub use model_picker::{
+    MODEL_PICKER_BACK_BUTTON, MODEL_PICKER_CANCEL_BUTTON, MODEL_PICKER_CANCEL_BUTTON_MODEL,
+    MODEL_PICKER_MODEL_SELECT_PREFIX, MODEL_PICKER_PROVIDER_SELECT, ModelSelectedCallback,
+    ModelSelectedFuture,
+};
 pub use recovery::MissedBackfillConfig;
+pub use vault_code::{
+    VAULT_CODE_INPUT_ID, VAULT_CODE_OPEN_BUTTON, VAULT_CODE_SUBMIT_MODAL_PREFIX, VaultCodeSubmit,
+};
 
 const DISCORD_DEFAULT_UPLOAD_LIMIT_BYTES: u64 = 20 * 1024 * 1024;
 const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
@@ -200,6 +212,7 @@ pub struct DiscordConfig {
     pub max_attachment_bytes: u64,
     pub allow_bots: AllowBots,
     pub auto_thread: bool,
+    pub approval_mentions: bool,
     pub history_backfill: bool,
     pub history_backfill_limit: usize,
     pub missed_backfill: MissedBackfillConfig,
@@ -222,6 +235,7 @@ impl Default for DiscordConfig {
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
             allow_bots: AllowBots::None,
             auto_thread: false,
+            approval_mentions: false,
             history_backfill: true,
             history_backfill_limit: 50,
             missed_backfill: MissedBackfillConfig::default(),
@@ -369,6 +383,10 @@ impl DiscordConfig {
             configured_value(env, "DISCORD_AUTO_THREAD", extra, "auto_thread").as_ref(),
             defaults.auto_thread,
         );
+        let approval_mentions = bool_value(
+            configured_value(env, "DISCORD_APPROVAL_MENTIONS", extra, "approval_mentions").as_ref(),
+            defaults.approval_mentions,
+        );
         let history_backfill = bool_value(
             configured_value(env, "DISCORD_HISTORY_BACKFILL", extra, "history_backfill").as_ref(),
             defaults.history_backfill,
@@ -453,6 +471,7 @@ impl DiscordConfig {
             max_attachment_bytes,
             allow_bots,
             auto_thread,
+            approval_mentions,
             history_backfill,
             history_backfill_limit,
             missed_backfill,
@@ -532,6 +551,8 @@ pub struct DiscordPlatform {
     pending_clarify: Mutex<HashMap<String, String>>,
     clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
     approval_sessions: Mutex<HashMap<String, String>>,
+    model_picker_state: Mutex<HashMap<String, model_picker::ModelPickerState>>,
+    vault_code_cards: Mutex<HashMap<String, vault_code::VaultCodeCard>>,
     live_auth: Mutex<Option<LiveAuthCallback>>,
     authorization_refresh: Mutex<Option<AuthorizationRefresh>>,
     pending_reactions: Mutex<HashSet<(String, String)>>,
@@ -1073,6 +1094,8 @@ impl DiscordPlatform {
             pending_clarify: Mutex::default(),
             clarify_registry: Mutex::default(),
             approval_sessions: Mutex::default(),
+            model_picker_state: Mutex::default(),
+            vault_code_cards: Mutex::default(),
             live_auth: Mutex::default(),
             authorization_refresh: Mutex::default(),
             pending_reactions: Mutex::default(),
@@ -2553,6 +2576,24 @@ impl DiscordPlatform {
         .await
     }
 
+    /// Edit the original interaction response after the initial callback has been acknowledged
+    /// (`PATCH /webhooks/{application_id}/{interaction_token}/messages/@original`).
+    async fn edit_interaction_original(
+        &self,
+        application_id: &str,
+        token: &str,
+        body: &Value,
+    ) -> Result<Value, ApiError> {
+        let path = format!("webhooks/{application_id}/{token}/messages/@original");
+        self.request(
+            reqwest::Method::PATCH,
+            &path,
+            Some(body),
+            Duration::from_secs(15),
+        )
+        .await
+    }
+
     fn slash_text_from_interaction(interaction: &Value) -> Option<String> {
         let data = interaction.get("data")?;
         let name = data.get("name").and_then(Value::as_str)?;
@@ -2666,7 +2707,7 @@ impl DiscordPlatform {
         let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
         let token = payload.get("token").and_then(Value::as_str).unwrap_or("");
         let kind = payload.get("type").and_then(Value::as_i64).unwrap_or(0);
-        if kind == 2 || kind == 3 {
+        if kind == 2 || kind == 3 || kind == 5 {
             self.refresh_authorization_snapshot();
         }
         let allowed_users = self
@@ -2731,7 +2772,7 @@ impl DiscordPlatform {
             }
             return true;
         }
-        if kind != 3 {
+        if kind != 3 && kind != 5 {
             return true;
         }
         let env = |name: &str| self.env_value(name);
@@ -2768,6 +2809,25 @@ impl DiscordPlatform {
         let channel_id = interaction_channel_id(payload).unwrap_or_default();
         let user_id = interaction_user_id(payload).unwrap_or_default();
         let user_name = interaction_user_name(payload);
+        if custom_id.starts_with(VAULT_CODE_SUBMIT_MODAL_PREFIX) {
+            return self
+                .handle_vault_code_modal_submit(payload, id, token, &user_id)
+                .await;
+        }
+        if kind == 5 {
+            return true;
+        }
+        if custom_id == VAULT_CODE_OPEN_BUTTON {
+            return self
+                .handle_vault_code_open(payload, id, token, &user_id)
+                .await;
+        }
+        if model_picker::is_model_picker_component(custom_id) {
+            let _ = self
+                .handle_model_picker_component(payload, id, token, custom_id, &user_id, &user_name)
+                .await;
+            return true;
+        }
         let approval_choice = match custom_id {
             "hermes_approve_once" => Some("once"),
             "hermes_approve_session" => Some("session"),
@@ -2836,7 +2896,8 @@ impl DiscordPlatform {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(message_id);
-                self.approval_cards
+                let card = self
+                    .approval_cards
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(request_id);
@@ -2848,7 +2909,7 @@ impl DiscordPlatform {
                     _ => "Denied",
                 };
                 let decision_text = format!("{label} by {user_name}");
-                let _ = self
+                let callback_result = self
                     .interaction_callback(
                         id,
                         token,
@@ -2858,6 +2919,17 @@ impl DiscordPlatform {
                         }),
                     )
                     .await;
+                if let Err(error) = callback_result {
+                    // The answer is recorded even when Discord refuses the click edit: retire
+                    // through the message so the card cannot keep advertising pending controls.
+                    if let Some(card) = card.as_ref() {
+                        eprintln!(
+                            "[discord] approval click edit failed: {}; patching the card",
+                            redact(&error.to_string(), self.token())
+                        );
+                        self.patch_approval_card_content(card, &decision_text).await;
+                    }
+                }
                 let decision = json!({
                     "kind": "approval",
                     "custom_id": custom_id,
@@ -3153,8 +3225,48 @@ impl DiscordPlatform {
             smart_denied,
             None,
             metadata,
+            None,
         )
         .await
+    }
+
+    /// Owner mentions prepended to approval cards when `discord.approval_mentions` /
+    /// `DISCORD_APPROVAL_MENTIONS` is enabled (upstream `_approval_mention_content`). Only
+    /// numeric allowlist entries are mentioned; the line stays bounded so it cannot starve the
+    /// command preview.
+    fn approval_mentions(&self) -> (Option<String>, Vec<String>) {
+        if !self.config.approval_mentions {
+            return (None, Vec::new());
+        }
+        let mut ids: Vec<String> = self
+            .allowed_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|id| !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit()))
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let mut line = String::new();
+        let mut selected = Vec::new();
+        for id in ids {
+            let mention = format!("<@{id}>");
+            let extra = if line.is_empty() { 0 } else { 1 } + mention.chars().count();
+            if line.chars().count() + extra > 500 {
+                break;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&mention);
+            selected.push(id);
+        }
+        if line.is_empty() {
+            (None, Vec::new())
+        } else {
+            (Some(line), selected)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3170,23 +3282,31 @@ impl DiscordPlatform {
         smart_denied: bool,
         request_id: Option<&str>,
         metadata: Option<&Value>,
+        timeout: Option<Duration>,
     ) -> SendResult {
-        let (content, components) = approval_card(
+        let (mention_line, mention_ids) = self.approval_mentions();
+        let (content, components) = approval_card_with(
             command,
             description,
             allow_once,
             allow_session,
             allow_permanent,
             smart_denied,
+            timeout,
+            mention_line.as_deref(),
         );
         let target = metadata
             .and_then(|metadata| metadata.get("thread_id"))
             .and_then(|value| id_text(Some(value)))
             .unwrap_or_else(|| chat_id.to_owned());
+        let mut allowed_mentions = json!({"parse": [], "replied_user": false});
+        if !mention_ids.is_empty() {
+            allowed_mentions["users"] = json!(mention_ids);
+        }
         let body = json!({
             "content": content,
             "components": components,
-            "allowed_mentions": {"parse": [], "replied_user": false},
+            "allowed_mentions": allowed_mentions,
         });
         match self.send_body(&target, &body).await {
             Ok(message) => {
@@ -3250,27 +3370,12 @@ impl DiscordPlatform {
             card.smart_denied,
             Some(&card.request_id),
             metadata,
+            Some(card.timeout),
         )
         .await
     }
 
-    async fn retire_approval_card_inner(&self, request_id: &str, notice: &str) {
-        let Some(card) = self
-            .approval_cards
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(request_id)
-        else {
-            return;
-        };
-        self.approval_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&card.message_id);
-        self.approval_resolved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(card.message_id.clone(), true);
+    async fn patch_approval_card_content(&self, card: &DiscordApprovalCard, notice: &str) {
         let content = format!("{}\n\n{notice}", card.content.trim_end());
         let content: String = content.chars().take(MAX_MESSAGE_LENGTH).collect();
         let path = format!("channels/{}/messages/{}", card.target, card.message_id);
@@ -3293,6 +3398,26 @@ impl DiscordPlatform {
                 redact(&error.to_string(), self.token())
             );
         }
+    }
+
+    async fn retire_approval_card_inner(&self, request_id: &str, notice: &str) {
+        let Some(card) = self
+            .approval_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id)
+        else {
+            return;
+        };
+        self.approval_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&card.message_id);
+        self.approval_resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(card.message_id.clone(), true);
+        self.patch_approval_card_content(&card, notice).await;
     }
 
     /// Send a Discord slash-command confirmation card.

@@ -40,18 +40,20 @@ use hermes_config::document;
 use hermes_config::memory_provider::{
     InstalledProvider, KIND_BOOL, KIND_JSON, KIND_NUMBER, KIND_SECRET, KIND_SELECT,
     MemoryProviderConfig, ProviderConfigSchema, ProviderField, ProviderStatusRow,
-    STORAGE_FLAT_JSON, STORAGE_PROVIDER, find_installed_provider, installed_providers,
-    is_core_memory_provider, is_provider_parked, is_valid_provider_name, provider_status,
-    provider_statuses, validate_env_key, write_env_value,
+    STORAGE_FLAT_JSON, STORAGE_PROVIDER, declared_dependency_notice, find_installed_provider,
+    installed_providers, is_core_memory_provider, is_provider_parked, is_valid_provider_name,
+    provider_status, provider_statuses, validate_env_key, write_env_value,
 };
 use hermes_tools::memory_provider::{
-    MemoryProvider, MemoryProviderRegistry, config_write_unimplemented_message,
+    CONFIG_SAVE_FALLBACK, MemoryProvider, MemoryProviderRegistry,
+    config_write_unimplemented_message,
 };
 use hermes_tools::profile_config::read_config;
 use hermes_tools::profile_store::{write_config, write_private_json};
 
 use super::super::GatewayState;
 use super::memory_runtime::{MemoryOAuthFlowError, run_setup_step};
+use hermes_config::memory_setup::trim_setup_output;
 
 fn json_error(status: StatusCode, detail: impl Into<String>) -> Response {
     (status, Json(json!({"detail": detail.into()}))).into_response()
@@ -275,12 +277,17 @@ fn resolve_provider(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("Memory provider {name} could not be loaded: {error}"),
         )),
-        None => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "Memory provider {name} could not be loaded in this build; external provider plugins are not loaded."
-            ),
-        )),
+        None => {
+            let notice = declared_dependency_notice(profile, name)
+                .map(|notice| format!(" {notice}"))
+                .unwrap_or_default();
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "Memory provider {name} could not be loaded in this build; external provider plugins are not loaded.{notice}"
+                ),
+            ))
+        }
     }
 }
 
@@ -1002,12 +1009,88 @@ fn apply_legacy_provider_values(
         config_values.insert(field.key.clone(), coerced);
     }
     let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        provider.save_config(&Value::Object(config_values), profile)
+        provider.save_config(&Value::Object(config_values.clone()), profile)
     }))
     .map_err(|_| format!("memory provider {name} failed while saving config"))?;
-    saved.map_err(|error| format!("memory provider {name} refused config: {error}"))?;
+    match saved {
+        Ok(()) => {}
+        Err(error) if error == CONFIG_SAVE_FALLBACK => {
+            write_legacy_config_values(profile, &name, &config_values)?;
+        }
+        Err(error) => return Err(format!("memory provider {name} refused config: {error}")),
+    }
     for (key, value) in secrets {
         write_env_value(profile, &key, &value).map_err(|error| format!("{error:#}"))?;
+    }
+    Ok(())
+}
+
+/// Default legacy setup storage (upstream `_save_memory_provider_native_config`): merge the
+/// coerced non-secret values into `memory.<name>` in `config.yaml` when the provider does not
+/// override `save_config`.
+fn write_legacy_config_values(
+    profile: &Path,
+    name: &str,
+    values: &Map<String, Value>,
+) -> Result<(), String> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let raw = read_config(profile).map_err(|error| format!("{error:#}"))?;
+    let mut updated = raw;
+    for (key, value) in values {
+        let path = format!("memory.{name}.{key}");
+        updated = document::set_text(&updated, &path, value, false)
+            .map_err(|error| format!("{error:#}"))?;
+    }
+    write_config(profile, &updated).map_err(|error| format!("{error:#}"))
+}
+
+/// Re-check provider readiness after a legacy config write; activation is refused unless the
+/// provider reports ready/available (upstream `_require_memory_provider_ready`).
+fn require_provider_ready(
+    profile: &Path,
+    name: &str,
+    provider: &mut dyn MemoryProvider,
+) -> Result<(), (StatusCode, String)> {
+    let raw = read_config(profile).unwrap_or_default();
+    let config = MemoryProviderConfig::parse(&raw);
+    if let Some(row) = provider_status(profile, &config, name) {
+        if row.parked {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Memory provider '{name}' is not ready (parked). {}",
+                    row.notice.unwrap_or_default()
+                ),
+            ));
+        }
+        if row.status != "ready" {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Memory provider '{name}' is not ready ({}). Configure it in the dashboard first.",
+                    row.status.replace('_', " ")
+                ),
+            ));
+        }
+    }
+    let available =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.is_available()))
+            .unwrap_or(false);
+    if !available {
+        let reason = provider.unavailable_reason();
+        let suffix = if reason.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" {}", reason.trim())
+        };
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Memory provider '{name}' is not ready (unavailable). Configure it in the dashboard first.{suffix}"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1098,16 +1181,45 @@ pub(super) async fn setup_provider(
         let mut results = Vec::new();
         let mut executed = false;
         if let Some(installed) = &installed {
-            if !installed.pip_dependencies().is_empty() {
-                results.push(json!({
-                    "kind": "pip",
-                    "name": name_for_task,
-                    "status": "not_run",
-                    "command": "hermes pm install",
-                    "returncode": null,
-                    "stdout": "",
-                    "stderr": "Python dependency preparation is not available in this build.",
-                }));
+            let pip_dependencies = installed.pip_dependencies();
+            if !pip_dependencies.is_empty() {
+                if let Some(prepared) = runner.prepare_python_dependencies(
+                    &profile_root,
+                    &name_for_task,
+                    &pip_dependencies,
+                ) {
+                    executed = true;
+                    match prepared {
+                        Ok(status) => results.push(json!({
+                            "kind": "pip",
+                            "name": name_for_task,
+                            "status": status,
+                            "command": "hermes pm install",
+                            "returncode": 0,
+                            "stdout": "",
+                            "stderr": "",
+                        })),
+                        Err(error) => results.push(json!({
+                            "kind": "pip",
+                            "name": name_for_task,
+                            "status": "failed",
+                            "command": "hermes pm install",
+                            "returncode": null,
+                            "stdout": "",
+                            "stderr": trim_setup_output(&error),
+                        })),
+                    }
+                } else {
+                    results.push(json!({
+                        "kind": "pip",
+                        "name": name_for_task,
+                        "status": "not_run",
+                        "command": "hermes pm install",
+                        "returncode": null,
+                        "stdout": "",
+                        "stderr": "Python dependency preparation is not available in this build.",
+                    }));
+                }
             }
             for dependency in installed.external_dependencies().into_iter().take(8) {
                 let dependency_name = if dependency.name.trim().is_empty() {
@@ -1262,6 +1374,11 @@ pub(super) async fn put_provider_config(
             apply_legacy_provider_values(&state.profile_root, provider.as_mut(), &values)
         {
             return json_error(StatusCode::BAD_REQUEST, error);
+        }
+        if let Err((status, detail)) =
+            require_provider_ready(&state.profile_root, &name, provider.as_mut())
+        {
+            return json_error(status, detail);
         }
         if let Err(error) = activate_memory_provider(&state.profile_root, &name) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, error);

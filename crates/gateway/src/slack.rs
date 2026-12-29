@@ -22,10 +22,12 @@
 //!
 //! Further extensions: Block Kit model-picker drill-down and vault-code modal actions, thread
 //! history hydration/rehydration with persisted watermarks and thread-root image recovery,
-//! bounded multi-workspace token loading/selection, and the cross-process app-token lock.
+//! bounded multi-workspace token loading/selection, the cross-process app-token lock, ephemeral
+//! refusal on non-requester approval clicks, Deny-only long-command approval cards with shared
+//! deadlines, and configurable replay dedup TTL with an injectable clock.
 //!
-//! Remaining gaps: stream reconnect word-boundary nuance (`stream_finalize_rejected`), voice
-//! clips and full workspace-scoped caches for every Slack Web API surface.
+//! Remaining gaps: native Slack voice-note upload (voice clips cache as audio), workspace
+//! metadata beyond token/team identity, and local-only slash-confirm decisions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -107,7 +109,8 @@ struct ActiveStream {
 pub const MAX_MESSAGE_LENGTH: usize = 39_000;
 pub const DEFAULT_API_BASE: &str = "https://slack.com/api";
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-const DEDUP_TTL: Duration = Duration::from_secs(3600);
+const DEFAULT_DEDUP_TTL: Duration = Duration::from_secs(3600);
+const MAX_DEDUP_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 const DEDUP_MAX: usize = 5000;
 const PROCESSED_TS_MAX: usize = 5000;
 const CACHE_MAX: usize = 5000;
@@ -382,7 +385,17 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// Upstream `_extra_or_env_flag`: a non-blank env value beats config extra (default false).
+/// Parse `SLACK_DEDUP_TTL_SECONDS` / `dedup_ttl_seconds`; non-finite/negative/zero values fall
+/// back to the 3600s default and the window stays bounded to 7 days.
+fn parse_dedup_ttl_seconds(seconds: Option<f64>) -> Option<Duration> {
+    let seconds = seconds?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    let bounded = seconds.min(MAX_DEDUP_TTL.as_secs_f64());
+    Some(Duration::from_secs_f64(bounded))
+}
+
 fn extra_or_env_flag(
     extra: &BTreeMap<String, Value>,
     env: &EnvFn,
@@ -1002,23 +1015,53 @@ impl SlackPlatform {
         Self::remember_lru(&mut map, self.marker(team_id, ts), PROCESSED_TS_MAX);
     }
 
+    fn dedup_ttl(&self) -> Duration {
+        let parse_value = |value: &Value| -> Option<f64> {
+            match value {
+                Value::Number(number) => number.as_f64(),
+                Value::String(text) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            }
+        };
+        let env_value = self
+            .env("SLACK_DEDUP_TTL_SECONDS")
+            .and_then(|raw| raw.trim().parse::<f64>().ok());
+        if let Some(ttl) = parse_dedup_ttl_seconds(env_value) {
+            return ttl;
+        }
+        if let Some(ttl) = self
+            .extra
+            .get("dedup_ttl_seconds")
+            .and_then(parse_value)
+            .and_then(|seconds| parse_dedup_ttl_seconds(Some(seconds)))
+        {
+            return ttl;
+        }
+        DEFAULT_DEDUP_TTL
+    }
+
     fn dedup_duplicate(&self, key: &str) -> bool {
+        self.dedup_duplicate_at(key, Instant::now())
+    }
+
+    /// Dedup with an injectable clock (fake-clock tests and replay-window checks).
+    fn dedup_duplicate_at(&self, key: &str, now: Instant) -> bool {
         if key.is_empty() {
             return false;
         }
-        let now = Instant::now();
+        let ttl = self.dedup_ttl();
         let mut seen = self
             .dedup
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(at) = seen.get(key) {
-            if now.duration_since(*at) < DEDUP_TTL {
+            if now.saturating_duration_since(*at) < ttl {
                 return true;
             }
             seen.remove(key);
         }
         if seen.len() >= DEDUP_MAX {
-            let cutoff = now.checked_sub(DEDUP_TTL);
+            let cutoff = now.checked_sub(ttl);
             if let Some(cutoff) = cutoff {
                 seen.retain(|_, at| *at > cutoff);
             }
@@ -3923,6 +3966,7 @@ impl SlackPlatform {
         crate::authz::is_authorized(&source, &names, None, &env)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn approval_button_blocks(
         command: &str,
         description: Option<&str>,
@@ -3931,22 +3975,79 @@ impl SlackPlatform {
         allow_session: bool,
         allow_once: bool,
         smart_denied: bool,
+        timeout: Option<Duration>,
     ) -> (String, Vec<Value>) {
         let header = "⚠️ *Approval required*\n";
-        let mut command_text = command.trim().to_owned();
-        if smart_denied {
-            command_text.push_str("\n\n*This approval covers one operation only.*");
-        }
-        let mut body = format!("{header}\n```\n{command_text}\n```");
-        if let Some(description) = description.filter(|text| !text.trim().is_empty()) {
-            let truncated: String = description.chars().take(500).collect();
-            body.push_str(&format!("\n\n{truncated}"));
-        }
-        // Budget the section text to Slack's 3000-char cap while keeping the command visible.
-        if body.chars().count() > MAX_SECTION_TEXT {
-            body = body.chars().take(MAX_SECTION_TEXT - 1).collect();
-            body.push('…');
-        }
+        let smart = if smart_denied {
+            "\n\n*This approval covers one operation only.*"
+        } else {
+            ""
+        };
+        let deadline = timeout
+            .filter(|timeout| !timeout.is_zero())
+            .map(|timeout| {
+                format!(
+                    "\n\n⏳ {}",
+                    crate::approval::format_approval_deadline(timeout)
+                )
+            })
+            .unwrap_or_default();
+        let description_text = description
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| text.chars().take(500).collect::<String>())
+            .unwrap_or_default();
+        let compose = |preview: &str, desc: &str, cut_notice: &str| -> String {
+            let mut body = format!("{header}\n```\n{preview}\n```");
+            if !desc.is_empty() {
+                body.push_str(&format!("\n\n{desc}"));
+            }
+            body.push_str(smart);
+            body.push_str(&deadline);
+            body.push_str(cut_notice);
+            body
+        };
+        let full = compose(command.trim(), &description_text, "");
+        let truncated = full.chars().count() > MAX_SECTION_TEXT;
+        let body = if !truncated {
+            full
+        } else {
+            let total = command.chars().count();
+            let cut_notice = format!(
+                "\n\n⚠️ Command preview truncated (full command is {total} characters) — only Deny is available."
+            );
+            let mut desc = description_text;
+            loop {
+                let fixed = compose("", &desc, &cut_notice).chars().count();
+                if MAX_SECTION_TEXT.saturating_sub(fixed) >= 64 || desc.is_empty() {
+                    break;
+                }
+                let keep = desc.chars().count().saturating_sub(64);
+                desc = desc.chars().take(keep).collect();
+                if keep == 0 {
+                    desc.clear();
+                }
+            }
+            let fixed = compose("", &desc, &cut_notice).chars().count();
+            let room = MAX_SECTION_TEXT.saturating_sub(fixed).max(1);
+            let trimmed = command.trim();
+            let preview = if trimmed.chars().count() <= room {
+                trimmed.to_owned()
+            } else {
+                let mut out: String = trimmed.chars().take(room.saturating_sub(1)).collect();
+                out.push('…');
+                out
+            };
+            let mut body = compose(&preview, &desc, &cut_notice);
+            if body.chars().count() > MAX_SECTION_TEXT {
+                body = body.chars().take(MAX_SECTION_TEXT - 1).collect();
+                body.push('…');
+            }
+            body
+        };
+        let allow_once = allow_once && !truncated;
+        let allow_session = allow_session && !truncated;
+        let allow_permanent = allow_permanent && !truncated;
         let mut actions = Vec::new();
         if allow_once {
             actions.push(button(
@@ -4060,6 +4161,7 @@ impl SlackPlatform {
             smart_denied,
             None,
             metadata,
+            None,
         )
         .await
     }
@@ -4077,6 +4179,7 @@ impl SlackPlatform {
         smart_denied: bool,
         request_id: Option<&str>,
         metadata: Option<&Value>,
+        timeout: Option<Duration>,
     ) -> SendResult {
         if let Some(blocked) = self.outbound_blocked(chat_id) {
             return blocked;
@@ -4089,6 +4192,7 @@ impl SlackPlatform {
             allow_session,
             allow_once,
             smart_denied,
+            timeout,
         );
         let original_text = blocks
             .first()
@@ -4160,8 +4264,34 @@ impl SlackPlatform {
             card.smart_denied,
             Some(&card.request_id),
             metadata,
+            Some(card.timeout),
         )
         .await
+    }
+
+    async fn post_ephemeral_text(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        text: &str,
+        thread_ts: Option<&str>,
+        team_id: &str,
+    ) {
+        if channel_id.is_empty() || user_id.is_empty() {
+            return;
+        }
+        let token = self.token_for_team(Some(team_id));
+        let mut body = json!({
+            "channel": channel_id,
+            "user": user_id,
+            "text": text,
+        });
+        if let Some(thread_ts) = thread_ts.filter(|ts| !ts.is_empty()) {
+            body["thread_ts"] = json!(thread_ts);
+        }
+        let _ = self
+            .call_api("chat.postEphemeral", &token, &body, Duration::from_secs(15))
+            .await;
     }
 
     async fn retire_approval_card_inner(&self, request_id: &str, notice: &str) {
@@ -4489,6 +4619,15 @@ impl SlackPlatform {
                     Ok(None) => return None,
                     Err(refusal) => {
                         eprintln!("[slack] Approval refused for {user_id}: {}", refusal.text());
+                        let thread_ts = message.get("thread_ts").and_then(Value::as_str);
+                        self.post_ephemeral_text(
+                            channel_id,
+                            user_id,
+                            &refusal.text(),
+                            thread_ts,
+                            &team_id,
+                        )
+                        .await;
                         return None;
                     }
                 };

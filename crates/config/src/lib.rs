@@ -23,6 +23,7 @@ pub mod managed;
 pub mod media;
 pub mod memory;
 pub mod memory_provider;
+pub mod memory_setup;
 pub mod moa;
 pub mod model;
 pub mod oauth_grants;

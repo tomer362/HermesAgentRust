@@ -5,8 +5,9 @@
 //! `status` for MEMORY.md/USER.md settings plus installed external-provider state,
 //! `setup [provider]` for provider selection + declared `config_schema.json` prompts,
 //! `off` for clearing `memory.provider`, and `reset` for erasing the built-in stores with a
-//! confirmation gate. Provider code loading (Python plugins / catalog installs) remains a gap;
-//! metadata discovery, status, migration output and schema/secret persistence are native.
+//! confirmation gate. Provider code loading (Python plugins / catalog installs) remains a gap,
+//! while metadata discovery, parked/dependency notices, declared dependency check hints,
+//! status, migration output and schema/secret persistence are native.
 
 use std::fs;
 use std::io::{self, Write};
@@ -18,9 +19,12 @@ use hermes_config::document as doc;
 use hermes_config::memory::MemoryConfig;
 use hermes_config::memory_provider::{
     InstalledProvider, KIND_BOOL, KIND_JSON, KIND_NUMBER, KIND_SELECT, MemoryProviderConfig,
-    ProviderConfigSchema, ProviderField, catalog_install_command, find_installed_provider,
-    installed_providers, is_core_memory_provider, migration_notice, provider_status,
-    write_env_value,
+    ProviderConfigSchema, ProviderField, catalog_install_command, declared_dependency_notice,
+    find_installed_provider, installed_providers, is_core_memory_provider, is_provider_parked,
+    migration_notice, parked_provider_notice, provider_status, write_env_value,
+};
+use hermes_config::memory_setup::{
+    DefaultMemorySetupRunner, MemorySetupRunner, SetupCommandRequest,
 };
 use hermes_tools::profile_config::{read_config, set_config_value};
 use hermes_tools::profile_store::write_config;
@@ -92,7 +96,12 @@ pub fn status(root: &Path) -> Result<()> {
             }
         }
         let installed = find_installed_provider(root, name);
-        if let Some(installed) = &installed {
+        if is_provider_parked(root, name) {
+            println!("\n  Plugin:    turned off ✗");
+            if let Some(notice) = parked_provider_notice(root, name) {
+                println!("  {notice}");
+            }
+        } else if let Some(installed) = &installed {
             let row = provider_status(root, &provider_config, name);
             println!("\n  Plugin:    installed ✓");
             if let Some(error) = &installed.schema_error {
@@ -103,6 +112,13 @@ pub fn status(root: &Path) -> Result<()> {
             } else {
                 println!("  Status:    not available ✗");
                 print_missing_env(root, installed);
+                if let Some(notice) = row
+                    .as_ref()
+                    .and_then(|row| row.notice.clone())
+                    .or_else(|| declared_dependency_notice(root, name))
+                {
+                    println!("  {notice}");
+                }
                 println!("  Note: systemd/gateway services do not inherit ~/.hermes/.env —");
                 println!("        set any variables above in the service environment.");
             }
@@ -407,8 +423,51 @@ fn prompt_schema_fields(
     Ok((values, env_writes))
 }
 
+/// Render declared pip/external dependency guidance for setup (upstream `_install_dependencies`):
+/// Python dependency preparation is not executed natively, while declared sidecar checks run
+/// through the bounded runner and print their install hint when missing.
+fn report_setup_dependencies(installed: &InstalledProvider) {
+    let pip_dependencies = installed.pip_dependencies();
+    if !pip_dependencies.is_empty() {
+        println!(
+            "\n  Dependencies declared for {}: {}",
+            installed.name,
+            pip_dependencies.join(", ")
+        );
+        println!(
+            "  Python dependency preparation is not available in this build; run `hermes pm repair` or install them in the runtime that loads the provider."
+        );
+    }
+    let runner = DefaultMemorySetupRunner;
+    for dependency in installed.external_dependencies().into_iter().take(8) {
+        let check = dependency.check.trim();
+        if check.is_empty() {
+            continue;
+        }
+        let request = SetupCommandRequest {
+            command: check.to_owned(),
+            shell: false,
+            timeout_secs: 5,
+        };
+        let ok = runner
+            .run(&request)
+            .map(|output| output.returncode == 0)
+            .unwrap_or(false);
+        if !ok && !dependency.install.trim().is_empty() {
+            let name = if dependency.name.trim().is_empty() {
+                "dependency"
+            } else {
+                dependency.name.trim()
+            };
+            println!("\n  \u{26a0} '{name}' not found. Install with:");
+            println!("    {}", dependency.install.trim());
+        }
+    }
+}
+
 fn activate_provider(root: &Path, installed: &InstalledProvider) -> Result<()> {
     let name = installed.name.as_str();
+    report_setup_dependencies(installed);
     let source = read_config(root)?;
     let config = MemoryProviderConfig::parse(&source);
     let existing = config.provider_values(name);

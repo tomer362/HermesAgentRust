@@ -7,11 +7,12 @@ individual feature rows as its contracts are inventoried. Attach the exact
 upstream revision, fixture or test invocation, compared outputs, and merged PR
 for every verified row.
 
-> **Supersession note (reconciled at `6acfe13`):** sections are kept in merge
-> order. Where an earlier section records a gap that a later merged feature
-> closed, the "Reconciliation through `dev/port` at `6acfe13`" section at the
-> end and [TODO.md](TODO.md)/[inventory.md](inventory.md) are authoritative.
-> Older notes are retained for historical evidence and PR attribution.
+> **Supersession note (reconciled at `6acfe13`, refreshed at `5b80529`):**
+> sections are kept in merge order. Where an earlier section records a gap that
+> a later merged feature closed, the "Reconciliation through `dev/port` at
+> `5b80529` (#352)" section at the end and [TODO.md](TODO.md)/
+> [inventory.md](inventory.md) are authoritative. Older notes are retained for
+> historical evidence and PR attribution.
 
 | Capability | Upstream reference | Acceptance evidence | Status |
 | --- | --- | --- | --- |
@@ -26,14 +27,14 @@ for every verified row.
 | Buffered generic Responses turns | `agent/transports/codex.py`, `agent/codex_responses_adapter.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::codex_responses_preserves_preamble_and_replays_function_output`; `tests/compare_codex_responses.py` compares input conversion, tool schemas, normalization, and replay against the pinned transport | Implemented in scratch; buffered generic route only; failed, cancelled and other incomplete terminals are typed errors (`provider::responses_classifies_incomplete_and_failed_terminals`); `max_output_tokens` truncation with visible text and no function call continues up to 3 times, replaying each partial as an assistant message and adding the nudge from the second continuation (`provider::{buffered,streamed}_responses_continues_after_max_output_tokens`, `provider::responses_stops_continuing_after_three_attempts`), and content_filter returns the safety-filter reply with a generic provider label (`provider::responses_content_filter_returns_a_policy_reply`); gaps: reasoning-only truncation does not retry with reasoning off and a boosted cap, exhaustion errors instead of keeping the partial, and the refused turn is not dropped from history |
 | Streamed generic Responses turns | `agent/transports/codex.py`, `agent/codex_runtime.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::streamed_codex_responses_*`; `tests/compare_codex_responses_stream.py` compares streamed input, terminal assembly, calls, and text with the pinned transport/assembler | Implemented in scratch; generic SSE slice |
 | Context compaction (trigger, window, summary request, replacement history) | `agent/context_compressor.py` (`_compute_threshold_tokens`, `_find_tail_cut_by_tokens`, `_scan_window_handoffs`, `_build_summary_prompt`, `_summary_placement`, `_sanitize_tool_pairs`), `agent/model_metadata.py` (`estimate_messages_tokens_rough`), `agent/context_compressor_typed_input.py`, `hermes_cli/config_defaults.py` (`compression.*`) at `403e21026342e4fb5856fee10926213e10b9e678` | `crates/runtime/tests/compaction.rs`, `crates/cli/tests/compaction.rs`; `tests/compare_compaction_native.py` compares the Anthropic and Responses summary bodies with `build_anthropic_kwargs` and `_CodexCompletionsAdapter._build_responses_kwargs` over every compacting scenario; `crates/cli/tests/compaction.rs` and `gateway_compaction.rs` loopback tests; `tests/compare_compaction.py` runs the pinned `ContextCompressor` (lean mode) and `hermes compaction plan` over 16 transcripts and compares threshold, tail budget, token estimate, should-compress, window bounds, kept messages with summary placement, and the exact summarizer request (incl. iterative update) | Implemented for the default lean strategy on Chat Completions, Anthropic Messages and Responses (CLI and gateway turns); #207 added specialized stubs for remaining tools, duplicate-result back-references, image stripping/retirement and archive-before-stub pointers. Still open: `legacy` tail mode, input sampling above 160K chars, post-summary snapshot/anchor/recovery sections, hygiene-pass timeouts, micro and native compaction, system-prompt and tool-schema overhead in the estimate, streamed Responses summaries, `prompt_cache_key`, and Responses reasoning controls on the summary call; `auxiliary.compression` routes now include OAuth/pool providers and `key_cmd`/TLS/extra_body (#208/#224) |
-| Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Partial: provider catalogs/quirks/request policy/Codex OAuth/prompt-cache lifecycle/aux routing and synchronous delegation are ported; remaining gaps are recorded in the sections below |
-| Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Partial: registry tools incl. execute_code, delegate_task, cronjob_manage, lsp_diagnostics, full session_search, document toolchain, Docker/PTY, MCP client and shell guards are ported; gaps recorded below |
-| Execution backend contract, registry and local backend | `terminal_backends/environment.py` (`BaseEnvironment` spawn/run/background/stdin/cwd/cleanup), `terminal_backends/backends.py` (`_ENV_BUILDERS`, `_REQUIREMENT_CHECKERS`), `terminal_backends/local.py`, `terminal_backends/process_registry*.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `exec::backend::tests::{local_is_the_default,unported_and_unknown_backends_fail_explicitly}`; `exec::registry::tests::{start_poll_and_exit,kill_takes_the_whole_group,wait_times_out_then_sees_exit,output_is_capped_to_the_rolling_tail,scoped_views_share_processes_but_only_see_their_own,dropping_the_registry_kills_running_groups,prunes_oldest_finished_over_the_cap,decoder_holds_split_characters,slices_like_python}`; `config::terminal::tests::{defaults_to_local,reads_the_backend}`; Docker tests in `exec::docker::tests`; PTY tests in `exec::pty` and `cli/tests/terminal.rs` | Implemented for local, Docker (`#203`) and local PTY (`#200`) backends, the registry keyed by `terminal.backend`, and the background process registry; unported or unknown backends fail explicitly. Open: SSH, Modal, Daytona and Vercel Sandbox backends, requirement-check/surfacing in doctor/startup, persistent shell snapshots, notifications/checkpoints |
-| Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Partial: API sessions/jobs/capabilities/rooms/responses, dashboard auth/API, Discord/Slack/Telegram, cron daemon/ledger/delivery, delivery ledger, MCP client and TUI RPC are merged; ACP and remaining platform/route gaps are listed below |
-| Platform delivery chunking | `gateway/platforms/base_chunking.py` (`chunk_markdown_message`), `gateway/platforms/helpers.py` (`fence_state_after`, `table_row_start`, `table_rollback_point`, `table_header_to_repeat`, `TABLE_SEPARATOR_RE`), `gateway/platforms/base.py` (`truncate_message`, `utf16_len`, `_custom_unit_to_cp`) at `403e21026342e4fb5856fee10926213e10b9e678` | `hermes_gateway::chunking::tests::{short_and_exact_messages_stay_in_one_chunk,pathological_small_limits_terminate_and_keep_every_character,a_fence_reopens_with_its_language_tag,a_split_retreats_before_a_markdown_link,escaped_brackets_are_plain_text,a_table_that_fits_moves_whole,an_oversized_table_repeats_its_header_and_keeps_rows_once,a_split_never_strands_a_header_without_rows,paragraph_mode_respects_the_limit_unless_an_atom_is_oversized,newline_mode_balances_every_chunk,paragraph_boundary_keeps_head_plus_tail,atoms_keep_a_fence_whole,streaming_fences_merge_and_separators_follow_the_boundary,greedy_packing_keeps_blocks_whole}`; the tests port upstream `test_platform_base.py` and `test_platform_base_chunk_tables.py` cases | Implemented for the transport-independent chunker: fences, inline code, links, pipe tables, indicators, UTF-16 measurement, the paragraph-atom and newline-preferred modes, greedy packing, fence balancing and streaming-fence merging. Open: the inbound router, transport adapters, media fetch and the delivery ledger |
-| Plugins, skills, MCP, and catalogs | `plugins/`, `plugin-catalog/`, `skills/`, `optional-mcps/` | Discovery and install, lifecycle, permissions, inventory, compatibility worker | Partial: bounded external plugin host, MCP client/transports/OAuth refresh and CLI probe are merged; install/catalogs/in-process plugins remain open |
-| TUI, dashboard, desktop, and accessibility | `ui-tui/`, `web/`, `apps/` | Interaction flows, keyboard and terminal handling, shared session state | Partial: TUI JSON-RPC core, bounded Ratatui TUI and bounded web dashboard APIs/embedded client are merged; desktop and upstream UI parity remain open |
-| Packaging, releases, documentation and evals | `scripts/`, `docker/`, `nix/`, `website/`, `evals/` | Target install, upgrade, repair, rollback, distributions and benchmark evidence | Partial: backup/restore, uninstall safety slice, update verification/apply, verify and security audit are merged; service/installer/packaging/release tooling remain open |
+| Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Partial: provider catalogs/quirks/request policy/native Bedrock+Gemini+Vertex+Azure adapters/live catalogs+pricing/OAuth completion/prompt-cache lifecycle/aux client/goal+loop drivers/reliability ladders and background subagents are ported; remaining gaps are recorded in the reconciliation section and `docs/parity/*`. |
+| Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Partial: registry tools incl. execute_code, delegate_task, cronjob_manage, lsp_diagnostics, session_search, PDF/legacy-Office document toolchain, Docker/PTY/SSH/process depth, media/browser/computer-use/kanban/auxiliary tools, MCP interactive+sessions and shell guards are ported; gaps recorded in `docs/parity/*` and the reconciliation section. |
+| Execution backend contract, registry and local backend | `terminal_backends/environment.py` (`BaseEnvironment` spawn/run/background/stdin/cwd/cleanup), `terminal_backends/backends.py` (`_ENV_BUILDERS`, `_REQUIREMENT_CHECKERS`), `terminal_backends/local.py`, `terminal_backends/process_registry*.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `exec::backend::tests::{local_is_the_default,unported_and_unknown_backends_fail_explicitly}`; `exec::registry::tests::{start_poll_and_exit,kill_takes_the_whole_group,wait_times_out_then_sees_exit,output_is_capped_to_the_rolling_tail,scoped_views_share_processes_but_only_see_their_own,dropping_the_registry_kills_running_groups,prunes_oldest_finished_over_the_cap,decoder_holds_split_characters,slices_like_python}`; `config::terminal::tests::{defaults_to_local,reads_the_backend}`; Docker tests in `exec::docker::tests`; PTY/SSH/process tests in `crates/tools/tests/terminal.rs` and `crates/cli/tests/terminal.rs` | Implemented for local, Docker (#203), local PTY (#200) and SSH (#318/#340/#350) backends behind the registry keyed by `terminal.backend`, plus profile sync, shell state/secrets, durable cwd, process notifications/watch/heartbeat/persist_on_release, output logs/receipts/processes.json recovery and verification evidence ledger (`docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md`). Modal/Daytona/Vercel ship injectable seams only; non-Unix PTY/cloud SDK adapters/worker lifecycle remain open. |
+| Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Partial: API sessions/jobs/capabilities/rooms/responses, dashboard auth/OIDC/PTY/WS/console/routes, Discord/Slack/Telegram/WhatsApp Cloud/Signal/Matrix/Mattermost/Teams/Email/SMS/IRC/Google Chat/ntfy, cron daemon/ticker/queue drain/drain worker, delivery ledger/mirror, MCP interactive/sessions and ACP relay are merged; remaining platform/route/authority gaps are listed in the reconciliation section and crate parity docs. |
+| Platform delivery chunking | `gateway/platforms/base_chunking.py` (`chunk_markdown_message`), `gateway/platforms/helpers.py` (`fence_state_after`, `table_row_start`, `table_rollback_point`, `table_header_to_repeat`, `TABLE_SEPARATOR_RE`), `gateway/platforms/base.py` (`truncate_message`, `utf16_len`, `_custom_unit_to_cp`) at `403e21026342e4fb5856fee10926213e10b9e678` | `hermes_gateway::chunking::tests::{short_and_exact_messages_stay_in_one_chunk,pathological_small_limits_terminate_and_keep_every_character,a_fence_reopens_with_its_language_tag,a_split_retreats_before_a_markdown_link,escaped_brackets_are_plain_text,a_table_that_fits_moves_whole,an_oversized_table_repeats_its_header_and_keeps_rows_once,a_split_never_strands_a_header_without_rows,paragraph_mode_respects_the_limit_unless_an_atom_is_oversized,newline_mode_balances_every_chunk,paragraph_boundary_keeps_head_plus_tail,atoms_keep_a_fence_whole,streaming_fences_merge_and_separators_follow_the_boundary,greedy_packing_keeps_blocks_whole}`; the tests port upstream `test_platform_base.py` and `test_platform_base_chunk_tables.py` cases | Implemented for the transport-independent chunker: fences, inline code, links, pipe tables, indicators, UTF-16 measurement, the paragraph-atom and newline-preferred modes, greedy packing, fence balancing and streaming-fence merging. Inbound router, transport adapters, media fetch and delivery ledger were later merged; their remaining gaps are in the reconciliation section (`docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md`, `docs/parity/PLATFORM_EXTENSIONS_GAPS.md`). |
+| Plugins, skills, MCP, and catalogs | `plugins/`, `plugin-catalog/`, `skills/`, `optional-mcps/` | Discovery and install, lifecycle, permissions, inventory, compatibility worker | Partial: bounded external plugin host/lifecycle hooks/shell hooks/install+update+catalog+doctor+pack CLI, Skills Hub remote adapters/curator, MCP interactive OAuth/sampling/resources/lazy supervisor/lifecycle RPCs are merged; in-process Python plugins, PM dependency install, remote object-provider protocol and hub publish/snapshot remain open (`docs/parity/PLUGINS_CLI_PARITY.md`, `SKILLS_*`, `MCP_INTERACTIVE_PARITY_NOTES.md`). |
+| TUI, dashboard, desktop, and accessibility | `ui-tui/`, `web/`, `apps/` | Interaction flows, keyboard and terminal handling, shared session state | Partial: TUI JSON-RPC core (`104` upstream methods + extensions), rich Ratatui TUI, dashboard OIDC/WS/PTY/console/ACP relay/admin routes, ACP stdio server and embedded client are merged; desktop shell, remaining 190 RPC methods/227 dashboard routes/SPA parity and UI gaps remain open (`crates/rpc/GAPS.md`, `crates/tui/GAPS.md`, `crates/gateway/DASHBOARD_PARITY.md`). |
+| Packaging, releases, documentation and evals | `scripts/`, `docker/`, `nix/`, `website/`, `evals/` | Target install, upgrade, repair, rollback, distributions and benchmark evidence | Partial: backup/restore depth, uninstall cleanup, update verification/hooks, verify evidence ledger, security audit/posture, gateway service management/supervision and OTLP export are merged; installer/release/docs/evals/batch/trajectory compressor and macOS Arm64 release verification remain open (`docs/parity/PACKAGING_OPERATIONS_PARITY.md`, `AGENT_OBSERVABILITY_PARITY.md`). |
 
 Empty / thinking-only replies (`agent/turn_empty_response.py`) share `model/truncation.rs::EmptyLadder` across chat-completions, Anthropic and Responses: one post-tool nudge, then two thinking-only completion nudges, suffixed onto the tail message for that request only (`thinking_only_nudge::{thinking_only_replies_get_two_request_only_completion_nudges,the_ladder_ends_after_two_nudges_with_the_empty_response_error}`, `provider::{buffered,streamed}_responses_keeps_reasoning_only_turns` and the `model::truncation` ladder unit test). Gaps: paid empty-response retries with backoff, fallback provider, housekeeping reuse, machinery quiet exit, `(empty)` sentinel, reasoning display.
 
@@ -3855,3 +3856,324 @@ parser_budget_scan_incomplete_verdicts_follow_upstream}`; `terminal.rs` approval
 gaps: vault/secret-source registries, control-character-split tokens, Webapp/Signal passes,
 file-mode distinctions, Telegram escape boundaries, Azure `AccountKey` and secret-reader/Helm
 reference forms.
+
+
+## Reconciliation through `dev/port` at `5b80529` (#352)
+
+This section reconciles the merged feature work after the `6acfe13` reconciliation through
+`dev/port` tip `5b80529` (#352), against the pinned upstream
+`403e21026342e4fb5856fee10926213e10b9e678`. It covers the 115 merged feature commits after
+#238. The source of record for each slice is the linked `docs/parity/*.md` document; this
+section records the merged contract, main evidence, and remaining gaps. The detailed
+instruction checklist and inventory statuses live in [TODO.md](TODO.md) and
+[inventory.md](inventory.md).
+
+### Providers, catalogs, pricing and usage
+
+- **Native provider adapters** (#245): AWS Bedrock Converse/ConverseStream (SigV4, profiles,
+  credential_process, STS/ECS/IMDS, eventstream), Google Gemini/Vertex generateContent
+  (API key/ADC/service-account JWT/metadata token, thought signatures, schema translation),
+  Azure Foundry (API-key/Entra deployments, legacy paths, Responses upgrade). Evidence:
+  `crates/providers/src/native/{aws,google,azure}.rs`, `crates/cli/tests/native_providers.rs`.
+  Gaps: web identity/SSO/Bedrock prompt cache/reasoning tail, Vertex workload identity/401
+  refresh/long-decode, Azure cert/certificate/broker sources and setup discovery
+  (`docs/parity/NATIVE_PROVIDER_ADAPTERS_PARITY.md`).
+- **Provider auth completion** (#244/#278): Nous shared store/singleton import/refresh,
+  Codex device + loopback-PKCE OAuth/CLI token import/self-heal/stored-token routing,
+  xAI/MiniMax/Qwen/OpenRouter OAuth, Claude Code ambient status, custom/OAuth main routes.
+  Evidence: `crates/providers/src/oauth/{nous,codex,xai,minimax,qwen,openrouter}.rs`,
+  `crates/cli/tests/provider_auth_{completion,catalogs}.rs`. Gaps: cross-process locks/fork
+  heal, Nous invoke-JWT/guest/free-tier/billing, Codex app-server/quota, Claude Code
+  write-through, plugin OAuth, Z.ai probing, env/singleton pool seeding beyond OAuth
+  singletons (`docs/parity/PROVIDER_AUTH_COMPLETION_PARITY.md`).
+- **Catalog, pricing, usage and picker depth** (#301/#321/#337/#298): offline/live models.dev
+  and manifest SWR caches with TTL/backoff, provider catalog metadata/pricing/capability/
+  pool/usage summaries, actual cost capture, live pricing fetchers/prewarm, auxiliary usage
+  rows, legacy `session_model_usage` seed, interactive `hermes model`/MoA/fallback pickers.
+  Evidence: `crates/providers/src/{catalog_manifest,models_dev,live_pricing,live_catalog,usage_windows}.rs`,
+  `crates/runtime/src/pricing.rs`, `crates/cli/tests/{model_cli,interactive_pickers,usage_accounting}.rs`
+  and `crates/gateway/src/api_server/dashboard/models_admin_tests.rs`. Gaps: models.dev
+  implicit remote dial/cross-process cache locks, router disk mirror/org policy, provider cost
+  APIs/OpenRouter generation reconciliation, remaining auxiliary-task usage rows, dynamic
+  plugin tasks, MoA traces/privacy filter, live custom-endpoint `/v1/models` probing and
+  provider OAuth start/submit/guest edges (`docs/parity/MODEL_CATALOG_DEPTH_PARITY.md`,
+  `MODEL_PRICING_USAGE_DEPTH_PARITY.md`, `INTERACTIVE_PICKERS_PARITY.md`).
+
+### Dashboard, gateway API, auth, PTY and WebSocket clients
+
+- **Dashboard auth/OIDC/native PKCE/WS tickets** (#246/#336): fail-closed gate, deployment
+  token/`file:`/cookie auth, CSRF/host guard/security headers, self-hosted OIDC discovery +
+  S256 PKCE + nonce/JWKS/userinfo + refresh/revocation + callback replay cache, RFC 8252
+  native authorize/token/refresh, ws-tickets, logout revocation/cookie-expiry reaping and
+  session epochs. Evidence: `crates/gateway/src/api_server/dashboard/{mod,oidc,ws,scope}.rs`
+  and `crates/cli/tests/gateway_dashboard.rs`. Gaps: multi-provider registry/portal flow,
+  Webapp credential-generation rotation, refresh single-flight, ES512/P-521, host-terminal/
+  audio sockets (`docs/parity/DASHBOARD_PTY_RELAY_PARITY.md`).
+- **Dashboard API/routes** (#246/#275/#284/#291/#296/#306/#310/#311/#328/#336/#351/#352):
+  sessions search/timeline/messages-around/import/prune/bulk/empty/receipt/mutation-snapshot/
+  latest-descendant/export/status, chat runtime SSE events/approval/clarify/durable runs/
+  idempotency/model locks, config/env read-write/reveal, models/providers admin/OAuth/custom
+  endpoints, tools/skills/toggles/locks/trust/taps, profiles create/clone/active/rename/delete/
+  soul/description/export/import/desktop-overlay, memory provider setup/config/OAuth seams,
+  webhook subscriptions, ops/doctor/dump/security-audit/prompt-size/config-migrate/checkpoints/
+  debug-info, logs viewer, insights/analytics, read-only git routes, security/egress status,
+  browser/CUA admin status, ACP relay snapshot, vault/items/sources/preview-fill. Evidence:
+  `crates/gateway/src/api_server/dashboard/*` tests and `docs/parity/DASHBOARD_CHAT_RUNTIME_PARITY.md`,
+  `MEMORY_PROVIDERS_PARITY.md`. Gaps: 227 upstream routes remain none (files/uploads 21,
+  local_models 18, ops 17, dashboard_ui 16, status/curator/learning 14, cron UI 13, messaging
+  onboarding/relay 17, git mutations 12, audio 10, skills hub REST 9, MCP non-OAuth CRUD 8,
+  profile session tree 8, gateway-connections/reach 14, actions/backend-migration/transfer 14,
+  tools config/models/post-setup 7, webapp/webapp_access 10, delegation/desktop_plugins/
+  shared_metrics/ui_preferences/uploads/display 14, analytics/web-dashboard/api-server/webhook
+  5); embedded UI remains a lightweight vanilla SPA.
+- **WebSocket chat/PTY/console/pub-events/ACP** (#246/#296/#304/#314/#336): ticket/session
+  scoped `/api/ws`, `/api/pty` keep-alive registry/replay/reaping/resize/workspace cwd,
+  curated `/api/console`, `/api/pub` + `/api/events` relay seam, `/api/acp` multi-viewer
+  permission quorum/replay-gap. Evidence: `dashboard/{ws,pty,console,event_relay,acp}.rs`,
+  `crates/acp/tests/{relay,permission_quorum,slash_config}.rs`. Gaps: host-terminal/audio
+  sockets, Node TUI spawn from PTY, full console CLI family, cross-gateway network relay,
+  Windows ancestor scan, upstream `GatewayACPAgent` RPC projection.
+- **Gateway API/router/approval/continuity** (#250/#267/#282/#288/#304/#314/#317):
+  API server capability/health/skills/toolsets/profile prefix/ES JWKS cron fire/drain gates,
+  router slash commands, reply/media context, idle/daily reset policy, `sessions.json`
+  migration, durable admission FIFO, bot-loop guard/`*_ALLOW_BOTS`, home-channel owner notices,
+  session continuity/drain/steer recovery, shared approval authority/live waiters/cards,
+  gateway clarify transport/live messaging turn bridge, hosted RoomLink controls/ACP relay
+  and session authority depth. Evidence: `crates/gateway/src/router.rs` tests,
+  `api_server/{surface_tests,runs,sessions,responses}.rs`, `crates/cli/tests/gateway_*.rs`.
+  Gaps: durable approval queue/coalescing/approval_actor admin and reaction approvals, full
+  hosted-room service worker/lease keeper/replication/peer HTTP, durable gateway admission
+  receipts/restart state, remaining router slash commands/media/approval parity
+  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`, `PLATFORM_MESSAGING_PARITY_NOTES.md`,
+  `crates/gateway/DASHBOARD_PARITY.md`).
+
+### Messaging adapters and platform extensions
+
+- **New and deepened adapters** (#242/#251/#256/#274/#282/#300/#323/#332/#347): WhatsApp
+  Cloud, Signal (JSON-RPC/SSE/rate-limit), Matrix (text/media/HTML), Mattermost, Teams, Email
+  (IMAP/SMTP + MIME/attachments/routing), SMS (Twilio webhook/signatures), IRC, Google Chat
+  and ntfy; Telegram polling+webhook/watchdog/albums/format/callbacks; Discord and Slack
+  recovery/liveness/forum/commands/interactions/media/voice/audio/workspaces/model-picker/
+  token locks/DNS-pinned media/Docker paths/transcoding. Evidence:
+  `crates/gateway/src/<platform>*.rs` tests, `crates/gateway/src/media*`,
+  `docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md`, `PLATFORM_EXTENSIONS_GAPS.md`,
+  `WEBHOOK_EMAIL_SMS_PARITY_NOTES.md`. Gaps: WhatsApp bridge, LINE, SIMPLEX, BlueBubbles,
+  Buzz, Photon, Raft, A2A and MS Graph unported; per-adapter gaps (Telegram edited/reaction
+  triggers/rich formatting/topic pruning, Matrix E2EE, Signal daemon jitter/AAC, WhatsApp
+  groups/templates/voice, Google Chat Pub/Sub/upload, Teams Graph meeting writer, IRC live TLS,
+  ntfy standalone sender, Discord/Slack voice/approval/slash/permission/multi-workspace edges,
+  live sender bridges).
+
+### Skills Hub, curator and plugin system
+
+- **Skills Hub and curator** (#281/#303/#322/#344): remote adapters (official/GitHub/ClawHub/
+  skills.sh/URL, Hermes index, LobeHub, browse.sh, well-known), credential chain/PAT/gh/GitHub
+  App, retry/backoff/disk caches, install/update/audit/uninstall/check/bundled sync,
+  project-local trusted skills, view dedup/file-tool lock guards, curator guards/scanner/
+  linter/ledgers/usage/external roots/backups/prune/rollback/auxiliary runner and CLI
+  (`hermes curator`/`hermes skills`). Evidence: `crates/tools/src/skills_hub/*`,
+  `crates/tools/src/curator_runner.rs`, `crates/cli/tests/{skills_hub_remote,skills_curator}.rs`,
+  `crates/tools/tests/{skills_hub_remote,skills_project_lock}.rs`. Gaps: publish/snapshot/
+  config/browse CLI, some adapter rate-limit budgets/caches/enrichment concurrency, skill_view
+  spill-preview release hook/remote session cwd pinning, curator background async execution,
+  plugin skill provenance edge (`docs/parity/SKILLS_CURATOR_GUARD_PARITY.md`,
+  `SKILLS_REMOTE_PROJECT_PARITY.md`).
+- **Plugin host and CLI** (#270/#299/#324/#348/#349): project/entry-point plugin discovery
+  seams, manifest platform gating, shared `ProfileHookRuntime` + shell hooks, turn/gateway/
+  RPC/ACP lifecycle hooks, nested `ctx.dispatch_tool`/`get_config` host requests, middleware/
+  commands/skills/providers/prompt sections/auxiliary tasks/redaction patterns, plugin CLI
+  install/update/update-all/search/browse/info/doctor/validate/adopt/trust-update-url/pack/
+  check-updates/catalog cache/self-clone/archive/digest feeds/rollback-safe publication, and
+  scanner/audit depth. Evidence: `crates/tools/src/plugins/*` tests,
+  `crates/cli/tests/{plugins_cli,plugins_cli_depth,plugin_hooks_runtime}.rs`,
+  `crates/tools/tests/{plugins_host,plugins_hooks_lifecycle}.rs`,
+  `crates/rpc/tests/plugin_lifecycle.rs`,
+  `crates/gateway/src/api_server/plugin_hooks_tests.rs`. Gaps: in-process Python plugins,
+  Python dependency installation/admission/`pm`, object-taking provider/context APIs,
+  `ctx.state`/`ctx.llm`/session RPC/spawn_task/call_mcp/cards, OS sandbox/process-group
+  isolation, timeout disable semantics, true Python AST scanners, some CLI presentation and
+  hook coverage (`crates/tools/src/plugins/GAPS.md`, `PLUGINS_CLI_PARITY.md`).
+
+### Cron, terminal and process runtime
+
+- **Cron worker/scheduler/ticker** (#283/#320/#330/#345): detached delivery-drain worker,
+  managed-store script bootstrap, ticker roster/stale-yield, multi-profile gateway ticker,
+  queue-only drain, archive retention, script timeout overlay, incident alerts/warning policy/
+  agent.log, execution ledger claims/fencing, retry/backoff/quota/unreachable ladders,
+  delivery handoff/ledger settlement. Evidence: `crates/cli/tests/{cron_daemon,cron_tick,
+  cron_edit_job,cron_status}.rs`, `crates/cli/src/cron_*` tests,
+  `docs/parity/CRON_DAEMON_DELIVERY_PARITY.md`. Gaps: errors.log sink, broader warning gates,
+  hot-serve profile reservations, external restart-safe job worker/handoff/heartbeat, Windows
+  managed-store overlay, secret-scope hydration, standalone sender/settlement edges, cron
+  providers, MCP toolset merge in one-shot paths.
+- **Terminal backends/SSH/sync/shell/process** (#280/#307/#318/#340/#350): SSH
+  ControlMaster/options/cwd/remote-home/scp/tar sync, profile file sync, shell state and
+  secret handoff, durable session cwd, output logs/receipts, process notifications/watch/
+  heartbeat/persist_on_release/`processes.json` recovery, requirements/diagnostics, startup
+  notices and verification evidence ledger. Evidence: `crates/exec/src/remote/*`,
+  `crates/exec/src/{shell_state,registry_output,session_cwd}.rs`,
+  `crates/tools/tests/terminal.rs`, `crates/cli/tests/terminal.rs`. Gaps: real Modal/Daytona/
+  Vercel SDK adapters and remote worker background detection, non-Unix PTYs, sudo askpass,
+  auto shell_init consumption, per-task delegation shell-state chains, watcher descriptors/
+  systemd scopes, verification-on-stop turn nudge, compression-lineage ownership
+  (`docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md`).
+
+### TUI, RPC, MCP, vault/security and packaging
+
+- **RPC/TUI depth** (#254/#269/#278/#286/#302/#314/#334/#341): server→client requests,
+  prompt routing, branch/config/control methods, background subagent registry/live controls
+  and RPC, hosted-room RPC/driver, TUI rich markdown/themes/session picker/search/clipboard/
+  paste/editor/queue/subagent dock/todo panel/goal-loop bars/context gauge/approval paging/
+  clarify locks/todo wire projection, dynamic slash catalog/completions/path completion.
+  Evidence: `crates/rpc/tests/{method_coverage,server_requests,subagents,todo_projection,
+  tui_completion_config}.rs`, `crates/tui/tests/{app_tests,loopback}.rs`,
+  `docs/parity/TUI_RICH_DEPTH_PARITY.md`, `crates/rpc/GAPS.md`, `crates/tui/GAPS.md`.
+  Gaps: 190 unported RPC methods (group list in `crates/rpc/GAPS.md`/`inventory.md`), TUI
+  Ink/mouse/attachments/i18n/voice/skin/plugin-command execution/streamed reasoning snapshot
+  gaps, per-session host cache, etc.
+- **MCP interactive** (#248/#273/#292/#316/#329/#342/#351): interactive OAuth browser/device
+  PKCE/DCR/callback/flow sessions/quarantine, sampling/elicitation incl. URL mode and remote
+  transport, resources/prompts/utility tools, presets/catalog/install, lazy schema startup,
+  supervisor/cooldown, host RPC seam and RPC lifecycle methods, dashboard OAuth callbacks,
+  TUI host cards, gateway/CLI session integration. Evidence:
+  `crates/tools/tests/{mcp_client,mcp_http,mcp_sessions,mcp_lazy,mcp_supervisor_depth,
+  mcp_followups}.rs`, `crates/cli/tests/{mcp_oauth_cli,mcp_catalog_cli,mcp_probe_depth,
+  mcp_sessions}.rs`, `crates/rpc/tests/mcp_lifecycle_rpc.rs`,
+  `crates/gateway/src/api_server/dashboard/mcp_tests.rs`. Gaps: non-OAuth MCP dashboard CRUD,
+  cross-profile connection adoption, in-flight cancellation/global push registry, subjective
+  approval UI, subscription utility/caching, automatic URL-elicitation retry, CLI picker/git
+  catalog installs, webhook delivery modes (`docs/parity/MCP_INTERACTIVE_PARITY_NOTES.md`).
+- **Security, vault, secrets and redaction** (#252/#259/#273/#294/#326/#352): local ChaCha20
+  vault (login/payment/address items/origins/TOTP/keychain seam/key migrate), external
+  Bitwarden/1Password/command sources + resolver/CLI/doctor/dashboard, vault RPC methods and
+  dashboard routes, scoped exact-value redaction registry, remaining redaction passes
+  (control-split/ANSI, Webapp/Signal phones, Telegram escapes, Azure AccountKey/SAS,
+  secret-reader/Helm, SendGrid/debug/CLI-flag/plugin patterns), file-read refusal/secret-file
+  modes, security posture checks, permanent approval grants, plugin isolation audit. Evidence:
+  `crates/config/src/vault/*`, `crates/config/src/secret_sources/*`,
+  `crates/tools/src/redact/*`, `crates/cli/tests/{secrets_vault_cli,secret_sources_cli,
+  security_cli}.rs`, `crates/rpc/tests/vault_rpc.rs`,
+  `crates/gateway/src/api_server/dashboard/vault_tests.rs`. Gaps: Fernet file incompatibility,
+  keychain profile clone/custody, interactive TTY wizards/PM installs/encrypted cache,
+  plugin-provided sources, trusted CDP typing/payment confirmation, dashboard interactive
+  unlock prompt cards, multiplex per-profile secret reconciliation, redaction edge regexes/
+  mode distinctions (`docs/parity/SECRETS_VAULT_PARITY.md`, `SECURITY_REDACTION_PARITY.md`).
+- **Packaging and operations** (#319/#325/#346): backup/restore depth (manifestless/ZIP64/
+  symlinks/modes/cross-process lock/external memory state/live gateway reservation/OAuth grant
+  merge/quick restore), uninstall cleanup (code checkout guards/OS wrappers/launchers/caches/
+  service hooks), update hooks (pre-update snapshots/config migrate/relay migrate/service
+  restart/state.db guard), verify + verification evidence ledger, gateway service management
+  (systemd/launchd/Windows/s6 plans+apply+managed overlay+supervision) and OTLP HTTP JSON
+  export/log wiring. Evidence: `crates/cli/tests/{backup_cli,uninstall_cli,update_cli,
+  gateway_service_cli,verify_cli,security_cli}.rs`,
+  `docs/parity/PACKAGING_OPERATIONS_PARITY.md`, `AGENT_OBSERVABILITY_PARITY.md`. Gaps:
+  credential mirroring/auth sharing/hub skill installs, full `--keep-host` replace/undo point,
+  Windows read-only/junction/UAC details, git/fleet release update/signatures, detect_project_
+  facts/streaming verify, sequential OSV/venv scan, periodic OTLP export/vendor SDK details,
+  installer/release/docs/evals/batch/trajectory compressor.
+
+### Profile transfer, session import and CLI/agent depth
+
+- **Profile and session migration** (#306/#333/#343): profile identity/migration state,
+  export/import archives, clone channels/sync imports/skill+MCP seeding/model pinning/keep-
+  skills, agent importers (OpenClaw, Claude Code, Codex CLI, Cursor, Grok Bot, OpenBot),
+  migration state commands, session import multimodal flattening/sidecars/usage tables/
+  Bedrock issuer stamps/atomic batch lineage. Evidence: `crates/cli/tests/{profile_*,
+  migrate_*}.rs`, `crates/sqlite/tests/session_import.rs`,
+  `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`,
+  `SESSION_IMPORT_MIGRATION_DEPTH_PARITY.md`. Gaps: credential mirroring/auth sharing,
+  hub-skill async installs, dynamic plugin channel inventory, multiplexer hot-serving,
+  structured multimodal replay, `session_admissions`/`worker_executions` import, OpenBot
+  SQLite/routine/archival mappings, plugin import-agent/sync.
+- **Memory, auxiliary, goals/reliability/reasoning** (#277/#279/#308/#313/#338/#339):
+  external memory providers manager/tool/CLI/dashboard/profile hooks, runtime reliability
+  ladders/context safety, reasoning display channel/thinking parity/provider betas, production
+  auxiliary task client/retries/fallback chains, auxiliary goal judge/loop/heartbeat drivers
+  and idle automation, background review hooks/lifecycle. Evidence:
+  `crates/cli/tests/{memory_provider_cli,memory_dashboard,automation_drivers,reasoning_display,
+  reasoning_gateway,background_review_followups}.rs`,
+  `docs/parity/{MEMORY_PROVIDERS,AUX_GOAL_DRIVERS,AGENT_RELIABILITY,REASONING_DISPLAY,
+  AGENT_OBSERVABILITY}_PARITY.md`. Gaps: provider code loading/PM/background prefetch/LLM
+  query rewrite/pre-compress hook; auxiliary fast-model/quarantine/entitlement/parameter-strip/
+  stream-recovery/full main fallback; gateway pollers/cross-process loops; reasoning rejected-
+  signature persistence/Bedrock cachePoint/commentary/host gaps; legacy host reliability
+  callers.
+- **Tool/media/browser/kanban/auxiliary depth** (#247/#255/#258/#260/#276/#287/#289/#297/
+  #305/#307/#312/#315/#331/#338): media/speech providers + codecs (image/video/vision/TTS/STT
+  with loopback tests), browser CDP/browser-use/dialog/vault/cloud/launcher seams, computer-use
+  cua-driver status/transport, kanban dispatcher/notifier/goal gate/artifacts/scratch
+  workspace, auxiliary x_search/desktop_ui/project/catalog/connections/setup_beat, web
+  depth/DNS pinning/timeouts/cancellation, document PDF/legacy Office extraction, execute_code
+  sandbox/lifecycle/output depth, checkpoints/rollback/undo hints, process notifications/
+  handoff/receipts/cwd writeback, goals coercion/deferral/tool validation, checkpoint manager.
+  Evidence: tests under `crates/tools/tests/{media_tools,browser_computer_use,kanban_goal_gate,
+  web,auxiliary_tools,document_toolchain,execute_code}.rs`, `crates/cli/tests/{browser_computer_
+  use_cli,kanban_cli,checkpoints_*}.rs`, and linked `docs/parity/*.md`. Gaps: media managed
+  gateways/local runtimes/transcode matrices, browser launcher/cloud/profile/CUA daemon,
+  kanban production judge/worktree/supervision, desktop UI backend absent, auxiliary hosted
+  connectors/catalog remote install, document bounded heuristics, execute_code remote SDK
+  adapters, etc.
+- **CLI interactive depth** (#290/#298/#327): interactive `hermes tools` UI/post-setup/
+  restrictions, interactive setup terminal/tools/model/config migration prompts, status
+  deep probes/platform connectivity, model/MoA/fallback pickers, `config migrate` required-key
+  prompts. Evidence: `crates/cli/tests/{tools_cli,interactive_pickers,status_cli,config_cli}.rs`,
+  docs/parity `TOOLS_CONFIG_UI_PARITY.md`, `INTERACTIVE_PICKERS_PARITY.md`,
+  `STATUS_DEEP_PROBES_PARITY.md`. Gaps: MCP server:tool targets/full provider catalogs/
+  curses UI/downloads, setup tts/gateway summary, Codex/Anthropic OAuth submenu/Portal
+  partitioning/live custom `/v1/models`, status OAuth/platform detail/footer/parallel probes.
+
+### Differential harness verification
+
+Environment used: the repository has no provisioned upstream Python venv. System Python
+3.14.3 lacked `ruamel.yaml`, `openai`, `croniter`, `pytest`, etc.; `/usr/local/bin/python3`
+(Python 3.10) lacked `datetime.UTC` and `ruamel.yaml`. A temporary venv was created in the
+approved temp directory (`uv venv --python 3.14` plus upstream core dependencies from
+`pyproject.toml`, excluding `browser-harness`/Pillow/pillow-heif/resvg-py/nemo-relay because
+of a Pillow resolver conflict, plus `aiosqlite`, `pyyaml`, `anthropic` and `pytest`). The
+Rust side used the prebuilt shared binary
+`/Users/rachelbernadsky/tmp/HermesAgentRust/target/debug/hermes` at HEAD `5b80529` (no
+workspace rebuild was performed for this doc-only reconciliation). Each script ran with an
+isolated `TMPDIR` and loopback/fixture modes only; the temp venv was removed afterward.
+
+**Pass (16/27):** `compare_approval_policy.py`, `compare_approval_write_gate.py`,
+`compare_compaction.py`, `compare_compaction_native.py`, `compare_cron_due.py`,
+`compare_cron_expression_due.py`, `compare_mcp_list.py`, `compare_patch_file.py`,
+`compare_patch_v4a.py`, `compare_profile_selection.py`, `compare_profile_show.py`,
+`compare_scripted_turn.py`, `compare_skills_list.py`, `compare_turn_budget.py`,
+`compare_write_file.py`, `provider_usage_differential.py`.
+
+**Failed/open (11/27; fixtures or real drift — to be resolved before release sign-off):**
+
+| Script | Observed result |
+| --- | --- |
+| `compare_anthropic_messages.py` | request system block differs: Rust adds `Model: ...\nPlatform: cli` runtime identity text to the system block while upstream fixture expects the prior system text. |
+| `compare_chat_completions.py` | Rust without SOUL sends a system message (`Model: fake-model\nPlatform: cli`) where upstream expects no system message (`[]`). |
+| `compare_codex_responses.py` | `Responses keeps prior no-SOUL body: [True, True, True] != [False, False, False]` (same system-message/body drift). |
+| `compare_codex_responses_stream.py` | streamed Responses input replay differs (assistant/reasoning/message item shape/order). |
+| `compare_cron_list.py` | default cron list projection fields differ from pinned Python projection. |
+| `compare_cron_run_numeric.py` | Rust `cron run` accepts/executes a numeric occurrence the pinned guard rejects (`valid: False` case returned exit 0 with `Ran now: succeeded.`). |
+| `compare_gateway_chat.py` | first request system content includes appended `Model: profile-model\nPlatform: api_server` runtime identity line vs upstream persona-only system message. |
+| `compare_gateway_http.py` | gateway health/auth/model-listing/startup-guard payload shape differs. |
+| `compare_read_file.py` | header redaction mask shape differs (`Authorization: Bearer ***` vs upstream partial `DemoOp...7890` style). |
+| `compare_session_import.py` | active SQLite WAL sidecar was not refused on import (`active SQLite WAL sidecar was not refused`). |
+| `compare_todo.py` | blocked `todo_list` result payload differs from upstream `unavailable_in_session_reason("todo_list")` copy/shape. |
+
+**Limitations:** the remaining scripts also require live credentials/network/daemon surfaces
+not available here (Docker/SSH/cloud, Telegram/Discord/Slack/email/SMS loopback servers with
+credentials, real model providers, macOS Arm64 release build/CI). The upstream Python
+dependencies were installed from network into a temporary venv with exact pyproject pins for
+the included packages; excluded optional packages were not needed by these 27 scripts (no
+script reached a failure from those imports). The prebuilt Rust binary was shared from the
+main checkout; a fresh isolated release build and platform CI matrix remain required before
+release.
+
+### Ordered remaining gap list (concise)
+
+The full ordered audit is in [inventory.md](inventory.md) "Remaining in-scope gaps". In
+priority order: (1) resolve the 11 differential failures above and run full Linux/macOS/
+Windows/Arm64 CI plus live-credential/daemon verification; (2) close remaining RPC/client
+protocol gaps (190 upstream RPC methods, TUI/ACP gaps); (3) close dashboard router gaps
+(227 upstream routes and SPA parity); (4) gateway/platform/hosted-room/outbound/webhook and
+approval-authority gaps; (5) agent/provider/aux/native-adapter/reliability gaps; (6) tools/
+MCP/plugins/skills/terminal/media/browser/CPU/kanban gaps; (7) operations/vault/security/
+profile-migration gaps; (8) inventory generator extraction gaps.

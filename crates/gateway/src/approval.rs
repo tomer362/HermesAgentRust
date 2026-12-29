@@ -181,6 +181,14 @@ pub fn format_approval_window(timeout: Duration) -> String {
     }
 }
 
+/// Deadline line rendered by native approval cards (upstream `gateway.exec_approval.deadline`).
+pub fn format_approval_deadline(timeout: Duration) -> String {
+    format!(
+        "If you don't answer within {} it will NOT run.",
+        format_approval_window(timeout)
+    )
+}
+
 /// Upstream `APPROVAL_TIMED_OUT_NOTICE`.
 pub fn approval_timeout_notice(timeout: Duration) -> String {
     format!(
@@ -252,6 +260,13 @@ pub struct ApprovalCard {
     pub allow_permanent: bool,
     pub smart_denied: bool,
     pub timeout: Duration,
+}
+
+impl ApprovalCard {
+    /// Shared deadline sentence for card bodies (empty timeout renders no deadline).
+    pub fn deadline_line(&self) -> Option<String> {
+        (self.timeout > Duration::ZERO).then(|| format_approval_deadline(self.timeout))
+    }
 }
 
 /// Parameters for registering a messaging approval waiter.

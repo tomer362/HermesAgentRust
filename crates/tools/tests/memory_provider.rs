@@ -868,3 +868,70 @@ fn lifecycle_hook_is_best_effort_when_provider_hook_panics() {
         .unwrap();
     assert!(created.is_dir());
 }
+
+#[test]
+fn registry_loader_serves_runtime_and_lifecycle_providers() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path();
+    std::fs::write(root.join("config.yaml"), "memory:\n  provider: loaded\n").unwrap();
+    let loaded = Arc::new(Mutex::new(Vec::new()));
+    let loader_state = Arc::clone(&loaded);
+    let registry = MemoryProviderRegistry::new().with_loader(Arc::new(
+        move |profile: &std::path::Path, name: &str| {
+            if name != "loaded" {
+                return None;
+            }
+            loader_state.lock().unwrap().push(profile.to_path_buf());
+            let fake_state = Arc::new(Mutex::new(FakeState {
+                prompt_block: "LOADED BLOCK".to_owned(),
+                ..FakeState::default()
+            }));
+            Some(Ok(Box::new(FakeProvider::new("loaded", fake_state))))
+        },
+    ));
+    let manager = registry
+        .manager_for_config("memory:\n  provider: loaded\n", root, "sess", "cli")
+        .unwrap()
+        .expect("provider manager");
+    assert_eq!(manager.lock().unwrap().providers(), vec!["loaded"]);
+    assert!(registry.notify_profile_created(root, "work").as_deref() == Some("loaded"));
+    assert_eq!(loaded.lock().unwrap().len(), 2);
+
+    // Parked providers are refused before the loader runs.
+    std::fs::write(
+        root.join("config.yaml"),
+        "plugins:\n  disabled: [loaded]\nmemory:\n  provider: loaded\n",
+    )
+    .unwrap();
+    let plugin = root.join("plugins/loaded");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("__init__.py"), "# MemoryProvider\n").unwrap();
+    let error = match registry.manager_for_profile(root, "sess", "cli") {
+        Ok(_) => panic!("parked provider must be refused"),
+        Err(error) => error,
+    };
+    assert!(error.contains("plugins.disabled"), "{error}");
+    assert!(error.contains("turned off"), "{error}");
+}
+
+#[test]
+fn registry_reports_declared_dependency_notice_for_unloaded_provider() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path();
+    let plugin = root.join("plugins/honcho");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("__init__.py"), "# MemoryProvider\n").unwrap();
+    std::fs::write(
+        plugin.join("plugin.yaml"),
+        "name: honcho\npip_dependencies: [honcho-ai]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("config.yaml"), "memory:\n  provider: honcho\n").unwrap();
+    let error = match MemoryProviderRegistry::new().manager_for_profile(root, "sess", "cli") {
+        Ok(_) => panic!("unregistered provider must fail"),
+        Err(error) => error,
+    };
+    assert!(error.contains("not available in this build"), "{error}");
+    assert!(error.contains("honcho-ai"), "{error}");
+    assert!(error.contains("hermes pm repair"), "{error}");
+}

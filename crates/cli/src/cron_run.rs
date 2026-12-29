@@ -506,6 +506,7 @@ pub(crate) async fn execute_claimed_prepared(
             max_model_calls: config.max_turns.unwrap_or(32),
             timeout: Duration::from_secs(60),
             compaction: None,
+            max_input_tokens: None,
         },
     )
     .await;
