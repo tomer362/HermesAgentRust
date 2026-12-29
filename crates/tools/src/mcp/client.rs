@@ -120,6 +120,21 @@ impl UtilityKind {
             Self::UnsubscribeEvent => "unsubscribe_event",
         }
     }
+
+    /// Parse a cached `handler_key`/tool name back into its utility family (the inverse of
+    /// [`Self::tool_name`]); unknown keys are ignored fail-closed.
+    pub fn from_tool_name(name: &str) -> Option<Self> {
+        match name {
+            "list_resources" => Some(Self::ListResources),
+            "read_resource" => Some(Self::ReadResource),
+            "list_prompts" => Some(Self::ListPrompts),
+            "get_prompt" => Some(Self::GetPrompt),
+            "list_event_types" => Some(Self::ListEventTypes),
+            "subscribe_event" => Some(Self::SubscribeEvent),
+            "unsubscribe_event" => Some(Self::UnsubscribeEvent),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

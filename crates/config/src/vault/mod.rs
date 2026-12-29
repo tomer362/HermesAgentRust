@@ -15,15 +15,21 @@
 //! * Secret values are registered in a bounded in-memory exact-value redaction registry so
 //!   resolved values cannot be echoed by the text redactor. The registry is never persisted.
 //!
-//! The upstream Fernet/keychain/keyring storage migration and browser-autofill origin metadata
-//! are intentionally out of scope; see `docs/parity/SECRETS_VAULT_PARITY.md`.
+//! * Upstream-compatible autofill items (`login`/`payment`/`address`) live in the same encrypted
+//!   payload as the generic named secrets, and opt-in OS-keychain storage keeps the key out of the
+//!   vault directory behind a `0600` `vault.keyref` pointer.
+//! * External password-manager backends, keychain commands and preview fills expose injectable
+//!   command/page seams in the sibling modules.
+//!
+//! The upstream Fernet wire format is intentionally not ported; see
+//! `docs/parity/SECRETS_VAULT_PARITY.md`.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::{SecondsFormat, Utc};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -32,6 +38,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::file_lock::FileLock;
+
+pub mod backends;
+pub mod items;
+mod keychain;
+pub mod preview;
+
+pub use backends::{VaultLoginSource, VaultRuntime, VaultSourceStatus};
+pub use items::{
+    ADDRESS_FIELDS, AutofillItem, LOGIN_IDENTIFIER_TYPES, PAYMENT_FIELDS, VAULT_KINDS,
+    VaultItemMeta, login_fill_script, normalize_origin, normalize_otp_secret,
+    scrub_secret_from_text, totp_now,
+};
+pub use keychain::{CommandKeychain, KEYCHAIN_SERVICE, KEYREF_FILE, KeychainBackend};
+pub use preview::{
+    PreviewError, PreviewFillOutcome, PreviewPageBackend, UnavailablePreviewBackend, fill_preview,
+};
 
 pub const VAULT_DIR: &str = "vault";
 pub const VAULT_KEY_FILE: &str = "vault.key";
@@ -62,6 +84,9 @@ pub enum VaultError {
     MissingSecret(String),
     InvalidName,
     InvalidLength,
+    InvalidItem(String),
+    Keychain(String),
+    InvalidKeyRef(String),
     InsufficientRandomness,
     Io(String),
 }
@@ -81,7 +106,7 @@ impl fmt::Display for VaultError {
             Self::Locked => write!(f, "vault is locked; run `hermes vault unlock` first"),
             Self::MissingKey => write!(
                 f,
-                "vault key is missing; encrypted vault was left untouched (restore vault.key or reinitialize the vault)"
+                "vault key is missing; encrypted vault was left untouched (restore vault.key/vault.keyref or run `hermes vault key` to see where the key is expected)"
             ),
             Self::InvalidKey => write!(
                 f,
@@ -100,6 +125,9 @@ impl fmt::Display for VaultError {
                 "invalid secret name (use letters, digits, '.', '_', '-' or '/')"
             ),
             Self::InvalidLength => write!(f, "invalid generated secret length"),
+            Self::InvalidItem(detail) => write!(f, "{detail}"),
+            Self::Keychain(detail) => write!(f, "vault keychain: {detail}"),
+            Self::InvalidKeyRef(detail) => write!(f, "{detail}"),
             Self::InsufficientRandomness => write!(f, "secure random source is unavailable"),
             Self::Io(message) => write!(f, "vault storage error: {message}"),
         }
@@ -132,6 +160,8 @@ pub struct VaultStatus {
     pub error: Option<String>,
     pub key_present: bool,
     pub key_mode: Option<u32>,
+    pub keyref_present: bool,
+    pub keyref_mode: Option<u32>,
     pub key_path: PathBuf,
     pub vault_path: PathBuf,
 }
@@ -147,6 +177,8 @@ struct VaultItem {
 struct VaultPayload {
     version: u32,
     items: BTreeMap<String, VaultItem>,
+    #[serde(default)]
+    autofill: Vec<AutofillItem>,
 }
 
 impl Default for VaultPayload {
@@ -154,6 +186,7 @@ impl Default for VaultPayload {
         Self {
             version: 1,
             items: BTreeMap::new(),
+            autofill: Vec::new(),
         }
     }
 }
@@ -166,16 +199,140 @@ struct VaultEnvelope {
     ciphertext: String,
 }
 
+/// Location of the local vault key (never the key itself), for `hermes vault key`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyLocation {
+    pub storage: String,
+    pub path: PathBuf,
+    pub service: Option<String>,
+    pub account: Option<String>,
+    pub keychain_entry_left: Option<String>,
+}
+
+impl KeyLocation {
+    pub fn to_json(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        out.insert("storage".to_owned(), Value::String(self.storage.clone()));
+        out.insert(
+            "path".to_owned(),
+            Value::String(self.path.to_string_lossy().into_owned()),
+        );
+        if let Some(service) = &self.service {
+            out.insert("service".to_owned(), Value::String(service.clone()));
+        }
+        if let Some(account) = &self.account {
+            out.insert("account".to_owned(), Value::String(account.clone()));
+        }
+        if let Some(left) = &self.keychain_entry_left {
+            out.insert(
+                "keychain_entry_left".to_owned(),
+                Value::String(left.clone()),
+            );
+        }
+        Value::Object(out)
+    }
+}
+
 /// A profile-scoped encrypted secret store under `<profile>/vault/`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VaultStore {
     base: PathBuf,
+    profile_root: PathBuf,
+    keychain: Arc<dyn KeychainBackend>,
+    key_storage_override: Option<String>,
+}
+
+impl fmt::Debug for VaultStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VaultStore")
+            .field("base", &self.base)
+            .field("keychain", &self.keychain.label())
+            .finish()
+    }
 }
 
 impl VaultStore {
     pub fn new(profile_root: &Path) -> Self {
         Self {
             base: profile_root.join(VAULT_DIR),
+            profile_root: profile_root.to_path_buf(),
+            keychain: Arc::new(CommandKeychain::system()),
+            key_storage_override: None,
+        }
+    }
+
+    /// Test/embedding constructor with an injected keychain backend and key storage mode.
+    pub fn with_keychain(
+        profile_root: &Path,
+        keychain: Arc<dyn KeychainBackend>,
+        key_storage: Option<&str>,
+    ) -> Self {
+        Self {
+            base: profile_root.join(VAULT_DIR),
+            profile_root: profile_root.to_path_buf(),
+            keychain,
+            key_storage_override: key_storage.map(str::to_owned),
+        }
+    }
+
+    pub fn profile_root(&self) -> &Path {
+        &self.profile_root
+    }
+
+    pub fn keyref_path(&self) -> PathBuf {
+        self.base.join(KEYREF_FILE)
+    }
+
+    pub fn keychain_label(&self) -> String {
+        self.keychain.label()
+    }
+
+    /// `vault.key_storage`: `file` (default) or `keychain`, optionally overridden by embedders.
+    pub fn configured_key_storage(&self) -> String {
+        if let Some(value) = &self.key_storage_override {
+            return value.trim().to_ascii_lowercase();
+        }
+        let raw = crate::profile_config::read_config(&self.profile_root).unwrap_or_default();
+        let parsed = crate::document::parse_document(&raw).unwrap_or(Value::Null);
+        parsed
+            .get("vault")
+            .and_then(|vault| vault.get("key_storage"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("file")
+            .to_ascii_lowercase()
+    }
+
+    /// Where this vault's key lives (never the key itself).
+    pub fn key_location(&self) -> KeyLocation {
+        let path = self.key_path();
+        let keyref = keychain::read_ref(&self.keyref_path()).ok().flatten();
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            return KeyLocation {
+                storage: "file".to_owned(),
+                path,
+                service: None,
+                account: None,
+                keychain_entry_left: keyref.map(|reference| reference.account),
+            };
+        }
+        match keyref {
+            Some(reference) => KeyLocation {
+                storage: "keychain".to_owned(),
+                path,
+                service: Some(reference.service().to_owned()),
+                account: Some(reference.account),
+                keychain_entry_left: None,
+            },
+            None => KeyLocation {
+                storage: "none".to_owned(),
+                path,
+                service: None,
+                account: None,
+                keychain_entry_left: None,
+            },
         }
     }
 
@@ -242,7 +399,8 @@ impl VaultStore {
             return Err(VaultError::Locked);
         }
         let has_ciphertext = self.has_ciphertext()?;
-        if self.key_path().exists() {
+        let has_key = self.key_path().exists() || self.keyref_path().exists();
+        if has_key {
             let key = self.read_key()?;
             if has_ciphertext {
                 self.decrypt_payload(&key)?;
@@ -269,8 +427,17 @@ impl VaultStore {
             .as_ref()
             .is_some_and(|meta| meta.file_type().is_file());
         let key_mode = key_meta.as_ref().and_then(mode_of);
+        let keyref_path = self.keyref_path();
+        let keyref_meta = fs::symlink_metadata(&keyref_path).ok();
+        let keyref_present = keyref_meta
+            .as_ref()
+            .is_some_and(|meta| meta.file_type().is_file());
+        let keyref_mode = keyref_meta.as_ref().and_then(mode_of);
         let vault_exists = self.has_ciphertext()?;
-        let initialized = key_present || vault_exists || fs::symlink_metadata(&self.base).is_ok();
+        let initialized = key_present
+            || keyref_present
+            || vault_exists
+            || fs::symlink_metadata(&self.base).is_ok();
         let locked = self.is_locked();
         let mut status = VaultStatus {
             initialized,
@@ -280,6 +447,8 @@ impl VaultStore {
             error: None,
             key_present,
             key_mode,
+            keyref_present,
+            keyref_mode,
             key_path,
             vault_path,
         };
@@ -292,7 +461,7 @@ impl VaultStore {
         }
         match self.read_payload() {
             Ok(payload) => {
-                status.item_count = Some(payload.items.len());
+                status.item_count = Some(payload.items.len() + payload.autofill.len());
                 status.healthy = Some(true);
             }
             Err(error) => {
@@ -321,7 +490,7 @@ impl VaultStore {
         if !status.initialized {
             return Err(VaultError::NotInitialized);
         }
-        if !self.key_path().exists() {
+        if !self.key_path().exists() && !self.keyref_path().exists() {
             if self.has_ciphertext()? {
                 return Err(VaultError::MissingKey);
             }
@@ -439,6 +608,146 @@ impl VaultStore {
         Ok(true)
     }
 
+    /// Add a validated autofill item (`login`/`payment`/`address`) to the encrypted store.
+    pub fn add_item(
+        &self,
+        kind: &str,
+        label: &str,
+        secret: &Value,
+        origin: Option<&str>,
+    ) -> Result<VaultItemMeta, VaultError> {
+        let prepared = items::prepare_item(kind, label, origin, secret)?;
+        let _guard = self.exclusive()?;
+        self.add_prepared_item(None, prepared)
+    }
+
+    /// Add an item with an explicit opaque handle. Used by the browser tool compatibility seam
+    /// and deterministic tests; new CLI/RPC items use generated `vault_<12 hex>` handles.
+    pub fn add_item_with_id(
+        &self,
+        id: &str,
+        kind: &str,
+        label: &str,
+        secret: &Value,
+        origin: Option<&str>,
+    ) -> Result<VaultItemMeta, VaultError> {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.'))
+        {
+            return Err(VaultError::InvalidItem(
+                "invalid vault item handle (use letters, digits, '_', '-', ':' or '.')".to_owned(),
+            ));
+        }
+        let prepared = items::prepare_item(kind, label, origin, secret)?;
+        let _guard = self.exclusive()?;
+        self.add_prepared_item(Some(id), prepared)
+    }
+
+    fn add_prepared_item(
+        &self,
+        explicit_id: Option<&str>,
+        prepared: items::PreparedItem,
+    ) -> Result<VaultItemMeta, VaultError> {
+        self.require_unlocked()?;
+        let mut payload = self.read_payload()?;
+        let id = match explicit_id {
+            Some(id) => id.to_owned(),
+            None => self.generate_item_id(&payload)?,
+        };
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let record = AutofillItem {
+            id: id.clone(),
+            kind: prepared.kind,
+            label: prepared.label,
+            origin: prepared.origin,
+            created_at: now,
+            identifier_type: prepared.identifier_type,
+            identifier: prepared.identifier,
+            allowed_origins: prepared.allowed_origins,
+            secret: prepared.secret,
+        };
+        let meta = record.meta();
+        if let Some(existing) = payload.autofill.iter_mut().find(|item| item.id == id) {
+            let created_at = existing.created_at.clone();
+            *existing = AutofillItem {
+                created_at,
+                ..record
+            };
+        } else {
+            payload.autofill.push(record);
+        }
+        let key = self.key_for_write()?;
+        self.write_payload_with_key(&key, &payload)?;
+        Ok(meta)
+    }
+
+    fn generate_item_id(&self, payload: &VaultPayload) -> Result<String, VaultError> {
+        for _ in 0..16 {
+            let mut random = [0u8; 6];
+            SystemRandom::new()
+                .fill(&mut random)
+                .map_err(|_| VaultError::InsufficientRandomness)?;
+            let id = format!("vault_{}", hex::encode(random));
+            if !payload.autofill.iter().any(|item| item.id == id) {
+                return Ok(id);
+            }
+        }
+        Err(VaultError::InsufficientRandomness)
+    }
+
+    /// Metadata-only listing of autofill items (never values).
+    pub fn list_items(&self) -> Result<Vec<VaultItemMeta>, VaultError> {
+        let payload = self.read_payload()?;
+        Ok(payload.autofill.iter().map(AutofillItem::meta).collect())
+    }
+
+    pub fn get_meta(&self, id: &str) -> Result<Option<VaultItemMeta>, VaultError> {
+        let payload = self.read_payload()?;
+        Ok(payload
+            .autofill
+            .iter()
+            .find(|item| item.id == id)
+            .map(AutofillItem::meta))
+    }
+
+    /// Resolve one autofill item's decrypted secret payload. Server-side use only: callers must
+    /// not place the values into results, logs, exceptions or session storage.
+    pub fn resolve_secret(&self, id: &str) -> Result<BTreeMap<String, String>, VaultError> {
+        let payload = self.read_payload()?;
+        let Some(item) = payload.autofill.iter().find(|item| item.id == id) else {
+            return Err(VaultError::MissingSecret(id.to_owned()));
+        };
+        for value in item.secret.values() {
+            register_secret_value(value);
+            register_secret_value_for(&scope_key(&self.profile_root), value);
+        }
+        Ok(item.secret.clone())
+    }
+
+    /// Remove one autofill item by handle; metadata-only boolean result.
+    pub fn remove_item(&self, id: &str) -> Result<bool, VaultError> {
+        let _guard = self.exclusive()?;
+        self.require_unlocked()?;
+        let mut payload = self.read_payload()?;
+        let before = payload.autofill.len();
+        payload.autofill.retain(|item| item.id != id);
+        if payload.autofill.len() == before {
+            return Ok(false);
+        }
+        let key = self.key_for_write()?;
+        self.write_payload_with_key(&key, &payload)?;
+        Ok(true)
+    }
+
+    pub fn has_items(&self) -> bool {
+        self.read_payload()
+            .map(|payload| !payload.items.is_empty() || !payload.autofill.is_empty())
+            .unwrap_or(false)
+    }
+
     /// Repair owner-only permissions on the vault directory, key and ciphertext file.
     pub fn harden_permissions(&self) -> Result<(), VaultError> {
         if fs::symlink_metadata(&self.base).is_ok_and(|meta| meta.is_dir()) {
@@ -452,6 +761,10 @@ impl VaultStore {
         if fs::symlink_metadata(&vault).is_ok_and(|meta| meta.file_type().is_file()) {
             set_mode(&vault, 0o600);
         }
+        let keyref = self.keyref_path();
+        if fs::symlink_metadata(&keyref).is_ok_and(|meta| meta.file_type().is_file()) {
+            set_mode(&keyref, 0o600);
+        }
         Ok(())
     }
 
@@ -464,7 +777,7 @@ impl VaultStore {
         }
     }
 
-    fn read_key(&self) -> Result<Vec<u8>, VaultError> {
+    fn read_key_file(&self) -> Result<Vec<u8>, VaultError> {
         let path = self.key_path();
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -484,15 +797,46 @@ impl VaultStore {
             .and_then(|file| file.take(MAX_KEY_BYTES + 1).read_to_end(&mut bytes))?;
         // Repair loose permissions on an existing key file (upstream chmods 0600 on read).
         set_mode(&path, 0o600);
-        let key = bytes;
+        if bytes.len() != KEY_LEN {
+            return Err(VaultError::InvalidKey);
+        }
+        Ok(bytes)
+    }
+
+    fn decode_key_hex(text: &str) -> Result<Vec<u8>, VaultError> {
+        let trimmed = text.trim();
+        let key = hex::decode(trimmed).map_err(|_| VaultError::InvalidKey)?;
         if key.len() != KEY_LEN {
             return Err(VaultError::InvalidKey);
         }
         Ok(key)
     }
 
-    fn key_for_write(&self) -> Result<Vec<u8>, VaultError> {
+    fn read_key(&self) -> Result<Vec<u8>, VaultError> {
         if self.key_path().exists() {
+            return self.read_key_file();
+        }
+        let Some(reference) = keychain::read_ref(&self.keyref_path())? else {
+            return Err(VaultError::MissingKey);
+        };
+        let value = match self
+            .keychain
+            .get_password(reference.service(), &reference.account)
+        {
+            Ok(Some(value)) => value,
+            Ok(None) => return Err(VaultError::MissingKey),
+            Err(error) => {
+                return Err(VaultError::Keychain(format!(
+                    "the OS keychain is not reachable here ({error}); {} is left untouched — run `hermes vault key`",
+                    self.vault_path().display()
+                )));
+            }
+        };
+        Self::decode_key_hex(&value)
+    }
+
+    fn key_for_write(&self) -> Result<Vec<u8>, VaultError> {
+        if self.key_path().exists() || self.keyref_path().exists() {
             return self.read_key();
         }
         if self.has_ciphertext()? {
@@ -507,8 +851,190 @@ impl VaultStore {
         SystemRandom::new()
             .fill(&mut key)
             .map_err(|_| VaultError::InsufficientRandomness)?;
+        if self.configured_key_storage() == "keychain" && self.keychain.is_available() {
+            let reference = keychain::new_ref(&self.base);
+            let key_hex = hex::encode(&key);
+            if self
+                .keychain
+                .store_key(reference.service(), &reference.account, &key_hex)
+                .is_ok()
+            {
+                if let Err(error) = keychain::write_ref(&self.keyref_path(), &reference) {
+                    let _ = self
+                        .keychain
+                        .delete_password(reference.service(), &reference.account);
+                    return Err(error);
+                }
+                return Ok(key);
+            }
+        }
         atomic_write(&self.key_path(), &key, 0o600)?;
         Ok(key)
+    }
+
+    fn decrypts(&self, key: &[u8]) -> bool {
+        if !self.has_ciphertext().unwrap_or(false) {
+            return true;
+        }
+        self.decrypt_payload(key).is_ok()
+    }
+
+    fn remove_key_file(&self) {
+        match fs::remove_file(self.key_path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+
+    fn release_ref(&self, reference: &keychain::KeyRef) {
+        if keychain::owns_ref(reference, &self.base)
+            && !matches!(
+                self.keychain
+                    .delete_password(reference.service(), &reference.account),
+                Ok(true)
+            )
+        {
+            return;
+        }
+        let _ = fs::remove_file(self.keyref_path());
+    }
+
+    /// Move the key between `vault.key` and the OS keychain. The destination is written and
+    /// proven to decrypt the vault before the source is removed, so an interrupted move leaves a
+    /// working vault and re-running it finishes the job.
+    pub fn migrate_key(&self, target: &str) -> Result<String, VaultError> {
+        if target != "file" && target != "keychain" {
+            return Err(VaultError::InvalidItem(
+                "key storage must be 'file' or 'keychain'".to_owned(),
+            ));
+        }
+        let _guard = self.exclusive()?;
+        self.require_unlocked()?;
+        if target == "keychain" {
+            self.migrate_to_keychain()
+        } else {
+            self.migrate_to_file()
+        }
+    }
+
+    fn migrate_to_keychain(&self) -> Result<String, VaultError> {
+        let existing = keychain::read_ref(&self.keyref_path())?;
+        if !self.key_path().exists() {
+            if existing.is_some() {
+                let key = self.read_key()?;
+                if !self.decrypts(&key) {
+                    return Err(VaultError::Keychain(format!(
+                        "the keychain entry does not open {}; run `hermes vault key`",
+                        self.vault_path().display()
+                    )));
+                }
+                return Ok("keychain".to_owned());
+            }
+            if self.has_ciphertext()? {
+                return Err(VaultError::MissingKey);
+            }
+            if !self.keychain.is_available() {
+                return Err(VaultError::Keychain(format!(
+                    "no OS keychain is reachable here ({})",
+                    self.keychain.label()
+                )));
+            }
+            return Ok("keychain".to_owned());
+        }
+        let key = self.read_key_file()?;
+        if !self.decrypts(&key) {
+            return Err(VaultError::Keychain(format!(
+                "{} does not decrypt {}, so the key was not moved and nothing was deleted. If the vault's key is in the OS keychain, move this vault.key aside and run `hermes vault key` again.",
+                self.key_path().display(),
+                self.vault_path().display()
+            )));
+        }
+        let reuse = existing.filter(|reference| keychain::owns_ref(reference, &self.base));
+        let created_new = reuse.is_none();
+        let reference = reuse.unwrap_or_else(|| keychain::new_ref(&self.base));
+        let key_hex = hex::encode(&key);
+        if let Err(error) =
+            self.keychain
+                .store_key(reference.service(), &reference.account, &key_hex)
+        {
+            if created_new {
+                let _ = self
+                    .keychain
+                    .delete_password(reference.service(), &reference.account);
+            }
+            return Err(VaultError::Keychain(format!(
+                "could not move the vault key to the OS keychain ({error}); it stays in {}",
+                self.key_path().display()
+            )));
+        }
+        if created_new && let Err(error) = keychain::write_ref(&self.keyref_path(), &reference) {
+            let _ = self
+                .keychain
+                .delete_password(reference.service(), &reference.account);
+            return Err(VaultError::Keychain(format!(
+                "could not save {} ({error}); the key stays in {}",
+                KEYREF_FILE,
+                self.key_path().display()
+            )));
+        }
+        self.remove_key_file();
+        Ok("keychain".to_owned())
+    }
+
+    fn migrate_to_file(&self) -> Result<String, VaultError> {
+        let reference = keychain::read_ref(&self.keyref_path())?;
+        if self.key_path().exists() {
+            if let Some(reference) = reference {
+                let key = self.read_key_file()?;
+                if !self.decrypts(&key) {
+                    return Err(VaultError::Keychain(format!(
+                        "{} does not decrypt {}",
+                        self.key_path().display(),
+                        self.vault_path().display()
+                    )));
+                }
+                self.release_ref(&reference);
+            }
+            return Ok("file".to_owned());
+        }
+        let Some(reference) = reference else {
+            if self.has_ciphertext()? {
+                return Err(VaultError::MissingKey);
+            }
+            return Ok("file".to_owned());
+        };
+        let key = match self
+            .keychain
+            .get_password(reference.service(), &reference.account)
+        {
+            Ok(Some(value)) => Self::decode_key_hex(&value)?,
+            Ok(None) => {
+                return Err(VaultError::Keychain(
+                    "the keychain entry does not hold this vault's key; run `hermes vault key`"
+                        .to_owned(),
+                ));
+            }
+            Err(error) => {
+                return Err(VaultError::Keychain(format!(
+                    "cannot read the vault key from the OS keychain: {error}"
+                )));
+            }
+        };
+        if !self.decrypts(&key) {
+            return Err(VaultError::MissingKey);
+        }
+        atomic_write(&self.key_path(), &key, 0o600)?;
+        let readback =
+            fs::read(self.key_path()).map_err(|error| VaultError::Io(error.to_string()))?;
+        if readback != key {
+            self.remove_key_file();
+            return Err(VaultError::Keychain(
+                "could not write vault.key; the key stays in the OS keychain".to_owned(),
+            ));
+        }
+        self.release_ref(&reference);
+        Ok("file".to_owned())
     }
 
     fn read_payload(&self) -> Result<VaultPayload, VaultError> {
@@ -659,7 +1185,7 @@ fn set_mode(path: &Path, mode: u32) {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
+pub(super) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
     let parent = path
         .parent()
         .ok_or_else(|| VaultError::Io("vault file has no parent directory".to_owned()))?;
@@ -1211,8 +1737,17 @@ pub fn embedded_vault_references(value: &Value) -> Vec<(String, String)> {
 mod tests {
     use super::*;
 
+    static VAULT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+        VAULT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     #[test]
     fn init_creates_owner_only_key_and_empty_vault() {
+        let _guard = test_guard();
         let temp = tempfile::tempdir().unwrap();
         let store = VaultStore::new(temp.path());
         let status = store.init().unwrap();
@@ -1259,6 +1794,7 @@ mod tests {
 
     #[test]
     fn set_list_rotate_remove_and_metadata_never_contain_values() {
+        let _guard = test_guard();
         let temp = tempfile::tempdir().unwrap();
         let store = VaultStore::new(temp.path());
         store.set("api/token", "first-secret-value").unwrap();
@@ -1283,6 +1819,7 @@ mod tests {
 
     #[test]
     fn lock_blocks_reads_and_unlock_verifies_key() {
+        let _guard = test_guard();
         let temp = tempfile::tempdir().unwrap();
         let store = VaultStore::new(temp.path());
         store.init().unwrap();
@@ -1300,6 +1837,7 @@ mod tests {
 
     #[test]
     fn tampered_ciphertext_or_missing_key_fails_closed_without_leaking() {
+        let _guard = test_guard();
         let temp = tempfile::tempdir().unwrap();
         let store = VaultStore::new(temp.path());
         store.set("token", "super-secret-token-value").unwrap();
@@ -1336,6 +1874,7 @@ mod tests {
 
     #[test]
     fn concurrent_first_writers_share_one_key_and_keep_every_item() {
+        let _guard = test_guard();
         const WRITERS: usize = 8;
         const ITEMS: usize = 5;
         let temp = tempfile::tempdir().unwrap();
@@ -1363,6 +1902,7 @@ mod tests {
 
     #[test]
     fn deterministic_nonce_roundtrip_and_tamper_detection() {
+        let _guard = test_guard();
         let key = [7u8; KEY_LEN];
         let nonce = [9u8; NONCE_LEN];
         let plaintext = br#"{"version":1,"items":{}}"#;
@@ -1381,6 +1921,7 @@ mod tests {
 
     #[test]
     fn redaction_registry_scrubs_exact_values_and_respects_scope_bounds() {
+        let _guard = test_guard();
         clear_all_secret_values();
         register_secret_value_for("scope-a", "opaque-vault-value-42");
         let out = redact_registered_values("prefix opaque-vault-value-42 suffix");
@@ -1395,6 +1936,7 @@ mod tests {
 
     #[test]
     fn scoped_registry_isolates_profiles_and_replaces_origins() {
+        let _guard = test_guard();
         clear_all_secret_values();
         let a = "profile-a-secret-value-1234";
         let b = "profile-b-secret-value-5678";
@@ -1426,6 +1968,7 @@ mod tests {
 
     #[test]
     fn secret_source_registry_splits_json_embedded_pem_body_lines() {
+        let _guard = test_guard();
         clear_all_secret_values();
         let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
         let value = serde_json::json!({
@@ -1440,8 +1983,254 @@ mod tests {
         clear_all_secret_values();
     }
 
+    struct MemoryKeychain {
+        entries: Mutex<BTreeMap<(String, String), String>>,
+        fails_store: std::sync::atomic::AtomicBool,
+    }
+
+    impl MemoryKeychain {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entries: Mutex::new(BTreeMap::new()),
+                fails_store: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl KeychainBackend for MemoryKeychain {
+        fn label(&self) -> String {
+            "in-memory keychain".to_owned()
+        }
+
+        fn get_password(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(&(service.to_owned(), account.to_owned()))
+                .cloned())
+        }
+
+        fn set_password(&self, service: &str, account: &str, password: &str) -> Result<(), String> {
+            if self.fails_store.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("keychain unavailable".to_owned());
+            }
+            self.entries.lock().unwrap().insert(
+                (service.to_owned(), account.to_owned()),
+                password.to_owned(),
+            );
+            Ok(())
+        }
+
+        fn delete_password(&self, service: &str, account: &str) -> Result<bool, String> {
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&(service.to_owned(), account.to_owned()));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn autofill_items_are_encrypted_metadata_is_password_free_and_can_be_removed() {
+        let _guard = test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let store = VaultStore::new(temp.path());
+        let secret = serde_json::json!({
+            "identifier_type": "email",
+            "identifier": "me@example.com",
+            "password": "s3cret-pw-9000",
+            "otp_secret": "JBSWY3DPEHPK3PXP",
+        });
+        let meta = store
+            .add_item(
+                "login",
+                "Example login",
+                &secret,
+                Some("https://example.com"),
+            )
+            .unwrap();
+        assert!(meta.id.starts_with("vault_"));
+        assert_eq!(meta.id.len(), "vault_".len() + 12);
+        assert_eq!(meta.origin.as_deref(), Some("https://example.com"));
+        assert_eq!(meta.identifier.as_deref(), Some("me@example.com"));
+        assert_eq!(meta.identifier_type.as_deref(), Some("email"));
+        assert!(meta.has_otp);
+        let listed = store.list_items().unwrap();
+        assert_eq!(listed.len(), 1);
+        let rendered = serde_json::to_string(&listed[0].to_json()).unwrap();
+        assert!(!rendered.contains("s3cret-pw-9000"));
+        assert!(!rendered.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!rendered.contains("password"));
+        let blob = fs::read_to_string(store.vault_path()).unwrap();
+        assert!(!blob.contains("s3cret-pw-9000"));
+        let resolved = store.resolve_secret(&meta.id).unwrap();
+        assert_eq!(resolved["password"], "s3cret-pw-9000");
+        assert_eq!(
+            store.require("absent").unwrap_err().to_string(),
+            "vault secret 'absent' is missing"
+        );
+        assert!(
+            matches!(store.resolve_secret(&meta.id), Ok(map) if map.contains_key("otp_secret"))
+        );
+        assert_eq!(store.status().unwrap().item_count, Some(1));
+        assert!(store.remove_item(&meta.id).unwrap());
+        assert!(!store.remove_item(&meta.id).unwrap());
+        assert!(store.list_items().unwrap().is_empty());
+
+        // Validation errors never carry the secret value.
+        let error = store
+            .add_item(
+                "login",
+                "No origin",
+                &serde_json::json!({"identifier_type": "email", "identifier": "u@x", "password": "s3cret-pw-9000"}),
+                None,
+            )
+            .unwrap_err();
+        assert!(!error.to_string().contains("s3cret-pw-9000"));
+        let payment = store
+            .add_item(
+                "payment",
+                "Card",
+                &serde_json::json!({"card_number": "4111111111111111", "exp_month": "12", "exp_year": "2030", "cvc": "123"}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(payment.kind, "payment");
+    }
+
+    #[test]
+    fn keychain_mode_stores_key_outside_vault_and_migrates_both_ways() {
+        let _guard = test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let keychain = MemoryKeychain::new();
+        let store = VaultStore::with_keychain(temp.path(), keychain.clone(), Some("keychain"));
+        let secret = serde_json::json!({"identifier_type": "email", "identifier": "u@example.com", "password": "keychain-pw"});
+        let item = store
+            .add_item("login", "Example", &secret, Some("https://example.com"))
+            .unwrap();
+        assert!(!store.key_path().exists());
+        assert!(store.vault_path().is_file());
+        assert!(store.keyref_path().is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(store.keyref_path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(keychain.entries.lock().unwrap().len(), 1);
+        assert_eq!(
+            store.resolve_secret(&item.id).unwrap()["password"],
+            "keychain-pw"
+        );
+        let location = store.key_location();
+        assert_eq!(location.storage, "keychain");
+        assert!(location.account.is_some());
+        let pointer = fs::read_to_string(store.keyref_path()).unwrap();
+        assert!(!pointer.contains("keychain-pw"));
+        assert!(!pointer.contains(&hex::encode(fs::read(store.vault_path()).unwrap())));
+
+        // Migration to file writes 0600 key after verification and removes the pointer/entry.
+        assert_eq!(store.migrate_key("file").unwrap(), "file");
+        assert!(store.key_path().is_file());
+        assert!(!store.keyref_path().exists());
+        assert!(keychain.entries.lock().unwrap().is_empty());
+        assert_eq!(
+            store.resolve_secret(&item.id).unwrap()["password"],
+            "keychain-pw"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(store.key_path()).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // And back to the keychain.
+        assert_eq!(store.migrate_key("keychain").unwrap(), "keychain");
+        assert!(!store.key_path().exists());
+        assert!(store.keyref_path().is_file());
+        assert_eq!(
+            store.resolve_secret(&item.id).unwrap()["password"],
+            "keychain-pw"
+        );
+
+        // A keychain that cannot store/return the key keeps the file intact.
+        let temp2 = tempfile::tempdir().unwrap();
+        let failing = MemoryKeychain::new();
+        let store2 = VaultStore::with_keychain(temp2.path(), failing.clone(), None);
+        store2
+            .add_item("login", "Example", &secret, Some("https://example.com"))
+            .unwrap();
+        assert!(store2.key_path().is_file());
+        failing
+            .fails_store
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(store2.migrate_key("keychain").is_err());
+        assert!(store2.key_path().is_file());
+        assert!(!store2.keyref_path().exists());
+
+        // Missing keychain entry with ciphertext fails closed and never mints a new key.
+        let temp3 = tempfile::tempdir().unwrap();
+        let kc3 = MemoryKeychain::new();
+        let store3 = VaultStore::with_keychain(temp3.path(), kc3.clone(), Some("keychain"));
+        store3
+            .add_item("login", "Example", &secret, Some("https://example.com"))
+            .unwrap();
+        kc3.entries.lock().unwrap().clear();
+        let error = store3.list_items().unwrap_err();
+        assert!(error.to_string().contains("hermes vault key"), "{error}");
+        assert!(!store3.key_path().exists());
+    }
+
+    #[test]
+    fn keychain_unavailable_falls_back_to_file_key() {
+        let _guard = test_guard();
+        struct UnavailableKeychain;
+        impl KeychainBackend for UnavailableKeychain {
+            fn label(&self) -> String {
+                "unavailable".to_owned()
+            }
+            fn is_available(&self) -> bool {
+                false
+            }
+            fn get_password(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+                Err("no keychain".to_owned())
+            }
+            fn set_password(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+                Err("no keychain".to_owned())
+            }
+            fn delete_password(&self, _: &str, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let store =
+            VaultStore::with_keychain(temp.path(), Arc::new(UnavailableKeychain), Some("keychain"));
+        let secret = serde_json::json!({"identifier_type": "email", "identifier": "u@example.com", "password": "fallback-pw"});
+        let item = store
+            .add_item("login", "Example", &secret, Some("https://example.com"))
+            .unwrap();
+        assert!(store.key_path().is_file());
+        assert!(!store.keyref_path().exists());
+        assert_eq!(
+            store.resolve_secret(&item.id).unwrap()["password"],
+            "fallback-pw"
+        );
+        assert!(store.migrate_key("keychain").is_err());
+        assert!(store.key_path().is_file());
+    }
+
     #[test]
     fn secret_source_redaction_classifies_credentials_without_scrubbing_config() {
+        let _guard = test_guard();
         let values = BTreeMap::from([
             ("VENDOR_TOKEN".to_owned(), "mxq7Tpl2vRw9Kd".to_owned()),
             (

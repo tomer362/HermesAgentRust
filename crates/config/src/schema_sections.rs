@@ -2013,6 +2013,7 @@ section! {
     SecretsBitwardenConfig {
         enabled: bool = false,
         access_token_env: String = "BWS_ACCESS_TOKEN".to_owned(),
+        binary_path: String = "".to_owned(),
         project_id: String = "".to_owned(),
         cache_ttl_seconds: i64 = 300,
         encrypted_cache: SecretsBitwardenEncryptedCacheConfig = SecretsBitwardenEncryptedCacheConfig::default(),
@@ -3242,6 +3243,7 @@ pub const KEYS: &[&str] = &[
     "runtime.nofile_soft_limit",
     "secrets.bitwarden.access_token_env",
     "secrets.bitwarden.auto_install",
+    "secrets.bitwarden.binary_path",
     "secrets.bitwarden.cache_ttl_seconds",
     "secrets.bitwarden.enabled",
     "secrets.bitwarden.encrypted_cache.enabled",

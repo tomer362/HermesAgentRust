@@ -44,8 +44,9 @@ and adds loopback/in-process tempdir coverage in `crates/rpc/tests/extended_meth
   system seed rows and `display_kind: hidden` are documented gaps.
 - `session.resume` — projects live `inflight` (`user`, `assistant`, `streaming`)
   and `queued` (`user`), plus `auto_continue: null`.
-- `session.close` — awaits `TurnRunner::finalize_session` (plugin
-  `on_session_finalize` messages through `ProfileBackend`).
+- `session.close` — returns plugin `on_session_finalize` messages (and fires
+  `on_session_end` for a running close) through the merged `ProfileHookRuntime`
+  / `TurnRunner::invoke_hook` path; inflight state is cleared before teardown.
 - `session.status` — richer bounded render (created/last activity/cache/api
   calls/cost/context/compressions/configured MCP servers).
 - `commands.catalog` skill execution — `slash.exec` / `command.dispatch` expand
@@ -57,9 +58,9 @@ and adds loopback/in-process tempdir coverage in `crates/rpc/tests/extended_meth
 
 - `clipboard.paste`, image/file attachments, `plugins.catalog.lookup`, and the
   other methods listed in `crates/rpc/GAPS.md` remain unported.
-- Vault RPC methods were not duplicated in this slice: they are absent on
-  `dev/port` at this checkout while `feat/secrets-vault-depth` carries them; see
-  `crates/rpc/GAPS.md`.
+- Vault RPC methods are not duplicated here: the merged `dev/port` slice already
+  provides `crates/rpc/src/vault.rs` and `crates/rpc/tests/vault_rpc.rs` (see
+  `crates/rpc/GAPS.md` and `docs/parity/SECRETS_VAULT_PARITY.md`).
 - No cross-process compression lock, session-key rotation/lineage on compress,
   post-compress system-prompt rebuild, failed-turn `inflight` retention,
   crash `auto_continue` markers, plugin finalize on reap/disconnect, skin file

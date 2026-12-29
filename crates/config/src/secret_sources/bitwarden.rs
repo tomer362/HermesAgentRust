@@ -295,6 +295,77 @@ fn find_on_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
+/// Resolve the Bitwarden Secrets Manager CLI: explicit configured path or PATH lookup.
+pub fn find_binary(binary_path: &str) -> Option<PathBuf> {
+    let pinned = binary_path.trim();
+    if !pinned.is_empty() {
+        let candidate = PathBuf::from(pinned);
+        return candidate.is_file().then_some(candidate);
+    }
+    find_on_path("bws")
+}
+
+/// Validate a machine-account access token with `bws project list` through the injectable runner.
+/// Returns the number of visible projects; error text never contains the token or raw stderr.
+pub fn verify_access_token(
+    runner: Arc<dyn CommandRunner>,
+    binary: &Path,
+    access_token: &str,
+    server_url: &str,
+    source_env: &BTreeMap<String, String>,
+) -> Result<usize, String> {
+    let token = access_token.trim();
+    if token.is_empty() {
+        return Err("access token is empty".to_owned());
+    }
+    let validated_url = validate_server_url(server_url)?;
+    let extra = BTreeMap::from([("BWS_ACCESS_TOKEN".to_owned(), token.to_owned())]);
+    let mut env = build_minimal_provider_env(source_env, &BWS_ENV_ALLOW, &extra);
+    if !validated_url.is_empty() {
+        env.insert("BWS_SERVER_URL".to_owned(), validated_url);
+    }
+    let output = runner.run(&CommandRequest {
+        program: binary.display().to_string(),
+        args: vec![
+            "project".to_owned(),
+            "list".to_owned(),
+            "--output".to_owned(),
+            "json".to_owned(),
+        ],
+        env,
+        timeout: Duration::from_secs(15),
+        max_output_bytes: 1024 * 1024,
+        label: "bws".to_owned(),
+        stdin: None,
+    });
+    if output.timed_out {
+        return Err("bws project list timed out".to_owned());
+    }
+    if output.spawn_error.is_some() {
+        return Err("bws binary is not available".to_owned());
+    }
+    if output.status != 0 {
+        let raw = if output.stderr.is_empty() {
+            stdout_str(&output)
+        } else {
+            output.stderr_lossy()
+        };
+        let detail = redact_token(&summarize_bws_stderr(&raw), token);
+        return Err(format!(
+            "bws project list failed: {}",
+            detail.chars().take(200).collect::<String>()
+        ));
+    }
+    let text = output.stdout_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "bws returned non-JSON project output".to_owned())?;
+    Ok(parsed.as_array().map_or(0, Vec::len))
+}
+
 /// Injectable seams for deterministic tests (executable runner, binary resolution, retry sleep).
 pub struct BitwardenSource {
     runner: Arc<dyn CommandRunner>,
@@ -349,8 +420,16 @@ impl BitwardenSource {
             .clear(home_path);
     }
 
-    fn binary_path(&self) -> Option<PathBuf> {
-        self.binary.clone().or_else(|| find_on_path("bws"))
+    fn binary_path(&self, cfg: &Value) -> Option<PathBuf> {
+        if let Some(binary) = &self.binary {
+            return Some(binary.clone());
+        }
+        let pinned = cfg
+            .as_object()
+            .and_then(|map| map.get("binary_path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        find_binary(pinned)
     }
 
     fn run_list(
@@ -384,6 +463,7 @@ impl BitwardenSource {
             timeout: Duration::from_secs_f64(BWS_RUN_TIMEOUT_SECS),
             max_output_bytes: 4 * 1024 * 1024,
             label: "bws".to_owned(),
+            stdin: None,
         });
         output.stderr = scrub_ansi(&output.stderr_lossy()).into_bytes();
         if output.timed_out {
@@ -535,7 +615,7 @@ impl BitwardenSource {
             result.secrets = cached.secrets;
             return result;
         }
-        let Some(binary) = self.binary_path() else {
+        let Some(binary) = self.binary_path(cfg) else {
             return result.fail(
                 "bws binary not available and auto-install is disabled.  Run `hermes secrets bitwarden setup` to install.",
                 ErrorKind::BinaryMissing,
@@ -665,7 +745,7 @@ impl SecretSource for BitwardenSource {
         if let Err(error) = validate_server_url(server) {
             messages.push(error);
         }
-        if self.binary_path().is_none() {
+        if self.binary_path(cfg).is_none() {
             messages
                 .push("bws binary not found on PATH (install `bws` or configure setup)".to_owned());
         }

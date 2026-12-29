@@ -323,26 +323,31 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
                         status.item_count.unwrap_or(0)
                     ));
                 }
-                if let Some(mode) = status.key_mode
-                    && mode != 0o600
-                {
-                    if fix {
-                        if store.harden_permissions().is_ok() {
-                            findings.repaired(&format!(
-                                "Repaired vault.key permissions ({:04o} -> 0600)",
-                                mode
-                            ));
+                for (name, mode) in [
+                    ("vault.key", status.key_mode),
+                    ("vault.keyref", status.keyref_mode),
+                ] {
+                    if let Some(mode) = mode
+                        && mode != 0o600
+                    {
+                        if fix {
+                            if store.harden_permissions().is_ok() {
+                                findings.repaired(&format!(
+                                    "Repaired {name} permissions ({:04o} -> 0600)",
+                                    mode
+                                ));
+                            } else {
+                                findings.warn(&format!("Could not repair {name} permissions"));
+                            }
                         } else {
-                            findings.warn("Could not repair vault.key permissions");
+                            findings.fail(
+                                &format!("{name} permissions are too broad"),
+                                &format!(
+                                    "{name} mode is {:04o}; run `hermes doctor --fix` to set 0600",
+                                    mode
+                                ),
+                            );
                         }
-                    } else {
-                        findings.fail(
-                            "vault.key permissions are too broad",
-                            &format!(
-                                "vault.key mode is {:04o}; run `hermes doctor --fix` to set 0600",
-                                mode
-                            ),
-                        );
                     }
                 }
             }

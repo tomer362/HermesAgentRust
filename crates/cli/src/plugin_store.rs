@@ -51,6 +51,10 @@ pub(crate) fn install_metadata_path(root: &Path) -> PathBuf {
     root.join("plugins").join(INSTALL_METADATA_FILE)
 }
 
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(2 | 3 | 5 | 32 | 33))
+}
+
 fn install_metadata_lock_path(root: &Path) -> PathBuf {
     root.join("plugins")
         .join(format!("{INSTALL_METADATA_FILE}.lock"))
@@ -101,7 +105,20 @@ impl InstallMetadataLock {
                     let _ = file.write_all(stamp.as_bytes());
                     return Ok(Self { path });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(error)
+                    if is_lock_contention(&error)
+                        || error.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    if !path.exists() {
+                        if Instant::now() >= deadline {
+                            bail!(
+                                "Timed out waiting for the plugin install metadata lock ({}). Another Hermes process is updating plugin install metadata; try again when it finishes.",
+                                path.display()
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
                     let now = epoch_now();
                     let text = fs::read_to_string(&path).unwrap_or_default();
                     let recorded = match text.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -162,14 +179,19 @@ fn write_install_metadata_unlocked(root: &Path, metadata: &Map<String, Value>) -
     ));
     let text = serde_json::to_string_pretty(&Value::Object(metadata.clone()))? + "\n";
     fs::write(&temp, text).context("write plugin install metadata")?;
-    if let Err(error) = fs::rename(&temp, &path) {
-        let _ = fs::remove_file(&path);
-        if let Err(second) = fs::rename(&temp, &path) {
-            let _ = fs::remove_file(&temp);
-            return Err(second).context(format!("publish plugin install metadata: {error}"));
+    let mut last_error = None;
+    for _ in 0..50 {
+        match fs::rename(&temp, &path) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
-    Ok(())
+    let _ = fs::remove_file(&temp);
+    let error = last_error.expect("rename attempted");
+    Err(error).context("publish plugin install metadata")
 }
 
 /// Read-modify-write the metadata sidecar under the cross-process lock. The closure returns

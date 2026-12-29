@@ -24,6 +24,7 @@
 //! `session.compress`, `session.foreign.list`/`preview`/`import`,
 //! `spawn_tree.save`/`list`/`load`, `project.facts`, `verification.status`,
 //! `machine.facts`, `setup.status`, `setup.runtime_check`, `paste.collapse`,
+//! `vault.*` (list/add/remove/sources/source.set/unlock/lock/preview.fill),
 //! `prompt.submit` (streaming `message.start`/`message.delta`/`tool.*`/
 //! `message.complete` events), `prompt.btw`/`prompt.background` side agents
 //! (`btw.complete`/`background.complete`) and server→client request routing
@@ -56,6 +57,7 @@ pub mod side_agent;
 pub mod skin;
 pub mod spawn_tree;
 pub mod transport;
+pub mod vault;
 pub mod workspace;
 
 pub use backend::{

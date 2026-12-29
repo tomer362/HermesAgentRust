@@ -51,6 +51,8 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   `session.compress`, `session.foreign.list`/`preview`/`import`,
   `spawn_tree.save`/`list`/`load`, `project.facts`, `verification.status`,
   `machine.facts`, `setup.status`, `setup.runtime_check`, `paste.collapse`,
+  `vault.list`/`sources`/`source.set`/`unlock`/`lock`/`add`/`remove`/`preview.fill`
+  (from the merged vault slice; see `crates/rpc/src/vault.rs`),
   `approval.pending`, `approval.received`, `approval.respond`, and hosted-room
   `groups.capabilities`, `groups.list`, `groups.create`, `groups.state`, `groups.send`,
   `groups.rename`, `groups.context`, `groups.log`, `groups.disband`, `groups.stop`,
@@ -209,9 +211,10 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   cleanup or onboarding cleanup); active-session refusal code `4023` and
   missing-row `4007` match upstream. `session.close` returns upstream's
   `{closed, messages}` shape and invokes plugin `on_session_finalize` hooks
-  through `ProfileBackend` (results' string/`message` fields become `messages`);
-  automatic reap/disconnect paths, `on_session_end`/memory commit, and
-  non-host plugin isolation remain outside this hook.
+  (plus `on_session_end` when the session was running) through the shared
+  `ProfileHookRuntime`/shell-hook path (result string/`message` fields become
+  `messages`); automatic reap/disconnect paths and memory commit remain
+  outside this hook.
 - `session.status` renders a richer bounded summary (session/title/model/
   provider/reasoning/cwd/branch/messages/status/created/last activity/tokens/
   cache/api calls/total/cost/context/compressions/configured MCP servers);
@@ -318,8 +321,6 @@ Inventory methods not registered by this crate:
 `onboarding.skip`, `onboarding.start`, `onboarding.state`,
 `pdf.attach`, `pet.cancel`, `plugins.catalog.lookup`, `preview.restart`,
 `profiles.create`, `shared_metrics.*`, `shell.exec`, `subscription.preview`,
-`system.battery`, `vault.add`, `vault.list`, `vault.lock`,
-`vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`,
-`vault.unlock`, `voice.record`, `voice.toggle`,
+`system.battery`, `voice.record`, `voice.toggle`,
 `voice.tts`, `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`,
 `wake.status`, `wake.stop`.

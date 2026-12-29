@@ -260,6 +260,8 @@ struct Inner {
     foreign_roots: Mutex<hermes_sqlite::foreign_sessions::ForeignRoots>,
     paste_counter: AtomicU64,
     side_agent: Mutex<Option<Arc<dyn crate::side_agent::SideAgentRunner>>>,
+    vault_runtime: Mutex<Arc<hermes_config::vault::VaultRuntime>>,
+    vault_preview: Mutex<Arc<dyn hermes_config::vault::PreviewPageBackend>>,
 }
 
 #[derive(Clone)]
@@ -321,6 +323,8 @@ impl RpcServer {
             foreign_roots: Mutex::new(hermes_sqlite::foreign_sessions::ForeignRoots::default()),
             paste_counter: AtomicU64::new(0),
             side_agent: Mutex::new(None),
+            vault_runtime: Mutex::new(Arc::new(hermes_config::vault::VaultRuntime::new())),
+            vault_preview: Mutex::new(Arc::new(hermes_config::vault::UnavailablePreviewBackend)),
         });
         // One idle poller per server instance; a Weak keeps it from pinning the server after
         // tests/hosts drop every handle.
@@ -381,6 +385,21 @@ impl RpcServer {
         self
     }
 
+    /// Inject the vault command runtime (external manager CLI runner + in-memory sessions).
+    pub fn with_vault_runtime(self, runtime: Arc<hermes_config::vault::VaultRuntime>) -> Self {
+        *lock(&self.inner.vault_runtime) = runtime;
+        self
+    }
+
+    /// Inject the preview-page transport used by `vault.preview.fill`.
+    pub fn with_vault_preview(
+        self,
+        backend: Arc<dyn hermes_config::vault::PreviewPageBackend>,
+    ) -> Self {
+        *lock(&self.inner.vault_preview) = backend;
+        self
+    }
+
     /// Supply plugin auxiliary-task registrations for goal judge / draft route resolution.
     pub fn with_plugin_tasks(self, tasks: impl IntoIterator<Item = PluginAuxiliaryTask>) -> Self {
         *lock(&self.inner.plugin_tasks) = tasks.into_iter().collect();
@@ -416,6 +435,23 @@ impl RpcServer {
 
     pub fn profile_root(&self) -> &Path {
         &self.inner.profile_root
+    }
+
+    async fn invoke_plugin_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        self.inner.runner.invoke_hook(name, payload).await
+    }
+
+    async fn emit_session_open(&self, session_id: &str, platform: &str, reason: &str) {
+        let _ = self
+            .invoke_plugin_hook(
+                "on_session_open",
+                json!({
+                    "session_id": session_id,
+                    "platform": platform,
+                    "reason": reason,
+                }),
+            )
+            .await;
     }
 
     pub fn replay_epoch(&self) -> &str {
@@ -660,7 +696,7 @@ impl RpcServer {
             "session.undo" => self.session_undo(params).await?,
             "session.cwd.set" => self.session_cwd_set(params).await?,
             "session.workspace.move" => self.session_workspace_move(params).await?,
-            "session.interrupt" => self.session_interrupt(params)?,
+            "session.interrupt" => self.session_interrupt(params).await?,
             "session.steer" => self.session_steer(params)?,
             "session.redirect" => self.session_redirect(params)?,
             "session.close" => self.session_close(params).await?,
@@ -712,6 +748,15 @@ impl RpcServer {
             "toolsets.list" => self.tools_list(params, false).await?,
             "mcp.catalog" => crate::mcp::catalog(&self.inner.profile_root, params)?,
             "mcp.servers.list" => crate::mcp::servers_list(&self.inner.profile_root, params)?,
+            "mcp.servers.add" => crate::mcp::servers_add(&self.inner.profile_root, params)?,
+            "mcp.servers.set_api_key" => {
+                crate::mcp::servers_set_api_key(&self.inner.profile_root, params)?
+            }
+            "mcp.servers.test" => {
+                crate::mcp::servers_test(&self.inner.profile_root, params).await?
+            }
+            "mcp.servers.remove" => crate::mcp::servers_remove(&self.inner.profile_root, params)?,
+            "mcp.servers.status" => crate::mcp::servers_status(&self.inner.profile_root, params)?,
             "mcp.servers.oauth.start" => {
                 crate::mcp::oauth_start(&self.inner.profile_root, &self.inner.mcp_flows, params)
                     .await?
@@ -758,6 +803,7 @@ impl RpcServer {
             "bot_relay.reply" => self.bot_relay_reply(params)?,
             "bot_relay.deliver" => self.bot_relay_deliver(params)?,
             "bot_delivery.list" => self.bot_delivery_list(params)?,
+            method if method.starts_with("vault.") => self.vault_method(method, params).await?,
             method if method.starts_with("groups.") => {
                 let result =
                     crate::groups::handle(&self.inner.profile_root, method, params).await?;
@@ -785,6 +831,17 @@ impl RpcServer {
             }
         };
         Ok((result, None))
+    }
+
+    async fn vault_method(
+        &self,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        let root = self.inner.profile_root.clone();
+        let runtime = lock(&self.inner.vault_runtime).clone();
+        let preview = lock(&self.inner.vault_preview).clone();
+        crate::vault::handle(root, method.to_owned(), params.clone(), runtime, preview).await
     }
 
     fn client_capabilities(
@@ -1156,6 +1213,7 @@ impl RpcServer {
                 explicit
             }
         };
+        let hook_platform = source.clone();
         let mut title = params
             .get("title")
             .and_then(Value::as_str)
@@ -1248,6 +1306,7 @@ impl RpcServer {
             lock(&self.inner.idempotency).insert(idempotency_key, (id.clone(), now));
         }
         self.subscribe(peer, &id);
+        self.emit_session_open(&id, &hook_platform, "create").await;
         Ok(self.session_create_result(&session))
     }
 
@@ -1314,6 +1373,9 @@ impl RpcServer {
                 }
             }
             self.subscribe(peer, &session.id);
+            let platform = lock(&session.state).source.clone();
+            self.emit_session_open(&session.id, &platform, "resume")
+                .await;
             return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
         }
         let live_by_title = {
@@ -1332,6 +1394,9 @@ impl RpcServer {
                 }
             }
             self.subscribe(peer, &session.id);
+            let platform = lock(&session.state).source.clone();
+            self.emit_session_open(&session.id, &platform, "resume")
+                .await;
             return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
         }
         let root = self.inner.profile_root.clone();
@@ -1358,6 +1423,9 @@ impl RpcServer {
                 }
             }
             self.subscribe(peer, &session.id);
+            let platform = lock(&session.state).source.clone();
+            self.emit_session_open(&session.id, &platform, "resume")
+                .await;
             return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
         }
         let session_id: SessionId = stored_id
@@ -1408,6 +1476,7 @@ impl RpcServer {
             .and_then(|metadata| metadata.started_at.or(metadata.last_active))
             .unwrap_or(now);
         let show_reasoning = self.default_show_reasoning();
+        let session_platform = source.clone();
         let session = Arc::new(LiveSession {
             id: stored_id.clone(),
             state: Mutex::new(LiveState {
@@ -1441,6 +1510,8 @@ impl RpcServer {
         });
         self.insert_live_session(stored_id.clone(), Arc::clone(&session))?;
         self.subscribe(peer, &stored_id);
+        self.emit_session_open(&stored_id, &session_platform, "resume")
+            .await;
         Ok(self.session_snapshot(&session, Some(&target), omit_messages))
     }
 
@@ -2854,6 +2925,28 @@ impl RpcServer {
                 .ok_or_else(|| RpcError::new(SESSION_NOT_LIVE, "no active session"))
         };
         let exec = |output: String| Ok(json!({"type": "exec", "output": output}));
+        if !matches!(command.name, "stop" | "quit") {
+            let (session_key, platform) = live
+                .as_ref()
+                .map(|session| {
+                    let state = lock(&session.state);
+                    (Some(session.id.clone()), state.source.clone())
+                })
+                .unwrap_or((None, "tui".to_owned()));
+            let _ = self
+                .invoke_plugin_hook(
+                    "pre_command",
+                    json!({
+                        "surface": "rpc",
+                        "command": command.name,
+                        "alias_used": name,
+                        "args_raw": arg,
+                        "session_key": session_key,
+                        "platform": platform,
+                    }),
+                )
+                .await;
+        }
         match command.name {
             "help" => {
                 let filter = arg.trim().to_ascii_lowercase();
@@ -2882,7 +2975,7 @@ impl RpcServer {
                 let session = require_live()?;
                 let mut scoped = Map::new();
                 scoped.insert("session_id".to_owned(), json!(session.id));
-                let result = self.session_interrupt(&scoped)?;
+                let result = self.session_interrupt(&scoped).await?;
                 let status = result
                     .get("status")
                     .and_then(Value::as_str)
@@ -4842,7 +4935,7 @@ impl RpcServer {
         }))
     }
 
-    fn session_interrupt(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    async fn session_interrupt(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session = self.resolve_live(params)?;
         if params
             .get("expected_hosted_task_id")
@@ -4851,18 +4944,33 @@ impl RpcServer {
         {
             return Ok(json!({"status": "not_interrupted", "interrupted": false}));
         }
-        let cancel = {
+        let (cancel, platform, was_running) = {
             let mut state = lock(&session.state);
             state.last_active = now_secs();
             state.queued.clear();
-            if state.running {
+            let was_running = state.running;
+            let cancel = if state.running {
                 state.cancel.clone()
             } else {
                 None
-            }
+            };
+            (cancel, state.source.clone(), was_running)
         };
         if let Some(cancel) = cancel {
             cancel.cancel();
+        }
+        if was_running {
+            let _ = self
+                .invoke_plugin_hook(
+                    "agent_loop_stopped",
+                    json!({
+                        "session_key": session.id,
+                        "platform": platform,
+                        "reason": "user_stop",
+                        "invalidation_reason": "session_interrupt",
+                    }),
+                )
+                .await;
         }
         let notices = self
             .inner
@@ -4931,8 +5039,9 @@ impl RpcServer {
             .cancel_session(&session.id, "session_closed");
         self.emit_cancels(notices);
         lock(&self.inner.sessions).remove(&session_id);
-        let source = {
+        let (platform, was_running) = {
             let mut state = lock(&session.state);
+            let was_running = state.running;
             if let Some(cancel) = state.cancel.take() {
                 cancel.cancel();
             }
@@ -4940,14 +5049,45 @@ impl RpcServer {
             state.subscribers.clear();
             state.inflight_user = None;
             state.inflight_assistant.clear();
-            state.source.clone()
+            (state.source.clone(), was_running)
         };
         self.inner.replay.forget_session(&session.id);
-        let messages = self
-            .inner
-            .runner
-            .finalize_session(&session.id, &source)
+        let results = self
+            .invoke_plugin_hook(
+                "on_session_finalize",
+                json!({
+                    "session_id": session.id,
+                    "platform": platform,
+                    "reason": "session_close",
+                }),
+            )
             .await;
+        if was_running {
+            let _ = self
+                .invoke_plugin_hook(
+                    "on_session_end",
+                    json!({
+                        "session_id": session.id,
+                        "completed": false,
+                        "failed": true,
+                        "interrupted": true,
+                        "turn_exit_reason": "session_closed",
+                        "platform": platform,
+                    }),
+                )
+                .await;
+        }
+        let mut messages = Vec::new();
+        for result in results {
+            let text = match &result {
+                Value::String(text) => Some(text.as_str()),
+                Value::Object(object) => object.get("message").and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
+                messages.push(Value::String(text.to_owned()));
+            }
+        }
         Ok(json!({ "closed": true, "messages": messages }))
     }
 
@@ -5198,6 +5338,33 @@ impl RpcServer {
         if resolved != target {
             self.inner.replay.forget_session(&target);
         }
+        let profile = if self
+            .inner
+            .profile_root
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            == Some("profiles")
+        {
+            self.inner
+                .profile_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("default")
+                .to_owned()
+        } else {
+            "default".to_owned()
+        };
+        let _ = self
+            .invoke_plugin_hook(
+                "on_session_delete",
+                json!({
+                    "session_id": resolved,
+                    "reason": "delete",
+                    "profile": profile,
+                }),
+            )
+            .await;
         Ok(json!({ "deleted": target }))
     }
 
@@ -8369,6 +8536,10 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         ]),
         "tools.list" | "toolsets.list" => Some(&["session_id", "profile"]),
         "mcp.catalog" | "mcp.servers.list" => Some(&["profile"]),
+        "mcp.servers.add" => Some(&["profile", "name", "preset", "config", "bearer_token"]),
+        "mcp.servers.set_api_key" => Some(&["profile", "name", "value", "env_var"]),
+        "mcp.servers.test" | "mcp.servers.remove" => Some(&["profile", "name"]),
+        "mcp.servers.status" => Some(&["profile"]),
         "mcp.servers.oauth.start" => Some(&["profile", "name", "client_redirect_uri"]),
         "mcp.servers.oauth.poll" | "mcp.servers.oauth.cancel" => {
             Some(&["profile", "name", "session_id"])
@@ -8457,6 +8628,13 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "session.active_list" => Some(&["profile", "current_session_id"]),
         "session.events.since" => Some(&["session_id", "profile", "last_seen", "replay_epoch"]),
         "session.events.stats" => Some(&["profile"]),
+        "vault.list" | "vault.sources" => Some(&["profile"]),
+        "vault.source.set" => Some(&["profile", "name", "enabled"]),
+        "vault.unlock" => Some(&["profile", "name", "password"]),
+        "vault.lock" => Some(&["profile", "name"]),
+        "vault.add" => Some(&["profile", "kind", "label", "origin", "secret"]),
+        "vault.remove" => Some(&["profile", "id"]),
+        "vault.preview.fill" => Some(&["profile", "handle", "target"]),
         method if method.starts_with("groups.") => crate::groups::allowed_keys(method),
         "prompt.submit" => Some(&[
             "session_id",

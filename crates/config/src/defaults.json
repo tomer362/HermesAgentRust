@@ -1275,6 +1275,7 @@
       "bitwarden": {
         "enabled": false,
         "access_token_env": "BWS_ACCESS_TOKEN",
+        "binary_path": "",
         "project_id": "",
         "cache_ttl_seconds": 300,
         "encrypted_cache": {

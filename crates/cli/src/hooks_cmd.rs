@@ -7,92 +7,17 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use hermes_config::document as doc;
+use hermes_tools::plugins::shell_hooks::{
+    ALLOWLIST_FILENAME, ShellHookSpec as Hook, VALID_HOOKS, find_approval, is_tool_event,
+    load_allowlist, matcher_matches, parse_shell_hooks, run_once, script_is_executable,
+    script_mtime, wire_payload,
+};
 use hermes_tools::profile_config::read_config;
 use serde_json::{Value, json};
-
-const ALLOWLIST: &str = "shell-hooks-allowlist.json";
-const DEFAULT_TIMEOUT: u64 = 60;
-const MAX_TIMEOUT: u64 = 300;
-const BLOCK_EXIT_CODE: i32 = 2;
-const DEFAULT_BLOCK_MESSAGE: &str = "Blocked by shell hook.";
-const STDERR_MESSAGE_LIMIT: usize = 400;
-const RESERVED: [&str; 2] = ["output_spill", "outbound"];
-const SHELL_UNSUPPORTED: [&str; 1] = ["transform_api_error_classification"];
-const SCRIPT_EXTENSIONS: [&str; 13] = [
-    ".sh", ".bash", ".zsh", ".fish", ".py", ".pyw", ".rb", ".pl", ".lua", ".js", ".mjs", ".cjs",
-    ".ts",
-];
-
-/// Upstream `hermes_cli.plugins.VALID_HOOKS`.
-const VALID_HOOKS: [&str; 50] = [
-    "agent_loop_stopped",
-    "api_request_error",
-    "gateway_platform_event",
-    "kanban_task_blocked",
-    "kanban_task_claimed",
-    "kanban_task_completed",
-    "on_human_input_request",
-    "on_human_input_resolved",
-    "on_interim_message",
-    "on_kanban_dispatch_tick",
-    "on_kanban_task_updated",
-    "on_kanban_worker_exited",
-    "on_kanban_worker_spawned",
-    "on_kanban_worker_stale_claim",
-    "on_room_member_activity",
-    "on_session_delete",
-    "on_session_end",
-    "on_session_finalize",
-    "on_session_open",
-    "on_session_prompt",
-    "on_session_prompt_settled",
-    "on_session_reset",
-    "on_session_start",
-    "on_skill_lifecycle",
-    "on_stream_delta",
-    "on_stream_end",
-    "on_stream_start",
-    "post_api_request",
-    "post_approval_response",
-    "post_auxiliary_call",
-    "post_compaction",
-    "post_curator_run",
-    "post_gateway_admission",
-    "post_llm_call",
-    "post_tool_call",
-    "pre_api_request",
-    "pre_approval_request",
-    "pre_auxiliary_call",
-    "pre_command",
-    "pre_gateway_dispatch",
-    "pre_llm_call",
-    "pre_tool_call",
-    "pre_transcription",
-    "pre_verify",
-    "subagent_start",
-    "subagent_stop",
-    "transform_api_error_classification",
-    "transform_llm_output",
-    "transform_terminal_output",
-    "transform_tool_result",
-];
-
-fn is_tool_event(event: &str) -> bool {
-    matches!(event, "pre_tool_call" | "post_tool_call")
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Hook {
-    event: String,
-    command: String,
-    matcher: Option<String>,
-    timeout: u64,
-    fail_closed: bool,
-}
 
 fn warn(message: String) {
     eprintln!("WARNING {message}");
@@ -100,82 +25,7 @@ fn warn(message: String) {
 
 /// Upstream `_parse_hooks`: malformed entries warn and are skipped, never fatal.
 fn hooks(config: &Value) -> Vec<Hook> {
-    let Some(block) = doc::get_path(config, "hooks").ok().flatten() else {
-        return Vec::new();
-    };
-    let Some(events) = block.as_object() else {
-        return Vec::new();
-    };
-    let mut hooks = Vec::new();
-    for (event, entries) in events {
-        if RESERVED.contains(&event.as_str()) || SHELL_UNSUPPORTED.contains(&event.as_str()) {
-            continue;
-        }
-        if !VALID_HOOKS.contains(&event.as_str()) {
-            warn(format!("unknown hook event {event:?} in hooks: config"));
-            continue;
-        }
-        if entries.is_null() {
-            continue;
-        }
-        let Some(entries) = entries.as_array() else {
-            warn(format!("hooks.{event} must be a list of hook definitions"));
-            continue;
-        };
-        for (index, entry) in entries.iter().enumerate() {
-            let Some(entry) = entry.as_object() else {
-                warn(format!(
-                    "hooks.{event}[{index}] must be a mapping with a 'command' key"
-                ));
-                continue;
-            };
-            let Some(command) = entry
-                .get("command")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|command| !command.is_empty())
-            else {
-                warn(format!(
-                    "hooks.{event}[{index}] is missing a non-empty 'command' field"
-                ));
-                continue;
-            };
-            let matcher = entry
-                .get("matcher")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|matcher| !matcher.is_empty() && is_tool_event(event))
-                .map(str::to_owned);
-            let timeout = match entry.get("timeout") {
-                None => DEFAULT_TIMEOUT,
-                Some(value) => match value
-                    .as_i64()
-                    .or_else(|| value.as_f64().map(|float| float as i64))
-                    .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
-                {
-                    Some(seconds) if seconds < 1 => DEFAULT_TIMEOUT,
-                    Some(seconds) => (seconds as u64).min(MAX_TIMEOUT),
-                    None => DEFAULT_TIMEOUT,
-                },
-            };
-            let fail_closed = entry
-                .get("fail_closed")
-                .or_else(|| entry.get("failClosed"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                && event == "pre_tool_call";
-            hooks.push(Hook {
-                event: event.clone(),
-                command: command.to_owned(),
-                matcher,
-                timeout,
-                fail_closed,
-            });
-        }
-    }
-    // Events iterate alphabetically (config maps are ordered); entries keep their config order.
-    hooks.sort_by(|left, right| left.event.cmp(&right.event));
-    hooks
+    parse_shell_hooks(config, warn)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,20 +117,11 @@ fn webhooks(config: &Value, root: &Path) -> Vec<Webhook> {
 }
 
 fn allowlist(root: &Path) -> Vec<Value> {
-    fs::read_to_string(root.join(ALLOWLIST))
-        .ok()
-        .and_then(|text| {
-            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}').trim()).ok()
-        })
-        .and_then(|value| value.get("approvals").and_then(Value::as_array).cloned())
-        .unwrap_or_default()
+    load_allowlist(root)
 }
 
 fn approval<'a>(approvals: &'a [Value], hook: &Hook) -> Option<&'a Value> {
-    approvals.iter().find(|entry| {
-        entry.get("event").and_then(Value::as_str) == Some(hook.event.as_str())
-            && entry.get("command").and_then(Value::as_str) == Some(hook.command.as_str())
-    })
+    find_approval(approvals, &hook.event, &hook.command)
 }
 
 /// Python `repr` of a matcher string.
@@ -384,9 +225,10 @@ pub fn list(root: &Path) -> Result<()> {
 
 /// Remove every allowlist entry for one exact command string.
 pub fn revoke(root: &Path, command: &str) -> Result<()> {
-    let _lock =
-        hermes_config::file_lock::FileLock::acquire(&root.join(format!("{ALLOWLIST}.lock")))?;
-    let path = root.join(ALLOWLIST);
+    let _lock = hermes_config::file_lock::FileLock::acquire(
+        &root.join(format!("{ALLOWLIST_FILENAME}.lock")),
+    )?;
+    let path = root.join(ALLOWLIST_FILENAME);
     let mut store = fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
@@ -416,118 +258,6 @@ pub fn revoke(root: &Path, command: &str) -> Result<()> {
     Ok(())
 }
 
-/// POSIX `shlex.split`; `None` on unbalanced quotes.
-fn split_command_line(line: &str) -> Option<Vec<String>> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut started = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' => {
-                started = true;
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        other => current.push(other),
-                    }
-                }
-            }
-            '"' => {
-                started = true;
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => match chars.next()? {
-                            escaped @ ('"' | '\\' | '$' | '`') => current.push(escaped),
-                            '\n' => {}
-                            other => {
-                                current.push('\\');
-                                current.push(other);
-                            }
-                        },
-                        other => current.push(other),
-                    }
-                }
-            }
-            '\\' => {
-                started = true;
-                let next = chars.next()?;
-                if next != '\n' {
-                    current.push(next);
-                }
-            }
-            ch if ch.is_whitespace() => {
-                if started {
-                    tokens.push(std::mem::take(&mut current));
-                    started = false;
-                }
-            }
-            other => {
-                started = true;
-                current.push(other);
-            }
-        }
-    }
-    if started {
-        tokens.push(current);
-    }
-    Some(tokens)
-}
-
-fn expand_user(text: &str) -> String {
-    let home = || {
-        std::env::var("HOME")
-            .ok()
-            .or_else(|| std::env::var("USERPROFILE").ok())
-    };
-    if text == "~" {
-        return home().unwrap_or_else(|| text.to_owned());
-    }
-    match (text.strip_prefix("~/"), home()) {
-        (Some(rest), Some(home)) => format!("{}/{rest}", home.trim_end_matches('/')),
-        _ => text.to_owned(),
-    }
-}
-
-/// Upstream `_command_script_path`: first token with a script extension, else the first
-/// path-like token, else the first token.
-fn command_script_path(command: &str) -> String {
-    let Some(parts) = split_command_line(command) else {
-        return command.to_owned();
-    };
-    if parts.is_empty() {
-        return command.to_owned();
-    }
-    parts
-        .iter()
-        .find(|part| {
-            let lower = part.to_lowercase();
-            SCRIPT_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
-        })
-        .or_else(|| {
-            parts
-                .iter()
-                .find(|part| part.contains('/') || part.starts_with('~'))
-        })
-        .unwrap_or(&parts[0])
-        .clone()
-}
-
-/// Upstream `script_mtime_iso`: `datetime.isoformat()` of the mtime with `Z` for UTC.
-fn script_mtime(command: &str) -> Option<String> {
-    let path = command_script_path(command);
-    let modified = fs::metadata(expand_user(&path)).ok()?.modified().ok()?;
-    let stamp = chrono::DateTime::<chrono::Utc>::from(modified);
-    let micros = stamp.timestamp_subsec_micros();
-    let base = stamp.format("%Y-%m-%dT%H:%M:%S");
-    Some(if micros == 0 {
-        format!("{base}Z")
-    } else {
-        format!("{base}.{micros:06}Z")
-    })
-}
-
 /// `(drifted, mtime_at_approval, mtime_now)`; `None` when either mtime is unknown. The
 /// comparison is the string comparison upstream makes.
 fn mtime_drift(entry: &Value, command: &str) -> Option<(bool, String, String)> {
@@ -538,36 +268,6 @@ fn mtime_drift(entry: &Value, command: &str) -> Option<(bool, String, String)> {
         .filter(|stamp| !stamp.is_empty())?
         .to_owned();
     Some((now > at, at, now))
-}
-
-/// Upstream `script_is_executable`: a bare script needs X_OK, an interpreter-prefixed one R_OK.
-fn script_is_executable(command: &str) -> bool {
-    let path = command_script_path(command);
-    let expanded = PathBuf::from(expand_user(&path));
-    if !expanded.is_file() {
-        return false;
-    }
-    let Some(argv) = split_command_line(command) else {
-        return false;
-    };
-    let bare = argv.first().is_some_and(|first| *first == path);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&expanded)
-            .map(|m| m.permissions().mode())
-            .unwrap_or(0);
-        if bare {
-            mode & 0o111 != 0
-        } else {
-            mode & 0o444 != 0
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = bare;
-        true
-    }
 }
 
 /// Event keys of the `hooks:` block in file order.
@@ -878,325 +578,6 @@ fn default_kwargs(event: &str) -> Value {
     }
 }
 
-fn wire_payload(event: &str, kwargs: &Value, root: &Path) -> Value {
-    let mut extra = kwargs.as_object().cloned().unwrap_or_default();
-    for key in ["tool_name", "args", "session_id", "parent_session_id"] {
-        extra.remove(key);
-    }
-    extra.insert("kanban_task_id".to_owned(), Value::Null);
-    let tool_name = kwargs.get("tool_name").cloned().unwrap_or(Value::Null);
-    let tool_input = kwargs
-        .get("args")
-        .filter(|args| args.is_object())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let session_id = kwargs
-        .get("session_id")
-        .or_else(|| kwargs.get("parent_session_id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    json!({
-        "hook_event_name": event,
-        "tool_name": tool_name,
-        "tool_input": tool_input,
-        "session_id": session_id,
-        "cwd": std::env::current_dir().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
-        "profile": profile_name(root),
-        "extra": extra,
-    })
-}
-
-fn profile_name(root: &Path) -> String {
-    if root
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == "profiles")
-    {
-        root.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("(unknown)")
-            .to_owned()
-    } else {
-        "(default)".to_owned()
-    }
-}
-
-fn matcher_matches(hook: &Hook, tool: Option<&str>) -> bool {
-    let Some(matcher) = &hook.matcher else {
-        return true;
-    };
-    let Some(tool) = tool else {
-        return false;
-    };
-    // Python `re.match`: anchored at the start only; an invalid regex falls back to equality.
-    regex::Regex::new(&format!("^(?:{matcher})"))
-        .map_or(tool == matcher, |regex| regex.is_match(tool))
-}
-
-struct HookRun {
-    returncode: Option<i32>,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-    elapsed: f64,
-    error: Option<String>,
-    /// The Hermes wire-shape directive the dispatcher would act on (upstream `_evaluate_result`).
-    parsed: Option<Value>,
-}
-
-impl HookRun {
-    fn failed(error: String) -> Self {
-        Self {
-            returncode: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: false,
-            elapsed: 0.0,
-            error: Some(error),
-            parsed: None,
-        }
-    }
-}
-
-/// Upstream `_windows_script_argv`: CreateProcess has no shebang support, so an existing
-/// `.sh`/`.bash` script is started with bash and a `.py` one with python.
-#[cfg(windows)]
-fn windows_script_argv(mut argv: Vec<String>) -> Vec<String> {
-    let extension = Path::new(&argv[0])
-        .extension()
-        .map(|ext| format!(".{}", ext.to_string_lossy().to_lowercase()));
-    let interpreter = match extension.as_deref() {
-        Some(".sh" | ".bash") => "bash",
-        Some(".py") => "python",
-        _ => return argv,
-    };
-    if !Path::new(&argv[0]).is_file() {
-        return argv;
-    }
-    argv.insert(0, interpreter.to_owned());
-    argv
-}
-
-async fn spawn(hook: &Hook, payload: &Value) -> HookRun {
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-
-    let argv = match split_command_line(&expand_user(&hook.command)) {
-        Some(argv) => argv,
-        None => {
-            return HookRun::failed(format!(
-                "command {:?} cannot be parsed: No closing quotation",
-                hook.command
-            ));
-        }
-    };
-    if argv.is_empty() {
-        return HookRun::failed("empty command".to_owned());
-    }
-    #[cfg(windows)]
-    let argv = windows_script_argv(argv);
-    let Some((program, args)) = argv.split_first() else {
-        return HookRun::failed("empty command".to_owned());
-    };
-    let mut command = tokio::process::Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-    let started = std::time::Instant::now();
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            return HookRun::failed(match error.kind() {
-                std::io::ErrorKind::NotFound => "command not found".to_owned(),
-                std::io::ErrorKind::PermissionDenied => "command not executable".to_owned(),
-                _ if cfg!(windows) && error.raw_os_error() == Some(193) => format!(
-                    "{program:?} cannot be run directly on Windows (there is no shebang support): start it with its interpreter, e.g. 'bash <path>'"
-                ),
-                _ => error.to_string(),
-            });
-        }
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let text = payload.to_string();
-        tokio::spawn(async move {
-            let _ = stdin.write_all(text.as_bytes()).await;
-        });
-    }
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(hook.timeout),
-        child.wait_with_output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => HookRun {
-            returncode: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            timed_out: false,
-            elapsed: started.elapsed().as_secs_f64(),
-            error: None,
-            parsed: None,
-        },
-        Ok(Err(error)) => HookRun::failed(error.to_string()),
-        Err(_) => HookRun {
-            returncode: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: true,
-            elapsed: started.elapsed().as_secs_f64(),
-            error: None,
-            parsed: None,
-        },
-    }
-}
-
-fn block_message(primary: Option<&Value>, secondary: Option<&Value>) -> String {
-    [primary, secondary]
-        .into_iter()
-        .flatten()
-        .find(|value| !value.is_null() && value.as_str() != Some(""))
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .unwrap_or(DEFAULT_BLOCK_MESSAGE)
-        .to_owned()
-}
-
-/// Upstream `_parse_response`: translate stdout JSON into a Hermes wire-shape dict.
-fn parse_response(event: &str, stdout: &str) -> Option<Value> {
-    let stdout = stdout.trim();
-    if stdout.is_empty() {
-        return None;
-    }
-    let data: Value = serde_json::from_str(stdout).ok()?;
-    let data = data.as_object()?;
-    let text = |key: &str| data.get(key).and_then(Value::as_str);
-    let context = || {
-        text("context")
-            .filter(|context| !context.trim().is_empty())
-            .map(|context| json!({"context": context}))
-    };
-    let dialect_block = || {
-        for (verb, primary, secondary) in [
-            ("action", "message", "reason"),
-            ("decision", "reason", "message"),
-        ] {
-            if text(verb) == Some("block") {
-                return Some(json!({
-                    "action": "block",
-                    "message": block_message(data.get(primary), data.get(secondary)),
-                }));
-            }
-        }
-        None
-    };
-    match event {
-        "pre_tool_call" => {
-            if let Some(block) = dialect_block() {
-                return Some(block);
-            }
-            for (verb, payload) in [("action", "args"), ("decision", "tool_input")] {
-                if text(verb) == Some("modify")
-                    && let Some(args) = data.get(payload).filter(|value| value.is_object())
-                {
-                    return Some(json!({"action": "modify", "args": args}));
-                }
-            }
-            if text("action") == Some("approve") {
-                let mut directive = serde_json::Map::new();
-                directive.insert("action".to_owned(), json!("approve"));
-                for key in ["message", "rule_key"] {
-                    if let Some(value) = text(key).map(str::trim).filter(|value| !value.is_empty())
-                    {
-                        directive.insert(key.to_owned(), json!(value));
-                    }
-                }
-                return Some(Value::Object(directive));
-            }
-            None
-        }
-        "pre_verify" => {
-            let action = data
-                .get("action")
-                .or_else(|| data.get("decision"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase();
-            let message = text("message")
-                .filter(|message| !message.is_empty())
-                .or_else(|| text("reason"));
-            match message.map(str::trim).filter(|message| !message.is_empty()) {
-                Some(message) if action == "continue" || action == "block" => {
-                    Some(json!({"action": "continue", "message": message}))
-                }
-                _ => None,
-            }
-        }
-        "pre_llm_call" => dialect_block().or_else(context),
-        _ => context(),
-    }
-}
-
-/// Upstream `_evaluate_result`: the failure semantics shared by the live callback and `hooks test`.
-fn evaluate(hook: &Hook, run: &HookRun) -> Option<Value> {
-    let blocking = hook.event == "pre_tool_call";
-    let fail_closed = hook.fail_closed && blocking;
-    let closed = |reason: String| json!({"action": "block", "message": format!("hook {} failed closed: {reason}", hook.command)});
-    if run.error.is_some() || run.timed_out {
-        return fail_closed.then(|| {
-            closed(
-                run.error
-                    .clone()
-                    .unwrap_or_else(|| format!("timed out after {}s", hook.timeout)),
-            )
-        });
-    }
-    let stderr = run.stderr.trim();
-    if run.returncode == Some(BLOCK_EXIT_CODE) && blocking {
-        if let Some(parsed) = parse_response(&hook.event, &run.stdout)
-            && parsed.get("action").and_then(Value::as_str) == Some("block")
-        {
-            return Some(parsed);
-        }
-        let message = if stderr.is_empty() {
-            DEFAULT_BLOCK_MESSAGE.to_owned()
-        } else {
-            stderr.chars().take(STDERR_MESSAGE_LIMIT).collect()
-        };
-        return Some(json!({"action": "block", "message": message}));
-    }
-    let stdout = run.stdout.trim();
-    let parsed = parse_response(&hook.event, stdout);
-    if parsed.is_none() && fail_closed && run.returncode != Some(0) {
-        return Some(closed(format!(
-            "hook exited {} with no directive",
-            run.returncode
-                .map_or("None".to_owned(), |code| code.to_string())
-        )));
-    }
-    if parsed.is_none()
-        && fail_closed
-        && !stdout.is_empty()
-        && !serde_json::from_str::<Value>(stdout).is_ok_and(|value| value.is_object())
-    {
-        return Some(closed(
-            "unparseable stdout (expected a JSON object)".to_owned(),
-        ));
-    }
-    parsed
-}
-
-async fn run_once(hook: &Hook, payload: &Value) -> HookRun {
-    let mut run = spawn(hook, payload).await;
-    run.parsed = evaluate(hook, &run);
-    run
-}
-
 fn truncate(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         text.to_owned()
@@ -1253,7 +634,9 @@ pub async fn test(
         .filter(|hook| hook.event == event)
         .collect::<Vec<_>>();
     if let Some(tool) = for_tool {
-        specs.retain(|hook| !is_tool_event(&hook.event) || matcher_matches(hook, Some(tool)));
+        specs.retain(|hook| {
+            !is_tool_event(&hook.event) || matcher_matches(hook.matcher.as_deref(), Some(tool))
+        });
     }
     let profile_env = hermes_config::credentials::ProfileEnv::load(root);
     let env = |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok());

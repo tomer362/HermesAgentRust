@@ -50,6 +50,7 @@ pub(crate) mod event_relay;
 mod git;
 mod insights;
 mod logs;
+mod mcp_oauth;
 mod memory;
 mod memory_runtime;
 mod models_admin;
@@ -69,6 +70,7 @@ pub(super) use session_depth::{
 };
 mod skills_admin;
 mod tools_admin;
+mod vault;
 mod webhooks;
 mod workspaces;
 mod ws;
@@ -226,6 +228,7 @@ pub(super) struct DashboardState {
     next_ws_connection: AtomicU64,
     actions: actions::ActionStore,
     oauth_sessions: Mutex<HashMap<String, OAuthSession>>,
+    mcp_oauth_flows: hermes_tools::mcp::OAuthFlowRegistry,
     oauth_driver: Mutex<Arc<dyn providers_admin::ProviderOAuthFlow>>,
     /// Native/injected memory providers; storage=provider writers and legacy get_config_schema
     /// panels resolve providers through this registry.
@@ -239,6 +242,10 @@ pub(super) struct DashboardState {
     pricing_prewarmer: Mutex<Option<Arc<hermes_providers::live_pricing::PricingPrewarmer>>>,
     usage_warmer: Mutex<Option<Arc<hermes_providers::usage_windows::warm::UsageWarmer>>>,
     gateway_restart: Mutex<Arc<dyn webhooks::GatewayRestartLauncher>>,
+    /// Shared vault runtime (external manager sessions + injectable CLI runner seam).
+    vault_runtime: Mutex<Arc<hermes_config::vault::VaultRuntime>>,
+    /// Injectable preview-page transport for `vault.preview.fill`.
+    vault_preview: Mutex<Arc<dyn hermes_config::vault::PreviewPageBackend>>,
 }
 
 impl DashboardState {
@@ -304,6 +311,7 @@ impl DashboardState {
             next_ws_connection: AtomicU64::new(1),
             actions: actions::ActionStore::default(),
             oauth_sessions: Mutex::default(),
+            mcp_oauth_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
             oauth_driver: Mutex::new(Arc::new(providers_admin::DefaultOAuthFlow)),
             memory_registry: Mutex::default(),
             memory_setup_runner: Mutex::new(Arc::new(memory_runtime::DefaultMemorySetupRunner)),
@@ -315,7 +323,46 @@ impl DashboardState {
             pricing_prewarmer: Mutex::new(None),
             usage_warmer: Mutex::new(None),
             gateway_restart: Mutex::new(webhooks::default_gateway_restart_launcher()),
+            vault_runtime: Mutex::new(Arc::new(hermes_config::vault::VaultRuntime::new())),
+            vault_preview: Mutex::new(Arc::new(hermes_config::vault::UnavailablePreviewBackend)),
         }
+    }
+
+    pub(super) fn vault_runtime(&self) -> Arc<hermes_config::vault::VaultRuntime> {
+        self.vault_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn vault_preview(&self) -> Arc<dyn hermes_config::vault::PreviewPageBackend> {
+        self.vault_preview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Tests inject a deterministic external-manager runner through this seam.
+    #[allow(dead_code)]
+    pub(in crate::api_server::dashboard) fn set_vault_runtime(
+        &self,
+        runtime: Arc<hermes_config::vault::VaultRuntime>,
+    ) {
+        *self
+            .vault_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::api_server::dashboard) fn set_vault_preview(
+        &self,
+        preview: Arc<dyn hermes_config::vault::PreviewPageBackend>,
+    ) {
+        *self
+            .vault_preview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = preview;
     }
 
     pub(super) fn pricing_prewarmer(
@@ -430,6 +477,10 @@ impl DashboardState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(super) fn mcp_oauth_flows(&self) -> &hermes_tools::mcp::OAuthFlowRegistry {
+        &self.mcp_oauth_flows
     }
 
     #[cfg(test)]
@@ -1120,6 +1171,7 @@ fn is_public_path(path: &str) -> bool {
                 | "/api/auth/providers"
         )
         || path.starts_with("/assets/")
+        || path.starts_with("/api/mcp/oauth/callback/")
 }
 
 fn is_unsafe(method: &Method) -> bool {
@@ -2047,6 +2099,18 @@ pub(super) fn router(state: GatewayState) -> Router {
             "/api/model/recommended-default",
             get(models_admin::recommended_default),
         )
+        .route(
+            "/api/mcp/servers/{name}/auth",
+            post(mcp_oauth::start_mcp_auth),
+        )
+        .route(
+            "/api/mcp/oauth/flows/{flow_id}",
+            get(mcp_oauth::mcp_auth_status).delete(mcp_oauth::cancel_mcp_auth),
+        )
+        .route(
+            "/api/mcp/oauth/callback/{server_name}",
+            get(mcp_oauth::mcp_oauth_callback),
+        )
         .route("/api/model/auxiliary", get(models_admin::get_auxiliary))
         .route(
             "/api/model/moa",
@@ -2188,6 +2252,7 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(plugins_admin::router())
         .merge(custom_providers_admin::router())
         .merge(providers_admin::router())
+        .merge(vault::router())
         .with_state(state)
 }
 
@@ -3256,6 +3321,9 @@ mod admin_tests;
 mod chat_runtime_tests;
 
 #[cfg(test)]
+mod mcp_tests;
+
+#[cfg(test)]
 mod memory_tests;
 
 #[cfg(test)]
@@ -3263,7 +3331,10 @@ mod models_admin_tests;
 
 #[cfg(test)]
 mod ops_tests;
+
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vault_tests;

@@ -1,20 +1,21 @@
 //! Bounded model-blind local vault for `browser_vault`.
 //!
-//! Secrets live in a profile-scoped 0600 JSON file and are never returned to the model. A fill
-//! resolves the handle locally, requires the current page origin to match the item's exact bound
-//! origin, and sends the secret only over the CDP WebSocket inside a script that re-asserts the
-//! origin immediately before writing. Encryption-at-rest and external managers remain gaps.
+//! Backed by the profile-scoped encrypted [`ConfigVaultStore`] (`<profile>/vault/vault.json.enc`,
+//! 0600, authenticated ChaCha20-Poly1305, atomic replace). Secrets are never returned to the
+//! model. Listing is metadata-only; a fill checks the current page origin against the item's
+//! exact bound origins BEFORE resolving the password, registers resolved values in the exact-value
+//! redaction registry, and sends the secret only over the CDP WebSocket inside a script that
+//! re-asserts the origin immediately before writing. External managers/plugin backends remain
+//! ported at the RPC/CLI layer (`VaultRuntime`) and are a recorded gap in this tool.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use reqwest::Url;
 use serde_json::{Value, json};
 
 use crate::browser::cdp::CdpClient;
 use crate::browser::policy;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+use hermes_config::vault::{self as config_vault, VaultItemMeta, VaultStore as ConfigVaultStore};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VaultItem {
@@ -30,125 +31,116 @@ pub struct VaultItem {
 
 #[derive(Clone, Debug, Default)]
 pub struct VaultStore {
-    path: PathBuf,
+    profile: PathBuf,
 }
 
 impl VaultStore {
     pub fn new(profile: &Path) -> Self {
         Self {
-            path: profile.join("vault").join("items.json"),
+            profile: profile.to_path_buf(),
         }
     }
 
-    pub fn store_path(&self) -> &Path {
-        &self.path
+    fn inner(&self) -> ConfigVaultStore {
+        ConfigVaultStore::new(&self.profile)
     }
 
+    /// Encrypted vault file path (kept for availability checks and tests).
+    pub fn store_path(&self) -> PathBuf {
+        self.inner().vault_path()
+    }
+
+    fn to_item(meta: VaultItemMeta, secret: Value) -> VaultItem {
+        VaultItem {
+            handle: meta.id,
+            kind: meta.kind,
+            label: meta.label,
+            origin: meta.origin.unwrap_or_default(),
+            allowed_origins: meta.allowed_origins,
+            identifier: meta.identifier,
+            identifier_type: meta.identifier_type,
+            secret,
+        }
+    }
+
+    fn metadata_item(meta: VaultItemMeta) -> VaultItem {
+        Self::to_item(meta, Value::Null)
+    }
+
+    /// Metadata-only listing (never resolves/decrypts secret payloads).
+    pub fn list_metadata(&self) -> Result<Vec<VaultItem>, String> {
+        self.inner()
+            .list_items()
+            .map(|items| items.into_iter().map(Self::metadata_item).collect())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Full listing including resolved secrets. Server-side helper used by compatibility tests;
+    /// model-facing callers use [`Self::list_metadata`] or `vault_list` (metadata only).
     pub fn list(&self) -> Result<Vec<VaultItem>, String> {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return Ok(Vec::new());
-        };
-        let parsed: Value =
-            serde_json::from_str(&text).map_err(|_| "Vault store is unreadable".to_owned())?;
-        let mut items = Vec::new();
-        for entry in parsed
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(handle) = entry.get("handle").and_then(Value::as_str) else {
-                continue;
-            };
-            let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("login");
-            if !matches!(kind, "login" | "payment" | "address") {
-                continue;
-            }
-            let origin = entry.get("origin").and_then(Value::as_str).unwrap_or("");
-            let allowed = entry
-                .get("allowed_origins")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            items.push(VaultItem {
-                handle: handle.to_owned(),
-                kind: kind.to_owned(),
-                label: entry
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                origin: origin.to_owned(),
-                allowed_origins: allowed,
-                identifier: entry
-                    .get("identifier")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                identifier_type: entry
-                    .get("identifier_type")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                secret: entry.get("secret").cloned().unwrap_or(Value::Null),
-            });
-        }
-        Ok(items)
-    }
-
-    /// Programmatic insertion used by tests and future `hermes vault add` wiring.
-    pub fn add_item(&self, item: VaultItem) -> Result<(), String> {
-        let mut items = self.list()?;
-        if let Some(existing) = items.iter_mut().find(|entry| entry.handle == item.handle) {
-            *existing = item;
-        } else {
-            items.push(item);
-        }
-        self.save(&items)
-    }
-
-    fn save(&self, items: &[VaultItem]) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        let entries: Vec<Value> = items
-            .iter()
-            .map(|item| {
-                json!({
-                    "handle": item.handle,
-                    "kind": item.kind,
-                    "label": item.label,
-                    "origin": item.origin,
-                    "allowed_origins": item.allowed_origins,
-                    "identifier": item.identifier,
-                    "identifier_type": item.identifier_type,
-                    "secret": item.secret,
+        let inner = self.inner();
+        let items = inner.list_items().map_err(|error| error.to_string())?;
+        let mut out = Vec::new();
+        for meta in items {
+            let secret = inner
+                .resolve_secret(&meta.id)
+                .map(|map| {
+                    Value::Object(
+                        map.into_iter()
+                            .map(|(key, value)| (key, Value::String(value)))
+                            .collect(),
+                    )
                 })
-            })
-            .collect();
-        let text = serde_json::to_string_pretty(&json!({"version": 1, "items": entries}))
-            .map_err(|error| error.to_string())?;
-        let temporary = self.path.with_file_name(format!(
-            ".items.{}.{}.tmp",
-            std::process::id(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&temporary, text.as_bytes()).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+                .unwrap_or(Value::Null);
+            out.push(Self::to_item(meta, secret));
         }
-        std::fs::rename(&temporary, &self.path).map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            error.to_string()
-        })
+        Ok(out)
+    }
+
+    /// Programmatic insertion used by tests and `hermes vault add`-style callers.
+    pub fn add_item(&self, item: VaultItem) -> Result<(), String> {
+        let origin = if item.origin.trim().is_empty() {
+            None
+        } else {
+            Some(item.origin.as_str())
+        };
+        if item.kind == "login" {
+            let mut secret = item.secret.as_object().cloned().unwrap_or_default();
+            let identifier = item
+                .identifier
+                .clone()
+                .or_else(|| {
+                    secret
+                        .get("identifier")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            let identifier_type = item.identifier_type.clone().unwrap_or_else(|| {
+                if identifier.contains('@') {
+                    "email".to_owned()
+                } else {
+                    "username".to_owned()
+                }
+            });
+            secret.insert("identifier_type".to_owned(), Value::String(identifier_type));
+            secret.insert("identifier".to_owned(), Value::String(identifier));
+            self.inner()
+                .add_item_with_id(
+                    &item.handle,
+                    &item.kind,
+                    &item.label,
+                    &Value::Object(secret),
+                    origin,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        } else {
+            self.inner()
+                .add_item_with_id(&item.handle, &item.kind, &item.label, &item.secret, origin)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
     }
 
     pub fn add_login(
@@ -166,16 +158,15 @@ impl VaultStore {
         } else {
             "username"
         };
-        self.add_item(VaultItem {
-            handle: handle.to_owned(),
-            kind: "login".to_owned(),
-            label: label.to_owned(),
-            origin: origin.clone(),
-            allowed_origins: vec![origin],
-            identifier: Some(identifier.to_owned()),
-            identifier_type: Some(identifier_type.to_owned()),
-            secret: json!({"identifier": identifier, "password": password}),
-        })
+        let secret = json!({
+            "identifier_type": identifier_type,
+            "identifier": identifier,
+            "password": password,
+        });
+        self.inner()
+            .add_item_with_id(handle, "login", label, &secret, Some(&origin))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -211,46 +202,6 @@ pub fn allowed_origins(item: &VaultItem) -> Vec<String> {
         }
     }
     origins
-}
-
-fn js_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
-}
-
-fn login_fill_script(identifier: &str, password: &str, expected_origin: &str) -> String {
-    format!(
-        r#"(() => {{
-  const expected = {expected};
-  const actualOrigin = window.location.origin;
-  if (String(actualOrigin).toLowerCase() !== expected) {{
-    return JSON.stringify({{error_type: "origin_mismatch", origin: actualOrigin}});
-  }}
-  const setValue = (el, value) => {{
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-    setter.call(el, value);
-    el.dispatchEvent(new Event("input", {{bubbles: true}}));
-    el.dispatchEvent(new Event("change", {{bubbles: true}}));
-  }};
-  const passwordInput = document.querySelector('input[type="password"]');
-  if (!passwordInput) {{
-    return JSON.stringify({{error_type: "no_password_field", origin: actualOrigin}});
-  }}
-  let identifierInput = document.querySelector('input[autocomplete="username"], input[type="email"], input[name*="user" i], input[name*="email" i], input[id*="user" i], input[id*="email" i], input[type="text"]');
-  const filled = [];
-  let identifierFilled = false;
-  if (identifierInput) {{
-    setValue(identifierInput, {identifier});
-    filled.push("identifier");
-    identifierFilled = true;
-  }}
-  setValue(passwordInput, {password});
-  filled.push("password");
-  return JSON.stringify({{origin: actualOrigin, filled_fields: filled, identifier_filled: identifierFilled}});
-}})()"#,
-        expected = js_string(expected_origin),
-        identifier = js_string(identifier),
-        password = js_string(password),
-    )
 }
 
 async fn current_page_url(
@@ -292,68 +243,130 @@ async fn current_page_url(
     Ok((target_id, href.to_owned()))
 }
 
+fn parse_page_payload(result: &Value) -> Value {
+    let raw = result
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    serde_json::from_str(raw).unwrap_or(Value::Null)
+}
+
+async fn check_page_origin(
+    profile: &Path,
+    handle: &str,
+    endpoint: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<(ConfigVaultStore, VaultItemMeta, CdpClient, String, String), Value> {
+    let store = ConfigVaultStore::new(profile);
+    let meta = match store.get_meta(handle) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => {
+            return Err(json!({
+                "success": false,
+                "error_type": "unknown_handle",
+                "error": format!("No vault item named {handle:?}.")
+            }));
+        }
+        Err(error) => {
+            return Err(json!({
+                "success": false,
+                "error_type": "vault_error",
+                "error": error.to_string()
+            }));
+        }
+    };
+    if meta.kind != "login" {
+        return Err(json!({
+            "success": false,
+            "error_type": "unsupported_kind",
+            "error": "This bounded vault slice fills saved logins only."
+        }));
+    }
+    let allowed = meta.fill_origins();
+    if allowed.is_empty() {
+        return Err(json!({
+            "success": false,
+            "error_type": "no_origin",
+            "error": "Vault item has no bound origin; credentials are filled only on the site they were saved for."
+        }));
+    }
+    let Some(endpoint) = endpoint else {
+        return Err(json!({
+            "success": false,
+            "error_type": "supervisor_required",
+            "error": "Vault fill requires a reachable supervised CDP browser session. Open the page with browser_exec first."
+        }));
+    };
+    let client = match CdpClient::connect(endpoint, timeout).await {
+        Ok(client) => client,
+        Err(error) => {
+            return Err(json!({
+                "success": false,
+                "error_type": "supervisor_required",
+                "error": crate::redact::redact_sensitive_text(&error, true)
+            }));
+        }
+    };
+    let (target_id, href) = match current_page_url(&client, timeout).await {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(json!({
+                "success": false,
+                "error_type": "eval_failed",
+                "error": crate::redact::redact_sensitive_text(&error, true)
+            }));
+        }
+    };
+    let Some(actual_origin) = normalize_origin(&href) else {
+        return Err(json!({
+            "success": false,
+            "error_type": "no_page",
+            "error": "Could not determine the current page origin. Navigate to the login page first."
+        }));
+    };
+    if !allowed.contains(&actual_origin) {
+        return Err(json!({
+            "success": false,
+            "error_type": "origin_mismatch",
+            "error": format!("Refused: current page origin ({actual_origin}) does not match the vault item's bound origin(s) ({}).", allowed.join(", "))
+        }));
+    }
+    Ok((store, meta, client, target_id, actual_origin))
+}
+
 pub async fn vault_fill(
     profile: &Path,
     handle: &str,
     endpoint: Option<&str>,
     timeout: std::time::Duration,
 ) -> String {
-    let store = VaultStore::new(profile);
-    let items = match store.list() {
-        Ok(items) => items,
-        Err(error) => return json!({"success": false, "error": error}).to_string(),
-    };
-    let Some(item) = items.into_iter().find(|item| item.handle == handle) else {
-        return json!({"success": false, "error_type": "unknown_handle", "error": format!("No vault item named {handle:?}.")}).to_string();
-    };
-    if item.kind != "login" {
-        return json!({"success": false, "error_type": "unsupported_kind", "error": "This bounded vault slice fills saved logins only."}).to_string();
-    }
-    let allowed = allowed_origins(&item);
-    if allowed.is_empty() {
-        return json!({"success": false, "error_type": "no_origin", "error": "Vault item has no bound origin; credentials are filled only on the site they were saved for."}).to_string();
-    }
-    let Some(endpoint) = endpoint else {
-        return json!({"success": false, "error_type": "supervisor_required", "error": "Vault fill requires a reachable supervised CDP browser session. Open the page with browser_exec first."}).to_string();
-    };
-    let client = match CdpClient::connect(endpoint, timeout).await {
-        Ok(client) => client,
+    let (store, meta, client, target_id, actual_origin) =
+        match check_page_origin(profile, handle, endpoint, timeout).await {
+            Ok(value) => value,
+            Err(refusal) => return refusal.to_string(),
+        };
+    // The origin guard passed; only now resolve the secret payload.
+    let secret = match store.resolve_secret(handle) {
+        Ok(secret) => secret,
         Err(error) => {
-            return json!({"success": false, "error_type": "supervisor_required", "error": crate::redact::redact_sensitive_text(&error, true)}).to_string();
+            return json!({
+                "success": false,
+                "error_type": "vault_error",
+                "error": error.to_string()
+            })
+            .to_string();
         }
     };
-    let (target_id, href) = match current_page_url(&client, timeout).await {
-        Ok(value) => value,
-        Err(error) => {
-            return json!({"success": false, "error_type": "eval_failed", "error": crate::redact::redact_sensitive_text(&error, true)}).to_string();
-        }
-    };
-    let Some(actual_origin) = normalize_origin(&href) else {
-        return json!({"success": false, "error_type": "no_page", "error": "Could not determine the current page origin. Navigate to the login page first."}).to_string();
-    };
-    if !allowed.contains(&actual_origin) {
-        return json!({
-            "success": false,
-            "error_type": "origin_mismatch",
-            "error": format!("Refused: current page origin ({actual_origin}) does not match the vault item's bound origin(s) ({}).", allowed.join(", "))
-        })
-        .to_string();
-    }
-    let identifier = item
-        .secret
-        .get("identifier")
-        .and_then(Value::as_str)
-        .or(item.identifier.as_deref())
-        .unwrap_or("");
-    let password = item
-        .secret
-        .get("password")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let identifier = meta
+        .identifier
+        .clone()
+        .or_else(|| secret.get("identifier").cloned())
+        .unwrap_or_default();
+    let password = secret.get("password").cloned().unwrap_or_default();
     if password.is_empty() {
         return json!({"success": false, "error_type": "no_secret", "error": "Vault item has no saved password."}).to_string();
     }
-    let expression = login_fill_script(identifier, password, &actual_origin);
+    let expression = config_vault::login_fill_script(&identifier, &password, &actual_origin);
     let result = match client
         .call(
             "Runtime.evaluate",
@@ -369,11 +382,7 @@ pub async fn vault_fill(
             return json!({"success": false, "error_type": "eval_failed", "error": "The browser could not run the vault script."}).to_string();
         }
     };
-    let raw = result
-        .pointer("/result/value")
-        .and_then(Value::as_str)
-        .unwrap_or("{}");
-    let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let parsed = parse_page_payload(&result);
     if let Some(error_type) = parsed.get("error_type").and_then(Value::as_str) {
         return json!({"success": false, "error_type": error_type, "error": "Vault fill was refused by the page guard."}).to_string();
     }
@@ -395,9 +404,99 @@ pub async fn vault_fill(
     .to_string()
 }
 
+/// Mint a TOTP code for a saved login and type it into the page's one-time-code control. The
+/// code is never returned in the tool result.
+pub async fn vault_enter_code(
+    profile: &Path,
+    handle: &str,
+    endpoint: Option<&str>,
+    timeout: std::time::Duration,
+) -> String {
+    let (store, meta, client, target_id, actual_origin) =
+        match check_page_origin(profile, handle, endpoint, timeout).await {
+            Ok(value) => value,
+            Err(refusal) => return refusal.to_string(),
+        };
+    if !meta.has_otp {
+        return json!({
+            "success": false,
+            "error_type": "no_otp",
+            "error": "This login has no saved authenticator key; ask the user for the one-time code."
+        })
+        .to_string();
+    }
+    let secret = match store.resolve_secret(handle) {
+        Ok(secret) => secret,
+        Err(error) => {
+            return json!({
+                "success": false,
+                "error_type": "vault_error",
+                "error": error.to_string()
+            })
+            .to_string();
+        }
+    };
+    let Some(seed) = secret.get("otp_secret") else {
+        return json!({"success": false, "error_type": "no_otp", "error": "This login has no saved authenticator key."}).to_string();
+    };
+    let code = match config_vault::totp_now(seed, None) {
+        Ok(code) => code,
+        Err(_) => {
+            return json!({"success": false, "error_type": "no_otp", "error": "The saved authenticator key could not be used."}).to_string();
+        }
+    };
+    let expected = serde_json::to_string(&actual_origin).unwrap_or_else(|_| "\"\"".to_owned());
+    let code_js = serde_json::to_string(&code).unwrap_or_else(|_| "\"\"".to_owned());
+    let expression = format!(
+        r#"(() => {{
+  const actualOrigin = window.location.origin;
+  if (String(actualOrigin).toLowerCase() !== {expected}) {{
+    return JSON.stringify({{error_type: "origin_mismatch", origin: actualOrigin}});
+  }}
+  const codeInput = document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="code" i], input[id*="otp" i], input[id*="code" i], input[type="tel"]');
+  if (!codeInput) {{
+    return JSON.stringify({{error_type: "no_code_field", origin: actualOrigin}});
+  }}
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  setter.call(codeInput, {code_js});
+  codeInput.dispatchEvent(new Event("input", {{bubbles: true}}));
+  codeInput.dispatchEvent(new Event("change", {{bubbles: true}}));
+  return JSON.stringify({{origin: actualOrigin, filled: true}});
+}})()"#,
+        expected = expected,
+        code_js = code_js,
+    );
+    let result = match client
+        .call(
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue": true}),
+            Some(&target_id),
+            timeout,
+            None,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            return json!({"success": false, "error_type": "eval_failed", "error": "The browser could not run the vault script."}).to_string();
+        }
+    };
+    let parsed = parse_page_payload(&result);
+    if let Some(error_type) = parsed.get("error_type").and_then(Value::as_str) {
+        return json!({"success": false, "error_type": error_type, "error": "One-time-code entry was refused by the page guard."}).to_string();
+    }
+    json!({
+        "success": true,
+        "kind": "login",
+        "origin": actual_origin,
+        "code_entered": true,
+    })
+    .to_string()
+}
+
 pub fn vault_list(profile: &Path) -> String {
     let store = VaultStore::new(profile);
-    match store.list() {
+    match store.list_metadata() {
         Ok(items) => {
             let mut entries = Vec::new();
             for item in items {
@@ -445,22 +544,28 @@ pub async fn handle_vault(
             let handle = args.get("handle").and_then(Value::as_str).unwrap_or("");
             vault_fill(profile, handle, endpoint, timeout).await
         }
+        "enter_code" => {
+            let handle = args.get("handle").and_then(Value::as_str).unwrap_or("");
+            if handle.is_empty() {
+                return json!({
+                    "success": false,
+                    "error_type": "unknown_handle",
+                    "error": "enter_code requires a saved login handle."
+                })
+                .to_string();
+            }
+            vault_enter_code(profile, handle, endpoint, timeout).await
+        }
         "save_login" => json!({
             "success": false,
             "error_type": "prompt_unavailable",
             "error": "This session has no masked credential prompt surface. Ask the user to add the login via `hermes vault add` / the desktop settings, then retry."
         })
         .to_string(),
-        "enter_code" => json!({
-            "success": false,
-            "error_type": "prompt_unavailable",
-            "error": "One-time-code minting/prompting is not ported in this bounded vault slice."
-        })
-        .to_string(),
         "unlock" => json!({
             "success": false,
             "error_type": "unlock_unavailable",
-            "error": "External password managers are not ported in this bounded vault slice."
+            "error": "External password manager unlock is available through `hermes vault unlock` / vault.unlock RPC; this tool has no master-password prompt surface."
         })
         .to_string(),
         other => json!({
@@ -514,6 +619,10 @@ mod tests {
         let listed = vault_list(temp.path());
         assert!(!listed.contains("hunter2"));
         assert!(listed.contains("login-1"));
+        let metadata = store.list_metadata().unwrap();
+        assert!(metadata[0].secret.is_null());
+        let encrypted = std::fs::read_to_string(store.store_path()).unwrap();
+        assert!(!encrypted.contains("hunter2"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

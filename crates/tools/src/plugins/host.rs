@@ -42,8 +42,8 @@ use crate::registry::{self, EffectClass};
 use hermes_runtime::TurnHooks;
 
 use super::manifest::{
-    PluginDiscoveryOptions, PluginManifest, discover_plugins_with_options, enabled_selection,
-    is_enabled, load_order,
+    PluginDiscoveryOptions, PluginManifest, current_platform, discover_plugins_with_options,
+    enabled_selection, is_enabled, load_order,
 };
 use super::worker::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_LOAD_TIMEOUT, DEFAULT_RESTART_BUDGET, DEFAULT_RESTART_WINDOW,
@@ -557,9 +557,26 @@ impl PluginHost {
         let mut to_load: Vec<PluginManifest> = Vec::new();
         if options.isolation == IsolationMode::Host {
             let (enabled, disabled) = enabled_selection(&config);
+            let current_platform = current_platform();
             let selected: Vec<PluginManifest> = manifests
                 .into_iter()
                 .filter(|manifest| is_enabled(manifest, &enabled, &disabled))
+                .filter(|manifest| {
+                    if manifest.supports_platform(&current_platform) {
+                        return true;
+                    }
+                    diagnostic_messages.push(format!(
+                        "Plugin '{}' is unavailable on {}; supported platforms: {}; skipped",
+                        manifest.name,
+                        current_platform,
+                        if manifest.platforms.is_empty() {
+                            "(all)".to_owned()
+                        } else {
+                            manifest.platforms.join(", ")
+                        }
+                    ));
+                    false
+                })
                 .collect();
             if !selected.is_empty() {
                 let (order, order_diagnostics) = load_order(&selected);
@@ -2442,6 +2459,7 @@ fn load_params(manifest: &PluginManifest) -> Value {
             "path": manifest.dir.to_string_lossy(),
             "key": manifest.key,
             "kind": manifest.kind,
+            "platforms": manifest.platforms,
             "python_runtime": manifest.python_runtime,
         },
     })
@@ -2627,18 +2645,13 @@ fn block_directive(message: &str) -> Value {
     })
 }
 
-/// Load a profile's plugin host and attach its platform-allowed tools and read-only skills to
-/// `tools` (shared by gateway/RPC turn preparation). Returns the host so the caller keeps the
-/// worker alive for the turn; discovery/load failures leave `tools` unchanged.
-pub async fn attach_profile_plugins(
-    profile: &Path,
+/// Attach a loaded plugin host's platform-allowed tools and read-only skills to `tools`
+/// (shared by gateway/RPC turn preparation). The host must stay alive for the turn.
+pub async fn attach_host_to_tools(
+    host: &Arc<PluginHost>,
     platform: &str,
     mut tools: crate::Tools,
-) -> (crate::Tools, Option<Arc<PluginHost>>) {
-    let host = match PluginHost::load_profile(profile).await {
-        Ok(host) => Arc::new(host),
-        Err(_) => return (tools, None),
-    };
+) -> crate::Tools {
     let plugin_tools = host.plugin_tools_for_platform(platform).await;
     if !plugin_tools.is_empty() {
         tools = tools.with_plugin_tools(plugin_tools);
@@ -2659,6 +2672,22 @@ pub async fn attach_profile_plugins(
     if !plugin_skills.is_empty() {
         tools = tools.with_plugin_skills(plugin_skills);
     }
+    tools
+}
+
+/// Load a profile's plugin host and attach its platform-allowed tools and read-only skills to
+/// `tools` (shared by gateway/RPC turn preparation). Returns the host so the caller keeps the
+/// worker alive for the turn; discovery/load failures leave `tools` unchanged.
+pub async fn attach_profile_plugins(
+    profile: &Path,
+    platform: &str,
+    tools: crate::Tools,
+) -> (crate::Tools, Option<Arc<PluginHost>>) {
+    let host = match PluginHost::load_profile(profile).await {
+        Ok(host) => Arc::new(host),
+        Err(_) => return (tools, None),
+    };
+    let tools = attach_host_to_tools(&host, platform, tools).await;
     (tools, Some(host))
 }
 

@@ -65,6 +65,10 @@ pub struct SupervisorPolicy {
     pub circuit_backoff_max: Duration,
     pub default_keepalive: Duration,
     pub parked_backoff_max: Duration,
+    /// Per-server connect retry cooldown base/max after a failed connect attempt
+    /// (upstream 30s doubling to 600s).
+    pub connect_retry_base: Duration,
+    pub connect_retry_max: Duration,
 }
 
 impl Default for SupervisorPolicy {
@@ -75,6 +79,8 @@ impl Default for SupervisorPolicy {
             circuit_backoff_max: Duration::from_secs(60),
             default_keepalive: Duration::from_secs(300),
             parked_backoff_max: Duration::from_secs(3600),
+            connect_retry_base: Duration::from_secs(30),
+            connect_retry_max: Duration::from_secs(600),
         }
     }
 }
@@ -88,6 +94,9 @@ pub enum MaintenanceAction {
     Recycled(String),
     Revived,
     ProbeFailed(String),
+    /// The parked self-probe was skipped because the server is disabled or removed in the
+    /// profile's current config.
+    ConfigDisabled,
 }
 
 #[derive(Clone, Debug)]
@@ -608,6 +617,48 @@ impl SupervisedServer {
         None
     }
 
+    /// True unless the server's profile config exists and no longer enables this server.
+    /// Missing/unreadable config files are left alone so embedders/tests without a profile
+    /// file keep working; an authoritative config that removed/disabled the entry gates
+    /// parked self-probes.
+    fn config_allows_probe(&self) -> bool {
+        let Some(home) = self.config.hermes_home.as_deref() else {
+            return true;
+        };
+        let path = home.join("config.yaml");
+        if !path.is_file() {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return true;
+        };
+        let Ok(config) = hermes_config::document::parse_document(&text) else {
+            return true;
+        };
+        let Ok(Some(Value::Object(servers))) =
+            hermes_config::document::get_path(&config, "mcp_servers")
+        else {
+            return false;
+        };
+        let Some(entry) = servers.get(&self.name) else {
+            return false;
+        };
+        let boolish = |value: Option<&Value>, default: bool| match value {
+            None | Some(Value::Null) => default,
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+                "false" | "0" | "no" | "off" => false,
+                "true" | "1" | "yes" | "on" => true,
+                _ => default,
+            },
+            Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
+            Some(_) => default,
+        };
+        let enabled = boolish(entry.get("enabled"), true);
+        let disabled = boolish(entry.get("disabled"), false);
+        enabled && !disabled
+    }
+
     /// Probe the session: `ping` first (optional in MCP); on method-not-found or timeout with a
     /// tools capability, fall back to `list_tools` and latch `ping_unsupported` for this connection.
     async fn keepalive_probe_client(&self, client: &Arc<McpClient>) -> Result<(), McpError> {
@@ -712,6 +763,15 @@ impl SupervisedServer {
                 .is_some_and(|probe| now >= probe);
             if !due {
                 return MaintenanceAction::Idle;
+            }
+            if !self.config_allows_probe() {
+                let mut inner = self
+                    .inner
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner.next_probe_at =
+                    Some(now + self.parked_probe_delay(inner.parked_probe_failures));
+                return MaintenanceAction::ConfigDisabled;
             }
             match self.reconnect().await {
                 Ok(()) => {
@@ -1224,6 +1284,48 @@ struct SupervisorInner {
     options: Mutex<ClientOptions>,
     policy: Mutex<SupervisorPolicy>,
     timers: Arc<dyn SupervisorTimers>,
+    /// Per-server connect retry cooldown: `(consecutive_failures, retry_after_monotonic)`.
+    connect_state: Mutex<BTreeMap<String, (u32, Option<Duration>)>>,
+}
+
+impl SupervisorInner {
+    fn connect_cooldown_remaining(&self, name: &str) -> Option<Duration> {
+        let state = self
+            .connect_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, retry_after) = state.get(name)?;
+        let now = self.timers.now();
+        retry_after
+            .filter(|deadline| *deadline > now)
+            .map(|deadline| deadline - now)
+    }
+
+    fn record_connect_failure(&self, name: &str) {
+        let policy = self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let now = self.timers.now();
+        let mut state = self
+            .connect_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = state.entry(name.to_owned()).or_insert((0, None));
+        entry.0 = entry.0.saturating_add(1);
+        let base = policy.connect_retry_base.as_secs_f64().max(0.0);
+        let max = policy.connect_retry_max.as_secs_f64().max(base);
+        let delay = (base * 2.0_f64.powi(entry.0.saturating_sub(1).min(20) as i32)).min(max);
+        entry.1 = Some(now + Duration::from_secs_f64(delay));
+    }
+
+    fn clear_connect_failure(&self, name: &str) {
+        self.connect_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name);
+    }
 }
 
 /// Multi-server supervisor with bounded connect concurrency.
@@ -1252,6 +1354,7 @@ impl McpSupervisor {
                 options: Mutex::new(ClientOptions::default()),
                 policy: Mutex::new(SupervisorPolicy::default()),
                 timers,
+                connect_state: Mutex::default(),
             }),
         }
     }
@@ -1301,8 +1404,45 @@ impl McpSupervisor {
             .collect()
     }
 
+    /// Clear one server's connect retry cooldown (explicit reload/retry).
+    pub fn reset_connect_cooldown(&self, name: &str) {
+        self.inner.clear_connect_failure(name);
+    }
+
+    /// Consecutive failed connect attempts recorded for `name` since its last success.
+    pub fn connect_failures(&self, name: &str) -> u32 {
+        self.inner
+            .connect_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .map_or(0, |(failures, _)| *failures)
+    }
+
+    /// Remaining connect retry cooldown, or `None` when a connect is allowed now.
+    pub fn connect_cooldown_remaining(&self, name: &str) -> Option<Duration> {
+        self.inner.connect_cooldown_remaining(name)
+    }
+
+    /// Snapshot all live supervised servers keyed by name.
+    pub fn snapshots(&self) -> BTreeMap<String, SupervisedServerSnapshot> {
+        self.inner
+            .servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(name, server)| (name.clone(), server.snapshot()))
+            .collect()
+    }
+
     /// Connect one configured server and replace any existing connection of the same name.
     pub async fn connect(&self, name: &str) -> Result<Arc<SupervisedServer>, String> {
+        if let Some(remaining) = self.inner.connect_cooldown_remaining(name) {
+            return Err(format!(
+                "MCP server '{name}' is in connect retry cooldown for {:.1}s",
+                remaining.as_secs_f64()
+            ));
+        }
         let config = self
             .inner
             .configs
@@ -1328,9 +1468,18 @@ impl McpSupervisor {
             old.shutdown().await;
         }
         let server =
-            SupervisedServer::connect_named(name.to_owned(), config, options, timers, policy)
+            match SupervisedServer::connect_named(name.to_owned(), config, options, timers, policy)
                 .await
-                .map_err(|error| error.to_string())?;
+            {
+                Ok(server) => {
+                    self.inner.clear_connect_failure(name);
+                    server
+                }
+                Err(error) => {
+                    self.inner.record_connect_failure(name);
+                    return Err(error.to_string());
+                }
+            };
         self.inner
             .servers
             .lock()
@@ -1340,7 +1489,8 @@ impl McpSupervisor {
     }
 
     /// Connect all registered servers with at most `max_concurrent` in flight. Results are
-    /// returned in server-name order; one failure never aborts the others.
+    /// returned in server-name order; one failure never aborts the others. Servers inside
+    /// their connect retry cooldown are skipped without spawning.
     pub async fn connect_all(&self, max_concurrent: usize) -> Vec<(String, Result<(), String>)> {
         let entries: Vec<(String, ServerConfig)> = self
             .inner
@@ -1365,7 +1515,18 @@ impl McpSupervisor {
         let timers = Arc::clone(&self.inner.timers);
         let semaphore = Arc::new(Semaphore::new(max_concurrent.max(1)));
         let mut handles = Vec::new();
+        let mut results = Vec::new();
         for (name, config) in entries {
+            if let Some(remaining) = self.inner.connect_cooldown_remaining(&name) {
+                results.push((
+                    name.clone(),
+                    Err(format!(
+                        "MCP server '{name}' is in connect retry cooldown for {:.1}s",
+                        remaining.as_secs_f64()
+                    )),
+                ));
+                continue;
+            }
             let semaphore = Arc::clone(&semaphore);
             let inner = Arc::clone(&self.inner);
             let options = options.clone();
@@ -1383,6 +1544,7 @@ impl McpSupervisor {
                 .await
                 {
                     Ok(server) => {
+                        inner.clear_connect_failure(&name);
                         let old = inner
                             .servers
                             .lock()
@@ -1393,12 +1555,14 @@ impl McpSupervisor {
                         }
                         Ok(())
                     }
-                    Err(error) => Err(error.to_string()),
+                    Err(error) => {
+                        inner.record_connect_failure(&name);
+                        Err(error.to_string())
+                    }
                 };
                 (name, result)
             }));
         }
-        let mut results = Vec::new();
         for handle in handles {
             match handle.await {
                 Ok(entry) => results.push(entry),
@@ -1416,7 +1580,84 @@ impl McpSupervisor {
         let server = self
             .server(name)
             .ok_or_else(|| format!("MCP server '{name}' is not connected"))?;
-        server.reconnect().await.map_err(|error| error.to_string())
+        self.inner.clear_connect_failure(name);
+        match server.reconnect().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.inner.record_connect_failure(name);
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// Reconnect every live server with a bounded concurrency cap, isolating failures.
+    pub async fn reconnect_all(&self, max_concurrent: usize) -> Vec<(String, Result<(), String>)> {
+        let servers: Vec<(String, Arc<SupervisedServer>)> = {
+            let guard = self
+                .inner
+                .servers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .iter()
+                .map(|(name, server)| (name.clone(), Arc::clone(server)))
+                .collect()
+        };
+        let semaphore = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        let mut handles = Vec::new();
+        for (name, server) in servers {
+            let semaphore = Arc::clone(&semaphore);
+            let inner = Arc::clone(&self.inner);
+            handles.push(tokio::spawn(async move {
+                let _permit = semaphore.acquire().await;
+                let result = match server.reconnect().await {
+                    Ok(()) => {
+                        inner.clear_connect_failure(&name);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        inner.record_connect_failure(&name);
+                        Err(error.to_string())
+                    }
+                };
+                (name, result)
+            }));
+        }
+        let mut results = Vec::new();
+        for handle in handles {
+            match handle.await {
+                Ok(entry) => results.push(entry),
+                Err(error) => results.push((
+                    "<join-error>".to_owned(),
+                    Err(format!("supervisor reconnect task failed: {error}")),
+                )),
+            }
+        }
+        results.sort_by(|left, right| left.0.cmp(&right.0));
+        results
+    }
+
+    /// Remove one server from the supervisor (config and live connection).
+    pub async fn remove_server(&self, name: &str) -> bool {
+        self.inner.clear_connect_failure(name);
+        let removed_config = self
+            .inner
+            .configs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name)
+            .is_some();
+        let removed_server = self
+            .inner
+            .servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name);
+        if let Some(server) = removed_server {
+            server.shutdown().await;
+            return true;
+        }
+        removed_config
     }
 
     pub async fn call_tool(

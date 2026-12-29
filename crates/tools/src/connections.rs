@@ -1039,6 +1039,7 @@ mod tests {
             },
             install: None,
             post_install: String::new(),
+            suggest: None,
             manifest_path: profile.join("manifest.yaml"),
         };
         let error = install_catalog_server(profile, &entry).unwrap_err();

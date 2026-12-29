@@ -662,3 +662,157 @@ fn update_and_repair_run_pre_update_snapshot_config_migration_and_service_restar
         .count();
     assert_eq!(remaining, 1);
 }
+
+fn make_state_db(path: &Path, rows: usize) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, content TEXT);",
+    )
+    .unwrap();
+    for index in 0..rows {
+        conn.execute(
+            "INSERT INTO sessions (name) VALUES (?1)",
+            [format!("s{index}")],
+        )
+        .unwrap();
+    }
+    conn.execute("INSERT INTO messages (content) VALUES ('hello')", [])
+        .unwrap();
+}
+
+#[test]
+fn update_hooks_create_state_db_emergency_snapshots_and_guard_corruption() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("config.yaml"),
+        "model:\n  default: hook-model\n_config_version: 55\n",
+    )
+    .unwrap();
+    make_state_db(&state.join("state.db"), 5);
+    std::fs::create_dir_all(state.join("profiles/work")).unwrap();
+    std::fs::write(
+        state.join("profiles/work/config.yaml"),
+        "model:\n  default: work\n_config_version: 55\n",
+    )
+    .unwrap();
+    make_state_db(&state.join("profiles/work/state.db"), 3);
+    let home = user_home(&state);
+
+    let install = temporary.path().join("install");
+    let target = install.join("hermes");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::write(&target, b"old-binary").unwrap();
+    let artifact_path = temporary.path().join("hermes-new");
+    let artifact_bytes = b"state-db-hook-artifact".to_vec();
+    std::fs::write(&artifact_path, &artifact_bytes).unwrap();
+    let metadata_path = temporary.path().join("metadata.json");
+    std::fs::write(
+        &metadata_path,
+        serde_json::json!({
+            "version": "9.9.9",
+            "channel": "stable",
+            "artifact": {
+                "target": "hermes",
+                "path": artifact_path.display().to_string(),
+                "sha256": sha256_hex(&artifact_bytes),
+                "size": artifact_bytes.len(),
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let applied = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .args([
+            "update",
+            "--yes",
+            "--metadata",
+            metadata_path.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap();
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    let text = stdout(&applied);
+    assert!(
+        text.contains("Pre-update state.db backup (default home):"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Pre-update state.db backup (profile work):"),
+        "{text}"
+    );
+    let snapshots = |dir: &Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("state.db.pre-update-emergency-") && name.ends_with(".bak")
+                    })
+            })
+            .collect()
+    };
+    let root_snapshots = snapshots(&state);
+    let profile_snapshots = snapshots(&state.join("profiles/work"));
+    assert_eq!(root_snapshots.len(), 1);
+    assert_eq!(profile_snapshots.len(), 1);
+    let conn = rusqlite::Connection::open(&root_snapshots[0]).unwrap();
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 5);
+    let conn = rusqlite::Connection::open(state.join("state.db")).unwrap();
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 5);
+    drop(conn);
+    assert_eq!(std::fs::read(&target).unwrap(), artifact_bytes);
+
+    // A corrupt DB at update time is reported by the post-update guard and never replaced by
+    // an unrelated older snapshot.
+    std::fs::write(&target, b"corrupted").unwrap();
+    std::fs::write(state.join("state.db"), b"\x00".repeat(4096)).unwrap();
+    let repaired = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .args([
+            "update",
+            "--repair",
+            "--yes",
+            "--metadata",
+            metadata_path.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap();
+    assert!(repaired.status.success(), "{}", stderr(&repaired));
+    let text = stdout(&repaired);
+    assert!(
+        text.contains("state.db is corrupted after update (default home)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("No state.db snapshot from this update"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(state.join("state.db")).unwrap(),
+        vec![0u8; 4096]
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), artifact_bytes);
+}

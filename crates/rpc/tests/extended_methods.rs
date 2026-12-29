@@ -947,9 +947,14 @@ impl TurnRunner for BlockingRunner {
         })
     }
 
-    async fn finalize_session(&self, session_id: &str, _source: &str) -> Vec<String> {
-        self.finalized.lock().unwrap().push(session_id.to_owned());
-        vec!["finalize note".to_owned()]
+    async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        if name == "on_session_finalize" {
+            if let Some(session_id) = payload.get("session_id").and_then(Value::as_str) {
+                self.finalized.lock().unwrap().push(session_id.to_owned());
+            }
+            return vec![Value::String("finalize note".to_owned())];
+        }
+        Vec::new()
     }
 }
 

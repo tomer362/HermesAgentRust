@@ -168,10 +168,8 @@ pub trait TurnRunner: Send + Sync {
         Vec::new()
     }
 
-    /// Invoke `on_session_finalize` plugin hooks for a closing session and return their
-    /// user-facing messages (`session.close` `messages`). Runners without plugin support
-    /// return an empty list.
-    async fn finalize_session(&self, _session_id: &str, _source: &str) -> Vec<String> {
+    /// Invoke one plugin/shell lifecycle hook for RPC session and command events.
+    async fn invoke_hook(&self, _name: &str, _payload: Value) -> Vec<Value> {
         Vec::new()
     }
 
@@ -198,6 +196,10 @@ pub struct ProfileBackend {
     subagent_runner: std::sync::Mutex<Option<Arc<HostBackgroundRunner>>>,
     /// Shared host/UI registry for server-initiated MCP sampling/elicitation requests.
     mcp_host: Option<Arc<hermes_tools::mcp::HostInteractiveRegistry>>,
+    /// `--accept-hooks` (ACP) propagated to the runtime shell-hook layer.
+    accept_hooks: bool,
+    /// Lazily loaded profile plugin/shell-hook runtime (shared by RPC turns and session hooks).
+    hook_runtime: tokio::sync::OnceCell<Arc<hermes_tools::plugins::ProfileHookRuntime>>,
 }
 
 impl ProfileBackend {
@@ -213,7 +215,35 @@ impl ProfileBackend {
             subagent_registry_slot: None,
             subagent_runner: std::sync::Mutex::new(None),
             mcp_host: None,
+            accept_hooks: false,
+            hook_runtime: tokio::sync::OnceCell::new(),
         }
+    }
+
+    pub fn with_accept_hooks(mut self, accept_hooks: bool) -> Self {
+        self.accept_hooks = accept_hooks;
+        self
+    }
+
+    /// Update `--accept-hooks` before or after fixture wiring without dropping the fixture.
+    pub fn set_accept_hooks(&mut self, accept_hooks: bool) {
+        self.accept_hooks = accept_hooks;
+    }
+
+    pub async fn hook_runtime(&self) -> Arc<hermes_tools::plugins::ProfileHookRuntime> {
+        Arc::clone(
+            self.hook_runtime
+                .get_or_init(|| async {
+                    Arc::new(
+                        hermes_tools::plugins::ProfileHookRuntime::load_profile(
+                            &self.profile_root,
+                            self.accept_hooks,
+                        )
+                        .await,
+                    )
+                })
+                .await,
+        )
     }
 
     pub fn with_fixture(mut self, fixture: PathBuf) -> Self {
@@ -336,34 +366,8 @@ impl TurnRunner for ProfileBackend {
         self.processes.drain_for_turn(session_id, false)
     }
 
-    async fn finalize_session(&self, session_id: &str, source: &str) -> Vec<String> {
-        let Ok(host) = hermes_tools::plugins::PluginHost::load_profile(&self.profile_root).await
-        else {
-            return Vec::new();
-        };
-        let results = host
-            .invoke_hook(
-                "on_session_finalize",
-                serde_json::json!({
-                    "hook_event_name": "on_session_finalize",
-                    "session_id": session_id,
-                    "platform": if source.trim().is_empty() { self.platform.as_str() } else { source },
-                }),
-            )
-            .await;
-        host.shutdown().await;
-        results
-            .into_iter()
-            .filter_map(|result| match result {
-                Value::String(text) => Some(text.trim().to_owned()),
-                Value::Object(object) => object
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(|text| text.trim().to_owned()),
-                _ => None,
-            })
-            .filter(|text| !text.is_empty())
-            .collect()
+    async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        self.hook_runtime().await.invoke_hook(name, payload).await
     }
 
     async fn compress(
@@ -618,8 +622,10 @@ impl TurnRunner for ProfileBackend {
             route,
             approval_timeout,
             clarify_timeout,
+            _plugin_runtime,
             _plugin_host,
         } = prepared;
+        let _keep_alive = (_plugin_runtime, _plugin_host);
         if let Some(prompt) = request.prompts.as_ref() {
             tools = tools.with_clarify_prompt(Arc::new(ClientClarifyPrompt {
                 prompt: Arc::clone(prompt),
@@ -700,6 +706,8 @@ struct Prepared {
     route: RouteInfo,
     approval_timeout: Duration,
     clarify_timeout: Option<Duration>,
+    /// Keeps the plugin/shell-hook runtime alive while the turn's plugin tools/hooks are in use.
+    _plugin_runtime: Arc<hermes_tools::plugins::ProfileHookRuntime>,
     /// Keeps the plugin worker alive while the turn's plugin tools/skills are in use.
     _plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
 }
@@ -949,10 +957,14 @@ impl ProfileBackend {
         let process_view = self
             .processes
             .scoped_with_session(request.session_id.as_str(), request.session_id.as_str());
-        let tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
-            .with_mcp_tools(mcp.tools);
-        let (mut tools, plugin_host) =
-            hermes_tools::plugins::attach_profile_plugins(&root, &self.platform, tools).await;
+        let plugin_runtime = self.hook_runtime().await;
+        let mut tools = plugin_runtime
+            .attach_tools(
+                &self.platform,
+                Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
+                    .with_mcp_tools(mcp.tools),
+            )
+            .await;
         if let Some(manager) = hermes_tools::checkpoints::CheckpointManager::from_profile_config(
             &root,
             &raw_config,
@@ -1226,6 +1238,17 @@ impl ProfileBackend {
                 prompt: Arc::clone(prompt),
             }));
         }
+        let mut hook_layers = plugin_runtime.turn_hook_layers();
+        if !hook_layers.is_empty() {
+            let hooks: Arc<dyn hermes_runtime::TurnHooks> = if hook_layers.len() == 1 {
+                hook_layers.remove(0)
+            } else {
+                Arc::new(hermes_tools::memory_turn::CompositeTurnHooks::new(
+                    hook_layers,
+                ))
+            };
+            tools = tools.with_turn_hooks(hooks);
+        }
         Ok(Prepared {
             session,
             model,
@@ -1239,7 +1262,8 @@ impl ProfileBackend {
             },
             approval_timeout,
             clarify_timeout,
-            _plugin_host: plugin_host,
+            _plugin_host: plugin_runtime.plugin_host().cloned(),
+            _plugin_runtime: plugin_runtime,
         })
     }
 }

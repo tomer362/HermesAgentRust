@@ -559,10 +559,11 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   assets, remote plugin catalog transport, install/enable/disable/update
   mutations, Python plugin loading and `/ds-assets/`, `/fonts/`,
   `/dashboard-plugins/` serving are not ported.
-- **Other web routers**: cron UI, MCP OAuth, files/uploads, audio,
+- **Other web routers**: cron UI, MCP server/catalog management REST routes, files/uploads, audio,
   messaging, transfer, webapp/relay, portal/cloud, curator, learning graph and
   SSH ownership routes are not ported. Ops/diagnostics/logs/analytics/git are
-  ported only to the bounded slices above.
+  ported only to the bounded slices above. MCP OAuth start/status/cancel/callback routes are
+  ported to the bounded slice above.
   Profile session fan-out/tree routes are also not ported; profile
   create/clone/list/active/delete are the bounded administration subset.
   Memory-provider status/selection/config/reset routes are ported
