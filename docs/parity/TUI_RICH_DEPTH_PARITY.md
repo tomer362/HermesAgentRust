@@ -280,9 +280,9 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   and `include_archived` listing round-trip.
 - `crates/rpc/tests/tui_completion_config.rs`: bounded `complete.path`
   workspace/context/absolute listings, theme/skin/personality/auto-resume
-  config, ready-frame skin name, hidden session listing, `session.undo`
-  prefill, quick/skill command catalog/completion/resolve/dispatch and
-  `session.most_recent` round-trips.
+  config, resolved ready-frame skin payload, hidden session listing,
+  `session.undo` prefill, quick/skill command catalog/completion/resolve/
+  dispatch and `session.most_recent` round-trips.
 - `crates/rpc/tests/todo_projection.rs`: `todo_state` on create/resume,
   `todo.updated` at turn completion, effective context fields on
   `message.complete`, and `session.stats` context parity.
@@ -318,22 +318,23 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
 - Local `/title [name]` (`session.title`), `/undo [N]` (`session.undo` for one
   turn with prefill/undo_hint, `session.mutate` rewind for N>1), `/backtrack`
   (rewind alias through `slash.exec`), `/compress` argument forms
-  (`--preview|--dry-run`, `focus <topic>`, `here [N]`, `--keep N` build a
-  `session.compress` request; bare `/compress` keeps its `slash.exec` route),
-  `/fork` (`session.branch` and switch to child), `/personality [name|none]`
-  (`config.get/set display.personality`), `/worktree` (`slash.exec`), `/skin`
-  and `/active`; `/help` and the keys panel use the branding header and list
-  the new commands/aliases. RPC `session.undo` now returns `prefill`,
-  `turns_undone` and `intent`; `config.get/set` cover `skin` and `personality`;
-  `gateway.ready` carries `skin: {"name": <display.skin|default>}`.
+  (`--preview|--dry-run`, `focus <topic>`, `here [N]`, `--keep N` send
+  `session.compress` with the raw arguments in `focus_topic`; bare `/compress`
+  keeps its `slash.exec` route), `/fork` (`session.branch` and switch to
+  child), `/personality [name|none]` (`config.get/set display.personality`),
+  `/worktree` (`slash.exec`), `/skin` and `/active`; `/help` and the keys panel
+  use the branding header and list the new commands/aliases. RPC
+  `session.undo` now returns `prefill`, `turns_undone` and `intent`;
+  `config.get/set` cover `skin` and `personality`; `gateway.ready` carries the
+  resolved skin payload from `display.skin` + `<profile>/skins/<name>.yaml`,
+  and `config.set skin` broadcasts `skin.changed`.
 - `hermes-rpc` `commands.catalog`/`complete.slash`/`command.resolve` include
   configured `quick_commands`; `command.dispatch`/`slash.exec` execute quick
   `alias` and `exec` commands (scrubbed child env, 30 s timeout, redacted
-  bounded output) and skill commands (loads the skill body through
-  `SkillsTool::view` and returns a `skill` directive with message/display/
-  notice). The TUI handles `alias` re-dispatch, `skill`/`send` expanded
-  messages with projected display text, `plugin`/`exec` output, `prefill` and
-  `notice` directives.
+  bounded output) and skill commands (loads the skill body and returns a
+  `send` directive with message, display projection and notice). The TUI
+  handles `alias` re-dispatch, `skill`/`send` expanded messages with projected
+  display text, `plugin`/`exec` output, `prefill` and `notice` directives.
 - `vault.save_login` is parsed as a two-step value prompt: identifier (typed
   visibly) then masked password; Enter submits `{"value":"{\"identifier\":…,
   \"password\":…}"}`, while Esc/empty identifier/empty password declines with
@@ -343,16 +344,18 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
 ## Remaining gaps (explicitly bounded)
 
 - Full upstream theme/skin pipeline extras remain unported: OSC 10/11
-  terminal probes, truecolor forcing, terminal default painting, user skin
-  YAML engine and i18n catalogs (local `tui-state.json` persistence,
-  `display.tui_theme`/`display.skin` config sync and gateway skin
-  colors/branding parsing are implemented; `hermes-rpc` still emits skin name
-  only without built-in color maps).
+  terminal probes, truecolor forcing, terminal default painting, built-in
+  skin color derivation engine and i18n catalogs (local `tui-state.json`
+  persistence, `display.tui_theme`/`display.skin` config sync, resolved
+  profile skin YAML payloads and gateway skin colors/branding parsing are
+  implemented).
 - Dynamic catalog discovery still lacks plugin command discovery/execution
   server-side, bundles, and retired-alias handling beyond palette hiding;
   quick commands and skill bodies execute through RPC, while plugin command
   dispatch is client-payload compatible only. `/help` reflects local commands
-  and branding header, not the full dynamic backend catalog.
+  and branding header, not the full dynamic backend catalog; `hermes-rpc`
+  `/compress` is wired through the shared manual-compress core while
+  `/worktree` still has no server handler.
 - Rich markdown beyond this subset: ANSI color passthrough, emoji presentation
   normalization, footnotes reflow, full inline image/kitty/sixel/terminal
   graphics, file/image attachments, clipboard images and startup images.

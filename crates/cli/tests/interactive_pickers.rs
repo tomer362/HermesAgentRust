@@ -891,6 +891,202 @@ async fn model_picker_nous_login_forwards_flags_and_selects_curated_model() {
 }
 
 #[test]
+fn model_picker_prints_cached_pricing_columns_and_aux_config_pins_tasks() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(
+        &state,
+        "model:\n  default: old-model\n  provider: deepseek\nauxiliary:\n  vision:\n    provider: custom\n    model: old-vision\n    base_url: https://old.example.com/v1\n    key_env: OLD_VISION_KEY\n    api_mode: codex_responses\n    timeout: 99\n    reasoning_effort: low\n  compression:\n    provider: auto\n    model: \"\"\n    timeout: 55\ndelegation:\n  provider: \"\"\n  model: \"\"\n  max_concurrent_children: 7\n",
+        "DEEPSEEK_API_KEY=sk-deepseek-test\n",
+    );
+    std::fs::write(
+        profile.join("models_dev_cache.json"),
+        json!({"deepseek": {"id": "deepseek", "name": "DeepSeek", "models": {
+            "deepseek-flash": {"id": "deepseek-flash", "tool_call": true,
+                "cost": {"input": 0.5, "output": 2.0}},
+            "deepseek-v4-pro": {"id": "deepseek-v4-pro", "tool_call": true,
+                "cost": {"input": 1.0, "output": 4.0}}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    // The provider model menu shows cached in/out per-Mtok pricing columns.
+    let priced = hermes_in(&state, &["model"], "deepseek\n1\n4\n");
+    let text = ok(&priced);
+    assert!(text.contains("$/Mtok"), "{text}");
+    assert!(text.contains("$0.50"), "{text}");
+    assert!(text.contains("$2.00"), "{text}");
+    assert!(text.contains("$1.00"), "{text}");
+    assert!(text.contains("$4.00"), "{text}");
+    assert!(
+        text.contains("Saved default model: deepseek-flash (deepseek)"),
+        "{text}"
+    );
+    // Restore the original primary route for the aux-config assertions below.
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: old-model\n  provider: deepseek\nauxiliary:\n  vision:\n    provider: custom\n    model: old-vision\n    base_url: https://old.example.com/v1\n    key_env: OLD_VISION_KEY\n    api_mode: codex_responses\n    timeout: 99\n    reasoning_effort: low\n  compression:\n    provider: auto\n    model: \"\"\n    timeout: 55\ndelegation:\n  provider: \"\"\n  model: \"\"\n  max_concurrent_children: 7\n",
+    )
+    .unwrap();
+
+    // 1 = vision task, 2 = deepseek provider, 1 = deepseek-flash model, 4 = high effort, 17 = Back.
+    let output = hermes_in(&state, &["model"], "aux-config\n1\n2\n1\n4\n17\n");
+    let text = ok(&output);
+    assert!(
+        text.contains("Auxiliary models \u{2014} side-task routing"),
+        "{text}"
+    );
+    assert!(text.contains("Configure Vision \u{2014} current: custom (old.example.com/v1) \u{b7} old-vision \u{b7} low"), "{text}");
+    assert!(
+        text.contains("Vision: deepseek \u{b7} deepseek-flash \u{b7} reasoning high"),
+        "{text}"
+    );
+    let stored = config(&profile);
+    assert_eq!(stored["model"]["default"], "old-model");
+    assert_eq!(stored["model"]["provider"], "deepseek");
+    let vision = &stored["auxiliary"]["vision"];
+    assert_eq!(vision["provider"], "deepseek");
+    assert_eq!(vision["model"], "deepseek-flash");
+    assert_eq!(vision["base_url"], "");
+    assert_eq!(vision["api_key"], "");
+    assert_eq!(vision["reasoning_effort"], "high");
+    assert_eq!(vision["timeout"], 99);
+    assert!(vision.get("key_env").is_none(), "{vision}");
+    assert!(vision.get("api_mode").is_none(), "{vision}");
+    assert_eq!(stored["delegation"]["max_concurrent_children"], 7);
+
+    // Task-level auto reset clears routing fields but keeps the timeout.
+    let reset = hermes_in(&state, &["model"], "aux-config\n1\n1\n17\n");
+    let text = ok(&reset);
+    assert!(text.contains("Vision: reset to auto."), "{text}");
+    let stored = config(&profile);
+    let vision = &stored["auxiliary"]["vision"];
+    assert_eq!(vision["provider"], "auto");
+    assert_eq!(vision["model"], "");
+    assert_eq!(vision["base_url"], "");
+    assert_eq!(vision["api_key"], "");
+    assert_eq!(vision["reasoning_effort"], "");
+    assert_eq!(vision["timeout"], 99);
+}
+
+#[test]
+fn model_aux_config_custom_endpoint_stores_env_reference_and_delegation_is_top_level() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(
+        &state,
+        "model:\n  default: keep-model\n  provider: deepseek\nmodel_catalog:\n  excluded_providers: [anthropic, openai-codex, qwen-oauth, xai-oauth, minimax-oauth, nous]\nauxiliary:\n  compression:\n    provider: auto\n    model: \"\"\n    timeout: 55\ndelegation:\n  provider: \"\"\n  model: \"\"\n  max_concurrent_children: 7\n",
+        "DEEPSEEK_API_KEY=sk-deepseek-test\n",
+    );
+
+    // Task 2 = compression, provider 3 = custom, URL, model, API key, 9 = Provider default, 17 = Back.
+    let output = hermes_in(
+        &state,
+        &["model"],
+        "aux-config\n2\n3\nhttps://aux.example.com/v1\naux-model\nsk-aux-secret\n9\n17\n",
+    );
+    let text = ok(&output);
+    assert!(
+        text.contains("Compression: custom (aux.example.com/v1) \u{b7} aux-model"),
+        "{text}"
+    );
+    let stored = config(&profile);
+    let compression = &stored["auxiliary"]["compression"];
+    assert_eq!(compression["provider"], "custom");
+    assert_eq!(compression["model"], "aux-model");
+    assert_eq!(compression["base_url"], "https://aux.example.com/v1");
+    assert_eq!(compression["api_key"], "${AUXILIARY_COMPRESSION_API_KEY}");
+    assert_eq!(compression["reasoning_effort"], "");
+    assert_eq!(compression["timeout"], 55);
+    let env = env_text(&profile);
+    assert!(
+        env.contains("AUXILIARY_COMPRESSION_API_KEY=sk-aux-secret"),
+        "{env}"
+    );
+    let config_text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(!config_text.contains("sk-aux-secret"), "{config_text}");
+
+    // Delegation routes live under top-level delegation.* and inherit-parent writes "".
+    let delegation = hermes_in(&state, &["model"], "aux-config\n15\n2\n1\n9\n17\n");
+    let text = ok(&delegation);
+    assert!(
+        text.contains("Delegation: deepseek \u{b7} deepseek-flash"),
+        "{text}"
+    );
+    let stored = config(&profile);
+    assert_eq!(stored["delegation"]["provider"], "deepseek");
+    assert_eq!(stored["delegation"]["model"], "deepseek-flash");
+    assert_eq!(stored["delegation"]["base_url"], "");
+    assert_eq!(stored["delegation"]["api_key"], "");
+    assert_eq!(stored["delegation"]["reasoning_effort"], "");
+    assert_eq!(stored["delegation"]["max_concurrent_children"], 7);
+    assert!(stored["auxiliary"].get("delegation").is_none(), "{stored}");
+
+    // memory_query_rewrite omits reasoning_effort by design: no reasoning prompt is shown.
+    let memory = hermes_in(&state, &["model"], "aux-config\n7\n2\n1\n17\n");
+    let text = ok(&memory);
+    assert!(!text.contains("Select reasoning effort:"), "{text}");
+    let stored = config(&profile);
+    let memory_cfg = &stored["auxiliary"]["memory_query_rewrite"];
+    assert_eq!(memory_cfg["provider"], "deepseek");
+    assert_eq!(memory_cfg["model"], "deepseek-flash");
+    assert!(memory_cfg.get("reasoning_effort").is_none(), "{memory_cfg}");
+}
+
+#[test]
+fn model_aux_config_reset_all_clears_routing_preserves_tuned_settings() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(
+        &state,
+        "model:\n  default: keep-model\n  provider: deepseek\nauxiliary:\n  vision:\n    provider: custom\n    model: old-vision\n    base_url: https://old.example.com/v1\n    key_env: OLD_VISION_KEY\n    api_mode: codex_responses\n    timeout: 99\n    reasoning_effort: high\n  compression:\n    provider: auto\n    model: \"\"\n    timeout: 55\n  memory_query_rewrite:\n    provider: deepseek\n    model: d\n    timeout: 8\ndelegation:\n  provider: deepseek\n  model: child\n  base_url: https://child.example.com/v1\n  key_env: CHILD_KEY\n  reasoning_effort: none\n  max_concurrent_children: 7\n",
+        "DEEPSEEK_API_KEY=sk-deepseek-test\n",
+    );
+    // Menu row 16 = Reset all to auto, 17 = Back.
+    let output = hermes_in(&state, &["model"], "aux-config\n16\n17\n");
+    let text = ok(&output);
+    assert!(
+        text.contains("Reset 3 auxiliary task(s) to auto."),
+        "{text}"
+    );
+    let stored = config(&profile);
+    let vision = &stored["auxiliary"]["vision"];
+    assert_eq!(vision["provider"], "auto");
+    assert_eq!(vision["model"], "");
+    assert_eq!(vision["base_url"], "");
+    assert_eq!(vision["api_key"].as_str().unwrap_or(""), "");
+    assert_eq!(vision["reasoning_effort"], "");
+    assert_eq!(vision["timeout"], 99);
+    assert!(vision.get("key_env").is_none(), "{vision}");
+    assert!(vision.get("api_mode").is_none(), "{vision}");
+    let compression = &stored["auxiliary"]["compression"];
+    assert_eq!(compression["provider"], "auto");
+    assert_eq!(compression["timeout"], 55);
+    let memory = &stored["auxiliary"]["memory_query_rewrite"];
+    assert_eq!(memory["provider"], "auto");
+    assert_eq!(memory["model"], "");
+    assert_eq!(memory["timeout"], 8);
+    let delegation = &stored["delegation"];
+    assert_eq!(delegation["provider"], "");
+    assert_eq!(delegation["model"], "");
+    assert_eq!(delegation["base_url"], "");
+    assert_eq!(delegation["api_key"].as_str().unwrap_or(""), "");
+    assert_eq!(delegation["reasoning_effort"], "");
+    assert_eq!(delegation["max_concurrent_children"], 7);
+    assert!(delegation.get("key_env").is_none(), "{delegation}");
+    assert!(stored["auxiliary"].get("delegation").is_none());
+
+    // Re-running reports no-op.
+    let again = hermes_in(&state, &["model"], "aux-config\n16\n17\n");
+    let text = ok(&again);
+    assert!(
+        text.contains("All auxiliary tasks were already set to auto."),
+        "{text}"
+    );
+}
+
+#[test]
 fn model_json_noninteractive_surface_remains_available() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");

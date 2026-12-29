@@ -836,3 +836,51 @@ tests.
 - IRC: live TLS integration tests, standalone out-of-process sender and scoped credential identity
   lock remain open; NickServ settle defaults to 0ms for fast tests.
 - ntfy: attachment/thread primitives do not exist upstream; standalone sender remains open.
+
+---
+
+# Discord interactive prompts and approval/Slack follow-up slice
+
+Bounded follow-up on branch `feat/discord-slack-extensions-depth`; full details and remaining gaps
+are tracked in `docs/parity/PLATFORM_EXTENSIONS_GAPS.md` and `docs/parity/GATEWAY_APPROVAL_PARITY.md`.
+
+## Implemented
+
+### Discord (`crates/gateway/src/discord/{model_picker,vault_code,interactions,recovery}.rs`, `discord.rs`)
+- **Model picker**: two-stage provider -> model `string_select` cards with up to 3 partitioned
+  model selects (75 models), Back/Cancel, requester binding, bounded per-message state, visible
+  expiry, async model-switch callback with webhook PATCH final edit and recorded `model_picker`
+  decisions.
+- **Vault-code modal**: author-only button opens a Discord modal (callback type 9); modal submit
+  (interaction type 5) validates author/expiry/input, passes the trimmed code only to the submit
+  callback, retires the card and never echoes or logs the code.
+- **Approval cards**: optional sorted numeric owner mentions (`approval_mentions` /
+  `DISCORD_APPROVAL_MENTIONS`) with explicit `allowed_mentions.users`, shared deadline line,
+  Deny-only truncation notice for commands over the 2000-char cap, and message-PATCH retirement
+  fallback when a resolved click's interaction edit fails.
+- **Private archived thread recovery**: missed-message scans list both public and private archived
+  child threads (bounded, deduplicated, refused private listing ignored).
+
+### Slack (`crates/gateway/src/slack.rs`)
+- Non-requester approval clicks post an ephemeral thread-scoped refusal and leave the request
+  pending; shared cards include the deadline line; over-cap approval commands render a Deny-only
+  card with a cut notice.
+- Configurable replay dedup TTL via `SLACK_DEDUP_TTL_SECONDS` / `dedup_ttl_seconds` (bounded to 7
+  days, default 3600s) with an injectable-clock helper for deterministic expiry tests.
+
+### Shared approval (`crates/gateway/src/approval.rs`)
+- `format_approval_deadline` and `ApprovalCard::deadline_line` share the timeout wording between
+  native Discord/Slack cards and the typed text fallback.
+
+## Tests
+- Deterministic loopback/fake-API/fake-clock tests for Discord model picker drill-down/partition/
+  refusal/expiry, vault-code modal author/forged/late/expired/code-non-disclosure, approval mentions
+  and deny-only/deadline cards, click callback failure retirement, private archived thread recovery,
+  Slack ephemeral refusal, deny-only/deadline cards and dedup TTL parsing/expiry.
+
+## Remaining gaps
+- Discord model-picker expensive-model confirmation, plan/usage labels beyond `model_labels`, and
+  `approvals.discord_prompt_timeout` UI timers remain open (shared approval registry timeout still
+  retires cards).
+- Slash-confirm decisions remain local-only; durable approval projections/coalescing/denial
+  breakers and voice-channel playback remain open as listed in the platform docs.

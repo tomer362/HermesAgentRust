@@ -7,6 +7,7 @@
 //! (`hermes_config::toolsets`, `hermes_tools::toolset_scope`). The port only knows the
 //! toolsets its registry implements.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -17,7 +18,7 @@ use hermes_config::toolsets::{
     is_platform_meta_toolset, toolset_allowed_for_platform, toolset_platform_restrictions,
 };
 use hermes_tools::registry::{Toolset, toolset_names};
-use hermes_tools::toolset_scope::DisabledToolsets;
+use hermes_tools::toolset_scope::{DisabledToolsets, tool_names_for_toolset};
 use serde_json::Value;
 
 use crate::profiles::read_config;
@@ -84,6 +85,7 @@ pub fn run(root: &Path, action: Option<ToolsAction>, summary: bool) -> Result<()
 fn list(root: &Path, platform: &str) -> Result<()> {
     let raw = read_config(root)?;
     let enabled = enabled_toolsets(&raw, platform)?;
+    let stripped = partially_stripped_toolsets(&raw, &enabled);
     println!("Built-in toolsets ({platform}):");
     for toolset in hermes_tools::registry::TOOLSETS {
         let name = toolset.name();
@@ -103,8 +105,110 @@ fn list(root: &Path, platform: &str) -> Result<()> {
             ""
         };
         println!("  {status}  {name}  {}{note}", label(*toolset));
+        if enabled.iter().any(|entry| entry == name)
+            && let Some((tools, entries, hint)) = stripped.get(name)
+        {
+            println!(
+                "      \u{26a0} {} removed by agent.disabled_toolsets: {} ({hint})",
+                tools.join(", "),
+                entries.join(", ")
+            );
+        }
+    }
+    print_mcp_servers(&raw)?;
+    Ok(())
+}
+
+/// MCP server tool-filter rows from upstream `_print_tools_list`: include-only whitelists
+/// (including an explicit empty include list), excludes, and unfiltered servers.
+fn print_mcp_servers(raw: &str) -> Result<()> {
+    let parsed = doc::parse_document(raw)?;
+    let Some(servers) = doc::get_path(&parsed, "mcp_servers")?
+        .and_then(Value::as_object)
+        .cloned()
+        .filter(|servers| !servers.is_empty())
+    else {
+        return Ok(());
+    };
+    println!();
+    println!("MCP servers:");
+    for (name, config) in servers {
+        let tools = config.get("tools").and_then(Value::as_object);
+        let include = tools
+            .and_then(|tools| tools.get("include"))
+            .and_then(Value::as_array);
+        let exclude = tools
+            .and_then(|tools| tools.get("exclude"))
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty());
+        if let Some(include) = include {
+            let names: Vec<&str> = include.iter().filter_map(Value::as_str).collect();
+            let joined = if names.is_empty() {
+                "(none)".to_owned()
+            } else {
+                names.join(", ")
+            };
+            println!("  {name}  [include only: {joined}]");
+        } else if let Some(exclude) = exclude {
+            let names: Vec<&str> = exclude.iter().filter_map(Value::as_str).collect();
+            println!("  {name}  [excluded: {}]", names.join(", "));
+        } else {
+            println!("  {name}  all tools enabled");
+        }
     }
     Ok(())
+}
+
+/// Enabled toolsets whose tools `agent.disabled_toolsets` only partially strips
+/// (`tools_config.py::toolsets_partially_stripped`): `{toolset: (stripped tools, entries, hint)}`.
+fn partially_stripped_toolsets(
+    raw: &str,
+    enabled: &[String],
+) -> BTreeMap<String, (Vec<String>, Vec<String>, String)> {
+    let disabled = DisabledToolsets::load(raw);
+    if disabled.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut report = BTreeMap::new();
+    for name in enabled {
+        let tools: BTreeSet<&str> = tool_names_for_toolset(name).into_iter().collect();
+        if tools.is_empty() {
+            continue;
+        }
+        let mut removed_by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for entry in disabled.entries() {
+            let entry_tools: BTreeSet<&str> = tool_names_for_toolset(entry).into_iter().collect();
+            let removed: BTreeSet<String> = entry_tools
+                .intersection(&tools)
+                .map(|tool| (*tool).to_owned())
+                .collect();
+            if !removed.is_empty() {
+                removed_by.insert(entry.clone(), removed);
+            }
+        }
+        if removed_by.is_empty() {
+            continue;
+        }
+        let entries: Vec<String> = removed_by.keys().cloned().collect();
+        let stripped: BTreeSet<String> = removed_by.values().flatten().cloned().collect();
+        let clears = entries.iter().all(|entry| {
+            let entry_tools: BTreeSet<&str> = tool_names_for_toolset(entry).into_iter().collect();
+            !entry_tools.is_empty() && entry_tools.is_subset(&tools)
+        });
+        let hint = if clears {
+            format!("run `hermes tools enable {name}` to restore")
+        } else {
+            format!(
+                "remove {} from agent.disabled_toolsets to restore",
+                entries.join(", ")
+            )
+        };
+        report.insert(
+            name.clone(),
+            (stripped.into_iter().collect(), entries, hint),
+        );
+    }
+    report
 }
 
 /// `hermes tools post-setup <key>` — non-interactive hook runner (upstream
@@ -360,9 +464,21 @@ pub(crate) fn known_platforms(raw: &str) -> Result<Vec<String>> {
 }
 
 pub(crate) fn change(root: &Path, platform: &str, names: &[String], enable: bool) -> Result<()> {
-    let restricted: Vec<&str> = names
+    let mut toolset_targets: Vec<&str> = Vec::new();
+    let mut mcp_targets: Vec<(&str, &str)> = Vec::new();
+    for name in names {
+        if let Some((server, tool)) = name.split_once(':') {
+            if tool.trim().is_empty() {
+                bail!("Invalid MCP target '{name}': expected <server>:<tool>");
+            }
+            mcp_targets.push((server, tool));
+        } else {
+            toolset_targets.push(name.as_str());
+        }
+    }
+    let restricted: Vec<&str> = toolset_targets
         .iter()
-        .map(String::as_str)
+        .copied()
         .filter(|name| {
             toolset_platform_restrictions(name).is_some()
                 && !toolset_allowed_for_platform(name, platform)
@@ -378,9 +494,9 @@ pub(crate) fn change(root: &Path, platform: &str, names: &[String], enable: bool
         );
     }
     let known: Vec<&str> = toolset_names().collect();
-    let unknown: Vec<&str> = names
+    let unknown: Vec<&str> = toolset_targets
         .iter()
-        .map(String::as_str)
+        .copied()
         .filter(|name| !known.contains(name))
         .collect();
     if !unknown.is_empty() {
@@ -391,19 +507,107 @@ pub(crate) fn change(root: &Path, platform: &str, names: &[String], enable: bool
         );
     }
     let raw = read_config(root)?;
-    let mut enabled = enabled_toolsets(&raw, platform)?;
-    let mut changed = Vec::new();
-    for name in names {
-        let present = enabled.contains(name);
-        if enable && !present {
-            enabled.push(name.clone());
-            changed.push(name.clone());
-        } else if !enable && present {
-            enabled.retain(|entry| entry != name);
-            changed.push(name.clone());
+    let parsed = doc::parse_document(&raw)?;
+    let servers = doc::get_path(&parsed, "mcp_servers")?
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (server, _) in &mcp_targets {
+        if !servers.contains_key(*server) {
+            bail!("MCP server '{server}' not found in config");
         }
     }
-    if changed.is_empty() {
+    let before_disabled = DisabledToolsets::load(&raw).entries().to_vec();
+    let mut enabled = enabled_toolsets(&raw, platform)?;
+    let mut changed_toolsets: Vec<String> = Vec::new();
+    for name in &toolset_targets {
+        let present = enabled.iter().any(|entry| entry == name);
+        if enable && !present {
+            enabled.push((*name).to_owned());
+            changed_toolsets.push((*name).to_owned());
+        } else if !enable && present {
+            enabled.retain(|entry| entry != name);
+            changed_toolsets.push((*name).to_owned());
+        }
+    }
+    let mut updated = raw.clone();
+    let mut config_changed = false;
+    if !changed_toolsets.is_empty() {
+        let list = Value::Array(
+            enabled
+                .iter()
+                .map(|name| Value::String(name.clone()))
+                .collect(),
+        );
+        updated = doc::set_text(
+            &updated,
+            &format!("platform_toolsets.{platform}"),
+            &list,
+            false,
+        )
+        .context("write platform_toolsets")?;
+        config_changed = true;
+    }
+    if enable && !toolset_targets.is_empty() {
+        let reconcile_names: Vec<String> = toolset_targets
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        let reconciled = reconcile_disabled_toolsets(&updated, &reconcile_names)?;
+        if reconciled != updated {
+            updated = reconciled;
+            config_changed = true;
+        }
+    }
+    let disabled_changed = DisabledToolsets::load(&updated).entries() != before_disabled.as_slice();
+
+    let mut changed_mcp: Vec<String> = Vec::new();
+    for (server, tool) in &mcp_targets {
+        let current = doc::parse_document(&updated)?;
+        let path = format!("mcp_servers.{server}.tools.exclude");
+        let mut exclude: Vec<String> = doc::get_path(&current, &path)?
+            .and_then(|value| match value {
+                Value::Array(items) => Some(
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let changed = if enable {
+            let before = exclude.len();
+            exclude.retain(|entry| entry != tool);
+            exclude.len() != before
+        } else if exclude.iter().any(|entry| entry == tool) {
+            false
+        } else {
+            exclude.push((*tool).to_owned());
+            true
+        };
+        if changed {
+            let value = Value::Array(exclude.into_iter().map(Value::String).collect());
+            updated = doc::set_text(&updated, &path, &value, false)
+                .with_context(|| format!("write {path}"))?;
+            config_changed = true;
+            changed_mcp.push(format!("{server}:{tool}"));
+        }
+    }
+
+    let mut changed_names: Vec<String> = Vec::new();
+    for name in names {
+        let changed = if name.contains(':') {
+            changed_mcp.iter().any(|target| target == name)
+        } else {
+            changed_toolsets.iter().any(|target| target == name) || (enable && disabled_changed)
+        };
+        if changed && !changed_names.contains(name) {
+            changed_names.push(name.clone());
+        }
+    }
+    if changed_names.is_empty() {
         println!(
             "Nothing changed: {} already {} for {platform}.",
             names.join(", "),
@@ -411,27 +615,18 @@ pub(crate) fn change(root: &Path, platform: &str, names: &[String], enable: bool
         );
         return Ok(());
     }
-    let list = Value::Array(
-        enabled
-            .iter()
-            .map(|name| Value::String(name.clone()))
-            .collect(),
-    );
-    let mut updated = doc::set_text(&raw, &format!("platform_toolsets.{platform}"), &list, false)
-        .context("write platform_toolsets")?;
-    if enable {
-        updated = reconcile_disabled_toolsets(&updated, &changed)?;
+    if config_changed {
+        crate::config_cmd::write_config(root, &updated)?;
     }
-    crate::config_cmd::write_config(root, &updated)?;
     println!(
         "{}: {}",
         if enable { "Enabled" } else { "Disabled" },
-        changed.join(", ")
+        changed_names.join(", ")
     );
-    let inert: Vec<&str> = changed
+    let inert: Vec<&str> = changed_names
         .iter()
         .map(String::as_str)
-        .filter(|name| enable && not_offered_from_config(platform, name))
+        .filter(|name| !name.contains(':') && enable && not_offered_from_config(platform, name))
         .collect();
     if !inert.is_empty() {
         let hint = if platform == "cli" {

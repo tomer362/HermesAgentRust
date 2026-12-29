@@ -2217,7 +2217,7 @@ async fn app_driver_skin_personality_quick_alias_and_skill_commands_against_rpc(
             .app
             .transcript
             .iter()
-            .any(|entry| entry.text.contains("Loading skill: demo-skill"))
+            .any(|entry| entry.text.contains("Using skill demo-skill"))
     );
     harness.client.close();
 }

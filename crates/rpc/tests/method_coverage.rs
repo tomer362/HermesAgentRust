@@ -1070,7 +1070,8 @@ async fn slash_command_parity_catalog_branch_rewind_cron_and_errors() {
         .await;
     let sid = created["session_id"].as_str().unwrap().to_owned();
 
-    // Unsupported-command parity is explicit output, never an unknown/empty reply.
+    // `/compress` on an empty live session reports a bounded no-op instead of an
+    // unknown/empty reply.
     let compressed = wire
         .result(
             "slash.exec",
@@ -1081,7 +1082,7 @@ async fn slash_command_parity_catalog_branch_rewind_cron_and_errors() {
         compressed["output"]
             .as_str()
             .unwrap()
-            .contains("not supported by this backend yet"),
+            .contains("No changes from compression"),
         "{compressed}"
     );
     let tools_edit = wire

@@ -4268,8 +4268,7 @@ fn slash_title_undo_rewind_backtrack_compress_fork_personality_worktree() {
                 method,
                 params,
             } if method == "session.compress"
-                && params["preview"] == true
-                && params["focus_topic"] == "auth flow" =>
+                && params["focus_topic"] == "--preview focus auth flow" =>
             {
                 Some(tag.clone())
             }
@@ -4307,10 +4306,7 @@ fn slash_title_undo_rewind_backtrack_compress_fork_personality_worktree() {
                 tag: tag @ RequestTag::Compress { .. },
                 method,
                 params,
-            } if method == "session.compress"
-                && params["here"] == true
-                && params["keep_turns"] == 3 =>
-            {
+            } if method == "session.compress" && params["focus_topic"] == "here 3" => {
                 Some(tag.clone())
             }
             _ => None,

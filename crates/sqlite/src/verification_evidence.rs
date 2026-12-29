@@ -121,7 +121,37 @@ impl VerificationEvidence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectFacts {
     pub root: PathBuf,
+    pub manifests: Vec<String>,
+    pub package_managers: Vec<String>,
     pub verify_commands: Vec<String>,
+    pub context_files: Vec<String>,
+}
+
+const CONTEXT_FILES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", ".cursorrules"];
+const PY_LOCKFILES: [(&str, &str); 3] = [
+    ("uv.lock", "uv"),
+    ("poetry.lock", "poetry"),
+    ("Pipfile.lock", "pipenv"),
+];
+const JS_LOCKFILES: [(&str, &str); 5] = [
+    ("pnpm-lock.yaml", "pnpm"),
+    ("bun.lockb", "bun"),
+    ("bun.lock", "bun"),
+    ("yarn.lock", "yarn"),
+    ("package-lock.json", "npm"),
+];
+
+impl ProjectFacts {
+    /// Wire shape for RPC `project.facts` (`project_facts_for`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "root": self.root.to_string_lossy(),
+            "manifests": self.manifests,
+            "packageManagers": self.package_managers,
+            "verifyCommands": self.verify_commands,
+            "contextFiles": self.context_files,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -289,14 +319,40 @@ fn detect_verify_commands(root: &Path) -> Vec<String> {
     deduped
 }
 
-/// Detect workspace root and canonical verify commands (`project_facts_for` / `detect_project_facts`).
+/// Detect workspace root, manifests, package managers, canonical verify commands and
+/// context files (`project_facts_for` / `detect_project_facts`).
 pub fn project_facts(cwd: &Path) -> Option<ProjectFacts> {
     let root = git_root(cwd).or_else(|| marker_root(cwd))?;
     let verify_commands = detect_verify_commands(&root);
+    let manifests = PROJECT_MARKERS
+        .iter()
+        .filter(|marker| !CONTEXT_FILES.contains(marker))
+        .filter(|marker| root.join(marker).is_file())
+        .map(|marker| (*marker).to_owned())
+        .collect();
+    let mut package_managers = Vec::new();
+    for (lockfile, manager) in PY_LOCKFILES.into_iter().chain(JS_LOCKFILES) {
+        if root.join(lockfile).is_file() && !package_managers.iter().any(|item| item == manager) {
+            package_managers.push(manager.to_owned());
+        }
+    }
+    let context_files = CONTEXT_FILES
+        .iter()
+        .filter(|name| root.join(name).is_file())
+        .map(|name| (*name).to_owned())
+        .collect();
     Some(ProjectFacts {
         root,
+        manifests,
+        package_managers,
         verify_commands,
+        context_files,
     })
+}
+
+/// `project_facts_for(cwd)` — `None` outside a code workspace.
+pub fn project_facts_json(cwd: &Path) -> Option<Value> {
+    project_facts(cwd).map(|facts| facts.to_json())
 }
 
 #[derive(Clone, Debug)]

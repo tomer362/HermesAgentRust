@@ -128,10 +128,12 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   `session.title`/`session.undo`/`session.mutate rewind` directly; `/fork`
   branches through `session.branch` and switches to the child; `/compress` with
   `--preview|--dry-run`, `focus <topic>`, `here [N]` or `--keep N` sends a
-  `session.compress` seam (bare `/compress` and `/compact` keep the existing
-  `slash.exec` path); `/personality [name|none]` syncs `display.personality`
-  through `config.get/set`; `/worktree` delegates to `slash.exec`; `/skin`
-  syncs `display.skin`. `commands.catalog` merges non-shadowed backend
+  `session.compress` request with the raw arguments in `focus_topic` (the
+  shared runtime manual-compress parser handles the flags/forms; bare
+  `/compress` and `/compact` keep the existing `slash.exec` path);
+  `/personality [name|none]` syncs `display.personality` through
+  `config.get/set`; `/worktree` delegates to `slash.exec`; `/skin` syncs
+  `display.skin`. `commands.catalog` merges non-shadowed backend
   commands, quick commands and skills; `complete.slash` supplies command,
   argument, quick-command and inline `/skill` completions; `complete.path`
   supplies trailing path / `@file:` / `@folder:` / `@` directive completions.
@@ -224,8 +226,8 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   onboarding/setup wizard, voice/wake/pet/battery/usage overlays, debug
   overlays. Quick commands and skill commands are catalogued and executable
   through `hermes-rpc` `command.dispatch`/`slash.exec`; `/compress` preview/
-  focus/here forms use the `session.compress` client seam while `hermes-rpc`
-  still has no compression backend; `/worktree` delegates to `slash.exec`
+  focus/here forms use the ported `session.compress` manual-compress backend
+  (`hermes_runtime::manual_compress`); `/worktree` delegates to `slash.exec`
   (no `hermes-rpc` handler). `/branch` and `/rewind` keep their `slash.exec`
   path alongside `/fork`'s direct `session.branch` seam. `/help` reflects local
   commands and branding headers; the local `/models` picker covers only the
@@ -351,17 +353,17 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   timeout/interrupt/close/disconnect. It advertises only that subset in
   `client.capabilities`; desktop window/preview/tour/theme requests remain
   unsupported and are declined `-32601`.
-- Fallthrough/remaining unported methods (`shell.exec`, `session.compress`,
-  voice/connector/billing/etc.) answer `-32601`; the client shows those errors
-  rather than hiding them. `hermes-rpc` supports `commands.catalog` (built-ins
-  + quick commands + skills), `complete.slash`, bounded `complete.path`,
+- Fallthrough/remaining unported methods (`shell.exec`, voice/connector/
+  billing/etc.) answer `-32601`; the client shows those errors rather than
+  hiding them. `hermes-rpc` supports `commands.catalog` (built-ins + quick
+  commands + skills), `complete.slash`, bounded `complete.path`,
   `slash.exec`/`command.dispatch` (quick alias/exec and skill invocation
-  directives), `session.most_recent`, `clarify.lock`, and a bounded
-  `config.get`/`config.set` (model/reasoning/busy/theme/skin/personality/
-  auto_resume_recent) plus `session.branch`/fork/mutate. The TUI uses the
-  catalog/completion/config/control endpoints directly; local `/theme`,
-  `/approvals`, `/goal`, `/loop`, `/cron`, `/worktree` etc. still route through
-  `slash.exec`.
+  directives), `session.compress`, `session.most_recent`, `clarify.lock`, and
+  a bounded `config.get`/`config.set` (model/reasoning/busy/theme/skin/
+  personality/auto_resume_recent) plus `session.branch`/fork/mutate. The TUI
+  uses the catalog/completion/config/control endpoints directly; local
+  `/theme`, `/approvals`, `/goal`, `/loop`, `/cron`, `/worktree` etc. still
+  route through `slash.exec`.
 - `session.resume` snapshots now carry `pending_approval`, `open_requests` and
   a history-derived `todo_state`, but still omit `inflight`, `queued` and
   auto-continue state; `session.create` rejects seed messages and branching;
@@ -369,10 +371,10 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   call id/name (no call args, result previews, durations or per-tool todo
   snapshots; blocked results can carry `{blocked:true}`) while turn-completion
   emits `todo.updated` and `message.complete` carries context gauge fields;
-  `gateway.ready` carries the configured skin name (`{"name": ...}`) without
-  built-in color/branding maps (the TUI consumes full skin payloads from
-  gateways that supply them) and `change_events: true`; WebSocket has no auth
-  ticket/subprotocol negotiation and no
+  `gateway.ready` carries the resolved skin payload from `display.skin` plus
+  optional `<profile>/skins/<name>.yaml` fields and `change_events: true`
+  (no built-in color derivation engine; the TUI consumes the supplied colors/
+  branding); WebSocket has no auth ticket/subprotocol negotiation and no
   `connection.request`/hosted-room/canonical transport surface.
 - `session.status` returns the bounded text summary only; tool/skill/model
   inventories in `session.info` are empty/partial projections. `session.list`
@@ -387,8 +389,9 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   final response otherwise. `complete.path` is a bounded local filesystem
   listing (no git/fuzzy workspace walk, plugin `@` providers, or remote
   backend listings); `commands.catalog` includes quick and skill pairs and
-  skill bodies execute through `command.dispatch`/`slash.exec`, while plugin
-  command discovery/dispatch and manual compression remain unported.
+  skill bodies execute through `command.dispatch`/`slash.exec`, `/compress`
+  uses the shared runtime manual-compress core, while plugin command
+  discovery/dispatch and `/worktree` handling remain unported.
 
 ## Verification
 

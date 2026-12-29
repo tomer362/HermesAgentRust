@@ -447,16 +447,15 @@ async fn quick_and_skill_commands_catalog_resolve_and_dispatch_round_trip() {
             json!({"name": "demo-skill", "arg": "focus area", "session_id": sid}),
         )
         .await;
-    assert_eq!(skill["type"], "skill");
+    assert_eq!(skill["type"], "send");
     assert_eq!(skill["display"], "/demo-skill focus area");
-    assert_eq!(skill["name"], "demo-skill");
     let message = skill["message"].as_str().unwrap();
     assert!(message.contains("Demo Body"), "{message}");
     assert!(
-        message.contains("User instruction: focus area"),
+        message.contains("instruction alongside the skill invocation: focus area"),
         "{message}"
     );
-    assert!(skill["notice"].as_str().unwrap().contains("Loading skill"));
+    assert_eq!(skill["notice"], "Using skill demo-skill");
 
     // slash.exec surfaces the same quick/skill directives on a live session.
     let slash_alias = wire
@@ -469,8 +468,14 @@ async fn quick_and_skill_commands_catalog_resolve_and_dispatch_round_trip() {
             json!({"session_id": sid, "command": "demo-skill now"}),
         )
         .await;
-    assert_eq!(slash_skill["type"], "skill");
-    assert!(slash_skill["message"].as_str().unwrap().contains("now"));
+    assert_eq!(slash_skill["type"], "send");
+    assert!(
+        slash_skill["message"]
+            .as_str()
+            .unwrap()
+            .contains("instruction alongside the skill invocation: now")
+    );
+    assert_eq!(slash_skill["display"], "/demo-skill now");
     let unknown = wire
         .result(
             "slash.exec",

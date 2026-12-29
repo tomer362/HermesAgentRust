@@ -2618,7 +2618,18 @@ impl App {
                 match result {
                     Ok(value) => {
                         let mut lines = Vec::new();
-                        if let Some(summary) = value.get("summary") {
+                        if let Some(preview_lines) =
+                            value.get("preview_lines").and_then(Value::as_array)
+                        {
+                            for line in preview_lines.iter().filter_map(Value::as_str) {
+                                if !line.trim().is_empty() {
+                                    lines.push(line.trim_end().to_owned());
+                                }
+                            }
+                        }
+                        if let Some(summary) = value.get("summary")
+                            && lines.is_empty()
+                        {
                             let headline = summary
                                 .get("headline")
                                 .and_then(Value::as_str)
@@ -6414,20 +6425,10 @@ impl App {
                     return Vec::new();
                 };
                 let parsed = parse_compress_request(&args);
+                let raw_args = args.trim().to_owned();
                 let mut params = Map::new();
                 params.insert("session_id".to_owned(), json!(session_id));
-                if let Some(focus) = parsed.focus_topic.as_deref() {
-                    params.insert("focus_topic".to_owned(), json!(focus));
-                }
-                if parsed.preview {
-                    params.insert("preview".to_owned(), json!(true));
-                }
-                if parsed.here {
-                    params.insert("here".to_owned(), json!(true));
-                }
-                if let Some(keep) = parsed.keep_turns {
-                    params.insert("keep_turns".to_owned(), json!(keep));
-                }
+                params.insert("focus_topic".to_owned(), json!(raw_args));
                 self.set_notice(if parsed.preview {
                     "Previewing compression…"
                 } else {

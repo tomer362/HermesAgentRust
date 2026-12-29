@@ -8,6 +8,8 @@
 //! reasoning-effort prompt. It returns a [`Selection`] and never writes the primary `model:`
 //! section itself, so `fallback add` can reuse the same picker without mutating the primary route.
 
+mod aux_config;
+
 use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -92,6 +94,7 @@ enum MenuEntry {
     CustomEndpoint,
     RemoveCustom,
     Reasoning,
+    AuxConfig,
     Cancel,
 }
 
@@ -168,6 +171,7 @@ pub async fn select(
     )
     .await?;
     let rows = picker::finalize_rows(rows);
+    let aux_rows = rows.clone();
     let menu = build_menu(rows, config, source);
     let default = menu
         .iter()
@@ -178,6 +182,10 @@ pub async fn select(
     };
     match &menu[index].entry {
         MenuEntry::Cancel => Ok(None),
+        MenuEntry::AuxConfig => {
+            aux_config::run(root, &aux_rows, console)?;
+            Ok(None)
+        }
         MenuEntry::Reasoning => {
             let provider = current_provider.to_owned();
             let effort = ask_reasoning_effort(console, merged, current_model, &provider);
@@ -283,6 +291,16 @@ fn build_menu(rows: Vec<ProviderOptionRow>, config: &ModelConfig, source: &str) 
         entry: MenuEntry::Reasoning,
         label: "Reasoning effort for the current model...".to_owned(),
         aliases: vec!["reasoning".to_owned()],
+    });
+    menu.push(MenuRow {
+        entry: MenuEntry::AuxConfig,
+        label: "Configure auxiliary models...".to_owned(),
+        aliases: vec![
+            "aux-config".to_owned(),
+            "aux_config".to_owned(),
+            "auxiliary".to_owned(),
+            "aux".to_owned(),
+        ],
     });
     menu.push(MenuRow {
         entry: MenuEntry::Cancel,
@@ -416,7 +434,15 @@ async fn pick_provider_row(
     }
 
     let models = provider_models(root, &slug, &row.models).await;
-    let picked = match choose_model(console, &models, current_model, merged, current_provider) {
+    let picked = match choose_model(
+        console,
+        &models,
+        current_model,
+        merged,
+        current_provider,
+        root,
+        &slug,
+    ) {
         Some(Pick::Model(model)) => model,
         Some(Pick::Alias(selection)) => {
             let mut selection = selection;
@@ -865,7 +891,9 @@ fn pick_named_custom(
     } else {
         &saved_model
     };
-    let picked = match choose_model(console, &models, current, merged, &row.slug) {
+    let picked = match choose_model(
+        console, &models, current, merged, &row.slug, root, &row.slug,
+    ) {
         Some(Pick::Model(model)) => model,
         Some(Pick::Alias(selection)) => {
             let mut selection = selection;
@@ -1447,15 +1475,36 @@ enum Pick {
     Alias(Selection),
 }
 
+/// Cached per-Mtok pricing rows for `models` of `provider` (`models_dev` disk cache only — the
+/// interactive picker never dials the network). Empty object when the catalog is cold.
+pub(super) fn pricing_for_models(
+    root: &Path,
+    merged: &Value,
+    provider: &str,
+    models: &[String],
+) -> Value {
+    let registry =
+        hermes_providers::models_dev::load_models_dev_from_config_swr_default(root, merged, false);
+    hermes_providers::catalog_metadata::pricing_map(&registry, provider, models, Some(merged))
+}
+
 fn choose_model(
     console: &mut Console<'_>,
     models: &[String],
     current: &str,
     merged: &Value,
     current_provider: &str,
+    root: &Path,
+    pricing_provider: &str,
 ) -> Option<Pick> {
     let ordered = picker::picker_order(models, current);
-    let menu = picker::render_numbered_menu(&ordered, current, "Select default model:");
+    let pricing = pricing_for_models(root, merged, pricing_provider, &ordered);
+    let menu = picker::render_numbered_menu_with_pricing(
+        &ordered,
+        current,
+        "Select default model:",
+        Some(&pricing),
+    );
     console.print(format_args!("{menu}"));
     loop {
         let prompt = format!("Choice [1-{}] (default: skip): ", ordered.len() + 2);
@@ -1760,7 +1809,9 @@ pub(crate) async fn run_nous_portal(
     let merged = doc::merged_config_for_profile(root, &source).unwrap_or(Value::Null);
     let config = ModelConfig::parse_for_profile(root, &source).unwrap_or_default();
     let models = provider_models(root, "nous", &[]).await;
-    let Some(Pick::Model(model)) = choose_model(console, &models, "", &merged, "nous") else {
+    let Some(Pick::Model(model)) =
+        choose_model(console, &models, "", &merged, "nous", root, "nous")
+    else {
         return Ok(None);
     };
     let mut selection = Selection {

@@ -5,6 +5,7 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
 `methods_session.py`, `methods_session_interrupt.py`, `methods_prompt.py`,
 `event_replay.py`, `contracts/registry.py`, `contracts/liveness.py`,
 `contracts/events.py` and `contracts/sessions.py`.
+See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice notes.
 
 ## Implemented wire/transport core
 
@@ -45,7 +46,13 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   `toolsets.list`, `skills.manage` (list/inspect), `skills.reload`,
   `commands.catalog`, `command.resolve`, `command.dispatch` (ported subset),
   `complete.slash`, `complete.path` (bounded local filesystem subset),
-  `slash.exec` (ported subset), `prompt.submit`,
+  `slash.exec` (ported subset incl. `/compress` and skill expansion),
+  `prompt.submit`, `prompt.btw`, `prompt.background`,
+  `session.compress`, `session.foreign.list`/`preview`/`import`,
+  `spawn_tree.save`/`list`/`load`, `project.facts`, `verification.status`,
+  `machine.facts`, `setup.status`, `setup.runtime_check`, `paste.collapse`,
+  `vault.list`/`sources`/`source.set`/`unlock`/`lock`/`add`/`remove`/`preview.fill`
+  (from the merged vault slice; see `crates/rpc/src/vault.rs`),
   `approval.pending`, `approval.received`, `approval.respond`, and hosted-room
   `groups.capabilities`, `groups.list`, `groups.create`, `groups.state`, `groups.send`,
   `groups.rename`, `groups.context`, `groups.log`, `groups.disband`, `groups.stop`,
@@ -116,18 +123,23 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
 - A live session ID equals its stored ID (upstream mints a fresh runtime ID on
   resume); the SQLite session lease is opened per turn rather than held for the
   live session lifetime.
-- `session.create` still rejects non-empty seed `messages` and
-  `parent_session_id` (use `session.branch`/`session.branch_whole`/
-  `session.branch_stored`); `cols`, `cwd_explicit`, `fast`, `service_tier`,
-  `close_on_disconnect`, `hidden`, `room_plumbing` and
-  `follow_profile_config` are accepted and ignored. `reasoning_effort` is
-  validated/consumed by the turn model, and `idempotency_key` plus pending
-  title/model/provider/cwd/source are supported. Branch/fork children persist
-  immediately with `parent_session_id` and `_branched_from`, copy visible
-  user/assistant text only (tool rows, reasoning sidecars and display metadata
-  are not copied) and derive `"<parent title> (branch)"` titles with numeric
-  dedup; `session.branch` requires a live parent, `session.branch_stored`
-  reads the stored parent, and `session.fork` is a non-upstream alias.
+- `session.create` accepts non-empty seed `messages` (user/assistant rows;
+  system seeds and `display_kind: "hidden"` are skipped because the runtime
+  `Message` enum has no system/display metadata variant) and persists seeded
+  rows immediately through `seed_session`. `parent_session_id` records the
+  parent in the live state (and persists it when seeds are present), derives a
+  `"<parent title> (branch)"` title when none is given, and carries the
+  parent's stored system prompt when available; unknown parents are accepted
+  without validation. `cols`, `cwd_explicit`, `fast`, `service_tier`,
+  `hidden`, `room_plumbing` and `follow_profile_config` are accepted and
+  ignored. `reasoning_effort` is validated/consumed by the turn model, and
+  `idempotency_key` plus pending title/model/provider/cwd/source are supported.
+  Branch/fork children persist immediately with `parent_session_id` and
+  `_branched_from`, copy visible user/assistant text only (tool rows, reasoning
+  sidecars and display metadata are not copied) and derive
+  `"<parent title> (branch)"` titles with numeric dedup; `session.branch`
+  requires a live parent, `session.branch_stored` reads the stored parent, and
+  `session.fork` is a non-upstream alias.
 - `config.get`/`config.set` cover `model` (name plus optional `--provider`/
   `--session` tokens), `reasoning`, `busy`, `show_reasoning`, plus the bounded
   `theme` (`display.tui_theme` read/write), `skin` (`display.skin` read/write),
@@ -165,20 +177,29 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   SQLite soft-delete rewind (one turn, or `/undo N` via `session.mutate`/
   `slash.exec`), returns `prefill`/`turns_undone`/`intent` and an optional
   checkpoint `undo_hint`. `session.activate` only attaches to a live session.
-- `session.compress` remains unported (the TUI `/compress --preview`/focus/here
-  forms send a `session.compress` seam that answers `-32601` here; bare
-  `/compress` keeps the explicit unsupported output), and `prompt.submit`
-  truncation/rewind fields still fail closed with an explicit unsupported
-  error.
+- `session.compress` is ported through the shared runtime manual-compress core
+  (`hermes_runtime::manual_compress`, also used by CLI `/compress`):
+  `ProfileBackend` resolves the profile config/auxiliary compression route,
+  summarizes via the configured or main model with fallback, persists the
+  compaction guard and `compactions` record, updates the live transcript and
+  emits `session.info`; `/compress [here N | focus | --preview]` is wired.
+  Differences: busy detection only checks the live session (`4009`), there is
+  no cross-process compression-lock row/lock_held reply, no session-key
+  rotation/lineage split or post-compress system-prompt rebuild, compression of
+  an unpersisted draft updates only live state, `session.compress` on `--preview`
+  returns an extension `status: "preview"`/`preview_lines`, and `prompt.submit`
+  truncation/rewind fields still fail closed with an explicit unsupported error.
 - `session.resume`: cold/live snapshots only; `lazy`, `defer_history` and
   `eager_build` are accepted and ignored. `open_requests`,
-  `pending_approval` and a history-derived `todo_state` are projected and a
-  waiting prompt makes status `waiting`; `inflight`, `queued` and
-  `auto_continue` remain absent/null. Todo updates are emitted at turn
+  `pending_approval`, `todo_state`, `inflight` (user/assistant/streaming while
+  a turn is live) and `queued` (front queued prompt) are projected, and a
+  waiting prompt makes status `waiting`; `auto_continue` is always null
+  (crash turn-marker recovery/auto-continue is unported). Failed turns are not
+  retained in `inflight` for reconnect replay. Todo updates are emitted at turn
   completion (`todo.updated`), not per tool call mid-turn because
   `tool.start`/`tool.complete` runtime events still expose only call id/name.
-  While a turn runs, the snapshot carries the last completed transcript, not
-  live deltas.
+  While a turn runs, the snapshot's completed transcript still carries the last
+  committed rows, while `inflight` carries the live partial text.
 - `prompt.submit`: busy admission honors `queued: true` or
   `display.busy_input_mode` `queue` (bounded server FIFO drained after the
   turn) and `steer` (`SteerQueue`, status `steered`); the default `interrupt`
@@ -192,11 +213,17 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   and todo snapshots because the runtime `TurnEvent` carries only call id/name.
 - `session.delete` only deletes SQLite rows (no transcript/media directory
   cleanup or onboarding cleanup); active-session refusal code `4023` and
-  missing-row `4007` match upstream. `session.close` matches upstream's
-  `{closed: bool, messages: []}` shape but omits plugin finalize messages.
-- `session.status` returns a bounded text summary (session/title/model/provider/
-  cwd/message count/status/token totals); upstream's full rendered `/status`
-  (context, billing, egress, goals, MCP, etc.) is not ported. `config.show`
+  missing-row `4007` match upstream. `session.close` returns upstream's
+  `{closed, messages}` shape and invokes plugin `on_session_finalize` hooks
+  (plus `on_session_end` when the session was running) through the shared
+  `ProfileHookRuntime`/shell-hook path (result string/`message` fields become
+  `messages`); automatic reap/disconnect paths and memory commit remain
+  outside this hook.
+- `session.status` renders a richer bounded summary (session/title/model/
+  provider/reasoning/cwd/branch/messages/status/created/last activity/tokens/
+  cache/api calls/total/cost/context/compressions/configured MCP servers);
+  upstream's full rendered `/status` (egress, project info, billing, host
+  details, goals/loops sections) is not ported. `config.show`
   renders the model/agent/environment sections from the profile config with a
   masked API key; `profiles.list` lists the launch state root only (no
   cross-profile previews/install id/avatar/ui_meta); `model.options` reports a
@@ -209,18 +236,22 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   rescan summary with no persistent diff cache. `commands.catalog` advertises a
   bounded subset of commands this backend actually executes plus configured
   `quick_commands` pairs and discoverable skills (`pairs`/`skills`;
-  quick/plugin/bundle discovery beyond config quick commands remains absent),
-  `command.resolve`/`complete.slash` cover that subset including quick/skill
-  entries, `complete.path` lists local filesystem entries relative to the
-  client/session cwd (directories, `~`/`./`/absolute prefixes, `@` directives
-  and `@file:`/`@folder:` context paths, max 30 items) without upstream's
-  git/fuzzy workspace walk, plugin `@<prefix>:` providers or remote
-  terminal-backend listings, and `command.dispatch`/`slash.exec` handle the
-  ported built-ins (status/usage/history/title/undo/model/reasoning/busy/
-  config/profile/tools/toolsets/help/memory/skills/goal), configured quick
-  commands (`alias`/`exec` with scrubbed env, 30 s timeout and redacted output)
-  and skill commands (directive payloads with the loaded skill body), without
-  spawning upstream's slash worker or plugin command processes.
+  plugin/bundle discovery beyond config quick commands remains absent),
+  appends discoverable skills to `pairs`/`skills` like upstream and expands a
+  skill name invoked through `slash.exec`/`command.dispatch` into a bounded
+  `{"type":"send"}` prompt containing the skill body, instruction and a
+  display projection (no stacked skills, bundles, skill config blocks or
+  plugin skills), `command.resolve`/`complete.slash` cover that subset
+  including quick/skill entries, `complete.path` lists
+  local filesystem entries relative to the client/session cwd (directories,
+  `~`/`./`/absolute prefixes, `@` directives and `@file:`/`@folder:` context
+  paths, max 30 items) without upstream's git/fuzzy workspace walk, plugin
+  `@<prefix>:` providers or remote terminal-backend listings, and
+  `command.dispatch`/`slash.exec` handle the ported built-ins
+  (status/usage/history/title/undo/model/reasoning/busy/config/profile/tools/
+  toolsets/help/memory/skills/goal), configured quick commands (`alias`/`exec`
+  with scrubbed env, 30 s timeout and redacted output) and skill commands,
+  without spawning upstream's slash worker or plugin command processes.
 - `bot_relay.*` / `bot_delivery.list` are wired to the shared file relay store and delivery
   receipts (`docs/parity/BOT_MODE_PEER_MESSAGING_PARITY.md`). `bot_relay.deliver` validates the
   envelope id/profile/message and answers the typed `runtime_unavailable` refusal for a live
@@ -234,12 +265,31 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   control actions answer `4004`).
 - System prompt refresh epochs and full prompt identity/rebuild semantics are
   simplified; stored prompts are reused and first-turn prompts pinned.
-- `gateway.ready` advertises the configured skin name
-  (`skin: {"name": <display.skin|"default">}`, no built-in color/branding map)
-  and `change_events: true`; the only change push is the `groups.changed` seam
-  emitted for hosted-room/task mutations (no `skin.changed` broadcast, skin
-  watcher, workspace file watcher, usage ticker, background review,
-  compression or turn auto-continue).
+- `gateway.ready` advertises `change_events: true` and a resolved skin payload
+  from `display.skin` plus optional `<profile>/skins/<name>.yaml` fields;
+  `config.get`/`config.set` support `skin` and emit a global `skin.changed`
+  broadcast. `gateway.ready` also omits the resolved skin's light/dark color
+  derivation engine (YAML values only). Change pushes remain `groups.changed`
+  and `skin.changed`; no skin file watcher, workspace file watcher, usage
+  ticker, background review, compression or turn auto-continue.
+- Newly ported bounded methods: `session.foreign.list`/`preview`/`import`
+  share `hermes_sqlite::foreign_sessions` with the CLI (Claude Code/Codex JSONL
+  discovery, hashed handles, last-40/8k preview, idempotent origin import via
+  `origin_json`; single-process import serialization only, no cross-process
+  origin uniqueness constraint); `spawn_tree.save`/`list`/`load` mirror the
+  per-session snapshot dir and `_index.jsonl` with root confinement (lexical
+  and canonical checks); `project.facts` and `verification.status` project
+  `hermes_sqlite::verification_evidence`; `machine.facts` reads local OS
+  files/limited `sysctl` queries (no GPU-class/nvidia locale detection);
+  `setup.status`/`setup.runtime_check` probe config/env/auth store/pool/custom
+  provider credentials for the launch or a named profile path (no free-tier
+  bootstrap/records, fallback-chain runtime resolution beyond the main
+  route/any-provider scan, or Claude Code credential fallback); `paste.collapse`
+  spills text under `<profile>/pastes`; `prompt.btw`/`prompt.background` run
+  through an injectable `SideAgentRunner` seam (default one-shot
+  `AuxiliaryTaskClient`, `/btw` renders the live transcript digest; no live
+  agent fork/tools/persistence detachment), emitting `btw.complete`/
+  `background.complete`.
 - `groups.*` is a bounded local-store implementation: `groups.capabilities`
   advertises the shared RoomLink catalog when the installation secret is
   available, RPC/HTTP grants share `hermes_rpc::roomlink`, peer routes are
@@ -274,17 +324,11 @@ Inventory methods not registered by this crate:
 `free_tier.provision`, `free_tier.status`,
 `handoff.fail`, `handoff.state`, `i18n.catalog`, `i18n.languages`,
 `image.attach`, `image.attach_bytes`, `image.detach`, `image.generate`,
-`image.render`, `input.detect_drop`, `llm.oneshot`, `machine.facts`,
+`image.render`, `input.detect_drop`, `llm.oneshot`,
 `model.disconnect`, `model.save_key`, `onboarding.set_run`,
-`onboarding.skip`, `onboarding.start`, `onboarding.state`, `paste.collapse`,
+`onboarding.skip`, `onboarding.start`, `onboarding.state`,
 `pdf.attach`, `pet.cancel`, `plugins.catalog.lookup`, `preview.restart`,
-`profiles.create`, `project.facts`, `prompt.background`, `prompt.btw`,
-`session.compress`, `session.foreign.import`, `session.foreign.list`,
-`session.foreign.preview`, `setup.runtime_check`, `setup.status`,
-`shared_metrics.*`, `shell.exec`, `spawn_tree.list`,
-`spawn_tree.load`, `spawn_tree.save`, `subscription.preview`,
-`system.battery`, `vault.add`, `vault.list`, `vault.lock`,
-`vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`,
-`vault.unlock`, `verification.status`, `voice.record`, `voice.toggle`,
+`profiles.create`, `shared_metrics.*`, `shell.exec`, `subscription.preview`,
+`system.battery`, `voice.record`, `voice.toggle`,
 `voice.tts`, `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`,
 `wake.status`, `wake.stop`.
