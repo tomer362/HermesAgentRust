@@ -15,23 +15,52 @@ pub struct SessionInfo {
     pub model: String,
     pub provider: String,
     pub cwd: String,
+    pub branch: String,
     pub title: String,
     pub running: bool,
     pub version: String,
+    pub release_date: String,
+    pub update_behind: Option<u64>,
+    pub mcp_connected: usize,
 }
 
 impl SessionInfo {
     pub fn from_value(value: &Value) -> Self {
+        let mcp_connected = value
+            .get("mcp_servers")
+            .and_then(Value::as_array)
+            .map(|servers| {
+                servers
+                    .iter()
+                    .filter(|server| {
+                        server
+                            .get("connected")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .or_else(|| {
+                value
+                    .get("mcp_connected")
+                    .and_then(Value::as_u64)
+                    .map(|count| count as usize)
+            })
+            .unwrap_or(0);
         Self {
             model: string_field(value, "model"),
             provider: string_field(value, "provider"),
             cwd: string_field(value, "cwd"),
+            branch: string_field(value, "branch"),
             title: string_field(value, "title"),
             running: value
                 .get("running")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             version: string_field(value, "version"),
+            release_date: string_field(value, "release_date"),
+            update_behind: value.get("update_behind").and_then(Value::as_u64),
+            mcp_connected,
         }
     }
 }
@@ -200,6 +229,69 @@ pub struct SessionRow {
     pub source: String,
     pub pinned: bool,
     pub archived: bool,
+    pub hidden: bool,
+    pub parent_id: Option<String>,
+    pub lineage_root: Option<String>,
+    pub live: bool,
+    pub status: String,
+    pub model: String,
+}
+
+impl SessionRow {
+    fn from_value(row: &Value, live: bool) -> Self {
+        let status = string_field(row, "status");
+        let running = row
+            .get("running")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| status == "working" || status == "running");
+        let status = if status.is_empty() && running {
+            "working".to_owned()
+        } else {
+            status
+        };
+        let mut id = string_field(row, "id");
+        if id.trim().is_empty() {
+            id = string_field(row, "session_id");
+        }
+        Self {
+            id,
+            title: string_field(row, "title"),
+            preview: string_field(row, "preview"),
+            started_at: row
+                .get("started_at")
+                .or_else(|| row.get("last_active"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            message_count: row
+                .get("message_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            source: string_field(row, "source"),
+            pinned: row.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+            archived: row
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            hidden: row.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+            parent_id: row
+                .get("parent_session_id")
+                .or_else(|| row.get("parent"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            lineage_root: row
+                .get("_lineage_root_id")
+                .or_else(|| row.get("lineage_root_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            live,
+            status,
+            model: string_field(row, "model"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -282,22 +374,19 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionRow> {
         .and_then(Value::as_array)
         .map(|rows| {
             rows.iter()
-                .map(|row| SessionRow {
-                    id: string_field(row, "id"),
-                    title: string_field(row, "title"),
-                    preview: string_field(row, "preview"),
-                    started_at: row.get("started_at").and_then(Value::as_f64).unwrap_or(0.0),
-                    message_count: row
-                        .get("message_count")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize,
-                    source: string_field(row, "source"),
-                    pinned: row.get("pinned").and_then(Value::as_bool).unwrap_or(false),
-                    archived: row
-                        .get("archived")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                })
+                .map(|row| SessionRow::from_value(row, false))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_active_sessions(value: &Value) -> Vec<SessionRow> {
+    value
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| SessionRow::from_value(row, true))
                 .collect()
         })
         .unwrap_or_default()
@@ -1093,6 +1182,9 @@ pub enum GatewayEvent {
         heartbeat: bool,
         skin: Option<Value>,
     },
+    SkinChanged {
+        skin: Option<Value>,
+    },
     MessageStart {
         session_id: Option<String>,
         seq: Option<u64>,
@@ -1183,7 +1275,7 @@ pub enum GatewayEvent {
 impl GatewayEvent {
     pub fn session_id(&self) -> Option<&str> {
         match self {
-            Self::Ready { .. } => None,
+            Self::Ready { .. } | Self::SkinChanged { .. } => None,
             Self::MessageStart { session_id, .. }
             | Self::MessageDelta { session_id, .. }
             | Self::ReasoningDelta { session_id, .. }
@@ -1203,7 +1295,7 @@ impl GatewayEvent {
 
     pub fn seq(&self) -> Option<u64> {
         match self {
-            Self::Ready { .. } => None,
+            Self::Ready { .. } | Self::SkinChanged { .. } => None,
             Self::MessageStart { seq, .. }
             | Self::MessageDelta { seq, .. }
             | Self::ReasoningDelta { seq, .. }
@@ -1244,6 +1336,9 @@ pub fn parse_event_params(params: &Value) -> Option<GatewayEvent> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             skin: payload.get("skin").cloned(),
+        },
+        "skin.changed" => GatewayEvent::SkinChanged {
+            skin: Some(payload.clone()),
         },
         "message.start" => GatewayEvent::MessageStart { session_id, seq },
         "message.delta" => GatewayEvent::MessageDelta {
@@ -1590,6 +1685,7 @@ pub struct ValuePrompt {
     pub detail: Option<String>,
     pub env_var: Option<String>,
     pub masked: bool,
+    pub save_login: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1744,6 +1840,7 @@ pub fn parse_server_request(id: Value, method: &str, params: &Value) -> ServerRe
                 .map(str::to_owned),
             env_var: None,
             masked: true,
+            save_login: false,
         }),
         "secret" => {
             let env_var = string_field(params, "env_var");
@@ -1769,6 +1866,7 @@ pub fn parse_server_request(id: Value, method: &str, params: &Value) -> ServerRe
                     Some(env_var)
                 },
                 masked: true,
+                save_login: false,
             })
         }
         "vault.unlock_prompt" => {
@@ -1785,6 +1883,7 @@ pub fn parse_server_request(id: Value, method: &str, params: &Value) -> ServerRe
                 detail: None,
                 env_var: None,
                 masked: true,
+                save_login: false,
             })
         }
         "vault.code" => {
@@ -1802,6 +1901,35 @@ pub fn parse_server_request(id: Value, method: &str, params: &Value) -> ServerRe
                 detail: (!hint.trim().is_empty()).then_some(hint),
                 env_var: None,
                 masked: false,
+                save_login: false,
+            })
+        }
+        "vault.save_login" => {
+            let site = string_field(params, "site");
+            let origin = string_field(params, "origin");
+            let target = if site.trim().is_empty() {
+                origin.trim().to_owned()
+            } else {
+                site.trim().to_owned()
+            };
+            let detail = if !origin.trim().is_empty() && origin.trim() != target {
+                Some(format!("origin: {}", origin.trim()))
+            } else {
+                None
+            };
+            ServerRequest::Value(ValuePrompt {
+                request_id: id,
+                session_id,
+                method: method.to_owned(),
+                label: if target.is_empty() {
+                    "Save login".to_owned()
+                } else {
+                    format!("Save login for {target}")
+                },
+                detail,
+                env_var: None,
+                masked: false,
+                save_login: true,
             })
         }
         _ => ServerRequest::Unsupported {

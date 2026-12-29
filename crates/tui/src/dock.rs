@@ -162,6 +162,59 @@ pub fn activity_indicator(now_ms: u64, started_ms: Option<u64>, running: bool) -
     text
 }
 
+/// Best-effort local git branch lookup for the status bar: walks up from
+/// `cwd` to the nearest `.git` (directory or worktree gitfile), reads `HEAD`,
+/// and returns the branch name (or a short detached commit id). Pure file I/O
+/// with no subprocess, bounded to a small number of ancestors.
+pub fn git_branch_for_dir(cwd: &str) -> Option<String> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let mut current = std::path::PathBuf::from(cwd);
+    for _ in 0..64 {
+        let dot_git = current.join(".git");
+        if let Ok(metadata) = std::fs::symlink_metadata(&dot_git) {
+            let git_dir = if metadata.is_dir() {
+                Some(dot_git)
+            } else if metadata.is_file() {
+                std::fs::read_to_string(&dot_git).ok().and_then(|raw| {
+                    let path = raw.trim().strip_prefix("gitdir:")?.trim();
+                    let path = std::path::Path::new(path);
+                    Some(if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        current.join(path)
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(git_dir) = git_dir {
+                let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+                let head = head.trim();
+                if let Some(reference) = head.strip_prefix("ref:") {
+                    let reference = reference.trim();
+                    return Some(
+                        reference
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(reference)
+                            .to_owned(),
+                    );
+                }
+                if !head.is_empty() {
+                    return Some(head.chars().take(12).collect());
+                }
+                return None;
+            }
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +271,35 @@ mod tests {
             format!("{} {}… · 2s", activity_frame(3_000), activity_verb(3_000))
         );
         assert_eq!(activity_indicator(3_000, None, false), "ready");
+    }
+
+    #[test]
+    fn git_branch_detects_repo_worktree_gitfile_and_detached_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let nested = repo.join("src/nested");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/demo\n").unwrap();
+        assert_eq!(
+            git_branch_for_dir(&nested.to_string_lossy()),
+            Some("feat/demo".to_owned())
+        );
+
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let gitdir = repo.join(".git/worktrees/demo");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(gitdir.join("HEAD"), "0123456789abcdef\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.to_string_lossy()),
+        )
+        .unwrap();
+        assert_eq!(
+            git_branch_for_dir(&worktree.to_string_lossy()),
+            Some("0123456789ab".to_owned())
+        );
+        assert_eq!(git_branch_for_dir(""), None);
     }
 }
