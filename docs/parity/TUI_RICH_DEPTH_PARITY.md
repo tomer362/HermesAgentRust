@@ -254,41 +254,108 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   validation/platform ladders, state round-trip/corruption/path resolution/
   tilde/atomic nested write.
 - `crates/tui/tests/app_tests.rs`: deterministic `App`/`TestBackend` coverage
-  for rich transcript rendering, theme/queue persistence and queue recovery,
-  picker search/mark/bulk archive/unarchive/rename/delete/export/archived
-  toggle, transcript search/help panels/shortcuts, palette ranking/aliases,
-  dynamic catalog/CompleteSlash/CompletePath palette merging, the
-  slash.exec→command.dispatch fallback, approval paging/tell-then-deny/history/
-  smart-deny copy, progressive clarify lock/expiry/fallback/timeout
-  transcripts, recent-session auto-resume, theme config sync, goal/loop/
-  subagent footer indicators, subagent roster/dock/tail/steer/interrupt
-  actions, todo panel/goal/loop bars/context gauge/activity/statusbar modes,
-  interactive queue editing, paste-chip expansion and `$EDITOR` effects, and
-  approval metadata/paging plus clarify revisit/multi-select polish.
+  for rich transcript rendering, skin/branding and `/skin` config sync,
+  statusbar placement/rich chrome/background cards, session picker
+  search/mark/bulk archive/unarchive/rename/delete/export/archived/hidden/live
+  close/lineage grouping, transcript search/help panels/shortcuts, palette
+  ranking/aliases, dynamic catalog/CompleteSlash/CompletePath palette merging,
+  the slash.exec→command.dispatch fallback, title/undo/backtrack/compress/
+  fork/personality/worktree seams, vault.save_login two-step structured
+  answers, dispatch alias/skill/plugin/quick payloads, approval
+  paging/tell-then-deny/history/smart-deny copy, progressive clarify
+  lock/expiry/fallback/timeout transcripts, recent-session auto-resume, theme
+  config sync, goal/loop/subagent footer indicators, subagent
+  roster/dock/tail/steer/interrupt actions, todo panel/goal/loop
+  bars/context gauge/activity/statusbar modes, interactive queue editing,
+  paste-chip expansion and `$EDITOR` effects, and approval metadata/paging
+  plus clarify revisit/multi-select polish.
 - `crates/tui/tests/loopback.rs`: app-driver picker search/rename/export/
   archive/unarchive/delete against a real loopback `hermes-rpc` fixture server,
-  plus catalog/skill/path completion, config-driven recent resume and
+  skin/personality config sync and quick-alias/skill dispatch, plus
+  catalog/skill/path completion, config-driven recent resume and
   `display.tui_theme` sync, progressive clarify and tell-then-deny approval,
   live subagent roster/tail/steer/interrupt actions, and todo/context
   projection from real RPC events.
 - `crates/rpc/tests/session_methods.rs`: stored-session title/history/archive
   and `include_archived` listing round-trip.
 - `crates/rpc/tests/tui_completion_config.rs`: bounded `complete.path`
-  workspace/context/absolute listings and theme/auto-resume config plus
-  `session.most_recent` round-trips.
+  workspace/context/absolute listings, theme/skin/personality/auto-resume
+  config, resolved ready-frame skin payload, hidden session listing,
+  `session.undo` prefill, quick/skill command catalog/completion/resolve/
+  dispatch and `session.most_recent` round-trips.
 - `crates/rpc/tests/todo_projection.rs`: `todo_state` on create/resume,
   `todo.updated` at turn completion, effective context fields on
   `message.complete`, and `session.stats` context parity.
 
+### Gateway skin/branding, rich statusbar chrome and picker depth
+
+- `crates/tui/src/skin.rs` (referenced from `lib.rs`) parses `gateway.ready`
+  and `skin.changed` payloads: `#RGB`/`#RRGGBB` tokens, `light_colors`/
+  `dark_colors` paired overlays, authored `background` polarity, and branding
+  strings (`agent_name`, `welcome`, `response_label`, `prompt_symbol`,
+  `help_header`). `Theme::with_skin` maps skin tokens onto the Ratatui palette;
+  transcript response labels, composer prompt/welcome chrome and `/help` header
+  follow the active branding. `/skin [name]` reads/writes `display.skin`
+  through `config.get/set {key:"skin"}`; explicit `/theme` changes reapply the
+  skin overlay.
+- Footer/statusbar supports `full|compact|off` plus `top|bottom|toggle`
+  placement persisted in `tui-state.json` (`status_bar_position`). Full footer
+  adds git branch (from `session.info.branch` or a bounded `.git/HEAD` /
+  worktree-gitfile reader, no subprocess), connected MCP server count,
+  version/update-behind badge, and live-session count; the chat dock renders
+  bounded background-session cards from `session.active_list` (polled on the
+  same 5 s interval as stats) and `/active` (`/switcher`) opens the picker.
+- Session picker parses `hidden`, `parent_session_id`, `_lineage_root_id`,
+  live status/model fields. `h` toggles the hidden store
+  (`session.list include_hidden`), `H` hides/unhides marked/selected rows via
+  `session.set_hidden`, live rows from `session.active_list` are merged and
+  `c`/`Ctrl+D` closes them via `session.close` (current-session close starts a
+  fresh session), and `g` groups rows parent-before-child with `↳` markers
+  when lineage fields are provided.
+
+### Slash command seams, directive dispatch and vault.save_login
+
+- Local `/title [name]` (`session.title`), `/undo [N]` (`session.undo` for one
+  turn with prefill/undo_hint, `session.mutate` rewind for N>1), `/backtrack`
+  (rewind alias through `slash.exec`), `/compress` argument forms
+  (`--preview|--dry-run`, `focus <topic>`, `here [N]`, `--keep N` send
+  `session.compress` with the raw arguments in `focus_topic`; bare `/compress`
+  keeps its `slash.exec` route), `/fork` (`session.branch` and switch to
+  child), `/personality [name|none]` (`config.get/set display.personality`),
+  `/worktree` (`slash.exec`), `/skin` and `/active`; `/help` and the keys panel
+  use the branding header and list the new commands/aliases. RPC
+  `session.undo` now returns `prefill`, `turns_undone` and `intent`;
+  `config.get/set` cover `skin` and `personality`; `gateway.ready` carries the
+  resolved skin payload from `display.skin` + `<profile>/skins/<name>.yaml`,
+  and `config.set skin` broadcasts `skin.changed`.
+- `hermes-rpc` `commands.catalog`/`complete.slash`/`command.resolve` include
+  configured `quick_commands`; `command.dispatch`/`slash.exec` execute quick
+  `alias` and `exec` commands (scrubbed child env, 30 s timeout, redacted
+  bounded output) and skill commands (loads the skill body and returns a
+  `send` directive with message, display projection and notice). The TUI
+  handles `alias` re-dispatch, `skill`/`send` expanded messages with projected
+  display text, `plugin`/`exec` output, `prefill` and `notice` directives.
+- `vault.save_login` is parsed as a two-step value prompt: identifier (typed
+  visibly) then masked password; Enter submits `{"value":"{\"identifier\":…,
+  \"password\":…}"}`, while Esc/empty identifier/empty password declines with
+  `{"value":""}`. Prompt rendering/title/no-secret masking and footer hint are
+  updated.
+
 ## Remaining gaps (explicitly bounded)
 
-- Full upstream theme/skin pipeline remains unported: gateway skin colors,
-  OSC 10/11 terminal probes, truecolor forcing, and i18n catalogs (the local
-  `tui-state.json` pin plus `display.tui_theme` config sync are implemented).
-- Dynamic catalog discovery still lacks quick commands, plugin commands,
-  bundles, retired-alias handling and project-local skill execution beyond
-  listing (skill bodies still need gateway/CLI support); the `/help` panel
-  remains the static local command table.
+- Full upstream theme/skin pipeline extras remain unported: OSC 10/11
+  terminal probes, truecolor forcing, terminal default painting, built-in
+  skin color derivation engine and i18n catalogs (local `tui-state.json`
+  persistence, `display.tui_theme`/`display.skin` config sync, resolved
+  profile skin YAML payloads and gateway skin colors/branding parsing are
+  implemented).
+- Dynamic catalog discovery still lacks plugin command discovery/execution
+  server-side, bundles, and retired-alias handling beyond palette hiding;
+  quick commands and skill bodies execute through RPC, while plugin command
+  dispatch is client-payload compatible only. `/help` reflects local commands
+  and branding header, not the full dynamic backend catalog; `hermes-rpc`
+  `/compress` is wired through the shared manual-compress core while
+  `/worktree` still has no server handler.
 - Rich markdown beyond this subset: ANSI color passthrough, emoji presentation
   normalization, footnotes reflow, full inline image/kitty/sixel/terminal
   graphics, file/image attachments, clipboard images and startup images.
@@ -296,9 +363,10 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   `HERMES_TUI_FORCE_OSC52=1`) and `/paste` queries OSC 52 with a bounded
   terminal response timeout; clipboard-image attachment and JSON/HTML/redact
   `/save` formats remain unported.
-- Session picker does not switch among background live sessions/close live
-  rows, show compression lineage, virtualize very large lists beyond the
-  rendered window, or toggle hidden-session storage (`session.set_hidden`).
+- Session picker still cannot virtualize very large lists beyond the rendered
+  window or apply canonical revision-fenced `session.mutate` delete; lineage
+  grouping depends on gateway fields (`hermes-rpc` still emits
+  `_lineage_root_id: null`/no parent id).
 - Approval history is client-local per session (not durable/server-shared),
   long-command paging is a fixed 10-line window, and smart-deny copy is
   explanatory only (the server still computes smart-deny stance).
@@ -316,12 +384,15 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   binary gains only `--auto-resume-recent` / `--no-auto-resume-recent` (plus
   `HERMES_TUI_AUTO_RESUME_RECENT`) for the recent-session resume toggle.
 - Activity chrome is a bounded braille/ASCII spinner + rotating verbs; upstream
-  kaomoji faces, battery/git-branch/MCP/update rich status rule, prompt-cache
-  timers and top/bottom statusbar placement remain unported. Todo updates
-  arrive at turn completion (`todo.updated`) and from `session.create`/`resume`
-  snapshots; per-tool live snapshots mid-turn await runtime `TurnEvent`
-  enrichment. Subagent polling uses the client ticker (1.5 s list / 5 s stats)
-  and pure tests call `App::on_tick(now_ms)` explicitly.
+  kaomoji faces, battery (`system.battery` RPC unported), prompt-cache timers
+  and server-queued `prompt.cancel` admission rows remain unported. Statusbar
+  placement and git/MCP/version chrome and background-session cards are wired.
+  Todo updates arrive at turn completion (`todo.updated`) and from
+  `session.create`/`resume` snapshots; per-tool live snapshots mid-turn await
+  runtime `TurnEvent` enrichment. Subagent polling uses the client ticker
+  (1.5 s list / 5 s stats/active) and pure tests call `App::on_tick(now_ms)`
+  explicitly. Clipboard image attachments and JSON/HTML/redact `/save` formats
+  remain unported.
 
 ## Verification
 

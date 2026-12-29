@@ -32,6 +32,9 @@ pub struct TuiState {
     /// Footer status-bar mode (`full` / `compact` / `off`); missing means full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_bar: Option<String>,
+    /// Footer placement (`top` / `bottom`); missing means bottom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_bar_position: Option<String>,
 }
 
 fn state_version() -> u32 {
@@ -45,6 +48,7 @@ impl TuiState {
             theme: None,
             queues: BTreeMap::new(),
             status_bar: None,
+            status_bar_position: None,
         }
     }
 
@@ -80,6 +84,14 @@ impl TuiState {
 
     pub fn set_status_bar(&mut self, mode: &str) {
         self.status_bar = Some(mode.to_owned());
+    }
+
+    pub fn status_bar_position(&self) -> Option<&str> {
+        self.status_bar_position.as_deref()
+    }
+
+    pub fn set_status_bar_position(&mut self, position: &str) {
+        self.status_bar_position = Some(position.to_owned());
     }
 
     pub fn queue_for(&self, key: &str) -> Vec<String> {

@@ -104,6 +104,7 @@ async fn run_tool_turn(
             max_model_calls: 4,
             timeout: Duration::from_secs(10),
             compaction: None,
+            max_input_tokens: None,
         },
     )
     .await

@@ -972,6 +972,195 @@ fn locate<'a>(
     }
 }
 
+/// A profile skill file read by the background review fork's `read_file` path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewSkillFile {
+    /// Skill directory name (`base_name` form used by `skill_manage`'s read-before-write key).
+    pub skill: String,
+    /// Path relative to the skill directory (`SKILL.md`, `references/topic.md`, ...).
+    pub file_path: String,
+    pub bytes: Vec<u8>,
+}
+
+impl SkillsTool {
+    /// Canonical `(skill directory, skill name)` pairs for every cataloged skill.
+    fn review_skill_dirs(&self) -> Result<Vec<(PathBuf, String)>, String> {
+        let mut dirs = Vec::new();
+        for entry in self.catalog()? {
+            let dir = match &entry.plugin_dir {
+                Some(directory) => directory.clone(),
+                None => entry.meta.root.join(&entry.meta.path),
+            };
+            let Ok(canonical) = std::fs::canonicalize(&dir) else {
+                continue;
+            };
+            if !canonical.is_dir() {
+                continue;
+            }
+            let skill = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| dir_name(&entry.meta.path));
+            if !dirs.iter().any(|(existing, _)| existing == &canonical) {
+                dirs.push((canonical, skill));
+            }
+        }
+        dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.as_os_str().len()));
+        Ok(dirs)
+    }
+
+    fn review_skill_target(
+        dirs: &[(PathBuf, String)],
+        candidate: &Path,
+    ) -> Option<(PathBuf, String, String)> {
+        let canonical = std::fs::canonicalize(candidate).ok()?;
+        if !canonical.is_file() {
+            return None;
+        }
+        for (dir, skill) in dirs {
+            let Ok(relative) = canonical.strip_prefix(dir) else {
+                continue;
+            };
+            let parts: Vec<String> = relative
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            return Some((dir.clone(), skill.clone(), parts.join("/")));
+        }
+        None
+    }
+
+    /// Map an existing workspace path to `(skill dir name, skill-relative file path)` when it
+    /// points at a profile/configured/external/project skill file.
+    pub fn skill_file_target(&self, path: &Path) -> Option<(String, String)> {
+        let dirs = self.review_skill_dirs().ok()?;
+        Self::review_skill_target(&dirs, path).map(|(_, skill, file_path)| (skill, file_path))
+    }
+
+    /// Read a skill file named by an absolute path or a path relative to the profile root or a
+    /// configured skill root. Returns `Ok(None)` when the path is not a skill file; symlinks and
+    /// traversal are refused, matching `read_file`/`skill_view` safety rules.
+    pub fn read_review_skill_file(
+        &self,
+        raw_path: &str,
+    ) -> Result<Option<ReviewSkillFile>, String> {
+        let raw_path = raw_path.trim();
+        if raw_path.is_empty()
+            || raw_path.contains('\0')
+            || Path::new(raw_path)
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Ok(None);
+        }
+        let raw = Path::new(raw_path);
+        let mut candidates = Vec::new();
+        if raw.is_absolute() {
+            candidates.push(raw.to_path_buf());
+        } else {
+            candidates.push(self.profile.join(raw));
+            let config = self.config();
+            for root in hermes_config::skills::skill_roots_for(
+                &self.profile,
+                &config,
+                self.project_cwd.as_deref(),
+            ) {
+                candidates.push(root.path.join(raw));
+            }
+            for skill in self.plugin_skills.iter() {
+                if let Some(directory) = skill.directory() {
+                    candidates.push(directory.join(raw));
+                }
+            }
+        }
+        let dirs = self.review_skill_dirs()?;
+        for candidate in candidates {
+            let Some((skill_dir, skill, file_path)) = Self::review_skill_target(&dirs, &candidate)
+            else {
+                continue;
+            };
+            let bytes = read_skill_file_no_follow(&skill_dir, &file_path)?;
+            return Ok(Some(ReviewSkillFile {
+                skill,
+                file_path,
+                bytes,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+/// Read one file inside a skill directory without following symlinks, bounded to the
+/// read_file byte limit.
+fn read_skill_file_no_follow(directory: &Path, file_path: &str) -> Result<Vec<u8>, String> {
+    let parts: Vec<&OsStr> = Path::new(file_path)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let Some((last, parents)) = parts.split_last() else {
+        return Err(format!("invalid skill file path '{file_path}'"));
+    };
+    let mut current = Dir::open_ambient_dir(directory, ambient_authority())
+        .map_err(|error| format!("open skill directory: {error}"))?;
+    for part in parents {
+        let meta = current
+            .symlink_metadata(part)
+            .map_err(|error| format!("inspect skill file path: {error}"))?;
+        if meta.is_symlink() {
+            return Err(
+                "Path escapes allowed directory: symbolic links are not followed".to_owned(),
+            );
+        }
+        if !meta.is_dir() {
+            return Err(format!("skill file '{file_path}' not found"));
+        }
+        current = current
+            .open_dir_nofollow(part)
+            .map_err(|error| format!("open skill directory: {error}"))?;
+    }
+    let meta = current
+        .symlink_metadata(last)
+        .map_err(|error| format!("inspect skill file '{file_path}': {error}"))?;
+    if meta.is_symlink() {
+        return Err("Path escapes allowed directory: symbolic links are not followed".to_owned());
+    }
+    if !meta.is_file() {
+        return Err(format!("skill file '{file_path}' not found"));
+    }
+    if meta.len() > crate::read_file::MAX_FILE_BYTES {
+        return Err(format!(
+            "skill file '{file_path}' is too large to read ({} bytes)",
+            meta.len()
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = current
+        .open_with(last, &options)
+        .map_err(|error| format!("read skill file '{file_path}': {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(crate::read_file::MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read skill file '{file_path}': {error}"))?;
+    if bytes.len() as u64 > crate::read_file::MAX_FILE_BYTES {
+        return Err(format!(
+            "skill file '{file_path}' is too large to read ({} bytes)",
+            crate::read_file::MAX_FILE_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
 fn serve_file(directory: &Dir, file_path: &str, label: &str) -> String {
     let extra = || hint("Use a relative path within the skill directory");
     if Path::new(file_path)

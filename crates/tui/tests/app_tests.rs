@@ -3737,3 +3737,907 @@ fn approval_metadata_paging_and_clarify_revisit_multiselect_polish() {
     assert_eq!(result["answers"]["q1"], "blue");
     assert_eq!(result["answers"]["q2"], "because!");
 }
+
+#[test]
+fn skin_ready_skin_command_and_branding_update_palette_and_chrome() {
+    let mut app = boot_app();
+    let dark_accent = format!("{:?}", app.theme.palette.accent);
+    app.on_event_params(&event(
+        "gateway.ready",
+        "",
+        0,
+        json!({
+            "skin": {
+                "name": "ares",
+                "colors": {"ui_accent": "#DD4A3A", "ui_ok": "#00C853"},
+                "branding": {
+                    "agent_name": "Ares Agent",
+                    "welcome": "Welcome to Ares!",
+                    "response_label": "⚔ Ares",
+                    "prompt_symbol": "⚔",
+                    "help_header": "[?] Available Commands"
+                }
+            }
+        }),
+    ));
+    assert_ne!(format!("{:?}", app.theme.palette.accent), dark_accent);
+    assert_eq!(
+        format!("{:?}", app.theme.palette.accent),
+        "Rgb(221, 74, 58)"
+    );
+    assert_eq!(app.skin_name.as_deref(), Some("ares"));
+    let rendered = render_app_to_string(&app, 96, 20);
+    assert!(rendered.contains("Ares Agent TUI"), "{rendered}");
+    assert!(rendered.contains("Welcome to Ares!"), "{rendered}");
+    assert!(
+        rendered.contains("⚔ Message Ares Agent… (/help)"),
+        "{rendered}"
+    );
+    app.append_system("hello");
+    app.set_input("/help");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let help = app
+        .transcript
+        .last()
+        .map(|entry| entry.text.clone())
+        .unwrap_or_default();
+    assert!(help.starts_with("[?] Available Commands:"), "{help}");
+    assert!(help.contains("/skin"), "{help}");
+
+    // /skin reads and writes config.get/set skin; a response carrying a skin payload repaints.
+    app.set_input("/skin");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let get_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ConfigGetSkin,
+                method,
+                params,
+            } if method == "config.get" && params["key"] == "skin" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("config.get skin effect");
+    app.on_response(get_tag, Ok(json!({"key": "skin", "value": "default"})));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Skin: default"))
+    );
+    app.set_input("/skin mono");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let set_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ConfigSetSkin { skin },
+                method,
+                params,
+            } if method == "config.set"
+                && params["key"] == "skin"
+                && params["value"] == "mono"
+                && skin == "mono" =>
+            {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("config.set skin effect");
+    app.on_response(
+        set_tag,
+        Ok(json!({
+            "key": "skin",
+            "value": "mono",
+            "skin": {"name": "mono", "colors": {"ui_accent": "#aaaaaa"}}
+        })),
+    );
+    assert_eq!(
+        format!("{:?}", app.theme.palette.accent),
+        "Rgb(170, 170, 170)"
+    );
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("mono"))
+    );
+
+    // skin.changed events and explicit /theme switches keep the skin overlay.
+    app.on_event_params(&event(
+        "skin.changed",
+        "",
+        0,
+        json!({"name": "ocean", "colors": {"ui_accent": "#5DB8F5"}}),
+    ));
+    assert_eq!(
+        format!("{:?}", app.theme.palette.accent),
+        "Rgb(93, 184, 245)"
+    );
+    app.set_input("/theme light");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.theme.name, hermes_tui::ThemeName::Light);
+    assert_eq!(
+        format!("{:?}", app.theme.palette.accent),
+        "Rgb(93, 184, 245)"
+    );
+}
+
+#[test]
+fn statusbar_placement_git_mcp_version_and_background_session_cards() {
+    let mut app = boot_app();
+    let sid = app.session_id.clone().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+    std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    app.on_event_params(&event(
+        "session.info",
+        &sid,
+        1,
+        json!({
+            "cwd": repo.path().to_string_lossy(),
+            "version": "1.2.3",
+            "release_date": "2026.1.1",
+            "update_behind": 2,
+            "mcp_servers": [
+                {"name": "a", "connected": true},
+                {"name": "b", "connected": true},
+                {"name": "c", "connected": false}
+            ]
+        }),
+    ));
+    let rendered = render_app_to_string(&app, 140, 24);
+    assert!(rendered.contains("⎇ main"), "{rendered}");
+    assert!(rendered.contains("2 MCP"), "{rendered}");
+    assert!(rendered.contains("v1.2.3 ↑2"), "{rendered}");
+
+    // Active-session poll feeds background cards and the footer live count.
+    let effects = app.on_response(
+        RequestTag::ActiveSessions { for_picker: false },
+        Ok(json!({
+            "sessions": [
+                {"id": sid, "title": "Test Chat", "status": "idle", "current": true},
+                {"id": "bg-live-session", "title": "Background work", "status": "working", "model": "m2"}
+            ]
+        })),
+    );
+    assert!(effects.is_empty());
+    let rendered = render_app_to_string(&app, 140, 28);
+    assert!(rendered.contains("Background (1 live)"), "{rendered}");
+    assert!(rendered.contains("Background work"), "{rendered}");
+    assert!(rendered.contains("▶"), "{rendered}");
+    assert!(rendered.contains("2 live"), "{rendered}");
+    let tick_effects = app.on_tick(10_000_000);
+    assert!(tick_effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Request { tag: RequestTag::ActiveSessions { for_picker: false }, method, .. }
+            if method == "session.active_list"
+    )));
+
+    // Status bar top/bottom placement and toggle persist in state.
+    let state_dir = tempfile::tempdir().unwrap();
+    let mut placed = boot_app_with(hermes_tui::AppOptions {
+        state_dir: Some(state_dir.path().to_path_buf()),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    placed.set_input("/statusbar top");
+    let effects = placed.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Local { action: hermes_tui::LocalAction::SaveState { state, .. } }
+            if state.status_bar_position() == Some("top")
+    )));
+    let top = render_app_to_string(&placed, 100, 20);
+    let first_line = top.lines().next().unwrap_or_default();
+    assert!(first_line.contains("connected"), "{top}");
+    placed.set_input("/statusbar bottom");
+    placed.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let bottom = render_app_to_string(&placed, 100, 20);
+    let first_line = bottom.lines().next().unwrap_or_default();
+    assert!(!first_line.contains("connected"), "{bottom}");
+    assert!(bottom.contains("connected"), "{bottom}");
+    assert!(
+        bottom.lines().last().unwrap_or_default().contains("› "),
+        "{bottom}"
+    );
+    placed.set_input("/statusbar toggle");
+    placed.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let off = render_app_to_string(&placed, 100, 20);
+    assert!(!off.contains("connected"), "{off}");
+    assert_eq!(placed.status_bar, hermes_tui::StatusBarMode::Off);
+}
+
+#[test]
+fn picker_hidden_live_close_and_lineage_grouping() {
+    let mut app = boot_app();
+    let current = app.session_id.clone().unwrap();
+    app.overlay = Some(hermes_tui::SessionPickerState {
+        rows: vec![
+            hermes_tui::protocol::SessionRow {
+                id: "root".to_owned(),
+                title: "Root".to_owned(),
+                ..Default::default()
+            },
+            hermes_tui::protocol::SessionRow {
+                id: "child".to_owned(),
+                title: "Child".to_owned(),
+                parent_id: Some("root".to_owned()),
+                lineage_root: Some("root".to_owned()),
+                ..Default::default()
+            },
+            hermes_tui::protocol::SessionRow {
+                id: "other".to_owned(),
+                title: "Other".to_owned(),
+                hidden: true,
+                ..Default::default()
+            },
+            hermes_tui::protocol::SessionRow {
+                id: "live-bg".to_owned(),
+                title: "Live Background".to_owned(),
+                live: true,
+                status: "working".to_owned(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    // Hidden rows are excluded until the hidden-store toggle is enabled.
+    assert_eq!(app.overlay.as_ref().unwrap().visible_indices().len(), 3);
+    let effects = app.handle_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
+    let list_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ListSessionsHidden { include_archived },
+                method,
+                params,
+            } if method == "session.list"
+                && params["include_hidden"] == true
+                && !*include_archived =>
+            {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("hidden session list request");
+    app.on_response(
+        list_tag,
+        Ok(json!({
+            "sessions": [
+                {"id": "root", "title": "Root"},
+                {"id": "child", "title": "Child", "parent_session_id": "root", "_lineage_root_id": "root"},
+                {"id": "other", "title": "Other", "hidden": true}
+            ]
+        })),
+    );
+    let picker = app.overlay.as_ref().unwrap();
+    assert!(picker.include_hidden);
+    assert!(
+        picker
+            .rows
+            .iter()
+            .any(|row| row.id == "other" && row.hidden)
+    );
+    let rendered = render_app_to_string(&app, 120, 24);
+    assert!(rendered.contains("(hidden)"), "{rendered}");
+
+    // Hidden flag toggle sends session.set_hidden and updates the row.
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    type_text(&mut app, "Other");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let effects = app.handle_key(key(KeyCode::Char('H'), KeyModifiers::NONE));
+    let hide_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SetSessionHidden { session_id, hidden },
+                method,
+                params,
+            } if method == "session.set_hidden"
+                && session_id == "other"
+                && !*hidden
+                && params["session_id"] == "other" =>
+            {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("session.set_hidden effect");
+    app.on_response(
+        hide_tag,
+        Ok(json!({"hidden": false, "session_key": "other"})),
+    );
+    assert!(
+        app.overlay
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|row| row.id == "other" && !row.hidden)
+    );
+    app.overlay.as_mut().unwrap().query.clear();
+    app.overlay.as_mut().unwrap().selected = 0;
+
+    // Lineage grouping orders children under their parent and marks them.
+    let effects = app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert!(effects.is_empty());
+    let picker = app.overlay.as_ref().unwrap();
+    assert!(picker.group_lineage);
+    let ordered: Vec<String> = picker
+        .visible_indices()
+        .into_iter()
+        .filter_map(|index| picker.rows.get(index))
+        .map(|row| row.id.clone())
+        .collect();
+    let root_pos = ordered.iter().position(|id| id == "root").unwrap();
+    let child_pos = ordered.iter().position(|id| id == "child").unwrap();
+    assert!(child_pos == root_pos + 1, "{ordered:?}");
+    let rendered = render_app_to_string(&app, 120, 24);
+    assert!(rendered.contains("lineage grouped"), "{rendered}");
+    assert!(rendered.contains("↳ Child"), "{rendered}");
+
+    // Closing a background live row sends session.close and removes it from the picker.
+    app.overlay.as_mut().unwrap().group_lineage = false;
+    app.overlay.as_mut().unwrap().query.clear();
+    app.overlay.as_mut().unwrap().selected = 0;
+    // Select the live row via filter and close it.
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    type_text(&mut app, "Live Background");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let effects = app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    let close_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ClosePickerLive { session_id },
+                method,
+                ..
+            } if method == "session.close" && session_id == "live-bg" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("session.close picker effect");
+    app.on_response(
+        close_tag,
+        Ok(json!({"closed": true, "messages": ["plugin finalized"]})),
+    );
+    assert!(
+        app.overlay
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .all(|row| row.id != "live-bg")
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("plugin finalized"))
+    );
+    assert!(app.session_id.as_deref() == Some(current.as_str()));
+}
+
+#[test]
+fn slash_title_undo_rewind_backtrack_compress_fork_personality_worktree() {
+    let mut app = boot_app();
+    let sid = app.session_id.clone().unwrap();
+
+    // /title reads/writes session.title directly and updates the header.
+    app.set_input("/title Renamed Chat");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let title_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::Title { session_id, title },
+                method,
+                params,
+            } if method == "session.title"
+                && session_id == &sid
+                && title.as_deref() == Some("Renamed Chat")
+                && params["title"] == "Renamed Chat" =>
+            {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("session.title effect");
+    app.on_response(title_tag, Ok(json!({"title": "Renamed Chat"})));
+    assert_eq!(app.session_title(), Some("Renamed Chat"));
+    app.set_input("/title");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let read_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::Title { title, .. },
+                method,
+                params,
+            } if method == "session.title" && title.is_none() && params.get("title").is_none() => {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("session.title read effect");
+    app.on_response(read_tag, Ok(json!({"title": "Renamed Chat"})));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Session title set to Renamed Chat"))
+    );
+
+    // /undo uses session.undo, restores the prefill and trims the local exchange.
+    app.transcript
+        .push(hermes_tui::TranscriptEntry::user("hello"));
+    app.transcript.push(hermes_tui::TranscriptEntry {
+        role: hermes_tui::Role::Assistant,
+        text: "reply".to_owned(),
+        tools: Vec::new(),
+    });
+    app.set_input("/undo");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let undo_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::Undo { session_id },
+                method,
+                ..
+            } if method == "session.undo" && session_id == &sid => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("session.undo effect");
+    app.on_response(
+        undo_tag,
+        Ok(json!({
+            "removed": 2,
+            "prefill": "hello",
+            "turns_undone": 1,
+            "undo_hint": {"text": "Rollback hint line"}
+        })),
+    );
+    assert_eq!(app.input, "hello");
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Undid 1 turn"))
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Rollback hint line"))
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .all(|entry| entry.text != "reply" && entry.text != "hello")
+    );
+
+    // /undo N uses session.mutate rewind.
+    app.set_input("/undo 2");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let rewind_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::RewindTurns { session_id, turns },
+                method,
+                params,
+            } if method == "session.mutate"
+                && session_id == &sid
+                && *turns == 2
+                && params["operation"] == "rewind"
+                && params["payload"]["turns"] == 2 =>
+            {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("session.mutate rewind effect");
+    app.on_response(rewind_tag, Ok(json!({"turns_undone": 2, "removed": 4})));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Undid 2 turns"))
+    );
+
+    // /backtrack maps onto rewind through slash.exec.
+    app.set_input("/backtrack 2");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let backtrack_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SlashExec { command, .. },
+                method,
+                ..
+            } if method == "slash.exec" && command == "rewind 2" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("backtrack slash.exec effect");
+    app.on_response(
+        backtrack_tag,
+        Ok(json!({"type": "exec", "output": "rewound"})),
+    );
+
+    // /compress supports preview/focus/here seams through session.compress.
+    app.set_input("/compress --preview focus auth flow");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let compress_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::Compress { .. },
+                method,
+                params,
+            } if method == "session.compress"
+                && params["focus_topic"] == "--preview focus auth flow" =>
+            {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("session.compress preview effect");
+    app.on_response(
+        compress_tag,
+        Ok(json!({
+            "status": "compressed",
+            "removed": 4,
+            "summary": {
+                "headline": "Preview only",
+                "token_line": "4 messages → 2 messages",
+                "note": "no changes made"
+            }
+        })),
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Preview only"))
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("4 messages → 2 messages"))
+    );
+    app.set_input("/compress here 3");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let here_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::Compress { .. },
+                method,
+                params,
+            } if method == "session.compress" && params["focus_topic"] == "here 3" => {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("session.compress here effect");
+    app.on_response(
+        here_tag,
+        Ok(json!({"status": "compressed", "removed": 2, "summary": {"noop": true, "headline": "Nothing to compress"}})),
+    );
+
+    // /fork branches directly through session.branch and switches to the child.
+    app.set_input("/fork Feature");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let branch_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::BranchSession { session_id, name },
+                method,
+                params,
+            } if method == "session.branch"
+                && session_id == &sid
+                && name == "Feature"
+                && params["name"] == "Feature" =>
+            {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("session.branch effect");
+    let effects = app.on_response(
+        branch_tag,
+        Ok(json!({
+            "session_id": "fork-child-123456",
+            "title": "Feature",
+            "message_count": 2
+        })),
+    );
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Request { tag: RequestTag::ResumeSession { target, .. }, method, .. }
+            if method == "session.resume" && target == "fork-child-123456"
+    )));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Branched to Feature"))
+    );
+
+    // /personality reads/writes config.get/set personality.
+    app.set_input("/personality concise");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let personality_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ConfigSetPersonality { name },
+                method,
+                params,
+            } if method == "config.set"
+                && name == "concise"
+                && params["key"] == "personality"
+                && params["value"] == "concise" =>
+            {
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("config.set personality effect");
+    app.on_response(
+        personality_tag,
+        Ok(json!({"key": "personality", "value": "concise"})),
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Personality set to concise"))
+    );
+    app.set_input("/personality");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let get_personality = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ConfigGetPersonality,
+                method,
+                params,
+            } if method == "config.get" && params["key"] == "personality" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("config.get personality effect");
+    app.on_response(
+        get_personality,
+        Ok(json!({"key": "personality", "value": "concise"})),
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Personality: concise"))
+    );
+
+    // /worktree delegates to slash.exec and surfaces output.
+    app.set_input("/worktree list");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let worktree_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SlashExec { command, .. },
+                method,
+                ..
+            } if method == "slash.exec" && command == "worktree list" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("worktree slash.exec effect");
+    app.on_response(worktree_tag, Ok(json!({"output": "worktree /repo main"})));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("worktree /repo main"))
+    );
+    app.set_input("/help");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let help = app
+        .transcript
+        .last()
+        .map(|entry| entry.text.clone())
+        .unwrap_or_default();
+    for command in ["/skin", "/personality", "/worktree", "aliases: /backtrack"] {
+        assert!(help.contains(command), "missing {command}: {help}");
+    }
+}
+
+#[test]
+fn vault_save_login_two_step_prompt_encodes_structured_json_answer() {
+    let mut app = boot_app();
+    let effects = app.on_server_request(
+        json!("srq-save-login"),
+        "vault.save_login",
+        &json!({
+            "session_id": "sess-1234567890abcdef",
+            "origin": "https://example.com/login",
+            "site": "example.com"
+        }),
+    );
+    assert!(effects.is_empty());
+    let rendered = render_app_to_string(&app, 90, 28);
+    assert!(rendered.contains("vault save login"), "{rendered}");
+    assert!(
+        rendered.contains("Save login for example.com"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("origin: https://example.com/login"),
+        "{rendered}"
+    );
+    type_text(&mut app, "alice");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.is_empty());
+    let rendered = render_app_to_string(&app, 90, 28);
+    assert!(rendered.contains("Password for alice"), "{rendered}");
+    assert!(
+        rendered.contains("Save login for example.com"),
+        "{rendered}"
+    );
+    type_text(&mut app, "hunter2");
+    let rendered = render_app_to_string(&app, 90, 28);
+    assert!(!rendered.contains("hunter2"), "{rendered}");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let payload = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Respond { id, result } if id == &json!("srq-save-login") => result
+                .get("value")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        })
+        .expect("vault save login response");
+    let decoded: Value = serde_json::from_str(&payload).expect("structured JSON value");
+    assert_eq!(
+        decoded,
+        json!({"identifier": "alice", "password": "hunter2"})
+    );
+    assert!(app.prompts.is_empty());
+
+    // Empty identifier or Esc declines with an empty value (never a partial JSON blob).
+    app.on_server_request(
+        json!("srq-save-login-decline"),
+        "vault.save_login",
+        &json!({"site": "example.org"}),
+    );
+    let effects = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(
+        effects,
+        vec![Effect::Respond {
+            id: json!("srq-save-login-decline"),
+            result: json!({"value": ""}),
+        }]
+    );
+    app.on_server_request(
+        json!("srq-save-login-empty-password"),
+        "vault.save_login",
+        &json!({"site": "example.org"}),
+    );
+    type_text(&mut app, "bob");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        effects,
+        vec![Effect::Respond {
+            id: json!("srq-save-login-empty-password"),
+            result: json!({"value": ""}),
+        }]
+    );
+}
+
+#[test]
+fn slash_payloads_handle_alias_skill_plugin_and_quick_commands() {
+    let mut app = boot_app();
+    // Alias responses re-dispatch the target with the original arguments.
+    app.set_input("/shortcut mono");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let alias_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SlashExec { command, .. },
+                method,
+                ..
+            } if method == "slash.exec" && command == "shortcut mono" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("slash.exec effect");
+    let effects = app.on_response(alias_tag, Ok(json!({"type": "alias", "target": "skin"})));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Request { tag: RequestTag::ConfigSetSkin { skin }, method, params }
+            if method == "config.set" && skin == "mono" && params["value"] == "mono"
+    )));
+    app.on_response(
+        RequestTag::ConfigSetSkin {
+            skin: "mono".to_owned(),
+        },
+        Ok(json!({"key": "skin", "value": "mono"})),
+    );
+
+    // Skill directives send the expanded message while showing the projected display line.
+    app.set_input("/review focus");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let skill_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SlashExec { command, .. },
+                method,
+                ..
+            } if method == "slash.exec" && command == "review focus" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("slash.exec skill effect");
+    let effects = app.on_response(
+        skill_tag,
+        Ok(json!({
+            "type": "skill",
+            "message": "[skill scaffold] body",
+            "display": "/review focus",
+            "notice": "⚡ Loading skill: review"
+        })),
+    );
+    let submit = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: RequestTag::Submit { text, display, .. },
+                method,
+                params,
+            } if method == "prompt.submit" => {
+                Some((text.clone(), display.clone(), params["text"].clone()))
+            }
+            _ => None,
+        })
+        .expect("skill prompt submit");
+    assert_eq!(submit.0, "[skill scaffold] body");
+    assert_eq!(submit.1.as_deref(), Some("/review focus"));
+    assert_eq!(submit.2, "[skill scaffold] body");
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.role == hermes_tui::Role::User && entry.text == "/review focus")
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Loading skill: review"))
+    );
+    app.on_response(
+        RequestTag::Submit {
+            session_id: app.session_id.clone().unwrap(),
+            text: "[skill scaffold] body".to_owned(),
+            display: Some("/review focus".to_owned()),
+        },
+        Ok(json!({"status": "streaming"})),
+    );
+
+    // Plugin directives render their output like exec output.
+    app.set_input("/plug");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let plugin_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SlashExec { .. },
+                method,
+                ..
+            } if method == "slash.exec" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("slash.exec plugin effect");
+    app.on_response(
+        plugin_tag,
+        Ok(json!({"type": "plugin", "output": "plugin says hi", "warning": "w"})),
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("plugin says hi"))
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Warning: w"))
+    );
+}

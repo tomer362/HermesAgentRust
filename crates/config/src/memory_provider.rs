@@ -723,6 +723,55 @@ pub fn is_provider_parked(profile: &Path, name: &str) -> bool {
         .is_some_and(|provider| provider_is_parked(profile, &provider))
 }
 
+/// Path to a provider's `oauth_flow.py` module when installed as a regular non-symlink file.
+/// Discovery is metadata-only; the native port does not execute Python provider modules.
+pub fn provider_oauth_flow_path(profile: &Path, name: &str) -> Option<PathBuf> {
+    let directory = find_provider_dir(profile, name)?;
+    let path = directory.join("oauth_flow.py");
+    fs::symlink_metadata(&path)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+        .map(|_| path)
+}
+
+/// User-facing notice when a discovered provider is parked in `plugins.disabled`
+/// (upstream `parked_provider_notice`), naming the active-provider effect.
+pub fn parked_provider_notice(profile: &Path, name: &str) -> Option<String> {
+    if is_core_memory_provider(Some(name)) || !is_valid_provider_name(name) {
+        return None;
+    }
+    let provider = find_installed_provider(profile, name)?;
+    if !provider_is_parked(profile, &provider) {
+        return None;
+    }
+    let source = fs::read_to_string(profile.join("config.yaml")).unwrap_or_default();
+    let active = MemoryProviderConfig::parse(&source);
+    let effect = if active.provider.as_deref() == Some(name.trim()) {
+        ", so external memory is off (built-in memory still works)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "⚠ Memory provider '{}' is turned off: plugins.disabled lists it{effect}. Turn it back on with `hermes plugins enable {}`.",
+        name.trim(),
+        name.trim()
+    ))
+}
+
+/// Passive notice for a provider manifest that declares Python/pip dependencies this native
+/// build does not prepare (upstream `missing_dependencies_notice` without executing provider code).
+pub fn declared_dependency_notice(profile: &Path, name: &str) -> Option<String> {
+    let provider = find_installed_provider(profile, name)?;
+    let dependencies = provider.pip_dependencies();
+    if dependencies.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Its declared Python dependencies ({}) are not prepared by this build: run `hermes pm repair` or install them in the runtime that loads the provider.",
+        dependencies.join(", ")
+    ))
+}
+
 fn provider_is_parked(profile: &Path, provider: &InstalledProvider) -> bool {
     let Ok(raw) = crate::profile_config::read_config(profile) else {
         return false;
@@ -759,6 +808,8 @@ pub struct ProviderStatusRow {
     pub configured: bool,
     pub status: String,
     pub missing: bool,
+    pub parked: bool,
+    pub notice: Option<String>,
     pub missing_env: Vec<String>,
     pub installed_dir: Option<PathBuf>,
     pub schema: Option<ProviderConfigSchema>,
@@ -774,6 +825,8 @@ impl ProviderStatusRow {
             "configured": self.configured,
             "status": self.status,
             "missing": self.missing,
+            "parked": self.parked,
+            "notice": self.notice,
             "missing_env": self.missing_env,
             "schema": self.schema.as_ref().map(ProviderConfigSchema::dashboard_json),
         })
@@ -865,6 +918,13 @@ pub fn provider_statuses(profile: &Path, config: &MemoryProviderConfig) -> Vec<P
         } else {
             "unavailable"
         };
+        let notice = if parked {
+            parked_provider_notice(profile, &provider.name)
+        } else if !available {
+            declared_dependency_notice(profile, &provider.name)
+        } else {
+            None
+        };
         rows.push(ProviderStatusRow {
             name: provider.name.clone(),
             description: provider.description.clone(),
@@ -872,6 +932,8 @@ pub fn provider_statuses(profile: &Path, config: &MemoryProviderConfig) -> Vec<P
             configured,
             status: status.to_owned(),
             missing: false,
+            parked,
+            notice,
             missing_env,
             installed_dir: Some(provider.dir.clone()),
             schema: provider.schema.clone(),
@@ -888,6 +950,8 @@ pub fn provider_statuses(profile: &Path, config: &MemoryProviderConfig) -> Vec<P
             configured: false,
             status: "missing".to_owned(),
             missing: true,
+            parked: false,
+            notice: None,
             missing_env: Vec::new(),
             installed_dir: None,
             schema: None,
@@ -1055,5 +1119,47 @@ mod tests {
         assert!(write_env_value(profile, "LD_PRELOAD", "x").is_err());
         assert!(write_env_value(profile, "HERMES_HOME", "x").is_err());
         assert!(write_env_value(profile, "bad-key", "x").is_err());
+    }
+
+    #[test]
+    fn parked_and_dependency_notices_and_oauth_metadata() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path();
+        let plugin = profile.join("plugins/fake");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(plugin.join("__init__.py"), "# MemoryProvider\n").unwrap();
+        fs::write(
+            plugin.join("plugin.yaml"),
+            "name: fake\npip_dependencies: [fake-dep]\n",
+        )
+        .unwrap();
+        fs::write(
+            profile.join("config.yaml"),
+            "plugins:\n  disabled: [fake]\nmemory:\n  provider: fake\n",
+        )
+        .unwrap();
+        let notice = parked_provider_notice(profile, "fake").unwrap();
+        assert!(notice.contains("plugins.disabled"), "{notice}");
+        assert!(notice.contains("external memory is off"), "{notice}");
+        assert!(notice.contains("hermes plugins enable fake"), "{notice}");
+        assert!(parked_provider_notice(profile, "other").is_none());
+        let dependency = declared_dependency_notice(profile, "fake").unwrap();
+        assert!(dependency.contains("fake-dep"), "{dependency}");
+        assert!(dependency.contains("hermes pm repair"), "{dependency}");
+        let config = MemoryProviderConfig::parse("memory:\n  provider: fake\n");
+        let row = provider_status(profile, &config, "fake").unwrap();
+        assert!(row.parked);
+        assert_eq!(row.status, "unavailable");
+        assert_eq!(row.notice.as_deref(), Some(notice.as_str()));
+        assert_eq!(row.to_json()["parked"], serde_json::json!(true));
+        assert!(
+            provider_oauth_flow_path(profile, "fake").is_none(),
+            "no oauth_flow.py yet"
+        );
+        fs::write(plugin.join("oauth_flow.py"), "raise RuntimeError()\n").unwrap();
+        assert_eq!(
+            provider_oauth_flow_path(profile, "fake"),
+            Some(plugin.join("oauth_flow.py"))
+        );
     }
 }
