@@ -676,7 +676,10 @@ mod tests {
         assert_eq!(manager.sync(true).await.unwrap(), 0, "unchanged skipped");
         fs::write(&host, "version2").unwrap();
         assert_eq!(manager.sync(true).await.unwrap(), 1);
-        assert_eq!(transport.uploads.lock().unwrap().last().unwrap().0, "version2");
+        assert_eq!(
+            transport.uploads.lock().unwrap().last().unwrap().0,
+            "version2"
+        );
         // Same bytes rewritten (same-size replacing) still confirms by content, no upload.
         let mtime = fs::metadata(&host).unwrap().modified().unwrap();
         fs::write(&host, "v2").unwrap();
