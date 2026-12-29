@@ -139,7 +139,7 @@ fn load_replica(connection: &Connection, room_id: &str) -> Result<Option<Replica
             .query_row(
                 "SELECT COUNT(*) FROM hosted_room_replica_events WHERE room_id = ?1",
                 [room_id],
-                |row| Ok(row.get::<_, i64>(0)?),
+                |row| row.get::<_, i64>(0),
             )
             .map_err(store_error)?
             .max(0) as usize;
