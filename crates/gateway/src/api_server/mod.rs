@@ -1919,17 +1919,17 @@ async fn prepare_gateway_turn_with_surfaces(
             }
         }
         RequestedSession::Named(id) => {
-            let session = SqliteSession::open_or_create(profile_root.to_path_buf(), id)
+            let (session, existed) = SqliteSession::open_or_create(profile_root.to_path_buf(), id)
                 .await
                 .map_err(|error| {
                     anyhow::Error::from_boxed(error).context("open gateway session")
                 })?;
-            (session, true, 0)
+            (session, existed, 0)
         }
         RequestedSession::Implicit(id) => {
             // A derived ID resumes its stored session. Upstream feeds the model client
             // history only, so rows already stored are skipped when loading.
-            let session = SqliteSession::open_or_create(profile_root.to_path_buf(), id)
+            let (session, _) = SqliteSession::open_or_create(profile_root.to_path_buf(), id)
                 .await
                 .map_err(|error| {
                     anyhow::Error::from_boxed(error).context("open gateway session")
