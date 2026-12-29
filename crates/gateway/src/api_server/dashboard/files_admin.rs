@@ -416,7 +416,7 @@ fn json_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Response> 
 
 fn write_text_atomic(target: &Path, content: &[u8]) -> Result<(), String> {
     let parent = target.parent().ok_or_else(|| "Invalid path".to_owned())?;
-    let existing_mode = {
+    let existing_mode: Option<u32> = {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
