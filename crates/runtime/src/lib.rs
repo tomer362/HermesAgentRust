@@ -409,6 +409,8 @@ pub enum TurnError {
     InvalidToolHistory,
     #[error("turn exceeded its model call budget")]
     Budget,
+    #[error("turn exceeded its input token budget")]
+    InputBudget,
     #[error("model returned an empty response")]
     Empty,
     #[error("model returned an empty tool batch or an invalid tool call ID")]
@@ -447,6 +449,23 @@ pub struct TurnLimits {
     pub timeout: Duration,
     /// Automatic context compaction; `None` sends the stored history unchanged.
     pub compaction: Option<compaction::CompactionPolicy>,
+    /// Aggregate provider-reported input tokens across the turn (all model calls, including
+    /// retries); the next call is not made once the total reaches this bound. `None` = unlimited.
+    pub max_input_tokens: Option<u64>,
+}
+
+fn input_tokens_of(usage: TokenUsage) -> u64 {
+    usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens)
+}
+
+fn input_budget_exhausted(limits: &TurnLimits, used: u64) -> bool {
+    limits
+        .max_input_tokens
+        .filter(|budget| *budget > 0)
+        .is_some_and(|budget| used >= budget)
 }
 
 pub enum TurnInput {
@@ -882,7 +901,11 @@ async fn run_turn_core(
 
     // A structural no-op is a verdict about one transcript shape: a grown one is new evidence.
     guard.lift_structural_if_grown(transcript.len());
+    let mut total_input_tokens: u64 = 0;
     for _ in 0..limits.max_model_calls {
+        if input_budget_exhausted(&limits, total_input_tokens) {
+            return Err(TurnError::InputBudget);
+        }
         if let Some(policy) = &limits.compaction
             && !compaction_tried
             && policy.should_compact_with_prompt(&transcript, last_prompt_tokens)
@@ -1111,6 +1134,9 @@ async fn run_turn_core(
             .as_ref()
             .map_or(0, |policy| policy.context_length);
         let (outcome, prompt_tokens, usage) = loop {
+            if input_budget_exhausted(&limits, total_input_tokens) {
+                return Err(TurnError::InputBudget);
+            }
             let mut request = transcript.clone();
             request.extend(request_tail.iter().cloned());
             let request = empty::apply_request_hint(&request, pending_hint);
@@ -1129,6 +1155,9 @@ async fn run_turn_core(
                 () = &mut deadline => return Err(TurnError::Deadline),
                 result = model.reply(&request, &mut output) => result.map_err(adapter("model"))?,
             };
+            if let Some(usage) = output.usage {
+                total_input_tokens = total_input_tokens.saturating_add(input_tokens_of(usage));
+            }
             if !output.reasoning_emitted {
                 let reasoning = match &reply {
                     ModelReply::Text { reasoning, .. }

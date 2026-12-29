@@ -14,11 +14,9 @@ use hermes_config::memory_provider::{
 use hermes_tools::memory_provider::{MemoryProvider, MemoryProviderRegistry, ProviderConfigValues};
 use serde_json::{Map, Value, json};
 
-use super::memory_runtime::{
-    MemoryOAuthFlowError, MemoryProviderOAuthFlow, MemorySetupRunner, SetupCommandOutput,
-    SetupCommandRequest,
-};
+use super::memory_runtime::{MemoryOAuthFlowError, MemoryProviderOAuthFlow};
 use super::tests::{ScriptedRunner, TOKEN, dashboard, spawn_gateway, test_root, test_state};
+use hermes_config::memory_setup::{MemorySetupRunner, SetupCommandOutput, SetupCommandRequest};
 
 fn admin_client() -> reqwest::Client {
     let mut headers = HeaderMap::new();
@@ -1141,5 +1139,169 @@ async fn profile_create_and_rename_routes_invoke_provider_hooks_with_profile_sec
             format!("created:work:{work_dir}:Some(\"profile-secret\")"),
             format!("renamed:work:job:{job_dir}:Some(\"profile-secret\")"),
         ]
+    );
+}
+
+struct FallbackProvider {
+    available: Arc<Mutex<bool>>,
+    schema: Vec<ProviderField>,
+}
+
+impl MemoryProvider for FallbackProvider {
+    fn name(&self) -> &str {
+        "fallback"
+    }
+    fn is_available(&self) -> bool {
+        *self.available.lock().unwrap()
+    }
+    fn get_config_schema(&self) -> Vec<ProviderField> {
+        self.schema.clone()
+    }
+    // default save_config => memory.<name> config fallback
+}
+
+#[tokio::test]
+async fn legacy_provider_without_save_config_falls_back_to_config_and_rechecks_readiness() {
+    let (_dir, root) = test_root();
+    fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: test-model\nmemory:\n  provider: \"\"\n",
+    )
+    .unwrap();
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let available = Arc::new(Mutex::new(false));
+    let available_for_factory = Arc::clone(&available);
+    let mut registry = MemoryProviderRegistry::new();
+    registry.register("fallback", move || {
+        Ok(Box::new(FallbackProvider {
+            available: Arc::clone(&available_for_factory),
+            schema: vec![field("workspace", KIND_TEXT, "ws", None, &[])],
+        }))
+    });
+    state.dashboard.set_memory_registry(registry);
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+
+    // Not ready after write: values persisted through the config fallback, but activation refused.
+    let refused = client
+        .put(format!("{base}/api/memory/providers/fallback/config"))
+        .json(&json!({"values": {"workspace": "myws"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body: Value = refused.json().await.unwrap();
+    assert!(
+        body["detail"].as_str().unwrap().contains("not ready"),
+        "{body}"
+    );
+    let config = fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(config.contains("workspace: myws"), "{config}");
+    assert!(!config.contains("provider: fallback"), "{config}");
+
+    // Ready after configuring: activation succeeds and the panel reads the config fallback.
+    *available.lock().unwrap() = true;
+    let saved = client
+        .put(format!("{base}/api/memory/providers/fallback/config"))
+        .json(&json!({"values": {"workspace": "ready-ws"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let config = fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(config.contains("provider: fallback"), "{config}");
+    assert!(config.contains("workspace: ready-ws"), "{config}");
+    let panel: Value = client
+        .get(format!("{base}/api/memory/providers/fallback/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let workspace = panel["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["key"] == "workspace")
+        .unwrap();
+    assert_eq!(workspace["value"], json!("ready-ws"));
+}
+
+struct PythonPreparingRunner {
+    result: Mutex<Option<Result<String, String>>>,
+}
+
+impl MemorySetupRunner for PythonPreparingRunner {
+    fn run(&self, _request: &SetupCommandRequest) -> Result<SetupCommandOutput, String> {
+        Ok(SetupCommandOutput {
+            returncode: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+
+    fn prepare_python_dependencies(
+        &self,
+        _profile: &Path,
+        _provider: &str,
+        dependencies: &[String],
+    ) -> Option<Result<String, String>> {
+        assert_eq!(dependencies, ["py-dep"]);
+        self.result.lock().unwrap().take()
+    }
+}
+
+#[tokio::test]
+async fn setup_python_dependency_seam_reports_status_and_failure() {
+    let (_dir, root) = test_root();
+    fs::write(root.join("config.yaml"), "model:\n  default: test-model\n").unwrap();
+    seed_plugin(
+        &root,
+        "pyprov",
+        None,
+        Some("name: pyprov\nkind: memory\npip_dependencies: [py-dep]\n"),
+    );
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    state
+        .dashboard
+        .set_memory_setup_runner(Arc::new(PythonPreparingRunner {
+            result: Mutex::new(Some(Ok("restart_required".to_owned()))),
+        }));
+    let (base, _server) = spawn_gateway(state.clone()).await;
+    let client = admin_client();
+    let setup: Value = client
+        .post(format!("{base}/api/memory/providers/pyprov/setup"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(setup["ok"], json!(true), "{setup}");
+    assert_eq!(setup["executed"], json!(true));
+    assert_eq!(setup["results"][0]["kind"], json!("pip"));
+    assert_eq!(setup["results"][0]["status"], json!("restart_required"));
+
+    state
+        .dashboard
+        .set_memory_setup_runner(Arc::new(PythonPreparingRunner {
+            result: Mutex::new(Some(Err("dependency conflict".to_owned()))),
+        }));
+    let failed: Value = client
+        .post(format!("{base}/api/memory/providers/pyprov/setup"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(failed["ok"], json!(false), "{failed}");
+    assert_eq!(failed["results"][0]["status"], json!("failed"));
+    assert!(
+        failed["results"][0]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("dependency conflict")
     );
 }

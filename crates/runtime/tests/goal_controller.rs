@@ -722,6 +722,7 @@ async fn fake_model_auto_continuation_runs_until_judge_done_and_persists() {
             max_model_calls: 4,
             timeout: Duration::from_secs(5),
             compaction: None,
+            max_input_tokens: None,
         },
         &[],
     )

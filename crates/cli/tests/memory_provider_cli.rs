@@ -253,3 +253,51 @@ fn setup_builtin_sentinel_clears_external_provider() {
     let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
     assert!(config.contains("provider: \"\""), "{config}");
 }
+
+#[test]
+fn status_reports_parked_provider_and_setup_prints_dependency_guidance() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(
+        &state,
+        "plugins:\n  disabled: [fake]\nmemory:\n  provider: fake\n",
+    );
+    install_fake_provider(&profile);
+    let text = stdout(&cli(&state, &["memory", "status"], ""));
+    assert!(text.contains("Plugin:    turned off ✗"), "{text}");
+    assert!(text.contains("plugins.disabled"), "{text}");
+    assert!(text.contains("hermes plugins enable fake"), "{text}");
+    assert!(text.contains("external memory is off"), "{text}");
+
+    let plugin = profile.join("plugins/dep");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.yaml"),
+        "name: dep\ndescription: Dep plugin\npip_dependencies: [dep-a]\nexternal_dependencies:\n  - name: sidecar\n    check: hermes-definitely-missing-sidecar --flag\n    install: install-sidecar --yes\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("config_schema.json"),
+        r#"{"name":"dep","label":"Dep","fields":[{"key":"workspace","label":"Workspace","kind":"text","default":"ws"}]}"#,
+    )
+    .unwrap();
+    let output = cli(&state, &["memory", "setup", "dep"], "ws2\n");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(
+        text.contains("Dependencies declared for dep: dep-a"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Python dependency preparation is not available"),
+        "{text}"
+    );
+    assert!(text.contains("'sidecar' not found"), "{text}");
+    assert!(text.contains("install-sidecar --yes"), "{text}");
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(config.contains("provider: dep"), "{config}");
+}
