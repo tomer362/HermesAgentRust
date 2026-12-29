@@ -444,3 +444,381 @@ fn migrate_xai_preserves_vault_references_without_writing_secret_values() {
     assert!(text.contains("${vault:API_KEY}"), "{text}");
     assert!(!text.contains(secret), "{text}");
 }
+
+#[test]
+fn vault_autofill_add_list_rm_sources_and_key_location_flows() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state, "model:\n  default: safe-model\n");
+
+    let password = "autofill-secret-pw-9000";
+    let add = run(
+        &state,
+        &[
+            "vault",
+            "add",
+            "--kind",
+            "login",
+            "--label",
+            "Example login",
+            "--origin",
+            "https://example.com",
+            "--identifier-type",
+            "email",
+            "--identifier",
+            "me@example.com",
+            "--password-stdin",
+        ],
+        Some(&format!("{password}\n")),
+        &[],
+    );
+    assert!(add.status.success(), "{}", stderr(&add));
+    let added_text = stdout(&add);
+    assert!(!added_text.contains(password), "{added_text}");
+    let handle = added_text
+        .split_whitespace()
+        .find(|word| word.starts_with("vault_"))
+        .expect("handle in add output")
+        .to_owned();
+    assert_eq!(handle.len(), "vault_".len() + 12);
+
+    let listed = cli(&state, &["vault", "list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    assert_eq!(parsed["autofill"].as_array().unwrap().len(), 1);
+    let item = &parsed["autofill"][0];
+    assert_eq!(item["id"], handle);
+    assert_eq!(item["kind"], "login");
+    assert_eq!(item["label"], "Example login");
+    assert_eq!(item["origin"], "https://example.com");
+    assert_eq!(item["identifier"], "me@example.com");
+    assert_eq!(item["identifier_type"], "email");
+    assert!(!stdout(&listed).contains(password));
+    assert!(!stdout(&listed).contains("password"));
+
+    // The password is only in the encrypted vault, never in the encrypted envelope plaintext.
+    let blob = std::fs::read_to_string(profile.join("vault/vault.json.enc")).unwrap();
+    assert!(!blob.contains(password));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(profile.join("vault/vault.json.enc"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // Payment item via --field flags; required fields validated.
+    let bad_payment = cli(
+        &state,
+        &[
+            "vault",
+            "add",
+            "--kind",
+            "payment",
+            "--label",
+            "Card",
+            "--field",
+            "card_number=4111111111111111",
+        ],
+    );
+    assert!(!bad_payment.status.success());
+    assert!(combined(&bad_payment).contains("require"));
+    let payment = cli(
+        &state,
+        &[
+            "vault",
+            "add",
+            "--kind",
+            "payment",
+            "--label",
+            "Card",
+            "--field",
+            "card_number=4111111111111111",
+            "--field",
+            "exp_month=12",
+            "--field",
+            "exp_year=2030",
+            "--field",
+            "cvc=123",
+        ],
+    );
+    assert!(payment.status.success(), "{}", stderr(&payment));
+    let listed = cli(&state, &["vault", "list", "--json"]);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    assert_eq!(parsed["autofill"].as_array().unwrap().len(), 2);
+
+    // Locking blocks autofill listing; unlock verifies the key and restores it.
+    let lock = cli(&state, &["vault", "lock"]);
+    assert!(lock.status.success(), "{}", stderr(&lock));
+    let locked_list = cli(&state, &["vault", "list", "--json"]);
+    assert!(!locked_list.status.success());
+    assert!(combined(&locked_list).contains("locked"));
+    assert!(!combined(&locked_list).contains(password));
+    let unlock = cli(&state, &["vault", "unlock"]);
+    assert!(unlock.status.success(), "{}", stderr(&unlock));
+
+    // Remove by handle.
+    let rm = cli(&state, &["vault", "rm", &handle]);
+    assert!(rm.status.success(), "{}", stderr(&rm));
+    let missing = cli(&state, &["vault", "rm", &handle]);
+    assert!(!missing.status.success());
+
+    // Key location defaults to the 0600 file; migrate --to file is an idempotent no-op that
+    // persists vault.key_storage.
+    let key_info = cli(&state, &["vault", "key", "--json"]);
+    assert!(key_info.status.success(), "{}", stderr(&key_info));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&key_info)).unwrap();
+    assert_eq!(parsed["location"]["storage"], "file");
+    assert_eq!(parsed["configured_key_storage"], "file");
+    assert!(!stdout(&key_info).contains("vault-secret"));
+    let migrate = cli(&state, &["vault", "key", "migrate", "--to", "file"]);
+    assert!(migrate.status.success(), "{}", stderr(&migrate));
+    assert!(
+        stdout(&migrate).contains("no vault key exists yet") || stdout(&migrate).contains("moved")
+    );
+    let raw = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(raw.contains("key_storage: file"), "{raw}");
+
+    // Source toggles tolerate a hand-edited scalar `vault: true` and persist the opt-out.
+    std::fs::write(
+        profile.join("config.yaml"),
+        "# keep comment\nvault: true\nmodel:\n  default: safe-model\n",
+    )
+    .unwrap();
+    let disable = cli(&state, &["vault", "sources", "--disable", "bitwarden"]);
+    assert!(disable.status.success(), "{}", stderr(&disable));
+    let raw = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    let parsed = hermes_config::document::parse_document(&raw).unwrap();
+    assert_eq!(parsed["vault"]["bitwarden"]["enabled"], false);
+    assert!(raw.contains("# keep comment"));
+    let enable = cli(&state, &["vault", "sources", "--enable", "bitwarden"]);
+    assert!(enable.status.success(), "{}", stderr(&enable));
+    let raw = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    let parsed = hermes_config::document::parse_document(&raw).unwrap();
+    assert!(parsed["vault"]["bitwarden"].get("enabled").is_none());
+    let sources = cli(&state, &["vault", "sources", "--json"]);
+    assert!(sources.status.success(), "{}", stderr(&sources));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&sources)).unwrap();
+    let rows = parsed["sources"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["name"] == "local"));
+    assert!(rows.iter().any(|row| row["name"] == "bitwarden"));
+    assert!(rows.iter().any(|row| row["name"] == "onepassword"));
+}
+
+#[cfg(unix)]
+#[test]
+fn secrets_bitwarden_and_onepassword_cli_flows_use_fake_binaries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state, "model:\n  default: safe-model\n");
+    let bw_secret = "bw-cli-secret-value-123456";
+    let bws = temp.path().join("bws");
+    std::fs::write(
+        &bws,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"project\" ] && [ \"$2\" = \"list\" ]; then\n  printf '[{{\"id\":\"proj\",\"name\":\"Project\"}}]\\n'\n  exit 0\nfi\nif [ \"$1\" = \"secret\" ] && [ \"$2\" = \"list\" ]; then\n  printf '[{{\"key\":\"BW_CLI_SECRET\",\"value\":\"{bw_secret}\"}}]\\n'\n  exit 0\nfi\nexit 1\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let project_id = "12345678-1234-1234-1234-123456789abc";
+    let token = "0.test-access-token-111111";
+    let setup = cli(
+        &state,
+        &[
+            "secrets",
+            "bitwarden",
+            "setup",
+            "--access-token",
+            token,
+            "--project-id",
+            project_id,
+            "--server-url",
+            "https://vault.bitwarden.com",
+            "--binary-path",
+            &bws.display().to_string(),
+        ],
+    );
+    assert!(setup.status.success(), "{}", combined(&setup));
+    assert!(!combined(&setup).contains(token), "{}", combined(&setup));
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(env_text.contains(&format!("BWS_ACCESS_TOKEN={token}")));
+    let config_text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(!config_text.contains(token));
+    let config = hermes_config::document::parse_document(&config_text).unwrap();
+    assert_eq!(config["secrets"]["bitwarden"]["enabled"], true);
+    assert_eq!(config["secrets"]["bitwarden"]["project_id"], project_id);
+    assert_eq!(
+        config["secrets"]["bitwarden"]["access_token_env"],
+        "BWS_ACCESS_TOKEN"
+    );
+    assert_eq!(
+        config["secrets"]["bitwarden"]["binary_path"],
+        bws.display().to_string()
+    );
+
+    let status = cli(&state, &["secrets", "bitwarden", "status", "--json"]);
+    assert!(status.status.success(), "{}", combined(&status));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&status)).unwrap();
+    assert_eq!(parsed["enabled"], true);
+    assert_eq!(parsed["token_set"], true);
+    assert_eq!(parsed["binary_present"], true);
+    assert!(!stdout(&status).contains(token));
+
+    let dry = cli(&state, &["secrets", "bitwarden", "sync", "--json"]);
+    assert!(dry.status.success(), "{}", combined(&dry));
+    assert!(stdout(&dry).contains("BW_CLI_SECRET"));
+    assert!(!combined(&dry).contains(bw_secret));
+    let resolved = cli(&state, &["secrets", "resolve", "${bws:BW_CLI_SECRET}"]);
+    assert!(resolved.status.success(), "{}", combined(&resolved));
+    assert_eq!(stdout(&resolved).trim(), bw_secret);
+    let install = cli(&state, &["secrets", "bitwarden", "install"]);
+    assert!(install.status.success(), "{}", combined(&install));
+    assert!(stdout(&install).contains("bws binary:"));
+
+    let rotated = "0.rotated-access-token-222222";
+    let token_cmd = cli(
+        &state,
+        &[
+            "secrets",
+            "bitwarden",
+            "token",
+            "--access-token",
+            rotated,
+            "--no-verify",
+        ],
+    );
+    assert!(token_cmd.status.success(), "{}", combined(&token_cmd));
+    assert!(!combined(&token_cmd).contains(rotated));
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(env_text.contains(&format!("BWS_ACCESS_TOKEN={rotated}")));
+    let disable = cli(&state, &["secrets", "bitwarden", "disable"]);
+    assert!(disable.status.success(), "{}", combined(&disable));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["secrets"]["bitwarden"]["enabled"], false);
+
+    // 1Password: fake op handles whoami/read.
+    let op_secret = "op-cli-secret-value-123456";
+    let op = temp.path().join("op");
+    std::fs::write(
+        &op,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"whoami\" ]; then\n  printf 'account: tester@example.test\\n'\n  exit 0\nfi\nif [ \"$1\" = \"read\" ]; then\n  printf '{op_secret}\\n'\n  exit 0\nfi\nexit 1\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let op_token = "op_test_token_333333";
+    let op_setup = cli(
+        &state,
+        &[
+            "secrets",
+            "onepassword",
+            "setup",
+            "--token",
+            op_token,
+            "--token-env",
+            "OP_TEST_TOKEN",
+            "--account",
+            "acct",
+            "--binary-path",
+            &op.display().to_string(),
+        ],
+    );
+    assert!(op_setup.status.success(), "{}", combined(&op_setup));
+    assert!(!combined(&op_setup).contains(op_token));
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(env_text.contains(&format!("OP_TEST_TOKEN={op_token}")));
+    let config_text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(!config_text.contains(op_token));
+    let config = hermes_config::document::parse_document(&config_text).unwrap();
+    assert_eq!(config["secrets"]["onepassword"]["enabled"], true);
+    assert_eq!(
+        config["secrets"]["onepassword"]["service_account_token_env"],
+        "OP_TEST_TOKEN"
+    );
+    assert_eq!(config["secrets"]["onepassword"]["account"], "acct");
+    assert_eq!(
+        config["secrets"]["onepassword"]["binary_path"],
+        op.display().to_string()
+    );
+
+    let set = cli(
+        &state,
+        &[
+            "secrets",
+            "onepassword",
+            "set",
+            "OPENAI_API_KEY",
+            "op://Private/OpenAI/api key",
+        ],
+    );
+    assert!(set.status.success(), "{}", combined(&set));
+    let status = cli(&state, &["secrets", "onepassword", "status", "--json"]);
+    assert!(status.status.success(), "{}", combined(&status));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&status)).unwrap();
+    assert_eq!(parsed["enabled"], true);
+    assert_eq!(parsed["token_set"], true);
+    assert_eq!(parsed["binary_present"], true);
+    assert_eq!(
+        parsed["references"]["OPENAI_API_KEY"],
+        "op://Private/OpenAI/api key"
+    );
+    assert!(!stdout(&status).contains(op_token));
+
+    let dry = cli(&state, &["secrets", "onepassword", "sync", "--json"]);
+    assert!(dry.status.success(), "{}", combined(&dry));
+    assert!(stdout(&dry).contains("OPENAI_API_KEY"));
+    assert!(!combined(&dry).contains(op_secret));
+    let resolved = cli(&state, &["secrets", "resolve", "${op:OPENAI_API_KEY}"]);
+    assert!(resolved.status.success(), "{}", combined(&resolved));
+    assert_eq!(stdout(&resolved).trim(), op_secret);
+
+    let remove = cli(
+        &state,
+        &["secrets", "onepassword", "remove", "OPENAI_API_KEY"],
+    );
+    assert!(remove.status.success(), "{}", combined(&remove));
+    let again = cli(
+        &state,
+        &["secrets", "onepassword", "remove", "OPENAI_API_KEY"],
+    );
+    assert!(!again.status.success());
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        config["secrets"]["onepassword"]
+            .get("env")
+            .and_then(|env| env.get("OPENAI_API_KEY"))
+            .is_none()
+    );
+
+    let rotated = "op_rotated_token_444444";
+    let token_cmd = cli(
+        &state,
+        &["secrets", "onepassword", "token", "--token", rotated],
+    );
+    assert!(token_cmd.status.success(), "{}", combined(&token_cmd));
+    assert!(!combined(&token_cmd).contains(rotated));
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(env_text.contains(&format!("OP_TEST_TOKEN={rotated}")));
+    let disable = cli(&state, &["secrets", "onepassword", "disable"]);
+    assert!(disable.status.success(), "{}", combined(&disable));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["secrets"]["onepassword"]["enabled"], false);
+}
