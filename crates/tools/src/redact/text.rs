@@ -2992,7 +2992,6 @@ fn redact_cli_flags(text: &str, masker: &Masker) -> String {
     text
 }
 
-#[allow(clippy::too_many_arguments)]
 fn redact_standalone_bearer_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -3011,6 +3010,7 @@ fn redact_standalone_bearer_tokens(text: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn redact_impl(
     text: &str,
     force: bool,
