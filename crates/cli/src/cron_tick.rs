@@ -122,6 +122,57 @@ fn parse_instant(value: &Value, field: &str) -> Result<DateTime<Utc>> {
     .with_timezone(&Utc))
 }
 
+fn job_zone(object: &Map<String, Value>) -> Result<Option<Tz>> {
+    match object.get("timezone") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(zone)) if zone.trim().is_empty() => Ok(None),
+        Some(Value::String(zone)) => Ok(Some(
+            zone.parse::<Tz>()
+                .context("job timezone must be a valid IANA timezone")?,
+        )),
+        _ => bail!("invalid job timezone"),
+    }
+}
+
+/// `hermes cron run` consumes the job's stored occurrence, so a numeric cron instant must lie
+/// on the expression's current lattice before any claim or profile store write (upstream
+/// `_cron_next_run_matches_expr`; the scheduled tick re-anchors stale instants instead).
+fn validate_manual_occurrence(object: &Map<String, Value>, profile_zone: Option<Tz>) -> Result<()> {
+    let Some(schedule) = object.get("schedule").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if schedule.get("kind").and_then(Value::as_str) != Some("cron") {
+        return Ok(());
+    }
+    let Some(next_run_at) = object.get("next_run_at").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let expr = schedule
+        .get("expr")
+        .and_then(Value::as_str)
+        .context("cron schedule requires expr")?;
+    let zone = job_zone(object)?
+        .or(profile_zone)
+        .context("cron scheduling requires an explicit IANA timezone")?;
+    let expression = CronExpression::parse(expr).context("unsupported cron expression")?;
+    let instant = parse_instant(next_run_at, "next_run_at")?;
+    ensure!(
+        instant.second() == 0 && instant.nanosecond() == 0,
+        "cron occurrence must be minute-aligned"
+    );
+    let base = instant
+        .checked_sub_signed(Duration::minutes(1))
+        .context("cron occurrence is out of range")?;
+    let expected = expression
+        .next_after(base.into(), zone)
+        .context("cannot verify cron occurrence")?;
+    ensure!(
+        expected.with_timezone(&Utc) == instant,
+        "stored next_run_at does not match the cron expression and timezone"
+    );
+    Ok(())
+}
+
 fn spec(ctx: &Ctx, object: &Map<String, Value>) -> Result<Spec> {
     require_prompt_only(object)?;
     let prompt = object
@@ -138,15 +189,7 @@ fn spec(ctx: &Ctx, object: &Map<String, Value>) -> Result<Spec> {
         .get("kind")
         .and_then(Value::as_str)
         .context("schedule requires kind")?;
-    let job_zone = match object.get("timezone") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(z)) if z.trim().is_empty() => None,
-        Some(Value::String(z)) => Some(
-            z.parse::<Tz>()
-                .context("job timezone must be a valid IANA timezone")?,
-        ),
-        _ => bail!("invalid job timezone"),
-    };
+    let job_zone = job_zone(object)?;
     let (kind, expression, zone) = match kind {
         "once" => (Kind::Once, None, None),
         "interval" => {
@@ -833,6 +876,7 @@ pub async fn run_manual(
     }
     // Refuse unsupported jobs before any store is created.
     require_prompt_only(&object)?;
+    validate_manual_occurrence(&object, profile_zone)?;
     let ctx = Ctx {
         claims: SqliteCronClaims::open(root.clone())
             .await

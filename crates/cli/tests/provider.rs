@@ -526,7 +526,10 @@ fn codex_responses_preserves_preamble_and_replays_function_output() {
                 );
                 assert_eq!(
                     request["input"][1],
-                    json!({"type":"message","role":"assistant","content":"Checking first."})
+                    json!({
+                        "type":"message","role":"assistant","status":"completed",
+                        "content":[{"type":"output_text","text":"Checking first."}]
+                    })
                 );
                 assert_eq!(
                     request["input"][2],
@@ -724,7 +727,11 @@ fn streamed_codex_responses_replays_only_after_completed_terminal_event() {
             if turn == 0 {
                 assert_eq!(request["input"][0]["content"], "Hi");
             } else {
-                assert_eq!(request["input"][1]["content"], "I will check.");
+                assert_eq!(
+                    request["input"][1]["content"],
+                    json!([{"type":"output_text","text":"I will check."}])
+                );
+                assert_eq!(request["input"][1]["status"], "completed");
                 assert_eq!(request["input"][2]["call_id"], "call_stream");
                 assert_eq!(request["input"][3]["output"], "Echo result");
             }
@@ -1397,7 +1404,10 @@ fn responses_reasoning_roundtrip(stream: bool) {
             let result =
                 json!({"type":"function_call_output","call_id":"call_r","output":"Echo result"});
             let second = json!({"type":"reasoning","encrypted_content":"blob-two","summary":[]});
-            let answer = json!({"type":"message","role":"assistant","content":"Done."});
+            let answer = json!({
+                "type":"message","role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":"Done."}]
+            });
             let (expected, items) = match turn {
                 0 => (
                     vec![user("Hi")],

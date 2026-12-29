@@ -10,7 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 
-from compare_scripted_turn import UPSTREAM, check_equal
+from compare_scripted_turn import UPSTREAM, check_equal, profile_system_prompt
 
 MODEL = "test-responses-model"
 TOOL = {"type": "function", "function": {
@@ -24,13 +24,12 @@ REFERENCE = r'''
 import json, sys
 from types import SimpleNamespace
 from agent.transports.codex import ResponsesApiTransport
-model, tool, soul, effort = json.loads(sys.argv[1])
+model, tool, system_prompt, effort = json.loads(sys.argv[1])
 from hermes_constants import resolve_reasoning_config
 reasoning_config = resolve_reasoning_config({"agent": {"reasoning_effort": effort}} if effort is not None else {}, model)
 t = ResponsesApiTransport()
 tools = [tool]
-messages = ([{"role": "system", "content": soul}] if soul else [])
-messages.append({"role": "user", "content": "Hi"})
+messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": "Hi"}]
 def request_for(messages):
     return t.build_kwargs(model, messages, tools, base_url="https://api.openai.com/v1", session_id="soul-parity",
                           reasoning_config=reasoning_config)
@@ -51,7 +50,8 @@ assert normalized.finish_reason == "tool_calls"
 messages.append({"role": "assistant", "content": normalized.content, "tool_calls": [
     {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}}
     for call in normalized.tool_calls
-], "codex_reasoning_items": normalized.provider_data["codex_reasoning_items"]})
+], "codex_reasoning_items": normalized.provider_data["codex_reasoning_items"],
+   "codex_message_items": normalized.provider_data.get("codex_message_items")})
 messages.extend({"role": "tool", "tool_call_id": call.id, "content": "Echo result"}
                for call in normalized.tool_calls)
 second = request_for(messages)
@@ -61,7 +61,8 @@ final = t.normalize_response(SimpleNamespace(status="completed", output=[
                     content=[SimpleNamespace(type="output_text", text="Done.", refusal=None)])
 ], output_text=None, error=None))
 messages.append({"role": "assistant", "content": final.content,
-                 "codex_reasoning_items": final.provider_data["codex_reasoning_items"]})
+                 "codex_reasoning_items": final.provider_data["codex_reasoning_items"],
+                 "codex_message_items": final.provider_data.get("codex_message_items")})
 messages.append({"role": "user", "content": "Again"})
 third = request_for(messages)
 print(json.dumps({"inputs": [first["input"], second["input"], third["input"]], "include": first["include"], "reasoning": first.get("reasoning"),
@@ -138,12 +139,10 @@ def compare(upstream: Path, binary: Path, root: Path, with_soul: bool, effort=No
 
     sys.path.insert(0, str(upstream))
     expected = json.loads(subprocess.check_output([sys.executable, "-c", REFERENCE,
-        json.dumps([MODEL, TOOL, SOUL if with_soul else None, EFFORT_VALUES.get(effort, effort)])], cwd=upstream, text=True))
+        json.dumps([MODEL, TOOL, profile_system_prompt(SOUL if with_soul else None, MODEL, "cli"),
+                    EFFORT_VALUES.get(effort, effort)])], cwd=upstream, text=True))
     check_equal("Responses input replay", [request["input"] for request in requests], expected["inputs"])
-    if with_soul:
-        check_equal("Responses instructions", [request["instructions"] for request in requests], expected["instructions"])
-    else:
-        check_equal("Responses keeps prior no-SOUL body", ["instructions" in request for request in requests], [False] * 3)
+    check_equal("Responses instructions", [request["instructions"] for request in requests], expected["instructions"])
     check_equal("Responses include", [request["include"] for request in requests], [expected["include"]] * 3)
     check_equal("Responses reasoning field", [request.get("reasoning") for request in requests], [expected["reasoning"]] * 3)
     check_equal("Responses function schemas", requests[0]["tools"], expected["tools"])
@@ -178,7 +177,8 @@ if scenario == "order":
         {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments},
          "_codex_output_index": call._codex_output_index}
         for call in normalized.tool_calls
-    ], "codex_reasoning_items": normalized.provider_data["codex_reasoning_items"]})
+    ], "codex_reasoning_items": normalized.provider_data["codex_reasoning_items"],
+       "codex_message_items": normalized.provider_data.get("codex_message_items")})
     messages.extend({"role": "tool", "tool_call_id": call.id, "content": "Echo result"}
                     for call in normalized.tool_calls)
     inputs.append(request_for(messages)["input"])

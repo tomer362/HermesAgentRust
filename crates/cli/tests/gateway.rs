@@ -140,7 +140,7 @@ async fn gateway_cli_serves_health_and_authenticated_profile_models_then_shuts_d
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["status"], "ok");
         assert_eq!(body["platform"], "hermes-agent");
-        assert_eq!(body["version"], "unknown");
+        assert_eq!(body["version"], "0.23.6");
     }
 
     let models_url = format!("{base}/v1/models");

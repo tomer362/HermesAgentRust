@@ -13,6 +13,7 @@ UPSTREAM = "403e21026342e4fb5856fee10926213e10b9e678"
 SESSION = "20260103_040506_ab12cd"
 SECONDARY_SESSION = "20260104_040506_cd34ef"
 PARENT_SESSION = "20260102_030405_ef56ab"
+WAL_SESSION = "20260105_040506_ef78ab"
 META_COLUMNS = (
     "source", "parent_session_id", "started_at", "ended_at", "title", "model",
     "end_reason", "input_tokens", "output_tokens", "cache_read_tokens",
@@ -263,17 +264,17 @@ def main():
         """
     )
     connection.close()
-    sidecar = Path(str(source) + "-wal")
-    sidecar.write_bytes(b"active WAL marker")
-    sidecar_state = input_directory_state(source)
-    active_sidecar = run(
+    journal = Path(str(source) + "-journal")
+    journal.write_bytes(b"active journal marker")
+    journal_state = input_directory_state(source)
+    active_journal = run(
         binary, state, "imported", "import-session", "--source", source, "--session", SESSION
     )
-    if active_sidecar.returncode == 0 or "sidecar exists" not in active_sidecar.stderr:
-        raise AssertionError("active SQLite WAL sidecar was not refused")
-    if input_directory_state(source) != sidecar_state:
+    if active_journal.returncode == 0 or "sidecar exists" not in active_journal.stderr:
+        raise AssertionError("active SQLite -journal sidecar was not refused")
+    if input_directory_state(source) != journal_state:
         raise AssertionError("sidecar refusal changed source directory entries or bytes")
-    sidecar.unlink()
+    journal.unlink()
     if input_directory_state(source) != original_source_state:
         raise AssertionError("removing the test sidecar did not restore source directory state")
     failed_commit = run(
@@ -314,6 +315,52 @@ def main():
     actual = json.loads(transcript.stdout)
     if actual != expected:
         raise AssertionError(f"imported transcript differs from Python rows: {actual!r}")
+
+    wal_dir = workspace / "wal-snapshot"
+    wal_dir.mkdir()
+    wal_source = wal_dir / "state.db"
+    sys.path.insert(0, str(upstream))
+    import hermes_state
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        wal_database = hermes_state.SessionDB(db_path=wal_source)
+        try:
+            wal_database.create_session(WAL_SESSION, "cli")
+            wal_database.append_message(WAL_SESSION, "user", "committed in wal")
+            wal_database.append_message(WAL_SESSION, "assistant", "wal answer")
+            expected_wal = [
+                {"role": row["role"], "content": row["content"]}
+                for row in wal_database.get_messages(WAL_SESSION)
+            ]
+            wal_path = Path(str(wal_source) + "-wal")
+            if not wal_path.exists():
+                raise AssertionError("WAL snapshot fixture did not retain committed WAL frames")
+            wal_state = input_directory_state(wal_source)
+            wal_profile = run(binary, state, "default", "profile", "create", "wal-check")
+            if wal_profile.returncode != 0:
+                raise AssertionError(f"WAL profile creation failed: {wal_profile.stderr}")
+            wal_import = run(
+                binary, state, "wal-check", "import-session",
+                "--source", wal_source, "--session", WAL_SESSION,
+            )
+            if wal_import.returncode != 0:
+                raise AssertionError(f"WAL snapshot import failed: {wal_import.stderr}")
+            if json.loads(wal_import.stdout) != {
+                "success": True, "session_id": WAL_SESSION,
+                "messages_imported": len(expected_wal),
+            }:
+                raise AssertionError(f"unexpected WAL import result: {wal_import.stdout!r}")
+            if input_directory_state(wal_source) != wal_state:
+                raise AssertionError("WAL import changed source directory entries or bytes")
+        finally:
+            wal_database.close()
+    wal_transcript = run(binary, state, "wal-check", "transcript", WAL_SESSION)
+    if wal_transcript.returncode != 0:
+        raise AssertionError(f"WAL transcript failed: {wal_transcript.stderr}")
+    if json.loads(wal_transcript.stdout) != expected_wal:
+        raise AssertionError(
+            f"WAL transcript differs from Python rows: {wal_transcript.stdout!r}"
+        )
 
     duplicate = run(binary, state, "imported", "import-session", "--source", source, "--session", SESSION)
     if duplicate.returncode == 0 or "session ID already exists" not in duplicate.stderr:
@@ -480,7 +527,7 @@ def main():
         )
     if input_directory_state(source) != original_source_state:
         raise AssertionError("source snapshot directory entries or bytes changed during import")
-    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage, timestamps, title/model/end reason/token counters/model_config/archive flags, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, multimodal placeholders, refusals, and unchanged source entries/bytes passed.")
+    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage, timestamps, title/model/end reason/token counters/model_config/archive flags, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, multimodal placeholders, WAL snapshot frames, refusals, and unchanged source entries/bytes passed.")
 
 
 if __name__ == "__main__":
