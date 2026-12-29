@@ -2950,7 +2950,7 @@ async fn run() -> Result<()> {
                         session_scope: Some(id.as_str().to_owned()),
                         native: config.native.clone(),
                     });
-                    let built = auxiliary::apply_for_native(
+                    let built = auxiliary::apply_for_native_with_headers(
                         &root,
                         Some(id.as_str()),
                         built,
@@ -2958,6 +2958,7 @@ async fn run() -> Result<()> {
                         compression,
                         &custom_providers,
                         &config.native,
+                        &config.default_headers,
                     );
                     built.with_native_compaction(
                         compression.codex_responses_native.unwrap_or(false),

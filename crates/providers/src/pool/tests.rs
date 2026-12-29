@@ -346,3 +346,542 @@ fn anthropic_priorities_keep_manual_entries_first() {
     assert_eq!(entries[0].priority, 1);
     assert!(!super::normalize_priorities("openrouter", &mut entries));
 }
+
+fn pool_for(dir: &tempfile::TempDir, provider: &str, keys: &[&str]) -> Pool {
+    let mut pool =
+        Pool::load_with_env(dir.path(), provider, Strategy::FillFirst, &|_| None).unwrap();
+    for (index, key) in keys.iter().enumerate() {
+        pool.add(Credential::api_key(
+            format!("k{}", index + 1),
+            (*key).to_owned(),
+            None,
+        ))
+        .unwrap();
+    }
+    pool
+}
+
+fn write_seed_auth(dir: &tempfile::TempDir, document: Value) {
+    std::fs::write(auth_path(dir.path()), document.to_string()).unwrap();
+}
+
+#[test]
+fn load_seeds_env_keys_numbered_siblings_base_url_and_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = |name: &str| match name {
+        "OPENROUTER_API_KEY" => Some("sk-env-one".to_owned()),
+        "OPENROUTER_API_KEY_2" => Some("sk-env-two".to_owned()),
+        "OPENROUTER_BASE_URL" => Some("https://openrouter.example/v1/".to_owned()),
+        _ => None,
+    };
+    let pool = Pool::load_with_env(dir.path(), "openrouter", Strategy::FillFirst, &env).unwrap();
+    assert_eq!(pool.entries().len(), 2);
+    assert_eq!(pool.entries()[0].source, "env:OPENROUTER_API_KEY");
+    assert_eq!(pool.entries()[0].label, "OPENROUTER_API_KEY");
+    assert_eq!(pool.entries()[0].access_token, "sk-env-one");
+    assert_eq!(
+        pool.entries()[0].base_url.as_deref(),
+        Some("https://openrouter.example/v1")
+    );
+    assert_eq!(pool.entries()[1].source, "env:OPENROUTER_API_KEY_2");
+    assert_eq!(pool.entries()[1].access_token, "sk-env-two");
+    // The seeded rows were persisted; an empty environment does not delete them.
+    let document: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(dir.path())).unwrap()).unwrap();
+    assert_eq!(
+        document["credential_pool"]["openrouter"][0]["source"],
+        "env:OPENROUTER_API_KEY"
+    );
+    let again =
+        Pool::load_with_env(dir.path(), "openrouter", Strategy::FillFirst, &|_| None).unwrap();
+    assert_eq!(again.entries().len(), 2);
+}
+
+#[test]
+fn load_seeds_kimi_code_base_url_and_respects_suppression() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = |name: &str| match name {
+        "KIMI_API_KEY" => Some("sk-kimi-test".to_owned()),
+        _ => None,
+    };
+    let pool = Pool::load_with_env(dir.path(), "kimi-coding", Strategy::FillFirst, &env).unwrap();
+    assert_eq!(pool.entries().len(), 1);
+    assert_eq!(
+        pool.entries()[0].base_url.as_deref(),
+        Some(crate::route_settings::KIMI_CODE_BASE_URL)
+    );
+
+    let dir_suppressed = tempfile::tempdir().unwrap();
+    write_seed_auth(
+        &dir_suppressed,
+        json!({"suppressed_sources": {"kimi-coding": ["env:KIMI_API_KEY"]}}),
+    );
+    let suppressed = Pool::load_with_env(
+        dir_suppressed.path(),
+        "kimi-coding",
+        Strategy::FillFirst,
+        &env,
+    )
+    .unwrap();
+    assert!(suppressed.is_empty());
+}
+
+#[test]
+fn seeding_updates_existing_source_and_clears_rotated_token_state() {
+    let dir = tempfile::tempdir().unwrap();
+    write_seed_auth(
+        &dir,
+        json!({
+            "credential_pool": {
+                "openrouter": [{
+                    "id": "abc123", "label": "custom label", "auth_type": "api_key",
+                    "priority": 0, "source": "env:OPENROUTER_API_KEY",
+                    "access_token": "sk-old", "base_url": "https://old.example/v1",
+                    "last_status": "exhausted", "last_error_code": 429,
+                    "model_cooldowns": {"m": 9999.0}
+                }]
+            }
+        }),
+    );
+    let env = |name: &str| (name == "OPENROUTER_API_KEY").then(|| "sk-new".to_owned());
+    let pool = Pool::load_with_env(dir.path(), "openrouter", Strategy::FillFirst, &env).unwrap();
+    assert_eq!(pool.entries().len(), 1);
+    let entry = &pool.entries()[0];
+    assert_eq!(entry.id, "abc123");
+    assert_eq!(entry.label, "custom label");
+    assert_eq!(entry.access_token, "sk-new");
+    assert_eq!(entry.last_status, None);
+    assert_eq!(entry.last_error_code, None);
+    assert!(!entry.extra.contains_key("model_cooldowns"));
+}
+
+#[test]
+fn load_seeds_stored_oauth_singletons_without_duplicating_existing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    write_seed_auth(
+        &dir,
+        json!({"providers": {
+            "nous": {
+                "access_token": "nous-access",
+                "refresh_token": "nous-refresh",
+                "inference_base_url": "https://inference.test/v1",
+                "portal_base_url": "https://portal.test"
+            },
+            "xai-oauth": {
+                "tokens": {
+                    "access_token": "xai-access",
+                    "refresh_token": "xai-refresh",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                },
+                "token_endpoint": "https://auth.xai.test/oauth/token",
+                "base_url": "https://api.x.ai/v1",
+                "last_refresh": "2026-01-01T00:00:00Z"
+            },
+            "minimax-oauth": {
+                "access_token": "mm-access",
+                "refresh_token": "mm-refresh",
+                "inference_base_url": "https://api.minimax.io/anthropic",
+                "region": "global",
+                "label": "mm-label"
+            }
+        }}),
+    );
+    let nous = Pool::load_with_env(dir.path(), "nous", Strategy::FillFirst, &|_| None).unwrap();
+    assert_eq!(nous.entries().len(), 1);
+    assert_eq!(nous.entries()[0].source, "device_code");
+    assert_eq!(nous.entries()[0].runtime_key(), "nous-access");
+    assert_eq!(
+        nous.entries()[0].inference_base_url.as_deref(),
+        Some("https://inference.test/v1")
+    );
+
+    let xai = Pool::load_with_env(dir.path(), "xai-oauth", Strategy::FillFirst, &|_| None).unwrap();
+    assert_eq!(xai.entries().len(), 1);
+    assert_eq!(xai.entries()[0].source, "manual:device_code");
+    assert_eq!(xai.entries()[0].label, "device_code");
+    assert_eq!(xai.entries()[0].runtime_key(), "xai-access");
+
+    let minimax =
+        Pool::load_with_env(dir.path(), "minimax-oauth", Strategy::FillFirst, &|_| None).unwrap();
+    assert_eq!(minimax.entries().len(), 1);
+    assert_eq!(minimax.entries()[0].source, "manual:minimax_oauth");
+    assert_eq!(minimax.entries()[0].label, "mm-label");
+
+    // A pool row already holding the singleton token (e.g. from `auth add`) is not duplicated
+    // even when its source spelling differs.
+    write_seed_auth(
+        &dir,
+        json!({
+            "providers": {
+                "xai-oauth": {
+                    "tokens": {"access_token": "xai-access", "refresh_token": "xai-refresh"},
+                    "token_endpoint": "https://auth.xai.test/oauth/token",
+                    "base_url": "https://api.x.ai/v1"
+                }
+            },
+            "credential_pool": {
+                "xai-oauth": [{
+                    "id": "keep1", "label": "mine", "auth_type": "oauth",
+                    "priority": 0, "source": "manual:device_code",
+                    "access_token": "xai-access", "refresh_token": "xai-refresh"
+                }]
+            }
+        }),
+    );
+    let xai = Pool::load_with_env(dir.path(), "xai-oauth", Strategy::FillFirst, &|_| None).unwrap();
+    assert_eq!(xai.entries().len(), 1);
+    assert_eq!(xai.entries()[0].id, "keep1");
+    assert_eq!(xai.entries()[0].label, "mine");
+}
+
+#[test]
+fn load_seeds_anthropic_claude_code_and_pkce_when_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n",
+    )
+    .unwrap();
+    let claude_dir = dir.path().join("claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        claude_dir.join(".credentials.json"),
+        json!({"claudeAiOauth": {
+            "accessToken": "claude-access",
+            "refreshToken": "claude-refresh",
+            "expiresAt": 4_102_444_800_000_i64
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".anthropic_oauth.json"),
+        json!({"accessToken": "pkce-access", "refreshToken": "pkce-refresh", "expiresAt": 4_102_444_800_000_i64}).to_string(),
+    )
+    .unwrap();
+    let claude_dir_string = claude_dir.display().to_string();
+    let env = |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| claude_dir_string.clone());
+    let pool = Pool::load_with_env(dir.path(), "anthropic", Strategy::FillFirst, &env).unwrap();
+    let sources: Vec<&str> = pool.entries().iter().map(|e| e.source.as_str()).collect();
+    assert!(sources.contains(&"claude_code"), "{sources:?}");
+    assert!(sources.contains(&"hermes_pkce"), "{sources:?}");
+    let claude = pool
+        .entries()
+        .iter()
+        .find(|entry| entry.source == "claude_code")
+        .unwrap();
+    assert_eq!(claude.auth_type, "oauth");
+    assert_eq!(claude.access_token, "claude-access");
+    assert_eq!(claude.refresh_token.as_deref(), Some("claude-refresh"));
+
+    // An explicit API-key choice prunes autodiscovered OAuth rows.
+    let env_with_key = |name: &str| match name {
+        "CLAUDE_CONFIG_DIR" => Some(claude_dir_string.clone()),
+        "ANTHROPIC_API_KEY" => Some("sk-ant-api".to_owned()),
+        _ => None,
+    };
+    let api_pool =
+        Pool::load_with_env(dir.path(), "anthropic", Strategy::FillFirst, &env_with_key).unwrap();
+    assert!(
+        api_pool
+            .entries()
+            .iter()
+            .all(|entry| !matches!(entry.source.as_str(), "claude_code" | "hermes_pkce"))
+    );
+}
+
+#[test]
+fn leases_rotate_least_leased_entries_below_and_above_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_for(&dir, "openrouter", &["a", "b"]);
+    let first = pool.acquire_lease(1000.0).unwrap().unwrap();
+    let second = pool.acquire_lease(1000.0).unwrap().unwrap();
+    assert_eq!(first.credential_id(), pool.entries()[0].id);
+    assert_eq!(second.credential_id(), pool.entries()[1].id);
+    assert_eq!(pool.active_leases(&first.credential_id()), 1);
+    // Every entry is at the soft cap: still return the least-leased (tie: priority).
+    let third = pool.acquire_lease(1000.0).unwrap().unwrap();
+    assert_eq!(third.credential_id(), first.credential_id());
+    assert_eq!(pool.active_leases(&first.credential_id()), 2);
+    drop(second);
+    assert_eq!(pool.active_leases(&pool.entries()[1].id), 0);
+    drop(third);
+    assert_eq!(pool.active_leases(&pool.entries()[0].id), 1);
+    drop(first);
+    assert_eq!(pool.active_leases(&pool.entries()[0].id), 0);
+
+    pool.set_max_concurrent(2);
+    let mut leases = Vec::new();
+    for _ in 0..4 {
+        leases.push(pool.acquire_lease(1000.0).unwrap().unwrap());
+    }
+    let id_a = pool.entries()[0].id.clone();
+    let id_b = pool.entries()[1].id.clone();
+    assert_eq!(pool.active_leases(&id_a), 2);
+    assert_eq!(pool.active_leases(&id_b), 2);
+    drop(leases);
+
+    let direct = pool.acquire_lease_for(&id_b, 1000.0).unwrap().unwrap();
+    assert_eq!(direct.credential_id(), id_b);
+    assert_eq!(pool.active_leases(&id_b), 1);
+    pool.release_lease(&id_b);
+    assert_eq!(pool.active_leases(&id_b), 0);
+}
+
+#[test]
+fn per_model_cooldown_keeps_credential_for_other_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_for(&dir, "anthropic", &["a", "b"]);
+    let first_id = pool.entries()[0].id.clone();
+    let failure = classify_failure(
+        Some(429),
+        &json!({"error": {"type": "rate_limit_error", "message": "Rate limit exceeded"}})
+            .to_string(),
+        &[],
+        Some("anthropic"),
+        Some("claude-sonnet-4-6"),
+        1000.0,
+        &[],
+    );
+    assert_eq!(failure.failure_reason.as_deref(), Some("rate_limit"));
+    assert!(failure.model_scoped);
+    let next = pool
+        .mark_exhausted_and_rotate(&first_id, &failure, 1000.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.access_token, "b");
+    let first = pool.find(&first_id).unwrap();
+    assert_eq!(
+        first.last_status, None,
+        "credential is not benched as a whole"
+    );
+    assert!(
+        first
+            .model_cooldown_until(Some("claude-sonnet-4-6"), 1000.0)
+            .is_some()
+    );
+    assert!(
+        first
+            .model_cooldown_until(Some("claude-opus-4-8"), 1000.0)
+            .is_none()
+    );
+    // The cooled credential stays usable for a sibling model, skipped for the cooled one.
+    let for_opus = pool
+        .select_for(1000.0, Some("claude-opus-4-8"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(for_opus.access_token, "a");
+    let for_sonnet = pool
+        .select_for(1000.0, Some("claude-sonnet-4-6"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(for_sonnet.access_token, "b");
+    // Once every usable credential is cooled for the model, limit_state reports it.
+    let second_id = pool.entries()[1].id.clone();
+    pool.mark_exhausted_and_rotate(&second_id, &failure, 1000.0)
+        .unwrap();
+    match pool.limit_state(&["claude-sonnet-4-6".to_owned()], 1000.0) {
+        Some(PoolLimitState::Models { models }) => {
+            assert_eq!(models.get("claude-sonnet-4-6"), Some(&4600.0));
+        }
+        other => panic!("expected model limit state, got {other:?}"),
+    }
+}
+
+#[test]
+fn account_wide_plan_window_and_entitlement_verdicts_pick_the_right_scope() {
+    // Account-wide Claude plan window benches the whole credential.
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_for(&dir, "anthropic", &["a", "b"]);
+    let first_id = pool.entries()[0].id.clone();
+    let account = classify_failure(
+        Some(429),
+        &json!({"error": {"message": "usage limit reached"}}).to_string(),
+        &[
+            (
+                "anthropic-ratelimit-unified-status".to_owned(),
+                "rejected".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-unified-representative-claim".to_owned(),
+                "five_hour".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-unified-reset".to_owned(),
+                "4600".to_owned(),
+            ),
+        ],
+        Some("anthropic"),
+        Some("claude-sonnet-4-6"),
+        1000.0,
+        &[],
+    );
+    assert!(!account.model_scoped);
+    assert_eq!(account.reset_at, Some(4600.0));
+    let next = pool
+        .mark_exhausted_and_rotate(&first_id, &account, 1000.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.access_token, "b");
+    let marked = pool.find(&first_id).unwrap();
+    assert_eq!(marked.last_status.as_deref(), Some(STATUS_EXHAUSTED));
+    assert_eq!(marked.last_error_code, Some(429));
+    assert_eq!(marked.exhausted_until(false), Some(4600.0));
+
+    // Codex model entitlement benches only that model until an explicit reset (kind recorded).
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_for(&dir, "openai-codex", &["a", "b"]);
+    let first_id = pool.entries()[0].id.clone();
+    let entitlement = classify_failure(
+        Some(400),
+        &json!({"error": {"message": "Model is not supported when using Codex with a ChatGPT account."}}).to_string(),
+        &[],
+        Some("openai-codex"),
+        Some("gpt-5.3-codex-spark"),
+        1000.0,
+        &[],
+    );
+    assert_eq!(
+        entitlement.failure_reason.as_deref(),
+        Some("model_entitlement")
+    );
+    let next = pool
+        .mark_exhausted_and_rotate(&first_id, &entitlement, 1000.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.access_token, "b");
+    let first = pool.find(&first_id).unwrap();
+    assert_eq!(
+        first
+            .extra
+            .get("model_cooldown_kinds")
+            .and_then(|kinds| kinds.get("gpt-5.3-codex-spark"))
+            .and_then(Value::as_str),
+        Some("entitlement")
+    );
+    assert_eq!(
+        first.model_cooldown_until(Some("gpt-5.3-codex-spark"), 1000.0),
+        Some(1000.0 + 365.0 * 24.0 * 60.0 * 60.0)
+    );
+    // A model-less selection ignores an entitlement bench (the login is healthy).
+    assert_eq!(pool.select(1000.0).unwrap().unwrap().access_token, "a");
+    assert_eq!(
+        pool.select_for(1000.0, Some("gpt-5.3-codex-spark"))
+            .unwrap()
+            .unwrap()
+            .access_token,
+        "b"
+    );
+
+    // Nous usage-window 402 caps far-out resets at 32 days and stays model-scoped.
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_for(&dir, "nous", &["a", "b"]);
+    let first_id = pool.entries()[0].id.clone();
+    let window = classify_failure(
+        Some(402),
+        &json!({"error": {"code": "usage_window_and_credits_exhausted", "message": "usage limit reached", "reset_at": 9000000}}).to_string(),
+        &[],
+        Some("nous"),
+        Some("hermes-4"),
+        1000.0,
+        &[],
+    );
+    assert_eq!(window.failure_reason.as_deref(), Some("usage_window"));
+    assert!(window.model_scoped);
+    pool.mark_exhausted_and_rotate(&first_id, &window, 1000.0)
+        .unwrap();
+    let until = pool
+        .find(&first_id)
+        .unwrap()
+        .model_cooldown_until(Some("hermes-4"), 1000.0)
+        .unwrap();
+    assert_eq!(until, 1000.0 + 32.0 * 24.0 * 60.0 * 60.0);
+}
+
+#[tokio::test]
+async fn binding_recover_error_classifies_body_redacts_secret_and_records_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_for(
+        &dir,
+        "openrouter",
+        &["sk-key-one-secret", "sk-key-two-secret"],
+    );
+    pool.select(1_000_000.0).unwrap(); // make sure select doesn't matter; load fresh binding next
+    let mut binding = Binding::attach(dir.path(), "openrouter").unwrap().unwrap();
+    let mut refreshed = false;
+    let body = json!({
+        "error": {
+            "type": "rate_limit_error",
+            "code": "rate_limit_exceeded",
+            "message": "Rate limit exceeded for sk-key-one-secret; try again in 15 seconds",
+            "resets_in_seconds": 20
+        }
+    })
+    .to_string();
+    let before = crate::pool::now();
+    let key = binding
+        .recover_error(
+            429,
+            Some(&body),
+            &[("retry-after".to_owned(), "25".to_owned())],
+            Some("openrouter/model"),
+            "model HTTP status 429 Too Many Requests",
+            &mut refreshed,
+        )
+        .await;
+    assert_eq!(key.as_deref(), Some("sk-key-two-secret"));
+    let stored =
+        Pool::load_with_env(dir.path(), "openrouter", Strategy::FillFirst, &|_| None).unwrap();
+    let failed = stored
+        .entries()
+        .iter()
+        .find(|entry| entry.access_token == "sk-key-one-secret")
+        .unwrap();
+    assert_eq!(failed.last_status.as_deref(), Some(STATUS_EXHAUSTED));
+    assert_eq!(failed.last_error_code, Some(429));
+    assert_eq!(
+        failed.extra.get("failure_reason").and_then(Value::as_str),
+        Some("rate_limit")
+    );
+    assert_eq!(
+        failed.last_error_reason.as_deref(),
+        Some("rate_limit_exceeded")
+    );
+    let message = failed.last_error_message.as_deref().unwrap();
+    assert!(message.contains("***"), "{message}");
+    assert!(!message.contains("sk-key-one-secret"), "{message}");
+    let reset_at = failed.last_error_reset_at.unwrap();
+    let after = crate::pool::now();
+    assert!(
+        reset_at >= before + 19.0 && reset_at <= after + 21.0,
+        "body resets_in_seconds wins: {reset_at} not in [{}, {}]",
+        before + 19.0,
+        after + 21.0
+    );
+
+    // Provider-scoped upstream rate limit (OpenCode Go) does not bench the key.
+    let dir = tempfile::tempdir().unwrap();
+    pool_for(&dir, "opencode-go", &["a", "b"]);
+    let mut binding = Binding::attach(dir.path(), "opencode-go").unwrap().unwrap();
+    let mut refreshed = false;
+    let recovered = binding
+        .recover_error(
+            429,
+            Some("{\"error\":{\"message\":\"Upstream request failed\"}}"),
+            &[],
+            Some("glm-5"),
+            "model HTTP status 429",
+            &mut refreshed,
+        )
+        .await;
+    assert!(recovered.is_none());
+    let stored =
+        Pool::load_with_env(dir.path(), "opencode-go", Strategy::FillFirst, &|_| None).unwrap();
+    assert!(
+        stored
+            .entries()
+            .iter()
+            .all(|entry| entry.last_status.is_none())
+    );
+}

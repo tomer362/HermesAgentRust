@@ -256,11 +256,121 @@ fn apply_state(credential: &mut Credential, state: &TokenState) {
 
 pub fn is_pkce_credential(credential: &Credential) -> bool {
     credential.auth_type == AUTH_TYPE_OAUTH
-        && credential.source == PKCE_SOURCE
+        && matches!(credential.source.as_str(), PKCE_SOURCE | "hermes_pkce")
         && credential
             .refresh_token
             .as_deref()
             .is_some_and(|token| !token.trim().is_empty())
+}
+
+/// Whether a pool credential is a borrowed Claude Code login (`source: claude_code`).
+pub fn is_claude_code_credential(credential: &Credential) -> bool {
+    credential.auth_type == AUTH_TYPE_OAUTH
+        && credential.source == "claude_code"
+        && credential
+            .refresh_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+}
+
+/// The refreshed credential's `expires_at_ms` (extra field first, else ISO `expires_at`).
+pub fn credential_expires_at_ms(credential: &Credential) -> Option<i64> {
+    if let Some(value) = credential.extra.get("expires_at_ms") {
+        if let Some(millis) = value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        {
+            return Some(millis);
+        }
+    }
+    credential.expires_at.as_deref().and_then(|text| {
+        chrono::DateTime::parse_from_rfc3339(&text.replace(' ', "T"))
+            .ok()
+            .map(|at| at.timestamp_millis())
+    })
+}
+
+/// Commitment of a rotated Claude Code login into `<dir>/.credentials.json`, preserving the
+/// metadata Claude Code stores beside the token triple (subscriptionType / rateLimitTier /
+/// account ids / scopes). Returns the written path.
+pub fn write_claude_code_credentials_at(path: &Path, state: &TokenState) -> Result<(), AuthError> {
+    let _lock = crate::auth_store::AuthStoreLock::acquire_path(path).ok();
+    let mut existing: Value = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            failure(format!(
+                "Failed to read Claude Code credentials at {}: {error}",
+                path.display()
+            ))
+        })?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        serde_json::from_str(text).map_err(|_| {
+            failure(format!(
+                "Claude Code credentials at {} are not valid JSON.",
+                path.display()
+            ))
+        })?
+    } else {
+        json!({})
+    };
+    let root = existing.as_object_mut().ok_or_else(|| {
+        failure(format!(
+            "Claude Code credentials at {} are not a JSON object.",
+            path.display()
+        ))
+    })?;
+    let mut oauth = root
+        .get("claudeAiOauth")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    oauth.remove("refreshTokenExpiresAt");
+    oauth.insert(
+        "accessToken".to_owned(),
+        Value::String(state.access_token.clone()),
+    );
+    oauth.insert(
+        "refreshToken".to_owned(),
+        Value::String(state.refresh_token.clone()),
+    );
+    oauth.insert("expiresAt".to_owned(), json!(state.expires_at_ms));
+    if !state.scopes.is_empty() {
+        oauth.insert("scopes".to_owned(), json!(state.scopes));
+    }
+    root.insert("claudeAiOauth".to_owned(), Value::Object(oauth));
+    super::store::write_private_json(path, &existing)
+        .map_err(|error| failure(format!("Failed to write Claude Code credentials: {error}")))
+}
+
+/// Commit a rotated Claude Code pool credential to `$CLAUDE_CONFIG_DIR/.credentials.json` (or
+/// `~/.claude/.credentials.json`), preserving the Claude Code metadata beside the token triple.
+pub fn write_claude_code_credentials(
+    state: &TokenState,
+    spent_refresh_token: &str,
+) -> Result<(), AuthError> {
+    let _ = spent_refresh_token;
+    let path = claude_code_credentials_path().ok_or_else(|| {
+        failure("Could not resolve the Claude Code credentials path (HOME is unset).")
+    })?;
+    write_claude_code_credentials_at(&path, state)
+}
+
+/// Commit a rotated Hermes PKCE login to `<profile_root>/.anthropic_oauth.json`.
+pub fn write_hermes_pkce_credentials(
+    profile_root: &Path,
+    state: &TokenState,
+) -> Result<(), AuthError> {
+    let path = profile_root.join(".anthropic_oauth.json");
+    let _lock = crate::auth_store::AuthStoreLock::acquire_path(&path).ok();
+    let payload = json!({
+        "accessToken": state.access_token,
+        "refreshToken": state.refresh_token,
+        "expiresAt": state.expires_at_ms,
+    });
+    super::store::write_private_json(&path, &payload).map_err(|error| {
+        failure(format!(
+            "Failed to write Hermes Anthropic OAuth credentials: {error}"
+        ))
+    })
 }
 
 fn token_urls() -> Vec<String> {

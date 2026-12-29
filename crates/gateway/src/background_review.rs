@@ -1336,7 +1336,7 @@ fn build_model(
 ) -> anyhow::Result<(ChatModel, bool)> {
     let settings = review_task_settings(&setup.root);
     if let Some(route) = &config.route {
-        match auxiliary::resolve_for_native(
+        match auxiliary::resolve_for_native_with_headers(
             &setup.root,
             session_id,
             route,
@@ -1345,6 +1345,7 @@ fn build_model(
             definitions.clone(),
             system_prompt.clone(),
             &main.native,
+            &main.default_headers,
         ) {
             Some((model, _label)) => {
                 return Ok((

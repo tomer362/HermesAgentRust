@@ -215,3 +215,50 @@ prompt-cache behavior is preserved.
     client-secret chain token minting against a loopback authority host
 - Existing OpenAI, Anthropic, Responses, custom-provider and request-quirk CLI tests were run
   and remain green.
+
+## Native credential and runtime-route seams (this slice)
+
+- **AWS web identity** (`crates/providers/src/native/aws.rs`): profile `web_identity_token_file`
+  with `role_arn`/`role_session_name`, and environment `AWS_WEB_IDENTITY_TOKEN_FILE` +
+  `AWS_ROLE_ARN` (+ `AWS_ROLE_SESSION_NAME`), exchange the OIDC token through unsigned STS
+  `AssumeRoleWithWebIdentity` with expiry-aware caching and redacted errors; missing/unreadable
+  token files fail without echoing token material.
+- **Vertex metadata project id** (`crates/providers/src/native/google.rs`): when
+  `GCE_METADATA_HOST`/`GCE_METADATA_IP` is configured, `computeMetadata/v1/project/project-id`
+  (with `Metadata-Flavor: Google`) fills a missing project id after env/config/ADC and is cached;
+  route base-URL completion uses it.
+- **Provider-derived runtime route settings** (`crates/providers/src/route_settings.rs`):
+  - `runtime_base_url`: Kimi `sk-kimi-*` keys route to `https://api.kimi.com/coding`, LM Studio
+    normalizes to `/v1`, Actual normalizes hosted/loopback roots to `/v1`, Z.AI honors a cached
+    `providers.zai.detected_endpoint` matching the key hash and `coding-first` probe order;
+    wired into `custom::builtin_route` / `builtin_route_pooled` and auxiliary route resolution.
+  - `default_max_tokens`: provider profile caps (Kimi 32000, Meta 16384, NVIDIA 16384, Qwen 65536,
+    OpenCode Go `mimo-v2.5-pro` 131072) applied to Chat Completions requests when no explicit cap
+    is set.
+  - `fixed_temperature`: Kimi/OpenAI reasoning families/Gemini 3.6+ omit temperature; Arcee
+    Trinity Large Thinking pins 0.5; applied to auxiliary chat request `extra_body` (with user
+    `model.default_headers` now threaded over provider/custom defaults on auxiliary routes).
+  - `Credential::runtime_base_url`: Nous rows route to their inferred base URL; auxiliary pool
+    leases use the provider-aware credential base URL.
+- **Auxiliary header propagation**: `auxiliary::apply_for_native_with_headers` /
+  `resolve_for_native_with_headers` merge user `model.default_headers` over provider/custom
+  headers for compression, background review, delegation and auxiliary task routes; all existing
+  wrappers remain and delegate with an empty header list.
+
+### Tests (new)
+
+- `crates/providers/src/native/aws.rs`: profile + environment web-identity STS exchange, body
+  assertions, caching and missing-token-file redaction.
+- `crates/providers/src/native/google.rs`: loopback metadata project-id lookup/header/cache and
+  Vertex base-URL completion.
+- `crates/providers/src/route_settings.rs`: Kimi/LM Studio/Actual runtime URLs, Z.AI cached
+  endpoint key/order checks, default max-token table/override, and fixed/omitted temperature
+  families.
+- `crates/providers/src/auxiliary_client.rs`: loopback auxiliary request observes user
+  `model.default_headers`, omits Kimi temperature and applies Arcee's 0.5 temperature.
+
+Remaining native gaps: web identity STS region/endpoint overrides beyond standard AWS env vars,
+SSO/SSO cache, cross-account role chaining beyond `source_profile`/`credential_source`, reactive
+401 refresh, Bedrock advanced cache/reasoning policy, Gemini workload identity federation, Azure
+client certificates/interactive sources, and default metadata-host project lookup (the bounded
+lookup requires an explicit metadata host override).
