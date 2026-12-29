@@ -1892,6 +1892,7 @@ async fn chat_stream_inner(
                     max_model_calls: prepared.max_model_calls,
                     timeout: TURN_TIMEOUT,
                     compaction: Some(prepared.compaction.clone()),
+                    max_input_tokens: None,
                 },
             );
             tokio::pin!(run);

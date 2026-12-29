@@ -18,11 +18,18 @@
 //! upstream's `prepare_background_review_run` does. The reviewer reads its main route when it starts, so a `/model` switch
 //! moves it ([`Reviewer::set_main`]). Its calls are recorded on the parent session under the
 //! `background_review` task, and `read_file` / `search_files` are dispatched when the parent
-//! offers them. The summary goes to stderr only; nothing is delivered to a chat.
+//! offers them. Complete `read_file` reads of profile skill files register with the
+//! read-before-write guard. `auxiliary.background_review.max_input_tokens` bounds the aggregate
+//! input across the fork's tool loop, `extra_tools` admits named parent tools, routed forks honor
+//! `reasoning_effort` (same-model forks keep the parent's cache-parity reasoning config with a
+//! one-time warning), and `display.memory_notifications` (`off|on|verbose`, per-platform
+//! overridable) controls the summary. The summary goes to stderr plus any injected notifier
+//! (gateway chat delivery).
 
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -32,11 +39,11 @@ use hermes_config::auxiliary_config::{AuxiliaryTaskSettings, task_settings_for_p
 use hermes_config::memory::MemoryConfig;
 use hermes_config::model::{CacheTtl, CacheTtlCeilings, ReasoningConfig};
 use hermes_config::providers::CustomProviders;
-use hermes_config::review::ReviewConfig;
+use hermes_config::review::{MemoryNotificationMode, ReviewConfig};
 use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model as _, Session, ToolDispatcher, ToolEffect,
-    ToolPreparation, TurnInput, TurnLimits, pricing::UsageRecord, run_turn,
+    ToolPreparation, TurnError, TurnInput, TurnLimits, pricing::UsageRecord, run_turn,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -349,10 +356,12 @@ struct ReviewTools {
     /// `read_file` / `search_files` over a workspace of the fork's own (so its reads never
     /// touch the parent's repeat-read bookkeeping), with their advertised schemas.
     files: Option<(Arc<Workspace>, Vec<Value>)>,
+    /// `auxiliary.background_review.extra_tools`: named parent tools admitted to dispatch.
+    extra_tools: Vec<String>,
 }
 
 impl ReviewTools {
-    fn new(setup: &ReviewSetup, review_memory: bool) -> Self {
+    fn new(setup: &ReviewSetup, review_memory: bool, extra_tools: Vec<String>) -> Self {
         let reads: ReadMarks = Arc::new(Mutex::new(HashSet::new()));
         let config = profiles::read_config(&setup.root)
             .ok()
@@ -381,6 +390,7 @@ impl ReviewTools {
             manage,
             reads,
             files,
+            extra_tools,
         }
     }
 
@@ -450,14 +460,34 @@ impl ReviewTools {
             .is_some_and(|manager| with_manager(manager, |manager| manager.has_tool(name)))
     }
 
+    fn is_extra_tool(&self, name: &str) -> bool {
+        self.extra_tools.iter().any(|extra| extra == name)
+    }
+
     fn allowed(&self, name: &str) -> bool {
         match name {
             "memory" => self.memory.is_some(),
             skill_manage::TOOL => self.manage.is_some(),
             skills_tool::LIST_TOOL | skills_tool::VIEW_TOOL => true,
             "read_file" | "search_files" => self.files.is_some(),
-            _ => self.is_provider_tool(name),
+            name if self.is_provider_tool(name) => true,
+            name if self.is_extra_tool(name) => true,
+            _ => false,
         }
+    }
+
+    fn deny_message(&self, name: &str) -> String {
+        let extra = if self.extra_tools.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Configured extra tools also allowed: {}.",
+                self.extra_tools.join(", ")
+            )
+        };
+        format!(
+            "Background review denied non-whitelisted tool: {name}. Allowed here: skill_view/skills_list/read_file/search_files to read, skill_manage(action='patch'|...) to change skills and memory for notes.{extra} Do not retry {name}."
+        )
     }
 }
 
@@ -465,10 +495,7 @@ impl ReviewTools {
 impl ToolDispatcher for ReviewTools {
     fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
         if !self.allowed(&call.name) {
-            return Ok(ToolPreparation::Blocked(format!(
-                "Background review denied non-whitelisted tool: {name}. Allowed here: skill_view/skills_list/read_file/search_files to read, skill_manage(action='patch'|...) to change skills and memory for notes. Do not retry {name}.",
-                name = call.name
-            )));
+            return Ok(ToolPreparation::Blocked(self.deny_message(&call.name)));
         }
         let path = match call.name.as_str() {
             "read_file" => Some(read_file::path(&call.arguments)),
@@ -480,7 +507,7 @@ impl ToolDispatcher for ReviewTools {
         }
         Ok(ToolPreparation::Ready(match call.name.as_str() {
             "memory" | skill_manage::TOOL => ToolEffect::External,
-            name if self.is_provider_tool(name) => ToolEffect::External,
+            name if self.is_provider_tool(name) || self.is_extra_tool(name) => ToolEffect::External,
             _ => ToolEffect::ReplaySafe,
         }))
     }
@@ -518,16 +545,13 @@ impl ToolDispatcher for ReviewTools {
                 Some(manage) => manage.invoke(arguments, true),
                 None => return Err(std::io::Error::other("skill_manage is not available").into()),
             },
-            "read_file" | "search_files" => {
+            "read_file" => self.invoke_read_file(arguments).await?,
+            "search_files" => {
                 let Some((workspace, _)) = &self.files else {
                     return Err(std::io::Error::other("file tools are not available").into());
                 };
                 let workspace = Arc::clone(workspace);
-                if call.name == "read_file" {
-                    read_file::invoke(workspace, arguments).await?
-                } else {
-                    search_files::invoke(workspace, arguments).await?
-                }
+                search_files::invoke(workspace, arguments).await?
             }
             skills_tool::LIST_TOOL => self.skills.list(arguments),
             skills_tool::VIEW_TOOL => {
@@ -562,9 +586,92 @@ impl ToolDispatcher for ReviewTools {
                     )
                 })
             }
+            name if self.is_extra_tool(name) => {
+                return Err(std::io::Error::other(format!(
+                    "configured review extra tool '{name}' is not available on this host"
+                ))
+                .into());
+            }
             _ => return Err(std::io::Error::other("cannot dispatch an unavailable tool").into()),
         })
     }
+}
+
+impl ReviewTools {
+    /// `read_file` in the review fork: workspace files stay confined to the parent workspace;
+    /// profile/configured skill files are read through the skill catalog and register their
+    /// complete read with the `skill_manage` read-before-write guard (upstream #61521).
+    async fn invoke_read_file(&self, arguments: &Value) -> Result<String, AdapterError> {
+        let raw_path = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut workspace_reply: Option<String> = None;
+        if let Some((workspace, _)) = &self.files
+            && let Ok(path) = read_file::path(arguments)
+        {
+            let reply = read_file::invoke(Arc::clone(workspace), arguments).await?;
+            let parsed = serde_json::from_str::<Value>(&reply).ok();
+            let missing = parsed.as_ref().is_some_and(|value| {
+                value.get("error").is_some() || value.get("not_found") == Some(&json!(true))
+            });
+            if !missing {
+                if parsed
+                    .as_ref()
+                    .is_some_and(|value| read_is_complete(arguments, value))
+                {
+                    let absolute = workspace.root_path().join(&path);
+                    if let Some((skill, file_path)) = self.skills.skill_file_target(&absolute) {
+                        self.reads
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(skill_manage::read_key(&skill, Some(&file_path)));
+                    }
+                }
+                return Ok(reply);
+            }
+            workspace_reply = Some(reply);
+        }
+        match self.skills.read_review_skill_file(raw_path) {
+            Ok(Some(file)) => {
+                let (offset, limit) = read_file::requested_range(arguments);
+                let reply = read_file::render_profile_skill_read(&file.bytes, offset, limit);
+                if serde_json::from_str::<Value>(&reply)
+                    .ok()
+                    .is_some_and(|value| read_is_complete(arguments, &value))
+                {
+                    self.reads
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(skill_manage::read_key(&file.skill, Some(&file.file_path)));
+                }
+                Ok(reply)
+            }
+            Ok(None) => Ok(workspace_reply.unwrap_or_else(|| {
+                json!({
+                    "error": format!(
+                        "read_file can only read workspace files and profile skill files: '{raw_path}' is outside both."
+                    )
+                })
+                .to_string()
+            })),
+            Err(error) => Ok(json!({"error": error}).to_string()),
+        }
+    }
+}
+
+/// Whether a `read_file` response delivered the complete file (partial ranges do not satisfy the
+/// background-review read-before-write guard, matching upstream `read_file` marking).
+fn read_is_complete(arguments: &Value, response: &Value) -> bool {
+    let (offset, _) = read_file::requested_range(arguments);
+    offset == 1
+        && response.get("error").is_none()
+        && response.get("not_found") != Some(&json!(true))
+        && response.get("is_binary") != Some(&json!(true))
+        && response.get("truncated") != Some(&json!(true))
+        && response.get("truncated_lines") != Some(&json!(true))
+        && response.get("next_offset").is_none()
+        && response.get("content").and_then(Value::as_str).is_some()
 }
 
 fn is_reserved_tool(name: &str) -> bool {
@@ -669,8 +776,12 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 /// Human-facing lines for the successful writes among `messages[start..]`
-/// (`summarize_background_review_actions`, notification mode `on`).
-fn summarize(messages: &[Message], start: usize) -> Vec<String> {
+/// (`summarize_background_review_actions`, notification mode `off|on|verbose`).
+fn summarize(messages: &[Message], start: usize, mode: MemoryNotificationMode) -> Vec<String> {
+    if mode == MemoryNotificationMode::Off {
+        return Vec::new();
+    }
+    let verbose = mode == MemoryNotificationMode::Verbose;
     let mut calls: Vec<(&str, &str, &Value)> = Vec::new();
     for message in &messages[start.min(messages.len())..] {
         if let Message::AssistantToolCalls { calls: batch, .. } = message {
@@ -720,7 +831,11 @@ fn summarize(messages: &[Message], start: usize) -> Vec<String> {
                     Some("user") => "User profile",
                     _ => "Memory",
                 };
-                lines.push(format!("{label} updated"));
+                if verbose {
+                    lines.extend(verbose_memory_lines(label, arguments));
+                } else {
+                    lines.push(format!("{label} updated"));
+                }
             }
             skill_manage::TOOL => {
                 if let Some(results) = data.get("results").and_then(Value::as_array) {
@@ -751,6 +866,8 @@ fn summarize(messages: &[Message], start: usize) -> Vec<String> {
                             lines.push(format!("Skill '{name}' {verb}{path}"));
                         }
                     }
+                } else if verbose {
+                    lines.push(verbose_skill_line(&data, arguments, message));
                 } else {
                     let lower = message.to_lowercase();
                     if [
@@ -769,6 +886,102 @@ fn summarize(messages: &[Message], start: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     lines.retain(|line| seen.insert(line.clone()));
     lines
+}
+
+fn preview_chars(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    let mut out: String = text.chars().take(limit).collect();
+    if count > limit {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+fn split_lines_preview(text: &str, limit: usize) -> String {
+    let single = text.replace(['\n', '\r'], " ");
+    preview_chars(&single, limit)
+}
+
+/// `_memory_op_line` / `_verbose_memory_lines`: one preview line per memory operation.
+fn verbose_memory_lines(label: &str, arguments: &Value) -> Vec<String> {
+    let line_for = |detail: &Value| -> Option<String> {
+        let action = detail.get("action").and_then(Value::as_str).unwrap_or("?");
+        let (glyph, field, limit) = match action {
+            "add" => ("\u{2795}", "content", 120),
+            "replace" | "patch" => ("\u{270F}\u{FE0F}", "content", 120),
+            "remove" => ("\u{2796}", "old_text", 60),
+            _ => return None,
+        };
+        let text = detail.get(field).and_then(Value::as_str).unwrap_or("");
+        if text.is_empty() {
+            return None;
+        }
+        Some(format!("{label} {glyph} {}", preview_chars(text, limit)))
+    };
+    if let Some(ops) = arguments
+        .get("operations")
+        .and_then(Value::as_array)
+        .filter(|ops| !ops.is_empty())
+    {
+        return ops
+            .iter()
+            .filter(|op| op.is_object())
+            .filter_map(&line_for)
+            .collect();
+    }
+    vec![line_for(arguments).unwrap_or_else(|| format!("{label} updated"))]
+}
+
+/// `_verbose_skill_line`: patch old/new preview or skill message.
+fn verbose_skill_line(data: &Value, arguments: &Value, message: &str) -> String {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let skill_name = arguments.get("name").and_then(Value::as_str).unwrap_or("");
+    let change = data.get("_change").filter(|value| value.is_object());
+    let old_string = change
+        .and_then(|value| value.get("old"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            arguments
+                .get("old_string")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        });
+    let new_string = change
+        .and_then(|value| value.get("new"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            arguments
+                .get("new_string")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        });
+    if action == "patch" && (old_string.is_some() || new_string.is_some()) {
+        let old = split_lines_preview(old_string.unwrap_or(""), 80);
+        let new = split_lines_preview(new_string.unwrap_or(""), 80);
+        return format!("\u{1F4DD} Skill '{skill_name}' patched: \"{old}\" \u{2192} \"{new}\"");
+    }
+    let verb = match action {
+        "create" => Some("created"),
+        "edit" => Some("rewritten"),
+        _ => None,
+    };
+    if let Some(verb) = verb
+        && let Some(description) = change
+            .and_then(|value| value.get("description"))
+            .and_then(Value::as_str)
+    {
+        return format!("\u{1F4DD} Skill '{skill_name}' {verb}: {description}");
+    }
+    if !message.is_empty() {
+        format!("\u{1F4DD} {message}")
+    } else {
+        format!("Skill {action}")
+    }
 }
 
 /// Counts the cadence advances from the rows a turn added.
@@ -851,7 +1064,28 @@ struct Pending {
     system_prompt: Option<String>,
     due: Due,
     config: ReviewConfig,
+    notification_mode: MemoryNotificationMode,
     parent: SessionId,
+}
+
+/// Outbound summary delivery sink (gateway chat delivery or tests). Panics are isolated.
+pub type ReviewNotifier = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// One-shot review warnings (mirrors upstream's per-agent `_warned_bg_review_*` flags).
+#[derive(Default)]
+struct ReviewWarnings {
+    reasoning_effort: AtomicBool,
+    routing_fallback: AtomicBool,
+}
+
+impl ReviewWarnings {
+    fn claim_reasoning(&self) -> bool {
+        !self.reasoning_effort.swap(true, Ordering::Relaxed)
+    }
+
+    fn claim_routing(&self) -> bool {
+        !self.routing_fallback.swap(true, Ordering::Relaxed)
+    }
 }
 
 /// Lifecycle events emitted by [`Reviewer`] to an injected [`ReviewHooks`] sink.
@@ -1001,6 +1235,9 @@ pub struct Reviewer {
     running: Arc<Mutex<bool>>,
     task: Option<tokio::task::JoinHandle<()>>,
     hooks: Arc<dyn ReviewHooks>,
+    platform: Option<String>,
+    notifier: Option<ReviewNotifier>,
+    warnings: Arc<ReviewWarnings>,
 }
 
 impl Reviewer {
@@ -1013,6 +1250,9 @@ impl Reviewer {
             running: Arc::default(),
             task: None,
             hooks: Arc::new(NoopReviewHooks),
+            platform: None,
+            notifier: None,
+            warnings: Arc::default(),
         }
     }
 
@@ -1024,6 +1264,25 @@ impl Reviewer {
 
     pub fn set_hooks(&mut self, hooks: Arc<dyn ReviewHooks>) {
         self.hooks = hooks;
+    }
+
+    /// Scope `display.platforms.<platform>.memory_notifications` and outbound delivery.
+    #[must_use]
+    pub fn with_platform(mut self, platform: impl Into<String>) -> Self {
+        self.platform = Some(platform.into());
+        self
+    }
+
+    /// Attach an outbound summary sink (gateway chat delivery); panics are isolated.
+    #[must_use]
+    pub fn with_notifier(mut self, notifier: ReviewNotifier) -> Self {
+        self.notifier = Some(notifier);
+        self
+    }
+
+    /// Attach an outbound summary sink in place.
+    pub fn set_notifier(&mut self, notifier: ReviewNotifier) {
+        self.notifier = Some(notifier);
     }
 
     /// The route a review that has no route of its own would use now.
@@ -1090,11 +1349,13 @@ impl Reviewer {
             return;
         }
         let (due_memory, due_skills) = (due.memory, due.skills);
+        let notification_mode = config.notification_mode_for(self.platform.as_deref());
         let job = Pending {
             history: messages.to_vec(),
             system_prompt,
             due,
             config,
+            notification_mode,
             parent: parent.clone(),
         };
         {
@@ -1126,6 +1387,8 @@ impl Reviewer {
         let main = Arc::clone(&self.main);
         let running = Arc::clone(&self.running);
         let hooks = Arc::clone(&self.hooks);
+        let notifier = self.notifier.clone();
+        let warnings = Arc::clone(&self.warnings);
         self.task = Some(tokio::spawn(async move {
             let _guard = SlotGuard(running);
             let route = locked(&main).clone();
@@ -1137,7 +1400,7 @@ impl Reviewer {
                     skills: due_skills,
                 },
             );
-            let outcome = AssertUnwindSafe(run_review(&setup, &route, job))
+            let outcome = AssertUnwindSafe(run_review(&setup, &route, job, &warnings))
                 .catch_unwind()
                 .await;
             match outcome {
@@ -1148,6 +1411,11 @@ impl Reviewer {
                             lines.join(" \u{b7} ")
                         );
                         eprintln!("  {summary}");
+                        if let Some(notifier) = &notifier {
+                            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                notifier(&summary);
+                            }));
+                        }
                         emit_review_hook(
                             &hooks,
                             &ReviewLifecycleEvent::Summary {
@@ -1204,24 +1472,33 @@ async fn run_review(
     setup: &ReviewSetup,
     main: &MainRoute,
     job: Pending,
+    warnings: &ReviewWarnings,
 ) -> anyhow::Result<Vec<String>> {
     let Pending {
         history,
         system_prompt,
         due,
         config,
+        notification_mode,
         parent,
     } = job;
-    let tools = ReviewTools::new(setup, due.memory);
+    let settings = review_task_settings(&setup.root);
+    let tools = ReviewTools::new(setup, due.memory, config.extra_tools.clone());
     let definitions = tools.definitions();
     let (mut model, routed) = build_model(
         setup,
         main,
         &config,
+        &settings,
         definitions,
         system_prompt,
         Some(parent.as_str()),
+        warnings,
     )?;
+    let budget = review_input_token_budget(
+        config.max_input_tokens,
+        review_context_window(setup, main, &config, routed),
+    );
     let mut session = ReviewSession {
         id: "background_review".parse()?,
         messages: if routed {
@@ -1238,12 +1515,13 @@ async fn run_review(
     let prompt = [
         prompt_for(due.memory, due.skills),
         format!(
-            "\n\nYou can only call {}management tools. Other tools will be denied at runtime \u{2014} do not attempt them.",
+            "\n\nYou can only call {}management tools. Other tools will be denied at runtime \u{2014} do not attempt them.{}",
             if tools.memory.is_some() || tools.memory_manager.is_some() {
                 "memory and skill "
             } else {
                 "skill "
-            }
+            },
+            extra_tools_prompt(&config.extra_tools)
         ),
     ]
     .concat();
@@ -1258,13 +1536,100 @@ async fn run_review(
             max_model_calls: MAX_MODEL_CALLS,
             timeout: review_timeout(&setup.root),
             compaction: None,
+            max_input_tokens: budget,
         },
     )
     .await;
     let _ = drain.await;
     record_usage(setup, &parent, &session.usage).await;
-    result?;
-    Ok(summarize(&session.messages, replayed))
+    match result {
+        Ok(_) | Err(TurnError::InputBudget) => {
+            Ok(summarize(&session.messages, replayed, notification_mode))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Suffix added to the review prompt when `auxiliary.background_review.extra_tools` admits
+/// configured parent tools (upstream `prompt_extra`).
+fn extra_tools_prompt(extra_tools: &[String]) -> String {
+    if extra_tools.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Exception \u{2014} these configured tools are also allowed: {}.",
+            extra_tools.join(", ")
+        )
+    }
+}
+
+/// Upstream `_context_derived_review_input_budget` / `_review_input_token_budget`: an explicit
+/// positive `max_input_tokens` wins; `<= 0` disables the aggregate cap; unset/malformed derives
+/// 75% of the review model's context window capped at 600k, falling back to 120k when unknown.
+pub fn review_input_token_budget(
+    explicit: Option<i64>,
+    context_window: Option<u64>,
+) -> Option<u64> {
+    if let Some(value) = explicit {
+        return (value > 0).then_some(value as u64);
+    }
+    let derived = context_window
+        .filter(|window| *window > 0)
+        .map(|window| ((window as f64) * 0.75).floor() as u64)
+        .unwrap_or(120_000);
+    Some(derived.clamp(1, 600_000))
+}
+
+fn review_context_window(
+    setup: &ReviewSetup,
+    main: &MainRoute,
+    config: &ReviewConfig,
+    routed: bool,
+) -> Option<u64> {
+    let model_config = profiles::read_config(&setup.root).ok().and_then(|source| {
+        hermes_config::model::ModelConfig::parse_for_profile(&setup.root, &source).ok()
+    });
+    let (model, provider, base_url, configured) = if routed {
+        let route = config.route.as_ref()?;
+        let model = route.model.clone().unwrap_or_else(|| main.model.clone());
+        let provider = route.provider.clone().unwrap_or_default();
+        let base_url = route
+            .base_url
+            .clone()
+            .or_else(|| (model == main.model).then(|| main.base_url.clone()))
+            .unwrap_or_default();
+        let configured = (model == main.model)
+            .then(|| {
+                model_config
+                    .as_ref()
+                    .and_then(|config| config.context_length)
+            })
+            .flatten();
+        (model, provider, base_url, configured)
+    } else {
+        (
+            main.model.clone(),
+            main.provider.clone().unwrap_or_default(),
+            main.base_url.clone(),
+            model_config
+                .as_ref()
+                .and_then(|config| config.context_length),
+        )
+    };
+    if let Some(configured) = configured.filter(|value| *value > 0) {
+        return Some(configured);
+    }
+    let known = hermes_providers::context_lengths::lookup_default_context_length(&model).is_some()
+        || hermes_providers::context_lengths::endpoint_scoped_context_length(&model, &base_url)
+            .is_some()
+        || (provider.eq_ignore_ascii_case("openai-codex")
+            && hermes_providers::context_lengths::codex_oauth_context_length(&model, None)
+                .is_some());
+    known.then(|| {
+        hermes_providers::context_lengths::get_model_context_length(
+            &model, &provider, &base_url, None,
+        )
+    })
 }
 
 /// `_record_review_usage_to_parent`: the fork's calls go to the parent session's per-route usage
@@ -1301,10 +1666,39 @@ fn review_timeout(root: &std::path::Path) -> Duration {
     )
 }
 
+fn review_model_reasoning(
+    settings: &AuxiliaryTaskSettings,
+    main_reasoning: &Option<ReasoningConfig>,
+    routed: bool,
+    warnings: &ReviewWarnings,
+) -> Option<ReasoningConfig> {
+    let raw = settings
+        .reasoning_effort_raw
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if routed {
+        if !raw.is_empty() && settings.reasoning_effort.is_none() && warnings.claim_reasoning() {
+            eprintln!(
+                "\u{26A0} auxiliary.background_review.reasoning_effort '{raw}' is not a valid level \u{2014} using the routed provider's default"
+            );
+        }
+        return settings.reasoning_effort.clone();
+    }
+    if !raw.is_empty() && warnings.claim_reasoning() {
+        eprintln!(
+            "\u{26A0} auxiliary.background_review.reasoning_effort='{raw}' has no effect on the main-model review path; set auxiliary.background_review.provider and model to route the review and apply it"
+        );
+    }
+    main_reasoning.clone()
+}
+
 fn configure_review_model(
     mut model: ChatModel,
     settings: &AuxiliaryTaskSettings,
     main_reasoning: &Option<ReasoningConfig>,
+    routed: bool,
+    warnings: &ReviewWarnings,
 ) -> ChatModel {
     if let Some(extra_body) = &settings.extra_body
         && extra_body
@@ -1313,28 +1707,32 @@ fn configure_review_model(
     {
         model = model.with_extra_body(Some(extra_body.clone()));
     }
-    model.set_reasoning(
-        settings
-            .reasoning_effort
-            .clone()
-            .or_else(|| main_reasoning.clone()),
-    );
+    model.set_reasoning(review_model_reasoning(
+        settings,
+        main_reasoning,
+        routed,
+        warnings,
+    ));
     model.set_max_output_tokens(settings.max_tokens);
     model
 }
 
 /// The review fork's model: its own route when `auxiliary.background_review` resolves, else a
-/// client on the main route (never streaming). Task `extra_body`, `reasoning_effort` and
-/// `max_tokens` apply on either route; the task timeout bounds the review turn.
+/// client on the main route (never streaming). Task `extra_body` and `max_tokens` apply on
+/// either route; a routed fork applies task `reasoning_effort` while the same-model path keeps
+/// the parent's reasoning config for prompt-cache parity (with a one-time warning when set).
+/// The task timeout bounds the review turn.
+#[allow(clippy::too_many_arguments)]
 fn build_model(
     setup: &ReviewSetup,
     main: &MainRoute,
     config: &ReviewConfig,
+    settings: &AuxiliaryTaskSettings,
     definitions: Vec<Value>,
     system_prompt: Option<String>,
     session_id: Option<&str>,
+    warnings: &ReviewWarnings,
 ) -> anyhow::Result<(ChatModel, bool)> {
-    let settings = review_task_settings(&setup.root);
     if let Some(route) = &config.route {
         match auxiliary::resolve_for_native(
             &setup.root,
@@ -1348,15 +1746,19 @@ fn build_model(
         ) {
             Some((model, _label)) => {
                 return Ok((
-                    configure_review_model(model, &settings, &main.reasoning),
+                    configure_review_model(model, settings, &main.reasoning, true, warnings),
                     true,
                 ));
             }
-            None => eprintln!(
-                "\u{26A0} auxiliary.background_review.provider='{}' (model '{}') could not be routed; falling back to the main model",
-                route.provider.as_deref().unwrap_or(""),
-                route.model.as_deref().unwrap_or("")
-            ),
+            None => {
+                if warnings.claim_routing() {
+                    eprintln!(
+                        "\u{26A0} auxiliary.background_review.provider='{}' (model '{}') could not be routed; falling back to the main model",
+                        route.provider.as_deref().unwrap_or(""),
+                        route.model.as_deref().unwrap_or("")
+                    );
+                }
+            }
         }
     }
     let built = providers::build(providers::Build {
@@ -1383,7 +1785,7 @@ fn build_model(
         None => built,
     };
     Ok((
-        configure_review_model(built, &settings, &main.reasoning),
+        configure_review_model(built, settings, &main.reasoning, false, warnings),
         false,
     ))
 }
@@ -1551,14 +1953,14 @@ mod tests {
             },
         ];
         assert_eq!(
-            summarize(&rows, 0),
+            summarize(&rows, 0, MemoryNotificationMode::On),
             [
                 "User profile updated",
                 "Skill 'x' created.",
                 "staged for approval"
             ]
         );
-        assert!(summarize(&rows, rows.len()).is_empty());
+        assert!(summarize(&rows, rows.len(), MemoryNotificationMode::On).is_empty());
     }
 
     #[test]
@@ -1754,7 +2156,7 @@ mod tests {
             files: None,
             memory_manager: Some(Arc::clone(&manager)),
         };
-        let tools = ReviewTools::new(&setup, true);
+        let tools = ReviewTools::new(&setup, true, Vec::new());
         let definitions = tools.definitions();
         assert!(json!(definitions).to_string().contains("fake_recall"));
         assert!(tools.allowed("fake_recall"));
@@ -1792,5 +2194,334 @@ mod tests {
         let reply = tools.invoke(&provider_call, &[]).await.unwrap();
         assert!(reply.contains("\"ok\":true"));
         assert_eq!(&*calls.lock().unwrap(), &["fake_recall".to_owned()]);
+    }
+
+    #[test]
+    fn review_input_budget_resolution_matches_upstream() {
+        assert_eq!(
+            review_input_token_budget(Some(1_000_000), None),
+            Some(1_000_000)
+        );
+        assert_eq!(review_input_token_budget(Some(0), None), None);
+        assert_eq!(review_input_token_budget(Some(-5), None), None);
+        assert_eq!(review_input_token_budget(None, Some(65_536)), Some(49_152));
+        assert_eq!(
+            review_input_token_budget(None, Some(2_000_000)),
+            Some(600_000)
+        );
+        assert_eq!(review_input_token_budget(None, None), Some(120_000));
+    }
+
+    #[test]
+    fn routed_reasoning_effort_applies_and_same_model_warns_once() {
+        let routed = hermes_config::auxiliary_config::parse_task_settings(
+            "auxiliary:\n  background_review:\n    reasoning_effort: xhigh\n",
+            "background_review",
+        )
+        .unwrap();
+        let warnings = ReviewWarnings::default();
+        assert_eq!(
+            review_model_reasoning(
+                &routed,
+                &Some(ReasoningConfig::Effort("high".into())),
+                true,
+                &warnings
+            ),
+            Some(ReasoningConfig::Effort("xhigh".into()))
+        );
+        let unset =
+            hermes_config::auxiliary_config::parse_task_settings("", "background_review").unwrap();
+        assert_eq!(
+            review_model_reasoning(
+                &unset,
+                &Some(ReasoningConfig::Effort("high".into())),
+                true,
+                &warnings
+            ),
+            None
+        );
+        // Same-model path keeps the parent's reasoning and warns only once.
+        let warnings = ReviewWarnings::default();
+        let main = Some(ReasoningConfig::Effort("high".into()));
+        assert!(warnings.claim_reasoning());
+        assert!(!warnings.claim_reasoning());
+        assert_eq!(
+            review_model_reasoning(&routed, &main, false, &warnings),
+            main
+        );
+        // Invalid routed level falls back to provider default.
+        let invalid = hermes_config::auxiliary_config::parse_task_settings(
+            "auxiliary:\n  background_review:\n    reasoning_effort: ludicrous\n",
+            "background_review",
+        )
+        .unwrap();
+        assert_eq!(invalid.reasoning_effort, None);
+        assert_eq!(invalid.reasoning_effort_raw.as_deref(), Some("ludicrous"));
+        assert_eq!(
+            review_model_reasoning(&invalid, &main, true, &ReviewWarnings::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn extra_tools_are_admitted_prompted_and_named_in_denials() {
+        let root = tempfile::tempdir().unwrap();
+        let setup = ReviewSetup {
+            root: root.path().to_path_buf(),
+            custom_providers: Default::default(),
+            memory_available: false,
+            skills_available: false,
+            files: None,
+            memory_manager: None,
+        };
+        let tools = ReviewTools::new(&setup, false, vec!["propose_shared_memory".to_owned()]);
+        assert!(tools.allowed("propose_shared_memory"));
+        assert!(!tools.allowed("terminal"));
+        let denied = tools.deny_message("terminal");
+        assert!(
+            denied.contains("Configured extra tools also allowed: propose_shared_memory"),
+            "{denied}"
+        );
+        let prompt = extra_tools_prompt(&["propose_shared_memory".to_owned()]);
+        assert!(prompt.contains("propose_shared_memory"), "{prompt}");
+        assert!(extra_tools_prompt(&[]).is_empty());
+        let call = ToolCall {
+            id: "x1".to_owned(),
+            name: "propose_shared_memory".to_owned(),
+            arguments: json!({}),
+        };
+        assert!(matches!(
+            tools.prepare(&call).unwrap(),
+            ToolPreparation::Ready(ToolEffect::External)
+        ));
+    }
+
+    #[test]
+    fn summarize_honors_off_and_verbose_notification_modes() {
+        let rows = [
+            Message::AssistantToolCalls {
+                calls: vec![
+                    ToolCall {
+                        id: "m1".to_owned(),
+                        name: "memory".to_owned(),
+                        arguments: json!({"action": "add", "target": "memory", "content": "User prefers terse replies"}),
+                    },
+                    ToolCall {
+                        id: "s1".to_owned(),
+                        name: "skill_manage".to_owned(),
+                        arguments: json!({"action": "patch", "name": "demo", "old_string": "a", "new_string": "b"}),
+                    },
+                ],
+                content: None,
+                reasoning: Vec::new(),
+            },
+            Message::Tool {
+                tool_call_id: "m1".to_owned(),
+                content: json!({"success": true, "target": "memory", "message": "Entry added."}).to_string(),
+                effect_disposition: None,
+            },
+            Message::Tool {
+                tool_call_id: "s1".to_owned(),
+                content: json!({"success": true, "message": "Patched SKILL.md in skill 'demo' (1 replacement).", "_change": {"old": "a", "new": "b"}}).to_string(),
+                effect_disposition: None,
+            },
+        ];
+        assert!(summarize(&rows, 0, MemoryNotificationMode::Off).is_empty());
+        assert_eq!(
+            summarize(&rows, 0, MemoryNotificationMode::On),
+            [
+                "Memory updated",
+                "Patched SKILL.md in skill 'demo' (1 replacement)."
+            ]
+        );
+        let verbose = summarize(&rows, 0, MemoryNotificationMode::Verbose);
+        assert_eq!(verbose[0], "Memory \u{2795} User prefers terse replies");
+        assert_eq!(
+            verbose[1],
+            "\u{1F4DD} Skill 'demo' patched: \"a\" \u{2192} \"b\""
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_marks_profile_skill_for_patch_and_partial_reads_do_not() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let skills = profile.join("skills/demo");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(
+            profile.join("config.yaml"),
+            "memory:\n  nudge_interval: 0\nskills:\n  creation_nudge_interval: 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            skills.join("SKILL.md"),
+            "---\nname: demo\ndescription: Use when demoing. Shows things.\n---\n# Demo\nDo the thing.\n",
+        )
+        .unwrap();
+        std::fs::write(profile.join(".env"), "PROFILE_SECRET=do-not-read\n").unwrap();
+        let work = temporary.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let setup = |profile: &PathBuf, work: &PathBuf| ReviewSetup {
+            root: profile.clone(),
+            custom_providers: Default::default(),
+            memory_available: false,
+            skills_available: true,
+            files: Some((work.clone(), vec![hermes_tools::read_file::definition()])),
+            memory_manager: None,
+        };
+        let tools = ReviewTools::new(&setup(&profile, &work), false, Vec::new());
+        let read = ToolCall {
+            id: "r1".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: json!({"path": "skills/demo/SKILL.md"}),
+        };
+        let reply = tools.invoke(&read, &[]).await.unwrap();
+        assert!(reply.contains("Do the thing."), "{reply}");
+        let patch = ToolCall {
+            id: "p1".to_owned(),
+            name: "skill_manage".to_owned(),
+            arguments: json!({"operations": [{"action": "patch", "name": "demo", "old_string": "Do the thing.", "new_string": "Do the new thing."}]}),
+        };
+        let result: Value =
+            serde_json::from_str(&tools.invoke(&patch, &[]).await.unwrap()).unwrap();
+        assert_eq!(result["success"], json!(true), "{result}");
+        assert!(
+            std::fs::read_to_string(skills.join("SKILL.md"))
+                .unwrap()
+                .contains("Do the new thing.")
+        );
+
+        // A partial read (offset=2) does not satisfy the guard.
+        std::fs::write(
+            skills.join("SKILL.md"),
+            "---\nname: demo\ndescription: Use when demoing. Shows things.\n---\n# Demo\nDo the thing.\n",
+        )
+        .unwrap();
+        let tools = ReviewTools::new(&setup(&profile, &work), false, Vec::new());
+        let partial = ToolCall {
+            id: "r2".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: json!({"path": "skills/demo/SKILL.md", "offset": 2}),
+        };
+        let _ = tools.invoke(&partial, &[]).await.unwrap();
+        let refused: Value =
+            serde_json::from_str(&tools.invoke(&patch, &[]).await.unwrap()).unwrap();
+        assert_eq!(refused["success"], json!(false), "{refused}");
+        assert_eq!(refused["_read_before_write_required"], json!(true));
+
+        // Non-skill profile files stay outside both the workspace and skill roots.
+        let secret = ToolCall {
+            id: "r3".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: json!({"path": profile.join(".env").display().to_string()}),
+        };
+        let reply = tools.invoke(&secret, &[]).await.unwrap();
+        assert!(!reply.contains("do-not-read"), "{reply}");
+        assert!(reply.contains("error"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn review_notifier_receives_the_summary_for_gateway_delivery() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let replies = [
+            json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[
+                {"id":"m1","type":"function","function":{"name":"memory","arguments":
+                    json!({"target":"memory","operations":[{"action":"add","content":"Delivered fact"}]}).to_string()}}
+            ]}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Saved."}}]}),
+        ];
+        let server = std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let count = stream.read(&mut chunk).unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&chunk[..count]);
+                    if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break index + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                while bytes.len() < header_end + length {
+                    let count = stream.read(&mut chunk).unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&chunk[..count]);
+                }
+                let body = reply.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "memory:\n  nudge_interval: 1\n  memory_enabled: true\nskills:\n  creation_nudge_interval: 0\n",
+        )
+        .unwrap();
+        let setup = ReviewSetup {
+            root: root.path().to_path_buf(),
+            custom_providers: Default::default(),
+            memory_available: true,
+            skills_available: false,
+            files: None,
+            memory_manager: None,
+        };
+        let main = MainRoute {
+            base_url: format!("http://{address}/v1"),
+            model: "test-model".into(),
+            mode: ApiMode::ChatCompletions,
+            provider: None,
+            cache_ttl: CacheTtl::FiveMinutes,
+            route_ttl_ceilings: CacheTtlCeilings::default(),
+            reasoning: None,
+            custom: None,
+            default_headers: Vec::new(),
+            session_scope: None,
+            native: Default::default(),
+        };
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&delivered);
+        let mut reviewer = Reviewer::new(setup, main)
+            .with_platform("telegram")
+            .with_notifier(Arc::new(move |summary: &str| {
+                sink.lock().unwrap().push(summary.to_owned());
+            }));
+        let parent: SessionId = "s1".parse().unwrap();
+        reviewer.after_turn(&[user("remember delivered fact")], None, &parent);
+        reviewer.finish().await;
+        server.join().unwrap();
+        let delivered = delivered.lock().unwrap().clone();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert!(
+            delivered[0].contains("Self-improvement review: Memory updated"),
+            "{delivered:?}"
+        );
+        assert!(
+            std::fs::read_to_string(root.path().join("memories/MEMORY.md"))
+                .unwrap_or_default()
+                .contains("Delivered fact")
+        );
     }
 }

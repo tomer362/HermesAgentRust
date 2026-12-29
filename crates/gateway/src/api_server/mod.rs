@@ -2231,6 +2231,34 @@ async fn prepare_gateway_turn_with_surfaces(
     } else {
         turn.history.clone()
     };
+    let notifier: Option<crate::background_review::ReviewNotifier> =
+        surfaces.messenger.clone().and_then(|messenger| {
+            let context = surfaces.messaging_context.as_ref()?;
+            let platform = context.current_platform.clone()?;
+            let chat_id = context.current_chat_id.clone()?;
+            let thread_id = context.current_thread_id.clone();
+            Some(Arc::new(move |text: &str| {
+                let messenger = Arc::clone(&messenger);
+                let platform = platform.clone();
+                let chat_id = chat_id.clone();
+                let thread_id = thread_id.clone();
+                let text = text.to_owned();
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                handle.spawn(async move {
+                    let _ = messenger
+                        .send_notification(
+                            &platform,
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &text,
+                            Some(&json!({"notify": true})),
+                        )
+                        .await;
+                });
+            }) as crate::background_review::ReviewNotifier)
+        });
     let review = Some(reviews.reviewer(
         &session.id().to_string(),
         crate::background_review::ReviewSetup {
@@ -2242,6 +2270,8 @@ async fn prepare_gateway_turn_with_surfaces(
             memory_manager: memory_manager.clone(),
         },
         review_main,
+        Some(platform),
+        notifier,
     ));
     let pending_notices = processes
         .drain_for_turn(&process_session_key, false)
@@ -2350,6 +2380,7 @@ async fn run_gateway_turn_with_route_surfaces(
             max_model_calls: prepared.max_model_calls,
             timeout: TURN_TIMEOUT,
             compaction: Some(prepared.compaction.clone()),
+            max_input_tokens: None,
         },
     );
     let drain = async {
@@ -2573,6 +2604,7 @@ impl AgentTurnRunner {
                 max_model_calls: prepared.max_model_calls,
                 timeout: TURN_TIMEOUT,
                 compaction: Some(prepared.compaction.clone()),
+                max_input_tokens: None,
             },
             Some(&steer),
         );
@@ -2833,6 +2865,7 @@ fn stream_gateway_turn(
                 max_model_calls: prepared.max_model_calls,
                 timeout: TURN_TIMEOUT,
                 compaction: Some(prepared.compaction.clone()),
+                max_input_tokens: None,
             },
         )
         .await;

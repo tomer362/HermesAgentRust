@@ -31,8 +31,14 @@ pub struct AuxiliaryTaskSettings {
     pub model: Option<String>,
     pub timeout_seconds: Option<f64>,
     pub max_tokens: Option<u64>,
+    /// Raw `auxiliary.<task>.max_input_tokens` (signed; `<= 0` disables a caller budget).
+    pub max_input_tokens: Option<i64>,
     pub reasoning_effort: Option<ReasoningConfig>,
+    /// The raw `reasoning_effort` string before validation, so callers can warn on invalid values.
+    pub reasoning_effort_raw: Option<String>,
     pub extra_body: Option<Value>,
+    /// `auxiliary.<task>.extra_tools`: trimmed, deduplicated tool names for dispatch whitelists.
+    pub extra_tools: Vec<String>,
     pub enabled: Option<bool>,
     /// Ordered fallback candidates from `auxiliary.<task>.fallback_chain`.
     pub fallback_chain: Vec<AuxiliaryFallbackEntry>,
@@ -85,6 +91,34 @@ fn positive_u64(value: &Value) -> Option<u64> {
         _ => return None,
     };
     (number > 0).then_some(number)
+}
+
+/// Python `int()`-like parsing for signed auxiliary overrides (`max_input_tokens`).
+fn signed_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .map(|number| number.trunc() as i64)
+        }),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        Value::Bool(flag) => Some(i64::from(*flag)),
+        _ => None,
+    }
+}
+
+fn extra_tools(value: &Value) -> Vec<String> {
+    let mut tools: Vec<String> = Vec::new();
+    for item in value.as_array().into_iter().flatten() {
+        let Some(name) = item.as_str().map(str::trim).filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        if !tools.iter().any(|existing| existing == name) {
+            tools.push(name.to_owned());
+        }
+    }
+    tools
 }
 
 fn route_from_task(task: &Value) -> Option<AuxiliaryRoute> {
@@ -198,17 +232,25 @@ fn settings_from_block(
         };
     };
     let model = text(block, "model").filter(|model| !model.eq_ignore_ascii_case("auto"));
+    let reasoning_effort_raw = text(block, "reasoning_effort");
     AuxiliaryTaskSettings {
         route: route_from_task(block),
         model,
         timeout_seconds: block.get("timeout").and_then(positive_f64),
         max_tokens: block.get("max_tokens").and_then(positive_u64),
-        reasoning_effort: text(block, "reasoning_effort")
-            .and_then(|value| parse_reasoning_effort_value(&value)),
+        max_input_tokens: block.get("max_input_tokens").and_then(signed_i64),
+        reasoning_effort: reasoning_effort_raw
+            .as_deref()
+            .and_then(parse_reasoning_effort_value),
+        reasoning_effort_raw,
         extra_body: block
             .get("extra_body")
             .filter(|value| value.is_object())
             .cloned(),
+        extra_tools: block
+            .get("extra_tools")
+            .map(extra_tools)
+            .unwrap_or_default(),
         enabled: bool_value(block, "enabled"),
         fallback_chain: fallback_chain_from_task(block),
         transient_retries,
@@ -462,5 +504,35 @@ mod tests {
             parse_task_settings_with_plugins(&ungranted, "plug_aux", &registered).unwrap();
         assert!(settings.route.is_none());
         assert_eq!(settings.timeout_seconds, Some(90.0));
+    }
+
+    #[test]
+    fn parses_review_input_budget_extra_tools_and_raw_effort() {
+        let settings = parse_task_settings(
+            "auxiliary:\n  background_review:\n    max_input_tokens: '250000'\n    reasoning_effort: ludicrous\n    extra_tools: [\" propose_shared_memory \", propose_shared_memory, '', 7]\n",
+            "background_review",
+        )
+        .unwrap();
+        assert_eq!(settings.max_input_tokens, Some(250_000));
+        assert_eq!(
+            settings.extra_tools,
+            vec!["propose_shared_memory".to_owned()]
+        );
+        assert_eq!(settings.reasoning_effort_raw.as_deref(), Some("ludicrous"));
+        assert_eq!(settings.reasoning_effort, None);
+
+        let disabled = parse_task_settings(
+            "auxiliary:\n  background_review:\n    max_input_tokens: 0\n    extra_tools: not-a-list\n",
+            "background_review",
+        )
+        .unwrap();
+        assert_eq!(disabled.max_input_tokens, Some(0));
+        assert!(disabled.extra_tools.is_empty());
+        let malformed = parse_task_settings(
+            "auxiliary:\n  background_review:\n    max_input_tokens: soon\n",
+            "background_review",
+        )
+        .unwrap();
+        assert_eq!(malformed.max_input_tokens, None);
     }
 }

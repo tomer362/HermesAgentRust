@@ -395,6 +395,7 @@ impl TurnRunner for ProfileBackend {
                 max_model_calls,
                 timeout: self.timeout,
                 compaction: Some(compaction),
+                max_input_tokens: None,
             },
             Some(&request.steer),
             reliability,
