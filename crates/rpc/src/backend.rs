@@ -20,12 +20,13 @@ use hermes_providers::{ApiMode, ChatModel, FixtureModel};
 use hermes_providers::{auxiliary, custom as providers};
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, PromptChoice, SessionApprovals};
 use hermes_runtime::clock::SystemClock;
-use hermes_runtime::compaction::CompactionPolicy;
+use hermes_runtime::compaction::{self, CompactionGuard, CompactionPolicy, SummaryFailure};
+use hermes_runtime::manual_compress::{self, ManualApply, ManualPlan};
 use hermes_runtime::reliability::ReliabilityPolicy;
 use hermes_runtime::subagent::{BackgroundSubagentRegistry, HostBackgroundRunner, SubagentHost};
 use hermes_runtime::{
-    AdapterError, ApprovalDecision, Session, SteerQueue, ToolDispatcher, ToolPreparation,
-    TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
+    AdapterError, ApprovalDecision, Model as _, Session, SteerQueue, SummaryRoute, ToolDispatcher,
+    ToolPreparation, TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
 };
 use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
@@ -95,6 +96,34 @@ pub struct TurnRunRequest {
     pub prompts: Option<Arc<dyn PromptClient>>,
 }
 
+/// Manual `session.compress` request passed to [`TurnRunner::compress`]. The transcript is the
+/// caller's current view; backends may replace it with their own stored transcript.
+#[derive(Clone, Debug)]
+pub struct CompressRunRequest {
+    pub session_id: SessionId,
+    pub cwd: String,
+    pub source: String,
+    pub transcript: Vec<Message>,
+    pub focus_topic: Option<String>,
+}
+
+/// Bounded result of one manual compression (`session.compress` / `/compress`).
+#[derive(Clone, Debug)]
+pub struct CompressOutcome {
+    /// `compressed`, `aborted` or `preview`.
+    pub status: String,
+    pub removed: usize,
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub summary: Value,
+    pub compressed: bool,
+    pub message: Option<String>,
+    pub preview_lines: Option<Vec<String>>,
+    pub messages: Option<Vec<Message>>,
+}
+
 #[derive(Default)]
 pub struct TurnOutcome {
     pub response: String,
@@ -137,6 +166,21 @@ pub trait TurnRunner: Send + Sync {
     /// Drain process completion notices owned by `session_id` at a turn boundary.
     fn drain_turn_notifications(&self, _session_id: &str) -> Vec<(Value, String)> {
         Vec::new()
+    }
+
+    /// Invoke `on_session_finalize` plugin hooks for a closing session and return their
+    /// user-facing messages (`session.close` `messages`). Runners without plugin support
+    /// return an empty list.
+    async fn finalize_session(&self, _session_id: &str, _source: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Run one bounded manual context compression (`session.compress`).
+    async fn compress(
+        &self,
+        _request: CompressRunRequest,
+    ) -> std::result::Result<CompressOutcome, String> {
+        Err("session compression is not supported by this backend".to_owned())
     }
 }
 
@@ -290,6 +334,263 @@ impl TurnRunner for ProfileBackend {
 
     fn drain_turn_notifications(&self, session_id: &str) -> Vec<(Value, String)> {
         self.processes.drain_for_turn(session_id, false)
+    }
+
+    async fn finalize_session(&self, session_id: &str, source: &str) -> Vec<String> {
+        let Ok(host) = hermes_tools::plugins::PluginHost::load_profile(&self.profile_root).await
+        else {
+            return Vec::new();
+        };
+        let results = host
+            .invoke_hook(
+                "on_session_finalize",
+                serde_json::json!({
+                    "hook_event_name": "on_session_finalize",
+                    "session_id": session_id,
+                    "platform": if source.trim().is_empty() { self.platform.as_str() } else { source },
+                }),
+            )
+            .await;
+        host.shutdown().await;
+        results
+            .into_iter()
+            .filter_map(|result| match result {
+                Value::String(text) => Some(text.trim().to_owned()),
+                Value::Object(object) => object
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(|text| text.trim().to_owned()),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+
+    async fn compress(
+        &self,
+        request: CompressRunRequest,
+    ) -> std::result::Result<CompressOutcome, String> {
+        let session_request = TurnRunRequest {
+            session_id: request.session_id.clone(),
+            cwd: request.cwd.clone(),
+            source: request.source.clone(),
+            title: None,
+            text: String::new(),
+            model: None,
+            provider: None,
+            reasoning_effort: None,
+            steer: SteerQueue::default(),
+            prompts: None,
+        };
+        let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
+        let prepared = self
+            .prepare(&session_request, &mcp_context)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let Prepared {
+            mut session,
+            mut model,
+            compaction: policy,
+            _plugin_host,
+            ..
+        } = prepared;
+        let rows = session
+            .load()
+            .await
+            .map_err(|error| format!("load session: {error}"))?;
+        let persisted = session
+            .compaction()
+            .await
+            .map_err(|error| format!("load compaction: {error}"))?;
+        let stored_transcript = compaction::apply(rows.clone(), persisted.as_ref());
+        let transcript = if stored_transcript.is_empty() {
+            request.transcript.clone()
+        } else {
+            stored_transcript
+        };
+        let before_count = transcript.len();
+        let before_tokens = compaction::estimate_messages_tokens(&transcript);
+        let focus = request.focus_topic.clone().unwrap_or_default();
+        let compress_request = manual_compress::parse_compress_args(&focus);
+        if compress_request.aggressive {
+            return Err(manual_compress::AGGRESSIVE_UNSUPPORTED.to_owned());
+        }
+        let redact_force = |text: &str| hermes_tools::redact::redact_sensitive_text(text, true);
+        let feedback_json = |feedback: &manual_compress::ManualFeedback| {
+            serde_json::json!({
+                "noop": feedback.noop,
+                "aborted": feedback.aborted,
+                "refused_would_grow": feedback.refused_would_grow,
+                "fallback_used": feedback.fallback_used,
+                "headline": feedback.headline,
+                "token_line": feedback.token_line,
+                "note": feedback.note,
+            })
+        };
+        let noop_feedback = || {
+            manual_compress::summarize_manual_compression(
+                &transcript,
+                &transcript,
+                before_tokens,
+                before_tokens,
+                &manual_compress::CompressionStateFlags::default(),
+                &policy.redact,
+                &redact_force,
+            )
+        };
+        if before_count < manual_compress::MIN_MESSAGES {
+            let feedback = noop_feedback();
+            return Ok(CompressOutcome {
+                status: "compressed".to_owned(),
+                removed: 0,
+                before_messages: before_count,
+                after_messages: before_count,
+                before_tokens,
+                after_tokens: before_tokens,
+                summary: feedback_json(&feedback),
+                compressed: false,
+                message: Some(feedback.headline),
+                preview_lines: None,
+                messages: Some(transcript),
+            });
+        }
+        let prepared_manual = match manual_compress::prepare_manual(
+            &transcript,
+            &compress_request,
+            &policy,
+            before_tokens,
+            request.session_id.as_str(),
+        )? {
+            ManualPlan::Preview(report) => {
+                let feedback = noop_feedback();
+                return Ok(CompressOutcome {
+                    status: "preview".to_owned(),
+                    removed: 0,
+                    before_messages: before_count,
+                    after_messages: before_count,
+                    before_tokens,
+                    after_tokens: before_tokens,
+                    summary: feedback_json(&feedback),
+                    compressed: false,
+                    message: Some(report.lines.join("\n")),
+                    preview_lines: Some(report.lines),
+                    messages: Some(transcript),
+                });
+            }
+            ManualPlan::NoChanges { before } => {
+                let feedback = noop_feedback();
+                return Ok(CompressOutcome {
+                    status: "compressed".to_owned(),
+                    removed: 0,
+                    before_messages: before,
+                    after_messages: before,
+                    before_tokens,
+                    after_tokens: before_tokens,
+                    summary: feedback_json(&feedback),
+                    compressed: false,
+                    message: Some(feedback.headline),
+                    preview_lines: None,
+                    messages: Some(transcript),
+                });
+            }
+            ManualPlan::Ready(prepared) => prepared,
+        };
+        let mut outcome = model
+            .summarize_counted_on(SummaryRoute::Configured, &prepared_manual.request)
+            .await;
+        let mut access_carried = false;
+        if let Err(error) = &outcome
+            && model.has_distinct_summary_model()
+        {
+            let first = SummaryFailure::from_error(&**error);
+            if !first.is_no_provider() {
+                access_carried = CompactionGuard::is_access_failure(&first);
+                outcome = model
+                    .summarize_counted_on(SummaryRoute::Main, &prepared_manual.request)
+                    .await;
+            }
+        }
+        let summary_result = match outcome {
+            Ok((summary, _usage)) => Ok(summary),
+            Err(error) => Err(SummaryFailure::from_error(&*error)),
+        };
+        let mut guard = session
+            .compaction_guard()
+            .await
+            .map_err(|error| format!("load compaction guard: {error}"))?
+            .unwrap_or_default();
+        let now = policy.now();
+        let applied = manual_compress::finalize_manual(
+            &prepared_manual,
+            &policy,
+            request.session_id.as_str(),
+            summary_result,
+            access_carried,
+            &mut guard,
+            now,
+            |messages: &[Message]| compaction::estimate_messages_tokens(messages),
+            &redact_force,
+        );
+        session
+            .save_compaction_guard(&guard)
+            .await
+            .map_err(|error| format!("save compaction guard: {error}"))?;
+        match applied {
+            ManualApply::Aborted { feedback } => Ok(CompressOutcome {
+                status: "aborted".to_owned(),
+                removed: 0,
+                before_messages: before_count,
+                after_messages: before_count,
+                before_tokens,
+                after_tokens: before_tokens,
+                summary: feedback_json(&feedback),
+                compressed: false,
+                message: Some(feedback.headline),
+                preview_lines: None,
+                messages: Some(transcript),
+            }),
+            ManualApply::Refused { feedback } => Ok(CompressOutcome {
+                status: "compressed".to_owned(),
+                removed: 0,
+                before_messages: before_count,
+                after_messages: before_count,
+                before_tokens,
+                after_tokens: before_tokens,
+                summary: feedback_json(&feedback),
+                compressed: false,
+                message: Some(feedback.headline),
+                preview_lines: None,
+                messages: Some(transcript),
+            }),
+            ManualApply::Committed {
+                replacement,
+                feedback,
+            } => {
+                let after_tokens = compaction::estimate_messages_tokens(&replacement);
+                if !rows.is_empty() {
+                    session
+                        .save_compaction(&compaction::Compaction {
+                            covered: rows.len(),
+                            messages: replacement.clone(),
+                        })
+                        .await
+                        .map_err(|error| format!("save compaction: {error}"))?;
+                }
+                Ok(CompressOutcome {
+                    status: "compressed".to_owned(),
+                    removed: before_count.saturating_sub(replacement.len()),
+                    before_messages: before_count,
+                    after_messages: replacement.len(),
+                    before_tokens,
+                    after_tokens,
+                    summary: feedback_json(&feedback),
+                    compressed: true,
+                    message: Some(feedback.headline.clone()),
+                    preview_lines: None,
+                    messages: Some(replacement),
+                })
+            }
+        }
     }
 
     async fn run(

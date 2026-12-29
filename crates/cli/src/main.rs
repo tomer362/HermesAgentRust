@@ -47,7 +47,7 @@ mod insights_cmd;
 mod interactive;
 mod kanban_cmd;
 mod logs_cmd;
-mod manual_compress;
+pub(crate) use hermes_runtime::manual_compress;
 mod mcp_cmd;
 mod mcp_list;
 mod memory_cmd;

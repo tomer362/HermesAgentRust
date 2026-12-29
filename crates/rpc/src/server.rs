@@ -58,6 +58,10 @@ use crate::server_requests::{
     CancelNotice, LockOutcome, PromptResolution, SUPPORTED_SERVER_REQUESTS, ServerRequestRegistry,
     is_response_frame, lock_answer_value,
 };
+use crate::side_agent::{
+    AuxiliarySideAgent, BACKGROUND_TASK, ONESHOT_INSTRUCTIONS, SIDE_QUESTION_TASK, SideAgentRunner,
+    side_question_user_prompt, side_task_id,
+};
 use crate::transport::Peer;
 
 const IDEMPOTENCY_TTL: f64 = 600.0;
@@ -73,6 +77,15 @@ fn now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+fn format_timestamp(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "unknown".to_owned();
+    }
+    chrono::DateTime::<chrono::Utc>::from_timestamp(seconds.trunc() as i64, 0)
+        .map(|timestamp| timestamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| format!("{seconds:.0}"))
 }
 
 fn truthy(value: &Value) -> bool {
@@ -221,6 +234,8 @@ struct LiveState {
     messages: Vec<Message>,
     queued: VecDeque<QueuedPrompt>,
     subscribers: HashSet<u64>,
+    inflight_user: Option<String>,
+    inflight_assistant: String,
 }
 
 struct LiveSession {
@@ -242,6 +257,9 @@ struct Inner {
     subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
     plugin_tasks: Mutex<Vec<PluginAuxiliaryTask>>,
     groups_broadcast_counter: AtomicU64,
+    foreign_roots: Mutex<hermes_sqlite::foreign_sessions::ForeignRoots>,
+    paste_counter: AtomicU64,
+    side_agent: Mutex<Option<Arc<dyn crate::side_agent::SideAgentRunner>>>,
 }
 
 #[derive(Clone)]
@@ -300,6 +318,9 @@ impl RpcServer {
             subagents,
             plugin_tasks: Mutex::new(Vec::new()),
             groups_broadcast_counter: AtomicU64::new(1),
+            foreign_roots: Mutex::new(hermes_sqlite::foreign_sessions::ForeignRoots::default()),
+            paste_counter: AtomicU64::new(0),
+            side_agent: Mutex::new(None),
         });
         // One idle poller per server instance; a Weak keeps it from pinning the server after
         // tests/hosts drop every handle.
@@ -366,6 +387,18 @@ impl RpcServer {
         self
     }
 
+    /// Override the Claude Code / Codex CLI roots used by `session.foreign.*` (tests/embedders).
+    pub fn with_foreign_roots(self, roots: hermes_sqlite::foreign_sessions::ForeignRoots) -> Self {
+        *lock(&self.inner.foreign_roots) = roots;
+        self
+    }
+
+    /// Substitute the side-agent runner used by `prompt.btw` / `prompt.background`.
+    pub fn with_side_agent(self, runner: Arc<dyn crate::side_agent::SideAgentRunner>) -> Self {
+        *lock(&self.inner.side_agent) = Some(runner);
+        self
+    }
+
     fn auxiliary_task_client(&self, session_id: &str, task: &str) -> AuxiliaryTaskClient {
         AuxiliaryTaskClient::new(
             self.inner.profile_root.clone(),
@@ -393,7 +426,10 @@ impl RpcServer {
     /// `gateway.ready` (WebSocket adds `heartbeat`).
     pub fn ready_frame(&self, websocket: bool) -> Value {
         let mut payload = Map::new();
-        payload.insert("skin".to_owned(), json!({}));
+        payload.insert(
+            "skin".to_owned(),
+            crate::skin::resolve_skin(&self.inner.profile_root),
+        );
         payload.insert("change_events".to_owned(), json!(true));
         payload.insert("replay_epoch".to_owned(), json!(self.replay_epoch()));
         if websocket {
@@ -426,6 +462,37 @@ impl RpcServer {
             );
         }
         let frame = event_frame("groups.changed", None, Some(payload));
+        let peers: Vec<(u64, Peer)> = lock(&self.inner.peers)
+            .iter()
+            .map(|(id, peer)| (*id, peer.clone()))
+            .collect();
+        let mut dropped = Vec::new();
+        for (id, peer) in peers {
+            match peer.tx.try_send(frame.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    peer.closed.cancel();
+                    dropped.push(id);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => dropped.push(id),
+            }
+        }
+        if !dropped.is_empty() {
+            let mut registry = lock(&self.inner.peers);
+            for id in &dropped {
+                if let Some(peer) = registry.remove(id) {
+                    peer.closed.cancel();
+                }
+            }
+        }
+        frame
+    }
+
+    /// Broadcast one session-less global event (`skin.changed`, ...) to every connected socket.
+    /// Global events are not sequenced into any session replay ring.
+    pub fn broadcast_global_event(&self, event: &str, payload: Value) -> Value {
+        let mut frame = event_frame(event, None, Some(payload));
+        self.inner.replay.stamp_event(&mut frame);
         let peers: Vec<(u64, Peer)> = lock(&self.inner.peers)
             .iter()
             .map(|(id, peer)| (*id, peer.clone()))
@@ -596,7 +663,7 @@ impl RpcServer {
             "session.interrupt" => self.session_interrupt(params)?,
             "session.steer" => self.session_steer(params)?,
             "session.redirect" => self.session_redirect(params)?,
-            "session.close" => self.session_close(params)?,
+            "session.close" => self.session_close(params).await?,
             "session.delete" => self.session_delete(params).await?,
             "session.active_list" => self.session_active_list(params)?,
             "session.events.since" => self.session_events_since(params)?,
@@ -605,6 +672,32 @@ impl RpcServer {
             "session.branch_whole" => self.session_branch(params, peer, true).await?,
             "session.branch_stored" => self.session_branch_stored(params, peer).await?,
             "session.mutate" => self.session_mutate(params, peer).await?,
+            "session.compress" => self.session_compress(params).await?,
+            "session.foreign.list" => {
+                let roots = lock(&self.inner.foreign_roots).clone();
+                crate::foreign::list(&roots, params)?
+            }
+            "session.foreign.preview" => {
+                let roots = lock(&self.inner.foreign_roots).clone();
+                crate::foreign::preview(&self.inner.profile_root, &roots, params)?
+            }
+            "session.foreign.import" => {
+                let roots = lock(&self.inner.foreign_roots).clone();
+                crate::foreign::import(&self.inner.profile_root, &roots, params).await?
+            }
+            "spawn_tree.save" => crate::spawn_tree::save(&self.inner.profile_root, params)?,
+            "spawn_tree.list" => crate::spawn_tree::list(&self.inner.profile_root, params)?,
+            "spawn_tree.load" => crate::spawn_tree::load(&self.inner.profile_root, params)?,
+            "project.facts" => crate::workspace::project_facts(params)?,
+            "verification.status" => self.verification_status(params).await?,
+            "machine.facts" => crate::host::machine_facts(),
+            "setup.status" => crate::host::setup_status(&self.inner.profile_root, params),
+            "setup.runtime_check" => {
+                crate::host::setup_runtime_check(&self.inner.profile_root, params)
+            }
+            "paste.collapse" => {
+                crate::paste::collapse(&self.inner.profile_root, &self.inner.paste_counter, params)?
+            }
             "rollback.list" => self.rollback_list(params).await?,
             "rollback.diff" => self.rollback_diff(params).await?,
             "rollback.restore" => self.rollback_restore(params).await?,
@@ -675,6 +768,14 @@ impl RpcServer {
             }
             "prompt.submit" => {
                 return self.prompt_submit(request, peer).await;
+            }
+            "prompt.btw" | "prompt.background" => {
+                let kind = if request.method == "prompt.btw" {
+                    "btw"
+                } else {
+                    "background"
+                };
+                return self.prompt_side_agent(params, peer, kind);
             }
             _ => {
                 return Err(RpcError::new(
@@ -937,6 +1038,23 @@ impl RpcServer {
             "idle"
         };
         let todo_state = hermes_tools::todo::snapshot_from_history(&state.messages);
+        let inflight = if state.running
+            || state.inflight_user.is_some()
+            || !state.inflight_assistant.is_empty()
+        {
+            json!({
+                "assistant": state.inflight_assistant,
+                "streaming": state.running,
+                "user": state.inflight_user.clone().unwrap_or_default(),
+            })
+        } else {
+            Value::Null
+        };
+        let queued = state
+            .queued
+            .front()
+            .map(|queued| json!({"user": queued.text}))
+            .unwrap_or(Value::Null);
         json!({
             "session_id": session.id,
             "resumed": resumed,
@@ -944,7 +1062,9 @@ impl RpcServer {
             "messages": messages,
             "messages_omitted": omit_messages,
             "info": self.session_info(&session.id, &state),
-            "inflight": null,
+            "inflight": inflight,
+            "queued": queued,
+            "auto_continue": null,
             "running": state.running,
             "turn_started_at": state.turn_started_at,
             "session_key": session.id,
@@ -976,26 +1096,9 @@ impl RpcServer {
         params: &Map<String, Value>,
         peer: Option<&Peer>,
     ) -> Result<Value, RpcError> {
-        if let Some(messages) = params.get("messages").filter(|value| !value.is_null())
-            && messages
-                .as_array()
-                .is_none_or(|messages| !messages.is_empty())
-        {
-            return Err(RpcError::new(
-                UNKNOWN_PARAMS_KEY,
-                "create-time seed messages are not supported by this port yet",
-            ));
-        }
-        if params
-            .get("parent_session_id")
-            .and_then(Value::as_str)
-            .is_some_and(|parent| !parent.trim().is_empty())
-        {
-            return Err(RpcError::new(
-                UNKNOWN_PARAMS_KEY,
-                "parent_session_id branching is not supported by this port yet",
-            ));
-        }
+        let seed_messages = coerce_seed_messages(params)?;
+        let parent_session_id = param_string(params, "parent_session_id");
+        let parent_session_id = (!parent_session_id.is_empty()).then_some(parent_session_id);
         let raw_reasoning = params
             .get("reasoning_effort")
             .and_then(Value::as_str)
@@ -1053,7 +1156,7 @@ impl RpcServer {
                 explicit
             }
         };
-        let title = params
+        let mut title = params
             .get("title")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -1071,6 +1174,48 @@ impl RpcServer {
             .map(str::trim)
             .filter(|provider| !provider.is_empty())
             .map(str::to_owned);
+        let parent_meta = match parent_session_id.as_deref() {
+            Some(parent) => self.parent_metadata(parent).await.ok().flatten(),
+            None => None,
+        };
+        if title.is_none()
+            && let Some(parent_title) = parent_meta
+                .as_ref()
+                .and_then(|metadata| metadata.title.clone())
+                .filter(|title| !title.trim().is_empty())
+        {
+            title = Some(format!("{parent_title} (branch)"));
+        }
+        let system_prompt = parent_meta
+            .as_ref()
+            .and_then(|metadata| metadata.system_prompt.clone());
+        let mut final_title = title.clone();
+        if !seed_messages.is_empty() {
+            let session_id: SessionId = id
+                .parse()
+                .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+            let seeded_title = hermes_sqlite::seed_session(
+                self.inner.profile_root.clone(),
+                hermes_sqlite::SeedSession {
+                    id: session_id,
+                    source: source.clone(),
+                    cwd: Some(cwd.clone()),
+                    title: title.clone(),
+                    model: model.clone(),
+                    provider: provider.clone(),
+                    parent_session_id: parent_session_id.clone(),
+                    system_prompt,
+                    messages: seed_messages.clone(),
+                    origin_json: None,
+                    profile_name: None,
+                },
+            )
+            .await
+            .map_err(|error| RpcError::new(5000, format!("session.create seed failed: {error}")))?;
+            if seeded_title.is_some() {
+                final_title = seeded_title;
+            }
+        }
         let now = now_secs();
         let show_reasoning = self.default_show_reasoning();
         let session = Arc::new(LiveSession {
@@ -1078,7 +1223,7 @@ impl RpcServer {
             state: Mutex::new(LiveState {
                 cwd,
                 source,
-                title,
+                title: final_title,
                 created_at: now,
                 last_active: now,
                 running: false,
@@ -1089,11 +1234,13 @@ impl RpcServer {
                 provider,
                 reasoning_effort,
                 show_reasoning,
-                parent_session_id: None,
+                parent_session_id,
                 close_on_disconnect: param_flag(params, "close_on_disconnect"),
-                messages: Vec::new(),
+                messages: seed_messages,
                 queued: VecDeque::new(),
                 subscribers: HashSet::new(),
+                inflight_user: None,
+                inflight_assistant: String::new(),
             }),
         });
         self.insert_live_session(id.clone(), Arc::clone(&session))?;
@@ -1288,6 +1435,8 @@ impl RpcServer {
                 messages,
                 queued: VecDeque::new(),
                 subscribers: HashSet::new(),
+                inflight_user: None,
+                inflight_assistant: String::new(),
             }),
         });
         self.insert_live_session(stored_id.clone(), Arc::clone(&session))?;
@@ -1316,6 +1465,8 @@ impl RpcServer {
                 .flatten(),
             Err(_) => None,
         };
+        let scoped = Map::from_iter([("session_id".to_owned(), json!(session.id))]);
+        let stats = self.session_stats(&scoped).await.unwrap_or(Value::Null);
         let message_count = project_messages(&state.messages).len();
         let status = if state.running { "working" } else { "idle" };
         let input_tokens = metadata
@@ -1324,6 +1475,18 @@ impl RpcServer {
         let output_tokens = metadata
             .as_ref()
             .map_or(0, |metadata| metadata.output_tokens);
+        let cache_read = metadata
+            .as_ref()
+            .map_or(0, |metadata| metadata.cache_read_tokens);
+        let cache_write = metadata
+            .as_ref()
+            .map_or(0, |metadata| metadata.cache_write_tokens);
+        let reasoning = metadata
+            .as_ref()
+            .map_or(0, |metadata| metadata.reasoning_tokens);
+        let api_calls = metadata
+            .as_ref()
+            .map_or(0, |metadata| metadata.api_call_count);
         let mut output = String::new();
         output.push_str(&format!("Session: {}\n", session.id));
         if let Some(title) = state.title.as_deref().filter(|title| !title.is_empty()) {
@@ -1334,12 +1497,78 @@ impl RpcServer {
         } else {
             output.push_str(&format!("Model: {model} ({provider})\n"));
         }
+        if !state.reasoning_effort.is_empty() {
+            output.push_str(&format!("Reasoning: {}\n", state.reasoning_effort));
+        }
         output.push_str(&format!("CWD: {}\n", state.cwd));
+        if let Some(branch) = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.git_branch.as_deref())
+            .filter(|branch| !branch.trim().is_empty())
+        {
+            output.push_str(&format!("Branch: {branch}\n"));
+        }
         output.push_str(&format!("Messages: {message_count}\n"));
         output.push_str(&format!("Status: {status}\n"));
         output.push_str(&format!(
+            "Created: {}\n",
+            format_timestamp(state.created_at)
+        ));
+        output.push_str(&format!(
+            "Last activity: {}\n",
+            format_timestamp(state.last_active)
+        ));
+        output.push_str(&format!(
             "Tokens: {input_tokens} in / {output_tokens} out\n"
         ));
+        if cache_read > 0 || cache_write > 0 || reasoning > 0 {
+            output.push_str(&format!(
+                "Cache: {cache_read} read / {cache_write} write / {reasoning} reasoning\n"
+            ));
+        }
+        output.push_str(&format!("API calls: {api_calls}\n"));
+        let total = stats
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(input_tokens.saturating_add(output_tokens));
+        output.push_str(&format!("Total tokens: {total}\n"));
+        if let Some(cost) = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.actual_cost_usd.or(metadata.estimated_cost_usd))
+        {
+            output.push_str(&format!("Cost: ${cost:.4}\n"));
+        }
+        if let (Some(used), Some(length)) = (
+            stats.get("context_used").and_then(Value::as_u64),
+            stats.get("context_length").and_then(Value::as_u64),
+        ) {
+            let percent = stats
+                .get("context_percent")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            output.push_str(&format!(
+                "Context: {used} / {length} tokens ({percent:.1}%)\n"
+            ));
+        }
+        let compressions = stats
+            .get("compression_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        output.push_str(&format!("Compressions: {compressions}\n"));
+        let configured_mcp = hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .ok()
+            .and_then(|raw| hermes_config::document::parse_document(&raw).ok())
+            .and_then(|config| {
+                hermes_config::document::get_path(&config, "mcp_servers")
+                    .ok()
+                    .flatten()
+                    .and_then(Value::as_object)
+                    .map(|servers| servers.keys().cloned().collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
+        if !configured_mcp.is_empty() {
+            output.push_str(&format!("MCP servers: {}\n", configured_mcp.join(", ")));
+        }
         Ok(json!({ "output": output }))
     }
 
@@ -2596,6 +2825,9 @@ impl RpcServer {
     ) -> Result<Value, RpcError> {
         let name = raw_name.trim().trim_start_matches('/').to_ascii_lowercase();
         let Some(command) = slash_commands::resolve(&name) else {
+            if let Some(skill) = self.skill_invocation(&name, arg).await? {
+                return Ok(skill);
+            }
             if strict {
                 return Err(RpcError::new(
                     4018,
@@ -2897,7 +3129,9 @@ impl RpcServer {
                     if !result.success {
                         return exec(format!(
                             "\u{274c} {}",
-                            result.error.unwrap_or_else(|| "Could not generate diff".into())
+                            result
+                                .error
+                                .unwrap_or_else(|| "Could not generate diff".into())
                         ));
                     }
                     if result.stat.is_empty() && result.diff.is_empty() {
@@ -2943,9 +3177,9 @@ impl RpcServer {
                 let restored_to = result.restored_to.unwrap_or_default();
                 let reason = result.reason.unwrap_or_default();
                 let mut output = match file_path {
-                    Some(file) => format!(
-                        "\u{2705} Restored {file} from checkpoint {restored_to}: {reason}"
-                    ),
+                    Some(file) => {
+                        format!("\u{2705} Restored {file} from checkpoint {restored_to}: {reason}")
+                    }
                     None => format!("Restored to checkpoint {restored_to}: {reason}"),
                 };
                 for (field, label) in [
@@ -2954,15 +3188,14 @@ impl RpcServer {
                         &result.skipped_oversize,
                         "\u{21b7} Kept (too large for checkpoints, no stored copy to revert to)",
                     ),
-                    (&result.failed_deletes, "\u{26a0}\u{fe0f} Could not remove (left in place)"),
+                    (
+                        &result.failed_deletes,
+                        "\u{26a0}\u{fe0f} Could not remove (left in place)",
+                    ),
                 ] {
                     if let Some(files) = field.as_ref().filter(|files| !files.is_empty()) {
-                        let mut shown = files
-                            .iter()
-                            .take(5)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                        let mut shown =
+                            files.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                         if files.len() > 5 {
                             shown.push_str(&format!(" (+{} more)", files.len() - 5));
                         }
@@ -3066,9 +3299,47 @@ impl RpcServer {
                 let session = require_live()?;
                 self.slash_rewind(&session, arg, peer).await
             }
-            "compress" => exec(
-                "Compression is not supported by this backend yet: manual /compress requires the classic CLI runtime. Run `hermes chat` and use `/compress` there.".to_owned(),
-            ),
+            "compress" => {
+                let session = require_live()?;
+                let mut scoped = Map::new();
+                scoped.insert("session_id".to_owned(), json!(session.id));
+                if !arg.trim().is_empty() {
+                    scoped.insert("focus_topic".to_owned(), json!(arg.trim()));
+                }
+                match self.session_compress(&scoped).await {
+                    Ok(result) => {
+                        let output = if let Some(lines) =
+                            result.get("preview_lines").and_then(Value::as_array)
+                        {
+                            lines
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        } else {
+                            let summary = result.get("summary").cloned().unwrap_or(Value::Null);
+                            [
+                                summary.get("headline").and_then(Value::as_str),
+                                summary.get("token_line").and_then(Value::as_str),
+                                summary.get("note").and_then(Value::as_str),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .filter(|line| !line.trim().is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                        };
+                        exec(output)
+                    }
+                    Err(error)
+                        if error.message
+                            == hermes_runtime::manual_compress::AGGRESSIVE_UNSUPPORTED =>
+                    {
+                        exec(error.message)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             "cron" => self.slash_cron(arg).await,
             "approvals" => {
                 let trimmed = arg.trim().to_ascii_lowercase();
@@ -3086,9 +3357,7 @@ impl RpcServer {
                             .unwrap_or_else(|| "manual".to_owned())
                     })
                     .await
-                    .map_err(|error| {
-                        RpcError::new(SESSION_OPERATION_FAILED, error.to_string())
-                    })?;
+                    .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
                     return exec(format!(
                         "Approval mode: {mode} (persistent profile setting)."
                     ));
@@ -3118,6 +3387,50 @@ impl RpcServer {
                 format!("not a quick/plugin/bundle/skill command: {other}"),
             )),
         }
+    }
+
+    async fn skill_invocation(&self, name: &str, arg: &str) -> Result<Option<Value>, RpcError> {
+        let name = name.trim().trim_start_matches('/').to_ascii_lowercase();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let root = self.inner.profile_root.clone();
+        let query = name.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let rows = hermes_tools::skills_list::catalog_for_dashboard(&root).ok()?;
+            let row = rows.into_iter().find(|row| {
+                row.get("enabled").and_then(Value::as_bool) != Some(false)
+                    && row
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|skill| skill.eq_ignore_ascii_case(&query))
+            })?;
+            let skill_name = row.get("name").and_then(Value::as_str)?.to_owned();
+            let content = hermes_tools::skills_list::dashboard_skill_content(&root, &skill_name)
+                .ok()
+                .flatten()?;
+            Some((skill_name, content.content))
+        })
+        .await
+        .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+        let Some((skill_name, content)) = found else {
+            return Ok(None);
+        };
+        let note = format!(
+            "[IMPORTANT: The user has invoked the \"{skill_name}\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]"
+        );
+        let mut message = format!("{note}\n\n{}", content.trim());
+        let instruction = arg.trim();
+        if !instruction.is_empty() {
+            message.push_str(&format!(
+                "\n\nThe user has provided the following instruction alongside the skill invocation: {instruction}"
+            ));
+        }
+        Ok(Some(json!({
+            "type": "send",
+            "message": message,
+            "notice": format!("Using skill {skill_name}"),
+        })))
     }
 
     async fn load_goal_state(&self, session_key: &str) -> Option<Value> {
@@ -4603,7 +4916,7 @@ impl RpcServer {
         Ok(json!({ "status": status, "text": text }))
     }
 
-    fn session_close(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    async fn session_close(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session_id = param_string(params, "session_id");
         if session_id.is_empty() {
             return Ok(json!({ "closed": false, "messages": [] }));
@@ -4618,16 +4931,224 @@ impl RpcServer {
             .cancel_session(&session.id, "session_closed");
         self.emit_cancels(notices);
         lock(&self.inner.sessions).remove(&session_id);
-        {
+        let source = {
             let mut state = lock(&session.state);
             if let Some(cancel) = state.cancel.take() {
                 cancel.cancel();
             }
             state.queued.clear();
             state.subscribers.clear();
-        }
+            state.inflight_user = None;
+            state.inflight_assistant.clear();
+            state.source.clone()
+        };
         self.inner.replay.forget_session(&session.id);
-        Ok(json!({ "closed": true, "messages": [] }))
+        let messages = self
+            .inner
+            .runner
+            .finalize_session(&session.id, &source)
+            .await;
+        Ok(json!({ "closed": true, "messages": messages }))
+    }
+
+    async fn session_compress(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let focus_topic = params
+            .get("focus_topic")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let (cwd, source, transcript) = {
+            let mut state = lock(&session.state);
+            if state.running {
+                return Err(RpcError::new(SESSION_BUSY, "session busy"));
+            }
+            state.running = true;
+            state.last_active = now_secs();
+            (
+                state.cwd.clone(),
+                state.source.clone(),
+                state.messages.clone(),
+            )
+        };
+        let session_id: SessionId = session
+            .id
+            .parse()
+            .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+        let request = crate::backend::CompressRunRequest {
+            session_id,
+            cwd,
+            source,
+            transcript,
+            focus_topic,
+        };
+        let result = self.inner.runner.compress(request).await;
+        let (messages_after, info) = {
+            let mut state = lock(&session.state);
+            state.running = false;
+            state.turn_started_at = None;
+            state.cancel = None;
+            state.steer = None;
+            state.last_active = now_secs();
+            if let Ok(outcome) = &result
+                && let Some(messages) = &outcome.messages
+            {
+                state.messages = messages.clone();
+            }
+            let info = self.session_info(&session.id, &state);
+            (state.messages.clone(), info)
+        };
+        let outcome = result.map_err(|error| {
+            let code = if error == hermes_runtime::manual_compress::AGGRESSIVE_UNSUPPORTED {
+                4002
+            } else {
+                5005
+            };
+            RpcError::new(code, error)
+        })?;
+        if self.live_session(&session.id).is_some() {
+            self.emit(&session.id, "session.info", Some(info.clone()));
+        }
+        let projected = project_messages(outcome.messages.as_deref().unwrap_or(&messages_after));
+        let mut payload = json!({
+            "status": outcome.status,
+            "removed": outcome.removed,
+            "before_messages": outcome.before_messages,
+            "after_messages": outcome.after_messages,
+            "before_tokens": outcome.before_tokens,
+            "after_tokens": outcome.after_tokens,
+            "summary": outcome.summary,
+            "usage": {},
+            "compressed": outcome.compressed,
+            "info": info,
+            "messages": projected,
+        });
+        if let Some(message) = outcome.message {
+            payload["message"] = json!(message);
+        }
+        if let Some(lines) = outcome.preview_lines {
+            payload["preview_lines"] = json!(lines);
+        }
+        Ok(payload)
+    }
+
+    async fn verification_status(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let mut session_id = param_string(params, "session_id");
+        if session_id.is_empty() {
+            session_id = param_string(params, "session_key");
+        }
+        let explicit_cwd = param_string(params, "cwd");
+        let cwd = if !explicit_cwd.is_empty() {
+            PathBuf::from(explicit_cwd)
+        } else if !session_id.is_empty() {
+            if let Some(live) = self.live_session(&session_id) {
+                PathBuf::from(lock(&live.state).cwd.clone())
+            } else {
+                let root = self.inner.profile_root.clone();
+                let target = session_id.clone();
+                let resolved =
+                    tokio::task::spawn_blocking(move || lookup_session_target(&root, &target))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|lookup| match lookup {
+                            SessionTargetLookup::Resolved(id) => Some(id),
+                            _ => None,
+                        });
+                match resolved {
+                    Some(id) => match id.parse::<SessionId>() {
+                        Ok(parsed) => hermes_sqlite::session_export_metadata(
+                            self.inner.profile_root.clone(),
+                            parsed,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|metadata| metadata.cwd)
+                        .filter(|cwd| !cwd.trim().is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(default_cwd())),
+                        Err(_) => PathBuf::from(default_cwd()),
+                    },
+                    None => PathBuf::from(default_cwd()),
+                }
+            }
+        } else {
+            PathBuf::from(default_cwd())
+        };
+        crate::workspace::verification_status(
+            &self.inner.profile_root,
+            if session_id.is_empty() {
+                "default"
+            } else {
+                &session_id
+            },
+            &cwd,
+        )
+    }
+
+    fn prompt_side_agent(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+        kind: &str,
+    ) -> Result<(Value, Option<BoxFuture<'static, ()>>), RpcError> {
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| RpcError::new(4012, "text required"))?;
+        let session = self.resolve_live(params)?;
+        self.subscribe(peer, &session.id);
+        let (task, system_prompt, user_prompt, event, extra) = if kind == "btw" {
+            let snapshot = lock(&session.state).messages.clone();
+            (
+                SIDE_QUESTION_TASK,
+                Some(ONESHOT_INSTRUCTIONS.to_owned()),
+                side_question_user_prompt(&snapshot, &text),
+                "btw.complete",
+                json!({ "question": text }),
+            )
+        } else {
+            (
+                BACKGROUND_TASK,
+                None,
+                text,
+                "background.complete",
+                json!({}),
+            )
+        };
+        let task_id = side_task_id(kind);
+        let parent = session.id.clone();
+        let event = event.to_owned();
+        let task_id_for_action = task_id.clone();
+        let server = self.clone();
+        let action: BoxFuture<'static, ()> = Box::pin(async move {
+            let runner: Arc<dyn SideAgentRunner> =
+                lock(&server.inner.side_agent).clone().unwrap_or_else(|| {
+                    Arc::new(AuxiliarySideAgent::new(server.inner.profile_root.clone()))
+                });
+            let answer = match runner
+                .run(task, &parent, system_prompt.as_deref(), &user_prompt)
+                .await
+            {
+                Ok(text) => text,
+                Err(error) => format!("error: {error}"),
+            };
+            let mut payload = Map::new();
+            payload.insert("task_id".to_owned(), json!(task_id_for_action));
+            payload.insert("text".to_owned(), json!(answer));
+            if let Some(extra) = extra.as_object() {
+                for (key, value) in extra {
+                    payload.insert(key.clone(), value.clone());
+                }
+            }
+            server.emit(&parent, &event, Some(Value::Object(payload)));
+        });
+        Ok((json!({ "task_id": task_id }), Some(action)))
     }
 
     async fn session_delete(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -4853,6 +5374,8 @@ impl RpcServer {
                 parent_session_id: Some(parent_key.clone()),
                 system_prompt,
                 messages: history.clone(),
+                origin_json: None,
+                profile_name: None,
             },
         )
         .await
@@ -4882,6 +5405,8 @@ impl RpcServer {
                 messages: history,
                 queued: VecDeque::new(),
                 subscribers: HashSet::new(),
+                inflight_user: None,
+                inflight_assistant: String::new(),
             }),
         });
         self.insert_live_session(session.id.clone(), Arc::clone(&session))?;
@@ -5218,6 +5743,17 @@ impl RpcServer {
                 "key": "busy",
                 "value": self.busy_input_mode().await,
             })),
+            "skin" => {
+                let raw = self.profile_display_config_value("skin").await;
+                let value = raw
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                Ok(json!({"key": "skin", "value": value}))
+            }
             "theme" => {
                 let raw = self.profile_display_config_value("tui_theme").await;
                 let configured = raw
@@ -5450,6 +5986,32 @@ impl RpcServer {
                     )
                 })?;
                 Ok(json!({"key": "busy", "value": raw, "scope": "global"}))
+            }
+            "skin" => {
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|raw| !raw.is_empty())
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "skin value required"))?
+                    .to_owned();
+                let root = self.inner.profile_root.clone();
+                let selected = raw.clone();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_config_value(
+                        &root, "display", "skin", &selected,
+                    )
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("write config failed: {error}"),
+                    )
+                })?;
+                let skin = crate::skin::resolve_skin(&self.inner.profile_root);
+                let _ = self.broadcast_global_event("skin.changed", skin);
+                Ok(json!({"key": "skin", "value": raw, "scope": "global"}))
             }
             "theme" => {
                 let raw = value
@@ -5825,6 +6387,8 @@ impl RpcServer {
             state.last_active = now_secs();
             state.cancel = Some(cancel.clone());
             state.steer = Some(steer.clone());
+            state.inflight_user = Some(queued.text.clone());
+            state.inflight_assistant.clear();
             (
                 queued.text,
                 queued.peer_id,
@@ -6201,6 +6765,8 @@ impl RpcServer {
             state.last_active = now_secs();
             state.cancel = Some(cancel.clone());
             state.steer = Some(steer.clone());
+            state.inflight_user = Some(text.clone());
+            state.inflight_assistant.clear();
             (
                 state.cwd.clone(),
                 state.source.clone(),
@@ -6470,6 +7036,8 @@ impl RpcServer {
         state.last_active = now_secs();
         state.cancel = Some(cancel.clone());
         state.steer = Some(steer.clone());
+        state.inflight_user = Some(text.clone());
+        state.inflight_assistant.clear();
         let prompts = self.prompt_client_for(&session.id, None);
         Some((
             TurnRunRequest {
@@ -6631,6 +7199,9 @@ impl RpcServer {
         state.last_active = now_secs();
         state.cancel = Some(cancel.clone());
         state.steer = Some(steer.clone());
+        let notice_text = notices.join("\n\n");
+        state.inflight_user = Some(notice_text.clone());
+        state.inflight_assistant.clear();
         let session_id = session.id.parse::<SessionId>().ok()?;
         let prompts = self.prompt_client_for(&session.id, None);
         Some((
@@ -6639,7 +7210,7 @@ impl RpcServer {
                 cwd: state.cwd.clone(),
                 source: state.source.clone(),
                 title: state.title.clone(),
-                text: notices.join("\n\n"),
+                text: notice_text,
                 model: state.model.clone(),
                 provider: state.provider.clone(),
                 reasoning_effort: (!state.reasoning_effort.is_empty())
@@ -6672,6 +7243,7 @@ impl RpcServer {
                     TurnEvent::Text { delta } => {
                         if !delta.is_empty() {
                             streamed = true;
+                            lock(&session.state).inflight_assistant.push_str(&delta);
                             self.emit(&sid, "message.delta", Some(json!({ "text": delta })));
                         }
                     }
@@ -6740,6 +7312,8 @@ impl RpcServer {
                     state.cancel = None;
                     state.steer = None;
                     state.last_active = now;
+                    state.inflight_user = None;
+                    state.inflight_assistant.clear();
                     if let Some(transcript) = transcript {
                         state.messages = transcript;
                     } else {
@@ -6790,6 +7364,8 @@ impl RpcServer {
                     state.cancel = None;
                     state.steer = None;
                     state.last_active = now;
+                    state.inflight_user = None;
+                    state.inflight_assistant.clear();
                     if let Some(transcript) = transcript {
                         state.messages = transcript;
                     } else {
@@ -7206,6 +7782,48 @@ fn usage_json(model: &str, usage: TokenUsage, calls: u64) -> Value {
         "cache_read": usage.cache_read_tokens,
         "cache_write": usage.cache_write_tokens,
     })
+}
+
+fn coerce_seed_messages(params: &Map<String, Value>) -> Result<Vec<Message>, RpcError> {
+    let Some(value) = params.get("messages").filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(RpcError::new(UNKNOWN_PARAMS_KEY, "messages must be a list"));
+    };
+    let mut messages = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let role = object
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !matches!(role, "user" | "assistant" | "system") {
+            continue;
+        }
+        let content = match object.get("content") {
+            Some(Value::String(text)) => Some(text.as_str()),
+            Some(Value::Null) | None => object.get("text").and_then(Value::as_str),
+            Some(_) => None,
+        };
+        let Some(content) = content.filter(|text| !text.trim().is_empty()) else {
+            continue;
+        };
+        match role {
+            "user" => messages.push(Message::User {
+                content: content.to_owned(),
+            }),
+            "assistant" => messages.push(Message::Assistant {
+                content: content.to_owned(),
+                reasoning: Vec::new(),
+            }),
+            // The runtime Message enum has no system variant; system seed rows are not persisted.
+            _ => {}
+        }
+    }
+    Ok(messages)
 }
 
 fn project_messages(messages: &[Message]) -> Vec<Value> {
@@ -7816,6 +8434,26 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "bot_delivery.list" => Some(&["profile"]),
         "session.close" => Some(&["session_id", "profile"]),
         "session.delete" => Some(&["session_id", "profile"]),
+        "session.compress" => Some(&["session_id", "profile", "focus_topic"]),
+        "session.foreign.list" => Some(&["source", "offset", "limit", "profile"]),
+        "session.foreign.preview" | "session.foreign.import" => Some(&["id", "profile"]),
+        "spawn_tree.save" => Some(&[
+            "session_id",
+            "subagents",
+            "started_at",
+            "finished_at",
+            "label",
+            "profile",
+        ]),
+        "spawn_tree.list" => Some(&["session_id", "cross_session", "limit", "profile"]),
+        "spawn_tree.load" => Some(&["path", "profile"]),
+        "project.facts" => Some(&["cwd", "profile"]),
+        "verification.status" => Some(&["session_id", "session_key", "cwd", "profile"]),
+        "machine.facts" => Some(&[]),
+        "setup.status" => Some(&["profile"]),
+        "setup.runtime_check" => Some(&["profile", "provider"]),
+        "paste.collapse" => Some(&["text"]),
+        "prompt.btw" | "prompt.background" => Some(&["session_id", "text", "profile"]),
         "session.active_list" => Some(&["profile", "current_session_id"]),
         "session.events.since" => Some(&["session_id", "profile", "last_seen", "replay_epoch"]),
         "session.events.stats" => Some(&["profile"]),

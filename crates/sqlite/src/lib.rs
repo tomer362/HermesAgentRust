@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod foreign_sessions;
 mod session_import;
 
 mod approval;
@@ -203,8 +204,8 @@ pub use usage_analytics::{
 };
 pub use verification_evidence::{
     ProjectFacts, VerificationEvidence, VerificationStatus, classify_verification_command,
-    ledger_enabled, mark_workspace_edited, project_facts, record_terminal_result,
-    record_verify_run, verification_status,
+    ledger_enabled, mark_workspace_edited, project_facts, project_facts_json,
+    record_terminal_result, record_verify_run, verification_status,
 };
 pub use webhook_ledger::{
     CoalescePendingRow, MAX_COALESCE_ROWS as MAX_WEBHOOK_COALESCE_ROWS,
@@ -2326,6 +2327,10 @@ pub struct SeedSession {
     pub parent_session_id: Option<String>,
     pub system_prompt: Option<String>,
     pub messages: Vec<Message>,
+    /// Provenance JSON stored in `session_metadata.origin_json` (foreign imports).
+    pub origin_json: Option<String>,
+    /// Profile name stored in `session_metadata.profile_name` (foreign imports).
+    pub profile_name: Option<String>,
 }
 
 /// Persist a seeded (branch or create-time) session immediately: metadata, lineage
@@ -2345,6 +2350,8 @@ pub async fn seed_session(
         parent_session_id,
         system_prompt,
         messages,
+        origin_json,
+        profile_name,
     } = seed;
     tokio::task::spawn_blocking(move || {
         let (root, _) = prepare_profile_layout(&root)?;
@@ -2378,8 +2385,9 @@ pub async fn seed_session(
             .map_or(0.0, |elapsed| elapsed.as_secs_f64());
         transaction.execute(
             "INSERT INTO session_metadata(session_id, source, parent_session_id, started_at, cwd, \
-             title, model, billing_provider, model_config, system_prompt, message_count, tool_call_count) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0)",
+             title, model, billing_provider, model_config, system_prompt, message_count, tool_call_count, \
+             origin_json, profile_name) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, ?11, ?12)",
             params![
                 id.as_str(),
                 source,
@@ -2391,6 +2399,8 @@ pub async fn seed_session(
                 provider,
                 model_config,
                 system_prompt,
+                origin_json,
+                profile_name,
             ],
         )?;
         let appended = messages.len() as u64;
