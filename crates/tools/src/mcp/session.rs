@@ -19,6 +19,8 @@ use super::interactive_session::{
     CallContextSlot, ContextProgressHandler, SessionElicitationHandler, SessionInteractiveContext,
     SessionSamplingHandler,
 };
+use super::lazy::{LazyMcpServer, lazy_tools_from_cache};
+use super::oauth::TokenStorage;
 use super::registry::{
     McpServerConnection, McpTool, builtin_tool_names, connection_tools, mcp_tools_for,
     write_connection_cache,
@@ -95,6 +97,74 @@ pub struct SessionTools {
     pub problems: Vec<String>,
 }
 
+/// Cached runtime state for one configured server, used by status RPCs without reconnecting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionServerStatus {
+    pub status: String,
+    pub tools: usize,
+    pub connected: bool,
+    pub error: Option<String>,
+    pub needs_auth: Option<bool>,
+}
+
+/// Per-server status from the process-local shared connection cache; never connects.
+pub fn cached_session_statuses(profile: &Path) -> BTreeMap<String, SessionServerStatus> {
+    let mut statuses: BTreeMap<String, SessionServerStatus> = BTreeMap::new();
+    {
+        let slots = slots();
+        for ((home, name), slot) in slots.iter() {
+            if home != profile {
+                continue;
+            }
+            let status = match &*slot.state.borrow() {
+                State::Connecting => SessionServerStatus {
+                    status: "connecting".to_owned(),
+                    ..Default::default()
+                },
+                State::Ready(_, tools) => SessionServerStatus {
+                    status: "connected".to_owned(),
+                    tools: tools.len(),
+                    connected: true,
+                    ..Default::default()
+                },
+                State::Failed(error, _) => {
+                    let lower = error.to_ascii_lowercase();
+                    let needs_auth = lower.contains("401")
+                        || lower.contains("403")
+                        || lower.contains("authentication")
+                        || lower.contains("credentials rejected")
+                        || lower.contains("oauth")
+                        || TokenStorage::new(name, Some(profile)).is_quarantined();
+                    SessionServerStatus {
+                        status: "failed".to_owned(),
+                        error: Some(error.clone()),
+                        needs_auth: needs_auth.then_some(true),
+                        ..Default::default()
+                    }
+                }
+            };
+            statuses.insert(name.clone(), status);
+        }
+    }
+    let lazy = lazy_slots();
+    for ((home, name), entry) in lazy.iter() {
+        if home != profile || statuses.contains_key(name) {
+            continue;
+        }
+        let connected = entry.server.is_connected();
+        statuses.insert(
+            name.clone(),
+            SessionServerStatus {
+                status: if connected { "connected" } else { "lazy" }.to_owned(),
+                tools: entry.tools.len(),
+                connected,
+                ..Default::default()
+            },
+        );
+    }
+    statuses
+}
+
 #[derive(Clone)]
 enum State {
     Connecting,
@@ -118,33 +188,7 @@ impl Slot {
         let profile = profile.to_path_buf();
         let task = tokio::spawn(async move {
             let call_context = CallContextSlot::new();
-            let mut options = ClientOptions {
-                call_context: Some(Arc::clone(&call_context)),
-                progress: Some(Arc::new(ContextProgressHandler::new(Arc::clone(
-                    &call_context,
-                )))),
-                ..ClientOptions::default()
-            };
-            if server.sampling.enabled {
-                options.sampling = Some(Arc::new(SessionSamplingHandler::new(
-                    name.clone(),
-                    profile.clone(),
-                    server.sampling.clone(),
-                    Arc::clone(&call_context),
-                )));
-            }
-            if server.elicitation.enabled {
-                let mut handler = SessionElicitationHandler::new(
-                    name.clone(),
-                    profile,
-                    server.elicitation.clone(),
-                    Arc::clone(&call_context),
-                );
-                if server.elicitation_url {
-                    handler = handler.with_browser_opener(Arc::new(SystemBrowserOpener));
-                }
-                options.elicitation = Some(Arc::new(handler));
-            }
+            let options = connection_options(&profile, &name, &server, call_context);
             let connection =
                 match McpServerConnection::connect_with_options(&name, &server, options).await {
                     Ok(connection) => connection,
@@ -242,6 +286,100 @@ impl Drop for Slot {
     }
 }
 
+/// Client options shared by eager session connections and lazy first-use connections.
+fn connection_options(
+    profile: &Path,
+    name: &str,
+    server: &ServerConfig,
+    call_context: Arc<CallContextSlot>,
+) -> ClientOptions {
+    let mut options = ClientOptions {
+        call_context: Some(Arc::clone(&call_context)),
+        progress: Some(Arc::new(ContextProgressHandler::new(Arc::clone(
+            &call_context,
+        )))),
+        ..ClientOptions::default()
+    };
+    if server.sampling.enabled {
+        options.sampling = Some(Arc::new(SessionSamplingHandler::new(
+            name.to_owned(),
+            profile.to_path_buf(),
+            server.sampling.clone(),
+            Arc::clone(&call_context),
+        )));
+    }
+    if server.elicitation.enabled {
+        let mut handler = SessionElicitationHandler::new(
+            name.to_owned(),
+            profile.to_path_buf(),
+            server.elicitation.clone(),
+            Arc::clone(&call_context),
+        );
+        if server.elicitation_url {
+            handler = handler.with_browser_opener(Arc::new(SystemBrowserOpener));
+        }
+        options.elicitation = Some(Arc::new(handler));
+    }
+    options
+}
+
+struct LazyEntry {
+    config: ServerConfig,
+    server: Arc<LazyMcpServer>,
+    tools: Vec<McpTool>,
+}
+
+type LazySlots = HashMap<(PathBuf, String), LazyEntry>;
+static LAZY_SLOTS: LazyLock<Mutex<LazySlots>> = LazyLock::new(Mutex::default);
+
+fn lazy_slots() -> MutexGuard<'static, LazySlots> {
+    LAZY_SLOTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn stop_lazy_server(entry: LazyEntry) {
+    let Some(client) = entry.server.take_client() else {
+        return;
+    };
+    if let Ok(mut client) = Arc::try_unwrap(client)
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        handle.spawn(async move {
+            client.shutdown().await;
+        });
+    }
+}
+
+/// Reuse or build a lazy server registration from the schema cache for `config`.
+fn lazy_tools_for(
+    profile: &Path,
+    name: &str,
+    config: &ServerConfig,
+) -> Option<(Arc<LazyMcpServer>, Vec<McpTool>)> {
+    let key = (profile.to_path_buf(), name.to_owned());
+    let mut guard = lazy_slots();
+    if let Some(existing) = guard.get(&key) {
+        if existing.config == *config {
+            return Some((Arc::clone(&existing.server), existing.tools.clone()));
+        }
+        if let Some(old) = guard.remove(&key) {
+            stop_lazy_server(old);
+        }
+    }
+    let call_context = CallContextSlot::new();
+    let options = connection_options(profile, name, config, call_context);
+    let reserved = builtin_tool_names();
+    let lazy = lazy_tools_from_cache(name, config, options, &reserved)?;
+    guard.insert(
+        key,
+        LazyEntry {
+            config: config.clone(),
+            server: Arc::clone(&lazy.server),
+            tools: lazy.tools.clone(),
+        },
+    );
+    Some((lazy.server, lazy.tools))
+}
+
 type Slots = HashMap<(PathBuf, String), Slot>;
 static SLOTS: LazyLock<Mutex<Slots>> = LazyLock::new(Mutex::default);
 
@@ -252,6 +390,14 @@ fn slots() -> MutexGuard<'static, Slots> {
 /// Drop every shared connection, stopping stdio servers no session is still using.
 pub fn shutdown_sessions() {
     slots().clear();
+    let lazy: Vec<LazyEntry> = {
+        let mut guard = lazy_slots();
+        let taken = std::mem::take(&mut *guard);
+        taken.into_values().collect()
+    };
+    for entry in lazy {
+        stop_lazy_server(entry);
+    }
 }
 
 /// Connect the selected servers of `profile` and return the tools that are ready.
@@ -293,7 +439,32 @@ pub async fn session_tools_with_context(
                 .any(|entry| server_name(entry.trim(), &configured) == Some(name.as_str()))
         });
     }
-    let mut pending = Vec::new();
+    enum PendingEntry {
+        Lazy(Vec<McpTool>),
+        Waiting {
+            state: watch::Receiver<State>,
+            waited: bool,
+        },
+    }
+    {
+        let mut lazy = lazy_slots();
+        let stale: Vec<(PathBuf, String)> = lazy
+            .keys()
+            .filter(|(home, name)| {
+                home != profile
+                    || !configured
+                        .get(name)
+                        .is_some_and(|config| config.enabled && config.lazy)
+            })
+            .cloned()
+            .collect();
+        for key in stale {
+            if let Some(old) = lazy.remove(&key) {
+                stop_lazy_server(old);
+            }
+        }
+    }
+    let mut entries: Vec<(String, PendingEntry)> = Vec::new();
     {
         let mut slots = slots();
         // Servers removed from the profile or switched off must not keep running.
@@ -301,36 +472,50 @@ pub async fn session_tools_with_context(
             home != profile || configured.get(name).is_some_and(|config| config.enabled)
         });
         for name in &names {
-            let key = (profile.to_owned(), name.clone());
             let config = &configured[name];
+            if config.lazy
+                && let Some((_server, tools)) = lazy_tools_for(profile, name, config)
+            {
+                entries.push((name.clone(), PendingEntry::Lazy(tools)));
+                continue;
+            }
+            let key = (profile.to_owned(), name.clone());
             if !slots.get(&key).is_some_and(|slot| slot.usable(config)) {
                 slots.insert(key.clone(), Slot::connect(profile, name, config));
             }
             let slot = slots.get_mut(&key).expect("slot was just ensured");
-            pending.push((slot.state.clone(), slot.waited));
+            entries.push((
+                name.clone(),
+                PendingEntry::Waiting {
+                    state: slot.state.clone(),
+                    waited: slot.waited,
+                },
+            ));
             slot.waited = true;
         }
     }
-    if pending.is_empty() {
+    if entries.is_empty() {
         return SessionTools::default();
     }
 
     let (first, later) = waits(config.as_ref());
     let started = tokio::time::Instant::now();
-    for (state, waited) in &mut pending {
-        let deadline = started + if *waited { later } else { first };
-        let _ = tokio::time::timeout_at(
-            deadline,
-            state.wait_for(|state| !matches!(state, State::Connecting)),
-        )
-        .await;
+    for (_, entry) in &mut entries {
+        if let PendingEntry::Waiting { state, waited } = entry {
+            let deadline = started + if *waited { later } else { first };
+            let _ = tokio::time::timeout_at(
+                deadline,
+                state.wait_for(|state| !matches!(state, State::Connecting)),
+            )
+            .await;
+        }
     }
 
     let mut session = SessionTools::default();
     let mut slots = slots();
-    for (name, (state, _)) in names.iter().zip(&pending) {
-        let problem = match &*state.borrow() {
-            State::Ready(_, tools) => {
+    for (name, entry) in &entries {
+        match entry {
+            PendingEntry::Lazy(tools) => {
                 for tool in tools {
                     let tool = match &context {
                         Some(context) => tool.clone().with_call_context(Arc::clone(context)),
@@ -338,16 +523,33 @@ pub async fn session_tools_with_context(
                     };
                     session.tools.push(tool);
                 }
-                continue;
             }
-            State::Failed(error, _) => format!("MCP server '{name}' is unavailable: {error}"),
-            State::Connecting => format!(
-                "MCP server '{name}' is still connecting; its tools join a later turn if it succeeds"
-            ),
-        };
-        let slot = slots.get_mut(&(profile.to_owned(), name.clone()));
-        if slot.is_none_or(|slot| !std::mem::replace(&mut slot.reported, true)) {
-            session.problems.push(problem);
+            PendingEntry::Waiting { state, .. } => {
+                let problem = match &*state.borrow() {
+                    State::Ready(_, tools) => {
+                        for tool in tools {
+                            let tool = match &context {
+                                Some(context) => {
+                                    tool.clone().with_call_context(Arc::clone(context))
+                                }
+                                None => tool.clone(),
+                            };
+                            session.tools.push(tool);
+                        }
+                        continue;
+                    }
+                    State::Failed(error, _) => {
+                        format!("MCP server '{name}' is unavailable: {error}")
+                    }
+                    State::Connecting => format!(
+                        "MCP server '{name}' is still connecting; its tools join a later turn if it succeeds"
+                    ),
+                };
+                let slot = slots.get_mut(&(profile.to_owned(), name.clone()));
+                if slot.is_none_or(|slot| !std::mem::replace(&mut slot.reported, true)) {
+                    session.problems.push(problem);
+                }
+            }
         }
     }
     session

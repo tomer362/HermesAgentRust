@@ -13,7 +13,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use hermes_config::credentials::ProfileEnv;
@@ -23,9 +23,9 @@ use hermes_tools::mcp::catalog::{
     find_preset, get_entry, inline_env_value, list_catalog_in,
 };
 use hermes_tools::mcp::{
-    AuthorizationPrompt, DevicePrompt, ListedTool, LoginFlow, McpClient, PasteCallbackFn,
+    AuthorizationPrompt, DevicePrompt, ListedTool, LoginFlow, PasteCallbackFn, ProbeReport,
     ServerConfig, TokenStorage, login_authorization_code_with_paste, login_device,
-    parse_servers_with_profile, redact_url, sanitize_error,
+    parse_entry_config, probe_server_async, redact_url, sanitize_error,
 };
 use serde_json::{Value, json};
 
@@ -181,66 +181,28 @@ fn probe_config(
     entry: &Value,
     connect_timeout: Option<f64>,
 ) -> std::result::Result<ServerConfig, String> {
-    let mut rendered_entry = entry.clone();
-    if let Some(timeout) = connect_timeout {
-        rendered_entry["connect_timeout"] = json!(timeout);
-    }
-    let env = ProfileEnv::load(root);
-    let source = format!(
-        "mcp_servers:\n  {}: {}\n",
-        serde_json::to_string(name).map_err(|error| error.to_string())?,
-        serde_json::to_string(&rendered_entry).map_err(|error| error.to_string())?
-    );
-    let mut parsed = parse_servers_with_profile(
-        Some(root),
-        &source,
-        &|key| env.resolve(key, |var| std::env::var(var).ok()),
-        None,
-    )?;
-    let mut config = parsed
-        .remove(name)
-        .ok_or_else(|| format!("MCP server '{name}' has an invalid config entry"))?;
-    config.hermes_home = Some(root.to_path_buf());
-    Ok(config)
+    parse_entry_config(root, name, entry, connect_timeout)
 }
 
-/// Connect, initialize and list tools against one config entry on a dedicated runtime thread
-/// (the CLI runs inside a current-thread tokio runtime, so nested `block_on` needs its own thread).
+/// Connect, initialize and list tools/resources/prompts against one config entry on a dedicated
+/// runtime thread (the CLI runs inside a current-thread tokio runtime, so nested `block_on`
+/// needs its own thread).
 fn probe_server(
     root: &Path,
     name: &str,
     entry: &Value,
     connect_timeout: Option<f64>,
-) -> std::result::Result<Vec<ListedTool>, String> {
+) -> std::result::Result<ProbeReport, String> {
     let config = probe_config(root, name, entry, connect_timeout)?;
     let name = name.to_owned();
-    let thread_name = name.clone();
     std::thread::Builder::new()
         .name("hermes-mcp-probe".to_owned())
-        .spawn(move || -> std::result::Result<Vec<ListedTool>, String> {
+        .spawn(move || -> std::result::Result<ProbeReport, String> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|error| format!("could not start probe runtime: {error}"))?;
-            runtime.block_on(async move {
-                let total = config.connect_timeout.saturating_mul(2)
-                    + Duration::from_secs(5);
-                let run = async {
-                    let mut client = McpClient::connect(&name, &config)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let listing = client.list_tools().await.map_err(|error| error.to_string());
-                    client.shutdown().await;
-                    listing
-                };
-                match tokio::time::timeout(total, run).await {
-                    Ok(result) => result,
-                    Err(_) => Err(format!(
-                        "Connecting to MCP server '{thread_name}' timed out after {:.0}s (bounded by connect_timeout)",
-                        total.as_secs_f64()
-                    )),
-                }
-            })
+            runtime.block_on(async move { probe_server_async(&name, &config).await })
         })
         .map_err(|error| format!("could not spawn probe thread: {error}"))?
         .join()
@@ -261,6 +223,43 @@ fn print_tools(tools: &[ListedTool], width: usize, desc_max: usize) {
             description
         };
         println!("    {:<width$} {short}", tool.name, width = width);
+    }
+}
+
+fn print_probe_details(report: &ProbeReport) {
+    if report.resources_checked {
+        success(&format!("Resources discovered: {}", report.resources.len()));
+        for resource in report.resources.iter().take(10) {
+            let label = if resource.name.is_empty() {
+                resource.uri.clone()
+            } else {
+                format!("{}  {}", resource.uri, resource.name)
+            };
+            println!("    {}", label.replace(['\n', '\r'], " "));
+        }
+        if report.resources.len() > 10 {
+            info(&format!(
+                "... and {} more resource(s)",
+                report.resources.len() - 10
+            ));
+        }
+    }
+    if report.prompts_checked {
+        success(&format!("Prompts discovered: {}", report.prompts.len()));
+        for prompt in report.prompts.iter().take(10) {
+            let description = prompt
+                .description
+                .clone()
+                .unwrap_or_default()
+                .replace(['\n', '\r'], " ");
+            println!("    {:<36} {description}", prompt.name);
+        }
+        if report.prompts.len() > 10 {
+            info(&format!(
+                "... and {} more prompt(s)",
+                report.prompts.len() - 10
+            ));
+        }
     }
 }
 
@@ -518,7 +517,7 @@ pub async fn add(
     println!("  Connecting to '{name}'...");
     match probe_server(root, name, &entry, connect_timeout) {
         Err(message) => finish_probe_failure(name, &message, &mut entry, root)?,
-        Ok(tools) if tools.is_empty() => {
+        Ok(report) if report.tools.is_empty() => {
             warning("Server connected but reported no tools.");
             if confirm("Save config anyway?", true) {
                 entry["enabled"] = json!(true);
@@ -528,7 +527,8 @@ pub async fn add(
                 }
             }
         }
-        Ok(tools) => {
+        Ok(report) => {
+            let tools = report.tools;
             let Some((count, total)) = choose_tools(name, &tools, &mut entry) else {
                 return Ok(());
             };
@@ -636,16 +636,17 @@ pub fn test(root: &Path, name: &str) -> Result<i32> {
             info(&probe_failure_next_step(name, &message));
             Ok(1)
         }
-        Ok(tools) => {
+        Ok(report) => {
             success(&format!(
                 "Connected ({:.0}ms)",
                 started.elapsed().as_secs_f64() * 1000.0
             ));
-            success(&format!("Tools discovered: {}", tools.len()));
-            if !tools.is_empty() {
+            success(&format!("Tools discovered: {}", report.tools.len()));
+            if !report.tools.is_empty() {
                 println!();
-                print_tools(&tools, 36, 55);
+                print_tools(&report.tools, 36, 55);
             }
+            print_probe_details(&report);
             println!();
             Ok(0)
         }
@@ -668,7 +669,7 @@ pub fn configure(root: &Path, name: &str) -> Result<()> {
     println!();
     println!("  Connecting to '{name}' to discover tools...");
     let tools = match probe_server(root, name, &entry, None) {
-        Ok(tools) if !tools.is_empty() => tools,
+        Ok(report) if !report.tools.is_empty() => report.tools,
         Ok(_) => {
             warning("Server reports no tools.");
             return Ok(());
@@ -783,6 +784,7 @@ pub fn catalog(root: &Path, json: bool) -> Result<()> {
                     "installed": existing.is_some(),
                     "enabled": existing.is_some_and(entry_enabled),
                     "connector_slug": entry.connector_slug,
+                    "suggest": entry.suggest.as_ref().map(|suggest| suggest.to_json()),
                 })
             })
             .collect();
@@ -1178,7 +1180,7 @@ async fn login_one(
         return Ok(false);
     }
     let tool_count = match probe_server(root, name, &server_entry, None) {
-        Ok(tools) => Some(tools.len()),
+        Ok(report) => Some(report.tools.len()),
         Err(_) => None,
     };
     match tool_count {
