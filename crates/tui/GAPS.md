@@ -334,7 +334,7 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   call id/name (no call args, result previews, durations or per-tool todo
   snapshots; blocked results can carry `{blocked:true}`) while turn-completion
   emits `todo.updated` and `message.complete` carries context gauge fields;
-  `gateway.ready` carries an empty skin and `change_events: false`; WebSocket
+  `gateway.ready` carries an empty skin and `change_events: true` (groups.changed only); WebSocket
   has no auth ticket/subprotocol negotiation and no
   `connection.request`/hosted-room/canonical transport surface.
 - `session.status` returns the bounded text summary only; tool/skill/model

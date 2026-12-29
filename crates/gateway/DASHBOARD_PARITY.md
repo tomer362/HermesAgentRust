@@ -679,3 +679,21 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   session search, full config editing or the `/api/events` sidebar feed. Chat
   now has approval/clarify cards, tool chips, run status/stop control and
   model-lock/reasoning/service-tier controls.
+
+## Remaining upstream router audit (`403e2102` vs `5b80529`)
+
+Of 399 upstream route rows in `PORT_SPEC/inventory/gateway_routes.tsv` (including the 11
+dashboard-auth and 2 memory-OAuth routes added by hand because the generator misses those
+modules), 172 are ported as bounded slices and 227 remain `none`. Largest remaining upstream
+router groups: `files.py`/uploads (22), `local_models.py` (18), `ops.py` (credentials pool,
+pairing, hooks, backup/import routes; 17), `dashboard_ui.py` (font/theme/agent-plugin
+mutations/assets; 16), `status.py` (curator, learning, portal/cloud, host/system; 14),
+`cron.py` UI routes (13), `messaging.py` + `messaging_relay.py` (17), `git.py` mutations/gh/
+PR (12), `audio.py` (10), `skills.py` hub REST (9), `mcp.py` non-OAuth server CRUD/catalog
+(8), `profiles.py` session tree/fan-out/describe-auto/setup command (8),
+`gateway_connections*.py` (14), `actions.py`/`backend_migration.py`/`transfer.py` (14),
+`tools.py` per-toolset config/models/env/post-setup (7), `webapp*.py` (10),
+`delegation.py`/`desktop_plugins.py`/`shared_metrics.py`/`ui_preferences.py`/`display.py`
+(14), plus `analytics.py` raw-config, `web_server_dashboard.py` SPA fallback and
+`api_server.py` platform-event ingestion (5). See `PORT_SPEC/inventory.md` for the ordered
+release gap list.

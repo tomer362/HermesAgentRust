@@ -3,40 +3,42 @@ route:* /p/{profile}/{tail:.*}	http_route	gateway/platforms/api_server.py	partia
 route:DELETE /api/credentials/pool/{provider}/{index}	http_route	hermes_cli/web_routers/ops.py	none		
 route:DELETE /api/cron/jobs/{job_id}	http_route	hermes_cli/web_routers/cron.py	none		
 route:DELETE /api/dashboard/agent-plugins/{name:path}	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
-route:DELETE /api/env	http_route	hermes_cli/web_routers/config_env.py	none		
+route:DELETE /api/env	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{mod,config_admin,env}.rs	dashboard config/env read-write with dry-run/redaction/managed denylist/reveal audit and schema validation; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:DELETE /api/files	http_route	hermes_cli/web_routers/files.py	none		
 route:DELETE /api/gateway-connections/{connection_id}	http_route	hermes_cli/web_routers/gateway_connections.py	none		
 route:DELETE /api/gateway-connections/{connection_id}/oauth	http_route	hermes_cli/web_routers/gateway_connections_reach.py	none		
 route:DELETE /api/gateway-connections/{connection_id}/ssh	http_route	hermes_cli/web_routers/gateway_connections_reach.py	none		
-route:DELETE /api/jobs/{job_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	job removal under jobs lock; tests cron_jobs_crud_validation_and_auth
+route:DELETE /api/jobs/{job_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	cron jobs CRUD/actions and Chronos fire JWT webhook ported with ESTOP/dedupe; ES JWT algorithms and cron UI routes remain open; crates/gateway/DASHBOARD_PARITY.md
 route:DELETE /api/learning/node	http_route	hermes_cli/web_routers/status.py	none		
 route:DELETE /api/local-models/models/{model_id}	http_route	hermes_cli/web_routers/local_models.py	none		
-route:DELETE /api/mcp/oauth/flows/{flow_id}	http_route	hermes_cli/web_routers/mcp.py	none		
+route:DELETE /api/mcp/oauth/flows/{flow_id}	http_route	hermes_cli/web_routers/mcp.py	partial	crates/gateway/src/api_server/dashboard/{mcp_oauth,mod}.rs; crates/tools/src/mcp/	MCP OAuth start/status/cancel/callback route slice with flow sessions and callback validation; non-OAuth server/catalog REST routes remain unported; docs/parity/MCP_INTERACTIVE_PARITY_NOTES.md
 route:DELETE /api/mcp/servers/{name}	http_route	hermes_cli/web_routers/mcp.py	none		
 route:DELETE /api/messaging/relay/{platform}/accounts/{platform_user_id}	http_route	hermes_cli/web_routers/messaging_relay.py	none		
 route:DELETE /api/messaging/telegram/onboarding/{pairing_id}	http_route	hermes_cli/web_routers/messaging.py	none		
 route:DELETE /api/messaging/whatsapp/onboarding/{pairing_id}	http_route	hermes_cli/web_routers/messaging.py	none		
 route:DELETE /api/ops/hooks	http_route	hermes_cli/web_routers/ops.py	none		
-route:DELETE /api/profiles/{name}	http_route	hermes_cli/web_routers/profiles.py	none		
-route:DELETE /api/providers/custom-endpoints/{endpoint_id}	http_route	hermes_cli/web_routers/config_env.py	none		
-route:DELETE /api/providers/oauth/sessions/{session_id}	http_route	hermes_cli/web_routers/oauth.py	none		
-route:DELETE /api/providers/oauth/{provider_id}	http_route	hermes_cli/web_routers/oauth.py	none		
-route:DELETE /api/sessions/empty	http_route	hermes_cli/web_routers/sessions.py	none		
-route:DELETE /api/sessions/{session_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs; crates/sqlite/src/session_resources.rs	soft delete with tombstone and deleted-id reuse refusal; tests surface_tests
-route:DELETE /api/webhooks/{name}	http_route	hermes_cli/web_routers/ops.py	none		
+route:DELETE /api/profiles/{name}	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
+route:DELETE /api/providers/custom-endpoints/{endpoint_id}	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:DELETE /api/providers/oauth/sessions/{session_id}	http_route	hermes_cli/web_routers/oauth.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:DELETE /api/providers/oauth/{provider_id}	http_route	hermes_cli/web_routers/oauth.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:DELETE /api/sessions/empty	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:DELETE /api/sessions/{session_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:DELETE /api/webhooks/{name}	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/webhooks.rs; crates/gateway/src/webhook/subscriptions.rs	dashboard webhook subscription admin with secret-once/signature pin validation and atomic store; needs_restart does not spawn restart; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:DELETE /v1/responses/{response_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/responses.rs; crates/sqlite/src/response_store.rs	deletes stored response; tests buffered_responses_store_get_delete_and_respect_store_false
-route:GET /api/actions/{name}/status	http_route	hermes_cli/web_routers/actions.py	none		
-route:GET /api/analytics/models	http_route	hermes_cli/web_routers/analytics.py	none		
-route:GET /api/analytics/usage	http_route	hermes_cli/web_routers/analytics.py	none		
+route:GET /api/actions/{name}/status	http_route	hermes_cli/web_routers/actions.py	partial	crates/gateway/src/api_server/dashboard/{ops,actions,mod}.rs	dashboard ops/security/egress/actions routes with bounded in-memory action store and redaction; debug-share upload 501, OSV/venv scan and backup/hooks routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/analytics/models	http_route	hermes_cli/web_routers/analytics.py	partial	crates/gateway/src/api_server/dashboard/insights.rs; crates/sqlite/src/insights.rs	dashboard insights/usage/models analytics projection with validation and structured corrupt-store 503; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/analytics/usage	http_route	hermes_cli/web_routers/analytics.py	partial	crates/gateway/src/api_server/dashboard/insights.rs; crates/sqlite/src/insights.rs	dashboard insights/usage/models analytics projection with validation and structured corrupt-store 503; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/audio/elevenlabs/voices	http_route	hermes_cli/web_routers/audio.py	none		
 route:GET /api/audio/voice-config	http_route	hermes_cli/web_routers/audio.py	none		
 route:GET /api/audio/voice-live/status	http_route	hermes_cli/web_routers/audio.py	none		
-route:GET /api/chat/workspaces	http_route	hermes_cli/web_routers/chat_workspaces.py	none		
+route:GET /api/auth/me	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/{mod,oidc}.rs	mapped identity/session status; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/auth/providers	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/{mod,oidc}.rs	advertises token and configured self-hosted OIDC providers; plugin providers/multi-OIDC gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/chat/workspaces	http_route	hermes_cli/web_routers/chat_workspaces.py	partial	crates/gateway/src/api_server/dashboard/workspaces.rs	workspace picker merges cached projects/repos with session-derived git roots and bounded scan=1; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/cloud/agents	http_route	hermes_cli/web_routers/status.py	none		
-route:GET /api/config	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	read-only flattened config with masking/redaction; no config writes; tests dashboard_endpoints_shapes_redaction_sessions_and_chat_streaming
-route:GET /api/config/defaults	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	serves bundled DEFAULT_CONFIG; dashboard tests
+route:GET /api/config	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{mod,config_admin}.rs	dashboard config read/write with redaction, dry-run and schema validation; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/config/defaults	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{mod,config_admin,env}.rs	dashboard config/env read-write with dry-run/redaction/managed denylist/reveal audit and schema validation; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/config/raw	http_route	hermes_cli/web_routers/analytics.py	none		
-route:GET /api/config/schema	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	serves typed schema projection; dashboard tests; write routes open
+route:GET /api/config/schema	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{mod,config_admin,env}.rs	dashboard config/env read-write with dry-run/redaction/managed denylist/reveal audit and schema validation; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/credentials/pool	http_route	hermes_cli/web_routers/ops.py	none		
 route:GET /api/cron/blueprints	http_route	hermes_cli/web_routers/cron.py	none		
 route:GET /api/cron/delivery-targets	http_route	hermes_cli/web_routers/cron.py	none		
@@ -45,18 +47,18 @@ route:GET /api/cron/jobs/{job_id}	http_route	hermes_cli/web_routers/cron.py	none
 route:GET /api/cron/jobs/{job_id}/runs	http_route	hermes_cli/web_routers/cron.py	none		
 route:GET /api/curator	http_route	hermes_cli/web_routers/status.py	none		
 route:GET /api/dashboard/font	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
-route:GET /api/dashboard/plugins	http_route	hermes_cli/web_routers/dashboard_ui.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	read-only bundled plugin listing; no hub/install/assets; tests dashboard_endpoints_*
+route:GET /api/dashboard/plugins	http_route	hermes_cli/web_routers/dashboard_ui.py	partial	crates/gateway/src/api_server/dashboard/{mod,plugins_admin}.rs	native plugin status read-only listing; hub/catalog/rescan ported; install/assets/theme mutations gaps; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/dashboard/plugins/auto-update	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
-route:GET /api/dashboard/plugins/catalog	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
-route:GET /api/dashboard/plugins/hub	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
-route:GET /api/dashboard/plugins/rescan	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
-route:GET /api/dashboard/themes	http_route	hermes_cli/web_routers/dashboard_ui.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	built-in theme names and active dashboard.theme only; no theme files/plugins; tests dashboard_endpoints_*
+route:GET /api/dashboard/plugins/catalog	http_route	hermes_cli/web_routers/dashboard_ui.py	partial	crates/gateway/src/api_server/dashboard/{mod,plugins_admin}.rs	native plugin hub/catalog/rescan/status read-only routes; install/enable/update mutations and dashboard extension assets remain open; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/dashboard/plugins/hub	http_route	hermes_cli/web_routers/dashboard_ui.py	partial	crates/gateway/src/api_server/dashboard/{mod,plugins_admin}.rs	native plugin hub/catalog/rescan/status read-only routes; install/enable/update mutations and dashboard extension assets remain open; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/dashboard/plugins/rescan	http_route	hermes_cli/web_routers/dashboard_ui.py	partial	crates/gateway/src/api_server/dashboard/{mod,plugins_admin}.rs	native plugin hub/catalog/rescan/status read-only routes; install/enable/update mutations and dashboard extension assets remain open; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/dashboard/themes	http_route	hermes_cli/web_routers/dashboard_ui.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	built-in theme names + active dashboard.theme; no user theme files/writes; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/delegation/routing	http_route	hermes_cli/web_routers/delegation.py	none		
 route:GET /api/desktop-plugins/list	http_route	hermes_cli/web_routers/desktop_plugins.py	none		
 route:GET /api/desktop-plugins/read	http_route	hermes_cli/web_routers/desktop_plugins.py	none		
 route:GET /api/desktop-plugins/root	http_route	hermes_cli/web_routers/desktop_plugins.py	none		
-route:GET /api/egress/status	http_route	hermes_cli/web_routers/config_env.py	none		
-route:GET /api/env	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	read-only OPTIONAL_ENV_VARS catalog plus masked profile .env rows; no reveal/set/delete; tests dashboard_endpoints_*
+route:GET /api/egress/status	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{ops,actions,mod}.rs	dashboard ops/security/egress/actions routes with bounded in-memory action store and redaction; debug-share upload 501, OSV/venv scan and backup/hooks routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/env	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/env.rs	masked OPTIONAL_ENV catalog plus profile .env rows; PUT/DELETE/reveal ported separately; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/files	http_route	hermes_cli/web_routers/files.py	none		
 route:GET /api/files/download	http_route	hermes_cli/web_routers/files.py	none		
 route:GET /api/files/read	http_route	hermes_cli/web_routers/files.py	none		
@@ -73,24 +75,24 @@ route:GET /api/gateway-connections/{connection_id}/ssh	http_route	hermes_cli/web
 route:GET /api/gateway/migrate/backends/plan	http_route	hermes_cli/web_routers/backend_migration.py	none		
 route:GET /api/gateway/migrate/backends/status	http_route	hermes_cli/web_routers/backend_migration.py	none		
 route:GET /api/gateway/migrate/plan	http_route	hermes_cli/web_routers/actions.py	none		
-route:GET /api/git/base-branches	http_route	hermes_cli/web_routers/git.py	none		
-route:GET /api/git/branches	http_route	hermes_cli/web_routers/git.py	none		
-route:GET /api/git/file-diff	http_route	hermes_cli/web_routers/git.py	none		
+route:GET /api/git/base-branches	http_route	hermes_cli/web_routers/git.py	partial	crates/gateway/src/api_server/dashboard/git.rs	read-only git status/worktrees/branches/review/file-diff/commit-context routes with path confinement and no-shell resolution; mutating git/gh PR routes unported; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/git/branches	http_route	hermes_cli/web_routers/git.py	partial	crates/gateway/src/api_server/dashboard/git.rs	read-only git status/worktrees/branches/review/file-diff/commit-context routes with path confinement and no-shell resolution; mutating git/gh PR routes unported; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/git/file-diff	http_route	hermes_cli/web_routers/git.py	partial	crates/gateway/src/api_server/dashboard/git.rs	read-only git status/worktrees/branches/review/file-diff/commit-context routes with path confinement and no-shell resolution; mutating git/gh PR routes unported; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/git/gh-auth	http_route	hermes_cli/web_routers/git.py	none		
-route:GET /api/git/review/commit-context	http_route	hermes_cli/web_routers/git.py	none		
-route:GET /api/git/review/diff	http_route	hermes_cli/web_routers/git.py	none		
-route:GET /api/git/review/list	http_route	hermes_cli/web_routers/git.py	none		
-route:GET /api/git/review/rev-parse	http_route	hermes_cli/web_routers/git.py	none		
+route:GET /api/git/review/commit-context	http_route	hermes_cli/web_routers/git.py	partial	crates/gateway/src/api_server/dashboard/git.rs	read-only git status/worktrees/branches/review/file-diff/commit-context routes with path confinement and no-shell resolution; mutating git/gh PR routes unported; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/git/review/diff	http_route	hermes_cli/web_routers/git.py	partial	crates/gateway/src/api_server/dashboard/git.rs	read-only git status/worktrees/branches/review/file-diff/commit-context routes with path confinement and no-shell resolution; mutating git/gh PR routes unported; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/git/review/list	http_route	hermes_cli/web_routers/git.py	partial	crates/gateway/src/api_server/dashboard/git.rs	read-only git status/worktrees/branches/review/file-diff/commit-context routes with path confinement and no-shell resolution; mutating git/gh PR routes unported; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/git/review/rev-parse	http_route	hermes_cli/web_routers/git.py	partial	crates/gateway/src/api_server/dashboard/git.rs	read-only git status/worktrees/branches/review/file-diff/commit-context routes with path confinement and no-shell resolution; mutating git/gh PR routes unported; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/git/review/ship-info	http_route	hermes_cli/web_routers/git.py	none		
-route:GET /api/git/status	http_route	hermes_cli/web_routers/git.py	none		
-route:GET /api/git/worktrees	http_route	hermes_cli/web_routers/git.py	none		
+route:GET /api/git/status	http_route	hermes_cli/web_routers/git.py	partial	crates/gateway/src/api_server/dashboard/git.rs	read-only git status/worktrees/branches/review/file-diff/commit-context routes with path confinement and no-shell resolution; mutating git/gh PR routes unported; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/git/worktrees	http_route	hermes_cli/web_routers/git.py	partial	crates/gateway/src/api_server/dashboard/git.rs	read-only git status/worktrees/branches/review/file-diff/commit-context routes with path confinement and no-shell resolution; mutating git/gh PR routes unported; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/health	http_route	hermes_cli/web_routers/status.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	public dashboard health JSON; tests dashboard_auth_denials_public_paths_assets_and_status
 route:GET /api/health/idle	http_route	hermes_cli/web_routers/status.py	none		
 route:GET /api/hermes/update/check	http_route	hermes_cli/web_routers/actions.py	none		
 route:GET /api/hermes/update/receipt	http_route	hermes_cli/web_routers/actions.py	none		
 route:GET /api/host/identity	http_route	hermes_cli/web_routers/status.py	none		
-route:GET /api/jobs	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	authenticated cron job listing under jobs lock; tests cron_jobs_crud_validation_and_auth
-route:GET /api/jobs/{job_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	job read with 12-hex id validation; tests cron_jobs_crud_validation_and_auth
+route:GET /api/jobs	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	cron jobs CRUD/actions and Chronos fire JWT webhook ported with ESTOP/dedupe; ES JWT algorithms and cron UI routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/jobs/{job_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	cron jobs CRUD/actions and Chronos fire JWT webhook ported with ESTOP/dedupe; ES JWT algorithms and cron UI routes remain open; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/learning/graph	http_route	hermes_cli/web_routers/status.py	none		
 route:GET /api/learning/node	http_route	hermes_cli/web_routers/status.py	none		
 route:GET /api/local-models/catalog	http_route	hermes_cli/web_routers/local_models.py	none		
@@ -100,58 +102,59 @@ route:GET /api/local-models/jobs/{job_id}	http_route	hermes_cli/web_routers/loca
 route:GET /api/local-models/search	http_route	hermes_cli/web_routers/local_models.py	none		
 route:GET /api/local-models/search/files	http_route	hermes_cli/web_routers/local_models.py	none		
 route:GET /api/local-models/status	http_route	hermes_cli/web_routers/local_models.py	none		
-route:GET /api/logs	http_route	hermes_cli/web_routers/status.py	none		
+route:GET /api/logs	http_route	hermes_cli/web_routers/status.py	partial	crates/gateway/src/api_server/dashboard/logs.rs	dashboard logs list/tail viewer with filters/rotation/redaction; no live follow or arbitrary listing; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/mcp/catalog	http_route	hermes_cli/web_routers/mcp.py	none		
-route:GET /api/mcp/oauth/callback/{server_name:path}	http_route	hermes_cli/web_routers/mcp.py	none		
-route:GET /api/mcp/oauth/flows/{flow_id}	http_route	hermes_cli/web_routers/mcp.py	none		
+route:GET /api/mcp/oauth/callback/{server_name:path}	http_route	hermes_cli/web_routers/mcp.py	partial	crates/gateway/src/api_server/dashboard/{mcp_oauth,mod}.rs; crates/tools/src/mcp/	MCP OAuth start/status/cancel/callback route slice with flow sessions and callback validation; non-OAuth server/catalog REST routes remain unported; docs/parity/MCP_INTERACTIVE_PARITY_NOTES.md
+route:GET /api/mcp/oauth/flows/{flow_id}	http_route	hermes_cli/web_routers/mcp.py	partial	crates/gateway/src/api_server/dashboard/{mcp_oauth,mod}.rs; crates/tools/src/mcp/	MCP OAuth start/status/cancel/callback route slice with flow sessions and callback validation; non-OAuth server/catalog REST routes remain unported; docs/parity/MCP_INTERACTIVE_PARITY_NOTES.md
 route:GET /api/mcp/servers	http_route	hermes_cli/web_routers/mcp.py	none		
 route:GET /api/media	http_route	hermes_cli/web_routers/files.py	none		
 route:GET /api/media/proxy	http_route	hermes_cli/web_routers/files.py	none		
-route:GET /api/memory	http_route	hermes_cli/web_routers/ops.py	none		
-route:GET /api/memory/providers/{name}/config	http_route	hermes_cli/web_routers/memory_providers.py	none		
+route:GET /api/memory	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/{memory,memory_runtime}.rs	dashboard memory provider status/select/reset/config/setup/OAuth seam routes; provider code loading/Python dependency prep/OAuth flow execution gaps in docs/parity/MEMORY_PROVIDERS_PARITY.md
+route:GET /api/memory/providers/{name}/config	http_route	hermes_cli/web_routers/memory_providers.py	partial	crates/gateway/src/api_server/dashboard/{memory,memory_runtime}.rs	dashboard memory provider status/select/reset/config/setup/OAuth seam routes; provider code loading/Python dependency prep/OAuth flow execution gaps in docs/parity/MEMORY_PROVIDERS_PARITY.md
+route:GET /api/memory/providers/{name}/oauth/status	http_route	hermes_cli/memory_oauth.py	partial	crates/gateway/src/api_server/dashboard/{memory,memory_runtime}.rs	provider OAuth status seam (default 404 unsupported; injectable driver); source memory_oauth.py missed by generator; docs/parity/MEMORY_PROVIDERS_PARITY.md
 route:GET /api/messaging/platforms	http_route	hermes_cli/web_routers/messaging.py	none		
 route:GET /api/messaging/platforms/signature	http_route	hermes_cli/web_routers/messaging.py	none		
 route:GET /api/messaging/relay	http_route	hermes_cli/web_routers/messaging_relay.py	none		
 route:GET /api/messaging/relay/link/{code}	http_route	hermes_cli/web_routers/messaging_relay.py	none		
 route:GET /api/messaging/telegram/onboarding/{pairing_id}	http_route	hermes_cli/web_routers/messaging.py	none		
 route:GET /api/messaging/whatsapp/onboarding/{pairing_id}	http_route	hermes_cli/web_routers/messaging.py	none		
-route:GET /api/model/auxiliary	http_route	hermes_cli/web_routers/models.py	none		
-route:GET /api/model/info	http_route	hermes_cli/web_routers/models.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	current profile model info; dashboard tests
-route:GET /api/model/moa	http_route	hermes_cli/web_routers/models.py	none		
-route:GET /api/model/options	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/dashboard/mod.rs; crates/providers/src/catalog.rs	offline canonical provider catalog with curated models, credential presence, custom providers and saved route fallback; no live probes/pricing/assignment; tests dashboard_endpoints_*
-route:GET /api/model/recommended-default	http_route	hermes_cli/web_routers/models.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	recommended default from bundled catalog; dashboard tests
+route:GET /api/model/auxiliary	http_route	hermes_cli/web_routers/models.py	partial	crates/gateway/src/api_server/dashboard/{models_admin,providers_admin,custom_providers_admin}.rs	dashboard model/provider admin route with cached catalog/metadata/pricing/pool/usage summaries; gaps in crates/gateway/DASHBOARD_PARITY.md and docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:GET /api/model/info	http_route	hermes_cli/web_routers/models.py	partial	crates/gateway/src/api_server/dashboard/models_admin.rs	resolves cached profile model context/capabilities/pricing; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:GET /api/model/moa	http_route	hermes_cli/web_routers/models.py	partial	crates/gateway/src/api_server/dashboard/{models_admin,providers_admin,custom_providers_admin}.rs	dashboard model/provider admin route with cached catalog/metadata/pricing/pool/usage summaries; gaps in crates/gateway/DASHBOARD_PARITY.md and docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:GET /api/model/options	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/dashboard/models_admin.rs; crates/providers/src/{catalog,models_dev,live_catalog}.rs	provider catalog with cached models.dev/curated metadata, pricing/capabilities/pool/usage and injectable live probes; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:GET /api/model/recommended-default	http_route	hermes_cli/web_routers/models.py	partial	crates/gateway/src/api_server/dashboard/{models_admin,providers_admin,custom_providers_admin}.rs	dashboard model/provider admin route with cached catalog/metadata/pricing/pool/usage summaries; gaps in crates/gateway/DASHBOARD_PARITY.md and docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
 route:GET /api/ops/backup/chunk	http_route	hermes_cli/web_routers/transfer.py	none		
 route:GET /api/ops/backup/download	http_route	hermes_cli/web_routers/ops.py	none		
-route:GET /api/ops/checkpoints	http_route	hermes_cli/web_routers/ops.py	none		
+route:GET /api/ops/checkpoints	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/{ops,actions,mod}.rs	dashboard ops/security/egress/actions routes with bounded in-memory action store and redaction; debug-share upload 501, OSV/venv scan and backup/hooks routes remain open; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/ops/hooks	http_route	hermes_cli/web_routers/ops.py	none		
 route:GET /api/pairing	http_route	hermes_cli/web_routers/ops.py	none		
 route:GET /api/portal	http_route	hermes_cli/web_routers/status.py	none		
-route:GET /api/profiles	http_route	hermes_cli/web_routers/profiles.py	none		
-route:GET /api/profiles/active	http_route	hermes_cli/web_routers/profiles.py	none		
+route:GET /api/profiles	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/profiles/active	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/profiles/projects/tree	http_route	hermes_cli/web_routers/profiles.py	none		
 route:GET /api/profiles/sessions	http_route	hermes_cli/web_routers/profiles.py	none		
 route:GET /api/profiles/sessions/sidebar	http_route	hermes_cli/web_routers/profiles.py	none		
-route:GET /api/profiles/{name}/desktop-overlay	http_route	hermes_cli/web_routers/profiles.py	none		
+route:GET /api/profiles/{name}/desktop-overlay	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/profiles/{name}/setup-command	http_route	hermes_cli/web_routers/profiles.py	none		
-route:GET /api/profiles/{name}/soul	http_route	hermes_cli/web_routers/profiles.py	none		
-route:GET /api/providers/custom-endpoints	http_route	hermes_cli/web_routers/config_env.py	none		
-route:GET /api/providers/oauth	http_route	hermes_cli/web_routers/oauth.py	none		
-route:GET /api/providers/oauth/nous/handoff	http_route	hermes_cli/web_routers/oauth.py	none		
-route:GET /api/providers/oauth/{provider_id}/poll/{session_id}	http_route	hermes_cli/web_routers/oauth.py	none		
-route:GET /api/sessions	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs; crates/gateway/src/api_server/dashboard/mod.rs; crates/sqlite/src/session_resources.rs	shared dashboard/gateway session listing with auth, filters, pagination and storage stats; bounded projections and no lineage/pinned backfill; tests surface_tests, gateway_dashboard
-route:GET /api/sessions/empty/count	http_route	hermes_cli/web_routers/sessions.py	none		
-route:GET /api/sessions/search	http_route	hermes_cli/web_routers/sessions.py	none		
-route:GET /api/sessions/stats	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	read-only session stats envelope; dashboard tests; lineage/storage approximation caveats in DASHBOARD_PARITY.md
-route:GET /api/sessions/{session_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs; crates/sqlite/src/session_resources.rs	exact id/title/unique-prefix lookup with deleted fence and client-safe projection; tests surface_tests, gateway_dashboard
-route:GET /api/sessions/{session_id}/export	http_route	hermes_cli/web_routers/sessions.py	none		
-route:GET /api/sessions/{session_id}/latest-descendant	http_route	hermes_cli/web_routers/sessions.py	none		
-route:GET /api/sessions/{session_id}/messages	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs; crates/gateway/src/api_server/dashboard/mod.rs	paginated normalized OpenAI-style message rows; display projection/compaction lineage approximations in crates/gateway/DASHBOARD_PARITY.md
-route:GET /api/sessions/{session_id}/messages/around	http_route	hermes_cli/web_routers/sessions.py	none		
-route:GET /api/sessions/{session_id}/mutation-snapshot	http_route	hermes_cli/web_routers/sessions.py	none		
-route:GET /api/sessions/{session_id}/timeline	http_route	hermes_cli/web_routers/sessions.py	none		
+route:GET /api/profiles/{name}/soul	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/providers/custom-endpoints	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:GET /api/providers/oauth	http_route	hermes_cli/web_routers/oauth.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:GET /api/providers/oauth/nous/handoff	http_route	hermes_cli/web_routers/oauth.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:GET /api/providers/oauth/{provider_id}/poll/{session_id}	http_route	hermes_cli/web_routers/oauth.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:GET /api/sessions	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/empty/count	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/search	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/stats	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/{session_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/{session_id}/export	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/{session_id}/latest-descendant	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/{session_id}/messages	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/{session_id}/messages/around	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/{session_id}/mutation-snapshot	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/sessions/{session_id}/timeline	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/shared-metrics/consent	http_route	hermes_cli/web_routers/shared_metrics.py	none		
-route:GET /api/skills	http_route	hermes_cli/web_routers/skills.py	partial	crates/gateway/src/api_server/dashboard/mod.rs; crates/tools/src/skills_list.rs	read-only local skill listing with approximated provenance/lock/usage fields; tests dashboard_endpoints_*
-route:GET /api/skills/content	http_route	hermes_cli/web_routers/skills.py	partial	crates/gateway/src/api_server/dashboard/mod.rs; crates/tools/src/skills_tool.rs	bounded SKILL.md read via safe SkillsTool::view; tests dashboard_endpoints_*
+route:GET /api/skills	http_route	hermes_cli/web_routers/skills.py	partial	crates/gateway/src/api_server/dashboard/{mod,skills_admin}.rs; crates/tools/src/skills_list.rs	local skills listing with enabled/locked/usage/provenance and mutation routes; hub REST routes remain gaps; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/skills/content	http_route	hermes_cli/web_routers/skills.py	partial	crates/gateway/src/api_server/dashboard/skills_admin.rs	SKILL.md read/write via skill_manage guard/scanner; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/skills/hub/official	http_route	hermes_cli/web_routers/skills.py	none		
 route:GET /api/skills/hub/preview	http_route	hermes_cli/web_routers/skills.py	none		
 route:GET /api/skills/hub/scan	http_route	hermes_cli/web_routers/skills.py	none		
@@ -159,49 +162,54 @@ route:GET /api/skills/hub/search	http_route	hermes_cli/web_routers/skills.py	non
 route:GET /api/skills/hub/sources	http_route	hermes_cli/web_routers/skills.py	none		
 route:GET /api/skills/hub/updates	http_route	hermes_cli/web_routers/skills.py	none		
 route:GET /api/ssh/ownership	http_route	hermes_cli/web_routers/status.py	none		
-route:GET /api/status	http_route	hermes_cli/web_routers/status.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	dashboard status cards; host paths/PID withheld unless loopback; tests dashboard_auth_* and dashboard_public_bind_reports_auth_required_and_withholds_host_detail
+route:GET /api/status	http_route	hermes_cli/web_routers/status.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	dashboard status cards with loopback-only host detail; tests dashboard_auth_* / dashboard_public_bind_reports_auth_required_and_withholds_host_detail
 route:GET /api/system/stats	http_route	hermes_cli/web_routers/status.py	none		
-route:GET /api/tools/computer-use/status	http_route	hermes_cli/web_routers/tools.py	none		
-route:GET /api/tools/terminal/backends	http_route	hermes_cli/web_routers/tools.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	read-only backend report (local active; others needs_setup without probes); tests dashboard_endpoints_*
-route:GET /api/tools/toolsets	http_route	hermes_cli/web_routers/tools.py	partial	crates/gateway/src/api_server/dashboard/mod.rs; crates/tools/src/registry.rs	registry-backed read-only toolset/tool listing with api_server enablement; no toggles/config writes; tests dashboard_endpoints_*
+route:GET /api/tools/computer-use/status	http_route	hermes_cli/web_routers/tools.py	partial	crates/gateway/src/api_server/dashboard/browser_admin.rs; crates/tools/src/{browser,computer_use}	dashboard browser/cua status/connect/disconnect routes; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+route:GET /api/tools/terminal/backends	http_route	hermes_cli/web_routers/tools.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	read-only backend report; select endpoint persists terminal.backend; probes for non-local backends remain bounded; crates/gateway/DASHBOARD_PARITY.md
+route:GET /api/tools/toolsets	http_route	hermes_cli/web_routers/tools.py	partial	crates/gateway/src/api_server/dashboard/{mod,tools_admin}.rs	registry-backed toolset/tool listing with api_server enablement; toggles routed separately; crates/gateway/DASHBOARD_PARITY.md
 route:GET /api/tools/toolsets/{name}/config	http_route	hermes_cli/web_routers/tools.py	none		
 route:GET /api/tools/toolsets/{name}/models	http_route	hermes_cli/web_routers/tools.py	none		
 route:GET /api/ui-preferences	http_route	hermes_cli/web_routers/ui_preferences.py	none		
 route:GET /api/webapp-access/status	http_route	hermes_cli/web_routers/webapp_access.py	none		
-route:GET /api/webhooks	http_route	hermes_cli/web_routers/ops.py	none		
-route:GET /assets/{filename}.css	http_route	hermes_cli/web_server_dashboard.py	partial	crates/gateway/src/api_server/dashboard/assets/	serves embedded dashboard.css/js/login assets; not the upstream React SPA; tests dashboard_auth_denials_public_paths_assets_and_status
+route:GET /api/webhooks	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/webhooks.rs; crates/gateway/src/webhook/subscriptions.rs	dashboard webhook subscription admin with secret-once/signature pin validation and atomic store; needs_restart does not spawn restart; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /assets/{filename}.css	http_route	hermes_cli/web_server_dashboard.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	embedded dashboard CSS/JS/login/favicon assets; not the upstream React SPA; tests dashboard_auth_denials_public_paths_assets_and_status
+route:GET /auth/callback	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/oidc.rs	OIDC callback validates state/PKCE/nonce/signature/JWKS/userinfo and mints session cookie; replay cache/gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /auth/login	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/{mod,oidc}.rs	OIDC login start with S256 PKCE/state/nonce, discovery and provider redirect; token-provider redirect to /login; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:GET /auth/native/authorize	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/oidc.rs	RFC 8252 loopback+PKCE authorize route with canonical redirect URI; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:GET /dashboard-plugins/@{profile}/{plugin_name}/{file_path:path}	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
 route:GET /dashboard-plugins/{plugin_name}/{file_path:path}	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
 route:GET /health	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	shared gateway health endpoint; gateway tests
 route:GET /health/detailed	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	reachable from: `hermes gateway`
+route:GET /login	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	login page HTML ported (generator misses dashboard_auth/routes.py); crates/gateway/DASHBOARD_PARITY.md
 route:GET /v1/capabilities	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	auth-required machine-readable endpoint/auth/runtime capability descriptor; surface_tests::capabilities_requires_auth_and_advertises_surface
 route:GET /v1/health	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	aliases /health; gateway tests
-route:GET /v1/models	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	authenticated profile model listing; gateway_cli_serves_health_and_authenticated_profile_models_then_shuts_down; live catalog/probes open
+route:GET /v1/models	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	authenticated profile model listing; cached catalog/live probe metadata available elsewhere; docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
 route:GET /v1/responses/{response_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/responses.rs; crates/sqlite/src/response_store.rs	reads stored response snapshot with retention/LRU; tests buffered_responses_store_get_delete_and_respect_store_false
 route:GET /v1/room-members/capabilities	http_route	gateway/platforms/api_server_room_grants.py	partial	crates/gateway/src/api_server/rooms.rs; crates/sqlite/src/hosted_rooms.rs	grant-authenticated capability probe with expiry/revocation/authority checks; tests room_grants_* and room_dispatch_*
 route:GET /v1/runs/{run_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/runs.rs; crates/sqlite/src/run_idempotency.rs	durable run status with room/owner authorization and retention/ack horizons; tests gateway_runs.rs and surface_tests::room_dispatch_*
 route:GET /v1/runs/{run_id}/events	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/runs.rs; crates/sqlite/src/run_idempotency.rs	streamed run events with replay from the durable run event log; tests durable_run_events_replay_after_a_restart
-route:GET /v1/skills	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	reachable from: `hermes gateway`
-route:GET /v1/toolsets	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	reachable from: `hermes gateway`
+route:GET /v1/skills	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	authenticated skills list route; bounded subset; crates/gateway/DASHBOARD_PARITY.md
+route:GET /v1/toolsets	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	authenticated toolsets route; bounded subset; crates/gateway/DASHBOARD_PARITY.md
 route:GET /webapp/launch	http_route	hermes_cli/web_routers/webapp.py	none		
 route:GET /webapp/window	http_route	hermes_cli/web_routers/webapp.py	none		
 route:GET /{full_path:path}	http_route	hermes_cli/web_server_dashboard.py	none		
 route:HEAD /api/files/stream	http_route	hermes_cli/web_routers/files.py	none		
 route:HEAD /api/fs/download	http_route	hermes_cli/web_routers/files.py	none		
-route:PATCH /api/jobs/{job_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	bounded field patch (name/schedule/prompt/deliver/skills/repeat/enabled/timezone); tests cron_jobs_crud_validation_and_auth
-route:PATCH /api/profiles/{name}	http_route	hermes_cli/web_routers/profiles.py	none		
-route:PATCH /api/sessions/{session_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs; crates/sqlite/src/session_resources.rs	bounded session patch/title rules; tests sessions_crud_messages_fork_and_deleted_id_fence
+route:PATCH /api/jobs/{job_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	cron jobs CRUD/actions and Chronos fire JWT webhook ported with ESTOP/dedupe; ES JWT algorithms and cron UI routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:PATCH /api/profiles/{name}	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
+route:PATCH /api/sessions/{session_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
 route:PATCH /api/ui-preferences	http_route	hermes_cli/web_routers/ui_preferences.py	none		
 route:POST /api/audio/speak	http_route	hermes_cli/web_routers/audio.py	none		
 route:POST /api/audio/stt-lease	http_route	hermes_cli/web_routers/audio.py	none		
 route:POST /api/audio/transcribe	http_route	hermes_cli/web_routers/audio.py	none		
 route:POST /api/audio/tts-lease	http_route	hermes_cli/web_routers/audio.py	none		
 route:POST /api/audio/voice-live/session	http_route	hermes_cli/web_routers/audio.py	none		
+route:POST /api/auth/ws-ticket	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/{mod,ws}.rs	single-use 30s ws ticket bound to identity/socket/profile; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:POST /api/chat/file-upload	http_route	hermes_cli/web_routers/uploads.py	none		
 route:POST /api/chat/image-upload	http_route	hermes_cli/web_routers/files.py	none		
 route:POST /api/credentials/pool	http_route	hermes_cli/web_routers/ops.py	none		
 route:POST /api/cron/blueprints/instantiate	http_route	hermes_cli/web_routers/cron.py	none		
-route:POST /api/cron/fire	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs	Chronos fire webhook verifies asymmetric JWT against launch-home config, honours ESTOP and dedupes fire_at; ES algorithms not ported; tests cron_fire_*
+route:POST /api/cron/fire	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	cron jobs CRUD/actions and Chronos fire JWT webhook ported with ESTOP/dedupe; ES JWT algorithms and cron UI routes remain open; crates/gateway/DASHBOARD_PARITY.md
 route:POST /api/cron/jobs	http_route	hermes_cli/web_routers/cron.py	none		
 route:POST /api/cron/jobs/{job_id}/cancel	http_route	hermes_cli/web_routers/cron.py	none		
 route:POST /api/cron/jobs/{job_id}/pause	http_route	hermes_cli/web_routers/cron.py	none		
@@ -216,7 +224,7 @@ route:POST /api/dashboard/agent-plugins/{name:path}/enable	http_route	hermes_cli
 route:POST /api/dashboard/agent-plugins/{name:path}/update	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
 route:POST /api/dashboard/plugins/{name:path}/visibility	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
 route:POST /api/desktop-plugins/reconcile	http_route	hermes_cli/web_routers/desktop_plugins.py	none		
-route:POST /api/env/reveal	http_route	hermes_cli/web_routers/config_env.py	none		
+route:POST /api/env/reveal	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{mod,config_admin,env}.rs	dashboard config/env read-write with dry-run/redaction/managed denylist/reveal audit and schema validation; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:POST /api/files/mkdir	http_route	hermes_cli/web_routers/files.py	none		
 route:POST /api/files/ticket	http_route	hermes_cli/web_routers/files.py	none		
 route:POST /api/files/upload	http_route	hermes_cli/web_routers/files.py	none		
@@ -249,10 +257,10 @@ route:POST /api/git/worktree/add	http_route	hermes_cli/web_routers/git.py	none
 route:POST /api/git/worktree/remove	http_route	hermes_cli/web_routers/git.py	none		
 route:POST /api/health/retirement	http_route	hermes_cli/web_routers/status.py	none		
 route:POST /api/hermes/update	http_route	hermes_cli/web_routers/actions.py	none		
-route:POST /api/jobs	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	job creation with prompt scan/validation and profile origin; tests cron_jobs_crud_validation_and_auth
-route:POST /api/jobs/{job_id}/pause	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	pause action wrapping cron store; tests cron_jobs_crud_validation_and_auth
-route:POST /api/jobs/{job_id}/resume	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	resume action wrapping cron store; tests cron_jobs_crud_validation_and_auth
-route:POST /api/jobs/{job_id}/run	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	manual trigger queues the job for the scheduler instead of firing in-process; tests cron_jobs_crud_validation_and_auth
+route:POST /api/jobs	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	cron jobs CRUD/actions and Chronos fire JWT webhook ported with ESTOP/dedupe; ES JWT algorithms and cron UI routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/jobs/{job_id}/pause	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	cron jobs CRUD/actions and Chronos fire JWT webhook ported with ESTOP/dedupe; ES JWT algorithms and cron UI routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/jobs/{job_id}/resume	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	cron jobs CRUD/actions and Chronos fire JWT webhook ported with ESTOP/dedupe; ES JWT algorithms and cron UI routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/jobs/{job_id}/run	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/cron_api.rs; crates/tools/src/cronjob_manage.rs	cron jobs CRUD/actions and Chronos fire JWT webhook ported with ESTOP/dedupe; ES JWT algorithms and cron UI routes remain open; crates/gateway/DASHBOARD_PARITY.md
 route:POST /api/local-models/activate	http_route	hermes_cli/web_routers/local_models.py	none		
 route:POST /api/local-models/download	http_route	hermes_cli/web_routers/local_models.py	none		
 route:POST /api/local-models/download-browsed	http_route	hermes_cli/web_routers/local_models.py	none		
@@ -265,10 +273,11 @@ route:POST /api/local-models/server	http_route	hermes_cli/web_routers/local_mode
 route:POST /api/local-models/sideload	http_route	hermes_cli/web_routers/local_models.py	none		
 route:POST /api/mcp/catalog/install	http_route	hermes_cli/web_routers/mcp.py	none		
 route:POST /api/mcp/servers	http_route	hermes_cli/web_routers/mcp.py	none		
-route:POST /api/mcp/servers/{name}/auth	http_route	hermes_cli/web_routers/mcp.py	none		
+route:POST /api/mcp/servers/{name}/auth	http_route	hermes_cli/web_routers/mcp.py	partial	crates/gateway/src/api_server/dashboard/{mcp_oauth,mod}.rs; crates/tools/src/mcp/	MCP OAuth start/status/cancel/callback route slice with flow sessions and callback validation; non-OAuth server/catalog REST routes remain unported; docs/parity/MCP_INTERACTIVE_PARITY_NOTES.md
 route:POST /api/mcp/servers/{name}/test	http_route	hermes_cli/web_routers/mcp.py	none		
-route:POST /api/memory/providers/{name}/setup	http_route	hermes_cli/web_routers/memory_providers.py	none		
-route:POST /api/memory/reset	http_route	hermes_cli/web_routers/ops.py	none		
+route:POST /api/memory/providers/{name}/oauth/start	http_route	hermes_cli/memory_oauth.py	partial	crates/gateway/src/api_server/dashboard/{memory,memory_runtime}.rs	provider OAuth start seam with fail-closed default/injectable driver; provider modules not loaded; docs/parity/MEMORY_PROVIDERS_PARITY.md
+route:POST /api/memory/providers/{name}/setup	http_route	hermes_cli/web_routers/memory_providers.py	partial	crates/gateway/src/api_server/dashboard/{memory,memory_runtime}.rs	dashboard memory provider status/select/reset/config/setup/OAuth seam routes; provider code loading/Python dependency prep/OAuth flow execution gaps in docs/parity/MEMORY_PROVIDERS_PARITY.md
+route:POST /api/memory/reset	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/{memory,memory_runtime}.rs	dashboard memory provider status/select/reset/config/setup/OAuth seam routes; provider code loading/Python dependency prep/OAuth flow execution gaps in docs/parity/MEMORY_PROVIDERS_PARITY.md
 route:POST /api/messaging/catalog/{name}/install	http_route	hermes_cli/web_routers/messaging.py	none		
 route:POST /api/messaging/platforms/{platform_id}/test	http_route	hermes_cli/web_routers/messaging.py	none		
 route:POST /api/messaging/relay/{platform}/link	http_route	hermes_cli/web_routers/messaging_relay.py	none		
@@ -276,47 +285,47 @@ route:POST /api/messaging/telegram/onboarding/start	http_route	hermes_cli/web_ro
 route:POST /api/messaging/telegram/onboarding/{pairing_id}/apply	http_route	hermes_cli/web_routers/messaging.py	none		
 route:POST /api/messaging/whatsapp/onboarding/start	http_route	hermes_cli/web_routers/messaging.py	none		
 route:POST /api/messaging/whatsapp/onboarding/{pairing_id}/apply	http_route	hermes_cli/web_routers/messaging.py	none		
-route:POST /api/model/set	http_route	hermes_cli/web_routers/models.py	none		
+route:POST /api/model/set	http_route	hermes_cli/web_routers/models.py	partial	crates/gateway/src/api_server/dashboard/models_admin.rs	dashboard model main/auxiliary set with confirmation/validation and catalog probing; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
 route:POST /api/ops/backup	http_route	hermes_cli/web_routers/ops.py	none		
 route:POST /api/ops/checkpoints/prune	http_route	hermes_cli/web_routers/ops.py	none		
-route:POST /api/ops/config-migrate	http_route	hermes_cli/web_routers/status.py	none		
-route:POST /api/ops/debug-share	http_route	hermes_cli/web_routers/status.py	none		
-route:POST /api/ops/doctor	http_route	hermes_cli/web_routers/ops.py	none		
-route:POST /api/ops/dump	http_route	hermes_cli/web_routers/status.py	none		
+route:POST /api/ops/config-migrate	http_route	hermes_cli/web_routers/status.py	partial	crates/gateway/src/api_server/dashboard/{ops,actions,mod}.rs	dashboard ops/security/egress/actions routes with bounded in-memory action store and redaction; debug-share upload 501, OSV/venv scan and backup/hooks routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/ops/debug-share	http_route	hermes_cli/web_routers/status.py	partial	crates/gateway/src/api_server/dashboard/{ops,actions,mod}.rs	dashboard ops/security/egress/actions routes with bounded in-memory action store and redaction; debug-share upload 501, OSV/venv scan and backup/hooks routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/ops/doctor	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/{ops,actions,mod}.rs	dashboard ops/security/egress/actions routes with bounded in-memory action store and redaction; debug-share upload 501, OSV/venv scan and backup/hooks routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/ops/dump	http_route	hermes_cli/web_routers/status.py	partial	crates/gateway/src/api_server/dashboard/{ops,actions,mod}.rs	dashboard ops/security/egress/actions routes with bounded in-memory action store and redaction; debug-share upload 501, OSV/venv scan and backup/hooks routes remain open; crates/gateway/DASHBOARD_PARITY.md
 route:POST /api/ops/hooks	http_route	hermes_cli/web_routers/ops.py	none		
 route:POST /api/ops/import	http_route	hermes_cli/web_routers/ops.py	none		
 route:POST /api/ops/import-upload	http_route	hermes_cli/web_routers/ops.py	none		
-route:POST /api/ops/prompt-size	http_route	hermes_cli/web_routers/status.py	none		
-route:POST /api/ops/security-audit	http_route	hermes_cli/web_routers/ops.py	none		
+route:POST /api/ops/prompt-size	http_route	hermes_cli/web_routers/status.py	partial	crates/gateway/src/api_server/dashboard/{ops,actions,mod}.rs	dashboard ops/security/egress/actions routes with bounded in-memory action store and redaction; debug-share upload 501, OSV/venv scan and backup/hooks routes remain open; crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/ops/security-audit	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/{ops,actions,mod}.rs	dashboard ops/security/egress/actions routes with bounded in-memory action store and redaction; debug-share upload 501, OSV/venv scan and backup/hooks routes remain open; crates/gateway/DASHBOARD_PARITY.md
 route:POST /api/ops/transfer/chunk	http_route	hermes_cli/web_routers/transfer.py	none		
 route:POST /api/ops/transfer/restore	http_route	hermes_cli/web_routers/transfer.py	none		
 route:POST /api/pairing/approve	http_route	hermes_cli/web_routers/ops.py	none		
 route:POST /api/pairing/clear-pending	http_route	hermes_cli/web_routers/ops.py	none		
 route:POST /api/pairing/revoke	http_route	hermes_cli/web_routers/ops.py	none		
 route:POST /api/platforms/{platform}/events	http_route	gateway/platforms/api_server.py	none		
-route:POST /api/profiles	http_route	hermes_cli/web_routers/profiles.py	none		
-route:POST /api/profiles/active	http_route	hermes_cli/web_routers/profiles.py	none		
-route:POST /api/profiles/import	http_route	hermes_cli/web_routers/profiles.py	none		
+route:POST /api/profiles	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/profiles/active	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/profiles/import	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
 route:POST /api/profiles/sessions/pull-requests	http_route	hermes_cli/web_routers/profiles.py	none		
 route:POST /api/profiles/{name}/describe-auto	http_route	hermes_cli/web_routers/profiles.py	none		
-route:POST /api/profiles/{name}/export	http_route	hermes_cli/web_routers/profiles.py	none		
+route:POST /api/profiles/{name}/export	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
 route:POST /api/profiles/{name}/open-terminal	http_route	hermes_cli/web_routers/profiles.py	none		
-route:POST /api/providers/custom-endpoints	http_route	hermes_cli/web_routers/config_env.py	none		
-route:POST /api/providers/custom-endpoints/validate	http_route	hermes_cli/web_routers/config_env.py	none		
-route:POST /api/providers/custom-endpoints/{endpoint_id}/activate	http_route	hermes_cli/web_routers/config_env.py	none		
-route:POST /api/providers/oauth/{provider_id}/start	http_route	hermes_cli/web_routers/oauth.py	none		
-route:POST /api/providers/oauth/{provider_id}/submit	http_route	hermes_cli/web_routers/oauth.py	none		
-route:POST /api/providers/validate	http_route	hermes_cli/web_routers/config_env.py	none		
-route:POST /api/sessions	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs; crates/sqlite/src/session_resources.rs	creates session with validation/title/source/system prompt; tombstone/deleted-id fence; tests sessions_crud_messages_fork_and_deleted_id_fence
-route:POST /api/sessions/bulk-delete	http_route	hermes_cli/web_routers/sessions.py	none		
-route:POST /api/sessions/import	http_route	hermes_cli/web_routers/sessions.py	none		
-route:POST /api/sessions/owner-backfill	http_route	hermes_cli/web_routers/sessions.py	none		
-route:POST /api/sessions/prune	http_route	hermes_cli/web_routers/sessions.py	none		
-route:POST /api/sessions/{session_id}/chat	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs; crates/gateway/src/api_server/dashboard/mod.rs	sync session chat with model lock and idempotency replay; tests session_chat_model_lock_and_idempotency_replay; route overrides/reasoning/service tier/approval answer gaps in DASHBOARD_PARITY.md
-route:POST /api/sessions/{session_id}/chat/stream	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs; crates/gateway/src/api_server/dashboard/mod.rs	SSE session chat with run/tool/approval events, keepalive and cancel; tests session_chat_stream_emits_ordered_events_and_done, gateway_dashboard; UI approvals/model options open
-route:POST /api/sessions/{session_id}/fork	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs; crates/sqlite/src/session_resources.rs	forks a stored session with lineage metadata; tests sessions_crud_messages_fork_and_deleted_id_fence
-route:POST /api/sessions/{session_id}/model	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/sessions.rs	model lock persistence/confirm flow for session chat; tests session_chat_model_lock_and_idempotency_replay
-route:POST /api/skills	http_route	hermes_cli/web_routers/skills.py	none		
+route:POST /api/providers/custom-endpoints	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:POST /api/providers/custom-endpoints/validate	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:POST /api/providers/custom-endpoints/{endpoint_id}/activate	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:POST /api/providers/oauth/{provider_id}/start	http_route	hermes_cli/web_routers/oauth.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:POST /api/providers/oauth/{provider_id}/submit	http_route	hermes_cli/web_routers/oauth.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:POST /api/providers/validate	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{providers_admin,custom_providers_admin}.rs	provider OAuth/custom-endpoint admin route (curated catalog/device flow/validation/activation); xAI/MiniMax/Codex guidance, PKCE submit and Nous guest poll gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:POST /api/sessions	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/sessions/bulk-delete	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/sessions/import	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/sessions/owner-backfill	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/sessions/prune	http_route	hermes_cli/web_routers/sessions.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/sessions/{session_id}/chat	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/sessions/{session_id}/chat/stream	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/sessions/{session_id}/fork	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/sessions/{session_id}/model	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/{sessions.rs,dashboard/}	dashboard/API session route slice (listing/search/create/messages/timeline/fork/chat/export/import/prune/bulk/status/receipts); bounded projection/authority gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/skills	http_route	hermes_cli/web_routers/skills.py	partial	crates/gateway/src/api_server/dashboard/{mod,skills_admin}.rs; crates/tools/src/	dashboard skills listing/content/create/update/delete/toggle/lock/trust/taps routes via skill_manage guards/scanner; hub REST/search/install and prompt-cache provenance gaps in crates/gateway/DASHBOARD_PARITY.md
 route:POST /api/skills/hub/install	http_route	hermes_cli/web_routers/skills.py	none		
 route:POST /api/skills/hub/uninstall	http_route	hermes_cli/web_routers/skills.py	none		
 route:POST /api/skills/hub/update	http_route	hermes_cli/web_routers/skills.py	none		
@@ -327,8 +336,12 @@ route:POST /api/webapp-access/start	http_route	hermes_cli/web_routers/webapp_acc
 route:POST /api/webapp-access/stop	http_route	hermes_cli/web_routers/webapp_access.py	none		
 route:POST /api/webapp/socket-ticket	http_route	hermes_cli/web_routers/webapp.py	none		
 route:POST /api/webapp/window-ticket	http_route	hermes_cli/web_routers/webapp.py	none		
-route:POST /api/webhooks	http_route	hermes_cli/web_routers/ops.py	none		
-route:POST /api/webhooks/enable	http_route	hermes_cli/web_routers/ops.py	none		
+route:POST /api/webhooks	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/webhooks.rs; crates/gateway/src/webhook/subscriptions.rs	dashboard webhook subscription admin with secret-once/signature pin validation and atomic store; needs_restart does not spawn restart; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /api/webhooks/enable	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/webhooks.rs; crates/gateway/src/webhook/subscriptions.rs	dashboard webhook subscription admin with secret-once/signature pin validation and atomic store; needs_restart does not spawn restart; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /auth/logout	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/{mod,oidc}.rs	revokes in-memory session, clears cookies, best-effort OIDC revocation; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /auth/native/refresh	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/oidc.rs	native refresh token rotation with session_expired/unreachable handling; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /auth/native/token	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/oidc.rs	one-time gateway code redemption for bearer session; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:POST /auth/password-login	http_route	hermes_cli/dashboard_auth/routes.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	token-provider password login with throttling/audit; plugin/basic providers open; crates/gateway/DASHBOARD_PARITY.md
 route:POST /p/{profile}/webhooks/{route_name}	http_route	gateway/platforms/webhook.py	none		
 route:POST /v1/chat/completions	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs; crates/gateway/src/api_server/sessions.rs	buffered/streamed chat completions with shared run cap, idempotency and durable usage; bounded surface in parity.md
 route:POST /v1/responses	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/responses.rs; crates/sqlite/src/response_store.rs	buffered/SSE Responses API with durable response store, previous_response_id/conversation chaining, keyed idempotency and approval registry wiring; canonical admission settlement and some upstream metadata remain open; tests crates/cli/tests/gateway_responses.rs
@@ -343,8 +356,8 @@ route:POST /v1/runs/{run_id}/resolve-unknown	http_route	gateway/platforms/api_se
 route:POST /v1/runs/{run_id}/steer	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/runs.rs	queues steer text delivered after the next tool batch or on terminal event; refusal shapes tested in gateway_runs.rs
 route:POST /v1/runs/{run_id}/stop	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/runs.rs	cancels a run with owned/room stop authorization; tests gateway_runs.rs
 route:POST /webapp/window-session	http_route	hermes_cli/web_routers/webapp.py	none		
-route:POST /webhooks/{route_name}	http_route	gateway/platforms/webhook.py	partial	crates/gateway/src/webhook.rs	reachable from: `hermes gateway`
-route:PUT /api/config	http_route	hermes_cli/web_routers/config_env.py	none		
+route:POST /webhooks/{route_name}	http_route	gateway/platforms/webhook.py	partial	crates/gateway/src/webhook.rs	webhook ingress with signatures/filters/coalescing/route scripts/cron triggers/outbound mirror; gaps in docs/parity/WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+route:PUT /api/config	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/config_admin.rs	dashboard partial config write with redaction/placeholder/schema checks and atomic replace; raw YAML/credential mirroring gaps in crates/gateway/DASHBOARD_PARITY.md
 route:PUT /api/config/raw	http_route	hermes_cli/web_routers/analytics.py	none		
 route:PUT /api/cron/jobs/{job_id}	http_route	hermes_cli/web_routers/cron.py	none		
 route:PUT /api/curator/paused	http_route	hermes_cli/web_routers/status.py	none		
@@ -355,33 +368,33 @@ route:PUT /api/dashboard/theme	http_route	hermes_cli/web_routers/dashboard_ui.py
 route:PUT /api/delegation/backend	http_route	hermes_cli/web_routers/delegation.py	none		
 route:PUT /api/delegation/backends/model_map	http_route	hermes_cli/web_routers/delegation.py	none		
 route:PUT /api/delegation/backends/profile_routes	http_route	hermes_cli/web_routers/delegation.py	none		
-route:PUT /api/env	http_route	hermes_cli/web_routers/config_env.py	none		
+route:PUT /api/env	http_route	hermes_cli/web_routers/config_env.py	partial	crates/gateway/src/api_server/dashboard/{mod,config_admin,env}.rs	dashboard config/env read-write with dry-run/redaction/managed denylist/reveal audit and schema validation; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:PUT /api/learning/node	http_route	hermes_cli/web_routers/status.py	none		
 route:PUT /api/mcp/servers	http_route	hermes_cli/web_routers/mcp.py	none		
 route:PUT /api/mcp/servers/{name}/enabled	http_route	hermes_cli/web_routers/mcp.py	none		
-route:PUT /api/memory/provider	http_route	hermes_cli/web_routers/ops.py	none		
-route:PUT /api/memory/providers/{name}/config	http_route	hermes_cli/web_routers/memory_providers.py	none		
+route:PUT /api/memory/provider	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/{memory,memory_runtime}.rs	dashboard memory provider status/select/reset/config/setup/OAuth seam routes; provider code loading/Python dependency prep/OAuth flow execution gaps in docs/parity/MEMORY_PROVIDERS_PARITY.md
+route:PUT /api/memory/providers/{name}/config	http_route	hermes_cli/web_routers/memory_providers.py	partial	crates/gateway/src/api_server/dashboard/{memory,memory_runtime}.rs	dashboard memory provider status/select/reset/config/setup/OAuth seam routes; provider code loading/Python dependency prep/OAuth flow execution gaps in docs/parity/MEMORY_PROVIDERS_PARITY.md
 route:PUT /api/messaging/platforms/{platform_id}	http_route	hermes_cli/web_routers/messaging.py	none		
-route:PUT /api/model/moa	http_route	hermes_cli/web_routers/models.py	none		
-route:PUT /api/profiles/{name}/description	http_route	hermes_cli/web_routers/profiles.py	none		
+route:PUT /api/model/moa	http_route	hermes_cli/web_routers/models.py	partial	crates/gateway/src/api_server/dashboard/{models_admin,providers_admin,custom_providers_admin}.rs	dashboard model/provider admin route with cached catalog/metadata/pricing/pool/usage summaries; gaps in crates/gateway/DASHBOARD_PARITY.md and docs/parity/MODEL_CATALOG_DEPTH_PARITY.md
+route:PUT /api/profiles/{name}/description	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
 route:PUT /api/profiles/{name}/model	http_route	hermes_cli/web_routers/profiles.py	none		
-route:PUT /api/profiles/{name}/soul	http_route	hermes_cli/web_routers/profiles.py	none		
+route:PUT /api/profiles/{name}/soul	http_route	hermes_cli/web_routers/profiles.py	partial	crates/gateway/src/api_server/dashboard/profiles_admin.rs	dashboard profile list/create/clone/rename/delete/active/soul/description/export/import/desktop-overlay routes with dry-run guards; model pinning/describe-auto/wrapper aliases/multiplexer hot-serving gaps in crates/gateway/DASHBOARD_PARITY.md
 route:PUT /api/shared-metrics/consent	http_route	hermes_cli/web_routers/shared_metrics.py	none		
-route:PUT /api/skills/content	http_route	hermes_cli/web_routers/skills.py	none		
-route:PUT /api/skills/lock	http_route	hermes_cli/web_routers/skills.py	none		
-route:PUT /api/skills/toggle	http_route	hermes_cli/web_routers/skills.py	none		
-route:PUT /api/tools/terminal/backend	http_route	hermes_cli/web_routers/tools.py	none		
-route:PUT /api/tools/toolsets/{name}	http_route	hermes_cli/web_routers/tools.py	none		
+route:PUT /api/skills/content	http_route	hermes_cli/web_routers/skills.py	partial	crates/gateway/src/api_server/dashboard/{mod,skills_admin}.rs; crates/tools/src/	dashboard skills listing/content/create/update/delete/toggle/lock/trust/taps routes via skill_manage guards/scanner; hub REST/search/install and prompt-cache provenance gaps in crates/gateway/DASHBOARD_PARITY.md
+route:PUT /api/skills/lock	http_route	hermes_cli/web_routers/skills.py	partial	crates/gateway/src/api_server/dashboard/{mod,skills_admin}.rs; crates/tools/src/	dashboard skills listing/content/create/update/delete/toggle/lock/trust/taps routes via skill_manage guards/scanner; hub REST/search/install and prompt-cache provenance gaps in crates/gateway/DASHBOARD_PARITY.md
+route:PUT /api/skills/toggle	http_route	hermes_cli/web_routers/skills.py	partial	crates/gateway/src/api_server/dashboard/{mod,skills_admin}.rs; crates/tools/src/	dashboard skills listing/content/create/update/delete/toggle/lock/trust/taps routes via skill_manage guards/scanner; hub REST/search/install and prompt-cache provenance gaps in crates/gateway/DASHBOARD_PARITY.md
+route:PUT /api/tools/terminal/backend	http_route	hermes_cli/web_routers/tools.py	partial	crates/gateway/src/api_server/dashboard/{mod,tools_admin}.rs	dashboard toolset enable/disable, terminal backend selection and read-only listing; provider/env/model panel writes and post-setup action background route remain gaps; crates/gateway/DASHBOARD_PARITY.md
+route:PUT /api/tools/toolsets/{name}	http_route	hermes_cli/web_routers/tools.py	partial	crates/gateway/src/api_server/dashboard/{mod,tools_admin}.rs	dashboard toolset enable/disable, terminal backend selection and read-only listing; provider/env/model panel writes and post-setup action background route remain gaps; crates/gateway/DASHBOARD_PARITY.md
 route:PUT /api/tools/toolsets/{name}/env	http_route	hermes_cli/web_routers/tools.py	none		
 route:PUT /api/tools/toolsets/{name}/model	http_route	hermes_cli/web_routers/tools.py	none		
 route:PUT /api/tools/toolsets/{name}/provider	http_route	hermes_cli/web_routers/tools.py	none		
-route:PUT /api/webhooks/{name}/enabled	http_route	hermes_cli/web_routers/ops.py	none		
+route:PUT /api/webhooks/{name}/enabled	http_route	hermes_cli/web_routers/ops.py	partial	crates/gateway/src/api_server/dashboard/webhooks.rs; crates/gateway/src/webhook/subscriptions.rs	dashboard webhook subscription admin with secret-once/signature pin validation and atomic store; needs_restart does not spawn restart; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:WEBSOCKET /api/audio/speak-stream	http_route	hermes_cli/web_routers/audio.py	none		
 route:WEBSOCKET /api/audio/transcribe-stream	http_route	hermes_cli/web_routers/audio.py	none		
-route:WEBSOCKET /api/console	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	reachable from: the dashboard; gaps in crates/gateway/DASHBOARD_PARITY.md
-route:WEBSOCKET /api/display/ws	http_route	hermes_cli/web_routers/display.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	reachable from: the dashboard; gaps in crates/gateway/DASHBOARD_PARITY.md
-route:WEBSOCKET /api/events	http_route	hermes_cli/web_routers/chat_ws.py	none		
+route:WEBSOCKET /api/console	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/{ws,pty,console,event_relay}.rs	dashboard WebSocket route ported to bounded slice (auth ticket/profile scoping, frame caps, replay/reaping); gaps in crates/gateway/DASHBOARD_PARITY.md and docs/parity/DASHBOARD_PTY_RELAY_PARITY.md
+route:WEBSOCKET /api/display/ws	http_route	hermes_cli/web_routers/display.py	none		desktop display WebSocket/lease bridge is not ported; docs/parity/DASHBOARD_PTY_RELAY_PARITY.md
+route:WEBSOCKET /api/events	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/{ws,pty,console,event_relay}.rs	dashboard WebSocket route ported to bounded slice (auth ticket/profile scoping, frame caps, replay/reaping); gaps in crates/gateway/DASHBOARD_PARITY.md and docs/parity/DASHBOARD_PTY_RELAY_PARITY.md
 route:WEBSOCKET /api/host-terminal	http_route	hermes_cli/web_routers/webapp.py	none		
-route:WEBSOCKET /api/pty	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	reachable from: the dashboard; gaps in crates/gateway/DASHBOARD_PARITY.md
-route:WEBSOCKET /api/pub	http_route	hermes_cli/web_routers/chat_ws.py	none		
-route:WEBSOCKET /api/ws	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	reachable from: the dashboard; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:WEBSOCKET /api/pty	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/{ws,pty,console,event_relay}.rs	dashboard WebSocket route ported to bounded slice (auth ticket/profile scoping, frame caps, replay/reaping); gaps in crates/gateway/DASHBOARD_PARITY.md and docs/parity/DASHBOARD_PTY_RELAY_PARITY.md
+route:WEBSOCKET /api/pub	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/{ws,pty,console,event_relay}.rs	dashboard WebSocket route ported to bounded slice (auth ticket/profile scoping, frame caps, replay/reaping); gaps in crates/gateway/DASHBOARD_PARITY.md and docs/parity/DASHBOARD_PTY_RELAY_PARITY.md
+route:WEBSOCKET /api/ws	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/{ws,pty,console,event_relay}.rs	dashboard WebSocket route ported to bounded slice (auth ticket/profile scoping, frame caps, replay/reaping); gaps in crates/gateway/DASHBOARD_PARITY.md and docs/parity/DASHBOARD_PTY_RELAY_PARITY.md
