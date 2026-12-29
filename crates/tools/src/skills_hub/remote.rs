@@ -53,9 +53,9 @@ fn env_value(name: &str) -> Option<String> {
         })
 }
 
-#[derive(Clone, Debug)]
 type SourceDoneCallback<'a> = &'a (dyn Fn(&str, usize) + Sync);
 
+#[derive(Clone, Debug)]
 pub struct HubSettings {
     pub api_base: String,
     pub raw_base: String,
