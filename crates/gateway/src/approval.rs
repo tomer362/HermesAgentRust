@@ -141,13 +141,7 @@ impl ApprovalAuthority {
                 .iter()
                 .any(|approver| approver != "*" && approver == id)
         };
-        let admin = |id: &str| {
-            !id.is_empty()
-                && self
-                    .all_admins(admin_ids)
-                    .iter()
-                    .any(|candidate| *candidate == id)
-        };
+        let admin = |id: &str| !id.is_empty() && self.all_admins(admin_ids).contains(&id);
         let requester = self.requester_id.trim();
         if self.approvers_only && !commands.is_empty() {
             // A requester (including a peer bot) is not implicitly an approver. A wildcard is
@@ -298,24 +292,21 @@ pub fn authority_for_source(profile_root: &Path, source: &SessionSource) -> Appr
         approvers: authority.approvers,
         ..ApprovalAuthority::default()
     };
-    if let Ok(config) = hermes_config::profile_config::read_config(profile_root)
+    if let Some(config) = hermes_config::profile_config::read_config(profile_root)
         .ok()
         .and_then(|raw| hermes_config::document::merged_config(&raw).ok())
-        .ok_or(())
-    {
-        if let Ok(Some(value)) =
+        && let Ok(Some(value)) =
             hermes_config::document::get_path(&config, "approvals.approvers_only")
-        {
-            resolved.approvers_only = match value {
-                Value::Bool(flag) => *flag,
-                Value::String(text) => matches!(
-                    text.trim().to_ascii_lowercase().as_str(),
-                    "true" | "1" | "yes" | "on"
-                ),
-                Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
-                _ => false,
-            };
-        }
+    {
+        resolved.approvers_only = match value {
+            Value::Bool(flag) => *flag,
+            Value::String(text) => matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            ),
+            Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+            _ => false,
+        };
     }
     if let Ok(settings) = crate::settings::GatewaySettings::load(profile_root, &|_| None)
         && let Some(platform) = settings.platform(source.platform.as_str())

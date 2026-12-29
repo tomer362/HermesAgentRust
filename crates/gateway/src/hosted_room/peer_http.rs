@@ -551,9 +551,11 @@ mod tests {
     use axum::{Json, Router};
     use std::sync::{Arc, Mutex};
 
+    type CapturedRequest = (String, String, String, String, Value);
+
     #[derive(Clone, Default)]
     struct Capture {
-        requests: Arc<Mutex<Vec<(String, String, String, String, Value)>>>,
+        requests: Arc<Mutex<Vec<CapturedRequest>>>,
         run_calls: Arc<Mutex<usize>>,
         approve_error: Arc<Mutex<bool>>,
     }

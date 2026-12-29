@@ -45,10 +45,10 @@ impl ProfileRoute {
         if self.bot_profile.as_deref() != normalize_bot_profile(adapter_profile) {
             return false;
         }
-        if let Some(expected) = &self.user_id {
-            if expected.trim().is_empty() || Some(expected.as_str()) != user_id {
-                return false;
-            }
+        if let Some(expected) = &self.user_id
+            && (expected.trim().is_empty() || Some(expected.as_str()) != user_id)
+        {
+            return false;
         }
         if self
             .thread_id
@@ -176,7 +176,7 @@ pub fn parse_profile_routes(config: &Value) -> Vec<ProfileRoute> {
             bot_profile,
         });
     }
-    routes.sort_by(|left, right| right.specificity().cmp(&left.specificity()));
+    routes.sort_by_key(|route| std::cmp::Reverse(route.specificity()));
     routes
 }
 
