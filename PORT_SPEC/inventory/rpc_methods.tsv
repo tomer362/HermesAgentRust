@@ -1,25 +1,25 @@
 id	kind	upstream_source	status	port_ref	notes
-rpc:approval.pending	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:approval.received	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:approval.respond	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
+rpc:approval.pending	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs; crates/rpc/src/server_requests.rs	reachable from: RPC server (stdio/WebSocket); server->client approval queue lookup and response routing; gaps: durable pending projection, coalescing, /approve all queue; see crates/rpc/GAPS.md
+rpc:approval.received	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs; crates/rpc/src/server_requests.rs	reachable from: RPC server; approval receipt events and response-answer fallback; gaps in crates/rpc/GAPS.md
+rpc:approval.respond	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs; crates/rpc/src/server_requests.rs	reachable from: RPC server; responds to pending approval server request; gaps in crates/rpc/GAPS.md
 rpc:billing.state	rpc_method	tui_gateway/methods_session.py	none		
 rpc:billing.step_up	rpc_method	tui_gateway/methods_session.py	none		
-rpc:bot_delivery.list	rpc_method	tui_gateway/methods_bot_relay.py	none		
-rpc:bot_relay.deliver	rpc_method	tui_gateway/methods_bot_relay.py	none		
-rpc:bot_relay.outbox.drain	rpc_method	tui_gateway/methods_bot_relay.py	none		
-rpc:bot_relay.reply	rpc_method	tui_gateway/methods_bot_relay.py	none		
-rpc:bot_relay.roster.sync	rpc_method	tui_gateway/methods_bot_relay.py	none		
+rpc:bot_delivery.list	rpc_method	tui_gateway/methods_bot_relay.py	partial	crates/rpc/src/server.rs; crates/tools/src/messaging/relay.rs	reachable from: RPC server; delivery receipt listing from shared file relay store; live target authority open; gaps in docs/parity/BOT_MODE_PEER_MESSAGING_PARITY.md
+rpc:bot_relay.deliver	rpc_method	tui_gateway/methods_bot_relay.py	partial	crates/rpc/src/server.rs; crates/tools/src/messaging/relay.rs	reachable from: RPC server; validated envelope delivery with fail-closed runtime_unavailable refusal for live target profile; docs/parity/BOT_MODE_PEER_MESSAGING_PARITY.md
+rpc:bot_relay.outbox.drain	rpc_method	tui_gateway/methods_bot_relay.py	partial	crates/rpc/src/server.rs; crates/tools/src/messaging/relay.rs	reachable from: RPC server; shared file relay outbox drain/replay; docs/parity/BOT_MODE_PEER_MESSAGING_PARITY.md
+rpc:bot_relay.reply	rpc_method	tui_gateway/methods_bot_relay.py	partial	crates/rpc/src/server.rs; crates/tools/src/messaging/relay.rs	reachable from: RPC server; idempotent first-wins relay reply; docs/parity/BOT_MODE_PEER_MESSAGING_PARITY.md
+rpc:bot_relay.roster.sync	rpc_method	tui_gateway/methods_bot_relay.py	partial	crates/rpc/src/server.rs; crates/tools/src/messaging/relay.rs	reachable from: RPC server; validated remote roster roundtrip; docs/parity/BOT_MODE_PEER_MESSAGING_PARITY.md
 rpc:browser.manage	rpc_method	tui_gateway/methods_tools.py	none		
-rpc:clarify.lock	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
+rpc:clarify.lock	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs; crates/rpc/src/server_requests.rs	reachable from: RPC server; progressive clarify batch answer locks and cancel; authority/timeout gaps in crates/rpc/GAPS.md
 rpc:cli.exec	rpc_method	tui_gateway/methods_tools.py	none		
 rpc:client.activity	rpc_method	tui_gateway/methods_voice.py	none		
-rpc:client.capabilities	rpc_method	tui_gateway/methods_voice.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	caps parsed with upstream key validation; core emits no server->client requests, client_activity always false and persistence/tickets open; tests gateway.rs
+rpc:client.capabilities	rpc_method	tui_gateway/methods_voice.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	advertises server-request subset (approval/clarify/sudo/secret/vault) and canonical_clarify_batch; client_activity always false, no auth/tickets/persistence or desktop window requests
 rpc:clipboard.paste	rpc_method	tui_gateway/methods_prompt.py	none		
-rpc:command.dispatch	rpc_method	tui_gateway/methods_tools.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:complete.path	rpc_method	tui_gateway/methods_complete.py	none		
-rpc:complete.slash	rpc_method	tui_gateway/methods_complete.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:config.get	rpc_method	tui_gateway/methods_config.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:config.set	rpc_method	tui_gateway/methods_config_set.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
+rpc:command.dispatch	rpc_method	tui_gateway/methods_tools.py	partial	crates/rpc/src/server.rs; crates/rpc/src/commands.rs	reachable from: RPC server; ported built-in slash subset over live session; no slash worker/plugin/skill/bundle processes; gaps in crates/rpc/GAPS.md
+rpc:complete.path	rpc_method	tui_gateway/methods_complete.py	partial	crates/rpc/src/server.rs	reachable from: RPC server; bounded local filesystem/@ directive/path completion without git/fuzzy/plugin @ providers or remote backend listings; gaps in crates/rpc/GAPS.md
+rpc:complete.slash	rpc_method	tui_gateway/methods_complete.py	partial	crates/rpc/src/server.rs; crates/rpc/src/commands.rs	reachable from: RPC server; bounded command/alias/skill completion over ported slash catalog; gaps in crates/rpc/GAPS.md
+rpc:config.get	rpc_method	tui_gateway/methods_config.py	partial	crates/rpc/src/server.rs	reachable from: RPC server; model/reasoning/busy/theme/auto_resume_recent keys; other upstream keys and slash flag semantics open; gaps in crates/rpc/GAPS.md
+rpc:config.set	rpc_method	tui_gateway/methods_config_set.py	partial	crates/rpc/src/server.rs	reachable from: RPC server; model/reasoning/busy/theme scoped writes with session.info and persistence where supported; other keys open; gaps in crates/rpc/GAPS.md
 rpc:connection.respond	rpc_method	tui_gateway/methods_connectors.py	none		
 rpc:connectors.accounts	rpc_method	tui_gateway/methods_connectors_account.py	none		
 rpc:connectors.accounts.remove	rpc_method	tui_gateway/methods_connectors_account.py	none		
@@ -50,8 +50,8 @@ rpc:free_tier.challenge_result	rpc_method	tui_gateway/methods_free_tier.py	none
 rpc:free_tier.claim_nudge	rpc_method	tui_gateway/methods_free_tier.py	none		
 rpc:free_tier.provision	rpc_method	tui_gateway/methods_free_tier.py	none		
 rpc:free_tier.status	rpc_method	tui_gateway/methods_free_tier.py	none		
-rpc:gateway.capabilities	rpc_method	tui_gateway/methods_voice.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	bounded capability response (per_session_exclusive_submit); single-profile backend with no auth/tickets or hosted-room surface; tests gateway.rs
-rpc:groups.capabilities	rpc_method	tui_gateway/methods_groups.py	none		
+rpc:gateway.capabilities	rpc_method	tui_gateway/methods_voice.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	bounded capability response (per_session_exclusive_submit); one profile backend with no auth/tickets or hosted-room surface; gaps in crates/rpc/GAPS.md
+rpc:groups.capabilities	rpc_method	tui_gateway/methods_groups.py	partial	crates/rpc/src/groups.rs; crates/rpc/src/groups_discussion.rs	reachable from: RPC server; groups.* local-store implementation (create/list/state/send/stop/continue/retry/discard/peer/attachments/driver) with RoomLink grants; replication/promote/demote/hosted-room worker and live approval waiter open; gaps in crates/rpc/GAPS.md
 rpc:handoff.fail	rpc_method	tui_gateway/methods_session.py	none		
 rpc:handoff.state	rpc_method	tui_gateway/methods_session.py	none		
 rpc:i18n.catalog	rpc_method	tui_gateway/methods_i18n.py	none		
@@ -65,7 +65,7 @@ rpc:input.detect_drop	rpc_method	tui_gateway/methods_prompt.py	none
 rpc:llm.oneshot	rpc_method	tui_gateway/methods_session.py	none		
 rpc:machine.facts	rpc_method	tui_gateway/methods_machine.py	none		
 rpc:model.disconnect	rpc_method	tui_gateway/methods_complete.py	none		
-rpc:model.options	rpc_method	tui_gateway/methods_complete.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
+rpc:model.options	rpc_method	tui_gateway/methods_complete.py	partial	crates/rpc/src/server.rs; crates/providers/src/catalog.rs	reachable from: RPC server; static canonical provider catalog with curated models and env credential flags; no live model catalog/pricing probe; gaps in crates/rpc/GAPS.md
 rpc:model.save_key	rpc_method	tui_gateway/methods_complete.py	none		
 rpc:onboarding.set_run	rpc_method	tui_gateway/methods_onboarding.py	none		
 rpc:onboarding.skip	rpc_method	tui_gateway/methods_onboarding.py	none		
@@ -81,29 +81,29 @@ rpc:profiles.create	rpc_method	tui_gateway/methods_profiles.py	none
 rpc:project.facts	rpc_method	tui_gateway/methods_session.py	none		
 rpc:prompt.background	rpc_method	tui_gateway/methods_prompt.py	none		
 rpc:prompt.btw	rpc_method	tui_gateway/methods_prompt.py	none		
-rpc:prompt.submit	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	streams fixture/provider turns as message/tool events with replay; busy sessions answer 4009 (no queue/steer/redirect admission), rewind/seed messages unsupported, display/voice/attachments ignored; tests websocket_chat_streams_runtime_fixture_and_replays_events, websocket_chat_stop_steer_busy_and_idempotency
-rpc:request.answer	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:session.active_list	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	lists live/active sessions; snapshot fields (inflight/queued/pending_approval/todo/auto_continue) absent; test websocket_chat_streams_runtime_fixture_and_replays_events
-rpc:session.archive	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:session.branch_stored	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:session.close	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	returns upstream {closed, messages: []} shape; omits plugin finalize messages; tests gateway.rs
+rpc:prompt.submit	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	streams fixture/provider turns with replay; busy admission honors queued/steer display modes and server FIFO; default interrupt 4009 refusal; truncation/rewind unsupported; gaps in crates/rpc/GAPS.md
+rpc:request.answer	rpc_method	tui_gateway/methods_prompt.py	partial	crates/rpc/src/server.rs; crates/rpc/src/server_requests.rs	reachable from: RPC server; answers pending server->client request (approval/clarify/sudo/secret/vault) by id; gaps in crates/rpc/GAPS.md
+rpc:session.active_list	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	lists live/active sessions; snapshot fields remain simplified; gaps in crates/rpc/GAPS.md
+rpc:session.archive	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	persists archive flag on stored/live row; no compression-lineage cascade; gaps in crates/rpc/GAPS.md
+rpc:session.branch_stored	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	forks a stored parent with lineage metadata; tool/reasoning sidecars and display metadata not copied; gaps in crates/rpc/GAPS.md
+rpc:session.close	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	returns {closed, messages} and runs on_session_finalize plugin/hook messages; lifecycle gaps in crates/rpc/GAPS.md
 rpc:session.compress	rpc_method	tui_gateway/methods_session.py	none		
-rpc:session.control	rpc_method	tui_gateway/methods_session_control.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:session.control.read	rpc_method	tui_gateway/methods_session_control.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:session.create	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	creates a stored/live session with title/model/provider/cwd/source; rejects non-empty seed messages and parent_session_id branching; accepts and ignores extras (cols, hidden, room_plumbing, ...); tests gateway.rs
-rpc:session.delete	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	deletes SQLite rows with upstream active-session 4023 and missing 4007 codes; no transcript/media directory or onboarding cleanup; tests gateway.rs
+rpc:session.control	rpc_method	tui_gateway/methods_session_control.py	partial	crates/rpc/src/server.rs; crates/runtime/src/goal.rs	persisted goal/loop/heartbeat control subset including gates/wait barriers; gateway pollers/cross-process routes open; docs/parity/AUX_GOAL_DRIVERS_PARITY.md
+rpc:session.control.read	rpc_method	tui_gateway/methods_session_control.py	partial	crates/rpc/src/server.rs; crates/runtime/src/goal.rs	goal/loop/heartbeat control snapshot subset; gaps in docs/parity/AUX_GOAL_DRIVERS_PARITY.md
+rpc:session.create	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	creates stored/live session with title/model/provider/cwd/source/idempotency/pending state; rejects seed messages/parent lineage; extras ignored; gaps in crates/rpc/GAPS.md
+rpc:session.delete	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	deletes SQLite rows with active-session 4023 and missing 4007 codes; no transcript/media or onboarding cleanup; gaps in crates/rpc/GAPS.md
 rpc:session.events.since	rpc_method	tui_gateway/methods_session.py	done	crates/rpc/src/server.rs; crates/rpc/src/replay.rs	bounded per-session monotonic seq replay ring (512 events/session, 64 sessions, 4 MiB/session, 64 MiB process) matching upstream limits; tests gateway.rs
 rpc:session.events.stats	rpc_method	tui_gateway/methods_session.py	done	crates/rpc/src/server.rs; crates/rpc/src/replay.rs	reports bounded replay ring statistics; test websocket_chat_streams_runtime_fixture_and_replays_events
 rpc:session.foreign.import	rpc_method	tui_gateway/methods_session_foreign.py	none		
 rpc:session.foreign.list	rpc_method	tui_gateway/methods_session_foreign.py	none		
 rpc:session.foreign.preview	rpc_method	tui_gateway/methods_session_foreign.py	none		
-rpc:session.interrupt	rpc_method	tui_gateway/methods_session_interrupt.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	cancels a running live turn (stop path); busy admission remains a 4009 refusal and no queue/redirect is provided; test websocket_chat_stop_steer_busy_and_idempotency
-rpc:session.list	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	store-backed human-facing rows only; include_hidden ignored, started_at is last-active, compression lineage/resolved_id and session.most_recent not implemented; tests gateway.rs
-rpc:session.most_recent	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:session.resume	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	cold/live snapshots reuse stored prompts and pinned tools; lazy/defer_history/eager_build ignored; inflight/queued/pending_approval/open_requests/todo_state/auto_continue absent and live turn snapshots lag; tests gateway.rs
-rpc:session.set_hidden	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:session.title	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
-rpc:session.workspace.move	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
+rpc:session.interrupt	rpc_method	tui_gateway/methods_session_interrupt.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	cancels a running live turn and clears queued prompts; gaps in crates/rpc/GAPS.md
+rpc:session.list	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	store-backed human-facing rows with include_hidden/include_archived filters and pinned/archived projection; lineage/cursor/canonical picker query open; gaps in crates/rpc/GAPS.md
+rpc:session.most_recent	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	store-backed recent session lookup; folds errors to null; gaps in crates/rpc/GAPS.md
+rpc:session.resume	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	cold/live snapshots project open_requests/pending_approval/todo_state; inflight/queued/auto_continue absent; lazy/defer flags ignored; gaps in crates/rpc/GAPS.md
+rpc:session.set_hidden	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	persists hidden flag for stored/live rows; no lineage cascade; gaps in crates/rpc/GAPS.md
+rpc:session.title	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	show/set/resolve stored and live titles with conflict validation; gaps in crates/rpc/GAPS.md
+rpc:session.workspace.move	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/rpc/GAPS.md	persists workspace move; gaps in crates/rpc/GAPS.md
 rpc:setup.runtime_check	rpc_method	tui_gateway/methods_config.py	none		
 rpc:setup.status	rpc_method	tui_gateway/methods_config.py	none		
 rpc:shared_metrics.desktop_daily	rpc_method	tui_gateway/methods_shared_metrics.py	none		
@@ -118,25 +118,25 @@ rpc:shared_metrics.startup_latency	rpc_method	tui_gateway/methods_shared_metrics
 rpc:shared_metrics.status	rpc_method	tui_gateway/methods_shared_metrics.py	none		
 rpc:shared_metrics.update_run	rpc_method	tui_gateway/methods_shared_metrics.py	none		
 rpc:shell.exec	rpc_method	tui_gateway/methods_tools.py	none		
-rpc:slash.exec	rpc_method	tui_gateway/methods_tools.py	partial	crates/rpc/src/server.rs	reachable from: the RPC server (stdio, WebSocket); gaps in crates/rpc/GAPS.md
+rpc:slash.exec	rpc_method	tui_gateway/methods_tools.py	partial	crates/rpc/src/server.rs; crates/rpc/src/commands.rs	reachable from: RPC server; ported built-in slash subset incl. goal/loop/heartbeat/cron/rollback/branch; /compress returns bounded refusal; gaps in crates/rpc/GAPS.md
 rpc:spawn_tree.list	rpc_method	tui_gateway/methods_session.py	none		
 rpc:spawn_tree.load	rpc_method	tui_gateway/methods_session.py	none		
 rpc:spawn_tree.save	rpc_method	tui_gateway/methods_session.py	none		
-rpc:subagent.interrupt	rpc_method	tui_gateway/methods_subagents.py	none		
-rpc:subagent.list	rpc_method	tui_gateway/methods_subagents.py	none		
-rpc:subagent.roster	rpc_method	tui_gateway/methods_subagents.py	none		
-rpc:subagent.steer	rpc_method	tui_gateway/methods_session.py	none		
-rpc:subagent.tail	rpc_method	tui_gateway/methods_subagents.py	none		
+rpc:subagent.interrupt	rpc_method	tui_gateway/methods_subagents.py	partial	crates/rpc/src/server.rs; crates/runtime/src/subagent.rs	reachable from: RPC server; live background subagent hard interrupt; docs/parity/SUBAGENT_DELEGATION_PARITY.md
+rpc:subagent.list	rpc_method	tui_gateway/methods_subagents.py	partial	crates/rpc/src/server.rs; crates/runtime/src/subagent.rs; crates/sqlite/src/lib.rs	reachable from: RPC server; live registry snapshots plus persisted SQLite status rows; docs/parity/SUBAGENT_DELEGATION_PARITY.md
+rpc:subagent.roster	rpc_method	tui_gateway/methods_subagents.py	partial	crates/rpc/src/server.rs; crates/runtime/src/subagent.rs	reachable from: RPC server; per-session live counts and status; docs/parity/SUBAGENT_DELEGATION_PARITY.md
+rpc:subagent.steer	rpc_method	tui_gateway/methods_session.py	partial	crates/rpc/src/server.rs; crates/runtime/src/subagent.rs	reachable from: RPC server; bounded steering queues for background subagents; docs/parity/SUBAGENT_DELEGATION_PARITY.md
+rpc:subagent.tail	rpc_method	tui_gateway/methods_subagents.py	partial	crates/rpc/src/server.rs; crates/runtime/src/subagent.rs	reachable from: RPC server; bounded transcript tails; docs/parity/SUBAGENT_DELEGATION_PARITY.md
 rpc:subscription.preview	rpc_method	tui_gateway/methods_session.py	none		
 rpc:system.battery	rpc_method	tui_gateway/methods_tools.py	none		
-rpc:vault.add	rpc_method	tui_gateway/methods_vault.py	none		
-rpc:vault.list	rpc_method	tui_gateway/methods_vault.py	none		
-rpc:vault.lock	rpc_method	tui_gateway/methods_vault.py	none		
-rpc:vault.preview.fill	rpc_method	tui_gateway/methods_vault.py	none		
-rpc:vault.remove	rpc_method	tui_gateway/methods_vault.py	none		
-rpc:vault.source.set	rpc_method	tui_gateway/methods_vault.py	none		
-rpc:vault.sources	rpc_method	tui_gateway/methods_vault.py	none		
-rpc:vault.unlock	rpc_method	tui_gateway/methods_vault.py	none		
+rpc:vault.add	rpc_method	tui_gateway/methods_vault.py	partial	crates/rpc/src/vault.rs; crates/config/src/vault/	reachable from: RPC server; validates through VaultStore items, scrubs secrets from errors; port crypto format differs from upstream Fernet; gaps in docs/parity/SECRETS_VAULT_PARITY.md
+rpc:vault.list	rpc_method	tui_gateway/methods_vault.py	partial	crates/rpc/src/vault.rs; crates/config/src/vault/	reachable from: RPC server; metadata across local vault and unlocked managers; gaps in docs/parity/SECRETS_VAULT_PARITY.md
+rpc:vault.lock	rpc_method	tui_gateway/methods_vault.py	partial	crates/rpc/src/vault.rs; crates/config/src/vault/	reachable from: RPC server; lock one/all managers and local vault marker; no process-session unlock token; gaps in docs/parity/SECRETS_VAULT_PARITY.md
+rpc:vault.preview.fill	rpc_method	tui_gateway/methods_vault.py	partial	crates/rpc/src/vault.rs; crates/config/src/vault/	reachable from: RPC server; guarded preview fill via injectable page backend; trusted CDP typing/confirmation gaps in docs/parity/SECRETS_VAULT_PARITY.md
+rpc:vault.remove	rpc_method	tui_gateway/methods_vault.py	partial	crates/rpc/src/vault.rs; crates/config/src/vault/	removes vault item by id returning {removed: bool}; reachable from: RPC server; docs/parity/SECRETS_VAULT_PARITY.md
+rpc:vault.source.set	rpc_method	tui_gateway/methods_vault.py	partial	crates/rpc/src/vault.rs; crates/config/src/vault/	reachable from: RPC server; toggles vault.<name>.enabled and locks manager when disabling; gaps in docs/parity/SECRETS_VAULT_PARITY.md
+rpc:vault.sources	rpc_method	tui_gateway/methods_vault.py	partial	crates/rpc/src/vault.rs; crates/config/src/vault/	reachable from: RPC server; external manager status/unlocked state; gaps in docs/parity/SECRETS_VAULT_PARITY.md
+rpc:vault.unlock	rpc_method	tui_gateway/methods_vault.py	partial	crates/rpc/src/vault.rs; crates/config/src/vault/	reachable from: RPC server; per-session manager unlock consuming master password; interactive unlock prompt cards/UI gaps in docs/parity/SECRETS_VAULT_PARITY.md
 rpc:verification.status	rpc_method	tui_gateway/methods_session.py	none		
 rpc:voice.record	rpc_method	tui_gateway/methods_voice.py	none		
 rpc:voice.toggle	rpc_method	tui_gateway/methods_voice.py	none		

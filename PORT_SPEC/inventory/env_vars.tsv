@@ -7,7 +7,7 @@ env:A2A_PROVIDER_URL	env_var	plugins/platforms/a2a/protocol.py	none
 env:A2A_REPLY_TIMEOUT	env_var	plugins/platforms/a2a/adapter.py	none		
 env:AA_API_KEY	env_var	scripts/aa_quality_sync.py	none		
 env:AI_AGENT	env_var	gateway/run.py (+1 more)	none		
-env:AI_GATEWAY_API_KEY	env_var	hermes_cli/model_setup_flows.py	none		
+env:AI_GATEWAY_API_KEY	env_var	hermes_cli/model_setup_flows.py	partial	crates/providers/src/profiles/ai_gateway.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:ALPHA_VANTAGE_KEY	env_var	optional-skills/finance/stocks/scripts/stocks_client.py	none		
 env:ANTHROPIC_API_KEY	env_var	optional-skills/security/godmode/scripts/auto_jailbreak.py	partial	crates/providers/src/auxiliary.rs; crates/providers/src/pool.rs	main route/auxiliary credential lookup and pool resolution; official-host scoping; tests provider.rs, auth_pool.rs
 env:ANTHROPIC_TOKEN	env_var	hermes_cli/auth.py:211 (+ agent/anthropic_credentials.py:886)	partial	crates/providers/src/model/anthropic.rs; crates/providers/src/registry.rs	OAuth/setup token: ambient key for the official Anthropic endpoint (resolve_anthropic_token order, before ANTHROPIC_API_KEY) and a builtin route credential; sent as Bearer + claude-code/oauth betas (model/anthropic.rs); Claude Code credentials file/keychain read as the last fallback (oauth/anthropic.rs, honours auth.adopt_external_logins)
@@ -20,27 +20,27 @@ env:API_TIMEOUT_SECONDS	env_var	optional-skills/mcp/fastmcp/templates/api_wrappe
 env:API_TOKEN	env_var	optional-skills/mcp/fastmcp/templates/api_wrapper.py	none		
 env:APPDATA	env_var	approval/detection/home_fold.py (+1 more)	none		
 env:APPLE_SIGNING_IDENTITY	env_var	hermes_cli/main_desktop.py	none		
-env:ARCEEAI_API_KEY	env_var	.env.example	none		
-env:ARCEE_BASE_URL	env_var	.env.example	none		
-env:AWS_BEARER_TOKEN_BEDROCK	env_var	agent/bedrock_adapter.py	none		
-env:AWS_EC2_METADATA_DISABLED	env_var	hermes_cli/doctor_connectivity.py	none		
-env:AZURE_FOUNDRY_API_KEY	env_var	hermes_cli/auth.py (+2 more)	none		
+env:ARCEEAI_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/arcee.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:ARCEE_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/arcee.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:AWS_BEARER_TOKEN_BEDROCK	env_var	agent/bedrock_adapter.py	partial	crates/providers/src/model/bedrock.rs; crates/providers/src/native/aws.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:AWS_EC2_METADATA_DISABLED	env_var	hermes_cli/doctor_connectivity.py	partial	crates/providers/src/native/aws.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:AZURE_FOUNDRY_API_KEY	env_var	hermes_cli/auth.py (+2 more)	partial	crates/providers/src/custom.rs; crates/providers/src/profiles/azure_foundry.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:BASE_REF	env_var	scripts/ci/pr_diff_report.py	none		
 env:BH_AGENT_WORKSPACE	env_var	tools/browser_use_cli.py	none		
 env:BROWSER	env_var	hermes_cli/auth_device_flow.py	none		
-env:BROWSERBASE_ADVANCED_STEALTH	env_var	.env.example (+1 more)	none		
-env:BROWSERBASE_API_KEY	env_var	.env.example (+1 more)	none		
-env:BROWSERBASE_KEEP_ALIVE	env_var	plugins/browser/browserbase/provider.py	none		
-env:BROWSERBASE_PROJECT_ID	env_var	.env.example (+1 more)	none		
-env:BROWSERBASE_PROXIES	env_var	.env.example (+1 more)	none		
-env:BROWSERBASE_SESSION_TIMEOUT	env_var	plugins/browser/browserbase/provider.py	none		
-env:BROWSER_CDP_URL	env_var	hermes_cli/cli_commands_mixin.py (+1 more)	none		
+env:BROWSERBASE_ADVANCED_STEALTH	env_var	.env.example (+1 more)	partial	crates/tools/src/browser/cloud.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+env:BROWSERBASE_API_KEY	env_var	.env.example (+1 more)	partial	crates/tools/src/browser/cloud.rs; crates/tools/src/computer_use/driver.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+env:BROWSERBASE_KEEP_ALIVE	env_var	plugins/browser/browserbase/provider.py	partial	crates/tools/src/browser/cloud.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+env:BROWSERBASE_PROJECT_ID	env_var	.env.example (+1 more)	partial	crates/tools/src/browser/cloud.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+env:BROWSERBASE_PROXIES	env_var	.env.example (+1 more)	partial	crates/tools/src/browser/cloud.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+env:BROWSERBASE_SESSION_TIMEOUT	env_var	plugins/browser/browserbase/provider.py	partial	crates/tools/src/browser/cloud.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+env:BROWSER_CDP_URL	env_var	hermes_cli/cli_commands_mixin.py (+1 more)	partial	crates/tools/src/browser/mod.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
 env:BROWSER_INACTIVITY_TIMEOUT	env_var	.env.example (+1 more)	none		
 env:BROWSER_SESSION_TIMEOUT	env_var	.env.example	none		
 env:BUZZ_MANAGED_AGENT	env_var	terminal_backends/local_env_policy.py	none		
-env:BUZZ_RELAY_URL	env_var	plugins/platforms/buzz/adapter.py	none		
+env:BUZZ_RELAY_URL	env_var	plugins/platforms/buzz/adapter.py	partial	crates/cli/src/config_cmd.rs	referenced by port code; see docs/parity/ for subsystem gaps
 env:BUZZ_REPLY_TO_MODE	env_var	plugins/platforms/buzz/adapter.py	none		
-env:BWS_SERVER_URL	env_var	hermes_cli/secrets_cli.py	none		
+env:BWS_SERVER_URL	env_var	hermes_cli/secrets_cli.py	partial	crates/config/src/secret_sources/bitwarden.rs	secret source/vault/redaction env policy read; gaps in docs/parity/SECRETS_VAULT_PARITY.md and SECURITY_REDACTION_PARITY.md
 env:CAMOFOX_ADOPT_EXISTING_TAB	env_var	.env.example	none		
 env:CAMOFOX_SESSION_KEY	env_var	.env.example	none		
 env:CAMOFOX_URL	env_var	.env.example	none		
@@ -56,14 +56,14 @@ env:CHUNK_LOG_ROOT	env_var	scripts/move/build_chunk.py	none
 env:CI_RUN_ID	env_var	scripts/ci/live_comment.py	none		
 env:CI_TIMINGS_REPORT_URL	env_var	scripts/ci/timings_report.py	none		
 env:CLAUDE_CODE_OAUTH_TOKEN	env_var	hermes_cli/auth.py:211 (+ agent/anthropic_credentials.py:886)	partial	crates/providers/src/model/anthropic.rs; crates/providers/src/registry.rs	OAuth/setup token: ambient key for the official Anthropic endpoint (resolve_anthropic_token order, before ANTHROPIC_API_KEY) and a builtin route credential; sent as Bearer + claude-code/oauth betas (model/anthropic.rs); Claude Code credentials file/keychain read as the last fallback (oauth/anthropic.rs, honours auth.adopt_external_logins)
-env:CLAUDE_CONFIG_DIR	env_var	agent/anthropic_credentials.py	none		
+env:CLAUDE_CONFIG_DIR	env_var	agent/anthropic_credentials.py	partial	crates/providers/src/oauth/anthropic.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:CLOUDFLARE_R2_ACCESS_KEY_ID	env_var	scripts/releases/signature_cache.py	none		
 env:CLOUDFLARE_R2_ACCOUNT_ID	env_var	scripts/releases/signature_cache.py	none		
 env:CLOUDFLARE_R2_BUCKET	env_var	scripts/releases/signature_cache.py	none		
 env:CLOUDFLARE_R2_PUBLIC_URL	env_var	scripts/bundles/release_artifacts.py (+4 more)	none		
 env:CLOUDFLARE_R2_SECRET_ACCESS_KEY	env_var	scripts/releases/signature_cache.py	none		
-env:CODEX_HOME	env_var	hermes_cli/auth_codex.py (+3 more)	none		
-env:COLORFGBG	env_var	hermes_cli/cli_render.py	none		
+env:CODEX_HOME	env_var	hermes_cli/auth_codex.py (+3 more)	partial	crates/providers/src/oauth/codex.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:COLORFGBG	env_var	hermes_cli/cli_render.py	partial	crates/tui/src/theme.rs	TUI env setting read; gaps in crates/tui/GAPS.md
 env:COMMIT_MESSAGE	env_var	scripts/ci/live_comment.py	none		
 env:COMMIT_SHA	env_var	scripts/ci/live_comment.py	none		
 env:COMMIT_URL	env_var	scripts/ci/live_comment.py	none		
@@ -73,42 +73,42 @@ env:CONTEXT_COMPRESSION_THRESHOLD	env_var	.env.example	none
 env:COURTLISTENER_TOKEN	env_var	optional-skills/research/osint-investigation/scripts/fetch_courtlistener.py	none		
 env:CSC_LINK	env_var	hermes_cli/main_desktop.py	none		
 env:CURL_CA_BUNDLE	env_var	agent/ssl_verify.py	none		
-env:DAYTONA_API_KEY	env_var	hermes_cli/doctor_tools.py (+1 more)	none		
+env:DAYTONA_API_KEY	env_var	hermes_cli/doctor_tools.py (+1 more)	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:DBUS_SESSION_BUS_ADDRESS	env_var	hermes_cli/gateway.py	none		
-env:DEEPINFRA_API_KEY	env_var	.env.example	none		
+env:DEEPINFRA_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/deepinfra.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:DEEPINFRA_IMAGE_MODEL	env_var	plugins/image_gen/deepinfra/__init__.py	none		
 env:DETAIL	env_var	scripts/ci/skills_index_watchdog_issue.py	none		
 env:DISCORD_ALLOWED_ROLES	env_var	.env.example	partial	crates/gateway/src/discord.rs; crates/gateway/src/authz.rs	role allowlist parsed into authorize helpers; tests discord/tests.rs; live interaction authorization binding partial
 env:DISCORD_ALLOWED_USERS	env_var	.env.example (+2 more)	partial	crates/gateway/src/discord.rs; crates/gateway/src/authz.rs	DM/guild allowlist plus roles/channel/mention gates; tests discord/tests.rs; username-to-ID resolution and home-channel delivery open
 env:DISCORD_BOT_TOKEN	env_var	.env.example (+2 more)	partial	crates/gateway/src/discord.rs	Discord adapter token from platforms.discord.token or env (hardened profile .env resolution); tests crates/gateway/src/discord/tests.rs, cli/tests/gateway_telegram.rs pattern for gateway serve
-env:DISCORD_HOME_CHANNEL	env_var	.env.example	none		
+env:DISCORD_HOME_CHANNEL	env_var	.env.example	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:DISPLAY	env_var	hermes_cli/auth_device_flow.py (+5 more)	none		
-env:EDITOR	env_var	hermes_cli/cli_commands_mixin.py (+3 more)	none		
+env:EDITOR	env_var	hermes_cli/cli_commands_mixin.py (+3 more)	partial	crates/tui/src/editor.rs	TUI env setting read; gaps in crates/tui/GAPS.md
 env:ELECTRON_DISABLE_SANDBOX	env_var	hermes_cli/main_desktop.py	none		
 env:ELECTRON_OZONE_PLATFORM_HINT	env_var	hermes_cli/main_desktop.py	none		
-env:ELEVENLABS_API_KEY	env_var	.env.example (+2 more)	none		
-env:ELEVENLABS_STT_BASE_URL	env_var	.env.example (+2 more)	none		
-env:EMAIL_ADDRESS	env_var	.env.example (+1 more)	none		
-env:EMAIL_ALLOWED_USERS	env_var	.env.example	none		
-env:EMAIL_HOME_ADDRESS	env_var	.env.example	none		
-env:EMAIL_IMAP_HOST	env_var	.env.example	none		
-env:EMAIL_IMAP_PORT	env_var	.env.example	none		
-env:EMAIL_PASSWORD	env_var	.env.example	none		
-env:EMAIL_POLL_INTERVAL	env_var	.env.example	none		
-env:EMAIL_SMTP_HOST	env_var	.env.example	none		
-env:EMAIL_SMTP_PORT	env_var	.env.example	none		
+env:ELEVENLABS_API_KEY	env_var	.env.example (+2 more)	partial	crates/tools/src/speech.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
+env:ELEVENLABS_STT_BASE_URL	env_var	.env.example (+2 more)	partial	crates/tools/src/speech.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
+env:EMAIL_ADDRESS	env_var	.env.example (+1 more)	partial	crates/config/src/profile_channels.rs; crates/gateway/src/email.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:EMAIL_ALLOWED_USERS	env_var	.env.example	partial	crates/config/src/profile_channels.rs; crates/gateway/src/email.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:EMAIL_HOME_ADDRESS	env_var	.env.example	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:EMAIL_IMAP_HOST	env_var	.env.example	partial	crates/config/src/profile_channels.rs; crates/gateway/src/email.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:EMAIL_IMAP_PORT	env_var	.env.example	partial	crates/gateway/src/email.rs; crates/gateway/src/email/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:EMAIL_PASSWORD	env_var	.env.example	partial	crates/config/src/profile_channels.rs; crates/gateway/src/email.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:EMAIL_POLL_INTERVAL	env_var	.env.example	partial	crates/gateway/src/email.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:EMAIL_SMTP_HOST	env_var	.env.example	partial	crates/config/src/profile_channels.rs; crates/gateway/src/email.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:EMAIL_SMTP_PORT	env_var	.env.example	partial	crates/gateway/src/email.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:EVENT_NAME	env_var	scripts/ci/classify_changes.py	none		
 env:EVM_RPC_URL	env_var	optional-skills/blockchain/evm/scripts/evm_client.py	none		
 env:EVOLVER_MODEL	env_var	optional-skills/research/darwinian-evolver/scripts/parrot_openrouter.py (+1 more)	none		
 env:EXA_API_KEY	env_var	.env.example	partial	crates/tools/src/web/backends.rs; crates/config/src/web.rs	Exa keyed search/extract backend; keyless Exa route also ported; tests web/backend_tests.rs
-env:FAL_IMAGE_MODEL	env_var	tools/image_generation_tool.py	none		
-env:FAL_KEY	env_var	.env.example	none		
-env:FAL_VIDEO_MODEL	env_var	plugins/video_gen/fal/__init__.py	none		
+env:FAL_IMAGE_MODEL	env_var	tools/image_generation_tool.py	partial	crates/tools/src/image_generate.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
+env:FAL_KEY	env_var	.env.example	partial	crates/tools/src/image_generate.rs; crates/tools/src/media_providers.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
+env:FAL_VIDEO_MODEL	env_var	plugins/video_gen/fal/__init__.py	partial	crates/tools/src/video_generate.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
 env:FFMPEG_PATH	env_var	plugins/platforms/discord/ffmpeg_utils.py	none		
 env:FIRECRAWL_API_KEY	env_var	.env.example	partial	crates/tools/src/web/backends.rs; crates/config/src/web.rs	Firecrawl search/extract and managed gateway key; no firecrawl browser/crawl features; tests web/backend_tests.rs, web/tests.rs
-env:FIRECRAWL_BROWSER_TTL	env_var	plugins/browser/firecrawl/provider.py	none		
-env:FIREWORKS_API_KEY	env_var	.env.example	none		
-env:GATEWAY_ALLOW_ALL_USERS	env_var	.env.example (+2 more)	none		
+env:FIRECRAWL_BROWSER_TTL	env_var	plugins/browser/firecrawl/provider.py	partial	crates/tools/src/browser/cloud.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+env:FIREWORKS_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/fireworks.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:GATEWAY_ALLOW_ALL_USERS	env_var	.env.example (+2 more)	partial	crates/config/src/profile_channels.rs; crates/gateway/src/email.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:GATEWAY_HEALTH_TIMEOUT	env_var	hermes_cli/web_server.py	none		
 env:GATEWAY_HEALTH_URL	env_var	hermes_cli/web_server.py	none		
 env:GATEWAY_MULTIPLEX_PROFILES	env_var	gateway/config.py	none		
@@ -116,22 +116,22 @@ env:GATEWAY_ON_ALL_ADAPTERS_DOWN	env_var	gateway/config.py	none
 env:GATEWAY_PROXY_URL	env_var	gateway/run_turn.py	none		
 env:GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS	env_var	gateway/config_env.py (+1 more)	none		
 env:GATEWAY_RELAY_BOT_IDS	env_var	gateway/relay/__init__.py	none		
-env:GATEWAY_RELAY_DELIVERY_KEY	env_var	gateway/relay/__init__.py	none		
+env:GATEWAY_RELAY_DELIVERY_KEY	env_var	gateway/relay/__init__.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:GATEWAY_RELAY_DISPLAY_NAME	env_var	gateway/relay/__init__.py	none		
 env:GATEWAY_RELAY_ENROLL_TOKEN	env_var	hermes_cli/gateway_enroll.py	none		
-env:GATEWAY_RELAY_ID	env_var	gateway/relay/__init__.py	none		
+env:GATEWAY_RELAY_ID	env_var	gateway/relay/__init__.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:GATEWAY_RELAY_PLATFORMS	env_var	gateway/relay/__init__.py	none		
 env:GATEWAY_RELAY_ROUTE_KEYS	env_var	gateway/relay/__init__.py	none		
-env:GATEWAY_RELAY_SECRET	env_var	gateway/relay/__init__.py	none		
+env:GATEWAY_RELAY_SECRET	env_var	gateway/relay/__init__.py	partial	crates/gateway/src/webhook/scripts.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:GATEWAY_RELAY_URL	env_var	gateway/config_env.py (+2 more)	none		
-env:GEMINI_API_KEY	env_var	.env.example	none		
-env:GEMINI_BASE_URL	env_var	.env.example (+2 more)	none		
-env:GH_TOKEN	env_var	hermes_cli/doctor_state.py (+4 more)	none		
+env:GEMINI_API_KEY	env_var	.env.example	partial	crates/providers/src/native/google.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:GEMINI_BASE_URL	env_var	.env.example (+2 more)	partial	crates/providers/src/native/google.rs; crates/providers/src/profiles/gemini.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:GH_TOKEN	env_var	hermes_cli/doctor_state.py (+4 more)	partial	crates/gateway/src/webhook/delivery.rs; crates/gateway/src/webhook/scripts.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:GITHUB_ACTIONS	env_var	scripts/ci/catalog_core_imports.py	none		
 env:GITHUB_API_URL	env_var	scripts/ci/required_results.py	none		
-env:GITHUB_APP_ID	env_var	.env.example	none		
-env:GITHUB_APP_INSTALLATION_ID	env_var	.env.example	none		
-env:GITHUB_APP_PRIVATE_KEY_PATH	env_var	.env.example	none		
+env:GITHUB_APP_ID	env_var	.env.example	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:GITHUB_APP_INSTALLATION_ID	env_var	.env.example	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:GITHUB_APP_PRIVATE_KEY_PATH	env_var	.env.example	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:GITHUB_EVENT_PATH	env_var	scripts/ci/classify_changes.py	none		
 env:GITHUB_HEAD_REF	env_var	scripts/write_install_stamp.py	none		
 env:GITHUB_OUTPUT	env_var	scripts/ci/catalog_changed_entries.py (+9 more)	none		
@@ -144,56 +144,58 @@ env:GITHUB_RUN_ID	env_var	scripts/ci/required_results.py	none
 env:GITHUB_SERVER_URL	env_var	scripts/ci/live_comment.py	none		
 env:GITHUB_SHA	env_var	scripts/bundles/release_artifacts.py (+1 more)	none		
 env:GITHUB_STEP_SUMMARY	env_var	scripts/ci/catalog_core_imports.py (+5 more)	none		
-env:GITHUB_TOKEN	env_var	.env.example (+7 more)	none		
+env:GITHUB_TOKEN	env_var	.env.example (+7 more)	partial	crates/gateway/src/webhook/delivery.rs; crates/gateway/src/webhook/scripts.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:GITHUB_WORKSPACE	env_var	scripts/ci/catalog_validate_pinned_entries.py	none		
 env:GIT_SSL_CAINFO	env_var	hermes_cli/update_cmd.py	none		
-env:GLM_API_KEY	env_var	.env.example	none		
-env:GLM_BASE_URL	env_var	.env.example	none		
+env:GLM_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/zai.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:GLM_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/zai.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:GNOME_KEYRING_CONTROL	env_var	hermes_cli/main_desktop.py	none		
-env:GOOGLE_API_KEY	env_var	.env.example	none		
-env:GOOGLE_APPLICATION_CREDENTIALS	env_var	agent/vertex_adapter.py (+2 more)	none		
-env:GOOGLE_CHAT_ALLOWED_USERS	env_var	.env.example (+1 more)	none		
-env:GOOGLE_CHAT_ALLOW_ALL_USERS	env_var	.env.example	none		
-env:GOOGLE_CHAT_HOME_CHANNEL	env_var	.env.example (+1 more)	none		
+env:GOOGLE_API_KEY	env_var	.env.example	partial	crates/providers/src/native/google.rs; crates/providers/src/profiles/gemini.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:GOOGLE_APPLICATION_CREDENTIALS	env_var	agent/vertex_adapter.py (+2 more)	partial	crates/providers/src/native/google.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:GOOGLE_CHAT_ALLOWED_USERS	env_var	.env.example (+1 more)	partial	crates/gateway/src/google_chat.rs; crates/gateway/src/google_chat/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:GOOGLE_CHAT_ALLOW_ALL_USERS	env_var	.env.example	partial	crates/gateway/src/google_chat.rs; crates/gateway/src/google_chat/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:GOOGLE_CHAT_HOME_CHANNEL	env_var	.env.example (+1 more)	partial	crates/cli/src/cron_scheduler.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:GOOGLE_CHAT_HOME_CHANNEL_NAME	env_var	.env.example	none		
-env:GOOGLE_CHAT_PROJECT_ID	env_var	.env.example	none		
-env:GOOGLE_CHAT_SERVICE_ACCOUNT_JSON	env_var	.env.example (+1 more)	none		
-env:GOOGLE_CHAT_SUBSCRIPTION_NAME	env_var	.env.example	none		
-env:GROQ_API_KEY	env_var	.env.example (+1 more)	none		
-env:GROQ_BASE_URL	env_var	.env.example (+1 more)	none		
-env:HERMES_ACCEPT_HOOKS	env_var	hermes_cli/main.py	none		
+env:GOOGLE_CHAT_PROJECT_ID	env_var	.env.example	partial	crates/gateway/src/google_chat.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:GOOGLE_CHAT_SERVICE_ACCOUNT_JSON	env_var	.env.example (+1 more)	partial	crates/gateway/src/google_chat.rs; crates/gateway/src/google_chat/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:GOOGLE_CHAT_SUBSCRIPTION_NAME	env_var	.env.example	partial	crates/gateway/src/google_chat.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:GROQ_API_KEY	env_var	.env.example (+1 more)	partial	crates/tools/src/computer_use/driver.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+env:GROQ_BASE_URL	env_var	.env.example (+1 more)	partial	crates/tools/src/speech.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
+env:HERMES_ACCEPT_HOOKS	env_var	hermes_cli/main.py	partial	crates/tools/src/plugins/shell_hooks.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
 env:HERMES_ACTION_ID	env_var	hermes_cli/update_cmd_maint.py (+1 more)	none		
 env:HERMES_AGENT	env_var	gateway/run.py (+1 more)	none		
 env:HERMES_AGENT_TIMEOUT	env_var	tui_gateway/hosted_room_service.py	none		
-env:HERMES_ALLOW_PRIVATE_URLS	env_var	utils/url_safety.py	partial	crates/tools/src/web/safety.rs; crates/config/src/web.rs	web SSRF policy override (explicit-false precedence); applied to web tools, not browser (none)
+env:HERMES_ALLOW_PRIVATE_URLS	env_var	utils/url_safety.py	partial	crates/tools/src/web/safety.rs; crates/config/src/web.rs; crates/gateway/src/media.rs	web SSRF policy override (explicit-false precedence) plus shared media/Kanban DNS pinning; browser cloud/launch policy gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
 env:HERMES_ALLOW_ROOT_GATEWAY	env_var	hermes_cli/gateway.py	none		
 env:HERMES_API_CALL_STALE_TIMEOUT	env_var	run_agent.py	none		
 env:HERMES_ARCHIVE_TAG	env_var	scripts/bundles/release_artifacts.py (+1 more)	none		
 env:HERMES_AUTO_CONTINUE_FRESHNESS	env_var	gateway/session_lifecycle.py	none		
 env:HERMES_BIN	env_var	hermes_cli/kanban_db_dispatch.py	none		
 env:HERMES_BUILD_COMMIT	env_var	scripts/generate_icons.py (+1 more)	none		
-env:HERMES_BUNDLED_LOCALES	env_var	agent/i18n.py	none		
-env:HERMES_BUNDLED_PLUGINS	env_var	hermes_cli/plugin_identity.py	none		
-env:HERMES_BUNDLES_DIR	env_var	agent/skill_bundles.py	none		
+env:HERMES_BUNDLED_LOCALES	env_var	agent/i18n.py	partial	crates/config/src/managed.rs	packaging/service/security env setting read; gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
+env:HERMES_BUNDLED_PLUGINS	env_var	hermes_cli/plugin_identity.py	partial	crates/cli/src/gateway_service/definitions.rs; crates/config/src/managed.rs	packaging/service/security env setting read; gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
+env:HERMES_BUNDLES_DIR	env_var	agent/skill_bundles.py	partial	crates/cli/src/bundles_cmd.rs	referenced by port code; see docs/parity/ for subsystem gaps
 env:HERMES_BUNDLE_ENV_JSON	env_var	scripts/bundles/desktop.py (+1 more)	none		
-env:HERMES_CA_BUNDLE	env_var	hermes_cli/auth_device_flow.py (+1 more)	none		
+env:HERMES_CA_BUNDLE	env_var	hermes_cli/auth_device_flow.py (+1 more)	partial	crates/providers/src/model.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:HERMES_CITATION_LEDGER	env_var	skills/research/grounded-citations/scripts/sources.py	none		
 env:HERMES_CODEX_TTFB_STRICT	env_var	agent/chat_completion_helpers.py	none		
 env:HERMES_COMPUTE_HOST_CHILD	env_var	tui_gateway/compute_host.py (+1 more)	none		
 env:HERMES_COMPUTE_HOST_HEARTBEAT_SECS	env_var	tui_gateway/compute_host.py	none		
 env:HERMES_CONTAINER	env_var	hermes_constants.py	none		
-env:HERMES_CUA_DRIVER_CMD	env_var	hermes_cli/tools_config_cua.py (+1 more)	none		
-env:HERMES_DASHBOARD_BASIC_AUTH_PASSWORD	env_var	plugins/dashboard_auth/basic/__init__.py	none		
+env:HERMES_CUA_DRIVER_CMD	env_var	hermes_cli/tools_config_cua.py (+1 more)	partial	crates/tools/src/computer_use/driver.rs	browser/computer-use env setting read; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md
+env:HERMES_DASHBOARD_BASIC_AUTH_PASSWORD	env_var	plugins/dashboard_auth/basic/__init__.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH	env_var	plugins/dashboard_auth/basic/__init__.py	none		
-env:HERMES_DASHBOARD_DRAIN_SECRET	env_var	plugins/dashboard_auth/drain/__init__.py	none		
+env:HERMES_DASHBOARD_DRAIN_SECRET	env_var	plugins/dashboard_auth/drain/__init__.py	partial	crates/gateway/src/webhook/scripts.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:HERMES_DASHBOARD_PORTAL_URL	env_var	hermes_cli/dashboard_register.py (+1 more)	none		
 env:HERMES_DASHBOARD_PUBLIC_URL	env_var	hermes_cli/dashboard_auth/prefix.py	none		
-env:HERMES_DASHBOARD_SESSION_TOKEN	env_var	hermes_cli/process_identity.py (+3 more)	partial	crates/gateway/src/api_server/dashboard/mod.rs	dashboard deployment token (literal or file:<path>, or freshly minted); bearer/header/cookie auth + CSRF/host guards; tests crates/cli/tests/gateway_dashboard.rs; OAuth/OIDC and ws endpoint open
+env:HERMES_DASHBOARD_SESSION_TOKEN	env_var	hermes_cli/process_identity.py (+3 more)	partial	crates/gateway/src/api_server/dashboard/mod.rs	dashboard deployment token (literal/file:/minted) for bearer/header/cookie auth; dashboard OAuth/OIDC routes use profile config/env overlays; gaps in crates/gateway/DASHBOARD_PARITY.md
 env:HERMES_DASHBOARD_WS_HOST	env_var	hermes_cli/web_server_chat.py	none		
 env:HERMES_DATA_DIR_SUFFIX	env_var	hermes_constants.py	none		
+env:HERMES_DEBUG_DPASTE_URL	env_var	hermes_cli/debug.py	partial	crates/cli/src/debug_cmd.rs	test-only override of the dpaste.com endpoint; not an upstream variable (upstream hardcodes https://dpaste.com/api/) [not in pinned upstream]
+env:HERMES_DEBUG_PASTE_RS_URL	env_var	hermes_cli/debug.py	partial	crates/cli/src/debug_cmd.rs	test-only override of the paste.rs endpoint; not an upstream variable (upstream hardcodes https://paste.rs/) [not in pinned upstream]
 env:HERMES_DEFER_AGENT_STARTUP	env_var	hermes_cli/cli_info_mixin.py (+4 more)	none		
-env:HERMES_DESKTOP	env_var	gateway/hosted_room_peer.py (+4 more)	none		
-env:HERMES_DESKTOP_CHILD_PID	env_var	hermes_cli/dashboard_procs.py (+1 more)	none		
+env:HERMES_DESKTOP	env_var	gateway/hosted_room_peer.py (+4 more)	partial	crates/rpc/src/roomlink.rs	referenced by port code; see docs/parity/ for subsystem gaps
+env:HERMES_DESKTOP_CHILD_PID	env_var	hermes_cli/dashboard_procs.py (+1 more)	partial	crates/cli/src/security_posture.rs	packaging/service/security env setting read; gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
 env:HERMES_DESKTOP_DEV_SERVER	env_var	hermes_cli/web_server_boundary.py (+1 more)	none		
 env:HERMES_DESKTOP_DISABLE_GPU	env_var	hermes_cli/main_desktop.py	none		
 env:HERMES_DESKTOP_PASSWORD_STORE	env_var	hermes_cli/main_desktop.py	none		
@@ -206,34 +208,32 @@ env:HERMES_DEV_BILLING_FIXTURE	env_var	agent/billing_view.py	none
 env:HERMES_DEV_CREDITS	env_var	agent/credits_tracker.py (+2 more)	none		
 env:HERMES_DEV_CREDITS_FIXTURE	env_var	agent/billing_usage.py (+1 more)	none		
 env:HERMES_DEV_SUBSCRIPTION_FIXTURE	env_var	agent/subscription_view.py	none		
-env:HERMES_DEBUG_DPASTE_URL	env_var	hermes_cli/debug.py	partial	crates/cli/src/debug_cmd.rs	test-only override of the dpaste.com endpoint; not an upstream variable (upstream hardcodes https://dpaste.com/api/)
-env:HERMES_DEBUG_PASTE_RS_URL	env_var	hermes_cli/debug.py	partial	crates/cli/src/debug_cmd.rs	test-only override of the paste.rs endpoint; not an upstream variable (upstream hardcodes https://paste.rs/)
-env:HERMES_DOCTOR_LIVE_<NAME>_URL	env_var	hermes_cli/doctor_live.py	partial	crates/cli/src/doctor_live.rs	test-only override of a live probe URL (FIRECRAWL, FAL, OPENAI, GROQ, ELEVENLABS); not an upstream variable
 env:HERMES_DIAGNOSTICS_BASE_URL	env_var	hermes_cli/diagnostics_upload.py	partial	crates/cli/src/debug_cmd.rs	base URL of the Nous diagnostics upload used by `debug share --nous`
 env:HERMES_DISABLE_FAST_CHAT_LAUNCH	env_var	hermes_cli/main.py	none		
 env:HERMES_DISABLE_FAST_SERVE_LAUNCH	env_var	hermes_cli/main.py	none		
 env:HERMES_DISABLE_FILE_STATE_GUARD	env_var	tools/file_state.py	none		
-env:HERMES_DISABLE_LAZY_INSTALLS	env_var	hermes_cli/default_plugins.py (+3 more)	none		
+env:HERMES_DISABLE_LAZY_INSTALLS	env_var	hermes_cli/default_plugins.py (+3 more)	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:HERMES_DISABLE_WINDOWS_UTF8	env_var	hermes_cli/stdio.py	none		
-env:HERMES_DOCKER_BINARY	env_var	.env.example (+1 more)	none		
-env:HERMES_ENABLE_PROJECT_PLUGINS	env_var	scripts/check_subprocess_stdin.py	none		
+env:HERMES_DOCKER_BINARY	env_var	.env.example (+1 more)	partial	crates/exec/src/docker.rs	terminal/exec env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
+env:HERMES_DOCTOR_LIVE_<NAME>_URL	env_var	hermes_cli/doctor_live.py	partial	crates/cli/src/doctor_live.rs	test-only override of a live probe URL (FIRECRAWL, FAL, OPENAI, GROQ, ELEVENLABS); not an upstream variable [not in pinned upstream]
+env:HERMES_ENABLE_PROJECT_PLUGINS	env_var	scripts/check_subprocess_stdin.py	partial	crates/tools/src/plugins/manifest.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
 env:HERMES_ENVIRONMENT_HINT	env_var	agent/prompt_builder.py	none		
 env:HERMES_EPHEMERAL_SYSTEM_PROMPT	env_var	hermes_cli/cli_init_mixin.py	none		
-env:HERMES_EXEC_ASK	env_var	gateway/run_bootstrap.py	none		
+env:HERMES_EXEC_ASK	env_var	gateway/run_bootstrap.py	partial	crates/config/src/env_file.rs	profile/env layering env setting read; gaps in docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md
 env:HERMES_FAST_STARTUP_BANNER	env_var	hermes_cli/cli_render.py (+1 more)	none		
 env:HERMES_GATEWAY_ADAPTER_DISCONNECT_TIMEOUT	env_var	gateway/relay/ws_transport.py (+1 more)	none		
 env:HERMES_GATEWAY_BUSY_ACK_ENABLED	env_var	gateway/run_busy.py (+1 more)	none		
 env:HERMES_GATEWAY_BUSY_STEER_ACK_ENABLED	env_var	gateway/run.py (+1 more)	none		
 env:HERMES_GATEWAY_DETACHED	env_var	hermes_cli/gateway.py	none		
 env:HERMES_GATEWAY_EXIT_DIAG	env_var	hermes_cli/gateway.py	none		
-env:HERMES_GATEWAY_LOCK_DIR	env_var	gateway/status.py (+1 more)	none		
+env:HERMES_GATEWAY_LOCK_DIR	env_var	gateway/status.py (+1 more)	partial	crates/gateway/src/platform_lock.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:HERMES_GATEWAY_MAX_STARTS	env_var	hermes_cli/gateway.py	none		
 env:HERMES_GATEWAY_NO_SUPERVISE	env_var	hermes_cli/container_boot.py (+2 more)	none		
 env:HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT	env_var	gateway/run.py (+1 more)	none		
-env:HERMES_GATEWAY_SESSION	env_var	agent/managed_worker.py	none		
+env:HERMES_GATEWAY_SESSION	env_var	agent/managed_worker.py	partial	crates/config/src/env_file.rs	profile/env layering env setting read; gaps in docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md
 env:HERMES_GATEWAY_START_WINDOW_S	env_var	hermes_cli/gateway.py	none		
 env:HERMES_GWS_BIN	env_var	skills/productivity/google-workspace/scripts/google_api.py	none		
-env:HERMES_HOME	env_var	gateway/hosted_room_peer.py (+45 more)	partial	crates/config/src/credentials.rs; crates/config/src/managed.rs	profile/credential root and managed dir resolution; launch-only env key; profile layering and managed overlay implemented (#221/#224); config profile migration open
+env:HERMES_HOME	env_var	gateway/hosted_room_peer.py (+45 more)	partial	crates/config/src/credentials.rs; crates/cli/src/main.rs; crates/config/src/managed.rs	profile/credential root, named profile dirs, managed overlay and cross-platform state resolution; gaps in docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md
 env:HERMES_HOME_MODE	env_var	hermes_constants.py	none		
 env:HERMES_HOSTING	env_var	hermes_cli/observability/shared_metrics_install.py (+1 more)	none		
 env:HERMES_HUMAN_DELAY_MAX_MS	env_var	.env.example	none		
@@ -242,35 +242,35 @@ env:HERMES_HUMAN_DELAY_MODE	env_var	.env.example	none
 env:HERMES_IGNORE_RULES	env_var	agent/system_prompt.py (+3 more)	none		
 env:HERMES_IGNORE_USER_CONFIG	env_var	hermes_cli/config_backend.py (+1 more)	none		
 env:HERMES_INFERENCE_MODEL	env_var	acp_adapter/gateway_server.py (+1 more)	none		
-env:HERMES_INFERENCE_PROVIDER	env_var	acp_adapter/gateway_server.py (+4 more)	none		
-env:HERMES_INSTALL_ROOT	env_var	pm/paths.py	none		
+env:HERMES_INFERENCE_PROVIDER	env_var	acp_adapter/gateway_server.py (+4 more)	partial	crates/cli/src/usage_cmd.rs	referenced by port code; see docs/parity/ for subsystem gaps
+env:HERMES_INSTALL_ROOT	env_var	pm/paths.py	partial	crates/cli/src/uninstall_cmd.rs	packaging/service/security env setting read; gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
 env:HERMES_INSTALL_STATE_DIR	env_var	pm/environments.py	partial	crates/cli/src/credentials.rs	read in credentials.rs only; no installer/state-dir consumer
-env:HERMES_INTERACTIVE	env_var	cli.py (+2 more)	none		
+env:HERMES_INTERACTIVE	env_var	cli.py (+2 more)	partial	crates/config/src/env_file.rs	profile/env layering env setting read; gaps in docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md
 env:HERMES_ISO_CERTIFY_SYNTH_TURN	env_var	tui_gateway/synthetic_turn.py	none		
-env:HERMES_KANBAN_ATTACHMENTS_ROOT	env_var	gateway/platforms/base_kanban_media.py	none		
-env:HERMES_KANBAN_BOARD	env_var	agent/skill_utils.py (+3 more)	none		
-env:HERMES_KANBAN_CLAIM_LOCK	env_var	agent/kanban_turn_recovery.py (+2 more)	none		
-env:HERMES_KANBAN_DB	env_var	agent/delegation_context.py (+2 more)	none		
-env:HERMES_KANBAN_DISPATCH_IN_GATEWAY	env_var	gateway/kanban_watchers.py	none		
-env:HERMES_KANBAN_GOAL_MODE	env_var	hermes_cli/cli_single_query.py	none		
+env:HERMES_KANBAN_ATTACHMENTS_ROOT	env_var	gateway/platforms/base_kanban_media.py	partial	crates/tools/src/kanban.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
+env:HERMES_KANBAN_BOARD	env_var	agent/skill_utils.py (+3 more)	partial	crates/tools/src/kanban.rs; crates/tools/src/mcp/client.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
+env:HERMES_KANBAN_CLAIM_LOCK	env_var	agent/kanban_turn_recovery.py (+2 more)	partial	crates/gateway/src/kanban_dispatch.rs	gateway runtime env setting read; gaps in docs/parity/AGENT_OBSERVABILITY_PARITY.md, CRON_DAEMON_DELIVERY_PARITY.md, KANBAN_DISPATCHER_JUDGE_PARITY.md
+env:HERMES_KANBAN_DB	env_var	agent/delegation_context.py (+2 more)	partial	crates/tools/src/kanban.rs; crates/tools/src/mcp/client.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
+env:HERMES_KANBAN_DISPATCH_IN_GATEWAY	env_var	gateway/kanban_watchers.py	partial	crates/gateway/src/settings.rs	gateway runtime env setting read; gaps in docs/parity/AGENT_OBSERVABILITY_PARITY.md, CRON_DAEMON_DELIVERY_PARITY.md, KANBAN_DISPATCHER_JUDGE_PARITY.md
+env:HERMES_KANBAN_GOAL_MODE	env_var	hermes_cli/cli_single_query.py	partial	crates/gateway/src/kanban_dispatch.rs	gateway runtime env setting read; gaps in docs/parity/AGENT_OBSERVABILITY_PARITY.md, CRON_DAEMON_DELIVERY_PARITY.md, KANBAN_DISPATCHER_JUDGE_PARITY.md
 env:HERMES_KANBAN_HOME	env_var	gateway/platforms/base_kanban_media.py (+1 more)	none		
-env:HERMES_KANBAN_RUN_ID	env_var	agent/kanban_turn_recovery.py (+3 more)	none		
+env:HERMES_KANBAN_RUN_ID	env_var	agent/kanban_turn_recovery.py (+3 more)	partial	crates/tools/src/kanban.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
 env:HERMES_KANBAN_STOP_NUDGE	env_var	agent/kanban_stop.py	none		
-env:HERMES_KANBAN_TASK	env_var	agent/activity_tracking.py (+20 more)	none		
+env:HERMES_KANBAN_TASK	env_var	agent/activity_tracking.py (+20 more)	partial	crates/tools/src/kanban.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
 env:HERMES_KANBAN_TURN_RECOVERY	env_var	agent/kanban_turn_recovery.py	none		
-env:HERMES_KANBAN_WORKSPACES_ROOT	env_var	hermes_cli/kanban_db_workspace.py	none		
+env:HERMES_KANBAN_WORKSPACES_ROOT	env_var	hermes_cli/kanban_db_workspace.py	partial	crates/sqlite/src/kanban_workspace.rs	referenced by port code; see docs/parity/ for subsystem gaps
 env:HERMES_LANGUAGE	env_var	agent/i18n.py	none		
-env:HERMES_LOCAL_STT_COMMAND	env_var	hermes_cli/nous_subscription.py	none		
+env:HERMES_LOCAL_STT_COMMAND	env_var	hermes_cli/nous_subscription.py	partial	crates/tools/src/speech.rs; crates/tools/src/speech_command.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
 env:HERMES_MACHINE_ID	env_var	cron/jobs.py	none		
-env:HERMES_MANAGED	env_var	hermes_constants.py	none		
-env:HERMES_MANAGED_DIR	env_var	hermes_cli/doctor_config.py (+1 more)	partial	crates/config/src/managed.rs; crates/config/src/credentials.rs	administrator-managed config.yaml/.env overlay pins and read-only enforcement; tests config_cli managed_scope_*; managed-install CLI/flows open
+env:HERMES_MANAGED	env_var	hermes_constants.py	partial	crates/cli/src/gateway_service/definitions.rs; crates/config/src/managed.rs	packaging/service/security env setting read; gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
+env:HERMES_MANAGED_DIR	env_var	hermes_cli/doctor_config.py (+1 more)	partial	crates/config/src/managed.rs; crates/config/src/credentials.rs	administrator-managed config/.env overlay pins and service overlay; remaining managed-install gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
 env:HERMES_MATRIX_TEXT_BATCH_DELAY_SECONDS	env_var	plugins/platforms/matrix/adapter.py	none		
 env:HERMES_MATRIX_TEXT_BATCH_SPLIT_DELAY_SECONDS	env_var	plugins/platforms/matrix/adapter.py	none		
-env:HERMES_MAX_ITERATIONS	env_var	gateway/run.py (+2 more)	none		
-env:HERMES_MEDIA_TRUST_RECENT_SECONDS	env_var	gateway/platforms/base.py	none		policy only, unused: media.rs has no caller (no platform media send path in the port)
-env:HERMES_MEDIA_DELIVERY_STRICT	env_var	gateway/media_policy.py	none		policy only, unused: media.rs has no caller (no platform media send path in the port)
-env:HERMES_MEDIA_ALLOW_DIRS	env_var	gateway/media_policy.py	none		policy only, unused: media.rs has no caller (no platform media send path in the port)
-env:HERMES_MEDIA_TRUST_RECENT_FILES	env_var	gateway/media_policy.py	none		policy only, unused: media.rs has no caller (no platform media send path in the port)
+env:HERMES_MAX_ITERATIONS	env_var	gateway/run.py (+2 more)	partial	crates/cli/src/config_cmd.rs; crates/cli/src/doctor_cmd.rs	referenced by port code; see docs/parity/ for subsystem gaps
+env:HERMES_MEDIA_ALLOW_DIRS	env_var	gateway/media_policy.py	partial	crates/gateway/src/media.rs	shared media allowlist dirs read by media layer; gaps in docs/parity/PLATFORM_EXTENSIONS_GAPS.md
+env:HERMES_MEDIA_DELIVERY_STRICT	env_var	gateway/media_policy.py	partial	crates/gateway/src/media.rs	shared media strict-delivery policy read by media layer; gaps in docs/parity/PLATFORM_EXTENSIONS_GAPS.md
+env:HERMES_MEDIA_TRUST_RECENT_FILES	env_var	gateway/media_policy.py	partial	crates/gateway/src/media.rs	shared media recency trust policy read by media layer; gaps in docs/parity/PLATFORM_EXTENSIONS_GAPS.md
+env:HERMES_MEDIA_TRUST_RECENT_SECONDS	env_var	gateway/platforms/base.py	partial	crates/gateway/src/media.rs	shared media policy recency window read by media layer/platform uploads; gaps in docs/parity/PLATFORM_EXTENSIONS_GAPS.md
 env:HERMES_MINT_BIN_DIR	env_var	scripts/build/mint_launchers.py	none		
 env:HERMES_MINT_PYTHON	env_var	scripts/build/mint_launchers.py	none		
 env:HERMES_MINT_SPECS	env_var	scripts/build/mint_launchers.py	none		
@@ -279,7 +279,7 @@ env:HERMES_MODEL	env_var	acp_adapter/gateway_server.py (+1 more)	none
 env:HERMES_NATIVE_FILE_READ	env_var	tools/file_operations.py	none		
 env:HERMES_NIX_BUILD	env_var	setup.py	none		
 env:HERMES_NODE	env_var	hermes_cli/main_tui_launch.py	none		
-env:HERMES_NONINTERACTIVE	env_var	hermes_cli/setup.py	none		
+env:HERMES_NONINTERACTIVE	env_var	hermes_cli/setup.py	partial	crates/cli/src/migrate_agent.rs	referenced by port code; see docs/parity/ for subsystem gaps
 env:HERMES_NOUS_MIN_KEY_TTL_SECONDS	env_var	agent/auxiliary_client.py	none		
 env:HERMES_NOUS_TIMEOUT_SECONDS	env_var	hermes_cli/nous_auth_keepalive.py	none		
 env:HERMES_OAUTH_TRACE	env_var	hermes_cli/auth_nous.py	none		
@@ -300,34 +300,34 @@ env:HERMES_PLUGIN_HOST_LOG_LEVEL	env_var	hermes_cli/plugin_host_child.py	none
 env:HERMES_PLUGIN_PAYLOAD_MAX_CHARS	env_var	agent/api_request_hooks.py	none		
 env:HERMES_PORTAL_BASE_URL	env_var	hermes_cli/auth_nous.py (+1 more)	partial	crates/cli/src/auth_cmd.rs	read by hermes auth add nous
 env:HERMES_PREFILL_MESSAGES_FILE	env_var	gateway/run_config_loaders.py	none		
-env:HERMES_PROFILE	env_var	plugins/platforms/a2a/adapter.py (+1 more)	none		
+env:HERMES_PROFILE	env_var	plugins/platforms/a2a/adapter.py (+1 more)	partial	crates/config/src/secret_sources/mod.rs	secret source/vault/redaction env policy read; gaps in docs/parity/SECRETS_VAULT_PARITY.md and SECURITY_REDACTION_PARITY.md
 env:HERMES_QUIET	env_var	agent/transports/hermes_tools_mcp_server.py (+3 more)	none		
-env:HERMES_QWEN_BASE_URL	env_var	.env.example (+1 more)	none		
-env:HERMES_REDACT_SECRETS	env_var	agent/redact.py (+6 more)	none		
+env:HERMES_QWEN_BASE_URL	env_var	.env.example (+1 more)	partial	crates/providers/src/auxiliary.rs; crates/providers/src/custom.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:HERMES_REDACT_SECRETS	env_var	agent/redact.py (+6 more)	partial	crates/config/src/redaction.rs	secret source/vault/redaction env policy read; gaps in docs/parity/SECRETS_VAULT_PARITY.md and SECURITY_REDACTION_PARITY.md
 env:HERMES_RESTART_DRAIN_TIMEOUT	env_var	hermes_cli/gateway.py	none		
 env:HERMES_REVISION	env_var	hermes_cli/source_check.py	none		
 env:HERMES_ROOM_LINK_URL	env_var	gateway/hosted_room_peer.py	partial	crates/gateway/src/api_server/rooms.rs	room-link endpoint mapping override used by room-member grant routes; tests surface_tests room_dispatch/grants
-env:HERMES_RUNTIME_DIR	env_var	pm/environments.py (+2 more)	none		
-env:HERMES_S6_SUPERVISED_CHILD	env_var	gateway/dependency_generation_exit.py (+2 more)	none		
-env:HERMES_SAFE_MODE	env_var	hermes_cli/main.py	none		
+env:HERMES_RUNTIME_DIR	env_var	pm/environments.py (+2 more)	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:HERMES_S6_SUPERVISED_CHILD	env_var	gateway/dependency_generation_exit.py (+2 more)	partial	crates/cli/src/gateway_service/cli.rs	packaging/service/security env setting read; gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
+env:HERMES_SAFE_MODE	env_var	hermes_cli/main.py	partial	crates/tools/src/plugins/shell_hooks.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
 env:HERMES_SEARCH_SLOW_MS	env_var	hermes_cli/cli_config_load.py	none		
 env:HERMES_SERVE_HEADLESS	env_var	hermes_cli/main.py (+3 more)	none		
 env:HERMES_SERVE_WATCHDOG_POLL_S	env_var	hermes_cli/web_server_lifecycle.py	none		
-env:HERMES_SESSION_ID	env_var	acp_adapter/server.py (+4 more)	none		
-env:HERMES_SESSION_KEY	env_var	tools/kanban_tools.py (+1 more)	none		
+env:HERMES_SESSION_ID	env_var	acp_adapter/server.py (+4 more)	partial	crates/cli/src/verify_cmd.rs	packaging/service/security env setting read; gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
+env:HERMES_SESSION_KEY	env_var	tools/kanban_tools.py (+1 more)	partial	crates/config/src/env_file.rs	profile/env layering env setting read; gaps in docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md
 env:HERMES_SESSION_PLATFORM	env_var	agent/prompt_builder.py (+1 more)	partial	crates/cli/src/skills_list.rs	only skills_list.rs platform filter; no gateway session platform context
-env:HERMES_SESSION_SOURCE	env_var	agent/background_review.py (+3 more)	none		
+env:HERMES_SESSION_SOURCE	env_var	agent/background_review.py (+3 more)	partial	crates/gateway/src/kanban_dispatch.rs	gateway runtime env setting read; gaps in docs/parity/AGENT_OBSERVABILITY_PARITY.md, CRON_DAEMON_DELIVERY_PARITY.md, KANBAN_DISPATCHER_JUDGE_PARITY.md
 env:HERMES_SESSION_SOURCE_EXPLICIT	env_var	hermes_cli/main.py	none		
-env:HERMES_SHARED_AUTH_DIR	env_var	hermes_cli/auth_nous.py (+1 more)	none		
+env:HERMES_SHARED_AUTH_DIR	env_var	hermes_cli/auth_nous.py (+1 more)	partial	crates/providers/src/oauth/nous.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:HERMES_SIMPLEX_TEXT_BATCH_DELAY	env_var	plugins/platforms/simplex/adapter.py	none		
-env:HERMES_SINGLE_QUERY_SESSION	env_var	hermes_cli/cli_single_query.py	none		
+env:HERMES_SINGLE_QUERY_SESSION	env_var	hermes_cli/cli_single_query.py	partial	crates/config/src/env_file.rs	profile/env layering env setting read; gaps in docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md
 env:HERMES_SKIP_CHMOD	env_var	hermes_constants.py	none		
 env:HERMES_SPINNER_PAUSE	env_var	agent/display.py (+2 more)	none		
 env:HERMES_STREAM_STALE_TIMEOUT	env_var	agent/chat_completion_helpers.py	none		
-env:HERMES_SUPERVISED_CHILD	env_var	hermes_cli/main.py	none		
+env:HERMES_SUPERVISED_CHILD	env_var	hermes_cli/main.py	partial	crates/cli/src/gateway_service/cli.rs; crates/cli/src/gateway_service/definitions.rs	packaging/service/security env setting read; gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
 env:HERMES_TELEGRAM_DISABLE_FALLBACK_IPS	env_var	plugins/platforms/telegram/adapter.py (+1 more)	none		
 env:HERMES_TELEGRAM_NOTIFICATIONS	env_var	plugins/platforms/telegram/telegram_outbound.py	none		
-env:HERMES_TENANT	env_var	tools/kanban_tools.py	none		
+env:HERMES_TENANT	env_var	tools/kanban_tools.py	partial	crates/tools/src/kanban.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
 env:HERMES_TERMINAL_SECURITY_MODE	env_var	agent/transports/codex_app_server_session.py	none		
 env:HERMES_TERMUX_DISABLE_FAST_CLI	env_var	hermes_cli/main.py	none		
 env:HERMES_TERMUX_FORCE_SKILLS_SYNC	env_var	hermes_cli/main.py	none		
@@ -339,11 +339,11 @@ env:HERMES_TEST_ISOLATION	env_var	tui_gateway/contracts/registry.py	none
 env:HERMES_TEST_PATHS	env_var	scripts/run_tests_parallel.py	none		
 env:HERMES_TEST_SLICE	env_var	scripts/run_tests_parallel.py	none		
 env:HERMES_TEST_WORKERS	env_var	scripts/run_tests_parallel.py	none		
-env:HERMES_TIMEZONE	env_var	gateway/run.py (+1 more)	none		
+env:HERMES_TIMEZONE	env_var	gateway/run.py (+1 more)	partial	crates/exec/src/code/remote.rs	terminal/exec env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
 env:HERMES_TUI	env_var	hermes_cli/main.py (+1 more)	none		
 env:HERMES_TUI_BACKGROUND	env_var	hermes_cli/cli_render.py	none		
 env:HERMES_TUI_CHECKPOINTS	env_var	tui_gateway/checkpoints.py	none		
-env:HERMES_TUI_DIR	env_var	hermes_cli/main_tui_launch.py (+1 more)	none		
+env:HERMES_TUI_DIR	env_var	hermes_cli/main_tui_launch.py (+1 more)	partial	crates/config/src/managed.rs	packaging/service/security env setting read; gaps in docs/parity/PACKAGING_OPERATIONS_PARITY.md
 env:HERMES_TUI_FORCE_BUILD	env_var	hermes_cli/main_tui_launch.py	none		
 env:HERMES_TUI_GATEWAY_NO_FLUSH	env_var	tui_gateway/transport.py	none		
 env:HERMES_TUI_GATEWAY_URL	env_var	cron/scheduler_gateway_gate.py (+8 more)	partial	crates/tui/src/main.rs; crates/tui/src/transport.rs	Ratatui TUI default WebSocket endpoint; tests crates/tui/tests/{app_tests,loopback}.rs; no launcher owner/respawn
@@ -352,101 +352,101 @@ env:HERMES_TUI_NO_EARLY_DISABLE	env_var	hermes_cli/main.py	none
 env:HERMES_TUI_PASS_SESSION_ID	env_var	tui_gateway/agent_factory.py	none		
 env:HERMES_TUI_PROVIDER	env_var	tui_gateway/agent_factory.py (+1 more)	none		
 env:HERMES_TUI_RPC_POOL_WORKERS	env_var	tui_gateway/compute_host.py	none		
-env:HERMES_TUI_SIDECAR_URL	env_var	tui_gateway/entry.py	none		
+env:HERMES_TUI_SIDECAR_URL	env_var	tui_gateway/entry.py	partial	crates/gateway/src/api_server/dashboard/tests.rs; crates/gateway/src/api_server/dashboard/ws.rs	gateway runtime env setting read; gaps in docs/parity/AGENT_OBSERVABILITY_PARITY.md, CRON_DAEMON_DELIVERY_PARITY.md, KANBAN_DISPATCHER_JUDGE_PARITY.md
 env:HERMES_TUI_SKILLS	env_var	tui_gateway/agent_callbacks.py	none		
-env:HERMES_TUI_THEME	env_var	hermes_cli/cli_render.py	none		
+env:HERMES_TUI_THEME	env_var	hermes_cli/cli_render.py	partial	crates/tui/src/theme.rs	TUI env setting read; gaps in crates/tui/GAPS.md
 env:HERMES_TUI_TOOLSETS	env_var	tui_gateway/agent_factory.py	none		
 env:HERMES_TUI_TOOL_PROGRESS	env_var	tui_gateway/agent_factory.py	none		
 env:HERMES_TURN_LEASE_TIMEOUT	env_var	gateway/run.py	none		
 env:HERMES_UPDATE_CORRELATION_ID	env_var	hermes_cli/update_receipt.py	none		
 env:HERMES_UPDATE_POST_SWAP	env_var	hermes_cli/main_dashboard.py	none		
-env:HERMES_VERIFY_ON_STOP	env_var	agent/verification_stop.py	none		
+env:HERMES_VERIFY_ON_STOP	env_var	agent/verification_stop.py	partial	crates/sqlite/src/verification_evidence.rs	referenced by port code; see docs/parity/ for subsystem gaps
 env:HERMES_VOICE	env_var	tui_gateway/methods_voice.py	none		
 env:HERMES_VOICE_DEBUG	env_var	hermes_cli/voice.py (+1 more)	none		
 env:HERMES_VOICE_TTS	env_var	tui_gateway/methods_voice.py	none		
 env:HERMES_WEB_DIST	env_var	hermes_cli/main.py (+2 more)	none		
-env:HERMES_WRITE_SAFE_ROOT	env_var	agent/file_safety.py	none		
+env:HERMES_WRITE_SAFE_ROOT	env_var	agent/file_safety.py	partial	crates/acp/src/fs.rs	referenced by port code; see docs/parity/ for subsystem gaps
 env:HERMES_XAI_BASE_URL	env_var	hermes_cli/auth_xai.py (+1 more)	partial	crates/tools/src/web/managed.rs; crates/providers/src/auxiliary.rs	xAI web search/aux endpoint override; falls back to XAI_BASE_URL; tests web/backend_tests.rs
-env:HERMES_YOLO_MODE	env_var	approval/gate.py (+3 more)	partial	crates/cli/src/write_file.rs	write_file approval bypass (write_file.rs); other consumers per parity.md only
-env:HF_BASE_URL	env_var	.env.example	none		
-env:HF_TOKEN	env_var	.env.example (+1 more)	none		
+env:HERMES_YOLO_MODE	env_var	approval/gate.py (+3 more)	partial	crates/config/src/approval.rs; crates/tools/src/terminal.rs; crates/cli/src/interactive.rs	approval bypass in CLI/RPC/terminal/write tools with profile .env precedence; scopes/gaps in docs/parity/GATEWAY_APPROVAL_PARITY.md
+env:HF_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/huggingface.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:HF_TOKEN	env_var	.env.example (+1 more)	partial	crates/providers/src/profiles/huggingface.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:HOME	env_var	agent/acp_client.py (+10 more)	none		incidental OS read, not upstream hermes behavior; was name-matched only
 env:HYPERLIQUID_API_URL	env_var	.env.example	none		
 env:HYPERLIQUID_USER_ADDRESS	env_var	.env.example	none		
 env:IMAGE_TOOLS_DEBUG	env_var	.env.example	none		
 env:INVOCATION_ID	env_var	agent/monitoring/gateway_health_export.py (+5 more)	none		
-env:IRC_ALLOWED_USERS	env_var	plugins/platforms/irc/adapter.py	none		
-env:IRC_PORT	env_var	plugins/platforms/irc/adapter.py	none		
-env:IRC_SERVER	env_var	plugins/platforms/irc/adapter.py	none		
+env:IRC_ALLOWED_USERS	env_var	plugins/platforms/irc/adapter.py	partial	crates/gateway/src/irc.rs; crates/gateway/src/irc/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:IRC_PORT	env_var	plugins/platforms/irc/adapter.py	partial	crates/gateway/src/irc.rs; crates/gateway/src/irc/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:IRC_SERVER	env_var	plugins/platforms/irc/adapter.py	partial	crates/gateway/src/irc.rs; crates/gateway/src/irc/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:ITERM_SESSION_ID	env_var	agent/terminal_image.py	none		
 env:JOBS	env_var	scripts/releases/job_groups.py	none		
 env:KDE_FULL_SESSION	env_var	hermes_cli/main_desktop.py	none		
 env:KDE_SESSION_VERSION	env_var	hermes_cli/main_desktop.py	none		
-env:KIMI_API_KEY	env_var	.env.example	none		
-env:KIMI_BASE_URL	env_var	.env.example	none		
-env:KIMI_CN_API_KEY	env_var	.env.example	none		
+env:KIMI_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/kimi_coding.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:KIMI_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/kimi_coding.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:KIMI_CN_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/kimi_coding_cn.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:KITTY_WINDOW_ID	env_var	agent/terminal_image.py	none		
 env:KMP_DUPLICATE_LIB_OK	env_var	speech/transcription/local.py	none		
 env:KONSOLE_VERSION	env_var	agent/terminal_image.py	none		
 env:KUBERNETES_SERVICE_HOST	env_var	hermes_platform/host/runtime.py	none		
 env:LAUNCHD_SOCKET	env_var	agent/monitoring/gateway_health_export.py	none		
-env:LD_LIBRARY_PATH	env_var	hermes_cli/gateway.py	none		
-env:LLM_MODEL	env_var	.env.example	none		
-env:LM_API_KEY	env_var	hermes_cli/status_auth.py	none		
-env:LM_BASE_URL	env_var	hermes_cli/status_auth.py	none		
+env:LD_LIBRARY_PATH	env_var	hermes_cli/gateway.py	partial	crates/config/src/env_file.rs	profile/env layering env setting read; gaps in docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md
+env:LLM_MODEL	env_var	.env.example	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:LM_API_KEY	env_var	hermes_cli/status_auth.py	partial	crates/providers/src/profiles/lmstudio.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:LM_BASE_URL	env_var	hermes_cli/status_auth.py	partial	crates/providers/src/profiles/lmstudio.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:LOCALAPPDATA	env_var	approval/detection/home_fold.py (+9 more)	none		
 env:LOGNAME	env_var	hermes_cli/auth_device_flow.py (+2 more)	none		
 env:MAINPID	env_var	gateway/systemd_stop_mark.py	none		
-env:MATRIX_ACCESS_TOKEN	env_var	plugins/platforms/matrix/adapter.py	none		
+env:MATRIX_ACCESS_TOKEN	env_var	plugins/platforms/matrix/adapter.py	partial	crates/gateway/src/matrix.rs; crates/gateway/src/matrix/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:MATRIX_E2EE_MODE	env_var	plugins/platforms/matrix/gateway_env.py	none		
 env:MATRIX_ENCRYPTION	env_var	plugins/platforms/matrix/gateway_env.py	none		
-env:MATRIX_HOMESERVER	env_var	plugins/platforms/matrix/adapter.py	none		
-env:MATRIX_PASSWORD	env_var	plugins/platforms/matrix/adapter.py	none		
-env:MATRIX_SESSION_SCOPE	env_var	gateway/slash_commands_status.py	none		
+env:MATRIX_HOMESERVER	env_var	plugins/platforms/matrix/adapter.py	partial	crates/gateway/src/matrix.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:MATRIX_PASSWORD	env_var	plugins/platforms/matrix/adapter.py	partial	crates/gateway/src/matrix.rs; crates/gateway/src/matrix/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:MATRIX_SESSION_SCOPE	env_var	gateway/slash_commands_status.py	partial	crates/gateway/src/matrix.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:MESSAGING_CWD	env_var	gateway/run_bootstrap.py	none		
-env:META_BASE_URL	env_var	plugins/model-providers/meta-ai/__init__.py	none		
-env:MINIMAX_API_KEY	env_var	.env.example	none		
-env:MINIMAX_BASE_URL	env_var	.env.example	none		
-env:MINIMAX_CN_API_KEY	env_var	.env.example	none		
-env:MINIMAX_CN_BASE_URL	env_var	.env.example	none		
+env:META_BASE_URL	env_var	plugins/model-providers/meta-ai/__init__.py	partial	crates/providers/src/profiles/meta_ai.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:MINIMAX_API_KEY	env_var	.env.example	partial	crates/providers/src/fallback.rs; crates/providers/src/profiles/minimax.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:MINIMAX_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/minimax.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:MINIMAX_CN_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/minimax_cn.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:MINIMAX_CN_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/minimax_cn.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:MINIMAX_GROUP_ID	env_var	speech/synthesis/providers.py	none		
 env:MINIMAX_PORTAL_BASE_URL	env_var	hermes_cli/web_routers/oauth.py	none		
-env:MISTRAL_API_KEY	env_var	scripts/discord-voice-doctor.py	none		
+env:MISTRAL_API_KEY	env_var	scripts/discord-voice-doctor.py	partial	crates/tools/src/speech.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
 env:MOA_TOOLS_DEBUG	env_var	.env.example	none		
-env:MODAL_TOKEN_ID	env_var	hermes_cli/setup_terminal.py	none		
-env:MODAL_TOKEN_SECRET	env_var	hermes_cli/setup_terminal.py	none		
+env:MODAL_TOKEN_ID	env_var	hermes_cli/setup_terminal.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:MODAL_TOKEN_SECRET	env_var	hermes_cli/setup_terminal.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:MSGRAPH_WEBHOOK_ACCEPTED_RESOURCES	env_var	gateway/config_env.py	none		
 env:MSGRAPH_WEBHOOK_ALLOWED_SOURCE_CIDRS	env_var	gateway/config_env.py	none		
-env:MSGRAPH_WEBHOOK_CLIENT_STATE	env_var	gateway/config_env.py	none		
+env:MSGRAPH_WEBHOOK_CLIENT_STATE	env_var	gateway/config_env.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:MSGRAPH_WEBHOOK_ENABLED	env_var	gateway/config_env.py	none		
 env:MSGRAPH_WEBHOOK_PORT	env_var	gateway/config_env.py	none		
 env:MSYSTEM	env_var	scripts/_activation.py	none		
 env:MS_STORE_PRODUCT_ID	env_var	scripts/releases/store.py	none		
-env:NEBIUS_API_KEY	env_var	.env.example	none		
-env:NEBIUS_BASE_URL	env_var	.env.example	none		
+env:NEBIUS_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/nebius_token_factory.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:NEBIUS_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/nebius_token_factory.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:NOTIFY_SOCKET	env_var	gateway/systemd_notify.py	none		
 env:NOUS_INFERENCE_BASE_URL	env_var	hermes_cli/auth_nous.py	partial	crates/cli/src/auth_cmd.rs	read by hermes auth add nous
 env:NOUS_PORTAL_BASE_URL	env_var	hermes_cli/auth_nous.py (+1 more)	partial	crates/cli/src/auth_cmd.rs	read by hermes auth add nous
-env:NOVITA_API_KEY	env_var	.env.example	none		
-env:NOVITA_BASE_URL	env_var	.env.example	none		
+env:NOVITA_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/novita.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:NOVITA_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/novita.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:NO_COLOR	env_var	hermes_bootstrap.py (+3 more)	none		
 env:NO_PROXY	env_var	gateway/platforms/base_log_safety.py	none		
-env:NVIDIA_API_KEY	env_var	.env.example	none		
-env:NVIDIA_BASE_URL	env_var	.env.example	none		
+env:NVIDIA_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/nvidia.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:NVIDIA_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/nvidia.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:OAUTHLIB_RELAX_TOKEN_SCOPE	env_var	plugins/platforms/google_chat/oauth.py (+1 more)	none		
-env:OLLAMA_API_KEY	env_var	.env.example	none		
-env:OLLAMA_BASE_URL	env_var	.env.example	none		
+env:OLLAMA_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/ollama_cloud.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:OLLAMA_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/ollama_cloud.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:OMO_AST_GREP_SG_PATH	env_var	optional-skills/software-development/ast-grep/scripts/ast_grep_helper.py	none		
 env:OPENAI_API_KEY	env_var	hermes_cli/cli_init_mixin.py (+3 more)	partial	crates/providers/src/auxiliary.rs; crates/providers/src/pool.rs	auxiliary/credential lookup with official-host scoping and pools; tests provider.rs, auth_pool.rs, profile_env.rs
 env:OPENAI_BASE_URL	env_var	agent/auxiliary_client.py (+7 more)	partial	crates/providers/src/auxiliary.rs	auxiliary base URL fallback through profile .env then process env; tests auxiliary/compaction tests
-env:OPENCODE_GO_API_KEY	env_var	.env.example	none		
-env:OPENCODE_GO_BASE_URL	env_var	.env.example	none		
-env:OPENCODE_ZEN_API_KEY	env_var	.env.example	none		
-env:OPENCODE_ZEN_BASE_URL	env_var	.env.example	none		
+env:OPENCODE_GO_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/opencode_go.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:OPENCODE_GO_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/opencode_go.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:OPENCODE_ZEN_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/opencode_zen.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:OPENCODE_ZEN_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/opencode_zen.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:OPENCORPORATES_API_TOKEN	env_var	optional-skills/research/osint-investigation/scripts/fetch_opencorporates.py	none		
 env:OPENROUTER_API_KEY	env_var	.env.example (+8 more)	partial	crates/cli/src/auxiliary.rs	aux client credential lookup only
 env:OPENROUTER_BASE_URL	env_var	hermes_cli/cli_init_mixin.py	partial	crates/cli/src/providers.rs	read in providers.rs default route; no registry catalog
-env:OP_SERVICE_ACCOUNT_TOKEN	env_var	hermes_cli/env_loader.py	none		
+env:OP_SERVICE_ACCOUNT_TOKEN	env_var	hermes_cli/env_loader.py	partial	crates/config/src/secret_sources/onepassword.rs; crates/config/src/vault/backends.rs	secret source/vault/redaction env policy read; gaps in docs/parity/SECRETS_VAULT_PARITY.md and SECURITY_REDACTION_PARITY.md
 env:OSC7577_TOKEN	env_var	hermes_cli/terminal_notify.py	none		
 env:OSV_CHECK_CACHE_TTL	env_var	tools/mcp/osv_check.py	none		
 env:OSV_ENDPOINT	env_var	tools/mcp/osv_check.py	none		
@@ -478,9 +478,9 @@ env:PYTHONPYCACHEPREFIX	env_var	scripts/build/launcher_wrapper.py	none
 env:PYTHONUTF8	env_var	hermes_bootstrap.py (+2 more)	none		
 env:R2_DISPOSABLE_RUN	env_var	scripts/releases/channel_disposable.py (+3 more)	none		
 env:R2_UPLOAD_KEYS	env_var	scripts/releases/upload_summary.py	none		
-env:RAFT_PROFILE	env_var	plugins/platforms/raft/adapter.py	none		
-env:RAMP_ROUTER_API_KEY	env_var	.env.example	none		
-env:RAMP_ROUTER_BASE_URL	env_var	.env.example	none		
+env:RAFT_PROFILE	env_var	plugins/platforms/raft/adapter.py	partial	crates/cli/src/config_cmd.rs	referenced by port code; see docs/parity/ for subsystem gaps
+env:RAMP_ROUTER_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/router.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:RAMP_ROUTER_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/router.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:REDDIT_CLIENT_ID	env_var	.env.example (+1 more)	none		
 env:REDDIT_CLIENT_SECRET	env_var	.env.example (+1 more)	none		
 env:RELEASE_CLAIM_OBJECT	env_var	scripts/bundles/desktop_prepare.py	none		
@@ -500,16 +500,16 @@ env:SCOOP	env_var	tools/file_operations_search.py	none
 env:SEC_USER_AGENT	env_var	optional-skills/research/osint-investigation/scripts/fetch_sec_edgar.py	none		
 env:SENATE_LDA_TOKEN	env_var	optional-skills/research/osint-investigation/scripts/fetch_senate_ld.py	none		
 env:SHELL	env_var	hermes_cli/doctor_platform.py (+3 more)	none		
-env:SIGNAL_ACCOUNT	env_var	plugins/platforms/signal/setup.py	none		
-env:SIGNAL_ALLOWED_USERS	env_var	plugins/platforms/signal/setup.py	none		
-env:SIGNAL_GROUP_ALLOWED_USERS	env_var	plugins/platforms/signal/setup.py	none		
-env:SIGNAL_HTTP_URL	env_var	plugins/platforms/signal/setup.py	none		
+env:SIGNAL_ACCOUNT	env_var	plugins/platforms/signal/setup.py	partial	crates/gateway/src/signal.rs; crates/gateway/src/signal/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:SIGNAL_ALLOWED_USERS	env_var	plugins/platforms/signal/setup.py	partial	crates/gateway/src/signal.rs; crates/gateway/src/signal/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:SIGNAL_GROUP_ALLOWED_USERS	env_var	plugins/platforms/signal/setup.py	partial	crates/gateway/src/signal.rs; crates/gateway/src/signal/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:SIGNAL_HTTP_URL	env_var	plugins/platforms/signal/setup.py	partial	crates/gateway/src/signal.rs; crates/gateway/src/signal/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:SLACK_ALLOWED_USERS	env_var	.env.example	partial	crates/gateway/src/slack.rs; crates/gateway/src/authz.rs	Slack DM/guild allowlist and pairing suppression; tests slack/tests.rs; username resolution/home-channel delivery open
 env:SLACK_APP_TOKEN	env_var	.env.example	partial	crates/gateway/src/slack.rs	Socket Mode app token (config or env) pairing with bot token; tests slack/tests.rs; app-token lock open
 env:SLACK_BOT_TOKEN	env_var	.env.example (+1 more)	partial	crates/gateway/src/slack.rs	Slack Web API/Socket Mode bot token (config or env); tests slack/tests.rs; multi-workspace/proxy open
-env:SLACK_HOME_CHANNEL	env_var	plugins/platforms/slack/gateway_env.py	none		
-env:SLACK_HOME_CHANNEL_NAME	env_var	plugins/platforms/slack/gateway_env.py	none		
-env:SLACK_HOME_CHANNEL_THREAD_ID	env_var	plugins/platforms/slack/gateway_env.py	none		
+env:SLACK_HOME_CHANNEL	env_var	plugins/platforms/slack/gateway_env.py	partial	crates/cli/src/cron_scheduler.rs; crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:SLACK_HOME_CHANNEL_NAME	env_var	plugins/platforms/slack/gateway_env.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:SLACK_HOME_CHANNEL_THREAD_ID	env_var	plugins/platforms/slack/gateway_env.py	partial	crates/cli/src/cron_scheduler.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:SOLANA_RPC_URL	env_var	optional-skills/blockchain/solana/scripts/solana_client.py	none		
 env:SQLITE_MAX_ROWS	env_var	optional-skills/mcp/fastmcp/templates/database_server.py	none		
 env:SQLITE_PATH	env_var	optional-skills/mcp/fastmcp/templates/database_server.py	none		
@@ -521,107 +521,107 @@ env:STATUS	env_var	scripts/ci/skills_index_watchdog_issue.py	none
 env:STT_ELEVENLABS_MODEL	env_var	.env.example (+1 more)	none		
 env:STT_GROQ_MODEL	env_var	.env.example (+1 more)	none		
 env:STT_MISTRAL_MODEL	env_var	speech/transcription/settings.py	none		
-env:STT_OPENAI_BASE_URL	env_var	.env.example (+1 more)	none		
+env:STT_OPENAI_BASE_URL	env_var	.env.example (+1 more)	partial	crates/tools/src/speech.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
 env:STT_OPENAI_MODEL	env_var	.env.example (+1 more)	none		
 env:STY	env_var	hermes_cli/cli_terminal_mixin.py	none		
 env:SUDO_PASSWORD	env_var	.env.example (+2 more)	none		
 env:SUDO_USER	env_var	hermes_cli/gateway.py (+1 more)	none		
-env:TEAMS_ALLOWED_USERS	env_var	.env.example (+1 more)	none		
-env:TEAMS_ALLOW_ALL_USERS	env_var	.env.example	none		
-env:TEAMS_CLIENT_ID	env_var	.env.example	none		
-env:TEAMS_CLIENT_SECRET	env_var	.env.example	none		
+env:TEAMS_ALLOWED_USERS	env_var	.env.example (+1 more)	partial	crates/gateway/src/teams.rs; crates/gateway/src/teams/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:TEAMS_ALLOW_ALL_USERS	env_var	.env.example	partial	crates/gateway/src/teams.rs; crates/gateway/src/teams/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:TEAMS_CLIENT_ID	env_var	.env.example	partial	crates/gateway/src/teams.rs; crates/gateway/src/teams/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:TEAMS_CLIENT_SECRET	env_var	.env.example	partial	crates/gateway/src/teams.rs; crates/gateway/src/teams/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:TEAMS_HOME_CHANNEL	env_var	.env.example	none		
 env:TEAMS_HOME_CHANNEL_NAME	env_var	.env.example	none		
-env:TEAMS_PORT	env_var	.env.example	none		
-env:TEAMS_TENANT_ID	env_var	.env.example	none		
+env:TEAMS_PORT	env_var	.env.example	partial	crates/gateway/src/teams.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:TEAMS_TENANT_ID	env_var	.env.example	partial	crates/gateway/src/teams.rs; crates/gateway/src/teams/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:TELEGRAM_ALLOWED_USERS	env_var	.env.example (+1 more)	partial	crates/gateway/src/telegram.rs; crates/gateway/src/authz.rs	Telegram DM/group allowlists and pairing suppression; tests gateway_telegram.rs, authz tests
 env:TELEGRAM_BOT_TOKEN	env_var	.env.example (+1 more)	partial	crates/gateway/src/telegram.rs	Telegram token from config or env; loopback Bot API tests crates/cli/tests/gateway_telegram.rs
-env:TELEGRAM_CRON_THREAD_ID	env_var	.env.example	none		
-env:TELEGRAM_FALLBACK_IPS	env_var	plugins/platforms/telegram/gateway_env.py	none		
-env:TELEGRAM_HOME_CHANNEL	env_var	.env.example	none		
-env:TELEGRAM_HOME_CHANNEL_NAME	env_var	.env.example	none		
+env:TELEGRAM_CRON_THREAD_ID	env_var	.env.example	partial	crates/cli/src/cron_scheduler.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:TELEGRAM_FALLBACK_IPS	env_var	plugins/platforms/telegram/gateway_env.py	partial	crates/gateway/src/telegram/network.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:TELEGRAM_HOME_CHANNEL	env_var	.env.example	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:TELEGRAM_HOME_CHANNEL_NAME	env_var	.env.example	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:TELEGRAM_ONBOARDING_URL	env_var	hermes_cli/web_server_messaging.py	none		
-env:TELEGRAM_WEBHOOK_HOST	env_var	plugins/platforms/telegram/adapter.py	none		
-env:TELEGRAM_WEBHOOK_PORT	env_var	.env.example	none		
-env:TELEGRAM_WEBHOOK_SECRET	env_var	.env.example	none		
-env:TELEGRAM_WEBHOOK_URL	env_var	.env.example	none		
+env:TELEGRAM_WEBHOOK_HOST	env_var	plugins/platforms/telegram/adapter.py	partial	crates/gateway/src/telegram/webhook.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:TELEGRAM_WEBHOOK_PORT	env_var	.env.example	partial	crates/gateway/src/telegram/webhook.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:TELEGRAM_WEBHOOK_SECRET	env_var	.env.example	partial	crates/gateway/src/telegram/webhook.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:TELEGRAM_WEBHOOK_URL	env_var	.env.example	partial	crates/gateway/src/telegram/webhook.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 env:TERM	env_var	agent/terminal_image.py (+2 more)	none		
-env:TERMINAL_CONTAINER_DISK	env_var	hermes_cli/doctor_tools.py	none		
-env:TERMINAL_CONTAINER_PERSISTENT	env_var	hermes_cli/doctor_tools.py (+1 more)	none		
-env:TERMINAL_CWD	env_var	.env.example (+18 more)	none		
-env:TERMINAL_DOCKER_IMAGE	env_var	.env.example (+1 more)	none		
-env:TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE	env_var	gateway/run_bootstrap.py	none		
-env:TERMINAL_DOCKER_VOLUMES	env_var	gateway/run.py	none		
-env:TERMINAL_ENV	env_var	.env.example (+13 more)	none		
-env:TERMINAL_LIFETIME_SECONDS	env_var	.env.example	none		
+env:TERMINAL_CONTAINER_DISK	env_var	hermes_cli/doctor_tools.py	partial	crates/config/src/terminal.rs	terminal env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
+env:TERMINAL_CONTAINER_PERSISTENT	env_var	hermes_cli/doctor_tools.py (+1 more)	partial	crates/config/src/terminal.rs	terminal env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
+env:TERMINAL_CWD	env_var	.env.example (+18 more)	partial	crates/gateway/src/kanban_dispatch.rs	gateway runtime env setting read; gaps in docs/parity/AGENT_OBSERVABILITY_PARITY.md, CRON_DAEMON_DELIVERY_PARITY.md, KANBAN_DISPATCHER_JUDGE_PARITY.md
+env:TERMINAL_DOCKER_IMAGE	env_var	.env.example (+1 more)	partial	crates/config/src/terminal.rs; crates/config/src/terminal_scope.rs	terminal env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
+env:TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE	env_var	gateway/run_bootstrap.py	partial	crates/config/src/terminal.rs	terminal env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
+env:TERMINAL_DOCKER_VOLUMES	env_var	gateway/run.py	partial	crates/config/src/terminal.rs; crates/config/src/terminal_scope.rs	terminal env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
+env:TERMINAL_ENV	env_var	.env.example (+13 more)	partial	crates/cli/src/setup_terminal.rs	CLI picker/setup env setting read; gaps in docs/parity/INTERACTIVE_PICKERS_PARITY.md and TOOLS_CONFIG_UI_PARITY.md
+env:TERMINAL_LIFETIME_SECONDS	env_var	.env.example	partial	crates/config/src/terminal.rs	terminal env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
 env:TERMINAL_LOCAL_MEMORY_MAX_MB	env_var	gateway/systemd_scope.py	none		
-env:TERMINAL_MODAL_IMAGE	env_var	.env.example	none		
-env:TERMINAL_SANDBOX_DIR	env_var	terminal_backends/environment.py	none		
-env:TERMINAL_SSH_HOST	env_var	.env.example (+3 more)	none		
-env:TERMINAL_SSH_KEY	env_var	.env.example	none		
-env:TERMINAL_SSH_PORT	env_var	.env.example (+1 more)	none		
-env:TERMINAL_SSH_USER	env_var	.env.example (+2 more)	none		
+env:TERMINAL_MODAL_IMAGE	env_var	.env.example	partial	crates/config/src/terminal.rs	terminal env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
+env:TERMINAL_SANDBOX_DIR	env_var	terminal_backends/environment.py	partial	crates/gateway/src/media/docker.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:TERMINAL_SSH_HOST	env_var	.env.example (+3 more)	partial	crates/cli/src/setup_terminal.rs	CLI picker/setup env setting read; gaps in docs/parity/INTERACTIVE_PICKERS_PARITY.md and TOOLS_CONFIG_UI_PARITY.md
+env:TERMINAL_SSH_KEY	env_var	.env.example	partial	crates/cli/src/setup_terminal.rs	CLI picker/setup env setting read; gaps in docs/parity/INTERACTIVE_PICKERS_PARITY.md and TOOLS_CONFIG_UI_PARITY.md
+env:TERMINAL_SSH_PORT	env_var	.env.example (+1 more)	partial	crates/cli/src/setup_terminal.rs	CLI picker/setup env setting read; gaps in docs/parity/INTERACTIVE_PICKERS_PARITY.md and TOOLS_CONFIG_UI_PARITY.md
+env:TERMINAL_SSH_USER	env_var	.env.example (+2 more)	partial	crates/cli/src/setup_terminal.rs	CLI picker/setup env setting read; gaps in docs/parity/INTERACTIVE_PICKERS_PARITY.md and TOOLS_CONFIG_UI_PARITY.md
 env:TERMINAL_TIMEOUT	env_var	.env.example (+3 more)	partial	crates/cli/src/terminal/background.rs	only the background-process wait cap (terminal/background.rs); not the foreground terminal timeout
-env:TERMINAL_VERCEL_IMAGE	env_var	hermes_cli/status.py	none		
-env:TERMINAL_VERCEL_RUNTIME	env_var	hermes_cli/doctor_tools.py (+1 more)	none		
+env:TERMINAL_VERCEL_IMAGE	env_var	hermes_cli/status.py	partial	crates/cli/src/setup_terminal.rs	CLI picker/setup env setting read; gaps in docs/parity/INTERACTIVE_PICKERS_PARITY.md and TOOLS_CONFIG_UI_PARITY.md
+env:TERMINAL_VERCEL_RUNTIME	env_var	hermes_cli/doctor_tools.py (+1 more)	partial	crates/config/src/terminal.rs	terminal env setting read; gaps in docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md
 env:TERMUX_APT_GPG_PASSPHRASE	env_var	scripts/termux/stage_apt_repo.py	none		
 env:TERMUX_VERSION	env_var	hermes_cli/doctor_platform.py (+2 more)	none		
 env:TERM_PROGRAM	env_var	agent/terminal_image.py (+1 more)	none		
 env:TMPDIR	env_var	hermes_cli/doctor_state.py	none		
 env:TMUX	env_var	hermes_cli/cli_inline_images.py (+1 more)	none		
-env:TOKENHUB_API_KEY	env_var	.env.example	none		
-env:TOKENHUB_BASE_URL	env_var	.env.example	none		
-env:TOKENPLAN_API_KEY	env_var	.env.example	none		
+env:TOKENHUB_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/tencent_tokenhub.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:TOKENHUB_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/tencent_tokenhub.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:TOKENPLAN_API_KEY	env_var	.env.example	partial	crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:TOKENPLAN_BASE_URL	env_var	.env.example	none		
 env:TOOL_GATEWAY_DOMAIN	env_var	tools/managed_tool_gateway.py	partial	crates/tools/src/web/managed.rs	Nous Tool Gateway domain for managed web providers; tests web/backend_tests.rs managed_nous_*
 env:TOOL_GATEWAY_SCHEME	env_var	tools/managed_tool_gateway.py	partial	crates/tools/src/web/managed.rs	Nous Tool Gateway scheme override; tests web/backend_tests.rs managed_nous_*
 env:TOOL_GATEWAY_USER_TOKEN	env_var	tools/managed_tool_gateway.py	partial	crates/tools/src/web/managed.rs	explicit Nous Tool Gateway bearer token; falls back to auth.json nous/guest connector token; tests web/backend_tests.rs managed_nous_*
-env:TWILIO_AUTH_TOKEN	env_var	plugins/platforms/sms/gateway_env.py	none		
-env:UPSTAGE_API_KEY	env_var	.env.example	none		
-env:UPSTAGE_BASE_URL	env_var	.env.example	none		
+env:TWILIO_AUTH_TOKEN	env_var	plugins/platforms/sms/gateway_env.py	partial	crates/gateway/src/sms.rs; crates/gateway/src/sms/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:UPSTAGE_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/upstage.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:UPSTAGE_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/upstage.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:USDA_API_KEY	env_var	optional-skills/health/fitness-nutrition/scripts/nutrition_search.py	none		
 env:USER	env_var	hermes_cli/auth_device_flow.py (+5 more)	none		
-env:USERDOMAIN	env_var	hermes_cli/gateway_windows.py	none		
+env:USERDOMAIN	env_var	hermes_cli/gateway_windows.py	partial	crates/tools/src/mcp/client.rs; crates/tools/src/plugins/worker.rs	tool/MCP/plugin env setting read; gaps in docs/parity/WEB_TOOLS_DEPTH_PARITY.md, PLUGINS_CLI_PARITY.md, MCP_INTERACTIVE_PARITY_NOTES.md
 env:USERNAME	env_var	hermes_cli/gateway_windows.py	none		
 env:USERPROFILE	env_var	approval/detection/home_fold.py (+2 more)	none		incidental OS read (web/policy.rs path expansion); was name-matched only
 env:UV_CACHE_DIR	env_var	scripts/bundles/native.py	none		
-env:VERCEL_OIDC_TOKEN	env_var	hermes_cli/config_show.py (+1 more)	none		
-env:VERCEL_PROJECT_ID	env_var	hermes_cli/config_show.py	none		
-env:VERCEL_TEAM_ID	env_var	hermes_cli/config_show.py	none		
+env:VERCEL_OIDC_TOKEN	env_var	hermes_cli/config_show.py (+1 more)	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:VERCEL_PROJECT_ID	env_var	hermes_cli/config_show.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:VERCEL_TEAM_ID	env_var	hermes_cli/config_show.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:VERCEL_TELEMETRY_DISABLED	env_var	terminal_backends/vercel_sandbox.py	none		
-env:VERCEL_TOKEN	env_var	hermes_cli/config_show.py	none		
-env:VERTEX_CREDENTIALS_PATH	env_var	hermes_cli/model_setup_flows.py	none		
+env:VERCEL_TOKEN	env_var	hermes_cli/config_show.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
+env:VERTEX_CREDENTIALS_PATH	env_var	hermes_cli/model_setup_flows.py	partial	crates/providers/src/native/google.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:VIRTUAL_ENV	env_var	agent/lsp/servers.py (+3 more)	none		
 env:VISION_TOOLS_DEBUG	env_var	.env.example	none		
 env:VISUAL	env_var	hermes_cli/cli_commands_mixin.py (+3 more)	none		
-env:VOICE_TOOLS_OPENAI_KEY	env_var	.env.example (+1 more)	none		
+env:VOICE_TOOLS_OPENAI_KEY	env_var	.env.example (+1 more)	partial	crates/tools/src/speech.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
 env:WARP_CLI_AGENT_PROTOCOL_VERSION	env_var	hermes_cli/terminal_notify.py	none		
 env:WATCHDOG_USEC	env_var	gateway/systemd_notify.py	none		
 env:WATCHER_STATE_DIR	env_var	optional-skills/devops/watchers/scripts/_watermark.py	none		
 env:WATCH_WORKFLOWS	env_var	scripts/ci/live_comment.py	none		
 env:WAYLAND_DISPLAY	env_var	hermes_cli/auth_device_flow.py (+6 more)	none		
-env:WEBHOOK_ENABLED	env_var	gateway/config_env.py	none		
+env:WEBHOOK_ENABLED	env_var	gateway/config_env.py	partial	crates/gateway/src/serve.rs	gateway runtime env setting read; gaps in docs/parity/AGENT_OBSERVABILITY_PARITY.md, CRON_DAEMON_DELIVERY_PARITY.md, KANBAN_DISPATCHER_JUDGE_PARITY.md
 env:WEB_TOOLS_DEBUG	env_var	.env.example	none		
 env:WEZTERM_PANE	env_var	agent/terminal_image.py	none		
-env:WHATSAPP_ALLOWED_USERS	env_var	.env.example (+1 more)	none		
-env:WHATSAPP_ALLOW_ALL_USERS	env_var	hermes_cli/main_platform_setup.py	none		
-env:WHATSAPP_CLOUD_ALLOWED_USERS	env_var	plugins/platforms/whatsapp_cloud/setup_wizard.py	none		
-env:WHATSAPP_CLOUD_VERIFY_TOKEN	env_var	plugins/platforms/whatsapp_cloud/setup_wizard.py	none		
-env:WHATSAPP_ENABLED	env_var	.env.example (+3 more)	none		
+env:WHATSAPP_ALLOWED_USERS	env_var	.env.example (+1 more)	partial	crates/gateway/src/whatsapp_cloud.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:WHATSAPP_ALLOW_ALL_USERS	env_var	hermes_cli/main_platform_setup.py	partial	crates/gateway/src/whatsapp_cloud.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:WHATSAPP_CLOUD_ALLOWED_USERS	env_var	plugins/platforms/whatsapp_cloud/setup_wizard.py	partial	crates/gateway/src/whatsapp_cloud.rs; crates/gateway/src/whatsapp_cloud/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:WHATSAPP_CLOUD_VERIFY_TOKEN	env_var	plugins/platforms/whatsapp_cloud/setup_wizard.py	partial	crates/gateway/src/whatsapp_cloud.rs; crates/gateway/src/whatsapp_cloud/tests.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:WHATSAPP_ENABLED	env_var	.env.example (+3 more)	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:WHATSAPP_HOME_CHANNEL	env_var	hermes_cli/main_platform_setup.py	none		
-env:WHATSAPP_MODE	env_var	hermes_cli/main_platform_setup.py	none		
+env:WHATSAPP_MODE	env_var	hermes_cli/main_platform_setup.py	partial	crates/cli/src/cron_script.rs	cron env setting read; gaps in docs/parity/CRON_DAEMON_DELIVERY_PARITY.md
 env:XAI_API_KEY	env_var	hermes_cli/setup_tts.py (+5 more)	partial	crates/providers/src/profiles/xai.rs; crates/tools/src/web/managed.rs	xAI provider key and web search fallback; tests provider_request_quirks/provider catalog and web/backend_tests.rs
 env:XAI_BASE_URL	env_var	hermes_cli/auth_xai.py (+1 more)	partial	crates/providers/src/profiles/xai.rs; crates/tools/src/web/managed.rs	xAI endpoint override for provider route and web search; tests provider catalog/web backend tests
 env:XAI_IMAGE_MODEL	env_var	plugins/image_gen/xai/__init__.py	none		
-env:XAI_STT_BASE_URL	env_var	speech/transcription/cloud.py (+2 more)	none		
+env:XAI_STT_BASE_URL	env_var	speech/transcription/cloud.py (+2 more)	partial	crates/tools/src/speech.rs	media/speech env setting read; gaps in docs/parity/MEDIA_SPEECH_PARITY.md
 env:XAUTHORITY	env_var	bots/desktop/thumbnail.py	none		
 env:XDG_CACHE_HOME	env_var	scripts/code_health/ts_measure.py	none		
-env:XDG_CONFIG_HOME	env_var	hermes_cli/browser_connect.py (+3 more)	none		
-env:XDG_DATA_HOME	env_var	hermes_cli/linux_desktop_entry.py	none		
-env:XDG_RUNTIME_DIR	env_var	bots/desktop/runtime.py (+4 more)	none		
+env:XDG_CONFIG_HOME	env_var	hermes_cli/browser_connect.py (+3 more)	partial	crates/config/src/secret_sources/command.rs; crates/config/src/secret_sources/onepassword.rs	secret source/vault/redaction env policy read; gaps in docs/parity/SECRETS_VAULT_PARITY.md and SECURITY_REDACTION_PARITY.md
+env:XDG_DATA_HOME	env_var	hermes_cli/linux_desktop_entry.py	partial	crates/config/src/secret_sources/command.rs	secret source/vault/redaction env policy read; gaps in docs/parity/SECRETS_VAULT_PARITY.md and SECURITY_REDACTION_PARITY.md
+env:XDG_RUNTIME_DIR	env_var	bots/desktop/runtime.py (+4 more)	partial	crates/config/src/secret_sources/command.rs; crates/config/src/secret_sources/onepassword.rs	secret source/vault/redaction env policy read; gaps in docs/parity/SECRETS_VAULT_PARITY.md and SECURITY_REDACTION_PARITY.md
 env:XDG_SESSION_TYPE	env_var	tools/computer_use/cua_backend.py	none		
-env:XDG_STATE_HOME	env_var	gateway/status.py (+1 more)	none		
-env:XIAOMI_API_KEY	env_var	.env.example	none		
-env:XIAOMI_BASE_URL	env_var	.env.example	none		
+env:XDG_STATE_HOME	env_var	gateway/status.py (+1 more)	partial	crates/gateway/src/platform_lock.rs	platform/webhook/media env setting read; gaps in docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md, PLATFORM_EXTENSIONS_GAPS.md, WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+env:XIAOMI_API_KEY	env_var	.env.example	partial	crates/providers/src/profiles/xiaomi.rs; crates/providers/src/provider_data.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
+env:XIAOMI_BASE_URL	env_var	.env.example	partial	crates/providers/src/profiles/xiaomi.rs	provider route/profile/credential env read; gaps in docs/parity/MODEL_CATALOG_DEPTH_PARITY.md and NATIVE_PROVIDER_ADAPTERS_PARITY.md
 env:XPC_SERVICE_NAME	env_var	hermes_cli/update_cmd_posix_pause.py	none		
 env:ZDOTDIR	env_var	hermes_cli/doctor_platform.py	none		

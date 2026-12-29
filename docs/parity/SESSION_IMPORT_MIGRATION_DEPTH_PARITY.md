@@ -134,7 +134,8 @@ the import transaction).
 - Profile config migration relies on the CLI-installed hook; library-only callers that bypass the
   `hermes` binary (e.g. dashboard unit tests constructing `Profiles` directly) do not auto-migrate
   until the hook is installed by a host process.
-- Profile clone channel stripping/`--clone-channels`, hub skill/MCP seeding and `--keep-skills`
-  provisioning remain unported; the `hermes migrate <agent>` agent-importers plugin flow stays
-  outside this slice (`migrate xai` and `migrate relay` are wired). Relay TOML validation through
-  `nemo_relay` is skipped because the Python package is not a Rust dependency.
+- Profile clone channel stripping/`--clone-channels`, MCP seeding, `--keep-skills` pruning,
+  hub-skill provisioning warnings and `hermes migrate <agent>` agent importers are covered in
+  [`PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`](PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md); credential
+  mirroring/auth sharing and hub skill asynchronous installs remain unported. Relay TOML
+  validation through `nemo_relay` is skipped because the Python package is not a Rust dependency.
