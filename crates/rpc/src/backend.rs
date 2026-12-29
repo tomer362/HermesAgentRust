@@ -838,19 +838,10 @@ impl ProfileBackend {
         mcp_context: &Arc<hermes_tools::mcp::SessionInteractiveContext>,
     ) -> Result<Prepared> {
         let root = self.profile_root.clone();
-        let session =
-            match SqliteSession::open(root.clone(), request.session_id.clone(), true).await {
-                Ok(session) => session,
-                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
-                    SqliteSession::open(root.clone(), request.session_id.clone(), false)
-                        .await
-                        .map_err(anyhow::Error::from_boxed)
-                        .context("open session")?
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::from_boxed(error).context("resume session"));
-                }
-            };
+        let session = SqliteSession::open_or_create(root.clone(), request.session_id.clone())
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("open session")?;
 
         let raw_config = read_config(&root).context("read selected profile config")?;
         let mut config = ModelConfig::parse_for_profile(&root, &raw_config)
