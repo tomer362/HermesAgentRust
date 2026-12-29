@@ -185,7 +185,7 @@ fn default_cwd(profile_root: &Path) -> PathBuf {
     let raw = read_config(profile_root).unwrap_or_default();
     if let Ok(config) = document::parse_document(&raw)
         && let Ok(Some(Value::String(cwd))) = document::get_path(&config, "terminal.cwd")
-        && let Some(candidate) = non_placeholder_cwd(&cwd)
+        && let Some(candidate) = non_placeholder_cwd(cwd)
     {
         return candidate.canonicalize().unwrap_or(candidate);
     }
@@ -489,13 +489,12 @@ pub(super) async fn fs_write_text(
             .parent()
             .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Invalid path"))
             && let Ok(canonical_parent) = parent.canonicalize()
+            && fs_safety::is_sensitive_path(&canonical_parent)
         {
-            if fs_safety::is_sensitive_path(&canonical_parent) {
-                return Err(json_error(
-                    StatusCode::FORBIDDEN,
-                    "Access to sensitive files is not allowed",
-                ));
-            }
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Access to sensitive files is not allowed",
+            ));
         }
         match fs::symlink_metadata(&target) {
             Ok(metadata) => {

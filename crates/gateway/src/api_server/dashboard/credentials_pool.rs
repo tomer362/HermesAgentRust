@@ -62,16 +62,14 @@ fn provider_base_url(root: &std::path::Path, provider: &str) -> Option<String> {
             }
             if let Ok(Some(Value::Object(entries))) =
                 document::get_path(&config, "custom_providers")
+                && let Some(entry) = entries.get(stripped)
+                && let Some(base_url) = entry
+                    .get("base_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
             {
-                if let Some(entry) = entries.get(stripped)
-                    && let Some(base_url) = entry
-                        .get("base_url")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty())
-                {
-                    return Some(base_url.to_owned());
-                }
+                return Some(base_url.to_owned());
             }
         }
     }
@@ -193,11 +191,11 @@ pub(super) async fn add_credential(
         let base_url = provider_base_url(&root, &provider);
         pool.add(Credential::api_key(label, api_key, base_url))
             .map_err(|error| error.to_string())?;
-        if !provider.starts_with("custom:") {
-            if let Ok(suppressed) = suppressed_sources(&root, &provider) {
-                for source in suppressed {
-                    let _ = unsuppress_credential_source(&root, &provider, &source);
-                }
+        if !provider.starts_with("custom:")
+            && let Ok(suppressed) = suppressed_sources(&root, &provider)
+        {
+            for source in suppressed {
+                let _ = unsuppress_credential_source(&root, &provider, &source);
             }
         }
         Ok(json!({
