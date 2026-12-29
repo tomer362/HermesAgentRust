@@ -20,9 +20,10 @@ use crate::api_server;
 use crate::authz::AuthzNames;
 use crate::kanban_dispatch::{
     DispatchSettings, KanbanWorkerRunner, LocalCommandWorkerRunner, UnavailableWorkerRunner,
-    dispatch_tick,
+    dispatch_tick_with_probe,
 };
 use crate::kanban_notify::{NotifySettings, NotifyState, notifier_tick};
+use crate::kanban_supervision::SystemProcessProbe;
 use crate::pairing::PairingStore;
 use crate::platform::{Platform, PlatformConfig, PlatformId};
 use crate::registry::PlatformRegistry;
@@ -422,6 +423,11 @@ fn spawn_kanban_watchers(
             default_assignee: settings.default_assignee.clone(),
             review_dispatch: settings.review_dispatch,
             dry_run: false,
+            reap_dead_workers: true,
+            enforce_max_runtime: true,
+            extend_live_worker_claims: true,
+            respawn_guard: true,
+            ..DispatchSettings::default()
         };
         let interval = Duration::from_secs(settings.dispatch_interval_seconds.max(1));
         let runner = worker_runner(settings, &profile_root);
@@ -438,7 +444,7 @@ fn spawn_kanban_watchers(
                             continue;
                         };
                         let now = chrono::Utc::now().timestamp();
-                        match dispatch_tick(&store, runner.as_ref(), &dispatch, now).await {
+                        match dispatch_tick_with_probe(&store, runner.as_ref(), &dispatch, now, &SystemProcessProbe).await {
                             Ok(report) if !report.summary_line().is_empty() => {
                                 eprintln!("[gateway] kanban dispatch: {}", report.summary_line());
                             }

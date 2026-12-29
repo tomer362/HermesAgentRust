@@ -10,8 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use hermes_gateway::kanban_dispatch::{
     DispatchReport, DispatchSettings, KanbanWorkerRunner, LocalCommandWorkerRunner,
-    UnavailableWorkerRunner, dispatch_tick,
+    UnavailableWorkerRunner, dispatch_tick_with_probe,
 };
+use hermes_gateway::kanban_supervision::SystemProcessProbe;
 use hermes_sqlite::KanbanStore;
 use hermes_tools::workspace::Workspace;
 
@@ -118,6 +119,11 @@ fn dispatch_settings(options: &TickOptions) -> DispatchSettings {
         default_assignee: options.default_assignee.clone(),
         review_dispatch: options.review_dispatch,
         dry_run: options.dry_run,
+        reap_dead_workers: true,
+        enforce_max_runtime: true,
+        extend_live_worker_claims: true,
+        respawn_guard: true,
+        ..DispatchSettings::default()
     }
 }
 
@@ -126,7 +132,7 @@ pub async fn run_tick(root: &Path, options: &TickOptions) -> Result<DispatchRepo
     let now = parse_now(options.now.as_deref())?;
     let runner = runner_for(options.worker_program.as_deref(), root);
     let settings = dispatch_settings(options);
-    dispatch_tick(&store, runner.as_ref(), &settings, now)
+    dispatch_tick_with_probe(&store, runner.as_ref(), &settings, now, &SystemProcessProbe)
         .await
         .map_err(|error| anyhow::anyhow!(error))
 }
@@ -160,9 +166,10 @@ pub async fn run_daemon(
             ),
             None => chrono::Utc::now().timestamp(),
         };
-        let report = dispatch_tick(&store, runner.as_ref(), &settings, now)
-            .await
-            .map_err(|error| anyhow::anyhow!(error))?;
+        let report =
+            dispatch_tick_with_probe(&store, runner.as_ref(), &settings, now, &SystemProcessProbe)
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
         reports.push(report);
         if iteration + 1 < max_iterations && options.now.is_none() {
             tokio::time::sleep(Duration::from_secs(interval_seconds.max(1))).await;
@@ -193,6 +200,15 @@ pub fn print_report(report: &DispatchReport) {
     }
     for task_id in &report.skipped_unassigned {
         println!("skipped_unassigned {task_id}");
+    }
+    for task_id in &report.crashed {
+        println!("crashed {task_id}");
+    }
+    for task_id in &report.timed_out {
+        println!("timed_out {task_id}");
+    }
+    for (task_id, reason) in &report.respawn_guarded {
+        println!("guarded {task_id} ({reason})");
     }
     for task_id in &report.auto_blocked {
         println!("auto_blocked {task_id}");

@@ -106,6 +106,10 @@ with deterministic loopback fake-CDP/fake-driver/fake-process tests.
   macOS TCC + doctor readiness payload, stale-TCC hint, and bounded permission-mode/capability
   manifest validation; `hermes computer-use status` / `permissions status` (`--json`).
   The default `ComputerUse::new` still fails closed; hosts/tests inject a backend.
+- **Desktop host bridge** (`crates/tools/src/desktop_host.rs`, see
+  `AUXILIARY_TOOLS_PARITY.md`): in-process `DesktopHost`/`DesktopHostBackend` emitter/request
+  bridge backs `read_terminal` (`terminal.read`) and `close_terminal` (`terminal.close`)
+  desktop tools; desktop toolset details live in the auxiliary-tools parity note.
 - **Config/doctor**: `browser.cloud_provider` in parser/schema/defaults; `hermes doctor --live`
   probes the configured/live CDP endpoint (or `HERMES_DOCTOR_LIVE_BROWSER_URL`) for
   `/json/version` or a full DevTools socket instead of always skipping.

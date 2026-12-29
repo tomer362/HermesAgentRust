@@ -90,6 +90,8 @@ impl ImageGenerate {
             || !config.image_gen.openai.model.is_empty()
             || !config.image_gen.fal.base_url.is_empty()
             || !config.image_gen.fal.model.is_empty()
+            || !config.image_gen.krea.base_url.is_empty()
+            || !config.image_gen.krea.model.is_empty()
         {
             return true;
         }
@@ -108,6 +110,9 @@ impl ImageGenerate {
             "FAL_QUEUE_BASE_URL",
             "FAL_IMAGE_MODEL",
             "FAL_QUEUE_GATEWAY_URL",
+            "KREA_API_KEY",
+            "KREA_BASE_URL",
+            "KREA_IMAGE_MODEL",
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
             "OPENAI_IMAGE_MODEL",
@@ -140,6 +145,23 @@ impl ImageGenerate {
                 false,
                 "Generate or edit images using the configured OpenAI image model. Pass image_url to edit / transform an existing image. Use this rather than calling image APIs or scripts directly. Returns the result in the `image` field — a URL or an absolute file path; reference it in your response using the current platform's file-delivery convention.".to_owned(),
             ),
+            "krea" => {
+                let caps = crate::image_krea::capabilities(&config.image_gen, &self.profile);
+                let can_edit = caps
+                    .get("modalities")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("image")));
+                let max_refs = caps
+                    .get("max_reference_images")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                (
+                    can_edit,
+                    max_refs,
+                    true,
+                    "Generate or edit images with the configured Krea model. Pass image_url to edit / transform an existing image (Krea 3) or provide style references (Krea 2). Use this rather than calling image APIs or scripts directly. Returns the result in the `image` field — a URL or an absolute file path; reference it in your response using the current platform's file-delivery convention.".to_owned(),
+                )
+            }
             "fal" => {
                 let (id, meta) = resolve_fal_model(&self.profile);
                 let can_edit = meta.edit_endpoint.is_some();
@@ -227,6 +249,26 @@ impl ImageGenerate {
                 }),
             );
         }
+        if schema_provider == "krea" {
+            properties.insert(
+                "creativity".to_owned(),
+                json!({"type": "string", "enum": ["raw", "low", "medium", "high"], "description": "Krea 2 style interpretation level."}),
+            );
+            for slider in ["intensity", "complexity", "movement"] {
+                properties.insert(
+                    slider.to_owned(),
+                    json!({"type": "integer", "minimum": -100, "maximum": 100, "description": "Krea 2 generative slider."}),
+                );
+            }
+            properties.insert(
+                "thinking".to_owned(),
+                json!({"type": "string", "enum": ["fast", "high"], "description": "Krea 3 thinking mode."}),
+            );
+            properties.insert(
+                "resolution".to_owned(),
+                json!({"type": "string", "enum": ["1K", "2K"], "description": "Krea 3 output resolution."}),
+            );
+        }
         json!({
             "name": TOOL,
             "description": lead,
@@ -244,9 +286,13 @@ impl ImageGenerate {
             &config.image_gen.provider,
             config.image_gen.use_gateway,
         );
-        let provider = selection
-            .clone()
-            .unwrap_or_else(|| resolve_provider(&config.image_gen, &self.profile));
+        let provider = match selection.clone() {
+            Some(provider) => provider,
+            None if media_providers::KREA_MODEL_IDS.contains(&config.image_gen.model.trim()) => {
+                "krea".to_owned()
+            }
+            None => resolve_provider(&config.image_gen, &self.profile),
+        };
         let prompt = arguments
             .get("prompt")
             .and_then(Value::as_str)
@@ -269,6 +315,10 @@ impl ImageGenerate {
             }
             "openai" => {
                 self.generate_openai(arguments, &config.image_gen, &prompt, &aspect_ratio)
+                    .await
+            }
+            "krea" => {
+                self.generate_krea_or_fallback(arguments, &config.image_gen, &prompt, &aspect_ratio)
                     .await
             }
             "nous" => {
@@ -340,23 +390,8 @@ impl ImageGenerate {
                     .await
             }
             "krea" => {
-                let Some(provider_impl) = self.providers.image("krea") else {
-                    return Err((
-                        format!(
-                            "image_gen.model='{model}' is a managed Krea model but the Krea image backend is not available. Pick another model via `hermes tools` → Image Generation."
-                        ),
-                        "provider_not_registered",
-                        model.to_owned(),
-                    ));
-                };
-                self.generate_external_with_model(
-                    arguments,
-                    provider_impl,
-                    prompt,
-                    aspect_ratio,
-                    Some(model.to_owned()),
-                )
-                .await
+                self.generate_krea_or_fallback(arguments, config, prompt, aspect_ratio)
+                    .await
             }
             _ => {
                 let Some(provider_impl) = self.providers.image("nous") else {
@@ -376,6 +411,69 @@ impl ImageGenerate {
                     Some(model.to_owned()),
                 )
                 .await
+            }
+        }
+    }
+
+    async fn generate_krea_or_fallback(
+        &self,
+        arguments: &Value,
+        config: &ImageGenConfig,
+        prompt: &str,
+        aspect_ratio: &str,
+    ) -> Result<Value, (String, &'static str, String)> {
+        match crate::image_krea::generate(
+            &self.profile,
+            config,
+            arguments,
+            prompt,
+            aspect_ratio,
+            self.managed_gateway.as_ref(),
+        )
+        .await
+        {
+            Ok(value) => Ok(value),
+            Err(failure) => {
+                let has_sources = collect_sources(
+                    arguments.get("image_url").and_then(Value::as_str),
+                    arguments.get("reference_image_urls"),
+                )
+                .is_empty()
+                    == false;
+                if failure.fallback_eligible && config.krea.fallback_to_fal && !has_sources {
+                    match self
+                        .generate_fal(arguments, config, prompt, aspect_ratio)
+                        .await
+                    {
+                        Ok(mut value) => {
+                            if let Some(object) = value.as_object_mut() {
+                                object.insert("provider".to_owned(), json!("fal"));
+                                object.insert("model".to_owned(), json!(DEFAULT_MODEL));
+                                object.insert("fallback_from".to_owned(), json!("krea"));
+                                object.insert("fallback_reason".to_owned(), json!(failure.error));
+                                let mut note = format!(
+                                    "Krea was unavailable, so this image was generated on FAL ({DEFAULT_MODEL}) instead."
+                                );
+                                if object.get("upscaled") == Some(&json!(true)) {
+                                    note.push_str(&format!(
+                                        " The upscale ran on FAL's {UPSCALER_MODEL}, not Krea Enhance."
+                                    ));
+                                }
+                                object.insert("note".to_owned(), json!(note));
+                            }
+                            Ok(value)
+                        }
+                        Err((error, error_type, model)) => Err((
+                            format!(
+                                "Krea was unavailable and the fallback to FAL ({DEFAULT_MODEL}) also failed. {error}"
+                            ),
+                            error_type,
+                            model,
+                        )),
+                    }
+                } else {
+                    Err((failure.error, failure.error_type, failure.model))
+                }
             }
         }
     }

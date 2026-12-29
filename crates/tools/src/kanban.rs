@@ -16,7 +16,7 @@ use hermes_sqlite::{
     NewTask, ReviewInput, TaskQuery,
 };
 
-use crate::kanban_goal::{GoalJudge, UnavailableGoalJudge, enforce_goal_gate};
+use crate::kanban_goal::{GoalJudge, UnavailableGoalJudge, enforce_goal_gate_async};
 use crate::redact::redact_sensitive_text;
 
 pub const CREATE_TOOL: &str = "kanban_create";
@@ -353,10 +353,10 @@ impl KanbanTool {
         match self.kind {
             KanbanKind::Show => self.show(args),
             KanbanKind::List => self.list(args),
-            KanbanKind::Complete => self.complete(args),
+            KanbanKind::Complete => self.complete(args).await,
             KanbanKind::Block => self.block(args),
             KanbanKind::Schedule => self.schedule(args),
-            KanbanKind::RequestReview => self.request_review(args),
+            KanbanKind::RequestReview => self.request_review(args).await,
             KanbanKind::RequestChanges => self.request_changes(args),
             KanbanKind::Heartbeat => self.heartbeat(args),
             KanbanKind::Comment => self.comment(args),
@@ -478,7 +478,7 @@ impl KanbanTool {
         }))
     }
 
-    fn complete(&self, args: &Value) -> Result<Value, String> {
+    async fn complete(&self, args: &Value) -> Result<Value, String> {
         let task_id = self.require_task_id(args)?;
         let board = self.board(args);
         let summary = redact_opt(string_arg(args, "summary"));
@@ -507,7 +507,7 @@ impl KanbanTool {
             .flatten()
             .collect::<Vec<_>>()
             .join("\n\n");
-        enforce_goal_gate(&task, self.goal_judge.as_ref(), "completion", &evidence)?;
+        enforce_goal_gate_async(&task, self.goal_judge.as_ref(), "completion", &evidence).await?;
         let outcome = store
             .complete_task(
                 &board,
@@ -624,7 +624,7 @@ impl KanbanTool {
         }))
     }
 
-    fn request_review(&self, args: &Value) -> Result<Value, String> {
+    async fn request_review(&self, args: &Value) -> Result<Value, String> {
         let task_id = self.require_task_id(args)?;
         let board = self.board(args);
         let summary = redact_sensitive_text(
@@ -652,7 +652,8 @@ impl KanbanTool {
         let task = store
             .get_task(&board, &self.context.actor, &task_id)
             .map_err(stringify)?;
-        enforce_goal_gate(&task, self.goal_judge.as_ref(), "review handoff", &summary)?;
+        enforce_goal_gate_async(&task, self.goal_judge.as_ref(), "review handoff", &summary)
+            .await?;
         let updated = store
             .request_review(
                 &board,
