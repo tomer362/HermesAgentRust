@@ -1711,6 +1711,8 @@ impl Repl {
                 parent_session_id: Some(parent_text.clone()),
                 system_prompt,
                 messages,
+                origin_json: None,
+                profile_name: None,
             },
         )
         .await
@@ -4051,6 +4053,7 @@ impl Repl {
             &mut guard,
             now,
             after_tokens,
+            &|text: &str| hermes_tools::redact::redact_sensitive_text(text, true),
         );
         self.session
             .save_compaction_guard(&guard)

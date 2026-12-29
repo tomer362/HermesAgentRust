@@ -1,16 +1,32 @@
 //! Argument parsing, preview/apply core and history splitting for manual `/compress`
 //! (`hermes_cli/partial_compress.py`, `agent/conversation_compression_manual.py`,
 //! `agent/manual_compression_feedback.py`).
+//!
+//! Shared by the interactive CLI `/compress` and the RPC `session.compress` method. The
+//! caller supplies the final force-redaction hook so this crate stays free of `hermes-tools`.
 
+use crate::compaction::{self as c, CompactionGuard, CompactionPolicy, SummaryFailure, Window};
 use hermes_contracts::Message;
-use hermes_runtime::compaction::{
-    self as c, CompactionGuard, CompactionPolicy, SummaryFailure, Window,
-};
 
 pub const AGGRESSIVE_UNSUPPORTED: &str = "--aggressive is not supported; use '/compress here [N]' to keep only recent exchanges, or /undo to drop turns.";
 pub const DEFAULT_KEEP_LAST: usize = 2;
 pub const MAX_KEEP_LAST: usize = 100;
 pub const MIN_MESSAGES: usize = 4;
+
+fn thousands(value: i64) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    if value < 0 {
+        out.insert(0, '-');
+    }
+    out
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompressRequest {
@@ -219,7 +235,7 @@ pub fn preview_report(
         format!(
             "Would compress {} of {total} message(s) (~{} tokens currently in context).",
             head.len(),
-            crate::slash::thousands(i64::try_from(approx_tokens).unwrap_or(i64::MAX))
+            thousands(i64::try_from(approx_tokens).unwrap_or(i64::MAX))
         ),
     ];
     if effective_partial {
@@ -268,7 +284,7 @@ pub struct ManualFeedback {
 }
 
 fn thousands_u64(value: u64) -> String {
-    crate::slash::thousands(i64::try_from(value).unwrap_or(i64::MAX))
+    thousands(i64::try_from(value).unwrap_or(i64::MAX))
 }
 
 /// `summarize_manual_compression`: consistent headline, token line and optional note for manual
@@ -279,7 +295,8 @@ pub fn summarize_manual_compression(
     before_tokens: u64,
     after_tokens: u64,
     flags: &CompressionStateFlags,
-    redact: fn(&str) -> String,
+    redact: &dyn Fn(&str) -> String,
+    force_redact: &dyn Fn(&str) -> String,
 ) -> ManualFeedback {
     let before_count = before.len();
     let after_count = after.len();
@@ -324,7 +341,7 @@ pub fn summarize_manual_compression(
         && (flags.aborted || flags.fallback_used)
     {
         let base = note.take().unwrap_or_default();
-        let reason = hermes_tools::redact::redact_sensitive_text(&redact(reason), true);
+        let reason = force_redact(&redact(reason));
         note = Some(format!("{base} Reason: {reason}"));
     }
     let token_line = if (noop && after_tokens == before_tokens) || flags.refused_would_grow {
@@ -446,6 +463,7 @@ pub fn finalize_manual(
     guard: &mut CompactionGuard,
     now: f64,
     after_tokens: impl Fn(&[Message]) -> u64,
+    redact_force: &dyn Fn(&str) -> String,
 ) -> ManualApply {
     guard.clear_for_manual();
     let mut flags = CompressionStateFlags::default();
@@ -490,7 +508,8 @@ pub fn finalize_manual(
                         prepared.before_tokens,
                         prepared.before_tokens,
                         &flags,
-                        policy.redact,
+                        &policy.redact,
+                        redact_force,
                     );
                     return ManualApply::Aborted { feedback };
                 }
@@ -556,7 +575,8 @@ pub fn finalize_manual(
             prepared.before_tokens,
             prepared.before_tokens,
             &flags,
-            policy.redact,
+            &policy.redact,
+            redact_force,
         );
         return ManualApply::Refused { feedback };
     }
@@ -568,7 +588,8 @@ pub fn finalize_manual(
         prepared.before_tokens,
         after,
         &flags,
-        policy.redact,
+        &policy.redact,
+        redact_force,
     );
     ManualApply::Committed {
         replacement,
@@ -579,6 +600,10 @@ pub fn finalize_manual(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_redact(text: &str) -> String {
+        text.to_owned()
+    }
 
     fn history() -> Vec<Message> {
         let mut out = Vec::new();
@@ -684,7 +709,7 @@ mod tests {
 
     #[test]
     fn preview_and_apply_use_injectable_fake_model_and_clock() {
-        use hermes_runtime::reliability::RetryClock;
+        use crate::reliability::RetryClock;
         let history = history();
         let frozen = history.clone();
         let policy = policy();
@@ -692,7 +717,7 @@ mod tests {
             calls: 0,
             response: Ok(summary_body()),
         };
-        let clock = hermes_runtime::reliability::ManualClock::new(1_000.0);
+        let clock = crate::reliability::ManualClock::new(1_000.0);
         let preview = prepare_manual(
             &history,
             &parse_compress_args("--preview"),
@@ -731,6 +756,7 @@ mod tests {
             &mut guard,
             clock.now(),
             |_| 120,
+            &no_redact,
         );
         let ManualApply::Committed {
             replacement,
@@ -787,6 +813,7 @@ mod tests {
             &mut guard,
             2_000.0,
             |_| 120,
+            &|text: &str| text.replace("sk-secret-SECRET", "[REDACTED]"),
         );
         let ManualApply::Committed {
             feedback,
@@ -806,7 +833,7 @@ mod tests {
             note.contains("Reason: provider rejected OPENAI_API_KEY="),
             "{note}"
         );
-        assert!(note.contains("redacted"), "{note}");
+        assert!(note.contains("[REDACTED]"), "{note}");
         assert!(!note.contains("SECRET"));
         assert!(!note.contains("sk-secret"));
         assert_eq!(guard.cooldown_until, 2_060.0);
@@ -841,6 +868,7 @@ mod tests {
             &mut guard,
             3_000.0,
             |_| 100,
+            &no_redact,
         );
         let ManualApply::Aborted { feedback } = applied else {
             panic!("expected abort");
@@ -886,6 +914,7 @@ mod tests {
             &mut guard,
             4_000.0,
             |_| 9_000,
+            &no_redact,
         );
         let ManualApply::Refused { feedback } = applied else {
             panic!("expected refusal");
@@ -929,6 +958,7 @@ mod tests {
             &mut guard,
             5_000.0,
             |_| 100,
+            &no_redact,
         );
         let ManualApply::Committed { replacement, .. } = applied else {
             panic!("expected committed");
@@ -949,10 +979,15 @@ mod tests {
             dropped_count: Some(4),
             ..CompressionStateFlags::default()
         };
-        let feedback =
-            summarize_manual_compression(&before, &after, 120_000, 40_000, &flags, |text| {
-                text.replace("SECRET", "[REDACTED]")
-            });
+        let feedback = summarize_manual_compression(
+            &before,
+            &after,
+            120_000,
+            40_000,
+            &flags,
+            &|text: &str| text.replace("SECRET", "[REDACTED]"),
+            &no_redact,
+        );
         assert_eq!(
             feedback.headline,
             "Compressed with fallback: 8 \u{2192} 4 messages"
@@ -965,14 +1000,16 @@ mod tests {
         let flags = CompressionStateFlags::default();
         let after = before[..5].to_vec();
         let feedback =
-            summarize_manual_compression(&before, &after, 100, 200, &flags, str::to_owned);
+            summarize_manual_compression(&before, &after, 100, 200, &flags, &no_redact, &no_redact);
         assert!(
             feedback
                 .note
                 .unwrap()
                 .contains("fewer messages can still raise this estimate")
         );
-        let noop = summarize_manual_compression(&before, &before, 100, 100, &flags, str::to_owned);
+        let noop = summarize_manual_compression(
+            &before, &before, 100, 100, &flags, &no_redact, &no_redact,
+        );
         assert!(noop.noop);
         assert!(noop.token_line.contains("(unchanged)"));
     }
