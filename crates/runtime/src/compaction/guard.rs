@@ -25,7 +25,7 @@ const FALLBACK_STREAK_BENCH: u32 = 2;
 /// Two provider-confirmed ineffective compactions trip the breaker (`_tripped`).
 const TRIP_COUNT: u32 = 2;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CompactionGuard {
     /// `_ineffective_compression_count`.
     pub ineffective_count: u32,
@@ -50,6 +50,34 @@ pub struct CompactionGuard {
     /// `_fallback_probe_at` (Unix seconds, 0 = unarmed): when the benched summary model is
     /// probed again.
     pub fallback_probe_at: f64,
+    /// Rolling micro-compaction cadence counter (`_micro_compact_turns_since_pass`).
+    pub micro_turns_since_pass: u32,
+    /// `_micro_compact_consecutive_failures`.
+    pub micro_consecutive_failures: u32,
+    /// `_micro_compact_last_failure_cursor` (`-1` = none).
+    pub micro_last_failure_cursor: i64,
+}
+
+impl Default for CompactionGuard {
+    fn default() -> Self {
+        Self {
+            ineffective_count: 0,
+            fallback_streak: 0,
+            cooldown_until: 0.0,
+            cooldown_error: None,
+            recovery_deadline: 0.0,
+            timeout_failures: 0,
+            truncation_failures: 0,
+            overload_aborts: 0,
+            verify_pending: false,
+            structural_backoff_until: 0.0,
+            structural_len: 0,
+            fallback_probe_at: 0.0,
+            micro_turns_since_pass: 0,
+            micro_consecutive_failures: 0,
+            micro_last_failure_cursor: -1,
+        }
+    }
 }
 
 /// Why automatic compaction is not attempted.
@@ -401,7 +429,30 @@ impl CompactionGuard {
             "structural_backoff_until": self.structural_backoff_until,
             "structural_len": self.structural_len,
             "fallback_probe_at": self.fallback_probe_at,
+            "micro_turns_since_pass": self.micro_turns_since_pass,
+            "micro_consecutive_failures": self.micro_consecutive_failures,
+            "micro_last_failure_cursor": self.micro_last_failure_cursor,
         })
+    }
+
+    /// Reset rolling micro-compaction cadence/failure state (a full compaction boundary or a
+    /// new session invalidates the cursor).
+    pub fn reset_micro_state(&mut self) {
+        self.micro_turns_since_pass = 0;
+        self.micro_consecutive_failures = 0;
+        self.micro_last_failure_cursor = -1;
+    }
+
+    /// Persist one micro-compaction pass's cadence/failure state.
+    pub fn set_micro_state(
+        &mut self,
+        turns_since_pass: usize,
+        consecutive_failures: u32,
+        last_failure_cursor: i64,
+    ) {
+        self.micro_turns_since_pass = u32::try_from(turns_since_pass).unwrap_or(u32::MAX);
+        self.micro_consecutive_failures = consecutive_failures;
+        self.micro_last_failure_cursor = last_failure_cursor;
     }
 
     pub fn from_json(value: &Value) -> Self {
@@ -431,6 +482,12 @@ impl CompactionGuard {
             structural_backoff_until: seconds("structural_backoff_until"),
             structural_len: count("structural_len"),
             fallback_probe_at: seconds("fallback_probe_at"),
+            micro_turns_since_pass: count("micro_turns_since_pass"),
+            micro_consecutive_failures: count("micro_consecutive_failures"),
+            micro_last_failure_cursor: value
+                .get("micro_last_failure_cursor")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1),
         }
     }
 }
@@ -635,6 +692,9 @@ mod tests {
             structural_backoff_until: 7.5,
             structural_len: 4,
             fallback_probe_at: 8.5,
+            micro_turns_since_pass: 2,
+            micro_consecutive_failures: 1,
+            micro_last_failure_cursor: 3,
         };
         assert_eq!(CompactionGuard::from_json(&guard.to_json()), guard);
     }

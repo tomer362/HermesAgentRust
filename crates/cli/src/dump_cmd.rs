@@ -51,7 +51,7 @@ pub(crate) const API_KEYS: [(&str, &str); 28] = [
     ("GITHUB_TOKEN", "github"),
 ];
 
-pub(crate) const PLATFORM_ENV: [(&str, &str); 15] = [
+pub(crate) const PLATFORM_ENV: [(&str, &str); 23] = [
     ("telegram", "TELEGRAM_BOT_TOKEN"),
     ("discord", "DISCORD_BOT_TOKEN"),
     ("slack", "SLACK_BOT_TOKEN"),
@@ -67,6 +67,14 @@ pub(crate) const PLATFORM_ENV: [(&str, &str); 15] = [
     ("google_chat", "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON"),
     ("ntfy", "NTFY_TOPIC"),
     ("api_server", "API_SERVER_KEY"),
+    ("line", "LINE_CHANNEL_ACCESS_TOKEN"),
+    ("simplex", "SIMPLEX_WS_URL"),
+    ("bluebubbles", "BLUEBUBBLES_SERVER_URL"),
+    ("buzz", "BUZZ_RELAY_URL"),
+    ("photon", "PHOTON_PROJECT_ID"),
+    ("raft", "RAFT_PROFILE"),
+    ("a2a", "A2A_PORT"),
+    ("msgraph_webhook", "MSGRAPH_WEBHOOK_CLIENT_STATE"),
 ];
 
 /// Upstream `PROVIDER_REGISTRY` env-var ownership, in registry priority order. Each provider id

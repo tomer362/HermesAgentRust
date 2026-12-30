@@ -36,13 +36,17 @@ New `crates/runtime/src/compaction/strategy.rs`:
 - `StrategyConfig` / `StrategyRoute` / `StrategySelection` and `select_strategy`: resolves the
   lean/legacy tail mode, micro-compaction cadence/defrag settings, and native Responses gates.
 - `CompactionPolicy` now carries `tail_mode`, `summary_target_ratio`, `min_tail_user_messages`,
-  `model_thresholds`, `model`/`provider`, micro/native config fields, and an optional injectable
-  `RetryClock` (`CompactionPolicy::now()`), all defaulting to the previous behavior.
+  `model_thresholds`, `model`/`provider`, micro/native config fields, hygiene/context timeout
+  settings and an optional injectable `RetryClock` (`CompactionPolicy::now()`), all defaulting
+  to the previous behavior. `micro_config()` disables micro-compaction under
+  `checkpoint_required`; `hygiene_settings()` and `context_timeouts(aux_timeout)` resolve the
+  gateway hygiene and in-agent progress-aware timeout budgets.
 - `CompressionConfig` parses `tail_mode`, `target_ratio`, `min_tail_user_messages`,
   `model_thresholds` (positive finite numeric values only), `micro_compact*`,
-  `codex_responses_native*`, and `checkpoint_required` tolerantly (booleans/numeric/string
-  truthiness; malformed values fall back to defaults). Gateway/CLI policy and RPC policy
-  surfaces wire the new fields.
+  `codex_responses_native*`, `checkpoint_required`, `hygiene_*` and `context_*` timeouts
+  tolerantly (booleans/numeric/string truthiness and numeric strings; malformed values fall back
+  to defaults, failure cooldown allows `0`). Gateway/CLI policy and RPC policy surfaces wire
+  the new fields; gateway exposes `compaction::hygiene_settings`.
 
 ### Lean and legacy summary behavior
 
@@ -69,6 +73,10 @@ New `crates/runtime/src/compaction/strategy.rs`:
   (no typed turns, no session log section), while lean keeps typed turns, sampling and the
   detailed session log section. `min_tail_user_messages` anchors multiple actionable user turns
   in the tail.
+- Historical handoff prefix generations (`compaction/prefixes.rs`): the five byte-pinned
+  upstream `_HISTORICAL_SUMMARY_PREFIXES` are recognized by `is_summary_text`,
+  `handoff::starts_with_summary_prefix` and `_strip_summary_prefix` (before the bare handoff
+  marker so old rows are stripped to their bodies instead of leaving residual boilerplate).
 - Summary provenance validation (`validate_summary_user_provenance`) rejects invented
   `User asked:` attribution when the window has no user-authored turn; runtime and manual
   compression route the error through the normal summary-failure path.
@@ -90,6 +98,14 @@ New `crates/runtime/src/compaction/micro.rs`: rolling per-exchange state machine
   consecutive-failure skip (3 strikes at the same cursor), cooldown-free failure outcomes;
 - upstream micro summary prompt (language rule + latest typed user reference), redaction of
   exchange content, adjacent plain user turn merging, and `find_one_exchange`/`splice` helpers;
+- the native runtime turn loop now invokes `MicroCompaction::pass_async` after a committed final
+  assistant turn (upstream `finalize_turn` hook): off by default, skipped under
+  `checkpoint_required`, saves the rewritten view as a compaction replacing the stored rows when
+  the rewrite shrinks the transcript, and never fails the committed turn on a micro error.
+  Cadence and consecutive-failure state persist in `CompactionGuard`
+  (`micro_turns_since_pass`, `micro_consecutive_failures`, `micro_last_failure_cursor`) and are
+  reset at full-compaction boundaries; the cursor/rolling summary still rehydrate from the
+  surviving marker row.
 - deterministic fake-model tests covering absorption, cadence, failure skip, defrag, rehydration,
   marker contracts, language reference and user verbatim preservation.
 
@@ -108,9 +124,44 @@ Provider integration (`Responses`): `with_native_compaction` attaches the opt-in
 threshold, local trigger and checkpoint gate; `attempt` sends `context_management` only when
 all gates pass, replays persisted compaction checkpoints only when the request is eligible,
 prunes pre-checkpoint input, and `complete` disables native compaction after one structured
-rejection retry. `ChatModel::with_native_compaction` is wired through
-`auxiliary::apply_for_native`, and the CLI initial build and interactive `/model` switch pass
-the live local trigger threshold.
+rejection retry. `ChatModel::with_native_compaction` is wired through the
+`auxiliary::apply_for_native*` helpers; the CLI initial build and interactive `/model` switch
+(after `apply_for_native_with_headers`) and the gateway/RPC turn preparation
+(`apply_for_native_with_headers_and_trigger`) pass the live local trigger threshold to it.
+
+### Request estimates, hygiene timeouts, streamed summaries and host seams
+
+- `compaction/estimate.rs`: `estimate_tools_tokens` and `estimate_request_tokens`
+  (`_estimate_tools_tokens_rough` / `estimate_request_tokens_rough`: system prompt + messages +
+  tool schema name/description/compact-parameters cost), plus
+  `CompactionPolicy::estimate_request_tokens` / `should_compact_with_request` and
+  `reliability::context::context_budget_with_request`. CLI interactive `/context` and `/compress`
+  estimates, RPC `session.stats` budgets and RPC `session.compress` before/after estimates include
+  system-prompt and tool-schema overhead; the runtime turn-loop trigger keeps the transcript
+  estimate with the provider real-prompt floor (pre-existing tests preserve that floor).
+- `compaction/hygiene.rs`: selected-profile hygiene settings
+  (`HygieneSettings::from_policy`), pre-agent planning (`plan_hygiene`: actual > anchored >
+  estimated token source, hard message limit, cooldown/in-flight gates), cooldown ladder
+  (`1x/3x/9x`, capped 3600s, zero base stays zero, persisted `HygieneFailureState`), progress-aware
+  wait state machine (`HygieneFence::wait_outcome` and `next_slice`: extend / turn-hold /
+  idle-timeout / total-ceiling / fence-cancelled, deadline extension for prompt reading),
+  `wait_should_extend`, `hygiene_compaction_recovered`/`compression_made_progress`, timeout copy,
+  `bound_model_input_without_hygiene`, and `resolve_context_timeouts` for the in-agent
+  `compression.context_*` budgets.
+- Responses summaries: `Responses::summary_body` applies task reasoning controls
+  (`summary_fields_for_provider`: task `extra_body.reasoning` over model reasoning config,
+  falsy effort -> `medium`, disabled -> `effort: none` where supported, chat-era OpenAI models
+  omit the field, encrypted-reasoning include only when enabled), sets the content-addressed
+  `prompt_cache_key` from the session cache scope (unless xAI/opted out/extra-body override) and
+  default prompt-cache retention; `Responses::summarize` aggregates streamed SSE summaries
+  (`response.output_text.delta` / `output_item.done` + `response.completed`, typed
+  truncation/refusal/empty failures and usage) for Codex routes and via
+  `with_streamed_summary(true)`; Chat Completions summaries apply the auxiliary request policy
+  for task reasoning controls. Auxiliary route resolution propagates the session cache scope to
+  summary candidates.
+- Background review: the detached in-memory fork session carries local compaction/guard state
+  and runs the profile compaction policy (archive writes disabled), bounding oversized review
+  snapshots without touching the parent session or its durable compaction state.
 
 ### Durable handoff, prune and pre-LLM integration
 
@@ -177,25 +228,31 @@ chat:
 Added/updated deterministic tests:
 
 - Runtime unit tests in `compaction::{strategy,native,micro,handoff,lean,marker,prune,guard,
-  media,archive,summarize}` and `compaction.rs` (`pruning_tests`), plus `runtime/tests/compaction.rs`
-  preserved unchanged.
+  media,archive,summarize,estimate,hygiene}` and `compaction.rs` (`pruning_tests`), plus
+  `runtime/tests/compaction.rs` preserved unchanged and new
+  `runtime/tests/compaction_remainder.rs` (post-turn micro compaction, durable cadence/failure
+  state, checkpoint skip, request overhead, >160K lean sampling and legacy truncation).
 - CLI unit tests in `crates/cli/src/manual_compress.rs` (fake model + injected clock), interactive
   fixture test in `crates/cli/tests/compaction.rs`; existing `slash_remainder` and
   `gateway_compaction` suites re-run.
-- Config tests in `crates/config/src/model.rs`; SQLite guard mirror test in
-  `crates/sqlite/tests/compaction_guard.rs`; provider native payload/prune test in
-  `crates/providers/src/model/responses.rs`; dispatcher marker guard test in
-  `crates/tools/src/dispatcher.rs`.
+- Config tests in `crates/config/src/model.rs` (hygiene/context timeout parsing); gateway
+  compaction policy/hygiene settings tests in `crates/gateway/src/compaction.rs`; background
+  review detached compaction test in `crates/gateway/src/background_review.rs`; SQLite guard
+  mirror test in `crates/sqlite/tests/compaction_guard.rs`; provider summary reasoning, cache-key,
+  streamed SSE and native payload/prune tests in `crates/providers/src/model/responses.rs`;
+  dispatcher marker guard test in `crates/tools/src/dispatcher.rs`.
 
 Commands run with `CARGO_INCREMENTAL=0`, shared
 `CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/target`, and a source-file touch
 before each invocation:
 
 - `cargo test -p hermes-runtime --lib` (unit suites including all new tests)
-- `cargo test -p hermes-runtime --test compaction --test reliability`
+- `cargo test -p hermes-runtime --test compaction --test reliability --test compaction_remainder`
 - `cargo test -p hermes-config --lib`
+- `cargo test -p hermes-gateway --lib compaction::` / `background_review::`
 - `cargo test -p hermes-sqlite --test compaction_guard`
-- `cargo test -p hermes-providers --lib native_compaction_payload` (and full providers lib check)
+- `cargo test -p hermes-providers --lib` (including `summary_body`, `streamed_summary`,
+  `native_compaction_payload`)
 - `cargo test -p hermes-tools --lib compression_marker_artifacts`
 - `cargo test -p hermes-cli --bin hermes manual_compress`
 - `cargo test -p hermes-cli --test compaction --test slash_remainder --test gateway_compaction`
@@ -206,19 +263,31 @@ No wall-clock sleeps were added; timeout/cooldown tests use explicit `now`/`Manu
 
 ## Parity notes and gaps
 
-- Micro-compaction is implemented as a runtime strategy state machine with an injectable
-  summarizer and config/strategy selection, but the default runtime turn loop does not invoke it
-  automatically after each turn (upstream `finalize_turn` hook has no direct counterpart yet).
-  Hosts/tests can drive `MicroCompaction::pass`; persistent cadence/failure state across process
-  restarts is not stored in the guard row yet.
-- Native Responses compaction local-trigger clamping is wired on the CLI initial model and
-  interactive model switch; gateway/RPC model construction calls `auxiliary::apply_for_native`
-  which passes no local trigger (automatic mode falls back to upstream's 200K default there
-  until the caller re-applies `ChatModel::with_native_compaction`). Pre-checkpoint pruning uses
-  item-only detection in the provider (no parallel `item_sources` mapping from raw chat rows);
-  the helper accepts sources and is tested with them directly.
+- Micro-compaction is now invoked post-turn by the native runtime loop with guard-persisted
+  cadence/failure state; hosts that construct their own loops can still drive
+  `MicroCompaction::pass`/`pass_async`. Defrag and per-exchange cursor rehydration remain the
+  runtime behavior; a stopped session's cadence counter is stored in the durable guard row.
+- Native Responses compaction local-trigger clamping is wired on the CLI initial model,
+  interactive `/model` switch, gateway/RPC preparation
+  (`apply_for_native_with_headers_and_trigger`) and background review/aux routes.
+  Pre-checkpoint pruning uses item-only detection in the provider
+  (no parallel `item_sources` mapping from raw chat rows); the helper accepts sources and is
+  tested with them directly.
 - Legacy prompt mode still shares the current typed sampling helpers' redaction/serialization
-  behavior and does not port upstream's `_HISTORICAL_SUMMARY_PREFIXES` byte-pinned old prefixes.
+  behavior; historical handoff prefixes are recognized/stripped, but legacy summary requests do
+  not port upstream's old prompt templates beyond the existing flattened prompt.
+- Hygiene planning/timeouts/cooldown/recovery/payload bounding live in the shared runtime module
+  and profile config, and gateway exposes resolved settings; the gateway API server does not yet
+  run a detached hygiene turn-hold/fence worker around its turns (the pre-agent gateway session
+  hygiene loop remains a host-level follow-up).
+- Request-size overhead is used by CLI interactive `/context` + manual `/compress`, RPC
+  `session.stats` + `session.compress`, and exposed via policy/context APIs; the runtime automatic
+  turn-loop trigger still compares the transcript estimate (floored by provider prompt usage)
+  so existing low-window fixtures keep their trigger timing.
+- Streamed Responses summaries are default-on for Codex/auxiliary Codex routes and opt-in via
+  `with_streamed_summary`; generic loopback/relay summary requests stay buffered unless opted in.
+  Summary reasoning controls apply to Responses and Chat Completions; Anthropic summary calls
+  still carry no thinking, as recorded upstream.
 - Memory-provider summary context (`_memory_provider_section` / `memory_context`) is not threaded
   through the runtime summary policy/request yet; the existing memory snapshot blocks remain in
   the system prompt, not the summarizer source material.
@@ -248,21 +317,27 @@ Added:
 - `crates/runtime/src/compaction/native.rs`
 - `crates/runtime/src/compaction/prune.rs`
 - `crates/runtime/src/compaction/strategy.rs`
+- `crates/runtime/src/compaction/estimate.rs`
+- `crates/runtime/src/compaction/hygiene.rs`
+- `crates/runtime/src/compaction/prefixes.rs`
+- `crates/runtime/tests/compaction_remainder.rs`
 - `docs/parity/COMPACTION_STRATEGY_PARITY.md`
 
 Modified:
 
 - `crates/runtime/src/compaction.rs`
-- `crates/runtime/src/compaction/{archive,guard,media,scaffold,summarize}.rs`
+- `crates/runtime/src/compaction/{archive,guard,handoff,media,micro,scaffold,summarize}.rs`
 - `crates/runtime/src/lib.rs`
+- `crates/runtime/src/reliability/context.rs`
 - `crates/config/src/model.rs`
-- `crates/gateway/src/compaction.rs`
+- `crates/gateway/src/{api_server/mod,background_review,compaction}.rs`
 - `crates/rpc/src/{backend,server}.rs`
-- `crates/providers/src/{auxiliary,model,model/responses}.rs`
+- `crates/providers/src/{auxiliary,model,model/responses,model/responses/reasoning}.rs`
 - `crates/tools/src/dispatcher.rs`
 - `crates/sqlite/src/lib.rs`
 - `crates/sqlite/tests/compaction_guard.rs`
 - `crates/cli/src/{compaction,interactive,main,manual_compress}.rs`
 - `crates/cli/tests/compaction.rs`
+- `docs/parity/AGENT_RELIABILITY_PARITY.md`
 
 Moved/deleted: none.

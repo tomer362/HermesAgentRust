@@ -1829,6 +1829,42 @@ impl SqliteSession {
         .await?
     }
 
+    /// Open an existing session or create it when absent, under a single lock acquisition.
+    /// Used for gateway/RPC implicit session IDs (upstream `get_session` accepts metadata-only rows).
+    pub async fn open_or_create(
+        root: PathBuf,
+        id: SessionId,
+    ) -> Result<(Self, bool), AdapterError> {
+        tokio::task::spawn_blocking(move || {
+            let (root, lock_dir) = prepare_profile_layout(&root)?;
+            let db_path = root.join("sessions.sqlite3");
+            let lock_name = session_lock_name(id.as_str());
+            let lock_path = lock_dir.join(lock_name);
+            let lock = acquire_lock_file(&lock_path)?;
+            let mut connection = connect(&db_path)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            initialize_session_schema(&transaction)?;
+            transaction.commit()?;
+            let has_messages: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
+                [id.as_str()],
+                |row| row.get(0),
+            )?;
+            let metadata = metadata_row_state(&connection, id.as_str())?;
+            let existed = has_messages || metadata != MetadataRow::Absent;
+            Ok((
+                Self {
+                    id,
+                    db_path,
+                    lock: Arc::new(lock),
+                },
+                existed,
+            ))
+        })
+        .await?
+    }
+
     pub async fn open(root: PathBuf, id: SessionId, resume: bool) -> Result<Self, AdapterError> {
         tokio::task::spawn_blocking(move || {
             let (root, lock_dir) = prepare_profile_layout(&root)?;

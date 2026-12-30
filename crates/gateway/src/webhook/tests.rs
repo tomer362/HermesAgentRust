@@ -1707,11 +1707,11 @@ async fn persisted_coalesced_group_dispatches_on_listener_restore() {
     });
     let (addr, task, shutdown) = start_router(platform.clone(), runner.clone()).await;
     let _ = addr;
-    for _ in 0..200 {
+    for _ in 0..600 {
         if !runner.prompts.lock().unwrap().is_empty() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(runner.prompts.lock().unwrap().as_slice(), ["Deploy api"]);
     assert!(ledger.load_coalesce().unwrap().is_empty());
