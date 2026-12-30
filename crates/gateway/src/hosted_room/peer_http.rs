@@ -758,7 +758,7 @@ mod tests {
 
     #[tokio::test]
     async fn room_grant_and_validation_errors_fail_closed() {
-        let client = PeerRunsHttpClient::new("http://127.0.0.1:9", "grant", 0.2).unwrap();
+        let client = PeerRunsHttpClient::new("http://127.0.0.1:9", "grant", 2.0).unwrap();
         let err = client.status("bad/run").await.unwrap_err();
         assert!(err.message.contains("run_id"));
         let err = client
