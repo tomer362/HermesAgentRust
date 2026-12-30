@@ -723,8 +723,14 @@ impl LoopManager {
             return false;
         };
         let now = now.unwrap_or_else(|| self.clock.now());
-        // Tolerate sub-microsecond wall-clock jitter across the persisted due timestamp.
-        state.status == "active" && !state.awaiting_response && now + 1e-6 >= state.next_due_at
+        // A freshly scheduled immediate loop (next_due_at == created_at) is due even if the
+        // wall clock stepped backward between scheduling and the first tick.
+        let first_immediate = state.ticks_fired == 0
+            && state.last_fired_at == 0.0
+            && state.next_due_at <= state.created_at;
+        state.status == "active"
+            && !state.awaiting_response
+            && (first_immediate || now >= state.next_due_at)
     }
 
     pub fn fire_tick(&mut self) -> Option<String> {
