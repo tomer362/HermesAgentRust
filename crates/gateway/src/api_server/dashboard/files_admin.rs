@@ -1,0 +1,994 @@
+//! Bounded dashboard filesystem browser/editor and clipboard-image routes.
+//!
+//! Ports the host-local core of `hermes_cli/web_routers/files.py` and the JSON
+//! `/api/chat/image-upload` route from that file: `GET /api/fs/list`, `GET /api/fs/read-text`,
+//! `POST /api/fs/write-text`, `GET /api/fs/read-data-url`, `GET /api/fs/git-root`,
+//! `GET /api/fs/default-cwd` and `POST /api/chat/image-upload`, with profile-scoped path
+//! resolution, `file:` URL decoding, credential/sensitive-file denial, hidden-directory
+//! filtering, regular-file-only and size bounds, atomic writes and git-branch probing from
+//! `.git/HEAD` (no subprocess). Managed-root `/api/files/*`, `/api/fs/download`, media proxying,
+//! SSH workspaces, tickets and session sandbox translation remain explicit gaps in
+//! `DASHBOARD_PARITY.md`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::{Value, json};
+
+use super::super::GatewayState;
+use super::fs_safety;
+use super::{json_error, read_config, scope};
+use hermes_config::document;
+
+const HIDDEN_NAMES: [&str; 13] = [
+    ".git",
+    ".hg",
+    ".svn",
+    ".cache",
+    ".next",
+    ".turbo",
+    ".venv",
+    "__pycache__",
+    "build",
+    "dist",
+    "node_modules",
+    "target",
+    "venv",
+];
+const TEXT_SOURCE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const TEXT_PREVIEW_MAX_BYTES: u64 = 512 * 1024;
+const TEXT_WRITE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const DATA_URL_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const CHAT_IMAGE_MAX_BYTES: usize = 25 * 1024 * 1024;
+const FS_WRITE_BODY_LIMIT: usize = TEXT_WRITE_MAX_BYTES + 256 * 1024;
+const CHAT_IMAGE_BODY_LIMIT: usize = CHAT_IMAGE_MAX_BYTES * 4 / 3 + 128 * 1024;
+const PREVIEW_LANGUAGE_BY_EXT: [(&str, &str); 32] = [
+    (".c", "c"),
+    (".conf", "ini"),
+    (".cpp", "cpp"),
+    (".css", "css"),
+    (".csv", "csv"),
+    (".go", "go"),
+    (".graphql", "graphql"),
+    (".h", "c"),
+    (".hpp", "cpp"),
+    (".html", "html"),
+    (".java", "java"),
+    (".js", "javascript"),
+    (".json", "json"),
+    (".jsx", "jsx"),
+    (".kt", "kotlin"),
+    (".lua", "lua"),
+    (".md", "markdown"),
+    (".mjs", "javascript"),
+    (".py", "python"),
+    (".rb", "ruby"),
+    (".rs", "rust"),
+    (".sh", "shell"),
+    (".sql", "sql"),
+    (".svg", "xml"),
+    (".toml", "toml"),
+    (".ts", "typescript"),
+    (".tsx", "tsx"),
+    (".txt", "text"),
+    (".xml", "xml"),
+    (".yaml", "yaml"),
+    (".yml", "yaml"),
+    (".zsh", "shell"),
+];
+const MIME_TYPES: [(&str, &str); 24] = [
+    (".avi", "video/x-msvideo"),
+    (".bmp", "image/bmp"),
+    (".flac", "audio/flac"),
+    (".gif", "image/gif"),
+    (".jpeg", "image/jpeg"),
+    (".jpg", "image/jpeg"),
+    (".m4a", "audio/mp4"),
+    (".mkv", "video/x-matroska"),
+    (".mov", "video/quicktime"),
+    (".mp3", "audio/mpeg"),
+    (".mp4", "video/mp4"),
+    (".ogg", "audio/ogg"),
+    (".opus", "audio/ogg; codecs=opus"),
+    (".png", "image/png"),
+    (".svg", "image/svg+xml"),
+    (".wav", "audio/wav"),
+    (".webm", "video/webm"),
+    (".webp", "image/webp"),
+    (".pdf", "application/pdf"),
+    (".zip", "application/zip"),
+    (".gz", "application/gzip"),
+    (".txt", "text/plain"),
+    (".json", "application/json"),
+    (".html", "text/html"),
+];
+
+fn extension_lower(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+fn language_for(ext: &str) -> &'static str {
+    PREVIEW_LANGUAGE_BY_EXT
+        .iter()
+        .find(|(suffix, _)| *suffix == ext)
+        .map(|(_, language)| *language)
+        .unwrap_or("text")
+}
+
+fn mime_for_ext(ext: &str) -> Option<&'static str> {
+    MIME_TYPES
+        .iter()
+        .find(|(suffix, _)| *suffix == ext)
+        .map(|(_, mime)| *mime)
+}
+
+fn preview_ext(raw: &str, target: &Path) -> String {
+    let mut alias = raw.trim().to_owned();
+    if alias.to_ascii_lowercase().starts_with("file:")
+        && let Ok(decoded) = fs_safety::file_url_path(&alias)
+    {
+        alias = decoded;
+    }
+    let alias_ext = extension_lower(&alias);
+    if PREVIEW_LANGUAGE_BY_EXT
+        .iter()
+        .any(|(suffix, _)| *suffix == alias_ext)
+        || mime_for_ext(&alias_ext).is_some()
+    {
+        alias_ext
+    } else {
+        extension_lower(&target.to_string_lossy())
+    }
+}
+
+fn profile_root_and_query(
+    state: &GatewayState,
+    query: &HashMap<String, String>,
+) -> Result<(PathBuf, PathBuf), Response> {
+    let scope = scope::resolve_query(state, query, true)?;
+    let root = scope.root;
+    let cwd = default_cwd(&root);
+    Ok((root, cwd))
+}
+
+fn non_placeholder_cwd(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "." | "auto" | "cwd") {
+        return None;
+    }
+    let candidate = fs_safety::resolve_fs_path(trimmed, Path::new(".")).ok()?;
+    candidate.is_dir().then_some(candidate)
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn default_cwd(profile_root: &Path) -> PathBuf {
+    let raw = read_config(profile_root).unwrap_or_default();
+    if let Ok(config) = document::parse_document(&raw)
+        && let Ok(Some(Value::String(cwd))) = document::get_path(&config, "terminal.cwd")
+        && let Some(candidate) = non_placeholder_cwd(cwd)
+    {
+        return candidate.canonicalize().unwrap_or(candidate);
+    }
+    let home = home_dir();
+    home.canonicalize().unwrap_or(home)
+}
+
+fn ensure_not_sensitive(target: &Path) -> Result<(), Response> {
+    if fs_safety::is_sensitive_path(target) {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Access to sensitive files is not allowed",
+        ));
+    }
+    if let Ok(canonical) = target.canonicalize()
+        && fs_safety::is_sensitive_path(&canonical)
+    {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Access to sensitive files is not allowed",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_param(raw: &str, cwd: &Path) -> Result<PathBuf, Response> {
+    fs_safety::resolve_fs_path(raw, cwd)
+        .map_err(|detail| json_error(StatusCode::BAD_REQUEST, detail))
+}
+
+fn required_query(query: &HashMap<String, String>, name: &str) -> Result<String, Response> {
+    query.get(name).cloned().ok_or_else(|| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Missing required query parameter '{name}'"),
+        )
+    })
+}
+
+fn list_entries(target: &Path) -> Value {
+    let read = match fs::read_dir(target) {
+        Ok(read) => read,
+        Err(error) => {
+            let code = match error.kind() {
+                std::io::ErrorKind::NotFound => "ENOENT",
+                std::io::ErrorKind::PermissionDenied => "EACCES",
+                std::io::ErrorKind::NotADirectory => "ENOTDIR",
+                _ => "read-error",
+            };
+            return json!({"entries": [], "error": code});
+        }
+    };
+    let mut entries = Vec::new();
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if HIDDEN_NAMES.contains(&name.as_str()) {
+            continue;
+        }
+        let path = target.join(&name);
+        if fs_safety::is_sensitive_path(&path) {
+            continue;
+        }
+        let is_directory = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        entries.push(json!({
+            "name": name,
+            "path": path.display().to_string(),
+            "isDirectory": is_directory,
+        }));
+    }
+    entries.sort_by(|left, right| {
+        let left_dir = left["isDirectory"].as_bool().unwrap_or(false);
+        let right_dir = right["isDirectory"].as_bool().unwrap_or(false);
+        let left_name = left["name"].as_str().unwrap_or_default();
+        let right_name = right["name"].as_str().unwrap_or_default();
+        (!left_dir)
+            .cmp(&(!right_dir))
+            .then_with(|| left_name.to_lowercase().cmp(&right_name.to_lowercase()))
+            .then_with(|| left_name.cmp(right_name))
+    });
+    json!({"entries": entries})
+}
+
+fn regular_file(target: &Path) -> Result<(u64, fs::Metadata), Response> {
+    ensure_not_sensitive(target)?;
+    let metadata = match fs::metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(json_error(StatusCode::NOT_FOUND, "File not found"));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(json_error(StatusCode::FORBIDDEN, "File is not readable"));
+        }
+        Err(error) => {
+            return Err(json_error(StatusCode::BAD_REQUEST, error.to_string()));
+        }
+    };
+    if metadata.is_dir() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Path points to a directory",
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Only regular files can be read",
+        ));
+    }
+    Ok((metadata.len(), metadata))
+}
+
+fn read_prefix(target: &Path, limit: u64) -> Result<Vec<u8>, Response> {
+    let file = fs::File::open(target).map_err(|error| {
+        let status = if error.kind() == std::io::ErrorKind::PermissionDenied {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        json_error(status, error.to_string())
+    })?;
+    let mut data = Vec::new();
+    file.take(limit).read_to_end(&mut data).map_err(|error| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            format!("File read failed: {error}"),
+        )
+    })?;
+    Ok(data)
+}
+
+/// `GET /api/fs/list`.
+pub(super) async fn fs_list(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (_, cwd) = match profile_root_and_query(&state, &query) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let raw = match required_query(&query, "path") {
+        Ok(raw) => raw,
+        Err(response) => return response,
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+        let target = resolve_param(&raw, &cwd)?;
+        ensure_not_sensitive(&target)?;
+        let metadata = match fs::metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let code = match error.kind() {
+                    std::io::ErrorKind::NotFound => "ENOENT",
+                    std::io::ErrorKind::PermissionDenied => "EACCES",
+                    std::io::ErrorKind::NotADirectory => "ENOTDIR",
+                    _ => "read-error",
+                };
+                return Ok(json!({"entries": [], "error": code}));
+            }
+        };
+        if !metadata.is_dir() {
+            return Ok(json!({"entries": [], "error": "ENOTDIR"}));
+        }
+        Ok(list_entries(&target))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to list directory",
+        ),
+    }
+}
+
+/// `GET /api/fs/read-text`.
+pub(super) async fn fs_read_text(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (_, cwd) = match profile_root_and_query(&state, &query) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let raw = match required_query(&query, "path") {
+        Ok(raw) => raw,
+        Err(response) => return response,
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+        let target = resolve_param(&raw, &cwd)?;
+        let (size, _) = regular_file(&target)?;
+        if size > TEXT_SOURCE_MAX_BYTES {
+            return Err(json_error(StatusCode::PAYLOAD_TOO_LARGE, "File too large"));
+        }
+        let data = read_prefix(&target, size.min(TEXT_PREVIEW_MAX_BYTES))?;
+        let ext = preview_ext(&raw, &target);
+        let mime = mime_for_ext(&ext).unwrap_or("application/octet-stream");
+        Ok(json!({
+            "binary": fs_safety::looks_binary(&data[..data.len().min(4096)]),
+            "byteSize": size,
+            "language": language_for(&ext),
+            "mimeType": mime,
+            "path": target.display().to_string(),
+            "text": String::from_utf8_lossy(&data),
+            "truncated": size > TEXT_PREVIEW_MAX_BYTES,
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file"),
+    }
+}
+
+fn json_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Response> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(object)) => Ok(object),
+        Ok(_) => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object",
+        )),
+        Err(_) => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid JSON in request body",
+        )),
+    }
+}
+
+fn write_text_atomic(target: &Path, content: &[u8]) -> Result<(), String> {
+    let parent = target.parent().ok_or_else(|| "Invalid path".to_owned())?;
+    #[cfg(unix)]
+    let existing_mode: Option<u32> = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(target)
+            .ok()
+            .map(|metadata| metadata.permissions().mode() & 0o777)
+    };
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    staged
+        .write_all(content)
+        .map_err(|error| error.to_string())?;
+    staged.flush().map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = existing_mode.unwrap_or(0o644);
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|error| error.to_string())?;
+    }
+    staged
+        .persist(target)
+        .map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
+/// `POST /api/fs/write-text`.
+pub(super) async fn fs_write_text(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let (_, cwd) = match profile_root_and_query(&state, &query) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let payload = match json_object(&body) {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let Some(raw) = payload.get("path").and_then(Value::as_str) else {
+        return json_error(StatusCode::BAD_REQUEST, "Path is required");
+    };
+    let Some(content) = payload.get("content").and_then(Value::as_str) else {
+        return json_error(StatusCode::BAD_REQUEST, "content is required");
+    };
+    let raw = raw.to_owned();
+    let content = content.to_owned();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+        let target = resolve_param(&raw, &cwd)?;
+        if fs_safety::is_sensitive_path(&target) {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Access to sensitive files is not allowed",
+            ));
+        }
+        if content.len() > TEXT_WRITE_MAX_BYTES {
+            return Err(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Content too large",
+            ));
+        }
+        if let Ok(parent) = target
+            .parent()
+            .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Invalid path"))
+            && let Ok(canonical_parent) = parent.canonicalize()
+            && fs_safety::is_sensitive_path(&canonical_parent)
+        {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Access to sensitive files is not allowed",
+            ));
+        }
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    if let Ok(canonical) = target.canonicalize()
+                        && fs_safety::is_sensitive_path(&canonical)
+                    {
+                        return Err(json_error(
+                            StatusCode::FORBIDDEN,
+                            "Access to sensitive files is not allowed",
+                        ));
+                    }
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "Only regular files can be written",
+                    ));
+                }
+                if metadata.is_dir() {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "Path points to a directory",
+                    ));
+                }
+                if !metadata.is_file() {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "Only regular files can be written",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(json_error(StatusCode::FORBIDDEN, "File is not writable"));
+            }
+            Err(error) => {
+                return Err(json_error(StatusCode::BAD_REQUEST, error.to_string()));
+            }
+        }
+        let parent_ok = target.parent().is_some_and(|parent| parent.is_dir());
+        if !parent_ok {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "Parent directory does not exist",
+            ));
+        }
+        if let Some(parent) = target.parent() {
+            if fs_safety::is_sensitive_path(parent) {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    "Access to sensitive files is not allowed",
+                ));
+            }
+            if fs_safety::is_sensitive_filename(
+                target
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default(),
+            ) {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    "Writing sensitive files is not allowed",
+                ));
+            }
+        }
+        write_text_atomic(&target, content.as_bytes()).map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not write file: {error}"),
+            )
+        })?;
+        Ok(json!({
+            "ok": true,
+            "path": target.display().to_string(),
+            "byteSize": content.len(),
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write file"),
+    }
+}
+
+/// `GET /api/fs/read-data-url`.
+pub(super) async fn fs_read_data_url(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (_, cwd) = match profile_root_and_query(&state, &query) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let raw = match required_query(&query, "path") {
+        Ok(raw) => raw,
+        Err(response) => return response,
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+        let target = resolve_param(&raw, &cwd)?;
+        let (size, _) = regular_file(&target)?;
+        if size > DATA_URL_MAX_BYTES {
+            return Err(json_error(StatusCode::PAYLOAD_TOO_LARGE, "File too large"));
+        }
+        let data = read_prefix(&target, size)?;
+        let ext = preview_ext(&raw, &target);
+        let mime = mime_for_ext(&ext).unwrap_or("application/octet-stream");
+        Ok(json!({
+            "dataUrl": format!("data:{mime};base64,{}", BASE64.encode(data)),
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file"),
+    }
+}
+
+fn find_git_root(start: &Path) -> Option<PathBuf> {
+    let mut directory = start.to_path_buf();
+    if directory.is_file() {
+        directory.pop();
+    }
+    for _ in 0..50 {
+        if directory.join(".git").exists() {
+            return Some(directory);
+        }
+        let parent = directory.parent()?.to_path_buf();
+        if parent == directory {
+            return None;
+        }
+        directory = parent;
+    }
+    None
+}
+
+fn git_branch(cwd: &Path) -> String {
+    let Some(root) = find_git_root(cwd) else {
+        return String::new();
+    };
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let Ok(contents) = fs::read_to_string(&dot_git) else {
+            return String::new();
+        };
+        let Some(rest) = contents.trim().strip_prefix("gitdir:") else {
+            return String::new();
+        };
+        let path = PathBuf::from(rest.trim());
+        if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        }
+    };
+    let Ok(head) = fs::read_to_string(git_dir.join("HEAD")) else {
+        return String::new();
+    };
+    let head = head.trim();
+    head.strip_prefix("ref: refs/heads/")
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// `GET /api/fs/git-root`.
+pub(super) async fn fs_git_root(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (_, cwd) = match profile_root_and_query(&state, &query) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let raw = match required_query(&query, "path") {
+        Ok(raw) => raw,
+        Err(response) => return response,
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+        let target = resolve_param(&raw, &cwd)?;
+        ensure_not_sensitive(&target)?;
+        let start = match fs::metadata(&target) {
+            Ok(metadata) if metadata.is_dir() => target.clone(),
+            Ok(_) => target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| target.clone()),
+            Err(_) => target.clone(),
+        };
+        Ok(json!({
+            "root": find_git_root(&start).map(|root| root.display().to_string()),
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to locate git root",
+        ),
+    }
+}
+
+/// `GET /api/fs/default-cwd`.
+pub(super) async fn fs_default_cwd(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (_, cwd) = match profile_root_and_query(&state, &query) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let branch = git_branch(&cwd);
+        json!({"cwd": cwd.display().to_string(), "branch": branch})
+    })
+    .await;
+    match result {
+        Ok(body) => Json(body).into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to resolve default cwd",
+        ),
+    }
+}
+
+fn decode_data_url(data_url: &str) -> Result<(Vec<u8>, String), Response> {
+    let text = data_url.trim();
+    if !text.starts_with("data:") {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Upload payload must be a data URL",
+        ));
+    }
+    let Some((header, encoded)) = text.split_once(',') else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Upload payload must be a data URL",
+        ));
+    };
+    let mime = header[5..]
+        .split(';')
+        .next()
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    if !header.contains(";base64") {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Upload payload must be base64 encoded",
+        ));
+    }
+    let data = BASE64.decode(encoded).map_err(|_| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "Upload payload is not valid base64",
+        )
+    })?;
+    Ok((data, mime))
+}
+
+fn chat_image_extension(data: &[u8]) -> Option<&'static str> {
+    let head = &data[..data.len().min(16)];
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        return Some(".webp");
+    }
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(".png");
+    }
+    if head.starts_with(b"\xff\xd8\xff") {
+        return Some(".jpg");
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return Some(".gif");
+    }
+    if head.starts_with(b"BM") {
+        return Some(".bmp");
+    }
+    None
+}
+
+fn sanitize_stem(filename: Option<&str>) -> String {
+    let raw = filename.unwrap_or("");
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .chars()
+        .map(|ch| if ch.is_control() { '_' } else { ch })
+        .collect::<String>();
+    let trimmed = base.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    let base = if trimmed.is_empty() {
+        "pasted-image"
+    } else {
+        trimmed
+    };
+    let stem = Path::new(base)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(base);
+    let sanitized: String = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = sanitized.trim_matches(|ch| ch == '.' || ch == '_' || ch == '-');
+    if cleaned.is_empty() {
+        "pasted-image".to_owned()
+    } else {
+        cleaned.chars().take(80).collect()
+    }
+}
+
+fn image_dir(root: &Path) -> PathBuf {
+    let legacy = root.join("image_cache");
+    let legacy_populated = fs::read_dir(&legacy)
+        .map(|mut read| read.next().is_some())
+        .unwrap_or(false);
+    if legacy_populated {
+        legacy
+    } else {
+        root.join("cache").join("images")
+    }
+}
+
+/// `POST /api/chat/image-upload?profile=`.
+pub(super) async fn chat_image_upload(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let scope = match scope::resolve_query(&state, &query, true) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let payload = match json_object(&body) {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let Some(data_url) = payload.get("data_url").and_then(Value::as_str) else {
+        return json_error(StatusCode::BAD_REQUEST, "data_url is required");
+    };
+    let filename = payload.get("filename").and_then(Value::as_str);
+    let (data, mime) = match decode_data_url(data_url) {
+        Ok(decoded) => decoded,
+        Err(response) => return response,
+    };
+    if !mime.to_ascii_lowercase().starts_with("image/") {
+        return json_error(StatusCode::BAD_REQUEST, "Upload payload must be an image");
+    }
+    if data.len() > CHAT_IMAGE_MAX_BYTES {
+        let cap_mib = CHAT_IMAGE_MAX_BYTES / (1024 * 1024);
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Image is too large; cap is {cap_mib} MB"),
+        );
+    }
+    let Some(ext) = chat_image_extension(&data) else {
+        return json_error(StatusCode::BAD_REQUEST, "Unsupported image type");
+    };
+    let stem = sanitize_stem(filename);
+    let root = scope.root;
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let images = image_dir(&root);
+        fs::create_dir_all(&images)
+            .map_err(|error| format!("Could not create image directory: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&images, fs::Permissions::from_mode(0o700));
+        }
+        let token: String = uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect();
+        let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let name = format!("dashboard_{stamp}_{token}_{stem}{ext}");
+        let target = images.join(&name);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&target)
+            .map_err(|error| format!("Could not write image: {error}"))?;
+        file.write_all(&data)
+            .map_err(|error| format!("Could not write image: {error}"))?;
+        Ok(json!({
+            "ok": true,
+            "path": target.display().to_string(),
+            "name": name,
+            "bytes": data.len(),
+            "mime_type": mime,
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(error)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write image"),
+    }
+}
+
+pub(super) fn router() -> axum::Router<GatewayState> {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/api/fs/list", get(fs_list))
+        .route("/api/fs/read-text", get(fs_read_text))
+        .route(
+            "/api/fs/write-text",
+            post(fs_write_text).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)),
+        )
+        .route("/api/fs/read-data-url", get(fs_read_data_url))
+        .route("/api/fs/git-root", get(fs_git_root))
+        .route("/api/fs/default-cwd", get(fs_default_cwd))
+        .route(
+            "/api/chat/image-upload",
+            post(chat_image_upload).layer(DefaultBodyLimit::max(CHAT_IMAGE_BODY_LIMIT)),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_directories_first_and_hides_sensitive_and_build_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("zeta")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::write(root.join("alpha.txt"), "a").unwrap();
+        fs::write(root.join("Beta.txt"), "b").unwrap();
+        fs::write(root.join(".env"), "SECRET=1").unwrap();
+        let listing = list_entries(root);
+        let rows = listing["entries"].as_array().unwrap();
+        let names: Vec<&str> = rows
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["zeta", "alpha.txt", "Beta.txt"]);
+    }
+
+    #[test]
+    fn previews_use_requested_alias_extension_and_git_branch_reads_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/feature/demo\n").unwrap();
+        assert_eq!(git_branch(root), "feature/demo");
+        fs::write(root.join(".git/HEAD"), "deadbeef\n").unwrap();
+        assert_eq!(git_branch(root), "");
+
+        let target = root.join("cache-blob");
+        assert_eq!(preview_ext("/tmp/report.html", &target), ".html");
+        assert_eq!(preview_ext("/tmp/latest", &root.join("notes.md")), ".md");
+    }
+
+    #[test]
+    fn data_url_decoding_and_image_extension_detection() {
+        let encoded = BASE64.encode(b"\x89PNG\r\n\x1a\nrest");
+        let (data, mime) = decode_data_url(&format!("data:image/png;base64,{encoded}")).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(chat_image_extension(&data), Some(".png"));
+        assert!(decode_data_url("data:image/png,raw").is_err());
+        assert!(decode_data_url("not-a-url").is_err());
+        assert_eq!(sanitize_stem(Some("../My Photo.png")), "My_Photo");
+        assert_eq!(sanitize_stem(Some("...")), "pasted-image");
+    }
+
+    #[test]
+    fn default_cwd_reads_profile_terminal_cwd_with_placeholders_falling_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            profile.join("config.yaml"),
+            format!("terminal:\n  cwd: {}\n", work.join(".").display()),
+        )
+        .unwrap();
+        let cwd = default_cwd(&profile);
+        assert_eq!(cwd, work.canonicalize().unwrap());
+        fs::write(profile.join("config.yaml"), "terminal:\n  cwd: auto\n").unwrap();
+        assert_eq!(
+            default_cwd(&profile),
+            home_dir().canonicalize().unwrap_or_else(|_| home_dir())
+        );
+    }
+}

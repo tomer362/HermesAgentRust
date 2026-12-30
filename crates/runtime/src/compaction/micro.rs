@@ -103,6 +103,23 @@ impl MicroCompaction {
         self.turns_since_pass = 0;
     }
 
+    /// Restore persisted cadence/failure state from the durable compaction guard. The cursor and
+    /// rolling summary are rehydrated independently from the surviving marker row.
+    pub fn hydrate_from_guard(&mut self, guard: &super::CompactionGuard) {
+        self.turns_since_pass = guard.micro_turns_since_pass as usize;
+        self.consecutive_failures = guard.micro_consecutive_failures;
+        self.last_failure_cursor = guard.micro_last_failure_cursor as isize;
+    }
+
+    /// Mirror cadence/failure state back onto the durable compaction guard.
+    pub fn store_into_guard(&self, guard: &mut super::CompactionGuard) {
+        guard.set_micro_state(
+            self.turns_since_pass,
+            self.consecutive_failures,
+            self.last_failure_cursor as i64,
+        );
+    }
+
     fn reset_failure_tracking(&mut self) {
         self.consecutive_failures = 0;
         self.last_failure_cursor = -1;
@@ -193,6 +210,101 @@ impl MicroCompaction {
         MicroOutcome::Absorbed {
             messages: result,
             exchange: (exchange_start, exchange_end),
+        }
+    }
+
+    /// Async form of [`Self::pass`] for hosts whose summarizer is async (the runtime turn loop).
+    /// Mirrors the same cadence, defrag, failure-skip and splice contracts.
+    pub async fn pass_async<F, Fut>(
+        &mut self,
+        messages: &[Message],
+        policy: &CompactionPolicy,
+        summarize: F,
+    ) -> MicroOutcome
+    where
+        F: FnOnce(MicroRequest) -> Fut,
+        Fut: std::future::Future<Output = Option<String>>,
+    {
+        if !self.enabled {
+            return MicroOutcome::Disabled;
+        }
+        let every_n = self.every_n_turns.max(1);
+        if every_n > 1 {
+            self.turns_since_pass += 1;
+            if self.turns_since_pass < every_n {
+                return MicroOutcome::Cadence;
+            }
+            self.turns_since_pass = 0;
+        }
+        if messages.len() < 4 {
+            return MicroOutcome::NoExchange;
+        }
+        let Some((exchange_start, exchange_end)) = self.next_exchange(messages, policy) else {
+            return MicroOutcome::NoExchange;
+        };
+        let max_tokens = policy
+            .max_summary_tokens()
+            .clamp(1, MICRO_MAX_TOKENS_CEILING);
+        if self.needs_defrag() {
+            let old_summary = self.rolling_summary.clone();
+            let language_reference = micro_language_reference(messages, policy.redact);
+            let prompt = build_micro_summary_prompt("", &old_summary, &language_reference);
+            let fresh = summarize(MicroRequest {
+                messages: prompt,
+                max_tokens,
+            })
+            .await
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+            let Some(fresh) = fresh else {
+                return MicroOutcome::DefragFailed;
+            };
+            self.rolling_summary = fresh.clone();
+            let mut updated = messages.to_vec();
+            if let Some(marker) = updated
+                .iter_mut()
+                .rev()
+                .find(|message| is_micro_marker(message))
+            {
+                *marker = render_micro_marker(&fresh);
+            }
+            return MicroOutcome::Defrag { messages: updated };
+        }
+        let cumulative = !self.rolling_summary.trim().is_empty();
+        let records = serialize_records(&messages[exchange_start..exchange_end], &policy.redact);
+        let exchange_text = records.join("\n\n");
+        let language_reference = micro_language_reference(messages, policy.redact);
+        let prompt =
+            build_micro_summary_prompt(&self.rolling_summary, &exchange_text, &language_reference);
+        let updated = summarize(MicroRequest {
+            messages: prompt,
+            max_tokens,
+        })
+        .await
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+        let Some(updated) = updated else {
+            return self.record_failure(exchange_start, exchange_end);
+        };
+        self.rolling_summary = updated.clone();
+        self.cursor = exchange_end;
+        self.reset_failure_tracking();
+        let result =
+            splice_micro_result(messages, exchange_start, exchange_end, &updated, cumulative);
+        self.cursor = cursor_after_splice(&result, exchange_start + 1);
+        MicroOutcome::Absorbed {
+            messages: result,
+            exchange: (exchange_start, exchange_end),
+        }
+    }
+
+    /// Message list rewritten by a successful absorb/defrag outcome.
+    pub fn outcome_messages(outcome: &MicroOutcome) -> Option<&[Message]> {
+        match outcome {
+            MicroOutcome::Absorbed { messages, .. } | MicroOutcome::Defrag { messages } => {
+                Some(messages)
+            }
+            _ => None,
         }
     }
 

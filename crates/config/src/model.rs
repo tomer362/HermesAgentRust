@@ -41,6 +41,15 @@ pub struct CompressionConfig {
     pub codex_responses_compact_threshold: Option<u64>,
     /// `compression.checkpoint_required`.
     pub checkpoint_required: Option<bool>,
+    /// `compression.hygiene_*`: gateway pre-agent hygiene knobs and timeouts.
+    pub hygiene_hard_message_limit: Option<usize>,
+    pub hygiene_timeout_seconds: Option<f64>,
+    pub hygiene_total_ceiling_seconds: Option<f64>,
+    pub hygiene_failure_cooldown_seconds: Option<f64>,
+    pub hygiene_max_turn_hold_seconds: Option<f64>,
+    /// `compression.context_*`: in-agent progress-aware compression timeouts.
+    pub context_timeout_seconds: Option<f64>,
+    pub context_total_ceiling_seconds: Option<f64>,
     /// `auxiliary.compression.model` on the main route (provider `auto`, no `base_url` or
     /// `api_key`): the distinct summary model.
     pub summary_model: Option<String>,
@@ -446,10 +455,12 @@ fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
     let number = |key| match field(section, key).and_then(scalar)? {
         Scalar::FloatingPoint(value) => Some(value.into_inner()),
         Scalar::Integer(value) => Some(value as f64),
+        Scalar::String(value) => value.trim().parse::<f64>().ok(),
         _ => None,
     };
     let count = |key| match field(section, key).and_then(scalar)? {
         Scalar::Integer(value) => usize::try_from(value).ok(),
+        Scalar::String(value) => value.trim().parse::<usize>().ok(),
         _ => None,
     };
     CompressionConfig {
@@ -476,6 +487,19 @@ fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
         codex_responses_compact_threshold: field(section, "codex_responses_compact_threshold")
             .and_then(positive),
         checkpoint_required: parse_truthy(field(section, "checkpoint_required")),
+        hygiene_hard_message_limit: count("hygiene_hard_message_limit").filter(|value| *value > 0),
+        hygiene_timeout_seconds: number("hygiene_timeout_seconds")
+            .filter(|value| value.is_finite() && *value > 0.0),
+        hygiene_total_ceiling_seconds: number("hygiene_total_ceiling_seconds")
+            .filter(|value| value.is_finite() && *value > 0.0),
+        hygiene_failure_cooldown_seconds: number("hygiene_failure_cooldown_seconds")
+            .filter(|value| value.is_finite() && *value >= 0.0),
+        hygiene_max_turn_hold_seconds: number("hygiene_max_turn_hold_seconds")
+            .filter(|value| value.is_finite() && *value > 0.0),
+        context_timeout_seconds: number("context_timeout_seconds")
+            .filter(|value| value.is_finite()),
+        context_total_ceiling_seconds: number("context_total_ceiling_seconds")
+            .filter(|value| value.is_finite() && *value > 0.0),
         summary_model,
         auxiliary,
     }
@@ -1132,6 +1156,38 @@ mod tests {
         assert_eq!(malformed.compression.target_ratio, None);
         assert_eq!(malformed.compression.micro_compact, Some(false));
         assert_eq!(malformed.compression.codex_responses_native, Some(false));
+    }
+
+    #[test]
+    fn parses_hygiene_and_context_timeouts_tolerantly() {
+        let config = ModelConfig::parse(
+            "compression:\n  hygiene_hard_message_limit: '120'\n  hygiene_timeout_seconds: '12.5'\n  hygiene_total_ceiling_seconds: 90\n  hygiene_failure_cooldown_seconds: 0\n  hygiene_max_turn_hold_seconds: 4\n  context_timeout_seconds: 0\n  context_total_ceiling_seconds: 240\n",
+        )
+        .unwrap();
+        assert_eq!(config.compression.hygiene_hard_message_limit, Some(120));
+        assert_eq!(config.compression.hygiene_timeout_seconds, Some(12.5));
+        assert_eq!(config.compression.hygiene_total_ceiling_seconds, Some(90.0));
+        assert_eq!(
+            config.compression.hygiene_failure_cooldown_seconds,
+            Some(0.0)
+        );
+        assert_eq!(config.compression.hygiene_max_turn_hold_seconds, Some(4.0));
+        assert_eq!(config.compression.context_timeout_seconds, Some(0.0));
+        assert_eq!(
+            config.compression.context_total_ceiling_seconds,
+            Some(240.0)
+        );
+        let malformed = ModelConfig::parse(
+            "compression: {hygiene_hard_message_limit: 0, hygiene_timeout_seconds: -1, hygiene_total_ceiling_seconds: nope, hygiene_failure_cooldown_seconds: -3, hygiene_max_turn_hold_seconds: .nan, context_timeout_seconds: inf, context_total_ceiling_seconds: -2}",
+        )
+        .unwrap();
+        assert_eq!(malformed.compression.hygiene_hard_message_limit, None);
+        assert_eq!(malformed.compression.hygiene_timeout_seconds, None);
+        assert_eq!(malformed.compression.hygiene_total_ceiling_seconds, None);
+        assert_eq!(malformed.compression.hygiene_failure_cooldown_seconds, None);
+        assert_eq!(malformed.compression.hygiene_max_turn_hold_seconds, None);
+        assert_eq!(malformed.compression.context_timeout_seconds, None);
+        assert_eq!(malformed.compression.context_total_ceiling_seconds, None);
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub enum ChatType {
     Forum,
     Channel,
     Thread,
+    /// An internal change-notification / webhook source (`msgraph_webhook`).
+    Webhook,
 }
 
 impl ChatType {
@@ -59,6 +61,7 @@ impl ChatType {
             Self::Forum => "forum",
             Self::Channel => "channel",
             Self::Thread => "thread",
+            Self::Webhook => "webhook",
         }
     }
 }

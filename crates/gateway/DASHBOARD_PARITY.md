@@ -594,7 +594,13 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `known_builtin_toolsets.<platform>`, reject platform-restricted toolsets, reconcile
   `agent.disabled_toolsets`, and run the bounded post-setup check/hint hook inline for
   pending install predicates (`post_setup_started`; no background action spawning/status
-  route yet). Provider/model/env panel writes and computer-use permissions remain unported;
+  route yet). The toolset admin slice also ports `GET /api/tools/toolsets/{name}/config`,
+  `PUT .../provider` (including `web.search_backend`/`web.extract_backend` capability
+  selection), `PUT .../env` (allowlisted profile `.env` writes), `GET .../models` (no-catalog
+  shape), `PUT .../model` (bounded no-catalog/no-backend refusals) and
+  `POST .../post-setup` (bounded inline hook plus a `tools-post-setup` action record); full
+  upstream provider/Nous-managed rows, image/video model catalogs and selection,
+  computer-use permission grants and background CLI post-setup control remain unported.
   terminal backend probes still report non-local backends as `needs_setup` without probing
   Docker/SSH/Modal/Daytona.
   Skills lock via `/api/skills/lock` and catalog `locked`/usage (`activity_count`)
@@ -606,8 +612,11 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   or background queue); `debug-share` refuses upload (501) after consent;
   security audit performs local pinned-component inventory only (no OSV.dev
   network scan or Python venv scan) and doctor reports local checks only (no
-  `--fix` actions or advisory ack mutation); backup/import/hooks/checkpoint
-  prune routes are not ported. `/api/logs` is a bounded tail viewer (no follow,
+  `--fix` actions or advisory ack mutation); backup/import/pairing/checkpoint
+  prune routes are not ported. Credential-pool list/add/delete, shell-hook
+  list/create/delete with consent recording, curator status/pause/inline-run and
+  host identity are ported in the admin slice (`docs/parity/DASHBOARD_ADMIN_ROUTERS_PARITY.md`);
+  pool removal records source suppression only (no external source cleanup). `/api/logs` is a bounded tail viewer (no follow,
   no arbitrary directory listing, no root-home `desktop.log` beyond profile
   locations). Logs/ops/analytics accept `?profile=<sibling>`; action status
   records remain process-global keyed by action name. Insights daily usage
@@ -639,14 +648,23 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
 - **Dashboard plugins / themes**: user theme discovery + theme/font writes,
   dashboard-extension discovery, visibility persistence and
   `/dashboard-plugins/` static asset serving (suffix allowlist, consent,
-  traversal guard) are ported. Still unported: remote plugin catalog transport,
+  traversal guard) are ported. Desktop-plugin root/reconcile/list/read routes are
+  ported in the admin slice (`/api/desktop-plugins/*`, see
+  `docs/parity/DASHBOARD_ADMIN_ROUTERS_PARITY.md`). Still unported: remote plugin catalog transport,
   agent-plugin install/enable/disable/update/update-all/remove mutations,
   auto-update/plugin-provider persistence, Python plugin backend loading and
   `/api/plugins/*` backend routes, `/ds-assets/` and `/fonts/` serving, and the
   active-user-theme bootstrap CSS injection into the embedded page.
-- **Other web routers**: MCP server/catalog management REST routes, files/uploads, audio, messaging, transfer,
-  webapp/relay, portal/cloud, curator, learning graph, UI preferences and SSH
-  ownership routes are not ported. Ops/diagnostics/logs/analytics/git are
+- **Other web routers**: the bounded admin-routers slice now ports machine-level UI
+  preferences, shared-metrics consent, delegation routing, desktop-plugin
+  root/list/read/reconcile, safe host-local `/api/fs/*` routes and clipboard image upload,
+  MCP server/catalog CRUD plus the injectable probe seam, toolset provider/env/models/
+  model/post-setup actions, credential-pool admin, shell-hook admin, curator controls and
+  host identity — see `docs/parity/DASHBOARD_ADMIN_ROUTERS_PARITY.md` for the exact
+  route shapes and gaps. Still unported: managed-root files/uploads and media proxying,
+  audio, messaging onboarding/relay, transfer, webapp/relay/access, portal/cloud,
+  learning graph/mutations, skills hub REST, SSH ownership, gateway connections/reach,
+  pairing and actions/backend-migration routes. Ops/diagnostics/logs/analytics/git are
   ported to bounded slices; MCP OAuth start/status/cancel/callback routes are
   ported to the bounded slice above. Cron UI/blueprints, ops/diagnostics/logs/
   analytics, git reads/mutations and bounded profile session fan-out/project
@@ -697,3 +715,10 @@ PR (12), `audio.py` (10), `skills.py` hub REST (9), `mcp.py` non-OAuth server CR
 (14), plus `analytics.py` raw-config, `web_server_dashboard.py` SPA fallback and
 `api_server.py` platform-event ingestion (5). See `PORT_SPEC/inventory.md` for the ordered
 release gap list.
+
+Post-audit depth slices ported additional rows without regenerating the inventory snapshot
+above (no `PORT_SPEC` edits here): the themes/plugins/cron/git/profile-scope slice in
+`docs/parity/DASHBOARD_ROUTES_DEPTH_PARITY.md` and the 43-route admin slice (UI preferences,
+shared metrics, delegation, desktop plugins, `/api/fs/*` + clipboard image, MCP server/catalog,
+toolset config/provider/env/models/post-setup, credential pool, hooks, curator, host identity)
+in `docs/parity/DASHBOARD_ADMIN_ROUTERS_PARITY.md`.

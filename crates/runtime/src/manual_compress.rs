@@ -581,6 +581,9 @@ pub fn finalize_manual(
         return ManualApply::Refused { feedback };
     }
     guard.record_completed_with(flags.fallback_used, false);
+    // A batch handoff holds more history than the rolling micro summary; reset micro
+    // cadence/failure state so the next micro pass rehydrates from the batch marker.
+    guard.reset_micro_state();
     flags.dropped_count = Some(prepared.original.len().saturating_sub(replacement.len()));
     let feedback = summarize_manual_compression(
         &prepared.original,
