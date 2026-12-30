@@ -862,6 +862,7 @@ fn register_router_approval(
                 requester_name: requester_name.to_owned(),
                 chat_type: "group".to_owned(),
                 approvers: approvers.iter().map(|value| (*value).to_owned()).collect(),
+                ..Default::default()
             },
             source: Some(source),
         })

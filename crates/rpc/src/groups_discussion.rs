@@ -1306,6 +1306,255 @@ pub fn plan_next_task(
     Ok(decide(DecisionStatus::Bounded, "max_rounds", None))
 }
 
+/// One idempotent append planned for a terminal hosted-room task.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventPlan {
+    pub event_id: String,
+    pub kind: String,
+    pub actor: Value,
+    pub payload: Value,
+    pub authority_gateway_id: String,
+    pub authority_epoch: i64,
+}
+
+/// Ordered visible and terminal effects for one driver task.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PublicationPlan {
+    pub task_id: String,
+    pub terminal_kind: String,
+    pub events: Vec<EventPlan>,
+}
+
+const TRUNCATED_REPLY_NOTICE: &str =
+    "\n\n[Reply truncated. Ask the Bot to share the full result as a file.]";
+
+fn terminal_text(result: &Value, field: &str, fallback: &str) -> String {
+    let value = match result {
+        Value::Object(object) => object.get(field).and_then(|value| {
+            if !value.is_null() {
+                Some(value)
+            } else if field == "error" {
+                object.get("text")
+            } else {
+                None
+            }
+        }),
+        Value::String(_) | Value::Number(_) | Value::Bool(_) => Some(result),
+        _ => None,
+    };
+    match value {
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                fallback.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        _ => fallback.to_owned(),
+    }
+}
+
+fn member_actor_value(member: &DiscussionMember) -> Value {
+    let mut actor = json!({
+        "kind": "member",
+        "id": member.member_id,
+        "profile": member.profile,
+    });
+    if let Some(peer_id) = member.peer_id() {
+        actor["connection_id"] = json!(peer_id);
+    }
+    if !member.display_name.trim().is_empty() {
+        actor["display_name"] = json!(member.display_name.trim());
+    }
+    actor
+}
+
+fn turn_coordinates(task: &DiscussionTaskPlan) -> Map<String, Value> {
+    let mut coords = Map::new();
+    coords.insert(
+        "discussion_event_id".to_owned(),
+        json!(task.discussion_event_id),
+    );
+    coords.insert("member_id".to_owned(), json!(task.target_member_id));
+    coords.insert("member_index".to_owned(), json!(task.member_index));
+    coords.insert("round_index".to_owned(), json!(task.round_index));
+    coords.insert("task_id".to_owned(), json!(task.task_id));
+    coords.insert("thread_id".to_owned(), json!(task.thread_id));
+    coords.insert("turn_id".to_owned(), json!(task.turn_id));
+    coords
+}
+
+fn payload_with(coords: &Map<String, Value>, extra: Value) -> Value {
+    let mut payload = coords.clone();
+    if let Some(extra) = extra.as_object() {
+        for (key, value) in extra {
+            payload.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(payload)
+}
+
+/// Plan idempotent room effects for one terminal driver task, mirroring upstream
+/// `gateway/hosted_room_discussion.py::plan_publication`. A newer user event in the same thread
+/// supersedes a late result; a directly addressed member that returns `(pass)` becomes a failed
+/// publication instead of silently hiding the missing answer.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_publication(
+    room: &HostedRoomRecord,
+    events: &[HostedRoomEvent],
+    task: &DiscussionTaskPlan,
+    status: &str,
+    result: &Value,
+    execution_generation: Option<i64>,
+    local_profiles: &[String],
+) -> Result<PublicationPlan, String> {
+    let members = validate_room(room, local_profiles)?;
+    let parsed = parse_events(&room.room_id, room.authority_epoch, events)?;
+    let member = members
+        .iter()
+        .find(|member| member.member_id == task.target_member_id)
+        .ok_or_else(|| "task member is not in the frozen roster".to_owned())?;
+    if !matches!(status, "settled" | "failed" | "cancelled" | "deferred") {
+        return Err("invalid terminal publication status".to_owned());
+    }
+    if status == "deferred" && execution_generation.is_none_or(|generation| generation < 1) {
+        return Err("deferred publication requires an execution generation".to_owned());
+    }
+    let newer_same_thread = parsed.iter().any(|event| {
+        event.kind == "message.user"
+            && event.seq > task.source_event_seq
+            && event.payload.get("thread_id").and_then(Value::as_str)
+                == Some(task.thread_id.as_str())
+    });
+    let mut effective_status = if newer_same_thread && status != "deferred" {
+        "cancelled"
+    } else {
+        status
+    };
+    let source = parsed
+        .iter()
+        .find(|event| event.event_id == task.discussion_event_id);
+    let mut effective_result = result.clone();
+    if effective_status == "settled" {
+        let direct = task.round_index == 0
+            && source.is_some_and(|event| {
+                event.kind == "message.user"
+                    && resolve_mentions(
+                        &[event
+                            .payload
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()],
+                        &members,
+                        false,
+                    )
+                    .iter()
+                    .any(|candidate| candidate.member_id == member.member_id)
+            });
+        if direct && is_pass_text(&terminal_text(&effective_result, "text", "")) {
+            effective_status = "failed";
+            effective_result = json!({
+                "error": format!(
+                    "@{} was directly addressed but returned no visible reply.",
+                    member.handle
+                )
+            });
+        }
+    }
+    let digest = task
+        .task_id
+        .strip_prefix("dtask:")
+        .unwrap_or(&task.task_id)
+        .to_owned();
+    let terminal_event_id = if effective_status == "deferred" {
+        format!(
+            "ddeferred:{digest}:g{}",
+            execution_generation.unwrap_or_default()
+        )
+    } else {
+        format!("dterminal:{digest}")
+    };
+    let coords = turn_coordinates(task);
+    let mut events_plan = Vec::new();
+    let extra = match effective_status {
+        "settled" => {
+            let text = truncate_utf8(
+                &terminal_text(&effective_result, "text", ""),
+                MAX_MEMBER_TEXT_BYTES,
+                TRUNCATED_REPLY_NOTICE,
+            );
+            if is_pass_text(&text) {
+                json!({"message_event_id": null, "passed": true})
+            } else {
+                let message_event_id = format!("dmessage:{digest}");
+                events_plan.push(EventPlan {
+                    event_id: message_event_id.clone(),
+                    kind: "message.member".to_owned(),
+                    actor: member_actor_value(member),
+                    payload: payload_with(&coords, json!({"text": text})),
+                    authority_gateway_id: room.authority_gateway_id.clone(),
+                    authority_epoch: room.authority_epoch,
+                });
+                json!({"message_event_id": message_event_id, "passed": false})
+            }
+        }
+        "failed" => {
+            let error = terminal_text(&effective_result, "error", "member turn failed");
+            let supplied = match &effective_result {
+                Value::Object(object) => object
+                    .get("reason_code")
+                    .or_else(|| object.get("reason"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && value.len() <= 64)
+                    .map(str::to_owned),
+                _ => None,
+            };
+            let reason_code = supplied.unwrap_or_else(|| "member_error".to_owned());
+            json!({"error": error, "reason_code": reason_code})
+        }
+        "cancelled" => {
+            let reason = if newer_same_thread {
+                "superseded_by_newer_user_event".to_owned()
+            } else {
+                terminal_text(&effective_result, "reason", "member turn cancelled")
+            };
+            json!({"reason": reason})
+        }
+        "deferred" => json!({
+            "execution_generation": execution_generation.unwrap_or_default(),
+            "reason": terminal_text(&effective_result, "reason", "member_unavailable"),
+        }),
+        _ => unreachable!("status validated above"),
+    };
+    let terminal_kind = format!("turn.{effective_status}");
+    events_plan.push(EventPlan {
+        event_id: terminal_event_id,
+        kind: terminal_kind.clone(),
+        actor: json!({"kind": "gateway", "id": room.authority_gateway_id}),
+        payload: {
+            let mut merged = coords.clone();
+            merged.insert("seen_through_seq".to_owned(), json!(task.seen_through_seq));
+            if let Some(extra) = extra.as_object() {
+                for (key, value) in extra {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            Value::Object(merged)
+        },
+        authority_gateway_id: room.authority_gateway_id.clone(),
+        authority_epoch: room.authority_epoch,
+    });
+    Ok(PublicationPlan {
+        task_id: task.task_id.clone(),
+        terminal_kind,
+        events: events_plan,
+    })
+}
+
 /// Conversation delta / turn coordinates helper for room status rows.
 pub fn member_is_peer(member: &DiscussionMember) -> bool {
     member.is_peer() || member.peer_id().is_some()
@@ -1500,5 +1749,156 @@ mod tests {
             12.0,
         );
         let _ = user;
+    }
+
+    fn publication_task() -> DiscussionTaskPlan {
+        DiscussionTaskPlan {
+            room_id: "room".to_owned(),
+            task_id: "dtask:abc123".to_owned(),
+            thread_id: "t1".to_owned(),
+            turn_id: "d1.r0.p0.s1.m0123456789abcdef01234567".to_owned(),
+            topic: "Release room".to_owned(),
+            target_member_id: "ada".to_owned(),
+            target_profile: "research".to_owned(),
+            prompt: "prompt".to_owned(),
+            source_event_seq: 1,
+            discussion_event_id: "user-1".to_owned(),
+            member_index: 0,
+            round_index: 0,
+            seen_through_seq: 1,
+            prompt_digest: "d".repeat(64),
+        }
+    }
+
+    #[test]
+    fn publication_plan_settles_passes_direct_pass_and_superseded_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profiles").join("p");
+        setup_room(&root);
+        append(
+            &root,
+            "user-1",
+            "message.user",
+            json!({"kind":"user","id":"desktop"}),
+            json!({"thread_id":"t1","text":"@ada please ship"}),
+            11.0,
+        );
+        let profiles = vec!["research".to_owned(), "build".to_owned()];
+        let room = hermes_sqlite::hosted_room_record(&root, "room")
+            .unwrap()
+            .unwrap();
+        let events = hermes_sqlite::read_hosted_room_events(&root, "room", 0, 100).unwrap();
+        let task = publication_task();
+        let plan = plan_publication(
+            &room,
+            &events,
+            &task,
+            "settled",
+            &json!({"text": "hello"}),
+            Some(1),
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(plan.terminal_kind, "turn.settled");
+        assert_eq!(plan.events.len(), 2);
+        assert_eq!(plan.events[0].event_id, "dmessage:abc123");
+        assert_eq!(plan.events[0].kind, "message.member");
+        assert_eq!(plan.events[0].payload["text"], "hello");
+        assert_eq!(plan.events[1].event_id, "dterminal:abc123");
+        assert_eq!(plan.events[1].payload["passed"], false);
+        assert_eq!(plan.events[1].payload["seen_through_seq"], 1);
+        assert_eq!(plan.events[1].actor["kind"], "gateway");
+
+        // Ordinary pass publishes only the terminal event.
+        let mut unaddressed = task.clone();
+        unaddressed.target_member_id = "linus".to_owned();
+        unaddressed.target_profile = "build".to_owned();
+        unaddressed.member_index = 1;
+        unaddressed.task_id = "dtask:def456".to_owned();
+        let passed = plan_publication(
+            &room,
+            &events,
+            &unaddressed,
+            "settled",
+            &json!({"text": "(pass)"}),
+            Some(1),
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(passed.events.len(), 1);
+        assert_eq!(passed.events[0].payload["passed"], true);
+        assert!(passed.events[0].payload["message_event_id"].is_null());
+
+        // A directly addressed member returning pass becomes a failed publication.
+        let direct_pass = plan_publication(
+            &room,
+            &events,
+            &task,
+            "settled",
+            &json!({"text": "(pass)"}),
+            Some(1),
+            &profiles,
+        );
+        let direct_pass = direct_pass.unwrap();
+        assert_eq!(direct_pass.terminal_kind, "turn.failed");
+        assert!(
+            direct_pass.events[0].payload["error"]
+                .as_str()
+                .unwrap()
+                .contains("directly addressed")
+        );
+
+        // Deferral requires an execution generation and uses the generation-scoped event id.
+        assert!(
+            plan_publication(
+                &room,
+                &events,
+                &task,
+                "deferred",
+                &json!({"reason": "member_unavailable"}),
+                None,
+                &profiles,
+            )
+            .is_err()
+        );
+        let deferred = plan_publication(
+            &room,
+            &events,
+            &task,
+            "deferred",
+            &json!({"reason": "member_unavailable"}),
+            Some(2),
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(deferred.events[0].event_id, "ddeferred:abc123:g2");
+        assert_eq!(deferred.events[0].payload["execution_generation"], 2);
+
+        // A newer user event in the same thread supersedes a late result with cancellation.
+        append(
+            &root,
+            "user-2",
+            "message.user",
+            json!({"kind":"user","id":"desktop"}),
+            json!({"thread_id":"t1","text":"never mind"}),
+            12.0,
+        );
+        let events = hermes_sqlite::read_hosted_room_events(&root, "room", 0, 100).unwrap();
+        let superseded = plan_publication(
+            &room,
+            &events,
+            &task,
+            "settled",
+            &json!({"text": "late"}),
+            Some(1),
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(superseded.terminal_kind, "turn.cancelled");
+        assert_eq!(superseded.events.len(), 1);
+        assert_eq!(
+            superseded.events[0].payload["reason"],
+            "superseded_by_newer_user_event"
+        );
     }
 }

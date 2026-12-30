@@ -935,6 +935,51 @@ impl Inner {
                 }
             }
         }
+        self.remember_delivery_id(identity, now)
+    }
+
+    /// Atomically claim an agent-route delivery in the durable webhook ledger before admitting
+    /// it; falls back to the in-memory guard when the durable ledger is unavailable.
+    fn claim_admission(
+        &self,
+        identity: &str,
+        profile: Option<&str>,
+        route_name: &str,
+        delivery_id: &str,
+        now: Instant,
+    ) -> bool {
+        if let Some(root) = self.profile_root_for(profile) {
+            let ledger = hermes_sqlite::SqliteWebhookLedger::open(root);
+            match ledger.claim_admission(
+                identity,
+                route_name,
+                profile,
+                delivery_id,
+                now_epoch(),
+                IDEMPOTENCY_TTL_SECONDS,
+            ) {
+                Ok(hermes_sqlite::WebhookAdmissionClaim::Claimed) => {}
+                Ok(hermes_sqlite::WebhookAdmissionClaim::Duplicate) => return false,
+                Err(error) => {
+                    eprintln!("[webhook] durable admission ledger unavailable: {error}");
+                }
+            }
+        }
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(seen_at) = seen.get(identity)
+            && now.duration_since(*seen_at).as_secs_f64() < IDEMPOTENCY_TTL_SECONDS
+        {
+            return false;
+        }
+        seen.insert(identity.to_owned(), now);
+        drop(seen);
+        true
+    }
+
+    fn remember_delivery_id(&self, identity: &str, now: Instant) -> bool {
         let mut seen = self
             .seen
             .lock()
@@ -1490,7 +1535,14 @@ async fn handle_webhook(
             &format!("Unknown route: {route_name}"),
         );
     }
-    let profile = request_profile.clone();
+    let mut profile = request_profile.clone();
+    if profile.is_none()
+        && let Some(base_root) = inner.profile_root()
+        && let Some(routed) =
+            crate::profile_routing::webhook_profile_for_route(base_root, &route_name)
+    {
+        profile = Some(routed);
+    }
     let now_instant = Instant::now();
     if !inner.record_rate_limit_hit(&route_name, now_instant, profile.as_deref()) {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
@@ -1702,7 +1754,21 @@ async fn handle_webhook(
         route_name,
         delivery_id
     );
-    if !inner.record_delivery_id(&identity, profile.as_deref(), Instant::now()) {
+    let non_durable = route_bool(&route_config, "deliver_only", false)
+        || cron_job.is_some()
+        || route_config.get("coalesce").is_some_and(Value::is_object);
+    let admitted = if non_durable {
+        inner.record_delivery_id(&identity, profile.as_deref(), Instant::now())
+    } else {
+        inner.claim_admission(
+            &identity,
+            profile.as_deref(),
+            &route_name,
+            &delivery_id,
+            Instant::now(),
+        )
+    };
+    if !admitted {
         return json_response(
             StatusCode::OK,
             json!({"status": "duplicate", "delivery_id": delivery_id}),

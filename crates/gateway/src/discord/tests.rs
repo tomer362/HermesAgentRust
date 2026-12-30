@@ -1694,6 +1694,7 @@ async fn shared_approval_buttons_authorize_resolve_and_retire_card() {
             requester_name: "Owner".to_owned(),
             chat_type: "dm".to_owned(),
             approvers: vec!["42".to_owned()],
+            ..Default::default()
         },
         source: None,
     });
@@ -2905,6 +2906,7 @@ async fn approval_click_callback_failure_still_retires_card_and_records_answer()
             requester_name: "Owner".to_owned(),
             chat_type: "dm".to_owned(),
             approvers: vec!["42".to_owned()],
+            ..Default::default()
         },
         source: None,
     });
