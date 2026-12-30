@@ -6,9 +6,11 @@
 //! (`hermes_tools::plugins::manifest`), the profile `plugins.enabled` / `plugins.disabled`
 //! selection and each plugin's `dashboard/manifest.json`, reports runtime status plus
 //! manifest/load-order diagnostics, persists `dashboard.hidden_plugins`, and serves the
-//! browser-asset allowlist from `/dashboard-plugins/...`. Remote catalog transport, install/
-//! enable/disable/update mutations, Python backend loading and `/api/plugins/*` backend routes
-//! remain gaps documented in `DASHBOARD_PARITY.md`.
+//! browser-asset allowlist from `/dashboard-plugins/...`, plus the bounded agent-plugin
+//! mutations (install local directory, enable/disable config selection, delete, update/update-all
+//! and activation through an injectable [`AgentPluginDriver`] seam). Remote git/catalog transport,
+//! Python backend loading and `/api/plugins/*` backend routes remain gaps documented in
+//! `DASHBOARD_PARITY.md`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -1065,6 +1067,871 @@ pub(super) async fn put_plugin_providers(
     }
 }
 
+/// Injectable agent-plugin mutation seam (install/update/update-all/activate).
+pub(super) trait AgentPluginDriver: Send + Sync {
+    fn install(
+        &self,
+        root: &Path,
+        identifier: &str,
+        catalog_name: Option<&str>,
+        reference: Option<&str>,
+        force: bool,
+        enable: bool,
+    ) -> Value;
+    fn update(&self, root: &Path, name: &str, accept_capabilities: bool, force: bool) -> Value;
+    fn update_all(&self, root: &Path) -> Value;
+    fn activate(&self, root: &Path, name: &str) -> (Option<Value>, bool);
+}
+
+const MAX_PLUGIN_TREE_ENTRIES: usize = 2000;
+const MAX_PLUGIN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PLUGIN_TREE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct LocalAgentPluginDriver;
+
+fn validate_agent_plugin_name(name: &str) -> Result<String, Response> {
+    let trimmed = name.trim().trim_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.chars().count() > 256
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(json_error(StatusCode::BAD_REQUEST, "Invalid plugin name."));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn copy_plugin_tree(source: &Path, target: &Path) -> Result<(), String> {
+    let mut entries = 0usize;
+    let mut bytes = 0u64;
+    fn copy_dir(
+        source: &Path,
+        target: &Path,
+        depth: usize,
+        entries: &mut usize,
+        bytes: &mut u64,
+    ) -> Result<(), String> {
+        if depth > 8 {
+            return Err("plugin tree is too deep".to_owned());
+        }
+        fs::create_dir_all(target).map_err(|error| error.to_string())?;
+        let read = fs::read_dir(source).map_err(|error| error.to_string())?;
+        for entry in read {
+            let entry = entry.map_err(|error| error.to_string())?;
+            *entries += 1;
+            if *entries > MAX_PLUGIN_TREE_ENTRIES {
+                return Err("plugin tree has too many entries".to_owned());
+            }
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+            if metadata.file_type().is_symlink() {
+                return Err("plugin tree contains symlinks".to_owned());
+            }
+            let destination = target.join(entry.file_name());
+            if metadata.is_dir() {
+                copy_dir(&path, &destination, depth + 1, entries, bytes)?;
+            } else if metadata.is_file() {
+                if metadata.len() > MAX_PLUGIN_FILE_BYTES {
+                    return Err("plugin contains a file that is too large".to_owned());
+                }
+                *bytes = bytes.saturating_add(metadata.len());
+                if *bytes > MAX_PLUGIN_TREE_BYTES {
+                    return Err("plugin tree is too large".to_owned());
+                }
+                let data = fs::read(&path).map_err(|error| error.to_string())?;
+                fs::write(&destination, data).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    copy_dir(source, target, 0, &mut entries, &mut bytes)
+}
+
+fn plugin_config_selection(raw: &str) -> (Vec<String>, Vec<String>) {
+    let parsed = document::parse_document(raw).unwrap_or_else(|_| json!({}));
+    let list = |key: &str| -> Vec<String> {
+        match document::get_path(&parsed, key).ok().flatten() {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Some(Value::String(text)) => text
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    (list("plugins.enabled"), list("plugins.disabled"))
+}
+
+fn plugin_config_aliases(
+    manifest: &hermes_tools::plugins::manifest::PluginManifest,
+) -> BTreeSet<String> {
+    let mut aliases = manifest.identity_names();
+    if let Some(dir_name) = manifest.dir.file_name().and_then(OsStr::to_str)
+        && !dir_name.is_empty()
+    {
+        aliases.insert(dir_name.to_owned());
+    }
+    aliases
+}
+
+fn set_plugin_selection(
+    root: &Path,
+    manifest: &hermes_tools::plugins::manifest::PluginManifest,
+    enable: bool,
+) -> Result<bool, Response> {
+    let raw = read_config(root)
+        .map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to read config: {error:#}"),
+            )
+        })?
+        .trim_start_matches('\u{feff}')
+        .to_owned();
+    let (existing_enabled, existing_disabled) = plugin_config_selection(&raw);
+    let aliases = plugin_config_aliases(manifest);
+    let mut enabled = existing_enabled.clone();
+    let mut disabled = existing_disabled.clone();
+    if enable {
+        if !enabled.iter().any(|item| item == &manifest.key) {
+            enabled.push(manifest.key.clone());
+        }
+        disabled.retain(|item| !aliases.contains(item));
+    } else {
+        enabled.retain(|item| !aliases.contains(item));
+        if !disabled.iter().any(|item| item == &manifest.key) {
+            disabled.push(manifest.key.clone());
+        }
+    }
+    let changed = enabled != existing_enabled || disabled != existing_disabled;
+    if !changed {
+        return Ok(false);
+    }
+    let mut updated = raw;
+    if enabled != existing_enabled {
+        updated = document::set_text(
+            &updated,
+            "plugins.enabled",
+            &Value::Array(enabled.into_iter().map(Value::String).collect()),
+            true,
+        )
+        .map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to update plugin selection: {error:#}"),
+            )
+        })?;
+    }
+    if disabled != existing_disabled {
+        updated = document::set_text(
+            &updated,
+            "plugins.disabled",
+            &Value::Array(disabled.into_iter().map(Value::String).collect()),
+            true,
+        )
+        .map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to update plugin selection: {error:#}"),
+            )
+        })?;
+    }
+    super::write_profile_config(root, &updated).map_err(|error| {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to save config: {error}"),
+        )
+    })?;
+    Ok(true)
+}
+
+fn forget_plugin_config(root: &Path, aliases: &BTreeSet<String>) -> Result<Value, Response> {
+    let raw = read_config(root)
+        .map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to read config: {error:#}"),
+            )
+        })?
+        .trim_start_matches('\u{feff}')
+        .to_owned();
+    let (existing_enabled, existing_disabled) = plugin_config_selection(&raw);
+    let filtered_enabled: Vec<String> = existing_enabled
+        .iter()
+        .filter(|item| !aliases.contains(item.as_str()))
+        .cloned()
+        .collect();
+    let filtered_disabled: Vec<String> = existing_disabled
+        .iter()
+        .filter(|item| !aliases.contains(item.as_str()))
+        .cloned()
+        .collect();
+    let mut updated = raw;
+    let mut changed = false;
+    if filtered_enabled != existing_enabled {
+        changed = true;
+        updated = document::set_text(
+            &updated,
+            "plugins.enabled",
+            &Value::Array(filtered_enabled.into_iter().map(Value::String).collect()),
+            true,
+        )
+        .map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to update plugin selection: {error:#}"),
+            )
+        })?;
+    }
+    if filtered_disabled != existing_disabled {
+        changed = true;
+        updated = document::set_text(
+            &updated,
+            "plugins.disabled",
+            &Value::Array(filtered_disabled.into_iter().map(Value::String).collect()),
+            true,
+        )
+        .map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to update plugin selection: {error:#}"),
+            )
+        })?;
+    }
+    let parsed = document::parse_document(&updated).unwrap_or_else(|_| json!({}));
+    let mut cleared_memory_provider = false;
+    let memory_provider = document::get_path(&parsed, "memory.provider")
+        .ok()
+        .flatten()
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if aliases.contains(&memory_provider) {
+        updated = document::set_text(
+            &updated,
+            "memory.provider",
+            &Value::String(String::new()),
+            false,
+        )
+        .map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to update memory provider: {error:#}"),
+            )
+        })?;
+        cleared_memory_provider = true;
+        changed = true;
+    }
+    let entries = document::get_path(&parsed, "plugins.entries")
+        .ok()
+        .flatten()
+        .and_then(Value::as_object)
+        .cloned();
+    if let Some(entries) = entries
+        && entries.keys().any(|key| aliases.contains(key))
+    {
+        changed = true;
+        let mut kept = entries;
+        kept.retain(|key, _| !aliases.contains(key));
+        updated = document::set_text(&updated, "plugins.entries", &Value::Object(kept), true)
+            .map_err(|error| {
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to update plugin grants: {error:#}"),
+                )
+            })?;
+    }
+    if changed {
+        super::write_profile_config(root, &updated).map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to save config: {error}"),
+            )
+        })?;
+    }
+    let mut out = Map::new();
+    if cleared_memory_provider {
+        out.insert("cleared_memory_provider".to_owned(), Value::Bool(true));
+    }
+    Ok(Value::Object(out))
+}
+
+fn resolve_agent_plugin(
+    root: &Path,
+    name: &str,
+) -> Option<hermes_tools::plugins::manifest::PluginManifest> {
+    let (manifests, _) = discover_plugins(root);
+    if let Some(manifest) = manifests
+        .iter()
+        .find(|manifest| manifest.key == name || manifest.name == name)
+    {
+        return Some(manifest.clone());
+    }
+    if let Some(manifest) = manifests
+        .iter()
+        .find(|manifest| manifest.dir.file_name().and_then(|dir| dir.to_str()) == Some(name))
+    {
+        return Some(manifest.clone());
+    }
+    let mut leaves: Vec<_> = manifests
+        .iter()
+        .filter(|manifest| manifest.key.rsplit('/').next() == Some(name))
+        .cloned()
+        .collect();
+    (leaves.len() == 1).then(|| leaves.remove(0))
+}
+
+fn activation_summary(manifest: &hermes_tools::plugins::manifest::PluginManifest) -> Value {
+    json!({
+        "name": manifest.name,
+        "key": manifest.key,
+        "source": manifest.source,
+        "version": manifest.version,
+        "live_now": {"mcp_servers": [], "skills": []},
+        "deferred": {
+            "tools": manifest.provides_tools,
+            "prompt": [],
+        },
+    })
+}
+
+impl AgentPluginDriver for LocalAgentPluginDriver {
+    fn install(
+        &self,
+        root: &Path,
+        identifier: &str,
+        catalog_name: Option<&str>,
+        reference: Option<&str>,
+        force: bool,
+        enable: bool,
+    ) -> Value {
+        if catalog_name.is_some() {
+            return json!({
+                "ok": false,
+                "error": "Catalog plugin installation is not available without an injected plugin installer."
+            });
+        }
+        if reference.is_some_and(|value| !value.trim().is_empty()) {
+            return json!({
+                "ok": false,
+                "error": "Pinned refs require an injected git plugin installer."
+            });
+        }
+        let source_path = PathBuf::from(expand_user_path(identifier.trim()));
+        if !source_path.is_dir() {
+            return json!({
+                "ok": false,
+                "error": "Remote plugin installation is not available without an injected plugin installer; provide a local plugin directory."
+            });
+        }
+        let Ok(source) = fs::canonicalize(&source_path) else {
+            return json!({"ok": false, "error": "Install failed: invalid source directory."});
+        };
+        let validation = validate_plugin_dir(&source);
+        if !validation.ok() {
+            let failed: Vec<String> = validation
+                .checks
+                .iter()
+                .filter(|check| !check.ok)
+                .map(|check| format!("{}: {}", check.name, check.detail))
+                .collect();
+            return json!({
+                "ok": false,
+                "error": format!("Install failed: {}", failed.join("; "))
+            });
+        }
+        let dir_name = source
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .to_owned();
+        if dir_name.is_empty()
+            || dir_name.starts_with('.')
+            || dir_name.contains('/')
+            || dir_name.contains('\\')
+            || dir_name.chars().any(char::is_control)
+        {
+            return json!({"ok": false, "error": "Install failed: invalid plugin directory name."});
+        }
+        let plugins_dir = root.join("plugins");
+        if let Err(error) = fs::create_dir_all(&plugins_dir) {
+            return json!({"ok": false, "error": format!("Install failed: {error}")});
+        }
+        let target = plugins_dir.join(&dir_name);
+        if target.exists() {
+            if !force {
+                return json!({
+                    "ok": false,
+                    "error": format!("Plugin '{dir_name}' is already installed; pass force to replace it.")
+                });
+            }
+            let removed = if fs::symlink_metadata(&target)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                fs::remove_file(&target)
+            } else {
+                fs::remove_dir_all(&target)
+            };
+            if let Err(error) = removed {
+                return json!({"ok": false, "error": format!("Install failed: {error}")});
+            }
+        }
+        let staging = plugins_dir.join(format!(
+            ".{dir_name}.install-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if let Err(error) = copy_plugin_tree(&source, &staging) {
+            let _ = fs::remove_dir_all(&staging);
+            return json!({"ok": false, "error": format!("Install failed: {error}")});
+        }
+        if let Err(error) = fs::rename(&staging, &target) {
+            let _ = fs::remove_dir_all(&staging);
+            return json!({"ok": false, "error": format!("Install failed: {error}")});
+        }
+        let installed = resolve_agent_plugin(root, &dir_name);
+        let Some(manifest) = installed else {
+            return json!({
+                "ok": false,
+                "error": "Install failed: installed directory has no readable plugin manifest."
+            });
+        };
+        let mut activation = Value::Null;
+        let mut enabled = enable;
+        if enable {
+            match set_plugin_selection(root, &manifest, true) {
+                Ok(_) => {
+                    let (summary, _failed) = self.activate(root, &manifest.key);
+                    activation = summary.unwrap_or(Value::Null);
+                }
+                Err(_) => {
+                    enabled = false;
+                }
+            }
+        }
+        let missing_env: Vec<String> = manifest
+            .requires_env
+            .iter()
+            .filter(|name| std::env::var_os(name).is_none())
+            .cloned()
+            .collect();
+        json!({
+            "ok": true,
+            "plugin_name": manifest.name,
+            "warnings": [],
+            "python_dependencies": [],
+            "missing_env": missing_env,
+            "enabled": enabled,
+            "gateway_reloaded": false,
+            "activation": activation,
+            "restart_required": false,
+            "known_issues": [],
+        })
+    }
+
+    fn update(&self, _root: &Path, _name: &str, _accept_capabilities: bool, _force: bool) -> Value {
+        json!({
+            "ok": false,
+            "error": "Plugin updates are not available without an injected plugin updater."
+        })
+    }
+
+    fn update_all(&self, _root: &Path) -> Value {
+        json!({"results": [], "skipped": [], "current": 0})
+    }
+
+    fn activate(&self, root: &Path, name: &str) -> (Option<Value>, bool) {
+        let Some(manifest) = resolve_agent_plugin(root, name) else {
+            return (None, false);
+        };
+        let validation = validate_plugin_dir(&manifest.dir);
+        if !validation.ok() {
+            return (None, true);
+        }
+        let raw = read_config(root).unwrap_or_default();
+        let merged = document::merged_config(&raw).unwrap_or_else(|_| json!({}));
+        let (enabled, disabled) = enabled_selection(&merged);
+        let names = manifest.identity_names();
+        let is_disabled = names.iter().any(|name| disabled.contains(name));
+        let is_enabled = names.iter().any(|name| enabled.contains(name));
+        if is_disabled {
+            return (None, false);
+        }
+        if manifest.source == "user" && !is_enabled {
+            return (None, false);
+        }
+        (Some(activation_summary(&manifest)), false)
+    }
+}
+
+pub(super) fn default_agent_plugin_driver() -> std::sync::Arc<dyn AgentPluginDriver> {
+    std::sync::Arc::new(LocalAgentPluginDriver)
+}
+
+fn expand_user_path(raw: &str) -> String {
+    if raw == "~" {
+        return std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|home| PathBuf::from(home).to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw.to_owned());
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned();
+    }
+    raw.to_owned()
+}
+
+fn plugin_action_result(result: Value, fallback_error: &str) -> Response {
+    if result.get("consent_required").and_then(Value::as_bool) == Some(true)
+        || result.get("scan_blocked").and_then(Value::as_bool) == Some(true)
+    {
+        return Json(result).into_response();
+    }
+    if result.get("ok").and_then(Value::as_bool) != Some(true) {
+        let detail = result
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(fallback_error)
+            .to_owned();
+        return json_error(StatusCode::BAD_REQUEST, detail);
+    }
+    Json(result).into_response()
+}
+
+/// `POST /api/dashboard/agent-plugins/install`.
+pub(super) async fn install_agent_plugin(
+    State(state): State<GatewayState>,
+    body: Bytes,
+) -> Response {
+    let payload = match serde_json::from_slice::<Value>(&body) {
+        Ok(Value::Object(payload)) => payload,
+        _ => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
+    };
+    let identifier = payload
+        .get("identifier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let catalog_name = payload
+        .get("catalog_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let reference = payload
+        .get("ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if identifier.is_empty() && catalog_name.is_none() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Provide an identifier or a catalog_name.",
+        );
+    }
+    let force = payload
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let enable = payload
+        .get("enable")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let root = state.profile_root.clone();
+    let driver = state.dashboard.agent_plugin_driver();
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = state_write_lock();
+        driver.install(
+            &root,
+            &identifier,
+            catalog_name.as_deref(),
+            reference.as_deref(),
+            force,
+            enable,
+        )
+    })
+    .await;
+    match result {
+        Ok(mut result) => {
+            if let Value::Object(object) = &mut result {
+                object.remove("after_install_path");
+            }
+            plugin_action_result(result, "Install failed.")
+        }
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Install failed."),
+    }
+}
+
+/// `POST /api/dashboard/agent-plugins/update-all`.
+pub(super) async fn update_all_agent_plugins(State(state): State<GatewayState>) -> Response {
+    let root = state.profile_root.clone();
+    let driver = state.dashboard.agent_plugin_driver();
+    match tokio::task::spawn_blocking(move || {
+        let _guard = state_write_lock();
+        driver.update_all(&root)
+    })
+    .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to update plugins.",
+        ),
+    }
+}
+
+/// Wildcard handler for `/api/dashboard/agent-plugins/{*rest}` (`.../enable|disable|update`).
+pub(super) async fn agent_plugin_wildcard_action(
+    State(state): State<GatewayState>,
+    AxumPath(rest): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let trimmed = rest.trim_matches('/');
+    let Some((name, action)) = trimmed.rsplit_once('/') else {
+        return json_error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    if !matches!(action, "enable" | "disable" | "update") {
+        return json_error(StatusCode::NOT_FOUND, "Not Found");
+    }
+    let name = match validate_agent_plugin_name(name) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    match action {
+        "enable" | "disable" => {
+            let enabled = action == "enable";
+            let root = state.profile_root.clone();
+            let driver = state.dashboard.agent_plugin_driver();
+            let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+                let _guard = state_write_lock();
+                let Some(manifest) = resolve_agent_plugin(&root, &name) else {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("Plugin '{name}' is not installed or bundled."),
+                    ));
+                };
+                let changed = set_plugin_selection(&root, &manifest, enabled)?;
+                if changed && enabled {
+                    let (activation, _failed) = driver.activate(&root, &manifest.key);
+                    return Ok(json!({
+                        "ok": true,
+                        "name": manifest.key,
+                        "unchanged": false,
+                        "gateway_reloaded": false,
+                        "activation": activation,
+                        "restart_required": false,
+                    }));
+                }
+                if changed {
+                    return Ok(json!({
+                        "ok": true,
+                        "name": manifest.key,
+                        "unchanged": false,
+                        "restart_required": true,
+                    }));
+                }
+                Ok(json!({
+                    "ok": true,
+                    "name": manifest.key,
+                    "unchanged": true,
+                    "restart_required": false,
+                }))
+            })
+            .await;
+            match result {
+                Ok(Ok(payload)) => Json(payload).into_response(),
+                Ok(Err(response)) => response,
+                Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Plugin action failed."),
+            }
+        }
+        "update" => {
+            let parsed = serde_json::from_slice::<Value>(&body).unwrap_or_else(|_| json!({}));
+            let accept = parsed
+                .get("accept_capabilities")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let force = parsed
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let root = state.profile_root.clone();
+            let driver = state.dashboard.agent_plugin_driver();
+            let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+                let _guard = state_write_lock();
+                let Some(manifest) = resolve_agent_plugin(&root, &name) else {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Plugin '{name}' was not found under {}.",
+                            root.join("plugins").display()
+                        ),
+                    ));
+                };
+                if manifest.source != "user" {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Plugin '{name}' was not found under {}.",
+                            root.join("plugins").display()
+                        ),
+                    ));
+                }
+                Ok(driver.update(&root, &name, accept, force))
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => plugin_action_result(value, "Update failed."),
+                Ok(Err(response)) => response,
+                Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed."),
+            }
+        }
+        _ => json_error(StatusCode::NOT_FOUND, "Not Found"),
+    }
+}
+
+/// `DELETE /api/dashboard/agent-plugins/{*rest}` — remove a user-installed plugin tree.
+pub(super) async fn delete_agent_plugin(
+    State(state): State<GatewayState>,
+    AxumPath(rest): AxumPath<String>,
+) -> Response {
+    let name = match validate_agent_plugin_name(&rest) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let root = state.profile_root.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+        let _guard = state_write_lock();
+        let Some(manifest) = resolve_agent_plugin(&root, &name) else {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Plugin '{name}' was not found under {}.",
+                    root.join("plugins").display()
+                ),
+            ));
+        };
+        if manifest.source == "bundled" {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "Bundled plugins cannot be removed from the dashboard.",
+            ));
+        }
+        let plugins_dir = root.join("plugins");
+        let plugins_canonical =
+            fs::canonicalize(&plugins_dir).unwrap_or_else(|_| plugins_dir.clone());
+        let target = manifest.dir.clone();
+        let symlink =
+            fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if symlink {
+            fs::remove_file(&target).map_err(|error| {
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not remove plugin '{name}': {error}"),
+                )
+            })?;
+        } else {
+            let canonical = fs::canonicalize(&target).map_err(|error| {
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not remove plugin '{name}': {error}"),
+                )
+            })?;
+            if canonical == plugins_canonical || !canonical.starts_with(&plugins_canonical) {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Plugin '{name}' was not found under {}.",
+                        plugins_dir.display()
+                    ),
+                ));
+            }
+            fs::remove_dir_all(&canonical).map_err(|error| {
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not remove plugin '{name}': {error}"),
+                )
+            })?;
+        }
+        let aliases = plugin_config_aliases(&manifest);
+        let mut payload = match forget_plugin_config(&root, &aliases)? {
+            Value::Object(object) => object,
+            _ => Map::new(),
+        };
+        payload.insert("ok".to_owned(), Value::Bool(true));
+        payload.insert("name".to_owned(), Value::String(name));
+        Ok(Value::Object(payload))
+    })
+    .await;
+    match result {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Remove failed."),
+    }
+}
+
+/// `POST /api/dashboard/agent-plugins/activate` — bounded activation summary for a local profile home.
+pub(super) async fn activate_agent_plugin(
+    State(state): State<GatewayState>,
+    body: Bytes,
+) -> Response {
+    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or_else(|_| json!({}));
+    let raw_name = parsed.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = match validate_agent_plugin_name(raw_name) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let raw_home = parsed.get("home").and_then(Value::as_str).unwrap_or("");
+    let expanded = expand_user_path(raw_home.trim());
+    let Ok(home) = fs::canonicalize(PathBuf::from(&expanded)) else {
+        return json_error(StatusCode::BAD_REQUEST, "Not a Hermes profile home.");
+    };
+    let mut known_homes: Vec<PathBuf> = scope::profile_homes(&state)
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    let state_root = scope::state_root(&state.profile_root);
+    known_homes.push(state.profile_root.clone());
+    known_homes.push(state_root.join("profiles").join("default"));
+    known_homes.push(state_root.clone());
+    let Some(target_home) = known_homes
+        .iter()
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .find(|path| path == &home)
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "Not a Hermes profile home.");
+    };
+    let driver = state.dashboard.agent_plugin_driver();
+    let result = tokio::task::spawn_blocking(move || driver.activate(&target_home, &name)).await;
+    match result {
+        Ok((activation, failed)) => {
+            if activation.is_none() && failed {
+                Json(json!({"ok": false, "error": "Plugin did not load in the backend"}))
+                    .into_response()
+            } else {
+                Json(json!({"ok": true, "activation": activation})).into_response()
+            }
+        }
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Activation failed."),
+    }
+}
+
 /// Dashboard router fragment for plugin status, visibility and asset routes.
 pub(super) fn router() -> axum::Router<GatewayState> {
     use axum::routing::{get, post, put};
@@ -1077,6 +1944,22 @@ pub(super) fn router() -> axum::Router<GatewayState> {
             get(get_plugins_auto_update).put(put_plugins_auto_update),
         )
         .route("/api/dashboard/plugin-providers", put(put_plugin_providers))
+        .route(
+            "/api/dashboard/agent-plugins/install",
+            post(install_agent_plugin),
+        )
+        .route(
+            "/api/dashboard/agent-plugins/update-all",
+            post(update_all_agent_plugins),
+        )
+        .route(
+            "/api/dashboard/agent-plugins/activate",
+            post(activate_agent_plugin),
+        )
+        .route(
+            "/api/dashboard/agent-plugins/{*rest}",
+            post(agent_plugin_wildcard_action).delete(delete_agent_plugin),
+        )
         .route(
             "/api/dashboard/plugins/{name}/visibility",
             post(set_plugin_visibility),
