@@ -2796,6 +2796,9 @@ async fn api_status(State(state): State<GatewayState>) -> Json<Value> {
         .profile_name
         .clone()
         .unwrap_or_else(|| "default".to_owned());
+    let memory_probe =
+        hermes_runtime::monitoring::collect_memory_status(Some(&root), chrono::Utc::now())
+            .to_json();
     let mut body = json!({
         "version": VERSION,
         "release_date": "unknown",
@@ -2833,6 +2836,7 @@ async fn api_status(State(state): State<GatewayState>) -> Json<Value> {
         "gateway_mode": "standalone",
         "multiplex_standalone_reason": null,
         "profile": profile,
+        "memory": memory_probe,
     });
     if !auth_required && let Some(object) = body.as_object_mut() {
         object.insert("hermes_home".to_owned(), json!(root.display().to_string()));

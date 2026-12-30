@@ -2937,7 +2937,7 @@ async fn health_detailed(State(state): State<GatewayState>, headers: HeaderMap) 
         return auth_error();
     }
     let root = state.profile_root.clone();
-    let (state_db, config_check) = tokio::task::spawn_blocking(move || {
+    let (state_db, config_check, memory_probe) = tokio::task::spawn_blocking(move || {
         let db_path = root.join("sessions.sqlite3");
         let state_db = if !db_path.exists() {
             readiness_check("ok", None, json!({}))
@@ -2970,13 +2970,17 @@ async fn health_detailed(State(state): State<GatewayState>, headers: HeaderMap) 
                 Err(_) => readiness_check("degraded", Some("invalid config".to_owned()), json!({})),
             },
         };
-        (state_db, config_check)
+        let memory_probe =
+            hermes_runtime::monitoring::collect_memory_status(Some(&root), chrono::Utc::now())
+                .to_json();
+        (state_db, config_check, memory_probe)
     })
     .await
     .unwrap_or_else(|_| {
         (
             readiness_check("unavailable", Some("probe failed".to_owned()), json!({})),
             readiness_check("degraded", Some("probe failed".to_owned()), json!({})),
+            json!({"pressure": "unknown"}),
         )
     });
     let draining = drain_requested(&state.profile_root);
@@ -3076,6 +3080,7 @@ async fn health_detailed(State(state): State<GatewayState>, headers: HeaderMap) 
         "exit_reason": null,
         "updated_at": iso_now(),
         "pid": owner_pid,
+        "memory": memory_probe,
         "ownership": ownership,
     }))
     .into_response()
