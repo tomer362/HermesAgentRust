@@ -60,10 +60,31 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   queue gateway submits with the Nous token, retries a 429 with `retryAfter <= 30s` once under a
   fresh idempotency key, preserves `BILLING_ERROR` details, translates 4xx/429/403 to upstream
   remediation copy (including the Krea/Portal duplicate-model routing helper for managed image
-  models: FAL catalog, Krea ids -> registered `krea` provider, other model ids -> registered `nous`
+  models: FAL catalog, Krea ids -> built-in `krea` provider, other model ids -> registered `nous`
   provider). Managed OpenAI audio routes `tts.provider: nous` / `stt.provider: nous` through
   `{gateway_origin}/v1`, coercing unsupported TTS models to `gpt-4o-mini-tts`, ignoring direct
   keys under an explicit `nous` selection, and translating managed audio errors.
+- **Built-in Krea provider + FAL fallback** (`image_krea.rs`, `config/src/media.rs`):
+  `image_gen.provider: krea` (direct key/loopback base URL) and managed `nous` Krea routes
+  (`KREA_GATEWAY_URL`, strict selection through `resolve_krea_gateway`), async
+  `/generate/image/krea/...` submit + `/jobs/{id}` polling, Krea 3 generate/edit payloads
+  (`image_urls`, 1K/2K resolution, thinking mode), Krea 2 style-reference payloads
+  (creativity/slider validation, style-ref objects), managed unsupported LoRA/moodboard
+  fail-fast, Enhance upscale pass (`/generate/enhance/krea/enhance`, best effort), and the
+  upstream FAL fallback seam when a managed/auto Krea submit is unreachable or answered 429
+  before creating a job (`image_gen.krea.fallback_to_fal`, default on; `fallback_from`,
+  `fallback_reason`, `note` envelope fields; source-image requests never fall back).
+- **Local speech runtime + tag rewrite/fallback seams** (`speech_local.rs`, `speech_tags.rs`):
+  NeuTTS/KittenTTS/Piper now run through explicit staged-output runtime commands
+  (`tts.<provider>.command` with `{text_path}`/`{output_path}`/`{voice}`/`{model}`/`{speed}`/
+  `{ref_audio}`/`{ref_text}` placeholders, hidden model output path, timeout and scrubbed env,
+  atomic move only on success, honest missing-command error); `stt.local.command` joins
+  `HERMES_LOCAL_STT_COMMAND` as the local STT runtime template. xAI `tts.xai.auto_speech_tags`
+  and Gemini `tts.gemini.audio_tags` route through an injectable `SpeechTagRewriter` seam with
+  a production `AuxiliarySpeechTagRewriter` (`tts_audio_tags` task) and deterministic local
+  fallbacks (xAI `[pause]` pass, Gemini persona/transcript prompt composition with the upstream
+  preamble and `{transcript}` substitution); rewrite failures/empty replies never fail
+  synthesis.
 - **`image_generate`**: FAL.ai catalog subset (FLUX 2 Klein/Pro, Z-Image Turbo, Nano Banana
   Pro/2, GPT Image 1.5/2/2.5/2.6 tiers) with size-style families, supports/edit whitelists,
   queue submit + status/response polling, per-call opt-in Clarity upscale; local/data sources are
@@ -108,19 +129,27 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   download for FAL/xAI (`video_gen.{fal,xai}.download_output`, default on; loopback provider
   endpoints only fetch loopback outputs so local fakes never reach the public network); registered
   video provider dispatch with capability-driven dynamic schema and `max_inline_image_chars`.
+- **xAI video edit/extend** (`video_xai.rs`): `xai_video_edit` and `xai_video_extend` tools in
+  the `video_gen` toolset (available when `video_gen.provider: xai` with credentials/loopback),
+  public HTTPS `video_url` validation, `grok-imagine-video` payloads to `/videos/edits` and
+  `/videos/extensions` with `video.url` + `x-idempotency-key`, edit duration omission, extend
+  duration coercion/clamp `[1, 10]` (default 6), `/videos/{id}` polling, stored/temporary URL
+  fields and local output download, upstream validation/provider-not-configured/error envelopes.
 - **CLI defaults/labels/pickers**: configured profiles default-include `vision`, `image_gen` and
   `tts` in the CLI toolset resolution (matching upstream `hermes-cli` core) while unconfigured
   profiles keep the legacy six-toolset snapshot; explicit `platform_toolsets.cli` lists remain
   allowlists. Media toolset labels were updated and the provider picker gained Mistral Voxtral
   TTS, DeepInfra TTS and STT Local command rows beside the existing providers.
 - **Tests**: loopback/sequence/fake-provider/fixture tests in
-  `crates/tools/tests/media_tools.rs` (16 tests covering native vision shapes, crop/scale notes,
+  `crates/tools/tests/media_tools.rs` (22 tests covering native vision shapes, crop/scale notes,
   video metadata/frames, registry/plugin discovery/fake dispatch, managed FAL retry/billing/4xx
-  and strict selection, dynamic provider schema/budget, command/Edge/local speech, Mistral and
-  DeepInfra wires, managed OpenAI audio, inline budget downscale, FAL/xAI output download), plus
-  module tests in `image_codec.rs`, `media_providers.rs`, `speech_command.rs`, `video_probe.rs`,
-  `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs` and
-  `post_setup.rs`.
+  and strict selection, managed Krea submit/poll/FAL fallback, local TTS/STT runtime commands
+  and xAI tag rewrite fallback, xAI video edit/extend shapes/validation, dynamic provider
+  schema/budget, command/Edge/local speech, Mistral and DeepInfra wires, managed OpenAI audio,
+  inline budget downscale, FAL/xAI output download), plus module tests in `image_codec.rs`,
+  `media_providers.rs`, `speech_command.rs`, `speech_local.rs`, `speech_tags.rs`, `video_xai.rs`,
+  `video_probe.rs`, `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs`
+  and `post_setup.rs`.
 
 ## Remaining gaps
 
@@ -130,13 +159,14 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   plugins are not executed through the plugin host.
 - **Managed gateway account checks**: `EnvManagedGateway` uses an explicit
   `TOOL_GATEWAY_USER_TOKEN` and vendor URL environment; Nous Portal OAuth token refresh,
-  account entitlement probes and free-tier guest rules are not ported. Managed Krea/Portal image
-  *gateway wire bodies* are not ported (model routing reaches a registered provider if one is
-  injected); Krea-specific controls/moodboards/LoRAs and the OpenAI Codex OAuth image route are
-  absent; managed audio gateway 429 retry behavior is not added (translated error only).
+  account entitlement probes and free-tier guest rules are not ported. Portal image gateway
+  wire bodies and the OpenAI Codex OAuth image route are absent; managed audio gateway 429
+  retry behavior is not added (translated error only). The built-in Krea provider covers the
+  direct/managed job flow and FAL fallback, but does not fetch live Krea model metadata.
 - **Image generation**: catalog remains a curated subset rather than every upstream FAL model;
   OpenRouter/xAI/DeepInfra/Meta image provider plugins have no built-in wire implementations
-  (a host can register them); built-in codec cannot decode/resize JPEG/WebP/HEIC/AVIF/GIF/SVG,
+  (a host can register them); Krea live model metadata and exact local-cache saving of result
+  URLs are simplified (URL returned directly); built-in codec cannot decode/resize JPEG/WebP/HEIC/AVIF/GIF/SVG,
   so those sources pass through or fail with a convert hint for crop/downscale; PNG-only
   re-encoding can be larger than JPEG for photos; OpenAI image editing still uses repeated
   multipart `image` parts rather than the SDK's array shape.
@@ -151,18 +181,20 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   extraction requires an `ffmpeg` binary or an injected runner, uses approximate evenly-spaced
   timestamps from parsed container duration, and is not wired to provider-specific frame modes.
 - **TTS**: Edge uses the command seam (`tts.edge.command` / `edge-tts` CLI) rather than a
-  pure-Rust Edge WebSocket client; local NeuTTS/KittenTTS/Piper runtimes require Python packages
-  and are not ported; Gemini persona prompt/audio-tag rewrites, xAI auto speech tags, delivery
-  packing/platform Opus conversion, OGG container repair and chunk combining remain gaps (chunked
-  output stays as separate `chunkNNN` files).
-- **Transcription**: faster-whisper local engine, `stt.providers.<name>.normalize` ffmpeg
-  transcoding, `.silk` conversion, cloud silence trimming, container-retry transcoding, streaming
+  pure-Rust Edge WebSocket client; local NeuTTS/KittenTTS/Piper Python runtimes are not bundled
+  (they run through the configured runtime command seam, with no automatic package installs or
+  model caches); xAI/Gemini tag rewrites have seams + deterministic fallbacks but delivery
+  packing/platform Opus conversion, OGG container repair and chunk combining remain gaps
+  (chunked output stays as separate `chunkNNN` files).
+- **Transcription**: faster-whisper local engine (Python runtime not bundled; `stt.local.command`
+  provides the local runtime seam), `stt.providers.<name>.normalize` ffmpeg transcoding,
+  `.silk` conversion, cloud silence trimming, container-retry transcoding, streaming
   transcription, gateway voice-note integration and audio >25 MB chunking remain unported;
   DeepInfra model catalogs are not queried live (model must be pinned or supplied).
 - **Video generation**: FAL families and OpenRouter live catalog/capability clamping remain a
   curated subset; OpenRouter model catalog endpoint is not queried; xAI reference-image model
-  validation and storage-options flows are simplified; `xai_video_edit`/`xai_video_extend` tools
-  are not ported; DeepInfra video provider is absent; local output download is best-effort and
-  keeps the URL on failure.
+  validation and storage-options flows are simplified; edit/extend use `grok-imagine-video`
+  and do not wire xAI OAuth credential pooling; DeepInfra video provider is absent; local
+  output download is best-effort and keeps the URL on failure.
 - **CLI configuration UI**: provider/voice/model pickers and local speech runtime installs remain
   unported; post-setup hooks for local Python speech runtimes stay honest "not available" stubs.

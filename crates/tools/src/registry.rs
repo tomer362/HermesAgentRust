@@ -23,7 +23,7 @@ use crate::dispatcher::Tool;
 use crate::execute_code::{self, ExecuteCode};
 use crate::image_generate::ImageGenerate;
 use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
-use crate::kanban_goal::GoalJudge;
+use crate::kanban_goal::{GoalJudge, ProductionGoalJudge};
 use crate::lsp::LspService;
 use crate::lsp_diagnostics;
 use crate::memory_tool::MemoryStore;
@@ -37,6 +37,7 @@ use crate::skills_tool::{self, SkillsTool};
 use crate::speech::{TextToSpeech, TranscribeAudio};
 use crate::terminal::{Terminal, background::Registry, process};
 use crate::video_generate::VideoGenerate;
+use crate::video_xai::{self, XaiVideoAction, XaiVideoTool};
 use crate::vision_analyze::VisionAnalyze;
 use crate::web::{self, Web};
 use crate::workspace::Workspace;
@@ -322,11 +323,11 @@ fn build_desktop_tool(env: &mut BuildEnv, kind: DesktopKind) -> Tool {
 
 fn build_kanban(env: &mut BuildEnv, kind: KanbanKind) -> Tool {
     let tool = KanbanTool::new(kind, env.profile.clone(), env.kanban.clone());
-    let tool = match env.kanban_goal_judge.clone() {
-        Some(judge) => tool.with_goal_judge(judge),
-        None => tool,
-    };
-    Tool::Kanban(Arc::new(tool))
+    let judge = env
+        .kanban_goal_judge
+        .clone()
+        .unwrap_or_else(|| Arc::new(ProductionGoalJudge::new(&env.profile, None)));
+    Tool::Kanban(Arc::new(tool.with_goal_judge(judge)))
 }
 
 fn build_message_agent(env: &mut BuildEnv) -> Tool {
@@ -475,6 +476,36 @@ pub static ALL: &[ToolEntry] = &[
             EffectClass::External,
             |env| VideoGenerate::available(&env.profile),
             |env| Tool::VideoGenerate(Arc::new(VideoGenerate::new(&env.profile))),
+        )
+    },
+    ToolEntry {
+        native_write_policy: true,
+        ..entry(
+            video_xai::EDIT_TOOL,
+            Some(Toolset::VIDEO_GEN),
+            EffectClass::External,
+            |env| XaiVideoTool::available(&env.profile),
+            |env| {
+                Tool::VideoXai(Arc::new(XaiVideoTool::new(
+                    &env.profile,
+                    XaiVideoAction::Edit,
+                )))
+            },
+        )
+    },
+    ToolEntry {
+        native_write_policy: true,
+        ..entry(
+            video_xai::EXTEND_TOOL,
+            Some(Toolset::VIDEO_GEN),
+            EffectClass::External,
+            |env| XaiVideoTool::available(&env.profile),
+            |env| {
+                Tool::VideoXai(Arc::new(XaiVideoTool::new(
+                    &env.profile,
+                    XaiVideoAction::Extend,
+                )))
+            },
         )
     },
     ToolEntry {
@@ -838,6 +869,26 @@ pub static ALL: &[ToolEntry] = &[
         |env| XSearch::available(&env.profile),
         |env| Tool::XSearch(Arc::new(XSearch::new(&env.profile))),
     ),
+    ToolEntry {
+        approval: ApprovalPolicy::Auto,
+        ..entry(
+            desktop_ui::READ_TERMINAL_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::ReadOnly,
+            always,
+            |env| build_desktop_tool(env, DesktopKind::ReadTerminal),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            desktop_ui::CLOSE_TERMINAL_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::External,
+            always,
+            |env| build_desktop_tool(env, DesktopKind::CloseTerminal),
+        )
+    },
     ToolEntry {
         approval: ApprovalPolicy::SelfChecked,
         ..entry(

@@ -59,7 +59,7 @@ use crate::desktop_ui::{DesktopBackend, DesktopTool, NoDesktop};
 use crate::execute_code::ExecuteCode;
 use crate::image_generate::ImageGenerate;
 use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
-use crate::kanban_goal::GoalJudge;
+use crate::kanban_goal::{GoalJudge, ProductionGoalJudge};
 use crate::lsp::LspService;
 use crate::media_providers::{EnvManagedGateway, ManagedGateway, MediaProviderRegistry};
 use crate::memory_provider::{
@@ -79,6 +79,7 @@ use crate::speech::{TextToSpeech, TranscribeAudio};
 use crate::terminal::{self, Terminal, background::Registry, process};
 use crate::tool_names::invalid_tool_name_error;
 use crate::video_generate::VideoGenerate;
+use crate::video_xai::XaiVideoTool;
 use crate::vision_analyze::VisionAnalyze;
 use crate::web::{self, Web};
 use crate::write_file::ApprovalContext;
@@ -262,6 +263,7 @@ pub enum Tool {
     VideoAnalyze(Arc<VisionAnalyze>),
     ImageGenerate(Arc<ImageGenerate>),
     VideoGenerate(Arc<VideoGenerate>),
+    VideoXai(Arc<XaiVideoTool>),
     TextToSpeech(Arc<TextToSpeech>),
     TranscribeAudio(Arc<TranscribeAudio>),
     SkillsList(Arc<SkillsTool>),
@@ -310,6 +312,7 @@ impl Tool {
             Self::VideoAnalyze(_) => crate::vision_analyze::VIDEO_TOOL,
             Self::ImageGenerate(_) => crate::image_generate::TOOL,
             Self::VideoGenerate(_) => crate::video_generate::TOOL,
+            Self::VideoXai(tool) => tool.action.name(),
             Self::TextToSpeech(_) => crate::speech::TTS_TOOL,
             Self::TranscribeAudio(_) => crate::speech::TRANSCRIBE_TOOL,
             Self::SkillsList(_) => skills_tool::LIST_TOOL,
@@ -346,6 +349,7 @@ impl Tool {
             Self::VideoAnalyze(_) => VisionAnalyze::video_definition(),
             Self::ImageGenerate(image) => image.definition(),
             Self::VideoGenerate(video) => video.definition(),
+            Self::VideoXai(tool) => tool.definition(),
             Self::TextToSpeech(tts) => tts.definition(),
             Self::TranscribeAudio(_) => TranscribeAudio::definition(),
             Self::SkillsList(_) => skills_tool::list_definition(),
@@ -895,9 +899,12 @@ impl Tools {
                 {
                     let mut tool =
                         KanbanTool::new(kind, self.profile.clone(), self.kanban_context.clone());
-                    if let Some(judge) = self.kanban_goal_judge.clone() {
-                        tool.goal_judge = judge;
-                    }
+                    tool.goal_judge = self.kanban_goal_judge.clone().unwrap_or_else(|| {
+                        Arc::new(ProductionGoalJudge::new(
+                            &self.profile,
+                            self.session_id.clone(),
+                        ))
+                    });
                     self.tools.push(Tool::Kanban(Arc::new(tool)));
                 }
             }
@@ -2233,7 +2240,10 @@ impl ToolDispatcher for Tools {
             // Paid generation calls and local audio writes own their side-effect policy;
             // checkpoint them as external so a crash mid-call is reported as unknown, not
             // replayed into a duplicate paid job.
-            Tool::ImageGenerate(_) | Tool::VideoGenerate(_) | Tool::TextToSpeech(_) => {
+            Tool::ImageGenerate(_)
+            | Tool::VideoGenerate(_)
+            | Tool::VideoXai(_)
+            | Tool::TextToSpeech(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
             }
             // Local reads of profile files: a replay only repeats the read.
@@ -2360,6 +2370,7 @@ impl ToolDispatcher for Tools {
                 | Tool::DelegateTask(_)
                 | Tool::ImageGenerate(_)
                 | Tool::VideoGenerate(_)
+                | Tool::VideoXai(_)
                 | Tool::TextToSpeech(_),
             ) => ApprovalDecision::Approved,
             Some(Tool::Clarify(_) | Tool::SessionSearch(_)) => ApprovalDecision::Unavailable,
@@ -2603,6 +2614,7 @@ impl Tools {
             Some(Tool::VideoAnalyze(vision)) => Ok(vision.invoke_video(&call.arguments).await),
             Some(Tool::ImageGenerate(image)) => Ok(image.invoke(&call.arguments).await),
             Some(Tool::VideoGenerate(video)) => Ok(video.invoke(&call.arguments).await),
+            Some(Tool::VideoXai(tool)) => Ok(tool.invoke(&call.arguments).await),
             Some(Tool::TextToSpeech(tts)) => Ok(tts.invoke(&call.arguments).await),
             Some(Tool::TranscribeAudio(transcribe)) => Ok(transcribe.invoke(&call.arguments).await),
             Some(Tool::SkillsList(skills)) => Ok(skills.list(&call.arguments)),

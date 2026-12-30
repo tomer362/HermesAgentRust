@@ -15,6 +15,13 @@ use hermes_config::profiles::Profiles;
 use hermes_sqlite::{KanbanActor, KanbanStore, Task, TaskQuery};
 use hermes_tools::Toolset;
 use hermes_tools::mcp::McpSelection;
+use serde_json::json;
+
+use crate::kanban_supervision::{
+    DEFAULT_CRASH_GRACE_SECONDS, DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS, UnavailableProcessProbe,
+    WorkerProcessProbe, crash_payload, is_running_worker_alive, respawn_guard_reason,
+    worker_fingerprint,
+};
 
 pub const DEFAULT_CLAIM_TTL_SECONDS: i64 = 1800;
 pub const DEFAULT_FAILURE_LIMIT: i64 = 2;
@@ -235,6 +242,16 @@ pub struct DispatchSettings {
     pub default_assignee: Option<String>,
     pub review_dispatch: bool,
     pub dry_run: bool,
+    /// Reap running tasks whose worker PID is gone (requires a process probe).
+    pub reap_dead_workers: bool,
+    /// Terminate/reclaim running tasks exceeding their per-task `max_runtime_seconds`.
+    pub enforce_max_runtime: bool,
+    /// Extend claims on live workers so a healthy long-running worker is not reclaimed.
+    pub extend_live_worker_claims: bool,
+    /// Skip respawns guarded by rate-limit/auth blockers, recent success or an active PR.
+    pub respawn_guard: bool,
+    pub crash_grace_seconds: i64,
+    pub rate_limit_cooldown_seconds: i64,
 }
 
 impl Default for DispatchSettings {
@@ -250,6 +267,12 @@ impl Default for DispatchSettings {
             default_assignee: None,
             review_dispatch: true,
             dry_run: false,
+            reap_dead_workers: false,
+            enforce_max_runtime: false,
+            extend_live_worker_claims: false,
+            respawn_guard: false,
+            crash_grace_seconds: DEFAULT_CRASH_GRACE_SECONDS,
+            rate_limit_cooldown_seconds: DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
         }
     }
 }
@@ -266,6 +289,10 @@ pub struct DispatchReport {
     pub skipped_per_profile_capped: Vec<(String, String, usize)>,
     pub failed_spawns: Vec<(String, String)>,
     pub auto_blocked: Vec<String>,
+    pub crashed: Vec<String>,
+    pub timed_out: Vec<String>,
+    pub extended_claims: Vec<String>,
+    pub respawn_guarded: Vec<(String, String)>,
     pub skipped_locked: bool,
 }
 
@@ -281,6 +308,23 @@ impl DispatchReport {
             self.failed_spawns.len(),
             self.auto_blocked.len(),
             self.skipped_unassigned.len(),
+            if self.crashed.is_empty() {
+                String::new()
+            } else {
+                format!(" crashed={}", self.crashed.len())
+            },
+        ) + &format!(
+            "{}{}{}",
+            if self.timed_out.is_empty() {
+                String::new()
+            } else {
+                format!(" timed_out={}", self.timed_out.len())
+            },
+            if self.respawn_guarded.is_empty() {
+                String::new()
+            } else {
+                format!(" guarded={}", self.respawn_guarded.len())
+            },
             if self.skipped_locked {
                 " skipped_locked=true"
             } else {
@@ -415,11 +459,24 @@ fn running_by_assignee(store: &KanbanStore, board: &str) -> Result<HashMap<Strin
 /// Run one durable dispatcher tick under the board-scoped single-writer tick lock.
 /// Reclaims expired/orphaned/stale claims, promotes todo children, then claims and
 /// hands off ready (and optionally review) cards within the concurrency caps.
+/// The default probe treats every PID as alive so existing callers never release a
+/// running worker beside a duplicate; production hosts call [`dispatch_tick_with_probe`]
+/// with [`SystemProcessProbe`].
 pub async fn dispatch_tick(
     store: &KanbanStore,
     runner: &dyn KanbanWorkerRunner,
     settings: &DispatchSettings,
     now: i64,
+) -> Result<DispatchReport, String> {
+    dispatch_tick_with_probe(store, runner, settings, now, &UnavailableProcessProbe).await
+}
+
+pub async fn dispatch_tick_with_probe(
+    store: &KanbanStore,
+    runner: &dyn KanbanWorkerRunner,
+    settings: &DispatchSettings,
+    now: i64,
+    probe: &dyn WorkerProcessProbe,
 ) -> Result<DispatchReport, String> {
     let lock = TickLock::acquire(&dispatch_lock_path(store.path()))?;
     let Some(_lock) = lock else {
@@ -431,6 +488,34 @@ pub async fn dispatch_tick(
     let board = settings.board.trim();
     if board.is_empty() {
         return Err("board slug is required".to_owned());
+    }
+    let mut extended_claims = Vec::new();
+    if settings.extend_live_worker_claims {
+        for worker in store
+            .running_workers_for_supervision(board)
+            .map_err(|error| error.to_string())?
+        {
+            let (Some(pid), Some(lock)) = (worker.worker_pid, worker.claim_lock.as_deref()) else {
+                continue;
+            };
+            if !is_running_worker_alive(probe, &worker) {
+                continue;
+            }
+            if store
+                .extend_worker_claim_at(
+                    board,
+                    &worker.task_id,
+                    pid,
+                    lock,
+                    now,
+                    settings.claim_ttl_seconds.max(1),
+                    worker.current_run_id,
+                )
+                .map_err(|error| error.to_string())?
+            {
+                extended_claims.push(worker.task_id.clone());
+            }
+        }
     }
     let reclaimed = store
         .recover_stale_claims_at(board, now, settings.failure_limit)
@@ -445,6 +530,96 @@ pub async fn dispatch_tick(
     let stale = store
         .detect_stale_running_at(board, now, settings.stale_timeout_seconds)
         .map_err(|error| error.to_string())?;
+    let mut crashed = Vec::new();
+    let mut timed_out = Vec::new();
+    let mut auto_blocked = Vec::new();
+    if settings.reap_dead_workers || settings.enforce_max_runtime {
+        for worker in store
+            .running_workers_for_supervision(board)
+            .map_err(|error| error.to_string())?
+        {
+            let Some(pid) = worker.worker_pid else {
+                continue;
+            };
+            if settings.reap_dead_workers
+                && !is_running_worker_alive(probe, &worker)
+                && worker.active_started_at.is_none_or(|started| {
+                    now.saturating_sub(started) >= settings.crash_grace_seconds.max(0)
+                })
+            {
+                let error = format!(
+                    "worker pid {pid} exited without completing the task (no completion handoff)"
+                );
+                let payload = crash_payload(&worker, now);
+                if let Some(record) = store
+                    .reclaim_running_task_at(
+                        board,
+                        &worker.task_id,
+                        Some(pid),
+                        worker.claim_lock.as_deref(),
+                        "crashed",
+                        "crashed",
+                        &error,
+                        payload,
+                        settings.failure_limit,
+                        true,
+                        now,
+                    )
+                    .map_err(|error| error.to_string())?
+                {
+                    crashed.push(worker.task_id.clone());
+                    if record.auto_blocked {
+                        auto_blocked.push(worker.task_id.clone());
+                    }
+                }
+                continue;
+            }
+            if settings.enforce_max_runtime
+                && let Some(limit) = worker.max_runtime_seconds
+                && limit > 0
+                && let Some(started) = worker.active_started_at
+            {
+                let elapsed = now.saturating_sub(started);
+                if elapsed < limit {
+                    continue;
+                }
+                let termination = probe.terminate(pid, worker.worker_started_at);
+                if termination.still_alive {
+                    continue;
+                }
+                let error = format!("elapsed {elapsed}s > limit {limit}s");
+                let payload = json!({
+                    "pid": pid,
+                    "elapsed_seconds": elapsed,
+                    "limit_seconds": limit,
+                    "sigkill": termination.killed,
+                    "termination_attempted": termination.attempted,
+                    "now": now,
+                });
+                if let Some(record) = store
+                    .reclaim_running_task_at(
+                        board,
+                        &worker.task_id,
+                        Some(pid),
+                        worker.claim_lock.as_deref(),
+                        "timed_out",
+                        "timed_out",
+                        &error,
+                        payload,
+                        settings.failure_limit,
+                        true,
+                        now,
+                    )
+                    .map_err(|error| error.to_string())?
+                {
+                    timed_out.push(worker.task_id.clone());
+                    if record.auto_blocked {
+                        auto_blocked.push(worker.task_id.clone());
+                    }
+                }
+            }
+        }
+    }
     let promoted = store
         .recompute_ready(board)
         .map_err(|error| error.to_string())?;
@@ -453,6 +628,10 @@ pub async fn dispatch_tick(
         reconciled_orphans,
         stale,
         promoted,
+        crashed,
+        timed_out,
+        extended_claims,
+        auto_blocked,
         ..DispatchReport::default()
     };
 
@@ -486,6 +665,19 @@ pub async fn dispatch_tick(
             && spawned_count >= budget
         {
             break;
+        }
+        if settings.respawn_guard
+            && let Some(reason) = respawn_guard_reason(
+                store,
+                board,
+                &task.id,
+                &task.status,
+                now,
+                settings.rate_limit_cooldown_seconds,
+            )
+        {
+            report.respawn_guarded.push((task.id.clone(), reason));
+            continue;
         }
         if task.assignee.trim().is_empty() {
             let Some(default_assignee) = settings
@@ -616,12 +808,14 @@ pub async fn dispatch_tick(
         };
         match runner.spawn(request).await {
             Ok(outcome) => {
+                let fingerprint = outcome.pid.and_then(|pid| worker_fingerprint(probe, pid));
                 store
-                    .record_worker_spawned(
+                    .record_worker_spawned_with_identity(
                         board,
                         &task.id,
                         Some(run.id),
                         outcome.pid,
+                        fingerprint,
                         &workspace.to_string_lossy(),
                         now,
                     )

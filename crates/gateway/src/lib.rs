@@ -27,6 +27,7 @@ pub mod inbound_context;
 pub mod irc;
 pub mod kanban_dispatch;
 pub mod kanban_notify;
+pub mod kanban_supervision;
 pub mod line;
 pub mod logging;
 pub mod matrix;

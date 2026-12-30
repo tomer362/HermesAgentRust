@@ -23,7 +23,7 @@ use crate::plugins;
 
 pub const NOUS_MANAGED_PROVIDER: &str = "nous";
 
-pub const BUILTIN_IMAGE_PROVIDERS: [&str; 2] = ["fal", "openai"];
+pub const BUILTIN_IMAGE_PROVIDERS: [&str; 3] = ["fal", "openai", "krea"];
 pub const BUILTIN_VIDEO_PROVIDERS: [&str; 3] = ["fal", "xai", "openrouter"];
 pub const BUILTIN_TTS_PROVIDERS: [&str; 11] = [
     "edge",
@@ -556,6 +556,39 @@ pub fn resolve_fal_gateway(
     }
 }
 
+/// Resolve the Krea image gateway under the stored `image_gen` selection. Mirrors upstream
+/// `plugins/image_gen/krea._resolve_managed_krea_gateway`: `nous` (or legacy `use_gateway`)
+/// routes managed-only; another vendor selection pins direct; unset uses a direct key when
+/// present, else the managed gateway when available (missing gateway returns `None`, leaving
+/// the caller's actionable auth error).
+pub fn resolve_krea_gateway(
+    profile: &Path,
+    section: &str,
+    selection: Option<&str>,
+    gateway: &dyn ManagedGateway,
+    direct_key_present: bool,
+) -> Result<Option<ManagedRoute>, String> {
+    match selection {
+        Some(NOUS_MANAGED_PROVIDER) => {
+            gateway.resolve("krea", profile).map(Some).ok_or_else(|| {
+                selection_error(
+                    section,
+                    NOUS_MANAGED_PROVIDER,
+                    "the Nous Tool Gateway is not available (not entitled or unreachable)",
+                )
+            })
+        }
+        Some(_) => Ok(None),
+        None => {
+            if direct_key_present {
+                Ok(None)
+            } else {
+                Ok(gateway.resolve("krea", profile))
+            }
+        }
+    }
+}
+
 /// Resolve the managed OpenAI-audio route only for the explicit `nous` selection.
 pub fn resolve_openai_audio_gateway(
     profile: &Path,
@@ -968,6 +1001,50 @@ mod tests {
             Some(0.0)
         );
         assert!(managed_fal_http_error("model", "x", 500, "{}", false).is_none());
+    }
+
+    #[test]
+    fn krea_gateway_selection_is_strict_for_nous_and_auto_for_unset() {
+        struct FakeGateway;
+        impl ManagedGateway for FakeGateway {
+            fn resolve(&self, vendor: &str, _profile: &Path) -> Option<ManagedRoute> {
+                (vendor == "krea").then(|| ManagedRoute {
+                    vendor: "krea".to_owned(),
+                    gateway_origin: "http://127.0.0.1:4010".to_owned(),
+                    user_token: "nous-token".to_owned(),
+                })
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let gateway = FakeGateway;
+        assert!(
+            resolve_krea_gateway(profile, "image_gen", Some("nous"), &gateway, true)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolve_krea_gateway(profile, "image_gen", Some("krea"), &gateway, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_krea_gateway(profile, "image_gen", None, &gateway, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_krea_gateway(profile, "image_gen", None, &gateway, false)
+                .unwrap()
+                .is_some()
+        );
+        let unavailable =
+            resolve_krea_gateway(profile, "image_gen", Some("nous"), &NoManagedGateway, false);
+        assert!(
+            unavailable
+                .unwrap_err()
+                .contains("image_gen is configured to use nous")
+        );
     }
 
     #[test]

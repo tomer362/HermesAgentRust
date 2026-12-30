@@ -271,6 +271,23 @@ pub struct ImageFalConfig {
     pub base_url: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageKreaConfig {
+    pub model: String,
+    pub base_url: String,
+    pub fallback_to_fal: bool,
+}
+
+impl Default for ImageKreaConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            base_url: String::new(),
+            fallback_to_fal: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageGenConfig {
     pub provider: String,
@@ -278,6 +295,7 @@ pub struct ImageGenConfig {
     pub use_gateway: bool,
     pub openai: ImageOpenAiConfig,
     pub fal: ImageFalConfig,
+    pub krea: ImageKreaConfig,
 }
 
 impl ImageGenConfig {
@@ -287,6 +305,7 @@ impl ImageGenConfig {
         };
         let openai = mapping(section, "openai");
         let fal = mapping(section, "fal");
+        let krea = mapping(section, "krea");
         Self {
             provider: string_or(field(section, "provider"), ""),
             model: string_or(field(section, "model"), ""),
@@ -301,6 +320,14 @@ impl ImageGenConfig {
             fal: ImageFalConfig {
                 model: string_or(fal.and_then(|node| field(node, "model")), ""),
                 base_url: string_or(fal.and_then(|node| field(node, "base_url")), ""),
+            },
+            krea: ImageKreaConfig {
+                model: string_or(krea.and_then(|node| field(node, "model")), ""),
+                base_url: string_or(krea.and_then(|node| field(node, "base_url")), ""),
+                fallback_to_fal: bool_or(
+                    krea.and_then(|node| field(node, "fallback_to_fal")),
+                    true,
+                ),
             },
         }
     }
@@ -436,6 +463,20 @@ pub struct TtsProviderConfig {
     pub base_url: String,
     pub speed: Option<f64>,
     pub command: String,
+    pub persona_prompt_file: String,
+    pub audio_tags: bool,
+    pub max_text_length: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TtsLocalConfig {
+    pub command: String,
+    pub model: String,
+    pub voice: String,
+    pub speed: Option<f64>,
+    pub ref_audio: String,
+    pub ref_text: String,
+    pub timeout_secs: Option<f64>,
     pub max_text_length: Option<usize>,
 }
 
@@ -452,6 +493,9 @@ pub struct TtsConfig {
     pub mistral: TtsProviderConfig,
     pub edge: TtsProviderConfig,
     pub deepinfra: TtsProviderConfig,
+    pub neutts: TtsLocalConfig,
+    pub kittentts: TtsLocalConfig,
+    pub piper: TtsLocalConfig,
     pub providers: BTreeMap<String, CommandProviderConfig>,
     pub provider_max_text_length: Option<usize>,
 }
@@ -488,6 +532,19 @@ impl Default for TtsConfig {
                 voice_id: "default".to_owned(),
                 ..TtsProviderConfig::default()
             },
+            neutts: TtsLocalConfig {
+                model: "neuphonic/neutts-air-q4-gguf".to_owned(),
+                ..TtsLocalConfig::default()
+            },
+            kittentts: TtsLocalConfig {
+                model: "KittenML/kitten-tts-nano-0.8-int8".to_owned(),
+                voice: "Jasper".to_owned(),
+                ..TtsLocalConfig::default()
+            },
+            piper: TtsLocalConfig {
+                voice: "en_US-lessac-medium".to_owned(),
+                ..TtsLocalConfig::default()
+            },
             providers: BTreeMap::new(),
             provider_max_text_length: None,
         }
@@ -517,6 +574,9 @@ impl TtsConfig {
         let mistral = mapping(section, "mistral");
         let edge = mapping(section, "edge");
         let deepinfra = mapping(section, "deepinfra");
+        let neutts = mapping(section, "neutts");
+        let kittentts = mapping(section, "kittentts");
+        let piper = mapping(section, "piper");
         let speed_value = |node: Option<&Yaml<'_>>| -> Option<f64> {
             field(node?, "speed")
                 .and_then(scalar)
@@ -527,6 +587,40 @@ impl TtsConfig {
                     _ => None,
                 })
                 .filter(|value| value.is_finite())
+        };
+        let timeout_value = |node: Option<&Yaml<'_>>| -> Option<f64> {
+            field(node?, "timeout")
+                .or_else(|| field(node?, "timeout_seconds"))
+                .and_then(scalar)
+                .and_then(|value| match value {
+                    Scalar::FloatingPoint(number) => Some(f64::from(number)),
+                    Scalar::Integer(number) => Some(number as f64),
+                    Scalar::String(text) => text.trim().parse::<f64>().ok(),
+                    _ => None,
+                })
+                .filter(|value| value.is_finite() && *value > 0.0)
+        };
+        let local_section = |node: Option<&Yaml<'_>>, default: &TtsLocalConfig| -> TtsLocalConfig {
+            TtsLocalConfig {
+                command: string_or(node.and_then(|node| field(node, "command")), ""),
+                model: string_or(node.and_then(|node| field(node, "model")), &default.model),
+                voice: string_or(
+                    node.and_then(|node| field(node, "voice").or_else(|| field(node, "voice_id"))),
+                    &default.voice,
+                ),
+                speed: speed_value(node),
+                ref_audio: string_or(node.and_then(|node| field(node, "ref_audio")), ""),
+                ref_text: string_or(node.and_then(|node| field(node, "ref_text")), ""),
+                timeout_secs: timeout_value(node),
+                max_text_length: text_len(node),
+            }
+        };
+        let audio_tags_value = |node: Option<&Yaml<'_>>| -> bool {
+            let Some(node) = node else { return false };
+            if let Some(mapping) = field(node, "audio_tags").filter(|child| child.is_mapping()) {
+                return bool_or(field(mapping, "enabled"), false);
+            }
+            bool_or(field(node, "audio_tags"), false)
         };
         let providers = parse_command_providers(
             section,
@@ -543,6 +637,9 @@ impl TtsConfig {
                 "mistral",
                 "edge",
                 "deepinfra",
+                "neutts",
+                "kittentts",
+                "piper",
                 "providers",
             ],
         );
@@ -604,6 +701,11 @@ impl TtsConfig {
                 base_url: string_or(gemini.and_then(|node| field(node, "base_url")), ""),
                 speed: speed_value(gemini),
                 command: string_or(gemini.and_then(|node| field(node, "command")), ""),
+                persona_prompt_file: string_or(
+                    gemini.and_then(|node| field(node, "persona_prompt_file")),
+                    "",
+                ),
+                audio_tags: audio_tags_value(gemini),
                 max_text_length: text_len(gemini),
             },
             minimax: TtsProviderConfig {
@@ -618,6 +720,8 @@ impl TtsConfig {
                 base_url: string_or(minimax.and_then(|node| field(node, "base_url")), ""),
                 speed: speed_value(minimax),
                 command: string_or(minimax.and_then(|node| field(node, "command")), ""),
+                persona_prompt_file: String::new(),
+                audio_tags: false,
                 max_text_length: text_len(minimax),
             },
             mistral: TtsProviderConfig {
@@ -633,6 +737,8 @@ impl TtsConfig {
                 base_url: string_or(mistral.and_then(|node| field(node, "base_url")), ""),
                 speed: speed_value(mistral),
                 command: string_or(mistral.and_then(|node| field(node, "command")), ""),
+                persona_prompt_file: String::new(),
+                audio_tags: false,
                 max_text_length: text_len(mistral),
             },
             edge: TtsProviderConfig {
@@ -642,6 +748,8 @@ impl TtsConfig {
                 ),
                 speed: speed_value(edge),
                 command: string_or(edge.and_then(|node| field(node, "command")), ""),
+                persona_prompt_file: String::new(),
+                audio_tags: false,
                 max_text_length: text_len(edge),
                 ..TtsProviderConfig::default()
             },
@@ -655,8 +763,13 @@ impl TtsConfig {
                 base_url: string_or(deepinfra.and_then(|node| field(node, "base_url")), ""),
                 speed: speed_value(deepinfra),
                 command: string_or(deepinfra.and_then(|node| field(node, "command")), ""),
+                persona_prompt_file: String::new(),
+                audio_tags: false,
                 max_text_length: text_len(deepinfra),
             },
+            neutts: local_section(neutts, &default.neutts),
+            kittentts: local_section(kittentts, &default.kittentts),
+            piper: local_section(piper, &default.piper),
             providers,
             provider_max_text_length: None,
         }
@@ -680,6 +793,9 @@ impl TtsConfig {
             "mistral" => self.mistral.max_text_length,
             "edge" => self.edge.max_text_length,
             "deepinfra" => self.deepinfra.max_text_length,
+            "neutts" => self.neutts.max_text_length,
+            "kittentts" => self.kittentts.max_text_length,
+            "piper" => self.piper.max_text_length,
             _ => None,
         };
         if let Some(limit) = provider_cfg {
@@ -699,6 +815,9 @@ impl TtsConfig {
                 _ => 10000,
             },
             "deepinfra" => 4000,
+            "neutts" => 2000,
+            "kittentts" => 2000,
+            "piper" => 5000,
             _ => 4000,
         }
     }
@@ -735,6 +854,7 @@ pub struct SttProviderConfig {
     pub language: String,
     pub base_url: String,
     pub max_text_length: Option<usize>,
+    pub command: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -746,6 +866,7 @@ pub struct SttConfig {
     pub language: String,
     pub prompt: String,
     pub local: SttProviderConfig,
+    pub local_timeout_secs: Option<f64>,
     pub openai: SttOpenAiConfig,
     pub groq: SttProviderConfig,
     pub xai: SttProviderConfig,
@@ -768,6 +889,7 @@ impl Default for SttConfig {
                 model: "base".to_owned(),
                 ..SttProviderConfig::default()
             },
+            local_timeout_secs: None,
             openai: SttOpenAiConfig::default(),
             groq: SttProviderConfig {
                 model: "whisper-large-v3-turbo".to_owned(),
@@ -837,7 +959,18 @@ impl SttConfig {
                 language: string_or(local.and_then(|node| field(node, "language")), ""),
                 base_url: String::new(),
                 max_text_length: None,
+                command: string_or(local.and_then(|node| field(node, "command")), ""),
             },
+            local_timeout_secs: local
+                .and_then(|node| field(node, "timeout").or_else(|| field(node, "timeout_seconds")))
+                .and_then(scalar)
+                .and_then(|value| match value {
+                    Scalar::FloatingPoint(number) => Some(f64::from(number)),
+                    Scalar::Integer(number) => Some(number as f64),
+                    Scalar::String(text) => text.trim().parse::<f64>().ok(),
+                    _ => None,
+                })
+                .filter(|value| value.is_finite() && *value > 0.0),
             openai: SttOpenAiConfig {
                 model: string_or(
                     openai.and_then(|node| field(node, "model")),
@@ -864,12 +997,14 @@ impl SttConfig {
                 language: string_or(groq.and_then(|node| field(node, "language")), ""),
                 base_url: string_or(groq.and_then(|node| field(node, "base_url")), ""),
                 max_text_length: None,
+                command: String::new(),
             },
             xai: SttProviderConfig {
                 model: string_or(xai.and_then(|node| field(node, "model")), ""),
                 language: string_or(xai.and_then(|node| field(node, "language")), ""),
                 base_url: string_or(xai.and_then(|node| field(node, "base_url")), ""),
                 max_text_length: None,
+                command: String::new(),
             },
             elevenlabs: SttProviderConfig {
                 model: string_or(
@@ -879,6 +1014,7 @@ impl SttConfig {
                 language: string_or(elevenlabs.and_then(|node| field(node, "language_code")), ""),
                 base_url: string_or(elevenlabs.and_then(|node| field(node, "base_url")), ""),
                 max_text_length: None,
+                command: String::new(),
             },
             mistral: SttProviderConfig {
                 model: string_or(
@@ -888,12 +1024,14 @@ impl SttConfig {
                 language: string_or(mistral.and_then(|node| field(node, "language")), ""),
                 base_url: string_or(mistral.and_then(|node| field(node, "base_url")), ""),
                 max_text_length: None,
+                command: String::new(),
             },
             deepinfra: SttProviderConfig {
                 model: string_or(deepinfra.and_then(|node| field(node, "model")), ""),
                 language: string_or(deepinfra.and_then(|node| field(node, "language")), ""),
                 base_url: string_or(deepinfra.and_then(|node| field(node, "base_url")), ""),
                 max_text_length: None,
+                command: String::new(),
             },
             providers,
         }
