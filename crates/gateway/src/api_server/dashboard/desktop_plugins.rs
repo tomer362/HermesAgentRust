@@ -337,8 +337,13 @@ fn materialize(package_dir: &Path, app_root: &Path, name: &str) -> Result<Option
                 && same_linked
                 && !is_link(&target)
                 && same_file(&target.join("plugin.js"), &plugin_js)
-                && existing.get("sourceMtimeMs").and_then(Value::as_f64)
-                    == marker.get("sourceMtimeMs").and_then(Value::as_f64)
+                && existing
+                    .get("sourceMtimeMs")
+                    .and_then(Value::as_f64)
+                    .zip(marker.get("sourceMtimeMs").and_then(Value::as_f64))
+                    // JSON float parsing may differ by one ULP; sub-microsecond mtime
+                    // equality is what matters here.
+                    .is_some_and(|(existing, current)| (existing - current).abs() < 0.001)
             {
                 return Ok(None);
             }
