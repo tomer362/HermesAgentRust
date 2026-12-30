@@ -42,6 +42,7 @@ use crate::file_lock::FileLock;
 pub mod backends;
 pub mod items;
 mod keychain;
+pub mod login_controls;
 pub mod preview;
 
 pub use backends::{VaultLoginSource, VaultRuntime, VaultSourceStatus};
@@ -51,6 +52,15 @@ pub use items::{
     scrub_secret_from_text, totp_now,
 };
 pub use keychain::{CommandKeychain, KEYCHAIN_SERVICE, KEYREF_FILE, KeychainBackend};
+pub use login_controls::{
+    ADDRESS_AUTOFILL_TOKENS, ADDRESS_FIELD_TOKENS, ClassifiedLoginControl, Fill,
+    INSPECTION_STAMP_ATTR, LOGIN_AUTOFILL_TOKENS, LoginControl, PAYMENT_AUTOFILL_TOKENS,
+    PAYMENT_FIELD_TOKENS, build_clear_js, build_fill_js, build_fill_verify_js, build_focus_js,
+    build_inspection_js, build_origin_check_js, build_otp_fills, build_unstamp_js,
+    classify_checkout_control, classify_login_control, classify_otp_controls, frame_probe_js,
+    is_excluded_login_control, parse_inspected_controls, select_checkout_fills,
+    select_password_fill,
+};
 pub use preview::{
     PreviewError, PreviewFillOutcome, PreviewPageBackend, UnavailablePreviewBackend, fill_preview,
 };

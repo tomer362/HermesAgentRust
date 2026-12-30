@@ -182,7 +182,32 @@ fn rotate(path: &Path, backups: usize) -> Result<()> {
     Ok(())
 }
 
-/// Append one structured line to the profile's agent log.
+fn append_line(
+    root: &Path,
+    file_name: &str,
+    line: &str,
+    max_bytes: u64,
+    backups: usize,
+) -> Result<()> {
+    let path = root.join("logs").join(file_name);
+    let current = fs::metadata(&path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if max_bytes > 0 && current > 0 && current + line.len() as u64 > max_bytes {
+        rotate(&path, backups)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .with_context(|| format!("append {}", path.display()))?;
+    Ok(())
+}
+
+/// Append one structured line to the profile's agent log (and WARNING+ lines to the fixed
+/// `errors.log` sink, matching upstream `hermes_logging.py`: 2 MiB, 2 backups).
 pub(crate) fn append(
     root: &Path,
     level: &str,
@@ -192,7 +217,6 @@ pub(crate) fn append(
 ) -> Result<()> {
     let dir = root.join("logs");
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = dir.join("agent.log");
     // hermes_logging.py:107 `_LOG_FORMAT`: "%(asctime)s %(levelname)s%(session_tag)s %(name)s:
     // %(message)s", asctime carrying milliseconds after a comma, the tag " [<session>]" only
     // when a session is bound. `component` is the logger name.
@@ -220,19 +244,15 @@ pub(crate) fn append(
         ));
     let line = format!("{timestamp} {level}{tag} {component}: {message}\n");
     let (max_bytes, backups) = rotation_limits(root);
-    let current = fs::metadata(&path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    if max_bytes > 0 && current > 0 && current + line.len() as u64 > max_bytes {
-        rotate(&path, backups)?;
+    append_line(root, "agent.log", &line, max_bytes, backups)?;
+    if matches!(
+        level.trim().to_ascii_uppercase().as_str(),
+        "WARNING" | "ERROR" | "CRITICAL"
+    ) {
+        // Upstream errors.log handler: WARNING+, fixed 2 MiB / 2 backups, same formatter and
+        // redaction. Best-effort so a failing errors sink never loses the agent.log record.
+        let _ = append_line(root, "errors.log", &line, 2 * 1024 * 1024, 2);
     }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    file.write_all(line.as_bytes())
-        .with_context(|| format!("append {}", path.display()))?;
     Ok(())
 }
 
@@ -669,6 +689,27 @@ fn age_label(modified: std::time::SystemTime) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn warnings_also_append_to_the_errors_log_sink() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        append(root, "INFO", "agent", "", "quiet info").unwrap();
+        append(root, "WARNING", "cron.scheduler", "s1", "job failed").unwrap();
+        append(root, "ERROR", "cron.scheduler", "", "job crashed").unwrap();
+        let agent = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+        assert!(agent.contains("quiet info"), "{agent}");
+        let errors = fs::read_to_string(root.join("logs/errors.log")).unwrap();
+        assert!(!errors.contains("quiet info"), "{errors}");
+        assert!(
+            errors.contains("WARNING [s1] cron.scheduler: job failed"),
+            "{errors}"
+        );
+        assert!(
+            errors.contains("ERROR cron.scheduler: job crashed"),
+            "{errors}"
+        );
+    }
 
     #[test]
     fn appends_rotate_when_the_size_limit_is_crossed() {

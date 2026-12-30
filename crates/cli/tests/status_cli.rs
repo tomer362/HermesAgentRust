@@ -395,3 +395,133 @@ fn deep_status_uses_bounded_loopback_probes_for_nous_openrouter_and_platforms() 
         requests[2]
     );
 }
+
+#[test]
+fn full_status_reports_apikey_providers_messaging_verdicts_oauth_details_and_footer() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    let mut config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    config.push_str(
+        "platforms:\n  matrix:\n    enabled: true\n    home_channel:\n      chat_id: \"!room:test\"\n  discord:\n    enabled: false\n",
+    );
+    std::fs::write(profile.join("config.yaml"), config).unwrap();
+    let mut env = std::fs::read_to_string(profile.join(".env")).unwrap();
+    env.push_str("GLM_API_KEY=glm-secret-value\nLM_API_KEY=lm-secret-value\n");
+    std::fs::write(profile.join(".env"), env).unwrap();
+    std::fs::write(
+        profile.join("auth.json"),
+        r#"{
+            "providers": {
+                "openai-codex": {"logged_in": true, "last_refresh": "2026-01-01T00:00:00Z"},
+                "minimax-oauth": {"access_token": "minimax-secret-token", "region": "global", "access_expires_at": "2026-02-01T00:00:00Z"},
+                "xai-oauth": {"error": "token expired"},
+                "nous": {"access_token": "nous-secret-token", "portal_base_url": "https://portal.example", "has_refresh_token": true}
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let output = cli(&state, &["status", "--full"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    for needle in [
+        "◆ API-Key Providers",
+        "Z.AI / GLM",
+        "✓ configured",
+        "DeepInfra",
+        "✗ not configured (run: hermes model)",
+        "◆ Messaging Platforms",
+        "Telegram",
+        "Discord",
+        "Matrix",
+        "✓ configured (home: !room:test)",
+        "OpenAI Codex:",
+        "✓ logged in",
+        "Auth file:",
+        "2026-01-01T00:00:00Z",
+        "MiniMax OAuth:",
+        "global",
+        "2026-02-01T00:00:00Z",
+        "xAI OAuth:",
+        "not logged in (run: hermes auth add xai-oauth)",
+        "token expired",
+        "Nous Portal:",
+        "https://portal.example",
+        "Refresh:    yes",
+        "Run 'hermes doctor' for detailed diagnostics",
+        "Run 'hermes setup' to configure",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+    }
+    for secret in [
+        "glm-secret-value",
+        "lm-secret-value",
+        "minimax-secret-token",
+        "nous-secret-token",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "leaked secret {secret:?} in:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn full_status_probes_lmstudio_via_bounded_loopback_request_when_active() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    let (base, handle) = spawn_status_loopback(vec![(
+        200,
+        r#"{"models":[{"key":"qwen3-coder"},{"key":"embed","type":"embedding"}]}"#,
+    )]);
+    let base_url = format!("{base}/v1");
+    std::fs::write(
+        profile.join("config.yaml"),
+        format!(
+            "model:\n  default: qwen3-coder\n  provider: lmstudio\n  base_url: {base_url}\nterminal:\n  timeout: 42\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join(".env"),
+        "LM_API_KEY=lm-loop-secret\nTELEGRAM_BOT_TOKEN=123:abc\n",
+    )
+    .unwrap();
+
+    let output = cli(&state, &["status", "--full"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("◆ API-Key Providers"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "LM Studio        ✓ reachable (1 model(s)) at {base_url}"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("lm-loop-secret"), "{text}");
+
+    let requests = handle.join().unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].starts_with("GET /api/v1/models HTTP/1.1"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer lm-loop-secret"),
+        "{}",
+        requests[0]
+    );
+}

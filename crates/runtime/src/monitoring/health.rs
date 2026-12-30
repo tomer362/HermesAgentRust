@@ -10,14 +10,44 @@ use std::sync::{Arc, LazyLock};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::cron_health::CronHealthSnapshot;
 use super::emitter::{MonitoringEmitter, Subscriber};
 use super::events::{GatewayDiagnosticEvent, GatewayHealthEvent};
+use super::memory_health::{
+    MEMORY_PRESSURE_METRIC, MemoryHealthStatus, PREVIOUS_EXIT_METRIC, build_memory_health_metrics,
+};
 use super::otlp::{
     DiagnosticLogStreamer, EventFilter, MetricSignal, OtlpExporter, OtlpStreamer,
     StreamerSubscription, gateway_export_enabled, gateway_health_event_filter,
     parse_monitoring_config,
 };
 use super::redaction::redact_bounded;
+
+/// Maximum number of gateway health gauges upstream registers with the OTel meter.
+/// Every gauge emitted by the runtime snapshot (gateway + background + memory + cron) MUST be
+/// listed here or it is silently dropped by metric export.
+pub const OBSERVABLE_METRIC_NAMES: [&str; 20] = [
+    "hermes.gateway.up",
+    "hermes.gateway.state",
+    "hermes.gateway.active_agents",
+    "hermes.gateway.busy",
+    "hermes.gateway.drainable",
+    "hermes.gateway.restart_requested",
+    "hermes.gateway.background_work",
+    "hermes.gateway.background_delegations",
+    "hermes.platform.up",
+    "hermes.platform.degraded",
+    "hermes.cron.scheduler.heartbeat_age_seconds",
+    "hermes.cron.scheduler.last_success_age_seconds",
+    "hermes.cron.scheduler.catch_up_occurrences",
+    "hermes.cron.jobs.enabled",
+    "hermes.cron.jobs.running",
+    "hermes.cron.jobs.overdue",
+    "hermes.cron.store.writable",
+    "hermes.cron.store.skipped_runs",
+    PREVIOUS_EXIT_METRIC,
+    MEMORY_PRESSURE_METRIC,
+];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GatewayHealthSnapshot {
@@ -572,6 +602,116 @@ pub fn runtime_status_events(
     events
 }
 
+/// Additional runtime snapshot sources appended to the gateway health snapshot
+/// (`_read_runtime_snapshot` upstream): background task/slot counts, memory-health gauges and
+/// the cron health snapshot. Appended metrics reuse the gateway snapshot's base attributes.
+pub struct HealthSnapshotExtras<'a> {
+    pub memory: Option<&'a MemoryHealthStatus>,
+    pub cron: Option<&'a CronHealthSnapshot>,
+    pub background_work: u64,
+    pub background_delegations: u64,
+}
+
+/// Append background, memory and cron gauges to an existing gateway snapshot in upstream order.
+pub fn extend_gateway_health_snapshot(
+    base_snapshot: &mut GatewayHealthSnapshot,
+    extras: HealthSnapshotExtras<'_>,
+) {
+    let base_attributes = base_snapshot
+        .metrics
+        .first()
+        .map(|metric| metric.attributes.clone())
+        .unwrap_or_default();
+    for (name, value) in [
+        ("hermes.gateway.background_work", extras.background_work),
+        (
+            "hermes.gateway.background_delegations",
+            extras.background_delegations,
+        ),
+    ] {
+        base_snapshot.metrics.push(MetricSignal {
+            name: name.to_owned(),
+            value: value as f64,
+            attributes: base_attributes.clone(),
+        });
+    }
+    if let Some(memory) = extras.memory {
+        base_snapshot
+            .metrics
+            .extend(build_memory_health_metrics(&base_attributes, memory));
+    }
+    if let Some(cron) = extras.cron {
+        base_snapshot.metrics.extend(cron.metrics.iter().cloned());
+    }
+}
+
+fn current_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            elapsed.as_nanos().min(u128::from(u64::MAX)) as u64
+        })
+}
+
+/// Project a gateway-owned warning/error log record into a content-free diagnostic event
+/// (upstream `GatewayDiagnosticLogHandler`). Returns `None` for non-gateway loggers or levels
+/// below WARNING; the log message body is only classified into a bounded error class and never
+/// exported. `hermes_agent.` canonical prefixes are stripped like `canonical_logger_name`.
+pub fn gateway_log_event(
+    logger_name: &str,
+    level: &str,
+    message: &str,
+    profile: &str,
+    version: &str,
+) -> Option<Value> {
+    let name = logger_name
+        .strip_prefix("hermes_agent.")
+        .unwrap_or(logger_name);
+    if name != "gateway" && !name.starts_with("gateway.") {
+        return None;
+    }
+    let level = level.trim().to_ascii_lowercase();
+    let severity = match level.as_str() {
+        "warning" | "warn" => "warning",
+        "error" => "error",
+        "critical" => "critical",
+        _ => return None,
+    };
+    let subsystem = subsystem_for_logger(name);
+    let error_class = classify_gateway_error(message);
+    Some(
+        GatewayDiagnosticEvent {
+            name: format!("gateway.log.{severity}"),
+            subsystem: subsystem.clone(),
+            error_class: error_class.clone(),
+            error_code: Some(error_class),
+            platform: platform_for_subsystem(&subsystem),
+            old_state: None,
+            new_state: None,
+            profile: Some(profile.to_owned()),
+            version: Some(version.to_owned()),
+            severity: severity.to_owned(),
+            ts_ns: current_ns(),
+            source_logger: source_logger_for_export(name),
+        }
+        .to_dict(),
+    )
+}
+
+/// Emit a gateway warning/error log record through the process monitoring emitter (fail-open).
+pub fn emit_gateway_log_event(
+    logger_name: &str,
+    level: &str,
+    message: &str,
+    profile: &str,
+    version: &str,
+) -> bool {
+    let Some(event) = gateway_log_event(logger_name, level, message, profile, version) else {
+        return false;
+    };
+    super::emitter::emit(event)
+}
+
 const KNOWN_CRON_STATUSES: [&str; 7] = [
     "claimed",
     "running",
@@ -703,6 +843,177 @@ fn now_ns() -> u64 {
         })
 }
 
+/// Minimum periodic metric/log export interval upstream enforces with `max(5, seconds)`.
+pub const MIN_EXPORT_INTERVAL_SECONDS: f64 = 5.0;
+
+/// Snapshot provider injected by hosts/tests.
+pub type SnapshotProvider = Arc<dyn Fn() -> GatewayHealthSnapshot + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeriodicExportDue {
+    pub metrics: bool,
+    pub events: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeriodicExportOutcome {
+    pub due: PeriodicExportDue,
+    pub metrics_exported: usize,
+    pub events_emitted: usize,
+}
+
+/// Deterministic periodic export schedule mirroring the SDK `PeriodicExportingMetricReader`
+/// (`export_interval_seconds`, min 5 s) and the diagnostics snapshot loop
+/// (`logs_export_interval_seconds`, min 5 s). The host passes explicit `now` seconds so tests
+/// advance time without sleeps; overruns re-baseline to `now + interval`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeriodicExportState {
+    pub metrics_enabled: bool,
+    pub events_enabled: bool,
+    pub metrics_interval_seconds: f64,
+    pub events_interval_seconds: f64,
+    next_metrics: Option<f64>,
+    next_events: Option<f64>,
+}
+
+impl PeriodicExportState {
+    pub fn from_config(config: &Value, now: f64) -> Self {
+        let parsed = parse_monitoring_config(config);
+        let export = parsed.gateway_health_export;
+        let metrics_interval_seconds = export
+            .export_interval_seconds
+            .max(MIN_EXPORT_INTERVAL_SECONDS as i64) as f64;
+        let events_interval_seconds = export
+            .logs_export_interval_seconds
+            .max(MIN_EXPORT_INTERVAL_SECONDS as i64) as f64;
+        let metrics_enabled = export.metrics_enabled;
+        let events_enabled = export.diagnostic_events_enabled;
+        Self {
+            metrics_enabled,
+            events_enabled,
+            metrics_interval_seconds,
+            events_interval_seconds,
+            next_metrics: metrics_enabled.then_some(now + metrics_interval_seconds),
+            next_events: events_enabled.then_some(now + events_interval_seconds),
+        }
+    }
+
+    pub fn due(&self, now: f64) -> PeriodicExportDue {
+        PeriodicExportDue {
+            metrics: self.next_metrics.is_some_and(|due| now >= due),
+            events: self.next_events.is_some_and(|due| now >= due),
+        }
+    }
+
+    /// Return which signals are due at `now` and re-baseline their next deadlines.
+    pub fn advance(&mut self, now: f64) -> PeriodicExportDue {
+        let due = self.due(now);
+        if due.metrics {
+            self.next_metrics = Some(now + self.metrics_interval_seconds);
+        }
+        if due.events {
+            self.next_events = Some(now + self.events_interval_seconds);
+        }
+        due
+    }
+
+    pub fn next_due(&self) -> Option<f64> {
+        match (self.next_metrics, self.next_events) {
+            (Some(metrics), Some(events)) => Some(metrics.min(events)),
+            (Some(metrics), None) => Some(metrics),
+            (None, Some(events)) => Some(events),
+            (None, None) => None,
+        }
+    }
+
+    pub fn seconds_until_next(&self, now: f64) -> Option<f64> {
+        self.next_due().map(|due| (due - now).max(0.0))
+    }
+}
+
+#[derive(Clone)]
+struct PeriodicCore {
+    enabled: bool,
+    metrics_enabled: bool,
+    diagnostics_on: bool,
+    exporter: Option<Arc<dyn OtlpExporter>>,
+    emitter: Option<Arc<MonitoringEmitter>>,
+    snapshot_provider: Option<SnapshotProvider>,
+}
+
+fn export_metrics_guarded(exporter: &Arc<dyn OtlpExporter>, metrics: &[MetricSignal]) -> usize {
+    if metrics.is_empty() {
+        return 0;
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        exporter.export_metrics(metrics)
+    })) {
+        Ok(Ok(count)) => count.min(metrics.len()),
+        Ok(Err(_)) | Err(_) => 0,
+    }
+}
+
+impl PeriodicCore {
+    fn tick(&self, now: f64, state: &mut PeriodicExportState) -> PeriodicExportOutcome {
+        let due = state.advance(now);
+        let mut outcome = PeriodicExportOutcome {
+            due,
+            ..PeriodicExportOutcome::default()
+        };
+        if !self.enabled || !(due.metrics || due.events) {
+            return outcome;
+        }
+        let metrics_due = due.metrics && self.metrics_enabled;
+        let events_due = due.events && self.diagnostics_on;
+        if !metrics_due && !events_due {
+            return outcome;
+        }
+        let Some(provider) = &self.snapshot_provider else {
+            return outcome;
+        };
+        let snapshot = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider())) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return outcome,
+        };
+        if metrics_due && let Some(exporter) = &self.exporter {
+            outcome.metrics_exported = export_metrics_guarded(exporter, &snapshot.metrics);
+        }
+        if events_due && let Some(emitter) = &self.emitter {
+            for event in snapshot.events {
+                if emitter.emit(event) {
+                    outcome.events_emitted += 1;
+                }
+            }
+        }
+        outcome
+    }
+}
+
+/// Cloneable periodic driver hosts can own on a background thread without holding the runtime
+/// lock. `tick(now)` performs due metric snapshots and diagnostics event emission.
+pub struct PeriodicExporter {
+    core: PeriodicCore,
+    state: PeriodicExportState,
+}
+
+impl PeriodicExporter {
+    pub fn tick(&mut self, now: f64) -> PeriodicExportOutcome {
+        self.core.tick(now, &mut self.state)
+    }
+
+    pub fn state(&self) -> &PeriodicExportState {
+        &self.state
+    }
+
+    pub fn next_due(&self) -> Option<f64> {
+        self.state.next_due()
+    }
+
+    pub fn seconds_until_next(&self, now: f64) -> Option<f64> {
+        self.state.seconds_until_next(now)
+    }
+}
+
 /// Standalone monitored runtime: attaches OTLP span/log subscribers and owns one injected metrics
 /// exporter. `enabled=false` with a reason on disabled config or unavailable exporter.
 pub struct MonitoringRuntime {
@@ -716,6 +1027,8 @@ pub struct MonitoringRuntime {
     log_streamer: Option<Arc<DiagnosticLogStreamer>>,
     log_callback: Option<Subscriber>,
     streamer: Option<Arc<OtlpStreamer>>,
+    config: Value,
+    snapshot_provider: Option<SnapshotProvider>,
 }
 
 impl MonitoringRuntime {
@@ -731,6 +1044,8 @@ impl MonitoringRuntime {
             log_streamer: None,
             log_callback: None,
             streamer: None,
+            config: Value::Null,
+            snapshot_provider: None,
         }
     }
 
@@ -748,7 +1063,7 @@ impl MonitoringRuntime {
         config: &Value,
         exporter: Option<Arc<dyn OtlpExporter>>,
         emitter: &Arc<MonitoringEmitter>,
-        snapshot_provider: Option<Arc<dyn Fn() -> GatewayHealthSnapshot + Send + Sync>>,
+        snapshot_provider: Option<SnapshotProvider>,
     ) -> Self {
         if !gateway_export_enabled(config) {
             return Self::disabled("disabled");
@@ -770,6 +1085,8 @@ impl MonitoringRuntime {
             log_streamer: None,
             log_callback: None,
             streamer: None,
+            config: config.clone(),
+            snapshot_provider: snapshot_provider.clone(),
         };
         if diagnostics_on {
             let filter: EventFilter = gateway_health_event_filter();
@@ -810,11 +1127,34 @@ impl MonitoringRuntime {
         let Some(exporter) = &self.exporter else {
             return 0;
         };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            exporter.export_metrics(&snapshot.metrics)
-        })) {
-            Ok(Ok(count)) => count.min(snapshot.metrics.len()),
-            Ok(Err(_)) | Err(_) => 0,
+        export_metrics_guarded(exporter, &snapshot.metrics)
+    }
+
+    fn periodic_core(&self) -> PeriodicCore {
+        PeriodicCore {
+            enabled: self.enabled,
+            metrics_enabled: self.metrics_enabled,
+            diagnostics_on: self.diagnostic_events_enabled,
+            exporter: self.exporter.clone(),
+            emitter: self.emitter.clone(),
+            snapshot_provider: self.snapshot_provider.clone(),
+        }
+    }
+
+    /// Deterministic periodic tick driven by a host/test clock in unix seconds.
+    pub fn tick_periodic(
+        &self,
+        now: f64,
+        state: &mut PeriodicExportState,
+    ) -> PeriodicExportOutcome {
+        self.periodic_core().tick(now, state)
+    }
+
+    /// Build the periodic driver for the host background worker / deterministic tests.
+    pub fn periodic_exporter(&self, now: f64) -> PeriodicExporter {
+        PeriodicExporter {
+            core: self.periodic_core(),
+            state: PeriodicExportState::from_config(&self.config, now),
         }
     }
 
@@ -1043,5 +1383,218 @@ mod tests {
         assert!(names.contains(&"platform.fatal"), "{names:?}");
         assert_eq!(events[0]["old_state"], "starting");
         assert_eq!(events[0]["new_state"], "running");
+    }
+
+    struct TestCronReader;
+    impl super::super::cron_health::CronHealthReader for TestCronReader {
+        fn ticker_heartbeat_age(&self) -> Result<Option<f64>, String> {
+            Ok(Some(1.0))
+        }
+        fn ticker_success_age(&self) -> Result<Option<f64>, String> {
+            Ok(Some(2.0))
+        }
+        fn catch_up_occurrences(&self) -> Result<u64, String> {
+            Ok(3)
+        }
+        fn running_jobs(&self) -> Result<u64, String> {
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn extended_snapshot_gauges_all_register_in_observable_vocabulary() {
+        let mut snapshot = build_gateway_health_snapshot(
+            &json!({"gateway_state": "running"}),
+            true,
+            "default",
+            "install",
+            "1.0",
+            "manual",
+        );
+        let cron = super::super::cron_health::build_cron_health_snapshot(&TestCronReader);
+        let memory = MemoryHealthStatus::default();
+        extend_gateway_health_snapshot(
+            &mut snapshot,
+            HealthSnapshotExtras {
+                memory: Some(&memory),
+                cron: Some(&cron),
+                background_work: 2,
+                background_delegations: 1,
+            },
+        );
+        let names: Vec<&str> = snapshot
+            .metrics
+            .iter()
+            .map(|metric| metric.name.as_str())
+            .collect();
+        for required in [
+            "hermes.gateway.background_work",
+            "hermes.gateway.background_delegations",
+            PREVIOUS_EXIT_METRIC,
+            MEMORY_PRESSURE_METRIC,
+            "hermes.cron.jobs.enabled",
+            "hermes.cron.jobs.overdue",
+            "hermes.cron.store.writable",
+        ] {
+            assert!(names.contains(&required), "missing {required}: {names:?}");
+        }
+        for name in &names {
+            assert!(
+                OBSERVABLE_METRIC_NAMES.contains(name),
+                "{name} is not registered in OBSERVABLE_METRIC_NAMES"
+            );
+        }
+        let background = snapshot
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "hermes.gateway.background_work")
+            .unwrap();
+        assert_eq!(background.value, 2.0);
+        assert!(background.attributes.contains_key("service.instance.id"));
+        let cron_metric = snapshot
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "hermes.cron.jobs.enabled")
+            .unwrap();
+        assert!(cron_metric.attributes.is_empty());
+    }
+
+    #[test]
+    fn gateway_log_bridge_is_allowlisted_content_free_and_gateway_only() {
+        let event = gateway_log_event(
+            "hermes_agent.gateway.platforms.slack",
+            "WARNING",
+            "auth failed for alice@example.com Bearer top-secret-token-0123456789",
+            "coder",
+            "1.2.3",
+        )
+        .unwrap();
+        assert_eq!(event["event"], "gateway_diagnostic");
+        assert_eq!(event["name"], "gateway.log.warning");
+        assert_eq!(event["subsystem"], "platform.slack");
+        assert_eq!(event["platform"], "slack");
+        assert_eq!(event["error_class"], "auth_failed");
+        assert_eq!(event["error_code"], "auth_failed");
+        assert_eq!(event["severity"], "warning");
+        assert_eq!(event["source_logger"], json!("gateway.platforms.slack"));
+        let serialized = event.to_string();
+        assert!(!serialized.contains("alice@example.com"), "{serialized}");
+        assert!(!serialized.contains("top-secret-token"), "{serialized}");
+        assert!(event["ts_ns"].as_u64().unwrap() > 0);
+
+        assert!(gateway_log_event("gateway.run", "INFO", "hello", "p", "1").is_none());
+        assert!(gateway_log_event("cron.scheduler", "ERROR", "boom", "p", "1").is_none());
+        assert!(gateway_log_event("gateway", "ERROR", "timeout", "p", "1").is_some());
+    }
+
+    #[test]
+    fn periodic_exporter_exports_on_intervals_and_never_sleeps() {
+        let config = json!({
+            "monitoring": {
+                "install_id": "test-install",
+                "export": {"otlp": {"enabled": true, "endpoint": "http://127.0.0.1:4318/v1/traces"}},
+                "gateway_health_export": {
+                    "enabled": true,
+                    "metrics_enabled": true,
+                    "diagnostic_events_enabled": true,
+                    "export_interval_seconds": 60,
+                    "logs_export_interval_seconds": 5
+                }
+            }
+        });
+        let emitter = Arc::new(MonitoringEmitter::new(true));
+        let recorder = Arc::new(Recorder::default());
+        let exporter: Arc<dyn OtlpExporter> = recorder.clone();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let provider: SnapshotProvider = Arc::new(move || {
+            calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            build_gateway_health_snapshot(
+                &json!({"gateway_state": "running"}),
+                true,
+                "coder",
+                "test-install",
+                "1.0",
+                "manual",
+            )
+        });
+        let runtime = MonitoringRuntime::start_with_snapshot(
+            &config,
+            Some(exporter),
+            &emitter,
+            Some(provider),
+        );
+        // Initial snapshot exported once at start.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let mut periodic = runtime.periodic_exporter(1000.0);
+        assert_eq!(periodic.next_due(), Some(1005.0));
+
+        let before = periodic.tick(1004.9);
+        assert!(!before.due.metrics && !before.due.events);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 5 s diagnostic event snapshot (no metrics yet).
+        let events_only = periodic.tick(1005.0);
+        assert!(!events_only.due.metrics && events_only.due.events);
+        assert_eq!(events_only.metrics_exported, 0);
+        assert!(events_only.events_emitted >= 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(emitter.flush(std::time::Duration::from_secs(2)));
+
+        // 60 s metrics snapshot + events (5 s deadline re-baselined from 1005 to 1010 etc; at
+        // 1060 both deadlines are due because the host did not tick in between).
+        let both = periodic.tick(1060.0);
+        assert!(both.due.metrics && both.due.events);
+        assert!(both.metrics_exported >= 1);
+        assert!(both.events_emitted >= 1);
+        assert_eq!(periodic.state().metrics_interval_seconds, 60.0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let idle = periodic.tick(1061.0);
+        assert!(!idle.due.metrics && !idle.due.events);
+        assert_eq!(idle.metrics_exported, 0);
+        runtime.periodic_exporter(0.0);
+    }
+
+    #[test]
+    fn periodic_state_clamps_intervals_and_handles_panicking_provider() {
+        let config = json!({
+            "monitoring": {
+                "export": {"otlp": {"enabled": true, "endpoint": "http://127.0.0.1:1"}},
+                "gateway_health_export": {
+                    "enabled": true,
+                    "export_interval_seconds": 1,
+                    "logs_export_interval_seconds": -4
+                }
+            }
+        });
+        let state = PeriodicExportState::from_config(&config, 0.0);
+        assert_eq!(state.metrics_interval_seconds, 5.0);
+        assert_eq!(state.events_interval_seconds, 5.0);
+        assert_eq!(state.seconds_until_next(0.0), Some(5.0));
+        let disabled = json!({"monitoring": {"gateway_health_export": {
+            "metrics_enabled": false,
+            "diagnostic_events_enabled": false
+        }}});
+        let disabled_state = PeriodicExportState::from_config(&disabled, 0.0);
+        assert_eq!(disabled_state.next_due(), None);
+
+        let recorder = Arc::new(Recorder::default());
+        let exporter: Arc<dyn OtlpExporter> = recorder.clone();
+        let emitter = Arc::new(MonitoringEmitter::new(true));
+        let provider: SnapshotProvider = Arc::new(|| panic!("snapshot exploded"));
+        let runtime = MonitoringRuntime::start_with_snapshot(
+            &config,
+            Some(exporter),
+            &emitter,
+            Some(provider),
+        );
+        let mut periodic = runtime.periodic_exporter(0.0);
+        let outcome = periodic.tick(5.0);
+        assert!(outcome.due.metrics && outcome.due.events);
+        // Start's initial provider panic returned the default empty snapshot; the periodic
+        // provider panic also exports nothing.
+        assert_eq!(outcome.metrics_exported, 0);
+        assert_eq!(outcome.events_emitted, 0);
     }
 }

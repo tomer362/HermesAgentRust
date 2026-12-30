@@ -32,6 +32,7 @@ pub mod image_generate;
 pub mod image_krea;
 pub mod kanban;
 pub mod kanban_goal;
+pub mod learning;
 pub mod lint;
 pub mod lsp;
 pub mod lsp_diagnostics;

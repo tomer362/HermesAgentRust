@@ -89,7 +89,36 @@ pub fn append_with_limits(
         .open(&path)
         .with_context(|| format!("open {}", path.display()))?;
     file.write_all(line.as_bytes())
-        .with_context(|| format!("append {}", path.display()))
+        .with_context(|| format!("append {}", path.display()))?;
+    let normalized_level = level.trim().to_ascii_uppercase();
+    if matches!(normalized_level.as_str(), "WARNING" | "ERROR" | "CRITICAL")
+        && (name == "gateway" || name.starts_with("gateway."))
+    {
+        let profile = if root
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|parent| parent.to_str())
+            == Some("profiles")
+        {
+            root.file_name()
+                .and_then(|file| file.to_str())
+                .filter(|file| !file.is_empty())
+                .unwrap_or("default")
+                .to_owned()
+        } else {
+            "default".to_owned()
+        };
+        // Bridge gateway-owned warning/error records into the monitoring diagnostic plane
+        // (upstream `GatewayDiagnosticLogHandler`); dormant until a monitoring subscriber exists.
+        hermes_runtime::monitoring::emit_gateway_log_event(
+            name,
+            &normalized_level,
+            &message,
+            &profile,
+            crate::VERSION,
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

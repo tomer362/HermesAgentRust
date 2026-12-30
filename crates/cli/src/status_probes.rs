@@ -991,6 +991,66 @@ pub(crate) async fn probe_platforms(
     rows
 }
 
+/// Bounded LM Studio native `/api/v1/models` reachability probe used by `hermes status --full`'s
+/// `API-Key Providers` section when LM Studio is the effective provider. The base URL follows
+/// `model.base_url` -> `LM_BASE_URL` -> `http://127.0.0.1:1234/v1`; 401/403 is reported as auth
+/// rejection, an empty model list as reachable (`0 model(s)`).
+pub(crate) async fn probe_lmstudio(
+    root: &Path,
+    config: &Value,
+    env: &ProfileEnv,
+    runner: &dyn ProbeRunner,
+    timeout: Duration,
+) -> ProbeRow {
+    let base = config_string(config, "model.base_url")
+        .or_else(|| env_value(env, "LM_BASE_URL"))
+        .unwrap_or_else(|| "http://127.0.0.1:1234/v1".to_owned());
+    let base = base.trim().trim_end_matches('/').to_owned();
+    let safe_base = sanitize_detail(&base, &[]);
+    let api_key = env_value(env, "LM_API_KEY")
+        .or_else(|| pool_secret(root, "lmstudio"))
+        .unwrap_or_default();
+    let unreachable = || {
+        ProbeRow::new(
+            "LM Studio",
+            ProbeStatus::Fail,
+            format!("unreachable at {safe_base}"),
+        )
+    };
+    let Some(server_root) = hermes_providers::endpoint_probe::lmstudio_server_root(&base) else {
+        return unreachable();
+    };
+    let mut request = ProbeRequest::get(format!("{server_root}/api/v1/models"))
+        .header("User-Agent", status_user_agent());
+    if !api_key.is_empty() {
+        request = request.header("Authorization", format!("Bearer {api_key}"));
+    }
+    let timeout = timeout.min(Duration::from_secs_f64(1.5));
+    match execute_bounded(runner, request, timeout).await {
+        Ok(response) if auth_rejected(response.status) => ProbeRow::new(
+            "LM Studio",
+            ProbeStatus::Fail,
+            "auth rejected \u{2014} set LM_API_KEY",
+        ),
+        Ok(response) if (200..300).contains(&response.status) => {
+            let Some(payload) = json_body(&response) else {
+                return unreachable();
+            };
+            let Some(models) =
+                hermes_providers::endpoint_probe::parse_lmstudio_models_payload(&payload)
+            else {
+                return unreachable();
+            };
+            ProbeRow::new(
+                "LM Studio",
+                ProbeStatus::Ok,
+                format!("reachable ({} model(s)) at {safe_base}", models.len()),
+            )
+        }
+        Ok(_) | Err(_) => unreachable(),
+    }
+}
+
 /// Complete local + optional deep probe report consumed by `status_cmd`.
 #[derive(Clone, Debug)]
 pub(crate) struct ProbeReport {
@@ -1649,5 +1709,72 @@ mod tests {
             "{}",
             requests[2]
         );
+    }
+
+    #[tokio::test]
+    async fn lmstudio_probe_reports_reachable_empty_auth_and_unreachable_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = doc::parse_document(
+            "model:\n  provider: lmstudio\n  base_url: http://127.0.0.1:1234/v1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "LM_API_KEY=lm-secret-key\nLM_BASE_URL=http://127.0.0.1:1234/v1\n",
+        )
+        .unwrap();
+        let env = ProfileEnv::load(dir.path());
+
+        let runner = ScriptedRunner::with(vec![Ok(ProbeResponse {
+            status: 200,
+            body: r#"{"models":[{"key":"llama-3"},{"key":"embed","type":"embedding"},{"id":"coder"}]}"#.to_owned(),
+        })]);
+        let row = probe_lmstudio(dir.path(), &config, &env, &runner, Duration::from_secs(5)).await;
+        assert_eq!(row.status, ProbeStatus::Ok);
+        assert_eq!(
+            row.detail,
+            "reachable (2 model(s)) at http://127.0.0.1:1234/v1"
+        );
+        let requests = runner.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url, "http://127.0.0.1:1234/api/v1/models");
+        assert!(
+            requests[0].headers.iter().any(|(name, value)| {
+                name == "Authorization" && value == "Bearer lm-secret-key"
+            })
+        );
+
+        let empty = ScriptedRunner::with(vec![Ok(ProbeResponse {
+            status: 200,
+            body: r#"{"models":[]}"#.to_owned(),
+        })]);
+        let row = probe_lmstudio(dir.path(), &config, &env, &empty, Duration::from_secs(5)).await;
+        assert_eq!(row.status, ProbeStatus::Ok);
+        assert_eq!(
+            row.detail,
+            "reachable (0 model(s)) at http://127.0.0.1:1234/v1"
+        );
+
+        let denied = ScriptedRunner::with(vec![Ok(ProbeResponse {
+            status: 401,
+            body: "{}".to_owned(),
+        })]);
+        let row = probe_lmstudio(dir.path(), &config, &env, &denied, Duration::from_secs(5)).await;
+        assert_eq!(row.status, ProbeStatus::Fail);
+        assert_eq!(row.detail, "auth rejected \u{2014} set LM_API_KEY");
+        assert!(!row.rendered().contains("lm-secret-key"));
+
+        let unreachable = ScriptedRunner::with(vec![Err(ProbeError::Timeout)]);
+        let row = probe_lmstudio(
+            dir.path(),
+            &config,
+            &env,
+            &unreachable,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(row.status, ProbeStatus::Fail);
+        assert_eq!(row.detail, "unreachable at http://127.0.0.1:1234/v1");
+        assert!(!row.rendered().contains("lm-secret-key"));
     }
 }

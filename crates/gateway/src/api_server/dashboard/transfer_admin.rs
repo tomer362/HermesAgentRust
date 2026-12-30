@@ -819,7 +819,7 @@ pub(super) async fn append_transfer_chunk(
     }
 }
 
-fn looks_like_zip(path: &Path) -> bool {
+pub(super) fn looks_like_zip(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };

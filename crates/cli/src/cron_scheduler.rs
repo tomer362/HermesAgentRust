@@ -376,6 +376,31 @@ fn jobs_path(root: &Path) -> PathBuf {
     root.join("cron").join("jobs.json")
 }
 
+/// Project one durable execution row onto the content-free monitoring plane (opaque job key,
+/// status/duration/delivery outcome/error class only). Terminal rows flush synchronously inside
+/// `emit_execution_state`; without monitoring subscribers this is a dormant no-op.
+fn emit_execution_monitoring(row: Option<&hermes_sqlite::CronExecution>) {
+    let Some(row) = row else {
+        return;
+    };
+    let record = json!({
+        "id": row.id,
+        "job_id": row.job_id,
+        "source": row.source,
+        "status": row.status,
+        "claimed_at": row.claimed_at,
+        "started_at": row.started_at,
+        "finished_at": row.finished_at,
+        "error": row.error,
+        "delivery_outcome": row.delivery_outcome,
+        "scheduled_instant": row.scheduled_instant,
+    });
+    let _ = hermes_runtime::monitoring::emit_execution_state(
+        Some(&record),
+        row.delivery_outcome.as_deref(),
+    );
+}
+
 fn read_doc(root: &Path) -> Result<Value> {
     cron_list::read_jobs(root)?;
     Ok(serde_json::from_slice(
@@ -1935,7 +1960,8 @@ fn record_missed_lines(
         detail.push_str("; counting stopped at 1000");
     }
     let pid = i64::from(std::process::id());
-    ctx.executions
+    let missed = ctx
+        .executions
         .record_missed(
             id,
             count,
@@ -1947,6 +1973,7 @@ fn record_missed_lines(
             &ctx.now.to_rfc3339_opts(SecondsFormat::Micros, true),
         )
         .map_err(cron_run::adapter)?;
+    emit_execution_monitoring(missed.as_ref());
     Ok(())
 }
 
@@ -3231,7 +3258,9 @@ async fn job(
             &ctx.now.to_rfc3339_opts(SecondsFormat::Micros, true),
         )
         .map_err(cron_run::adapter)?;
-    ctx.executions
+    emit_execution_monitoring(Some(&execution));
+    let running = ctx
+        .executions
         .mark_running(
             &execution.id,
             process_id(),
@@ -3239,6 +3268,7 @@ async fn job(
             &ctx.now.to_rfc3339_opts(SecondsFormat::Micros, true),
         )
         .map_err(cron_run::adapter)?;
+    emit_execution_monitoring(running.as_ref());
 
     let cancel = CancellationToken::new();
     let watcher = spawn_claim_watcher(
@@ -3448,16 +3478,21 @@ async fn job(
     } else {
         Some(disposition.as_str())
     };
-    let _ = ctx.executions.finish(
-        &execution.id,
-        process_id(),
-        pid,
-        success,
-        error_detail,
-        verdict.cancelled(),
-        delivery_outcome,
-        &ctx.now.to_rfc3339_opts(SecondsFormat::Micros, true),
-    );
+    let finished = ctx
+        .executions
+        .finish(
+            &execution.id,
+            process_id(),
+            pid,
+            success,
+            error_detail,
+            verdict.cancelled(),
+            delivery_outcome,
+            &ctx.now.to_rfc3339_opts(SecondsFormat::Micros, true),
+        )
+        .ok()
+        .flatten();
+    emit_execution_monitoring(finished.as_ref());
 
     match &verdict {
         Verdict::Success { .. } => ctx.log(

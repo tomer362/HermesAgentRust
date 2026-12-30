@@ -14,6 +14,22 @@ connectivity probes. It does not touch `PORT_SPEC`.
     `NOUS_API_KEY`, guest connector tokens and the provider credential pool without network I/O;
     lists managed tool selections (`web`, `image_gen`, `video_gen`, `tts`, `stt`, `browser`) from
     config; and marks the gateway as "not probed (run `hermes status --deep`)".
+  - `◆ Auth Providers` renders `OpenAI Codex`, `Qwen OAuth`, `MiniMax OAuth`, `xAI OAuth` and
+    `Nous Portal` login rows with read-only detail lines (`Auth file:`, `Refreshed:`, `Portal
+    URL:`, `Access exp:`, `Key exp:`, `Refresh:`, MiniMax `Region:` and logged-out `Error:`),
+    never printing credential values or tokens.
+  - `◆ API-Key Providers` lists `Z.AI / GLM`, `Kimi / Moonshot`, `StepFun Step Plan`, `MiniMax`,
+    `MiniMax (China)` and `DeepInfra` configured/not-configured rows (env or credential pool).
+    When LM Studio is the effective provider, the `LM Studio` row probes its native
+    `/api/v1/models` endpoint through the existing bounded `ProbeRunner` seam (base from
+    `model.base_url` -> `LM_BASE_URL` -> `http://127.0.0.1:1234/v1`, 1.5s cap): reachable with
+    model count (including `0 model(s)`), auth rejected on 401/403 (`set LM_API_KEY`), or
+    unreachable; no token or transport secret is rendered.
+  - `◆ Messaging Platforms` lists every port platform sorted by label with the gateway verdict
+    (`✓ configured` / `✗ not configured`) and `(home: <chat_id>)` when
+    `platforms.<name>.home_channel.chat_id` is set; the one-screen summary line is unchanged.
+  - The full report ends with the upstream dim footer (`Run 'hermes doctor' ...`,
+    `Run 'hermes setup' ...`).
 - **Deep probes (`--deep`, which implies the full report)**:
   - `OpenRouter:` calls the model-list endpoint with the configured key (env or pool) and reports
     `no key configured`, `reachable`, `error (HTTP N)` or a redacted error.
@@ -49,18 +65,24 @@ connectivity probes. It does not touch `PORT_SPEC`.
   statuses, missing rows, redaction), transport/timeout classification and 160-char truncation,
   OpenRouter statuses and missing key, local Nous state / guest token / explicit gateway token,
   gateway entitlement statuses and 401 handling, local-vs-deep report seam, config-backed and
-  pool-backed platform credentials, pending-runner timeout bound, and a loopback HTTP server
-  driving `HttpRunner` through OpenRouter, Portal and Telegram probes with secret redaction.
+  pool-backed platform credentials, pending-runner timeout bound, LM Studio probe rows
+  (reachable/embedding-filtered, empty-listing reachable, auth rejected, timeout/unreachable,
+  bearer header, secret redaction), and a loopback HTTP server driving `HttpRunner` through
+  OpenRouter, Portal and Telegram probes with secret redaction.
 - `status_cli::{full_status_reports_local_nous_tool_gateway_state_without_secrets,
-  deep_status_uses_bounded_loopback_probes_for_nous_openrouter_and_platforms}` cover the CLI
-  output and loopback behavior end to end without external network access.
+  deep_status_uses_bounded_loopback_probes_for_nous_openrouter_and_platforms,
+  full_status_reports_apikey_providers_messaging_verdicts_oauth_details_and_footer,
+  full_status_probes_lmstudio_via_bounded_loopback_request_when_active}` cover the CLI output
+  and loopback behavior end to end without external network access.
 
 ## Remaining gaps
 
-- `hermes status` still does not port upstream's `◆ Messaging Platforms` gateway verdict rows,
-  API-key-provider detail rows (e.g. live LM Studio probe), the footer, config drift checks,
-  OAuth provider detail rows or plugin-registered platform/terminal probes. PID/lock liveness
-  remains outside this slice.
-- Platform probes cover only the four platforms with a bounded HTTP check here; other platform
-  plugins stay skipped rows.
+- `hermes status` still does not port upstream's full gateway runtime-manager verdict rows
+  (systemd/launchd/multiplexer service state), API-key-provider detail beyond LM Studio
+  (e.g. live OpenRouter/Anthropic API connectivity probes are doctor `--live` territory),
+  config drift checks, OAuth refresh/token probes or plugin-registered platform/terminal
+  probes. PID/lock liveness remains outside this slice.
+- Platform connection probes cover only the four platforms with a bounded HTTP check here; other
+  platform plugins stay skipped rows, and the Messaging Platforms full-report rows derive from
+  env/config enablement rather than a live gateway connected-platforms snapshot.
 - `--deep` probes are sequential (no parallel fan-out).

@@ -91,10 +91,15 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
     become diagnostics, bad bases degrade to no inheritance) and exposes
     `PluginHost::auxiliary_task_registrations()` for the dashboard auxiliary-task routes.
   - `register_redaction_patterns(patterns)` additively registers credential-token regexes with
-    the host redactor (validated, source-keyed by plugin, removed on host shutdown) and
-    `redact_text(text, force=False)` scrubs through the host redactor using the profile's
-    `security.redact_secrets` preference unless forced. `PluginHost` exposes both through nested
-    host requests from the external Python worker.
+    the host redactor (validated, source-keyed by plugin, removed on `PluginHost::unload_plugin`,
+    reload, and shutdown), `redact_text(text, force=False)` scrubs through the host redactor with
+    upstream `file_read`/`secret_file`/strict URL-credential options (profile
+    `security.redact_secrets` preference unless forced; host failures fail closed to
+    `[redaction-unavailable]`), and `has_capability(capability)` probes host consent
+    (`granted_capabilities`, legacy `allow_*` keys, bundled `tools.override`; unknown/error fail
+    closed). `PluginHost` exposes all three through nested host requests from the external
+    Python worker, and `PluginHost::unload_plugin` runs worker `on_unload` callbacks and drops
+    the plugin's host registrations and redaction patterns.
   - **Static isolation audit** (`plugins::isolation`): `audit_plugin_dir` classifies
     host/in_process/portable without importing code (manifest kind, dashboard streaming markers,
     Hermes imports/monkeypatching/direct registry calls, unsupported/skipped ctx methods,
@@ -260,8 +265,9 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `register_system_prompt_section`, middleware, commands, skills, data providers, object provider
   descriptors, `ctx.state`/events and `ctx.get_config`/`ctx.dispatch_tool`. Plugin static isolation
   audit is line-based (no Python AST) and cannot report unparseable Python files like upstream's
-  SyntaxError note; unload cleanup of redaction patterns runs at host shutdown (per-plugin unload
-  is not exposed by this bounded host API).
+  SyntaxError note; unload cleanup of redaction patterns and per-plugin host unload are ported
+  (`PluginHost::unload_plugin`), while live class/ABC adaptation of provider proxies remains
+  bounded to worker-side descriptors.
 - **Hook integration coverage**: the native `run_turn` loop fires the documented pre/post tool,
   pre/post LLM-turn and session hooks through `TurnHooks`, and CLI/gateway/RPC/ACP turns load
   `ProfileHookRuntime` (plugin host + shell hooks) into their model routes. Gateway messaging

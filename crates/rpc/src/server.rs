@@ -117,6 +117,14 @@ pub(crate) fn param_string(params: &Map<String, Value>, key: &str) -> String {
         .unwrap_or_default()
 }
 
+fn prompt_status_response(status: &str, include_admission_id: bool, admission_id: &str) -> Value {
+    if include_admission_id {
+        json!({"status": status, "admission_id": admission_id})
+    } else {
+        json!({"status": status})
+    }
+}
+
 pub(crate) fn live_running(session: &Arc<LiveSession>) -> bool {
     lock(&session.state).running
 }
@@ -213,8 +221,9 @@ fn resolve_cwd(raw: &str) -> Result<String, RpcError> {
 
 #[derive(Clone)]
 pub(crate) struct QueuedPrompt {
-    text: String,
-    peer_id: Option<u64>,
+    pub(crate) text: String,
+    pub(crate) peer_id: Option<u64>,
+    pub(crate) admission_id: String,
 }
 
 enum TurnEnd {
@@ -249,6 +258,8 @@ pub(crate) struct LiveState {
     pub(crate) cols: u32,
     pub(crate) subscriptions: HashMap<u64, String>,
     pub(crate) next_subscription: u64,
+    pub(crate) current_admission_id: Option<String>,
+    pub(crate) current_generation: Option<i64>,
 }
 
 pub(crate) struct LiveSession {
@@ -300,6 +311,9 @@ pub(crate) struct Inner {
     pub(crate) cli_executor: Mutex<Option<Arc<dyn crate::cli_ops::CliExecutor>>>,
     pub(crate) battery_backend: Mutex<Arc<dyn crate::host::BatteryBackend>>,
     pub(crate) env_cache: Mutex<HashMap<PathBuf, BTreeMap<String, String>>>,
+    pub(crate) pet_state: Mutex<crate::pets::PetRuntimeState>,
+    pub(crate) pet_backend: Mutex<Arc<dyn crate::pets::PetBackend>>,
+    pub(crate) worker_probe: Mutex<Arc<dyn crate::workers::WorkerProcessProbe>>,
 }
 
 #[derive(Clone)]
@@ -403,6 +417,9 @@ impl RpcServer {
             cli_executor: Mutex::new(None),
             battery_backend: Mutex::new(Arc::new(crate::host::LocalBatteryBackend)),
             env_cache: Mutex::new(HashMap::new()),
+            pet_state: Mutex::new(crate::pets::PetRuntimeState::default()),
+            pet_backend: Mutex::new(Arc::new(crate::pets::UnavailablePetBackend)),
+            worker_probe: Mutex::new(Arc::new(crate::workers::LocalWorkerProcessProbe)),
         });
         // One idle poller per server instance; a Weak keeps it from pinning the server after
         // tests/hosts drop every handle.
@@ -606,6 +623,20 @@ impl RpcServer {
     /// Inject the host battery source used by `system.battery`.
     pub fn with_battery_backend(self, backend: Arc<dyn crate::host::BatteryBackend>) -> Self {
         *lock(&self.inner.battery_backend) = backend;
+        self
+    }
+
+    /// Inject the petdex/generation seam used by `pet.*` (manifest, install, thumb source,
+    /// generation/hatch). The default fails closed with no network/provider access.
+    pub fn with_pet_backend(self, backend: Arc<dyn crate::pets::PetBackend>) -> Self {
+        *lock(&self.inner.pet_backend) = backend;
+        self
+    }
+
+    /// Inject the managed-worker process proof used by `worker.*` (tests/hosts substitute a
+    /// deterministic claim check). The default verifies same-host pid liveness and start time.
+    pub fn with_worker_probe(self, probe: Arc<dyn crate::workers::WorkerProcessProbe>) -> Self {
+        *lock(&self.inner.worker_probe) = probe;
         self
     }
 
@@ -1316,6 +1347,54 @@ impl RpcServer {
                 }
                 result
             }
+            "learning.frames" | "learning.detail" | "learning.delete" | "learning.edit" => {
+                crate::learning::handle(&self.inner.profile_root, &request.method, params).await?
+            }
+            "inbox.list" | "inbox.read" => {
+                let root = self.profile_root_for_params(params)?;
+                crate::inbox::handle(&root, &request.method, params).await?
+            }
+            "prompt.receipt"
+            | "prompt.cancel"
+            | "prompt.resolve_unknown"
+            | "prompt.steer_queued"
+            | "prompt.replace_queued" => {
+                crate::admissions::handle(self, &request.method, params).await?
+            }
+            "worker.register" | "worker.adopt" | "worker.persist" => {
+                let probe = lock(&self.inner.worker_probe).clone();
+                crate::workers::handle(
+                    &self.inner.profile_root,
+                    self.inner.authority_epoch as i64,
+                    probe.as_ref(),
+                    &request.method,
+                    params,
+                )
+                .await?
+            }
+            "a2a.forward" => crate::producers::a2a_forward(self, peer, params).await?,
+            "kanban.run" => crate::producers::kanban_run(self, peer, params).await?,
+            method if method.starts_with("pet.") => {
+                let root = self.profile_root_for_params(params)?;
+                let backend = lock(&self.inner.pet_backend).clone();
+                let server = self.clone();
+                let emit = move |event: &str, payload: Value| {
+                    let _ = server.broadcast_global_event(event, payload);
+                };
+                crate::pets::handle(
+                    &root,
+                    &self.inner.profile_write_lock,
+                    method,
+                    params,
+                    &self.inner.pet_state,
+                    &backend,
+                    &emit,
+                )
+                .await?
+            }
+            "preview.restart" => {
+                return self.preview_restart(params, peer);
+            }
             "prompt.submit" => {
                 return self.prompt_submit(request, peer).await;
             }
@@ -1559,7 +1638,7 @@ impl RpcServer {
         }))
     }
 
-    fn subscribe(&self, peer: Option<&Peer>, session_id: &str) {
+    pub(crate) fn subscribe(&self, peer: Option<&Peer>, session_id: &str) {
         let Some(peer) = peer else {
             return;
         };
@@ -1796,6 +1875,8 @@ impl RpcServer {
                 "assistant": state.inflight_assistant,
                 "streaming": state.running,
                 "user": state.inflight_user.clone().unwrap_or_default(),
+                "admission_id": state.current_admission_id,
+                "execution_generation": state.current_generation,
             })
         } else {
             Value::Null
@@ -1803,7 +1884,12 @@ impl RpcServer {
         let queued = state
             .queued
             .front()
-            .map(|queued| json!({"user": queued.text}))
+            .map(|queued| {
+                json!({
+                    "user": queued.text,
+                    "admission_id": queued.admission_id,
+                })
+            })
             .unwrap_or(Value::Null);
         let subscription_id =
             if let Some(id) = peer.and_then(|peer| state.subscriptions.get(&peer.id).cloned()) {
@@ -2018,6 +2104,8 @@ impl RpcServer {
                     .unwrap_or(80),
                 subscriptions: HashMap::new(),
                 next_subscription: 0,
+                current_admission_id: None,
+                current_generation: None,
             }),
         });
         self.insert_live_session(id.clone(), Arc::clone(&session))?;
@@ -2230,6 +2318,8 @@ impl RpcServer {
                 cols: 80,
                 subscriptions: HashMap::new(),
                 next_subscription: 0,
+                current_admission_id: None,
+                current_generation: None,
             }),
         });
         self.insert_live_session(stored_id.clone(), Arc::clone(&session))?;
@@ -5855,9 +5945,14 @@ impl RpcServer {
         {
             return Ok(json!({"status": "not_interrupted", "interrupted": false}));
         }
-        let (cancel, platform, was_running) = {
+        let (cancel, platform, was_running, queued_ids, current_admission, current_generation) = {
             let mut state = lock(&session.state);
             state.last_active = now_secs();
+            let queued_ids: Vec<String> = state
+                .queued
+                .iter()
+                .map(|queued| queued.admission_id.clone())
+                .collect();
             state.queued.clear();
             let was_running = state.running;
             let cancel = if state.running {
@@ -5865,10 +5960,31 @@ impl RpcServer {
             } else {
                 None
             };
-            (cancel, state.source.clone(), was_running)
+            let current_admission = state.current_admission_id.clone();
+            let current_generation = state.current_generation;
+            (
+                cancel,
+                state.source.clone(),
+                was_running,
+                queued_ids,
+                current_admission,
+                current_generation,
+            )
         };
         if let Some(cancel) = cancel {
             cancel.cancel();
+        }
+        if !queued_ids.is_empty() || current_admission.is_some() {
+            let root = self.inner.profile_root.clone();
+            for id in queued_ids {
+                let _ = crate::admissions::cancel_queued(&root, &id);
+            }
+            if let Some(id) = current_admission {
+                let _ = crate::admissions::settle(&root, &id, "interrupted", None, None);
+            }
+            if let Some(generation) = current_generation {
+                let _ = crate::admissions::settle_steers(&root, &session.id, generation, false);
+            }
         }
         if was_running {
             let _ = self
@@ -5950,18 +6066,43 @@ impl RpcServer {
             .cancel_session(&session.id, "session_closed");
         self.emit_cancels(notices);
         lock(&self.inner.sessions).remove(&session_id);
-        let (platform, was_running) = {
+        let (platform, was_running, queued_ids, current_admission, current_generation) = {
             let mut state = lock(&session.state);
             let was_running = state.running;
             if let Some(cancel) = state.cancel.take() {
                 cancel.cancel();
             }
+            let queued_ids: Vec<String> = state
+                .queued
+                .iter()
+                .map(|queued| queued.admission_id.clone())
+                .collect();
             state.queued.clear();
             state.subscribers.clear();
             state.inflight_user = None;
             state.inflight_assistant.clear();
-            (state.source.clone(), was_running)
+            let current_admission = state.current_admission_id.take();
+            let current_generation = state.current_generation;
+            (
+                state.source.clone(),
+                was_running,
+                queued_ids,
+                current_admission,
+                current_generation,
+            )
         };
+        if !queued_ids.is_empty() || current_admission.is_some() {
+            let root = self.inner.profile_root.clone();
+            for id in queued_ids {
+                let _ = crate::admissions::cancel_queued(&root, &id);
+            }
+            if let Some(id) = current_admission {
+                let _ = crate::admissions::settle(&root, &id, "interrupted", None, None);
+            }
+            if let Some(generation) = current_generation {
+                let _ = crate::admissions::settle_steers(&root, &session.id, generation, false);
+            }
+        }
         self.inner.replay.forget_session(&session.id);
         let results = self
             .invoke_plugin_hook(
@@ -6200,6 +6341,168 @@ impl RpcServer {
             server.emit(&parent, &event, Some(Value::Object(payload)));
         });
         Ok((json!({ "task_id": task_id }), Some(action)))
+    }
+
+    fn preview_restart(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+    ) -> Result<(Value, Option<BoxFuture<'static, ()>>), RpcError> {
+        let session = self.resolve_live(params)?;
+        let url = param_string(params, "url");
+        if url.is_empty() {
+            return Err(RpcError::new(4012, "url required"));
+        }
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let context = params
+            .get("context")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let snapshot = lock(&session.state).messages.clone();
+        let history = crate::side_agent::render_history_for_side_question(&snapshot);
+        let has_history = !snapshot.is_empty();
+        let task_id = side_task_id("preview");
+        let parent = session.id.clone();
+        self.subscribe(peer, &parent);
+        let mut lines: Vec<String> = vec![
+            "The desktop preview pane cannot load a local server URL.".to_owned(),
+            format!("Preview URL: {}", url.trim()),
+            format!(
+                "Current working directory: {}",
+                if cwd.is_empty() { "(unknown)" } else { &cwd }
+            ),
+        ];
+        if !context.is_empty() {
+            lines.push(format!("Preview console:\n{context}"));
+        }
+        if has_history {
+            lines.push(
+                "The conversation history above is from the user's main session — including the commands you (the assistant) previously ran to start servers, edit files, or check ports. Use it to figure out exactly which server should be running at this Preview URL. The user did not start a brand new task; recover what they had working."
+                    .to_owned(),
+            );
+        }
+        for rule in [
+            "Restart exactly the app intended for the Preview URL, not Hermes Desktop itself.",
+            "The Preview URL and port are the target. Preserve that target unless you conclude it is impossible.",
+            "If the prior conversation shows a specific command that bound this URL/port, prefer re-running THAT exact command (in the same cwd) over guessing a new one.",
+            "First inspect what process, if any, owns the Preview URL port. If a stale server exists, inspect its cwd and prefer that cwd over the Hermes/Desktop process cwd.",
+            "The Current working directory is only a hint. Do not assume it is the preview app root when the port owner or files indicate another root.",
+            "If the console shows a module-script MIME error for src/main.tsx or similar, a static server is serving source files. Do not restart python -m http.server or any dumb static server for that app.",
+            "For module-script MIME failures, inspect package.json/vite config in the candidate app root and start the real dev server/bundler (for example npm/pnpm/yarn dev) so module transforms happen.",
+            "Before declaring success, verify the Preview URL responds with the intended app, not Hermes Desktop. If it serves Hermes/Desktop UI or another unrelated app, stop that process and report failure.",
+            "Do not modify files. Do not ask the user unless blocked.",
+            "Prefer existing project scripts or commands when they are clear.",
+            "If a stale process owns the needed port, handle it safely.",
+            "Start long-running servers detached/in the background, then return immediately.",
+            "Do not run a foreground dev server command that blocks this background task.",
+            "Keep the final response short: what command/server was started, or why it could not be restarted.",
+        ] {
+            lines.push(rule.to_owned());
+        }
+        if has_history {
+            lines.push(format!(
+                "Conversation transcript (snapshot):\n-----\n{history}\n-----"
+            ));
+        }
+        let user_prompt = lines.join("\n");
+        let server = self.clone();
+        let parent_for_action = parent.clone();
+        let task_for_action = task_id.clone();
+        let action: BoxFuture<'static, ()> = Box::pin(async move {
+            server.emit(
+                &parent_for_action,
+                "preview.restart.progress",
+                Some(json!({
+                    "task_id": task_for_action,
+                    "level": "info",
+                    "text": if has_history {
+                        format!(
+                            "Starting hidden restart agent (with {} parent-session messages of context)",
+                            snapshot.len()
+                        )
+                    } else {
+                        "Starting hidden restart agent".to_owned()
+                    },
+                })),
+            );
+            let runner: Arc<dyn SideAgentRunner> =
+                lock(&server.inner.side_agent).clone().unwrap_or_else(|| {
+                    Arc::new(AuxiliarySideAgent::new(server.inner.profile_root.clone()))
+                });
+            let answer = match runner
+                .run("preview_restart", &parent_for_action, None, &user_prompt)
+                .await
+            {
+                Ok(text) => text,
+                Err(error) => format!("error: {error}"),
+            };
+            server.emit(
+                &parent_for_action,
+                "preview.restart.complete",
+                Some(json!({"task_id": task_for_action, "text": answer})),
+            );
+        });
+        Ok((json!({"task_id": task_id}), Some(action)))
+    }
+
+    pub(crate) async fn ensure_live_producer_session(
+        &self,
+        id: &str,
+        source: &str,
+        title: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<Arc<LiveSession>, RpcError> {
+        if let Some(session) = self.live_session(id) {
+            return Ok(session);
+        }
+        let parsed: SessionId = id
+            .parse()
+            .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+        let root = self.inner.profile_root.clone();
+        let exists = {
+            let root = root.clone();
+            let id = parsed.as_str().to_owned();
+            tokio::task::spawn_blocking(move || hermes_sqlite::session_metadata_exists(&root, &id))
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+        };
+        if !exists {
+            hermes_sqlite::seed_session(
+                root.clone(),
+                hermes_sqlite::SeedSession {
+                    id: parsed.clone(),
+                    source: source.to_owned(),
+                    cwd: cwd.map(str::to_owned),
+                    title: title.map(str::to_owned),
+                    model: None,
+                    provider: None,
+                    parent_session_id: None,
+                    system_prompt: None,
+                    messages: Vec::new(),
+                    origin_json: None,
+                    profile_name: None,
+                },
+            )
+            .await
+            .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+        }
+        let mut params = Map::new();
+        params.insert("session_id".to_owned(), json!(id));
+        let _ = self.session_resume(&params, None).await?;
+        self.live_session(id).ok_or_else(|| {
+            RpcError::new(
+                SESSION_OPERATION_FAILED,
+                "could not attach producer session",
+            )
+        })
     }
 
     async fn session_delete(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -6489,6 +6792,8 @@ impl RpcServer {
                 cols: 80,
                 subscriptions: HashMap::new(),
                 next_subscription: 0,
+                current_admission_id: None,
+                current_generation: None,
             }),
         });
         self.insert_live_session(session.id.clone(), Arc::clone(&session))?;
@@ -7514,33 +7819,52 @@ impl RpcServer {
         &self,
         session: &Arc<LiveSession>,
     ) -> Option<(TurnRunRequest, CancellationToken)> {
+        let root = self.inner.profile_root.clone();
+        let epoch = self.inner.authority_epoch as i64;
+        let instance = self.inner.instance_id.clone();
         let (text, peer_id, cwd, source, title, model, provider, reasoning_effort, cancel, steer) = {
             let mut state = lock(&session.state);
             if state.running || state.cancel.is_some() {
                 return None;
             }
-            let queued = state.queued.pop_front()?;
-            let cancel = CancellationToken::new();
-            let steer = SteerQueue::default();
-            state.running = true;
-            state.turn_started_at = Some(now_secs());
-            state.last_active = now_secs();
-            state.cancel = Some(cancel.clone());
-            state.steer = Some(steer.clone());
-            state.inflight_user = Some(queued.text.clone());
-            state.inflight_assistant.clear();
-            (
-                queued.text,
-                queued.peer_id,
-                state.cwd.clone(),
-                state.source.clone(),
-                state.title.clone(),
-                state.model.clone(),
-                state.provider.clone(),
-                state.reasoning_effort.clone(),
-                cancel,
-                steer,
-            )
+            loop {
+                let queued = state.queued.pop_front()?;
+                let generation =
+                    crate::admissions::next_generation(&root, &session.id).unwrap_or(1);
+                let started = crate::admissions::start_queued(
+                    &root,
+                    &queued.admission_id,
+                    generation,
+                    epoch,
+                    &instance,
+                );
+                if matches!(started, Ok(None)) {
+                    continue;
+                }
+                let cancel = CancellationToken::new();
+                let steer = SteerQueue::default();
+                state.running = true;
+                state.turn_started_at = Some(now_secs());
+                state.last_active = now_secs();
+                state.cancel = Some(cancel.clone());
+                state.steer = Some(steer.clone());
+                state.inflight_user = Some(queued.text.clone());
+                state.inflight_assistant.clear();
+                state.current_admission_id = Some(queued.admission_id.clone());
+                state.current_generation = Some(generation);
+                break (
+                    queued.text,
+                    queued.peer_id,
+                    state.cwd.clone(),
+                    state.source.clone(),
+                    state.title.clone(),
+                    state.model.clone(),
+                    state.provider.clone(),
+                    state.reasoning_effort.clone(),
+                    cancel,
+                    steer,
+                );
+            }
         };
         let session_id = session.id.parse::<SessionId>().ok()?;
         let prompts = self.prompt_client_for(&session.id, peer_id);
@@ -7841,7 +8165,7 @@ impl RpcServer {
         Ok(json!({ "resolved": resolved }))
     }
 
-    async fn prompt_submit(
+    pub(crate) async fn prompt_submit(
         &self,
         request: &RpcRequest,
         peer: Option<&Peer>,
@@ -7877,29 +8201,116 @@ impl RpcServer {
         } else {
             format!("{}\n\n{text}", notices.join("\n\n"))
         };
+        let root = self.inner.profile_root.clone();
+        let epoch = self.inner.authority_epoch as i64;
+        let instance = self.inner.instance_id.clone();
+        let profile = {
+            let requested = param_string(params, "profile");
+            if requested.is_empty() {
+                crate::admissions::profile_name(&root)
+            } else {
+                requested
+            }
+        };
+        let caller_request_id = {
+            let submission_id = param_string(params, "submission_id");
+            if !submission_id.is_empty() {
+                submission_id
+            } else {
+                param_string(params, "input_id")
+            }
+        };
+        let caller_supplied = !caller_request_id.is_empty();
+        let request_id = if caller_supplied {
+            caller_request_id.clone()
+        } else {
+            uuid::Uuid::new_v4().simple().to_string()
+        };
+        let admission_id = request_id.clone();
+        if caller_supplied
+            && let Some(existing) =
+                crate::admissions::admission_by_request(&root, &session.id, &request_id)?
+        {
+            if existing.payload != crate::admissions::payload_for_text(&text) {
+                return Err(crate::protocol::refusal("admission_conflict"));
+            }
+            let status = if existing.status == "queued" {
+                "queued"
+            } else {
+                "streaming"
+            };
+            return Ok((
+                prompt_status_response(status, caller_supplied, &existing.admission_id),
+                None,
+            ));
+        }
         let busy_mode = self.busy_input_mode().await;
         let cancel = CancellationToken::new();
-        let (cwd, source, title, model, provider, reasoning_effort, steer) = {
+        let generation = crate::admissions::next_generation(&root, &session.id)?;
+        let (cwd, source, title, model, provider, reasoning_effort, steer, admission_id) = {
             let mut state = lock(&session.state);
             if state.running {
                 if param_flag(params, "queued") || busy_mode == "queue" {
                     if state.queued.len() >= 16 {
                         return Err(RpcError::new(SESSION_BUSY, "session busy"));
                     }
+                    let (row, _) = crate::admissions::admit_submission(
+                        &root,
+                        epoch,
+                        &instance,
+                        &session.id,
+                        &profile,
+                        &request_id,
+                        &admission_id,
+                        &text,
+                        "queued",
+                        None,
+                    )?;
+                    let id = row.admission_id.clone();
                     state.queued.push_back(QueuedPrompt {
                         text,
                         peer_id: peer.map(|peer| peer.id),
+                        admission_id: id.clone(),
                     });
-                    return Ok((json!({ "status": "queued" }), None));
+                    return Ok((prompt_status_response("queued", caller_supplied, &id), None));
                 }
                 if busy_mode == "steer"
                     && let Some(steer) = &state.steer
                     && steer.push(&text)
                 {
-                    return Ok((json!({ "status": "steered" }), None));
+                    let current_generation = state.current_generation;
+                    let (row, _) = crate::admissions::admit_terminal(
+                        &root,
+                        epoch,
+                        &instance,
+                        &session.id,
+                        &profile,
+                        &request_id,
+                        &admission_id,
+                        &text,
+                        "steered",
+                        current_generation,
+                    )?;
+                    return Ok((
+                        prompt_status_response("steered", caller_supplied, &row.admission_id),
+                        None,
+                    ));
                 }
                 return Err(RpcError::new(SESSION_BUSY, "session busy"));
             }
+            let (row, _) = crate::admissions::admit_submission(
+                &root,
+                epoch,
+                &instance,
+                &session.id,
+                &profile,
+                &request_id,
+                &admission_id,
+                &text,
+                "started",
+                Some(generation),
+            )?;
+            let admission_id = row.admission_id.clone();
             let steer = SteerQueue::default();
             state.running = true;
             state.turn_started_at = Some(now_secs());
@@ -7908,6 +8319,8 @@ impl RpcServer {
             state.steer = Some(steer.clone());
             state.inflight_user = Some(text.clone());
             state.inflight_assistant.clear();
+            state.current_admission_id = Some(admission_id.clone());
+            state.current_generation = Some(generation);
             (
                 state.cwd.clone(),
                 state.source.clone(),
@@ -7916,6 +8329,7 @@ impl RpcServer {
                 state.provider.clone(),
                 state.reasoning_effort.clone(),
                 steer,
+                admission_id,
             )
         };
         self.subscribe(peer, &session.id);
@@ -7944,7 +8358,10 @@ impl RpcServer {
                 .run_streaming_turn(session_for_task, request, cancel)
                 .await;
         });
-        Ok((json!({ "status": "streaming" }), Some(action)))
+        Ok((
+            prompt_status_response("streaming", caller_supplied, &admission_id),
+            Some(action),
+        ))
     }
 
     /// Drain process and background-subagent completion notices routed to `session_id`.
@@ -8180,6 +8597,8 @@ impl RpcServer {
         state.steer = Some(steer.clone());
         state.inflight_user = Some(text.clone());
         state.inflight_assistant.clear();
+        state.current_admission_id = None;
+        state.current_generation = None;
         let prompts = self.prompt_client_for(&session.id, None);
         Some((
             TurnRunRequest {
@@ -8345,6 +8764,8 @@ impl RpcServer {
         let notice_text = notices.join("\n\n");
         state.inflight_user = Some(notice_text.clone());
         state.inflight_assistant.clear();
+        state.current_admission_id = None;
+        state.current_generation = None;
         let session_id = session.id.parse::<SessionId>().ok()?;
         let prompts = self.prompt_client_for(&session.id, None);
         Some((
@@ -8449,8 +8870,10 @@ impl RpcServer {
                 }
                 let model_label = if model.is_empty() { route.model } else { model };
                 let todo_update;
-                {
+                let (admission_id, admission_generation) = {
                     let mut state = lock(&session.state);
+                    let admission_id = state.current_admission_id.take();
+                    let admission_generation = state.current_generation.take();
                     state.running = false;
                     state.turn_started_at = None;
                     state.cancel = None;
@@ -8472,17 +8895,43 @@ impl RpcServer {
                         }
                     }
                     todo_update = hermes_tools::todo::snapshot_from_history(&state.messages);
-                }
+                    (admission_id, admission_generation)
+                };
                 if let Some(todo) = todo_update {
                     self.emit(&sid, "todo.updated", Some(todo));
                 }
+                let usage_value = usage_json(&model_label, usage, usage_calls.max(1));
+                if let Some(admission_id) = admission_id.as_deref() {
+                    let result = json!({
+                        "text": response.clone(),
+                        "status": "complete",
+                    });
+                    let _ = crate::admissions::settle(
+                        &self.inner.profile_root,
+                        admission_id,
+                        "completed",
+                        Some(&result),
+                        Some(&usage_value),
+                    );
+                }
+                if let Some(generation) = admission_generation {
+                    let _ = crate::admissions::settle_steers(
+                        &self.inner.profile_root,
+                        &sid,
+                        generation,
+                        true,
+                    );
+                }
                 let mut payload = json!({
                     "text": response.clone(),
-                    "usage": usage_json(&model_label, usage, usage_calls.max(1)),
+                    "usage": usage_value,
                     "status": "complete",
                 });
                 if streamed {
                     payload["response_previewed"] = json!(true);
+                }
+                if let Some(admission_id) = admission_id {
+                    payload["admission_id"] = json!(admission_id);
                 }
                 self.attach_context_fields(&sid, &mut payload).await;
                 self.emit(&sid, "message.complete", Some(payload));
@@ -8501,8 +8950,10 @@ impl RpcServer {
                     message.clone()
                 };
                 let todo_update;
-                {
+                let (admission_id, admission_generation) = {
                     let mut state = lock(&session.state);
+                    let admission_id = state.current_admission_id.take();
+                    let admission_generation = state.current_generation.take();
                     state.running = false;
                     state.turn_started_at = None;
                     state.cancel = None;
@@ -8518,18 +8969,48 @@ impl RpcServer {
                         });
                     }
                     todo_update = hermes_tools::todo::snapshot_from_history(&state.messages);
-                }
+                    (admission_id, admission_generation)
+                };
                 if let Some(todo) = todo_update {
                     self.emit(&sid, "todo.updated", Some(todo));
                 }
+                let usage_value = usage_json(&route.model, usage, usage_calls.max(1));
+                if let Some(admission_id) = admission_id.as_deref() {
+                    let outcome = if cancelled { "interrupted" } else { "failed" };
+                    let result = (!cancelled).then(|| {
+                        json!({
+                            "text": payload_text.clone(),
+                            "status": status,
+                            "error": message.clone(),
+                        })
+                    });
+                    let _ = crate::admissions::settle(
+                        &self.inner.profile_root,
+                        admission_id,
+                        outcome,
+                        result.as_ref(),
+                        Some(&usage_value),
+                    );
+                }
+                if let Some(generation) = admission_generation {
+                    let _ = crate::admissions::settle_steers(
+                        &self.inner.profile_root,
+                        &sid,
+                        generation,
+                        false,
+                    );
+                }
                 let mut payload = json!({
                     "text": payload_text,
-                    "usage": usage_json(&route.model, usage, usage_calls.max(1)),
+                    "usage": usage_value,
                     "status": status,
                 });
                 if !cancelled {
                     payload["error"] = json!(message);
                     payload["recoverable"] = json!(true);
+                }
+                if let Some(admission_id) = admission_id {
+                    payload["admission_id"] = json!(admission_id);
                 }
                 self.attach_context_fields(&sid, &mut payload).await;
                 self.emit(&sid, "message.complete", Some(payload));
@@ -8593,9 +9074,11 @@ impl PromptClient for RpcPromptClient {
         } else {
             vec!["once", "session", "deny"]
         };
+        let display =
+            hermes_tools::redact::redact_approval_display(request.description, true, false);
         let params = json!({
-            "command": request.description,
-            "description": request.description,
+            "command": display.clone(),
+            "description": display,
             "choices": choices,
             "allow_session": allow_session,
             "allow_permanent": allow_permanent,
@@ -9953,10 +10436,94 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         }
         "shared_metrics.desktop_long_frames" => Some(&["profile", "day", "frames", "visible_ms"]),
         method if method.starts_with("groups.") => crate::groups::allowed_keys(method),
+        "learning.frames" => Some(&["cols", "rows", "frames"]),
+        "learning.detail" | "learning.delete" => Some(&["id"]),
+        "learning.edit" => Some(&["id", "content"]),
+        "inbox.list" => Some(&["profile", "limit"]),
+        "inbox.read" => Some(&["profile", "session_id", "read"]),
+        "kanban.run" => Some(&["board", "task_id", "run_id", "claim_lock", "db"]),
+        "a2a.forward" => Some(&["agent", "tenant", "peer", "context_id", "input_id", "text"]),
+        "prompt.receipt" => Some(&["session_id", "admission_id", "include_result"]),
+        "prompt.cancel" => Some(&["session_id", "admission_id"]),
+        "prompt.resolve_unknown" => Some(&["session_id", "admission_id", "execution_generation"]),
+        "prompt.steer_queued" => Some(&["session_id", "profile", "admission_id"]),
+        "prompt.replace_queued" => Some(&[
+            "session_id",
+            "profile",
+            "admission_id",
+            "submission_id",
+            "text",
+            "attachments",
+            "display_kind",
+            "title_preview",
+        ]),
+        "pet.info" => Some(&["profile", "knownRevision"]),
+        "pet.info.meta" | "pet.disable" | "pet.generate.status" => Some(&["profile"]),
+        "pet.cells" => Some(&["profile", "state", "cols", "graphics", "terminal"]),
+        "pet.gallery" => Some(&["profile", "localOnly"]),
+        "pet.select" | "pet.remove" | "pet.export" => Some(&["profile", "slug"]),
+        "pet.rename" => Some(&["profile", "slug", "name"]),
+        "pet.thumb" => Some(&["profile", "slug", "url"]),
+        "pet.scale" => Some(&["profile", "scale"]),
+        "pet.cancel" => Some(&["profile", "token"]),
+        "pet.generate" => Some(&[
+            "profile",
+            "prompt",
+            "referenceImage",
+            "count",
+            "style",
+            "provider",
+        ]),
+        "pet.hatch" => Some(&[
+            "profile",
+            "token",
+            "name",
+            "cancelToken",
+            "index",
+            "description",
+            "prompt",
+            "style",
+            "provider",
+        ]),
+        "preview.restart" => Some(&["session_id", "profile", "url", "cwd", "context"]),
+        "worker.register" => Some(&[
+            "profile_id",
+            "session_id",
+            "execution_id",
+            "generation",
+            "pid",
+            "birth",
+            "secret",
+            "kind",
+        ]),
+        "worker.adopt" => Some(&[
+            "profile_id",
+            "session_id",
+            "execution_id",
+            "generation",
+            "pid",
+            "birth",
+            "secret",
+        ]),
+        "worker.persist" => Some(&[
+            "profile_id",
+            "session_id",
+            "execution_id",
+            "generation",
+            "pid",
+            "birth",
+            "secret",
+            "epoch",
+            "sequence",
+            "operation",
+            "payload",
+        ]),
         "prompt.submit" => Some(&[
             "session_id",
             "profile",
             "text",
+            "submission_id",
+            "input_id",
             "display_kind",
             "interrupted",
             "queued",

@@ -9,6 +9,7 @@
 //! ported at the RPC/CLI layer (`VaultRuntime`) and are a recorded gap in this tool.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -16,7 +17,13 @@ use serde_json::{Value, json};
 use crate::browser::cdp::CdpClient;
 use crate::browser::policy;
 use hermes_config::vault::backends::{VaultResolveError, VaultRuntime};
-use hermes_config::vault::{self as config_vault, VaultItemMeta, VaultStore as ConfigVaultStore};
+use hermes_config::vault::{
+    self as config_vault, ClassifiedLoginControl, Fill, LoginControl, VaultItemMeta,
+    VaultStore as ConfigVaultStore, build_fill_js, build_fill_verify_js, build_focus_js,
+    build_inspection_js, build_origin_check_js, build_otp_fills, build_unstamp_js,
+    classify_login_control, classify_otp_controls, frame_probe_js, is_excluded_login_control,
+    parse_inspected_controls, register_secret_value, select_password_fill,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VaultItem {
@@ -205,7 +212,32 @@ pub fn allowed_origins(item: &VaultItem) -> Vec<String> {
     origins
 }
 
-async fn current_page_url(
+async fn evaluate_script(
+    client: &CdpClient,
+    session_id: &str,
+    expression: &str,
+    timeout: std::time::Duration,
+) -> Result<Value, String> {
+    let result = client
+        .request(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": false
+            }),
+            Some(session_id),
+            timeout,
+            None,
+        )
+        .await?;
+    Ok(result
+        .pointer("/result/value")
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
+async fn attach_page(
     client: &CdpClient,
     timeout: std::time::Duration,
 ) -> Result<(String, String), String> {
@@ -228,28 +260,534 @@ async fn current_page_url(
         .and_then(|target| target.get("targetId").and_then(Value::as_str))
         .ok_or_else(|| "No browser page is open".to_owned())?
         .to_owned();
-    let result = client
-        .call(
-            "Runtime.evaluate",
-            json!({"expression": "window.location.href", "returnByValue": true}),
-            Some(&target_id),
+    let attached = client
+        .request(
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+            None,
             timeout,
             None,
         )
         .await?;
-    let href = result
-        .pointer("/result/value")
+    let session_id = attached
+        .get("sessionId")
         .and_then(Value::as_str)
-        .unwrap_or("");
-    Ok((target_id, href.to_owned()))
+        .ok_or_else(|| "Target.attachToTarget did not return a sessionId".to_owned())?
+        .to_owned();
+    let href = evaluate_script(client, &session_id, "window.location.href", timeout).await?;
+    Ok((session_id, href.as_str().unwrap_or("").to_owned()))
 }
 
 fn parse_page_payload(result: &Value) -> Value {
-    let raw = result
-        .pointer("/result/value")
-        .and_then(Value::as_str)
-        .unwrap_or("{}");
-    serde_json::from_str(raw).unwrap_or(Value::Null)
+    match result {
+        Value::String(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
+        other => other.clone(),
+    }
+}
+
+fn operation_nonce() -> String {
+    uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(16)
+        .collect()
+}
+
+fn page_refusal(error_type: &str, error: impl Into<String>) -> Value {
+    json!({
+        "success": false,
+        "error_type": error_type,
+        "error": error.into(),
+    })
+}
+
+fn scrubbed_refusal(error_type: &str, error: impl Into<String>, secret: &Value) -> Value {
+    json!({
+        "success": false,
+        "error_type": error_type,
+        "error": config_vault::scrub_secret_from_text(&error.into(), secret),
+    })
+}
+
+/// The best identifier control for a login fill, mirroring upstream `_identifier_fill`.
+fn select_identifier_fill(
+    classified: &[ClassifiedLoginControl],
+    controls: &[LoginControl],
+    password_fills: &[Fill],
+    identifier: &str,
+    identifier_type: Option<&str>,
+) -> Vec<Fill> {
+    if identifier.is_empty() {
+        return Vec::new();
+    }
+    let phone = identifier_type == Some("phone");
+    let anchor = password_fills.first().map(|fill| fill.index);
+    let form = anchor.and_then(|anchor| {
+        classified
+            .iter()
+            .find(|control| control.control.index == anchor)
+            .and_then(|control| control.control.form_index)
+    });
+    let fields: Vec<&ClassifiedLoginControl> = classified
+        .iter()
+        .filter(|control| {
+            matches!(control.token.as_str(), "username" | "email" | "tel")
+                && (anchor.is_none() || control.control.form_index == form)
+                && (control.score == 100
+                    || classify_otp_controls(std::slice::from_ref(&control.control)).is_empty())
+        })
+        .collect();
+    if !fields.is_empty() {
+        let best = fields
+            .iter()
+            .min_by_key(|control| {
+                (
+                    control.control.form_index != form,
+                    -control.score,
+                    control.control.index,
+                )
+            })
+            .expect("non-empty fields");
+        let token = if phone {
+            "tel".to_owned()
+        } else {
+            best.token.clone()
+        };
+        return vec![Fill::new(best.control.index, token, identifier)];
+    }
+    let Some(_anchor) = anchor else {
+        return Vec::new();
+    };
+    let taken: std::collections::BTreeSet<i64> =
+        password_fills.iter().map(|fill| fill.index).collect();
+    let candidates: Vec<&LoginControl> = controls
+        .iter()
+        .filter(|control| {
+            !taken.contains(&control.index)
+                && matches!(control.control_type.as_str(), "text" | "tel" | "email")
+                && control.form_index == form
+                && !is_excluded_login_control(control)
+                && classify_otp_controls(std::slice::from_ref(control)).is_empty()
+        })
+        .collect();
+    if candidates.len() == 1 {
+        let token = if phone { "tel" } else { "username" };
+        return vec![Fill::new(candidates[0].index, token, identifier)];
+    }
+    Vec::new()
+}
+
+async fn js_write(
+    client: &CdpClient,
+    session_id: &str,
+    fills: &[Fill],
+    origin: &str,
+    nonce: &str,
+    timeout: Duration,
+    secret: &Value,
+) -> Result<(), Value> {
+    let expression = build_fill_js(fills, origin, nonce);
+    let result = evaluate_script(client, session_id, &expression, timeout)
+        .await
+        .map_err(|_| {
+            scrubbed_refusal(
+                "eval_failed",
+                "The browser could not run the vault script.",
+                secret,
+            )
+        })?;
+    let parsed = parse_page_payload(&result);
+    if parsed.get("refused").and_then(Value::as_str) == Some("origin_changed") {
+        let found = parsed
+            .get("found")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        return Err(page_refusal(
+            "origin_changed",
+            format!(
+                "Refused: the page navigated away from the bound origin ({origin}) before the fill could run (now on {found}). Nothing was written."
+            ),
+        ));
+    }
+    let filled = parsed.get("filled").and_then(Value::as_i64).unwrap_or(0);
+    if filled <= 0 {
+        return Err(page_refusal(
+            "fill_not_written",
+            "No field accepted the write: nothing was filled on this page.",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_fills(
+    client: &CdpClient,
+    session_id: &str,
+    fills: &[Fill],
+    origin: &str,
+    nonce: &str,
+    unstamp: bool,
+    timeout: Duration,
+    secret: &Value,
+) -> Result<Value, Value> {
+    let expression = build_fill_verify_js(fills, nonce, origin, unstamp);
+    let result = evaluate_script(client, session_id, &expression, timeout)
+        .await
+        .map_err(|_| {
+            scrubbed_refusal(
+                "fill_unverified",
+                "The page could not be read back; treating the fill as failed rather than claiming it landed.",
+                secret,
+            )
+        })?;
+    let parsed = parse_page_payload(&result);
+    if parsed.get("refused").and_then(Value::as_str) == Some("origin_changed") {
+        let found = parsed
+            .get("found")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        return Err(page_refusal(
+            "origin_changed",
+            format!(
+                "The page left the bound origin ({origin}) before the fill could be read back (now on {found}); treating it as failed."
+            ),
+        ));
+    }
+    if !parsed.is_object() {
+        return Err(scrubbed_refusal(
+            "fill_unverified",
+            "The page could not be read back; treating the fill as failed rather than claiming it landed.",
+            secret,
+        ));
+    }
+    Ok(parsed)
+}
+
+fn verify_landed(parsed: &Value, expected: usize) -> bool {
+    let landed = parsed.get("landed").and_then(Value::as_i64).unwrap_or(0);
+    let reverted = parsed.get("reverted").and_then(Value::as_i64).unwrap_or(0);
+    landed == expected as i64 && reverted == 0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn trusted_typing_fill(
+    client: &CdpClient,
+    session_id: &str,
+    type_fills: &[Fill],
+    js_fills: &[Fill],
+    origin: &str,
+    nonce: &str,
+    timeout: Duration,
+    secret: &Value,
+) -> Result<(), Value> {
+    let origin_check = evaluate_script(client, session_id, &build_origin_check_js(origin), timeout)
+        .await
+        .map_err(|_| {
+            scrubbed_refusal(
+                "eval_failed",
+                "The browser could not run the vault script.",
+                secret,
+            )
+        })?;
+    let origin_parsed = parse_page_payload(&origin_check);
+    if origin_parsed.get("refused").and_then(Value::as_str) == Some("origin_changed") {
+        let found = origin_parsed
+            .get("found")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        return Err(page_refusal(
+            "origin_changed",
+            format!(
+                "Refused: the page navigated away from the bound origin ({origin}) before the value could be typed (now on {found}). Nothing was written."
+            ),
+        ));
+    }
+    if !js_fills.is_empty() {
+        js_write(client, session_id, js_fills, origin, nonce, timeout, secret).await?;
+    }
+    for fill in type_fills {
+        let focus = evaluate_script(
+            client,
+            session_id,
+            &build_focus_js(std::slice::from_ref(fill), nonce, origin, true),
+            timeout,
+        )
+        .await
+        .map_err(|_| {
+            scrubbed_refusal(
+                "eval_failed",
+                "The browser could not run the vault script.",
+                secret,
+            )
+        })?;
+        let focus_parsed = parse_page_payload(&focus);
+        if focus_parsed.get("focused").and_then(Value::as_i64) != Some(fill.index) {
+            let refused = focus_parsed
+                .get("refused")
+                .and_then(Value::as_str)
+                .unwrap_or("focus_lost");
+            return Err(match refused {
+                "origin_changed" => page_refusal(
+                    "origin_changed",
+                    format!(
+                        "Refused: the page navigated away from the bound origin ({origin}) while the value was being typed (now on {}). Nothing further was typed.",
+                        focus_parsed
+                            .get("found")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                    ),
+                ),
+                "frame_on_page" => page_refusal(
+                    "frame_on_page",
+                    "Refused: a frame appeared on the page before the value could be typed; a frame can take the focus. Nothing further was typed.",
+                ),
+                "not_found" => page_refusal(
+                    "focus_lost",
+                    "Refused: the target field was not found before the value could be typed. Nothing further was typed.",
+                ),
+                _ => page_refusal(
+                    "focus_lost",
+                    format!(
+                        "Refused: focus moved off the target field (tag {}, focus now on {}) before the value could be typed. Nothing further was typed.",
+                        focus_parsed
+                            .get("tag")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown"),
+                        focus_parsed
+                            .get("found")
+                            .and_then(Value::as_str)
+                            .unwrap_or("nothing")
+                    ),
+                ),
+            });
+        }
+        client
+            .request(
+                "Input.insertText",
+                json!({"text": fill.value}),
+                Some(session_id),
+                timeout,
+                None,
+            )
+            .await
+            .map_err(|error| {
+                scrubbed_refusal(
+                    "fill_unverified",
+                    format!("The browser refused the trusted input for one field: {error}"),
+                    secret,
+                )
+            })?;
+        let checked = verify_fills(
+            client,
+            session_id,
+            std::slice::from_ref(fill),
+            origin,
+            nonce,
+            false,
+            timeout,
+            secret,
+        )
+        .await?;
+        if verify_landed(&checked, 1) {
+            continue;
+        }
+        // A bulk insert can land wrong in a masked field: clear it and type key by key, asserting
+        // focus before every keystroke. No sleep is needed: each CDP call awaits the page.
+        let _ = evaluate_script(
+            client,
+            session_id,
+            &config_vault::build_clear_js(std::slice::from_ref(fill), nonce, origin),
+            timeout,
+        )
+        .await;
+        for (position, ch) in fill.value.chars().enumerate() {
+            let focus = evaluate_script(
+                client,
+                session_id,
+                &build_focus_js(std::slice::from_ref(fill), nonce, origin, position == 0),
+                timeout,
+            )
+            .await
+            .map_err(|_| {
+                scrubbed_refusal(
+                    "eval_failed",
+                    "The browser could not run the vault script.",
+                    secret,
+                )
+            })?;
+            let focus_parsed = parse_page_payload(&focus);
+            if focus_parsed.get("focused").and_then(Value::as_i64) != Some(fill.index) {
+                return Err(page_refusal(
+                    "focus_lost",
+                    "Refused: focus moved off the target field while the value was being typed. Nothing further was typed.",
+                ));
+            }
+            client
+                .request(
+                    "Input.insertText",
+                    json!({"text": ch.to_string()}),
+                    Some(session_id),
+                    timeout,
+                    None,
+                )
+                .await
+                .map_err(|error| {
+                    scrubbed_refusal(
+                        "fill_unverified",
+                        format!("The browser refused the trusted input for one field: {error}"),
+                        secret,
+                    )
+                })?;
+        }
+        let checked = verify_fills(
+            client,
+            session_id,
+            std::slice::from_ref(fill),
+            origin,
+            nonce,
+            false,
+            timeout,
+            secret,
+        )
+        .await?;
+        if !verify_landed(&checked, 1) {
+            return Err(page_refusal(
+                "fill_reverted",
+                "The page rejected the value: the field did not hold it after it was typed key by key. Nothing is filled.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fill_login_on_page(
+    client: &CdpClient,
+    session_id: &str,
+    meta: &VaultItemMeta,
+    identifier: &str,
+    password: &str,
+    origin: &str,
+    nonce: &str,
+    timeout: Duration,
+    secret: &Value,
+) -> Result<Value, Value> {
+    let inspect = evaluate_script(client, session_id, &build_inspection_js(nonce), timeout)
+        .await
+        .map_err(|_| page_refusal("eval_failed", "Could not inspect page inputs: eval failed"))?;
+    let inspected = parse_page_payload(&inspect);
+    let controls = parse_inspected_controls(&inspected).map_err(|_| {
+        page_refusal(
+            "no_form_field",
+            "Page input inspection returned no usable controls.",
+        )
+    })?;
+    let classified: Vec<ClassifiedLoginControl> =
+        controls.iter().filter_map(classify_login_control).collect();
+    if classified.is_empty() {
+        return Err(page_refusal(
+            "no_form_field",
+            "No login form fields were found on the current page.",
+        ));
+    }
+    let password_fills = select_password_fill(&classified, password);
+    if password_fills.is_empty() {
+        return Err(page_refusal(
+            "no_fillable_field",
+            "No fillable login field matched the saved item on this page.",
+        ));
+    }
+    let identifier_fill = select_identifier_fill(
+        &classified,
+        &controls,
+        &password_fills,
+        identifier,
+        meta.identifier_type.as_deref(),
+    );
+    let mut fills = password_fills.clone();
+    fills.extend(identifier_fill.iter().cloned());
+    if fills.is_empty() {
+        return Err(page_refusal(
+            "no_fillable_field",
+            "No fillable login field matched the saved item on this page.",
+        ));
+    }
+
+    let control_type = |index: i64| -> Option<String> {
+        controls
+            .iter()
+            .find(|control| control.index == index)
+            .map(|control| control.control_type.clone())
+    };
+    let frame_present = evaluate_script(client, session_id, &frame_probe_js(), timeout)
+        .await
+        .ok()
+        .and_then(|value| parse_page_payload(&value).as_bool())
+        .unwrap_or(false);
+    let trusted = !frame_present;
+    let type_fills: Vec<Fill> = if trusted {
+        identifier_fill
+            .iter()
+            .filter(|fill| {
+                control_type(fill.index)
+                    .is_some_and(|kind| !matches!(kind.as_str(), "select" | "checkbox" | "radio"))
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let js_fills: Vec<Fill> = fills
+        .iter()
+        .filter(|fill| !type_fills.iter().any(|typed| typed.index == fill.index))
+        .cloned()
+        .collect();
+    if !type_fills.is_empty() {
+        trusted_typing_fill(
+            client,
+            session_id,
+            &type_fills,
+            &js_fills,
+            origin,
+            nonce,
+            timeout,
+            secret,
+        )
+        .await?;
+    } else {
+        js_write(client, session_id, &fills, origin, nonce, timeout, secret).await?;
+    }
+    let checked = verify_fills(
+        client, session_id, &fills, origin, nonce, false, timeout, secret,
+    )
+    .await?;
+    if !verify_landed(&checked, fills.len()) {
+        let reverted = checked.get("reverted").and_then(Value::as_i64).unwrap_or(0);
+        return Err(page_refusal(
+            "fill_reverted",
+            format!(
+                "The page did not keep the value: {reverted} of {} field(s) reverted or were re-rendered. Nothing is filled.",
+                fills.len()
+            ),
+        ));
+    }
+    let identifier_filled = !identifier_fill.is_empty();
+    let mut filled_fields = Vec::new();
+    if identifier_filled {
+        filled_fields.push("identifier".to_owned());
+    }
+    if fills.iter().any(|fill| fill.token == "current-password") {
+        filled_fields.push("password".to_owned());
+    }
+    Ok(json!({
+        "success": true,
+        "kind": "login",
+        "origin": origin,
+        "filled_fields": filled_fields,
+        "identifier_filled": identifier_filled,
+        "landed": fills.len(),
+    }))
 }
 
 async fn check_page_origin(
@@ -315,7 +853,7 @@ async fn check_page_origin(
             }));
         }
     };
-    let (target_id, href) = match current_page_url(&client, timeout).await {
+    let (session_id, href) = match attach_page(&client, timeout).await {
         Ok(value) => value,
         Err(error) => {
             return Err(json!({
@@ -339,7 +877,7 @@ async fn check_page_origin(
             "error": format!("Refused: current page origin ({actual_origin}) does not match the vault item's bound origin(s) ({}).", allowed.join(", "))
         }));
     }
-    Ok((meta, client, target_id, actual_origin))
+    Ok((meta, client, session_id, actual_origin))
 }
 
 pub async fn vault_fill(
@@ -349,7 +887,7 @@ pub async fn vault_fill(
     timeout: std::time::Duration,
     runtime: &VaultRuntime,
 ) -> String {
-    let (meta, client, target_id, actual_origin) =
+    let (meta, client, session_id, actual_origin) =
         match check_page_origin(profile, handle, endpoint, timeout, runtime).await {
             Ok(value) => value,
             Err(refusal) => return refusal.to_string(),
@@ -384,42 +922,35 @@ pub async fn vault_fill(
     if password.is_empty() {
         return json!({"success": false, "error_type": "no_secret", "error": "Vault item has no saved password."}).to_string();
     }
-    let expression = config_vault::login_fill_script(&identifier, &password, &actual_origin);
-    let result = match client
-        .call(
-            "Runtime.evaluate",
-            json!({"expression": expression, "returnByValue": true}),
-            Some(&target_id),
-            timeout,
-            None,
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(_) => {
-            return json!({"success": false, "error_type": "eval_failed", "error": "The browser could not run the vault script."}).to_string();
-        }
-    };
-    let parsed = parse_page_payload(&result);
-    if let Some(error_type) = parsed.get("error_type").and_then(Value::as_str) {
-        return json!({"success": false, "error_type": error_type, "error": "Vault fill was refused by the page guard."}).to_string();
+    register_secret_value(&password);
+    if !identifier.is_empty() {
+        register_secret_value(&identifier);
     }
-    let filled_fields = parsed
-        .get("filled_fields")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    let identifier_filled = parsed
-        .get("identifier_filled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    json!({
-        "success": true,
-        "kind": "login",
-        "origin": actual_origin,
-        "filled_fields": filled_fields,
-        "identifier_filled": identifier_filled,
-    })
-    .to_string()
+    let secret_json = Value::Object(
+        secret
+            .iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+            .collect(),
+    );
+    let nonce = operation_nonce();
+    let outcome = fill_login_on_page(
+        &client,
+        &session_id,
+        &meta,
+        &identifier,
+        &password,
+        &actual_origin,
+        &nonce,
+        timeout,
+        &secret_json,
+    )
+    .await;
+    // Every exit after the inspection removes this operation's own stamps.
+    let _ = evaluate_script(&client, &session_id, &build_unstamp_js(&nonce), timeout).await;
+    match outcome {
+        Ok(result) => result.to_string(),
+        Err(refusal) => refusal.to_string(),
+    }
 }
 
 /// Mint a TOTP code for a saved login and type it into the page's one-time-code control. The
@@ -431,7 +962,7 @@ pub async fn vault_enter_code(
     timeout: std::time::Duration,
     runtime: &VaultRuntime,
 ) -> String {
-    let (meta, client, target_id, actual_origin) =
+    let (meta, client, session_id, actual_origin) =
         match check_page_origin(profile, handle, endpoint, timeout, runtime).await {
             Ok(value) => value,
             Err(refusal) => return refusal.to_string(),
@@ -447,53 +978,76 @@ pub async fn vault_enter_code(
     let Some(code) = runtime.resolve_otp(profile, handle) else {
         return json!({"success": false, "error_type": "no_otp", "error": "The saved authenticator key could not be used."}).to_string();
     };
-    let expected = serde_json::to_string(&actual_origin).unwrap_or_else(|_| "\"\"".to_owned());
-    let code_js = serde_json::to_string(&code).unwrap_or_else(|_| "\"\"".to_owned());
-    let expression = format!(
-        r#"(() => {{
-  const actualOrigin = window.location.origin;
-  if (String(actualOrigin).toLowerCase() !== {expected}) {{
-    return JSON.stringify({{error_type: "origin_mismatch", origin: actualOrigin}});
-  }}
-  const codeInput = document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="code" i], input[id*="otp" i], input[id*="code" i], input[type="tel"]');
-  if (!codeInput) {{
-    return JSON.stringify({{error_type: "no_code_field", origin: actualOrigin}});
-  }}
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  setter.call(codeInput, {code_js});
-  codeInput.dispatchEvent(new Event("input", {{bubbles: true}}));
-  codeInput.dispatchEvent(new Event("change", {{bubbles: true}}));
-  return JSON.stringify({{origin: actualOrigin, filled: true}});
-}})()"#,
-        expected = expected,
-        code_js = code_js,
-    );
-    let result = match client
-        .call(
-            "Runtime.evaluate",
-            json!({"expression": expression, "returnByValue": true}),
-            Some(&target_id),
-            timeout,
-            None,
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(_) => {
-            return json!({"success": false, "error_type": "eval_failed", "error": "The browser could not run the vault script."}).to_string();
+    register_secret_value(&code);
+    let secret = json!({"otp": code});
+    let nonce = operation_nonce();
+    let outcome: Result<Value, Value> = async {
+        let inspect = evaluate_script(&client, &session_id, &build_inspection_js(&nonce), timeout)
+            .await
+            .map_err(|_| {
+                page_refusal(
+                    "eval_failed",
+                    "Could not inspect page inputs: eval failed",
+                )
+            })?;
+        let inspected = parse_page_payload(&inspect);
+        let controls = parse_inspected_controls(&inspected)
+            .map_err(|_| page_refusal("no_code_field", "Page input inspection returned no usable controls."))?;
+        let otp_controls = classify_otp_controls(&controls);
+        if otp_controls.is_empty() {
+            return Err(page_refusal(
+                "no_code_field",
+                "No one-time-code field on the current page. If the site wants a passkey, hardware key or an approval tap in an app, tell the user to complete it on their device and wait for the page to move on.",
+            ));
         }
-    };
-    let parsed = parse_page_payload(&result);
-    if let Some(error_type) = parsed.get("error_type").and_then(Value::as_str) {
-        return json!({"success": false, "error_type": error_type, "error": "One-time-code entry was refused by the page guard."}).to_string();
+        let fills = build_otp_fills(&otp_controls, &code);
+        if fills.is_empty() {
+            return Err(page_refusal(
+                "no_code_field",
+                "No one-time-code field on the current page.",
+            ));
+        }
+        js_write(
+            &client,
+            &session_id,
+            &fills,
+            &actual_origin,
+            &nonce,
+            timeout,
+            &secret,
+        )
+        .await?;
+        let checked = verify_fills(
+            &client,
+            &session_id,
+            &fills,
+            &actual_origin,
+            &nonce,
+            false,
+            timeout,
+            &secret,
+        )
+        .await?;
+        if !verify_landed(&checked, fills.len()) {
+            return Err(page_refusal(
+                "fill_reverted",
+                "The page did not keep the one-time code in the code field. Nothing is filled.",
+            ));
+        }
+        Ok(json!({
+            "success": true,
+            "kind": "login",
+            "origin": actual_origin,
+            "filled_fields": fills.len(),
+            "code_entered": true,
+        }))
     }
-    json!({
-        "success": true,
-        "kind": "login",
-        "origin": actual_origin,
-        "code_entered": true,
-    })
-    .to_string()
+    .await;
+    let _ = evaluate_script(&client, &session_id, &build_unstamp_js(&nonce), timeout).await;
+    match outcome {
+        Ok(result) => result.to_string(),
+        Err(refusal) => refusal.to_string(),
+    }
 }
 
 pub fn vault_list_with_runtime(profile: &Path, runtime: &VaultRuntime) -> String {

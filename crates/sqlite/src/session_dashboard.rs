@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_runtime::AdapterError;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -1944,6 +1944,90 @@ pub fn dashboard_session_messages(
         offset,
         order: order_text.to_owned(),
     }))
+}
+
+/// One stored tool-result message containing a `/pull/` URL, oldest-first by storage order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrUrlHit {
+    pub session_id: String,
+    pub content: String,
+}
+
+/// Loose scan for tool results containing `/pull/` across the requested session ids
+/// (mirrors upstream `find_pr_url_hits`): bounded chunks keep SQLite bind variables below its
+/// ceiling; returns rows in ascending storage order so a later replacement PR wins.
+pub fn find_pr_url_hits(
+    root: &Path,
+    session_ids: &[String],
+) -> Result<Vec<PrUrlHit>, DashboardSessionError> {
+    let ids: Vec<&str> = session_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(connection) = open_read_connection(root)? else {
+        return Ok(Vec::new());
+    };
+    if !has_table(&connection, "messages")? {
+        return Ok(Vec::new());
+    }
+    let columns = table_columns(&connection, "messages")?;
+    let mut hits = Vec::new();
+    for chunk in ids.chunks(900) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        if columns.contains("payload") {
+            let order = if columns.contains("sequence") {
+                "sequence"
+            } else {
+                "rowid"
+            };
+            let sql = format!(
+                "SELECT session_id, payload FROM messages \
+                 WHERE session_id IN ({placeholders}) AND payload LIKE '%/pull/%' \
+                 ORDER BY {order} ASC"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(params_from_iter(chunk.iter().copied()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (session_id, payload) = row?;
+                let Ok(value) = serde_json::from_str::<Value>(&payload) else {
+                    continue;
+                };
+                if value.get("role").and_then(Value::as_str) != Some("tool") {
+                    continue;
+                }
+                if let Some(content) = value.get("content").and_then(Value::as_str) {
+                    hits.push(PrUrlHit {
+                        session_id,
+                        content: content.to_owned(),
+                    });
+                }
+            }
+        } else if columns.contains("role") && columns.contains("content") {
+            let sql = format!(
+                "SELECT session_id, content FROM messages \
+                 WHERE session_id IN ({placeholders}) AND role = 'tool' AND content LIKE '%/pull/%' \
+                 ORDER BY rowid ASC"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(params_from_iter(chunk.iter().copied()), |row| {
+                Ok(PrUrlHit {
+                    session_id: row.get(0)?,
+                    content: row.get(1)?,
+                })
+            })?;
+            for row in rows {
+                hits.push(row?);
+            }
+        }
+    }
+    Ok(hits)
 }
 
 // ---------------------------------------------------------------- mutation receipts & leases

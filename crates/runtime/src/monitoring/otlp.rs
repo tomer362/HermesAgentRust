@@ -307,6 +307,8 @@ pub fn runtime_resource_attributes(
 pub struct SpanSignal {
     pub name: String,
     pub attributes: BTreeMap<String, Value>,
+    /// Event timestamp in unix nanoseconds when known; exporters fall back to export time.
+    pub ts_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -321,6 +323,30 @@ pub struct LogSignal {
     pub severity: String,
     pub body: String,
     pub attributes: BTreeMap<String, Value>,
+    /// Event timestamp in unix nanoseconds when known; exporters fall back to export time.
+    pub ts_ns: Option<u64>,
+    /// Instrumentation scope name: a validated source-controlled gateway logger or
+    /// `hermes.gateway.diagnostics`; exporters default to the monitoring scope when absent.
+    pub scope: Option<String>,
+}
+
+impl LogSignal {
+    /// OTel `SeverityNumber` for this record's severity text (upstream `_severity_number`).
+    pub fn severity_number(&self) -> i32 {
+        severity_number(&self.severity)
+    }
+}
+
+/// OTel severity numbers used by upstream `_SEVERITY_NAMES`: DEBUG=5, INFO=9, WARN=13,
+/// ERROR=17, FATAL=21; unknown/missing severities default to WARN.
+pub fn severity_number(severity: &str) -> i32 {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "critical" | "fatal" => 21,
+        "error" => 17,
+        "info" | "information" => 9,
+        "debug" => 5,
+        _ => 13,
+    }
 }
 
 /// Injectable exporter seam: implementations may translate signals to OTLP/HTTP, a local sink or
@@ -383,6 +409,10 @@ pub fn span_signal(event: &Value) -> SpanSignal {
     SpanSignal {
         name: format!("hermes.{}", event_kind(event)),
         attributes: span_attributes(event),
+        ts_ns: event
+            .get("ts_ns")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0),
     }
 }
 
@@ -420,11 +450,21 @@ pub fn diagnostic_log_signal(event: &Value) -> Option<LogSignal> {
         .and_then(Value::as_str)
         .unwrap_or("warning")
         .to_ascii_uppercase();
+    let scope = event
+        .get("source_logger")
+        .and_then(Value::as_str)
+        .and_then(super::health::source_logger_for_export)
+        .or_else(|| Some("hermes.gateway.diagnostics".to_owned()));
     Some(LogSignal {
         severity,
         body: redact_for_export(Some("gateway diagnostic"))
             .unwrap_or_else(|| "[redaction-unavailable]".to_owned()),
         attributes: diagnostic_log_attributes(event),
+        ts_ns: event
+            .get("ts_ns")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0),
+        scope,
     })
 }
 

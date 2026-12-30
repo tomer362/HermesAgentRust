@@ -25,7 +25,10 @@ use serde_json::{Map, Value, json};
 use super::super::GatewayState;
 use super::{json_error, read_config, scope, state_write_lock};
 use hermes_config::document;
-use hermes_config::memory_provider::{MemoryProviderConfig, provider_statuses};
+use hermes_config::memory_provider::{
+    MemoryProviderConfig, is_core_memory_provider, is_valid_provider_name, provider_status,
+    provider_statuses,
+};
 use hermes_tools::plugins::manifest::{
     discover_plugins, enabled_selection, is_skipped_plugin_dir, load_order, validate_plugin_dir,
 };
@@ -819,13 +822,261 @@ pub(super) async fn catalog(State(state): State<GatewayState>) -> Response {
     }
 }
 
+fn check_hours_value(hours: f64) -> Value {
+    if hours.fract() == 0.0 {
+        json!(hours as i64)
+    } else {
+        json!(hours)
+    }
+}
+
+fn plugin_auto_update_payload(root: &Path) -> Value {
+    let raw = read_config(root).unwrap_or_default();
+    let config = document::parse_document(&raw).unwrap_or_else(|_| json!({}));
+    let auto_apply = document::get_path(&config, "plugins.auto_apply")
+        .ok()
+        .flatten()
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hours = document::get_path(&config, "plugins.auto_update_check_hours")
+        .ok()
+        .flatten()
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        .filter(|value: &f64| value.is_finite())
+        .map(|value| value.max(0.0))
+        .unwrap_or(24.0);
+    json!({
+        "auto_apply": auto_apply,
+        "check_hours": check_hours_value(hours),
+    })
+}
+
+/// `GET /api/dashboard/plugins/auto-update`.
+pub(super) async fn get_plugins_auto_update(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let resolved = match scope::resolve_query(&state, &query, true) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    let root = resolved.root;
+    let result = tokio::task::spawn_blocking(move || plugin_auto_update_payload(&root)).await;
+    match result {
+        Ok(payload) => Json(payload).into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to read plugin auto-update state",
+        ),
+    }
+}
+
+/// `PUT /api/dashboard/plugins/auto-update`.
+pub(super) async fn put_plugins_auto_update(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let resolved = match scope::resolve_query(&state, &query, true) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let Some(enabled) = object.get("enabled").and_then(Value::as_bool) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must include a boolean 'enabled' field",
+        );
+    };
+    let root = resolved.root;
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+        if hermes_config::managed::managed_system_for(&root).is_some()
+            || hermes_config::managed::managed_system_for(&scope::state_root(&root)).is_some()
+        {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "This Hermes install's configuration is managed by a package manager; set plugins.auto_apply there.",
+            ));
+        }
+        let _guard = state_write_lock();
+        let raw = read_config(&root).map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to read config: {error:#}"),
+            )
+        })?;
+        let raw = raw.trim_start_matches('\u{feff}').to_owned();
+        let updated = document::set_text(
+            &raw,
+            "plugins.auto_apply",
+            &Value::Bool(enabled),
+            false,
+        )
+        .map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to update plugin auto-update: {error:#}"),
+            )
+        })?;
+        super::write_profile_config(&root, &updated).map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to write config: {error}"),
+            )
+        })?;
+        if enabled {
+            let marker = root.join("plugin-update-checks").join("last-run");
+            if marker.is_file() {
+                let _ = fs::remove_file(&marker);
+            }
+        }
+        Ok(plugin_auto_update_payload(&root))
+    })
+    .await;
+    match result {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to update plugin auto-update",
+        ),
+    }
+}
+
+/// `PUT /api/dashboard/plugin-providers`.
+pub(super) async fn put_plugin_providers(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let resolved = match scope::resolve_query(&state, &query, true) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let memory_provider = match object.get("memory_provider") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return json_error(StatusCode::BAD_REQUEST, "memory_provider must be a string");
+        }
+    };
+    let context_engine = match object.get("context_engine") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return json_error(StatusCode::BAD_REQUEST, "context_engine must be a string");
+        }
+    };
+    if memory_provider.is_none() && context_engine.is_none() {
+        return Json(json!({"ok": true})).into_response();
+    }
+    let root = resolved.root;
+    let result = tokio::task::spawn_blocking(move || -> Result<(), Response> {
+        let _guard = state_write_lock();
+        let raw = read_config(&root).map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to read config: {error:#}"),
+            )
+        })?;
+        let mut updated = raw.trim_start_matches('\u{feff}').to_owned();
+        if let Some(requested) = memory_provider {
+            let provider = if is_core_memory_provider(Some(&requested)) {
+                String::new()
+            } else {
+                requested.trim().to_owned()
+            };
+            if !provider.is_empty() {
+                if !(is_valid_provider_name(&provider) && !provider.contains('.')) {
+                    return Err(json_error(
+                        StatusCode::NOT_FOUND,
+                        format!("Unknown memory provider: {provider}"),
+                    ));
+                }
+                let config = MemoryProviderConfig::parse(&updated);
+                let Some(row) = provider_status(&root, &config, &provider) else {
+                    return Err(json_error(
+                        StatusCode::NOT_FOUND,
+                        format!("Unknown memory provider: {provider}"),
+                    ));
+                };
+                if row.status != "ready" {
+                    let status = row.status.replace('_', " ");
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Memory provider '{provider}' is not ready ({status}). Configure it in the dashboard first."
+                        ),
+                    ));
+                }
+            }
+            updated = document::set_text(
+                &updated,
+                "memory.provider",
+                &Value::String(provider),
+                false,
+            )
+            .map_err(|error| {
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to update memory provider: {error:#}"),
+                )
+            })?;
+        }
+        if let Some(engine) = context_engine {
+            updated = document::set_text(
+                &updated,
+                "context.engine",
+                &Value::String(engine),
+                false,
+            )
+            .map_err(|error| {
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to update context engine: {error:#}"),
+                )
+            })?;
+        }
+        super::write_profile_config(&root, &updated).map_err(|error| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to write config: {error}"),
+            )
+        })?;
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({"ok": true})).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to update plugin providers",
+        ),
+    }
+}
+
 /// Dashboard router fragment for plugin status, visibility and asset routes.
 pub(super) fn router() -> axum::Router<GatewayState> {
-    use axum::routing::{get, post};
+    use axum::routing::{get, post, put};
     axum::Router::new()
         .route("/api/dashboard/plugins/hub", get(hub))
         .route("/api/dashboard/plugins/rescan", get(rescan))
         .route("/api/dashboard/plugins/catalog", get(catalog))
+        .route(
+            "/api/dashboard/plugins/auto-update",
+            get(get_plugins_auto_update).put(put_plugins_auto_update),
+        )
+        .route("/api/dashboard/plugin-providers", put(put_plugin_providers))
         .route(
             "/api/dashboard/plugins/{name}/visibility",
             post(set_plugin_visibility),
