@@ -2825,16 +2825,46 @@ impl RpcServer {
             .as_ref()
             .and_then(|metadata| metadata.system_prompt.as_deref())
             .unwrap_or("");
+        let definitions =
+            crate::session_ops::pinned_tool_definitions(&self.inner.profile_root, &session.id)
+                .await;
         let breakdown = compute_context_breakdown(&ContextInputs {
             model: Some(&model),
             system_prompt,
+            tools: &definitions,
             messages: &messages,
             context_length: policy.context_length,
             max_tokens: policy.max_tokens,
             ..ContextInputs::default()
         });
-        let budget =
-            context::context_budget_with_request(&policy, &messages, None, system_prompt, &[]);
+        let budget = context::context_budget_with_request(
+            &policy,
+            &messages,
+            None,
+            system_prompt,
+            &definitions,
+        );
+        let cwd = if state.cwd.trim().is_empty() {
+            metadata
+                .as_ref()
+                .and_then(|metadata| metadata.cwd.clone())
+                .unwrap_or_default()
+        } else {
+            state.cwd.clone()
+        };
+        let context_files = crate::session_ops::session_context_file_sources(
+            &self.inner.profile_root,
+            &cwd,
+            policy.context_length,
+        );
+        let prompt_cache = crate::session_ops::stored_prompt_cache_payload(
+            metadata.as_ref(),
+            &session.id,
+            &provider,
+            "",
+            &model,
+        );
+        drop(definitions);
         Ok(json!({
             "input_tokens": input,
             "output_tokens": output,
@@ -2854,6 +2884,8 @@ impl RpcServer {
             "context_percent": breakdown.context_percent,
             "context_estimated": breakdown.context_estimated,
             "context_breakdown": breakdown.to_json(),
+            "context_files": context_files,
+            "prompt_cache": prompt_cache,
             "context_budget": budget.to_json(),
             "compression_count": 0,
             "last_turn_tokens": 0,

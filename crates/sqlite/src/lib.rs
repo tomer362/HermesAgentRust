@@ -1977,6 +1977,9 @@ pub struct SessionExportMetadata {
     pub cost_source: Option<String>,
     pub pricing_version: Option<String>,
     pub system_prompt: Option<String>,
+    pub tool_names: Option<String>,
+    pub prompt_cache_clock: Option<String>,
+    pub prompt_cache_generation: u64,
 }
 
 /// Whether one session metadata row exists, ensuring the profile session schema first so a
@@ -2018,7 +2021,8 @@ pub async fn session_export_metadata(
                  COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), \
                  COALESCE(reasoning_tokens, 0), COALESCE(api_call_count, 0), \
                  estimated_cost_usd, actual_cost_usd, cost_status, cost_source, pricing_version, \
-                 system_prompt \
+                 system_prompt, tool_names, prompt_cache_clock, \
+                 (SELECT COUNT(*) FROM compactions WHERE session_id = ?1) \
                  FROM session_metadata WHERE session_id = ?1",
                 [id.as_str()],
                 |row| {
@@ -2056,6 +2060,9 @@ pub async fn session_export_metadata(
                         cost_source: row.get(30)?,
                         pricing_version: row.get(31)?,
                         system_prompt: row.get(32)?,
+                        tool_names: row.get(33)?,
+                        prompt_cache_clock: row.get(34)?,
+                        prompt_cache_generation: row.get::<_, i64>(35)?.max(0) as u64,
                     })
                 },
             )

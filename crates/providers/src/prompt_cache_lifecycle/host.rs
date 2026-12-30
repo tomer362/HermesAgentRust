@@ -25,7 +25,7 @@ use crate::prompt_cache_lifecycle::clock::{
 };
 use crate::prompt_cache_lifecycle::economics::PricingRates;
 use crate::prompt_cache_lifecycle::warmer::{PromptCacheWarmer, WarmConfig, WarmResponse};
-use crate::request_trace::RequestTrace;
+use crate::request_trace::{RequestTrace, RequestTraceEvent};
 
 pub fn now_seconds() -> f64 {
     SystemTime::now()
@@ -305,6 +305,27 @@ impl HostShared {
         state.timer = Some(self.scheduler.schedule_at(due_at, callback));
     }
 
+    /// A model recorded its final request body: keep this session's prefix warm while its
+    /// reply generates (the in-flight cache window). Fail-open: warming errors never affect
+    /// the live turn.
+    fn record_trace_request(self: &Arc<Self>, event: &RequestTraceEvent, now: f64) {
+        let mut state = self.lock();
+        if event.api_mode != state.warmer.config.api_mode {
+            return;
+        }
+        if let Some(provider) = event.provider.as_deref()
+            && !state.warmer.config.provider.is_empty()
+            && provider != state.warmer.config.provider
+        {
+            return;
+        }
+        if state.warmer.config.cache_disabled || state.warmer.warming_disabled() {
+            return;
+        }
+        let _ = state.warmer.start_in_flight(&event.body, now);
+        self.reschedule(&mut state);
+    }
+
     fn fire_due(self: &Arc<Self>, now: f64) {
         let mut state = self.lock();
         state.timer = None;
@@ -345,40 +366,44 @@ impl PromptCacheHost {
             .and_then(|raw| event_from_json(&raw))
             .filter(|event| HostShared::valid_previous(Some(event), &config).is_some());
         let mut warmer = PromptCacheWarmer::new(config);
-        if let Some(event) = restored {
+        let (state, last_event) = if let Some(event) = restored {
             warmer.clock.event = Some(event.clone());
             warmer.clock.restored = true;
-            let state = HostState {
-                warmer,
-                pending_attempt: None,
-                last_event: Some(event),
-                timer: None,
-            };
-            return Self {
-                shared: Arc::new(HostShared {
-                    state: Mutex::new(state),
-                    scheduler,
-                    store,
-                    replay,
-                    trace: RequestTrace::new(),
-                }),
-            };
-        }
-        let state = HostState {
-            warmer,
-            pending_attempt: None,
-            last_event: None,
-            timer: None,
+            (
+                HostState {
+                    warmer,
+                    pending_attempt: None,
+                    last_event: Some(event.clone()),
+                    timer: None,
+                },
+                Some(event),
+            )
+        } else {
+            (
+                HostState {
+                    warmer,
+                    pending_attempt: None,
+                    last_event: None,
+                    timer: None,
+                },
+                None,
+            )
         };
-        Self {
-            shared: Arc::new(HostShared {
-                state: Mutex::new(state),
-                scheduler,
-                store,
-                replay,
-                trace: RequestTrace::new(),
-            }),
-        }
+        let _ = last_event;
+        let shared = Arc::new(HostShared {
+            state: Mutex::new(state),
+            scheduler,
+            store,
+            replay,
+            trace: RequestTrace::new(),
+        });
+        let weak = Arc::downgrade(&shared);
+        shared.trace.subscribe(Arc::new(move |event| {
+            if let Some(shared) = weak.upgrade() {
+                shared.record_trace_request(event, now_seconds());
+            }
+        }));
+        Self { shared }
     }
 
     /// Attach this host's request trace to a model (`ChatModel::with_request_trace`).
@@ -965,5 +990,61 @@ mod tests {
         // In-flight arming needs a proven window; a fresh host refuses without one.
         assert!(host2.start_in_flight(&payload(), 1000.0).is_err());
         assert_eq!(scheduler.pending_len(), 1);
+    }
+    #[test]
+    fn trace_subscription_arms_in_flight_warming_from_recorded_body() {
+        let store = Arc::new(MemoryClockStore::new());
+        // Seed a proven route window through a first response, then a traced request arms warming.
+        let scheduler = Arc::new(ManualScheduler::new());
+        let replay = Arc::new(|payload: &Value| {
+            assert_eq!(payload["max_tokens"], 1);
+            Ok(WarmResponse {
+                usage: Some(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 1,
+                    cache_read_tokens: 900,
+                    cache_write_tokens: 0,
+                    ..TokenUsage::default()
+                }),
+                upstream: None,
+            })
+        });
+        let host = PromptCacheHost::new(config(None), store, scheduler.clone(), Some(replay));
+        let large_payload = json!({
+            "model": "claude-opus-4-7",
+            "max_tokens": 8192,
+            "stream": true,
+            "system": [{"type": "text", "text": "s".repeat(8000), "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "terminal", "description": "run", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}]
+        });
+        let response_payload = large_payload.clone();
+        let event = host
+            .record_payload_response(
+                &response_payload,
+                &TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    cache_read_tokens: 900,
+                    cache_write_tokens: 100,
+                    ..TokenUsage::default()
+                },
+                None,
+                1_000.0,
+            )
+            .expect("cache event");
+        assert_eq!(event.confidence, "proven");
+        // A request body recorded on the trace arms in-flight warming for the request
+        // in process (the timer is scheduled, no wall-clock wait).
+        host.request_trace().record(
+            "anthropic_messages",
+            Some("anthropic".into()),
+            "claude-opus-4-7",
+            "https://api.anthropic.com",
+            &large_payload,
+        );
+        assert!(host.next_warm_at().is_some());
+        assert!(scheduler.pending_len() >= 1);
+        host.cancel("test done");
     }
 }

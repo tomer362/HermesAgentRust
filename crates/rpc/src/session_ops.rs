@@ -836,6 +836,105 @@ pub(crate) async fn transcript(
     Ok(Value::Object(payload))
 }
 
+/// Resolve the session's persisted `tools[]` pin to wire definitions (legacy name-only pins
+/// resolve through the registry, matching the next spawned agent).
+pub(crate) async fn pinned_tool_definitions(root: &Path, session_id: &str) -> Vec<Value> {
+    let Ok(id) = session_id.parse::<SessionId>() else {
+        return Vec::new();
+    };
+    let Ok(Some(pin)) = hermes_sqlite::stored_session_tool_pin(root.to_path_buf(), id).await else {
+        return Vec::new();
+    };
+    match &pin {
+        serde_json::Value::Object(object) => object
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        serde_json::Value::Array(items) => {
+            let names: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            let raw = hermes_config::profile_config::read_config(root).unwrap_or_default();
+            let toolsets = hermes_tools::cli_default_toolsets(&raw).unwrap_or_default();
+            let tools = hermes_tools::Tools::new(false, &toolsets, None, root);
+            tools
+                .definitions()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|definition| {
+                    definition
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| definition.get("name").and_then(Value::as_str))
+                        .is_some_and(|name| names.contains(&name))
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Stored prompt-cache window projected for agentless `session.context_breakdown`/stats.
+pub(crate) fn stored_prompt_cache_payload(
+    metadata: Option<&hermes_sqlite::SessionExportMetadata>,
+    session_id: &str,
+    provider: &str,
+    base_url: &str,
+    model: &str,
+) -> Value {
+    let Some(metadata) = metadata else {
+        return Value::Null;
+    };
+    let saved_provider = metadata
+        .provider
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(provider);
+    let saved_url = metadata
+        .billing_base_url
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(base_url);
+    let saved_model = metadata
+        .model
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(model);
+    let route = hermes_providers::prompt_cache_lifecycle::clock::route_key(
+        saved_provider,
+        saved_url,
+        saved_model,
+    );
+    hermes_providers::prompt_cache_lifecycle::clock::stored_cache_window_payload(
+        metadata.prompt_cache_clock.as_deref(),
+        session_id,
+        Some(metadata.prompt_cache_generation),
+        Some(&route),
+        None,
+        None,
+    )
+    .unwrap_or(Value::Null)
+}
+
+pub(crate) fn session_context_file_sources(
+    root: &Path,
+    cwd: &str,
+    context_length: u64,
+) -> Vec<Value> {
+    let cwd = Path::new(cwd);
+    let cwd = (!cwd.as_os_str().is_empty()).then_some(cwd);
+    hermes_runtime::reliability::context::list_context_file_sources(
+        cwd,
+        Some(root),
+        Some(context_length),
+        true,
+        false,
+    )
+    .into_iter()
+    .map(|source| source.to_json())
+    .collect()
+}
+
 pub(crate) async fn context_breakdown(
     server: &crate::RpcServer,
     params: &Map<String, Value>,
@@ -868,6 +967,16 @@ pub(crate) async fn context_breakdown(
         })
         .or(model_config.model.clone())
         .unwrap_or(route.model);
+    let provider = state
+        .provider
+        .clone()
+        .filter(|provider| !provider.trim().is_empty())
+        .unwrap_or_else(|| route.provider.clone());
+    let base_url = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.billing_base_url.clone())
+        .or_else(|| model_config.base_url.clone())
+        .unwrap_or_default();
     let mut messages = state.messages.clone();
     if messages.is_empty()
         && let Some(stored) = server.stored_transcript_public(&session.id).await
@@ -879,9 +988,11 @@ pub(crate) async fn context_breakdown(
         .and_then(|metadata| metadata.system_prompt.clone())
         .unwrap_or_default();
     let context_length = model_config.context_length.unwrap_or(256_000);
+    let definitions = pinned_tool_definitions(&root, &session.id).await;
     let inputs = hermes_runtime::reliability::context::ContextInputs {
         model: Some(&model),
         system_prompt: &system_prompt,
+        tools: &definitions,
         messages: &messages,
         context_length,
         max_tokens: model_config.max_tokens,
@@ -889,8 +1000,17 @@ pub(crate) async fn context_breakdown(
     };
     let breakdown = hermes_runtime::reliability::context::compute_context_breakdown(&inputs);
     let mut value = breakdown.to_json();
-    value["context_files"] = json!([]);
-    value["prompt_cache"] = Value::Null;
+    let cwd = if state.cwd.trim().is_empty() {
+        metadata
+            .as_ref()
+            .and_then(|metadata| metadata.cwd.clone())
+            .unwrap_or_default()
+    } else {
+        state.cwd.clone()
+    };
+    value["context_files"] = json!(session_context_file_sources(&root, &cwd, context_length));
+    value["prompt_cache"] =
+        stored_prompt_cache_payload(metadata.as_ref(), &session.id, &provider, &base_url, &model);
     Ok(value)
 }
 
@@ -1788,4 +1908,88 @@ pub(crate) async fn automation(
         payload.insert("error".to_owned(), error);
     }
     Ok(Value::Object(payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_prompt_cache_projection_checks_route_and_generation() {
+        let event = hermes_providers::prompt_cache_lifecycle::CacheEvent {
+            route: (
+                "anthropic".into(),
+                "https://api.anthropic.com".into(),
+                "claude-opus-4-7".into(),
+            ),
+            destination: (
+                "anthropic".into(),
+                "https://api.anthropic.com".into(),
+                "claude-opus-4-7".into(),
+            ),
+            route_class: "anthropic_spec".into(),
+            requested_ttl: Some("1h".into()),
+            sent_at: 1_000.0,
+            read_tokens: 0,
+            write_tokens: 4_800,
+            tier: Some("1h".into()),
+            confidence: "declared".into(),
+            reason: "anthropic_requested".into(),
+            coverage: std::collections::BTreeMap::from([("1h".to_owned(), 4_600.0)]),
+            guaranteed_until: Some(4_600.0),
+            estimated_until: Some(4_600.0),
+            session_id: "s1".into(),
+            generation: Some(0),
+            upstream: None,
+        };
+        let mut metadata = hermes_sqlite::SessionExportMetadata {
+            provider: Some("anthropic".into()),
+            billing_base_url: Some("https://api.anthropic.com".into()),
+            model: Some("claude-opus-4-7".into()),
+            prompt_cache_clock: Some(
+                hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event),
+            ),
+            prompt_cache_generation: 0,
+            ..hermes_sqlite::SessionExportMetadata::default()
+        };
+        let payload =
+            stored_prompt_cache_payload(Some(&metadata), "s1", "anthropic", "", "claude-opus-4-7");
+        assert_eq!(payload["tier"], "1h");
+        assert_eq!(payload["confidence"], "declared");
+        assert_eq!(payload["guaranteed_until"], 4_600.0);
+        // Model switch invalidates the stored clock.
+        metadata.model = Some("switched".into());
+        let moved = stored_prompt_cache_payload(Some(&metadata), "s1", "anthropic", "", "switched");
+        assert_eq!(moved["confidence"], "unknown");
+        assert_eq!(moved["reason"], "route_changed");
+        // Compaction increments the generation and invalidates the saved window.
+        metadata.model = Some("claude-opus-4-7".into());
+        metadata.prompt_cache_generation = 1;
+        let compacted =
+            stored_prompt_cache_payload(Some(&metadata), "s1", "anthropic", "", "claude-opus-4-7");
+        assert_eq!(compacted["confidence"], "unknown");
+        assert_eq!(compacted["reason"], "compacted");
+        assert!(stored_prompt_cache_payload(None, "s1", "p", "", "m").is_null());
+    }
+
+    #[test]
+    fn session_context_files_projection_reads_workspace_and_soul() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "rules").unwrap();
+        std::fs::write(root.join("SOUL.md"), "identity").unwrap();
+        let files = session_context_file_sources(&root, &workspace.display().to_string(), 200_000);
+        let labels: Vec<&str> = files
+            .iter()
+            .filter_map(|file| file["label"].as_str())
+            .collect();
+        assert!(labels.contains(&"AGENTS.md"), "{files:?}");
+        assert!(labels.contains(&"SOUL.md"), "{files:?}");
+        let empty = session_context_file_sources(&root, "", 200_000);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0]["label"], "SOUL.md");
+    }
 }

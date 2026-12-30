@@ -1418,7 +1418,7 @@ struct Completion {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum UsageMode {
+pub(crate) enum UsageMode {
     Chat,
     Anthropic,
     Responses,
@@ -1448,7 +1448,7 @@ pub(super) async fn report_normalized_usage_with_tier(
 }
 
 /// The provider's usage object as normalized counters; `None` without an object.
-pub(super) fn normalize_usage(usage: Option<&Value>, mode: UsageMode) -> Option<TokenUsage> {
+pub(crate) fn normalize_usage(usage: Option<&Value>, mode: UsageMode) -> Option<TokenUsage> {
     normalize_usage_with_tier(usage, mode, None)
 }
 

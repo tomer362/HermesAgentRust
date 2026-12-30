@@ -652,6 +652,147 @@ pub fn upstream_switched(before: Option<&str>, after: Option<&str>) -> bool {
     before.zip(after).is_some_and(|(a, b)| a != b)
 }
 
+/// `cache_window_payload`: the JSON shape surfaces carry (`PromptCacheWindow` contract).
+pub fn cache_window_payload(
+    window: Option<&CacheWindow>,
+    learned: Option<&str>,
+    tier_pending: bool,
+    warming_off: bool,
+) -> Option<Value> {
+    let window = window?;
+    let mut value = serde_json::to_value(window).ok()?;
+    value["warming_off"] = serde_json::json!(warming_off);
+    value["learned"] = serde_json::json!(learned);
+    value["tier_pending"] = serde_json::json!(tier_pending);
+    Some(value)
+}
+
+/// `stored_cache_window` / `cache_window_payload` for a session with no live agent, from its
+/// saved column, checked against the session's persisted `(provider, base_url, model)` route.
+pub fn stored_cache_window_payload(
+    raw_clock: Option<&str>,
+    session_id: &str,
+    generation: Option<u64>,
+    saved_route: Option<&Route>,
+    learned: Option<&str>,
+    now: Option<f64>,
+) -> Option<Value> {
+    let raw_clock = raw_clock?;
+    let event = event_from_json(raw_clock)?;
+    let window = cache_window(Some(&event), saved_route, session_id, generation)?;
+    let tier_s = window.tier.as_deref().and_then(ttl_seconds);
+    let learned = learned.map(str::to_owned).or_else(|| {
+        let route = &event.route;
+        let rule = routes::rule_for_at(
+            &routes::default_path()?,
+            &route.0,
+            &route.1,
+            &route.2,
+            event.route_class == "anthropic_spec",
+            tier_s,
+            now.unwrap_or_else(routes::now_seconds),
+        );
+        routes::display_rule(rule.as_deref())
+    });
+    cache_window_payload(Some(&window), learned.as_deref(), false, false)
+}
+
+fn poetry_duration(seconds: f64) -> String {
+    let seconds = seconds.max(0.0) as u64;
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    let secs = seconds % 60;
+    if minutes < 60 {
+        return if secs == 0 {
+            format!("{minutes}m")
+        } else {
+            format!("{minutes}m {secs}s")
+        };
+    }
+    let hours = minutes / 60;
+    let rem_minutes = minutes % 60;
+    if rem_minutes == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h {rem_minutes}m")
+    }
+}
+
+fn local_clock_hhmm(timestamp: f64) -> String {
+    chrono::DateTime::from_timestamp(timestamp as i64, 0)
+        .map(|stamp| {
+            stamp
+                .with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// `render_prompt_cache_line`: one `/context` line — warm until the guaranteed end, maybe warm
+/// until the estimated end, expired (only past the estimated end) and how long ago, or unknown.
+pub fn render_prompt_cache_line(window: Option<&Value>, now: f64) -> Option<String> {
+    let window = window.filter(|value| value.is_object())?;
+    let confidence = window
+        .get("confidence")
+        .and_then(Value::as_str)
+        .unwrap_or(UNKNOWN);
+    let reason = window.get("reason").and_then(Value::as_str).unwrap_or("");
+    let tier = window.get("tier").and_then(Value::as_str).unwrap_or("");
+    let confidence_label = match confidence {
+        PROVEN => "proven",
+        DECLARED => "declared",
+        ASSUMED => "assumed",
+        _ => "unknown",
+    };
+    let estimated = window.get("estimated_until").and_then(Value::as_f64);
+    let guaranteed = window.get("guaranteed_until").and_then(Value::as_f64);
+    let definitely_warm = guaranteed.is_some_and(|end| now < end);
+    let mut line = if confidence == UNKNOWN || (estimated.is_none() && !definitely_warm) {
+        let unknown_line = match reason {
+            "session_rotated" | "compacted" | "route_changed" => {
+                "Prompt cache: unknown (the route, session or context changed since the last cached request)."
+            }
+            "codex_app_server" => {
+                "Prompt cache: unknown (this runtime sets its own cache options, which Hermes cannot observe)."
+            }
+            "storage_unavailable" => "Prompt cache: unknown (the session store could not be read).",
+            _ => "Prompt cache: unknown (this provider does not publish its cache retention).",
+        };
+        unknown_line.to_owned()
+    } else if let Some(end) = guaranteed.filter(|end| now < *end) {
+        format!(
+            "Prompt cache: warm until {} ({} left; {tier}, {confidence_label}).",
+            local_clock_hhmm(end),
+            poetry_duration(end - now)
+        )
+    } else if let Some(end) = estimated.filter(|end| now < *end) {
+        format!(
+            "Prompt cache: may still be warm until {} (at most {} more; {tier}, {confidence_label}).",
+            local_clock_hhmm(end),
+            poetry_duration(end - now)
+        )
+    } else {
+        let end = estimated.unwrap_or(0.0);
+        format!(
+            "Prompt cache: expired {} ago ({tier}, {confidence_label}); the next message re-processes the full prompt.",
+            poetry_duration(now - end)
+        )
+    };
+    if window.get("tier_pending").and_then(Value::as_bool) == Some(true) {
+        line.push_str(" Tier: 5m until the 5-minute cache first expires, then 1h.");
+    }
+    if let Some(learned) = window.get("learned").and_then(Value::as_str) {
+        line.push_str(&format!(" Learned: {learned}."));
+    }
+    if window.get("warming_off").and_then(Value::as_bool) == Some(true) {
+        line.push_str(" Keep-alives: off (missed twice).");
+    }
+    Some(line)
+}
+
 /// Prompt-cache state carried on a session.
 #[derive(Clone, Debug, Default)]
 pub struct CacheClock {
