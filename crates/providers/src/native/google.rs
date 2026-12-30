@@ -42,9 +42,14 @@ struct CachedGoogleToken {
 }
 
 static CACHE: Mutex<BTreeMap<String, CachedGoogleToken>> = Mutex::new(BTreeMap::new());
+static PROJECT_CACHE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 pub(super) fn clear_cache() {
     CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    PROJECT_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
@@ -177,10 +182,53 @@ fn resolve_gemini_project_id_with(env: &dyn EnvSource, native: &NativeConfig) ->
         .or_else(|| project_id_from_file(env, native))
 }
 
+/// Bounded GCE metadata project-id lookup (`computeMetadata/v1/project/project-id`). Runs only
+/// when a metadata endpoint override (`GCE_METADATA_HOST` / `GCE_METADATA_IP`) is configured or
+/// the default metadata host is reachable within the short timeout; results are cached.
+fn metadata_project_id_with(env: &dyn EnvSource, http: &dyn CredentialHttp) -> Option<String> {
+    let (base, explicit) = metadata_base(env)?;
+    if let Some(cached) = PROJECT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&base)
+        .cloned()
+    {
+        return Some(cached);
+    }
+    let url = format!("{base}/computeMetadata/v1/project/project-id");
+    let headers = vec![("metadata-flavor".to_owned(), "Google".to_owned())];
+    let timeout = if explicit {
+        GOOGLE_METADATA_TIMEOUT
+    } else {
+        Duration::from_secs(1)
+    };
+    let response = http.request("GET", &url, &headers, None, timeout).ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    let project = clean(Some(String::from_utf8_lossy(&response.body).into_owned()))?;
+    if project.len() > 256 || project.chars().any(char::is_whitespace) {
+        return None;
+    }
+    PROJECT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(base, project.clone());
+    Some(project)
+}
+
+fn resolve_gemini_project_id_http_with(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    native: &NativeConfig,
+) -> Option<String> {
+    resolve_gemini_project_id_with(env, native).or_else(|| metadata_project_id_with(env, http))
+}
+
 /// Resolve the Vertex project id: `VERTEX_PROJECT_ID` > config `model.project_id`/`vertex.project_id`
-/// > `GOOGLE_CLOUD_PROJECT` > service-account/ADC JSON `project_id`.
+/// > `GOOGLE_CLOUD_PROJECT` > service-account/ADC JSON `project_id` > GCE metadata project-id.
 pub fn resolve_gemini_project_id(native: &NativeConfig) -> Option<String> {
-    resolve_gemini_project_id_with(&ProcessEnv, native)
+    resolve_gemini_project_id_http_with(&ProcessEnv, &RealHttp, native)
 }
 
 /// Normalize a Gemini/Vertex base URL the way upstream `normalize_gemini_base_url` does:
@@ -191,7 +239,7 @@ pub fn normalize_gemini_base_url(
     base_url: &str,
     native: &NativeConfig,
 ) -> String {
-    normalize_gemini_base_url_with(&ProcessEnv, provider, base_url, native)
+    normalize_gemini_base_url_http_with(&ProcessEnv, &RealHttp, provider, base_url, native)
 }
 
 fn normalize_gemini_base_url_with(
@@ -199,6 +247,30 @@ fn normalize_gemini_base_url_with(
     provider: Option<&str>,
     base_url: &str,
     native: &NativeConfig,
+) -> String {
+    normalize_gemini_base_url_core(env, provider, base_url, native, &|env, native| {
+        resolve_gemini_project_id_with(env, native)
+    })
+}
+
+fn normalize_gemini_base_url_http_with(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    provider: Option<&str>,
+    base_url: &str,
+    native: &NativeConfig,
+) -> String {
+    normalize_gemini_base_url_core(env, provider, base_url, native, &|env, native| {
+        resolve_gemini_project_id_http_with(env, http, native)
+    })
+}
+
+fn normalize_gemini_base_url_core(
+    env: &dyn EnvSource,
+    provider: Option<&str>,
+    base_url: &str,
+    native: &NativeConfig,
+    project: &dyn Fn(&dyn EnvSource, &NativeConfig) -> Option<String>,
 ) -> String {
     let mut trimmed = base_url.trim().trim_end_matches('/').to_owned();
     if trimmed.to_ascii_lowercase().ends_with("/openai") {
@@ -214,7 +286,7 @@ fn normalize_gemini_base_url_with(
     if trimmed.is_empty() {
         if provider_is_vertex {
             let region = clean(native.region.clone()).unwrap_or_else(|| "global".to_owned());
-            if let Some(project) = resolve_gemini_project_id_with(env, native) {
+            if let Some(project) = project(env, native) {
                 let host = if region == "global" {
                     "aiplatform.googleapis.com".to_owned()
                 } else {
@@ -790,11 +862,22 @@ pub fn resolve_gemini_route_base_url(
     native: &NativeConfig,
 ) -> String {
     let env = ProcessEnv;
-    resolve_gemini_route_base_url_with(&env, provider, explicit, native)
+    resolve_gemini_route_base_url_http_with(&env, &RealHttp, provider, explicit, native)
 }
 
-fn resolve_gemini_route_base_url_with(
+fn resolve_gemini_route_base_url_http_with(
     env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    provider: Option<&str>,
+    explicit: Option<&str>,
+    native: &NativeConfig,
+) -> String {
+    resolve_gemini_route_base_url_impl(env, Some(http), provider, explicit, native)
+}
+
+fn resolve_gemini_route_base_url_impl(
+    env: &dyn EnvSource,
+    http: Option<&dyn CredentialHttp>,
     provider: Option<&str>,
     explicit: Option<&str>,
     native: &NativeConfig,
@@ -811,7 +894,10 @@ fn resolve_gemini_route_base_url_with(
         .map(str::to_owned)
         .or_else(|| clean(env_base))
         .unwrap_or_default();
-    normalize_gemini_base_url_with(env, provider, &base, native)
+    match http {
+        Some(http) => normalize_gemini_base_url_http_with(env, http, provider, &base, native),
+        None => normalize_gemini_base_url_with(env, provider, &base, native),
+    }
 }
 
 #[cfg(test)]
@@ -994,6 +1080,57 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(again, GeminiAuth::Bearer(token) if token == "metadata-token"));
+    }
+
+    #[test]
+    fn metadata_project_id_lookup_uses_loopback_header_and_caches() {
+        // Cache keys include the unique loopback metadata host; clearing the shared cache here
+        // would race parallel credential tests.
+        let env = MapEnv::new(&[
+            ("GCE_METADATA_HOST", "127.0.0.1:29"),
+            ("GOOGLE_CLOUD_PROJECT", ""),
+        ]);
+        let http = ScriptedHttp::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: b"metadata-project\n".to_vec(),
+            }),
+            Err("should be cached".to_owned()),
+        ]);
+        let native_cfg = NativeConfig {
+            region: Some("us-central1".to_owned()),
+            ..NativeConfig::default()
+        };
+        assert_eq!(
+            resolve_gemini_project_id_http_with(&env, &http, &native_cfg).as_deref(),
+            Some("metadata-project")
+        );
+        let requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].1,
+            "http://127.0.0.1:29/computeMetadata/v1/project/project-id"
+        );
+        assert!(
+            requests[0]
+                .1
+                .contains("/computeMetadata/v1/project/project-id")
+        );
+        assert!(
+            requests[0]
+                .2
+                .iter()
+                .any(|(k, v)| k == "metadata-flavor" && v == "Google")
+        );
+        assert_eq!(
+            resolve_gemini_project_id_http_with(&env, &http, &native_cfg).as_deref(),
+            Some("metadata-project")
+        );
+        assert_eq!(http.requests().len(), 1);
+        assert_eq!(
+            resolve_gemini_route_base_url_http_with(&env, &http, Some("vertex"), None, &native_cfg),
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/metadata-project/locations/us-central1/publishers/google"
+        );
     }
 
     #[test]

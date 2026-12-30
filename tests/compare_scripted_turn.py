@@ -18,6 +18,21 @@ def check_equal(label, actual, expected):
         raise AssertionError(f"{label}: {actual!r} != {expected!r}")
 
 
+def runtime_identity(model, platform, provider=None):
+    """Upstream `_timestamp_line` runtime identity trailer for the ported prompt shape."""
+    lines = [f"Model: {model}"]
+    if provider:
+        lines.append(f"Provider: {provider}")
+    lines.append(f"Platform: {platform}")
+    return "\n".join(lines)
+
+
+def profile_system_prompt(persona, model, platform, provider=None):
+    """Selected persona plus the persisted runtime identity trailer, joined like the prompt."""
+    parts = [part for part in (persona, runtime_identity(model, platform, provider)) if part]
+    return "\n\n".join(parts)
+
+
 def project(messages):
     """Compare the ordered message roles, text, and tool identity."""
     result = []

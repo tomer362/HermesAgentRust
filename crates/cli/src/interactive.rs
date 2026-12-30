@@ -4602,7 +4602,7 @@ impl Repl {
                 ))
             })
             .map_err(|e| format!("Could not switch to {target}: {e:#}"))?;
-            let built = crate::auxiliary::apply_for_native(
+            let built = crate::auxiliary::apply_for_native_with_headers(
                 &self.root,
                 Some(&session_id),
                 built,
@@ -4610,6 +4610,7 @@ impl Repl {
                 &config.compression,
                 &config.custom_providers,
                 &config.native,
+                &config.default_headers,
             );
             let built = built.with_native_compaction(
                 config.compression.codex_responses_native.unwrap_or(false),
@@ -4858,14 +4859,12 @@ impl Repl {
 
     /// `estimate_request_tokens_rough`: transcript + system prompt + tool schemas.
     fn request_tokens(&self, messages: &[Message]) -> Result<u64> {
-        let mut total =
-            hermes_runtime::compaction::estimate_tokens_rough(&self.system_prompt_text());
-        for definition in self.tools.inner.definitions()? {
-            total += hermes_runtime::compaction::estimate_tokens_rough(
-                &serde_json::to_string(&definition).unwrap_or_default(),
-            );
-        }
-        Ok(total + hermes_runtime::compaction::estimate_messages_tokens(messages))
+        let tools = self.tools.inner.definitions()?;
+        Ok(hermes_runtime::compaction::estimate_request_tokens(
+            messages,
+            &self.system_prompt_text(),
+            &tools,
+        ))
     }
 
     /// `_show_session_status`: the gateway-style session report.

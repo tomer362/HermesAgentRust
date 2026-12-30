@@ -530,6 +530,93 @@ fn assume_role(
     })
 }
 
+/// `AssumeRoleWithWebIdentity`: exchange an OIDC web-identity token file for temporary AWS
+/// credentials (EKS IRSA / CI workload identity). The STS call is unsigned and cached until the
+/// credential expiry.
+#[allow(clippy::too_many_arguments)]
+fn assume_role_with_web_identity(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    native: &NativeConfig,
+    token_path: &Path,
+    role_arn: &str,
+    session_name: &str,
+    now: i64,
+) -> Result<SigCredentials, String> {
+    let token = read_bounded_file(token_path)
+        .map(|text| text.trim().to_owned())
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| "AWS web identity token file is missing, empty or unreadable".to_owned())?;
+    let endpoint = sts_endpoint(env, native);
+    let cache_key = format!(
+        "web_identity:{}:{}:{}:{}",
+        endpoint,
+        role_arn,
+        session_name,
+        sha256_hex(token.as_bytes())
+    );
+    cached(cache_key, now, || {
+        let body = [
+            ("Action", "AssumeRoleWithWebIdentity"),
+            ("Version", "2011-06-15"),
+            ("RoleArn", role_arn),
+            ("RoleSessionName", session_name),
+            ("DurationSeconds", "3600"),
+            ("WebIdentityToken", token.as_str()),
+        ]
+        .iter()
+        .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+        let url =
+            reqwest::Url::parse(&endpoint).map_err(|_| "invalid AWS STS endpoint".to_owned())?;
+        let host = match url.port() {
+            Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+            None => url.host_str().unwrap_or_default().to_owned(),
+        };
+        let headers = vec![
+            (
+                "content-type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            ),
+            ("host".to_owned(), host),
+        ];
+        let response = http.request(
+            "POST",
+            &endpoint,
+            &headers,
+            Some(body.as_bytes()),
+            STS_TIMEOUT,
+        )?;
+        if response.status != 200 {
+            return Err(format!(
+                "AWS STS AssumeRoleWithWebIdentity failed with HTTP {}",
+                response.status
+            ));
+        }
+        let xml = String::from_utf8_lossy(&response.body);
+        let access_key = xml_tag(&xml, "AccessKeyId")
+            .or_else(|| xml_tag(&xml, "AccessKeyID"))
+            .ok_or_else(|| {
+                "AWS STS AssumeRoleWithWebIdentity response had no credentials".to_owned()
+            })?;
+        let secret_key = xml_tag(&xml, "SecretAccessKey").ok_or_else(|| {
+            "AWS STS AssumeRoleWithWebIdentity response had no credentials".to_owned()
+        })?;
+        let session_token = xml_tag(&xml, "SessionToken");
+        let expires_at = xml_tag(&xml, "Expiration").and_then(|value| parse_rfc3339(&value));
+        Ok(LoadedAwsCredentials {
+            credentials: SigCredentials {
+                access_key,
+                secret_key,
+                session_token,
+            },
+            expires_at,
+            ttl_if_no_expiry: Some(AWS_UNKNOWN_EXPIRY_TTL_SECONDS),
+        })
+    })
+}
+
 fn resolve_named_profile(
     env: &dyn EnvSource,
     http: &dyn CredentialHttp,
@@ -568,6 +655,27 @@ fn resolve_named_profile(
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
+        if let Some(token_file) = section
+            .get("web_identity_token_file")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            let session_name = section
+                .get("role_session_name")
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .unwrap_or("hermes-session");
+            let path = expand_home_with(env, token_file);
+            return assume_role_with_web_identity(
+                env,
+                http,
+                native,
+                &path,
+                role_arn,
+                session_name,
+                now,
+            );
+        }
         let source = match section
             .get("source_profile")
             .map(|value| value.trim())
@@ -851,6 +959,22 @@ fn resolve_aws_auth_with(
             region,
         });
     }
+    if let (Some(token_file), Some(role_arn)) = (
+        clean(env.get("AWS_WEB_IDENTITY_TOKEN_FILE")),
+        clean(env.get("AWS_ROLE_ARN")),
+    ) {
+        let session_name =
+            clean(env.get("AWS_ROLE_SESSION_NAME")).unwrap_or_else(|| "hermes-session".to_owned());
+        let path = expand_home_with(env, &token_file);
+        let credentials =
+            assume_role_with_web_identity(env, http, native, &path, &role_arn, &session_name, now)?;
+        return Ok(AwsAuth::SigV4 {
+            access_key: credentials.access_key,
+            secret_key: credentials.secret_key,
+            session_token: credentials.session_token,
+            region,
+        });
+    }
     let profile = aws_profile_name(env, native);
     let section_exists = !profile_section(env, native, &profile).is_empty();
     if section_exists || profile_has_explicit_source(env, native) {
@@ -886,7 +1010,7 @@ fn resolve_aws_auth_with(
             region,
         }),
         Err(_) => Err(
-            "No AWS credentials available for Bedrock. Set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, AWS_PROFILE (shared credentials/config, credential_process, or role_arn), ECS container credentials, or an EC2 instance role, or configure model.api_key / model.credentials / model.profile."
+            "No AWS credentials available for Bedrock. Set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, AWS_PROFILE (shared credentials/config, credential_process, role_arn, or web_identity_token_file), AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, ECS container credentials, or an EC2 instance role, or configure model.api_key / model.credentials / model.profile."
                 .to_owned(),
         ),
     }
@@ -1107,6 +1231,127 @@ mod tests {
         let body = String::from_utf8(requests[0].3.clone().unwrap()).unwrap();
         assert!(body.contains("Action=AssumeRole"));
         assert!(body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fdemo"));
+    }
+
+    #[test]
+    fn web_identity_profile_and_env_exchange_sts_token_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token");
+        std::fs::write(&token_path, "oidc-token-123\n").unwrap();
+        let xml = "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>WEBKEY</AccessKeyId><SecretAccessKey>websecret</SecretAccessKey><SessionToken>webtoken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>";
+        let http = ScriptedHttp::new(vec![ok_xml(xml), Err("should be cached".to_owned())]);
+        clear_cache();
+
+        let profile_env = MapEnv::new(&[
+            (
+                "AWS_CONFIG_FILE",
+                dir.path().join("config").to_str().unwrap(),
+            ),
+            (
+                "AWS_SHARED_CREDENTIALS_FILE",
+                dir.path().join("creds").to_str().unwrap(),
+            ),
+            ("AWS_ENDPOINT_URL_STS", "http://127.0.0.1:19/sts"),
+        ]);
+        std::fs::write(
+            dir.path().join("config"),
+            format!(
+                "[work]\nrole_arn = arn:aws:iam::123456789012:role/web\nweb_identity_token_file = {}\nrole_session_name = hermes-web\n",
+                token_path.display()
+            ),
+        )
+        .unwrap();
+        let native_cfg = NativeConfig {
+            profile: Some("work".to_owned()),
+            ..native()
+        };
+        let auth = resolve_aws_auth_with(
+            &profile_env,
+            &http,
+            &native_cfg,
+            None,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            1000,
+        )
+        .unwrap();
+        match auth {
+            AwsAuth::SigV4 {
+                access_key,
+                secret_key,
+                session_token,
+                ..
+            } => {
+                assert_eq!(access_key, "WEBKEY");
+                assert_eq!(secret_key, "websecret");
+                assert_eq!(session_token.as_deref(), Some("webtoken"));
+            }
+            _ => panic!("expected SigV4"),
+        }
+        let requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, "http://127.0.0.1:19/sts");
+        let body = String::from_utf8(requests[0].3.clone().unwrap()).unwrap();
+        assert!(body.contains("Action=AssumeRoleWithWebIdentity"));
+        assert!(body.contains("WebIdentityToken=oidc-token-123"));
+        assert!(body.contains("RoleSessionName=hermes-web"));
+        // Second call reuses the cached STS credentials without another request.
+        let again =
+            resolve_named_profile(&profile_env, &http, &native_cfg, "work", 1000, 0).unwrap();
+        assert_eq!(again.access_key, "WEBKEY");
+
+        // Environment-driven workload identity works without a shared profile.
+        clear_cache();
+        let env_http = ScriptedHttp::new(vec![ok_xml(xml), Err("should be cached".to_owned())]);
+        let env = MapEnv::new(&[
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", token_path.to_str().unwrap()),
+            ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/env-web"),
+            ("AWS_ROLE_SESSION_NAME", "hermes-env"),
+            ("AWS_ENDPOINT_URL_STS", "http://127.0.0.1:20/sts"),
+        ]);
+        let auth = resolve_aws_auth_with(
+            &env,
+            &env_http,
+            &native(),
+            None,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            1000,
+        )
+        .unwrap();
+        assert_eq!(sig_parts(auth).0, "WEBKEY");
+        let body = String::from_utf8(env_http.requests()[0].3.clone().unwrap()).unwrap();
+        assert!(body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fenv-web"));
+        assert!(body.contains("RoleSessionName=hermes-env"));
+        let again = resolve_aws_auth_with(
+            &env,
+            &env_http,
+            &native(),
+            None,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            1000,
+        )
+        .unwrap();
+        assert_eq!(sig_parts(again).0, "WEBKEY");
+        assert_eq!(env_http.requests().len(), 1);
+
+        // Missing token file files without echoing token contents.
+        clear_cache();
+        let missing = MapEnv::new(&[
+            (
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                dir.path().join("missing").to_str().unwrap(),
+            ),
+            ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/env-web"),
+        ]);
+        let error = resolve_aws_auth_with(
+            &missing,
+            &ScriptedHttp::new(vec![]),
+            &native(),
+            None,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            1000,
+        )
+        .unwrap_err();
+        assert!(error.contains("web identity token file"));
     }
 
     #[test]

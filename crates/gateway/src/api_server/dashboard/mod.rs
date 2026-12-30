@@ -98,10 +98,7 @@ pub(super) fn state_write_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(super) const VERSION: &str = match option_env!("HERMES_VERSION") {
-    Some(version) => version,
-    None => "unknown",
-};
+pub(crate) use super::VERSION;
 const SESSION_COOKIE: &str = "hermes_session_at";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Expired OIDC session records stay refreshable for this long before eviction.

@@ -1830,7 +1830,7 @@ impl SqliteSession {
     }
 
     /// Open an existing session or create it when absent, under a single lock acquisition.
-    /// Used for gateway implicit session IDs (upstream `get_session` accepts metadata-only rows).
+    /// Used for gateway/RPC implicit session IDs (upstream `get_session` accepts metadata-only rows).
     pub async fn open_or_create(
         root: PathBuf,
         id: SessionId,

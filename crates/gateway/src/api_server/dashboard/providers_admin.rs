@@ -25,7 +25,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use hermes_config::credentials::ProfileEnv;
-use hermes_providers::oauth::{self, anthropic, nous, store};
+use hermes_providers::oauth::{self, anthropic, minimax, nous, store, xai};
 use hermes_providers::pool::{
     self as credential_pool, AUTH_TYPE_OAUTH, Credential, Pool, Strategy,
 };
@@ -618,8 +618,8 @@ pub(super) enum OAuthFlowPoll {
 }
 
 /// Injectable device-code driver. Tests implement a deterministic fake flow; production's
-/// [`DefaultOAuthFlow`] implements the Nous Portal device code and rejects other providers as
-/// external-CLI flows.
+/// [`DefaultOAuthFlow`] implements the Nous Portal, xAI and MiniMax device-code flows and
+/// rejects external-CLI providers.
 #[async_trait]
 pub(super) trait ProviderOAuthFlow: Send + Sync {
     async fn start(&self, provider_id: &str, root: &Path) -> Result<OAuthFlowStart, String>;
@@ -645,44 +645,14 @@ fn http_client() -> Result<reqwest::Client, String> {
 #[async_trait]
 impl ProviderOAuthFlow for DefaultOAuthFlow {
     async fn start(&self, provider_id: &str, root: &Path) -> Result<OAuthFlowStart, String> {
-        if provider_id != "nous" {
-            return Err(format!(
-                "{provider_id} device-code login is not available in this bounded dashboard flow; run `hermes auth add {provider_id}`."
-            ));
+        match provider_id {
+            "nous" => start_nous(root).await,
+            "xai-oauth" => start_xai(root).await,
+            "minimax-oauth" => start_minimax(root).await,
+            other => Err(format!(
+                "{other} device-code login is not available in this bounded dashboard flow; run `hermes auth add {other}`."
+            )),
         }
-        let portal = env_value(root, "HERMES_PORTAL_BASE_URL")
-            .or_else(|| env_value(root, "NOUS_PORTAL_BASE_URL"))
-            .unwrap_or_else(|| oauth::DEFAULT_NOUS_PORTAL_URL.to_owned());
-        let portal = portal.trim_end_matches('/').to_owned();
-        let inference = env_value(root, "NOUS_INFERENCE_BASE_URL")
-            .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
-        let inference = inference.trim_end_matches('/').to_owned();
-        let client = http_client()?;
-        let device = oauth::request_device_code(
-            &client,
-            &portal,
-            oauth::DEFAULT_NOUS_CLIENT_ID,
-            Some(oauth::DEFAULT_NOUS_SCOPE),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        let poll_interval = device.interval.clamp(1, 5);
-        let mut fields = Map::new();
-        fields.insert("device_code".to_owned(), json!(device.device_code));
-        fields.insert("portal".to_owned(), json!(portal));
-        fields.insert("inference".to_owned(), json!(inference));
-        fields.insert("client_id".to_owned(), json!(oauth::DEFAULT_NOUS_CLIENT_ID));
-        fields.insert("scope".to_owned(), json!(oauth::DEFAULT_NOUS_SCOPE));
-        fields.insert("interval".to_owned(), json!(poll_interval));
-        fields.insert("expires_in".to_owned(), json!(device.expires_in));
-        Ok(OAuthFlowStart {
-            flow: "device_code".to_owned(),
-            user_code: device.user_code,
-            verification_url: device.verification_uri_complete,
-            expires_in: device.expires_in,
-            poll_interval,
-            fields,
-        })
     }
 
     async fn poll(
@@ -691,132 +661,397 @@ impl ProviderOAuthFlow for DefaultOAuthFlow {
         root: &Path,
         fields: &Map<String, Value>,
     ) -> Result<OAuthFlowPoll, String> {
-        if provider_id != "nous" {
-            return Err(format!("{provider_id} polling is not available"));
+        match provider_id {
+            "nous" => poll_nous(root, fields).await,
+            "xai-oauth" => poll_xai(root, fields).await,
+            "minimax-oauth" => poll_minimax(root, fields).await,
+            other => Err(format!("{other} polling is not available")),
         }
-        let portal = fields
-            .get("portal")
+    }
+}
+
+async fn start_nous(root: &Path) -> Result<OAuthFlowStart, String> {
+    let portal = env_value(root, "HERMES_PORTAL_BASE_URL")
+        .or_else(|| env_value(root, "NOUS_PORTAL_BASE_URL"))
+        .unwrap_or_else(|| oauth::DEFAULT_NOUS_PORTAL_URL.to_owned());
+    let portal = portal.trim_end_matches('/').to_owned();
+    let inference = env_value(root, "NOUS_INFERENCE_BASE_URL")
+        .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
+    let inference = inference.trim_end_matches('/').to_owned();
+    let client = http_client()?;
+    let device = oauth::request_device_code(
+        &client,
+        &portal,
+        oauth::DEFAULT_NOUS_CLIENT_ID,
+        Some(oauth::DEFAULT_NOUS_SCOPE),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let poll_interval = device.interval.clamp(1, 5);
+    let mut fields = Map::new();
+    fields.insert("device_code".to_owned(), json!(device.device_code));
+    fields.insert("portal".to_owned(), json!(portal));
+    fields.insert("inference".to_owned(), json!(inference));
+    fields.insert("client_id".to_owned(), json!(oauth::DEFAULT_NOUS_CLIENT_ID));
+    fields.insert("scope".to_owned(), json!(oauth::DEFAULT_NOUS_SCOPE));
+    fields.insert("interval".to_owned(), json!(poll_interval));
+    fields.insert("expires_in".to_owned(), json!(device.expires_in));
+    Ok(OAuthFlowStart {
+        flow: "device_code".to_owned(),
+        user_code: device.user_code,
+        verification_url: device.verification_uri_complete,
+        expires_in: device.expires_in,
+        poll_interval,
+        fields,
+    })
+}
+
+async fn poll_nous(root: &Path, fields: &Map<String, Value>) -> Result<OAuthFlowPoll, String> {
+    let portal = fields
+        .get("portal")
+        .and_then(Value::as_str)
+        .unwrap_or(oauth::DEFAULT_NOUS_PORTAL_URL)
+        .trim_end_matches('/')
+        .to_owned();
+    let client_id = fields
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or(oauth::DEFAULT_NOUS_CLIENT_ID);
+    let device_code = fields
+        .get("device_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if device_code.is_empty() {
+        return Ok(OAuthFlowPoll::Error {
+            message: "Device-code session is missing its device_code.".to_owned(),
+            reason: Some("invalid_session".to_owned()),
+        });
+    }
+    let client = http_client()?;
+    let response = client
+        .post(format!("{portal}/api/oauth/token"))
+        .form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", client_id),
+            ("device_code", device_code),
+        ])
+        .send()
+        .await
+        .map_err(|_| "Could not reach the Nous Portal token endpoint.".to_owned())?;
+    let status = response.status().as_u16();
+    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    if status == 200 {
+        let payload: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "Token endpoint returned invalid JSON".to_owned())?;
+        let Value::Object(tokens) = payload else {
+            return Err("Token endpoint returned invalid JSON".to_owned());
+        };
+        if tokens
+            .get("access_token")
             .and_then(Value::as_str)
-            .unwrap_or(oauth::DEFAULT_NOUS_PORTAL_URL)
-            .trim_end_matches('/')
-            .to_owned();
-        let client_id = fields
-            .get("client_id")
-            .and_then(Value::as_str)
-            .unwrap_or(oauth::DEFAULT_NOUS_CLIENT_ID);
-        let device_code = fields
-            .get("device_code")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if device_code.is_empty() {
-            return Ok(OAuthFlowPoll::Error {
-                message: "Device-code session is missing its device_code.".to_owned(),
-                reason: Some("invalid_session".to_owned()),
-            });
+            .is_none_or(|token| token.trim().is_empty())
+        {
+            return Err("Token response did not include access_token".to_owned());
         }
-        let client = http_client()?;
-        let response = client
-            .post(format!("{portal}/api/oauth/token"))
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("client_id", client_id),
-                ("device_code", device_code),
-            ])
-            .send()
+        let inference = fields
+            .get("inference")
+            .and_then(Value::as_str)
+            .unwrap_or(oauth::DEFAULT_NOUS_INFERENCE_URL);
+        let scope = fields
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or(oauth::DEFAULT_NOUS_SCOPE);
+        let mut credential = Credential::api_key("nous-oauth".to_owned(), String::new(), None);
+        credential.auth_type = AUTH_TYPE_OAUTH.to_owned();
+        credential.source = oauth::NOUS_DEVICE_CODE_SOURCE.to_owned();
+        credential.inference_base_url = Some(inference.trim_end_matches('/').to_owned());
+        credential.base_url = credential.inference_base_url.clone();
+        credential
+            .extra
+            .insert("portal_base_url".to_owned(), json!(portal));
+        credential
+            .extra
+            .insert("client_id".to_owned(), json!(client_id));
+        credential.extra.insert("scope".to_owned(), json!(scope));
+        credential
+            .extra
+            .insert("token_type".to_owned(), json!("Bearer"));
+        oauth::apply_tokens(&mut credential, &tokens);
+        credential.extra.insert(
+            "scope".to_owned(),
+            tokens.get("scope").cloned().unwrap_or_else(|| json!(scope)),
+        );
+        credential.extra.insert(
+            "grant_obtained_at".to_owned(),
+            json!(chrono::Utc::now().to_rfc3339()),
+        );
+        let _guard = state_write_lock();
+        nous::save_login_state(root, &credential, store::ActiveMode::IfUnset)
+            .map_err(|error| error.to_string())?;
+        let mut pool = Pool::load(root, "nous", Strategy::for_profile(root, "nous"))
+            .map_err(|error| error.to_string())?;
+        let label = credential_pool::label_from_token(credential.runtime_key(), "nous-oauth");
+        let mut pooled = credential.clone();
+        pooled.label = label;
+        let _ = pool.add(pooled);
+        return Ok(OAuthFlowPoll::Approved {
+            account_email: None,
+            model: None,
+        });
+    }
+    let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let error = payload
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let description = payload
+        .get("error_description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    match error.as_str() {
+        "authorization_pending" | "slow_down" => Ok(OAuthFlowPoll::Pending),
+        "expired_token" => Ok(OAuthFlowPoll::Error {
+            message: "The sign-in code expired before it was approved in the browser.".to_owned(),
+            reason: Some("expired".to_owned()),
+        }),
+        "access_denied" => Ok(OAuthFlowPoll::Error {
+            message: "Sign-in was declined in the browser.".to_owned(),
+            reason: Some("denied".to_owned()),
+        }),
+        _ => Ok(OAuthFlowPoll::Error {
+            message: if description.is_empty() {
+                format!("Token endpoint returned HTTP {status}.")
+            } else {
+                format!("Token endpoint returned HTTP {status}: {description}")
+            },
+            reason: Some(error).filter(|code| !code.is_empty()),
+        }),
+    }
+}
+
+async fn start_xai(root: &Path) -> Result<OAuthFlowStart, String> {
+    let discovery_url = env_value(root, "HERMES_XAI_OAUTH_DISCOVERY_URL")
+        .or_else(|| env_value(root, "XAI_OAUTH_DISCOVERY_URL"))
+        .unwrap_or_else(xai::discovery_url);
+    let client = http_client()?;
+    let discovery = xai::discover_with(&client, &discovery_url, 20.0)
+        .await
+        .map_err(|error| error.to_string())?;
+    let device_endpoint = discovery
+        .device_authorization_endpoint
+        .clone()
+        .or_else(|| {
+            env_value(root, "HERMES_XAI_OAUTH_DEVICE_CODE_URL")
+                .or_else(|| env_value(root, "HERMES_XAI_OAUTH_DEVICE_URL"))
+                .or_else(|| env_value(root, "XAI_OAUTH_DEVICE_CODE_URL"))
+        })
+        .unwrap_or_else(xai::device_code_url);
+    let device =
+        xai::request_device_code_with(&client, &device_endpoint, xai::CLIENT_ID, xai::SCOPE)
             .await
-            .map_err(|_| "Could not reach the Nous Portal token endpoint.".to_owned())?;
-        let status = response.status().as_u16();
-        let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-        if status == 200 {
-            let payload: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| "Token endpoint returned invalid JSON".to_owned())?;
-            let Value::Object(tokens) = payload else {
-                return Err("Token endpoint returned invalid JSON".to_owned());
-            };
-            if tokens
-                .get("access_token")
+            .map_err(|error| error.to_string())?;
+    let verification = if device.verification_uri_complete.is_empty() {
+        device.verification_uri.clone()
+    } else {
+        device.verification_uri_complete.clone()
+    };
+    let base_candidate = env_value(root, "HERMES_XAI_BASE_URL")
+        .or_else(|| env_value(root, "XAI_BASE_URL"))
+        .unwrap_or_default();
+    let base_url = xai::validate_inference_base_url(&base_candidate, xai::DEFAULT_BASE_URL);
+    let poll_interval = device.interval.clamp(1, 5);
+    let mut fields = Map::new();
+    fields.insert("device_code".to_owned(), json!(device.device_code));
+    fields.insert("token_endpoint".to_owned(), json!(discovery.token_endpoint));
+    fields.insert("client_id".to_owned(), json!(xai::CLIENT_ID));
+    fields.insert("interval".to_owned(), json!(poll_interval));
+    fields.insert("expires_in".to_owned(), json!(device.expires_in));
+    fields.insert("base_url".to_owned(), json!(base_url));
+    Ok(OAuthFlowStart {
+        flow: "device_code".to_owned(),
+        user_code: device.user_code,
+        verification_url: verification,
+        expires_in: device.expires_in,
+        poll_interval,
+        fields,
+    })
+}
+
+async fn poll_xai(root: &Path, fields: &Map<String, Value>) -> Result<OAuthFlowPoll, String> {
+    let token_endpoint = fields
+        .get("token_endpoint")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "xAI OAuth session is missing its token_endpoint.".to_owned())?;
+    let device_code = fields
+        .get("device_code")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "xAI OAuth session is missing its device_code.".to_owned())?;
+    let client = http_client()?;
+    match xai::poll_device_token_once(&client, token_endpoint, xai::CLIENT_ID, device_code).await {
+        Ok(xai::DeviceTokenPoll::Pending | xai::DeviceTokenPoll::SlowDown) => {
+            Ok(OAuthFlowPoll::Pending)
+        }
+        Ok(xai::DeviceTokenPoll::Approved(payload)) => {
+            let base_url = fields
+                .get("base_url")
                 .and_then(Value::as_str)
-                .is_none_or(|token| token.trim().is_empty())
-            {
-                return Err("Token response did not include access_token".to_owned());
-            }
-            let inference = fields
-                .get("inference")
-                .and_then(Value::as_str)
-                .unwrap_or(oauth::DEFAULT_NOUS_INFERENCE_URL);
-            let scope = fields
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or(oauth::DEFAULT_NOUS_SCOPE);
-            let mut credential = Credential::api_key("nous-oauth".to_owned(), String::new(), None);
-            credential.auth_type = AUTH_TYPE_OAUTH.to_owned();
-            credential.source = oauth::NOUS_DEVICE_CODE_SOURCE.to_owned();
-            credential.inference_base_url = Some(inference.trim_end_matches('/').to_owned());
-            credential.base_url = credential.inference_base_url.clone();
-            credential
-                .extra
-                .insert("portal_base_url".to_owned(), json!(portal));
-            credential
-                .extra
-                .insert("client_id".to_owned(), json!(client_id));
-            credential.extra.insert("scope".to_owned(), json!(scope));
-            credential
-                .extra
-                .insert("token_type".to_owned(), json!("Bearer"));
-            oauth::apply_tokens(&mut credential, &tokens);
-            credential.extra.insert(
-                "scope".to_owned(),
-                tokens.get("scope").cloned().unwrap_or_else(|| json!(scope)),
-            );
-            credential.extra.insert(
-                "grant_obtained_at".to_owned(),
-                json!(chrono::Utc::now().to_rfc3339()),
-            );
+                .unwrap_or(xai::DEFAULT_BASE_URL);
+            let login = xai::login_from_token_payload(&payload, token_endpoint, base_url)
+                .map_err(|error| error.to_string())?;
             let _guard = state_write_lock();
-            nous::save_login_state(root, &credential, store::ActiveMode::IfUnset)
+            xai::save_provider_state(root, &login, store::ActiveMode::IfUnset)
                 .map_err(|error| error.to_string())?;
-            let mut pool = Pool::load(root, "nous", Strategy::for_profile(root, "nous"))
+            let mut pool = Pool::load(root, "xai-oauth", Strategy::for_profile(root, "xai-oauth"))
                 .map_err(|error| error.to_string())?;
-            let label = credential_pool::label_from_token(credential.runtime_key(), "nous-oauth");
-            let mut pooled = credential.clone();
-            pooled.label = label;
-            let _ = pool.add(pooled);
-            return Ok(OAuthFlowPoll::Approved {
+            let label = credential_pool::label_from_token(&login.access_token, "xai-oauth");
+            pool.add(xai::pool_credential(&login, label))
+                .map_err(|error| error.to_string())?;
+            Ok(OAuthFlowPoll::Approved {
                 account_email: None,
                 model: None,
-            });
+            })
         }
-        let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let error = payload
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let description = payload
-            .get("error_description")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        match error.as_str() {
-            "authorization_pending" | "slow_down" => Ok(OAuthFlowPoll::Pending),
-            "expired_token" => Ok(OAuthFlowPoll::Error {
-                message: "The sign-in code expired before it was approved in the browser."
-                    .to_owned(),
-                reason: Some("expired".to_owned()),
-            }),
-            "access_denied" => Ok(OAuthFlowPoll::Error {
-                message: "Sign-in was declined in the browser.".to_owned(),
-                reason: Some("denied".to_owned()),
-            }),
-            _ => Ok(OAuthFlowPoll::Error {
-                message: if description.is_empty() {
-                    format!("Token endpoint returned HTTP {status}.")
-                } else {
-                    format!("Token endpoint returned HTTP {status}: {description}")
-                },
-                reason: Some(error).filter(|code| !code.is_empty()),
-            }),
+        Err(error) => Ok(OAuthFlowPoll::Error {
+            message: error.message,
+            reason: error.code,
+        }),
+    }
+}
+
+async fn start_minimax(root: &Path) -> Result<OAuthFlowStart, String> {
+    let region_raw = env_value(root, "HERMES_MINIMAX_OAUTH_REGION")
+        .or_else(|| env_value(root, "MINIMAX_OAUTH_REGION"))
+        .unwrap_or_else(|| "global".to_owned());
+    let region = if region_raw.eq_ignore_ascii_case("cn") {
+        "cn"
+    } else {
+        "global"
+    };
+    let (portal_default, inference_default) = minimax::endpoints(region);
+    let portal = env_value(root, "HERMES_MINIMAX_OAUTH_PORTAL_URL")
+        .or_else(|| env_value(root, "MINIMAX_OAUTH_PORTAL_URL"))
+        .or_else(|| env_value(root, "HERMES_MINIMAX_OAUTH_BASE_URL"))
+        .or_else(|| env_value(root, "MINIMAX_OAUTH_BASE_URL"))
+        .unwrap_or(portal_default);
+    let inference = env_value(root, "HERMES_MINIMAX_OAUTH_INFERENCE_URL")
+        .or_else(|| env_value(root, "HERMES_MINIMAX_OAUTH_INFERENCE_BASE_URL"))
+        .unwrap_or(inference_default);
+    let (verifier, challenge, state) = minimax::pkce_pair();
+    let client = http_client()?;
+    let payload =
+        minimax::request_user_code(&client, &portal, minimax::CLIENT_ID, &challenge, &state)
+            .await
+            .map_err(|error| error.to_string())?;
+    let user_code = payload
+        .get("user_code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let verification = payload
+        .get("verification_uri")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let expired_in = payload
+        .get("expired_in")
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
+        .unwrap_or(300);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expires_in = if minimax::expired_in_is_unix_ms(expired_in, now_ms) {
+        ((expired_in - now_ms) / 1000).max(1) as u64
+    } else {
+        expired_in.max(1) as u64
+    };
+    let interval_ms = payload.get("interval").and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    });
+    let poll_interval = interval_ms
+        .map(|millis| (millis / 1000).max(1) as u64)
+        .unwrap_or(2)
+        .clamp(1, 5);
+    let mut fields = Map::new();
+    fields.insert("portal".to_owned(), json!(portal));
+    fields.insert("inference".to_owned(), json!(inference));
+    fields.insert("region".to_owned(), json!(region));
+    fields.insert("user_code".to_owned(), json!(user_code));
+    fields.insert("verifier".to_owned(), json!(verifier));
+    fields.insert("expired_in".to_owned(), json!(expired_in));
+    fields.insert("interval_ms".to_owned(), json!(interval_ms));
+    Ok(OAuthFlowStart {
+        flow: "device_code".to_owned(),
+        user_code,
+        verification_url: verification,
+        expires_in,
+        poll_interval,
+        fields,
+    })
+}
+
+async fn poll_minimax(root: &Path, fields: &Map<String, Value>) -> Result<OAuthFlowPoll, String> {
+    let portal = fields
+        .get("portal")
+        .and_then(Value::as_str)
+        .unwrap_or(minimax::GLOBAL_BASE)
+        .trim_end_matches('/')
+        .to_owned();
+    let inference = fields
+        .get("inference")
+        .and_then(Value::as_str)
+        .unwrap_or(minimax::GLOBAL_INFERENCE)
+        .to_owned();
+    let region = fields
+        .get("region")
+        .and_then(Value::as_str)
+        .unwrap_or("global");
+    let user_code = fields
+        .get("user_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let verifier = fields.get("verifier").and_then(Value::as_str).unwrap_or("");
+    if user_code.is_empty() || verifier.is_empty() {
+        return Ok(OAuthFlowPoll::Error {
+            message: "MiniMax OAuth session is missing its user_code or verifier.".to_owned(),
+            reason: Some("invalid_session".to_owned()),
+        });
+    }
+    let client = http_client()?;
+    match minimax::poll_token_once(&client, &portal, minimax::CLIENT_ID, user_code, verifier).await
+    {
+        Ok(minimax::UserCodePoll::Pending) => Ok(OAuthFlowPoll::Pending),
+        Ok(minimax::UserCodePoll::Approved(payload)) => {
+            let login = minimax::login_from_payload(&payload, region, &portal, &inference)
+                .map_err(|error| error.to_string())?;
+            let _guard = state_write_lock();
+            minimax::save_provider_state(root, &login, store::ActiveMode::IfUnset)
+                .map_err(|error| error.to_string())?;
+            let mut pool = Pool::load(
+                root,
+                "minimax-oauth",
+                Strategy::for_profile(root, "minimax-oauth"),
+            )
+            .map_err(|error| error.to_string())?;
+            let label = credential_pool::label_from_token(&login.access_token, "minimax-oauth");
+            pool.add(minimax::pool_credential(&login, label))
+                .map_err(|error| error.to_string())?;
+            Ok(OAuthFlowPoll::Approved {
+                account_email: None,
+                model: None,
+            })
         }
+        Err(error) => Ok(OAuthFlowPoll::Error {
+            message: error.message,
+            reason: error.code,
+        }),
     }
 }
 
@@ -1058,4 +1293,215 @@ pub(super) fn router() -> axum::Router<GatewayState> {
             "/api/providers/oauth/{provider_id}/poll/{session_id}",
             get(poll_oauth_session),
         )
+}
+
+#[cfg(test)]
+mod oauth_flow_tests {
+    use super::*;
+    use axum::extract::Form;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{get, post};
+    use std::sync::{Arc, Mutex};
+
+    fn write_env(root: &Path, lines: &[(&str, &str)]) {
+        let body: String = lines
+            .iter()
+            .map(|(key, value)| format!("{key}={value}\n"))
+            .collect();
+        std::fs::write(root.join(".env"), body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_flow_xai_device_code_round_trips_and_persists_login() {
+        #[derive(Clone, Default)]
+        struct XaiState {
+            polls: Arc<Mutex<usize>>,
+            base: Arc<Mutex<String>>,
+        }
+        async fn discovery(State(state): State<XaiState>) -> Json<Value> {
+            let base = state.base.lock().unwrap().clone();
+            Json(json!({
+                "authorization_endpoint": format!("{base}/oauth/authorize"),
+                "token_endpoint": format!("{base}/oauth/token"),
+                "device_authorization_endpoint": format!("{base}/oauth2/device/code"),
+            }))
+        }
+        async fn device() -> Json<Value> {
+            Json(json!({
+                "device_code": "xai-dev",
+                "user_code": "XAI-CODE",
+                "verification_uri": "https://auth.xai.invalid/device",
+                "verification_uri_complete": "https://auth.xai.invalid/device?code=XAI-CODE",
+                "expires_in": 600,
+                "interval": 1,
+            }))
+        }
+        async fn token(
+            State(state): State<XaiState>,
+            Form(form): Form<Vec<(String, String)>>,
+        ) -> Response {
+            assert!(form.contains(&("device_code".to_owned(), "xai-dev".to_owned())));
+            let mut polls = state.polls.lock().unwrap();
+            *polls += 1;
+            if *polls == 1 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "authorization_pending"})),
+                )
+                    .into_response();
+            }
+            Json(json!({
+                "access_token": "xai-access",
+                "refresh_token": "xai-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }))
+            .into_response()
+        }
+        let state = XaiState::default();
+        let app = axum::Router::new()
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/oauth2/device/code", post(device))
+            .route("/oauth/token", post(token))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        *state.base.lock().unwrap() = base.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let discovery_url = format!("{base}/.well-known/openid-configuration");
+        write_env(
+            root.path(),
+            &[
+                ("HERMES_XAI_OAUTH_DISCOVERY_URL", &discovery_url),
+                ("HERMES_XAI_BASE_URL", &format!("{base}/v1")),
+            ],
+        );
+        let start = DefaultOAuthFlow
+            .start("xai-oauth", root.path())
+            .await
+            .unwrap();
+        assert_eq!(start.flow, "device_code");
+        assert_eq!(start.user_code, "XAI-CODE");
+        assert_eq!(
+            start.verification_url,
+            "https://auth.xai.invalid/device?code=XAI-CODE"
+        );
+        let pending = DefaultOAuthFlow
+            .poll("xai-oauth", root.path(), &start.fields)
+            .await
+            .unwrap();
+        assert!(matches!(pending, OAuthFlowPoll::Pending));
+        let approved = DefaultOAuthFlow
+            .poll("xai-oauth", root.path(), &start.fields)
+            .await
+            .unwrap();
+        assert!(matches!(approved, OAuthFlowPoll::Approved { .. }));
+        let state_value: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.path().join("auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            state_value["providers"]["xai-oauth"]["tokens"]["access_token"],
+            "xai-access"
+        );
+        assert_eq!(
+            state_value["credential_pool"]["xai-oauth"][0]["access_token"],
+            "xai-access"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_flow_minimax_user_code_round_trips_and_persists_login() {
+        #[derive(Clone, Default)]
+        struct MiniState {
+            polls: Arc<Mutex<usize>>,
+        }
+        async fn code(
+            State(_): State<MiniState>,
+            Form(form): Form<Vec<(String, String)>>,
+        ) -> Json<Value> {
+            let state = form
+                .iter()
+                .find(|(key, _)| key == "state")
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+            Json(json!({
+                "user_code": "MM-CODE",
+                "verification_uri": "https://minimax.invalid/device",
+                "expired_in": 600,
+                "interval": 2000,
+                "state": state,
+            }))
+        }
+        async fn token(
+            State(state): State<MiniState>,
+            Form(_): Form<Vec<(String, String)>>,
+        ) -> Json<Value> {
+            let mut polls = state.polls.lock().unwrap();
+            *polls += 1;
+            if *polls == 1 {
+                return Json(json!({"status": "pending"}));
+            }
+            Json(json!({
+                "status": "success",
+                "access_token": "mm-access",
+                "refresh_token": "mm-refresh",
+                "expired_in": 3600,
+                "token_type": "Bearer",
+            }))
+        }
+        let state = MiniState::default();
+        let app = axum::Router::new()
+            .route("/oauth/code", post(code))
+            .route("/oauth/token", post(token))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        write_env(
+            root.path(),
+            &[
+                ("HERMES_MINIMAX_OAUTH_PORTAL_URL", &base),
+                (
+                    "HERMES_MINIMAX_OAUTH_INFERENCE_URL",
+                    &format!("{base}/anthropic"),
+                ),
+            ],
+        );
+        let start = DefaultOAuthFlow
+            .start("minimax-oauth", root.path())
+            .await
+            .unwrap();
+        assert_eq!(start.user_code, "MM-CODE");
+        assert_eq!(start.verification_url, "https://minimax.invalid/device");
+        assert_eq!(start.expires_in, 600);
+        assert_eq!(start.poll_interval, 2);
+        let pending = DefaultOAuthFlow
+            .poll("minimax-oauth", root.path(), &start.fields)
+            .await
+            .unwrap();
+        assert!(matches!(pending, OAuthFlowPoll::Pending));
+        let approved = DefaultOAuthFlow
+            .poll("minimax-oauth", root.path(), &start.fields)
+            .await
+            .unwrap();
+        assert!(matches!(approved, OAuthFlowPoll::Approved { .. }));
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.path().join("auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            document["providers"]["minimax-oauth"]["access_token"],
+            "mm-access"
+        );
+        assert_eq!(
+            document["credential_pool"]["minimax-oauth"][0]["access_token"],
+            "mm-access"
+        );
+    }
 }

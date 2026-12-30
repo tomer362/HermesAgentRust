@@ -94,6 +94,13 @@ const BUILTIN_DELIVER_PLATFORMS: &[&str] = &[
     "irc",
     "google_chat",
     "ntfy",
+    "line",
+    "simplex",
+    "buzz",
+    "photon",
+    "raft",
+    "a2a",
+    "msgraph_webhook",
 ];
 
 /// Platforms that left core for a catalog plugin (upstream `LEFT_CORE`): a saved route keeps
