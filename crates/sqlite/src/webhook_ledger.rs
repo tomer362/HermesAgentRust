@@ -29,6 +29,13 @@ pub struct CoalescePendingRow {
     pub updated_at: f64,
 }
 
+/// Outcome of one atomic durable webhook admission claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebhookAdmissionClaim {
+    Claimed,
+    Duplicate,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WebhookReceipt {
     pub identity: String,
@@ -162,6 +169,116 @@ impl SqliteWebhookLedger {
             |row| row.get(0),
         )?;
         Ok(count.max(0) as usize)
+    }
+
+    /// Atomically claim one agent-route delivery for durable admission: checks the delivery-id
+    /// ledger and terminal receipt status in the same transaction, inserts the delivery id and
+    /// an `admitting` receipt when free. A duplicate provider retry within TTL answers duplicate
+    /// even across process restarts; failed admissions release the delivery id so a retry works.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_admission(
+        &self,
+        identity: &str,
+        route: &str,
+        profile: Option<&str>,
+        delivery_id: &str,
+        now: f64,
+        ttl_seconds: f64,
+    ) -> Result<WebhookAdmissionClaim, AdapterError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seen_at: Option<Option<f64>> = transaction
+            .query_row(
+                "SELECT seen_at FROM webhook_deliveries WHERE identity = ?1",
+                [identity],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(Some(seen_at)) = seen_at
+            && now - seen_at < ttl_seconds
+        {
+            return Ok(WebhookAdmissionClaim::Duplicate);
+        }
+        let receipt_status: Option<String> = transaction
+            .query_row(
+                "SELECT status FROM webhook_receipts WHERE identity = ?1",
+                [identity],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if matches!(
+            receipt_status.as_deref(),
+            Some("admitting" | "admitted" | "settled" | "delivered" | "coalesced" | "cron_queued")
+        ) {
+            let updated_at: Option<f64> = transaction
+                .query_row(
+                    "SELECT updated_at FROM webhook_receipts WHERE identity = ?1",
+                    [identity],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if updated_at.is_some_and(|updated_at| now - updated_at < ttl_seconds) {
+                return Ok(WebhookAdmissionClaim::Duplicate);
+            }
+        }
+        transaction.execute(
+            "INSERT OR REPLACE INTO webhook_deliveries(identity, seen_at) VALUES (?1, ?2)",
+            params![identity, now],
+        )?;
+        let created_at: Option<f64> = transaction
+            .query_row(
+                "SELECT created_at FROM webhook_receipts WHERE identity = ?1",
+                [identity],
+                |row| row.get(0),
+            )
+            .optional()?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO webhook_receipts
+             (identity, route, profile, delivery_id, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'admitting', ?5, ?6)",
+            params![
+                identity,
+                route,
+                profile,
+                delivery_id,
+                created_at.unwrap_or(now),
+                now
+            ],
+        )?;
+        transaction.execute(
+            "DELETE FROM webhook_deliveries WHERE seen_at < ?1",
+            params![now - ttl_seconds],
+        )?;
+        let total: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM webhook_deliveries", [], |row| {
+                row.get(0)
+            })?;
+        if total > MAX_LEDGER_ROWS {
+            transaction.execute(
+                "DELETE FROM webhook_deliveries WHERE identity IN (
+                    SELECT identity FROM webhook_deliveries ORDER BY seen_at ASC LIMIT ?1
+                 )",
+                [total - MAX_LEDGER_ROWS],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM webhook_receipts WHERE updated_at < ?1",
+            params![now - ttl_seconds],
+        )?;
+        let total: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM webhook_receipts", [], |row| {
+                row.get(0)
+            })?;
+        if total > MAX_LEDGER_ROWS {
+            transaction.execute(
+                "DELETE FROM webhook_receipts WHERE identity IN (
+                    SELECT identity FROM webhook_receipts ORDER BY updated_at ASC LIMIT ?1
+                 )",
+                [total - MAX_LEDGER_ROWS],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(WebhookAdmissionClaim::Claimed)
     }
 
     /// Sliding-window per-route rate limit. Returns true when this hit is admitted after
@@ -530,6 +647,53 @@ mod tests {
             !ledger
                 .update_receipt_status("missing", "settled", 120.0)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn admission_claim_is_atomic_across_restarts_and_releases_after_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = SqliteWebhookLedger::open(directory.path());
+        assert_eq!(
+            ledger
+                .claim_admission("default|deploy|d1", "deploy", None, "d1", 100.0, 3600.0)
+                .unwrap(),
+            WebhookAdmissionClaim::Claimed
+        );
+        assert_eq!(
+            SqliteWebhookLedger::open(directory.path())
+                .claim_admission("default|deploy|d1", "deploy", None, "d1", 101.0, 3600.0)
+                .unwrap(),
+            WebhookAdmissionClaim::Duplicate
+        );
+        // Failed admission releases the delivery id, allowing a provider retry.
+        ledger.release_delivery("default|deploy|d1").unwrap();
+        ledger
+            .record_receipt(
+                "default|deploy|d1",
+                "deploy",
+                None,
+                "d1",
+                "admission_failed",
+                102.0,
+                3600.0,
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .claim_admission("default|deploy|d1", "deploy", None, "d1", 103.0, 3600.0)
+                .unwrap(),
+            WebhookAdmissionClaim::Claimed
+        );
+        let receipt = ledger.receipt("default|deploy|d1").unwrap().unwrap();
+        assert_eq!(receipt.status, "admitting");
+        assert_eq!(receipt.created_at, 100.0);
+        // Another delivery id is independent.
+        assert_eq!(
+            ledger
+                .claim_admission("default|deploy|d2", "deploy", None, "d2", 104.0, 3600.0)
+                .unwrap(),
+            WebhookAdmissionClaim::Claimed
         );
     }
 }

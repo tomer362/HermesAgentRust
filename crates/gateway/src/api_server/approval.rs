@@ -175,8 +175,32 @@ pub async fn answer(
             Some("invalid_approval_choice"),
         );
     };
+    let room_scoped = !super::rooms::room_grant_token(&headers).is_empty();
     let resolve_all = super::messages::coerce_request_bool(body.get("all"))
         || super::messages::coerce_request_bool(body.get("resolve_all"));
+    if room_scoped {
+        if !matches!(choice, "once" | "deny") {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "Room approvals require once or deny",
+                Some("invalid_approval_choice"),
+            );
+        }
+        if resolve_all {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "Room approvals can resolve only one exact request",
+                Some("invalid_approval_scope"),
+            );
+        }
+        if request_id.is_none() {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "Room approvals require the exact request_id.",
+                Some("approval_request_required"),
+            );
+        }
+    }
     match state.approvals.resolve(
         &run_id,
         &owner,

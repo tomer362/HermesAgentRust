@@ -871,6 +871,9 @@ are tracked in `docs/parity/PLATFORM_EXTENSIONS_GAPS.md` and `docs/parity/GATEWA
 ### Shared approval (`crates/gateway/src/approval.rs`)
 - `format_approval_deadline` and `ApprovalCard::deadline_line` share the timeout wording between
   native Discord/Slack cards and the typed text fallback.
+- Durable pending-approval projections, identical-request coalescing and `approval_actor`
+  admin/slash-policy + `approvers_only` checks are implemented across messaging, Discord, Slack
+  and Telegram resolution (`docs/parity/GATEWAY_APPROVAL_PARITY.md`).
 
 ## Tests
 - Deterministic loopback/fake-API/fake-clock tests for Discord model picker drill-down/partition/
@@ -882,8 +885,8 @@ are tracked in `docs/parity/PLATFORM_EXTENSIONS_GAPS.md` and `docs/parity/GATEWA
 - Discord model-picker expensive-model confirmation, plan/usage labels beyond `model_labels`, and
   `approvals.discord_prompt_timeout` UI timers remain open (shared approval registry timeout still
   retires cards).
-- Slash-confirm decisions remain local-only; durable approval projections/coalescing/denial
-  breakers and voice-channel playback remain open as listed in the platform docs.
+- Slash-confirm decisions remain local-only; denial breakers, durable live-waiter reattachment
+  and voice-channel playback remain open as listed in the platform docs.
 
 ---
 

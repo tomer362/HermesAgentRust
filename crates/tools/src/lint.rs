@@ -433,8 +433,20 @@ fn run(mut command: Command, stdin: Option<Vec<u8>>, name: &str) -> (i32, String
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let Ok(mut child) = command.spawn() else {
-        return (127, format!("{name} could not be started"));
+    // A concurrently forked child can briefly hold a just-written stub open for writing,
+    // making exec fail with ETXTBSY; retry that transient condition.
+    let mut busy_retries = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && busy_retries < 5 =>
+            {
+                busy_retries += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return (127, format!("{name} could not be started")),
+        }
     };
     let writer = stdin.zip(child.stdin.take()).map(|(bytes, mut pipe)| {
         thread::spawn(move || {

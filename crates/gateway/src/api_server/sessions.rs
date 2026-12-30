@@ -1437,6 +1437,7 @@ async fn prepare_session_chat(
     let mut messaging =
         hermes_tools::messaging::MessagingContext::from_lookup(&state.profile_root, &lookup);
     messaging.profile_home = Some(state.profile_root.clone());
+    messaging.inbound_text = Some(user_message.clone());
     messaging.session_id = Some(session_id.to_owned());
     messaging.session_title = session.title.clone().map(|title| title.trim().to_owned());
     messaging.turn_author = turn_author;

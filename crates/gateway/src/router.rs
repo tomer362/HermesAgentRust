@@ -307,6 +307,9 @@ impl GatewayRouter {
         let profile_root = routes.profile_root();
         let lifecycle = Arc::new(LifecycleTracker::new(&profile_root));
         let bot_loop = BotLoopGuard::new(settings.bot_loop_guard.clone());
+        let approvals = Arc::new(ApprovalRegistry::with_queue(Arc::new(
+            hermes_sqlite::SqliteApprovalQueue::open(&profile_root),
+        )));
         Self {
             platforms: HashMap::new(),
             settings,
@@ -318,7 +321,7 @@ impl GatewayRouter {
             env,
             sessions: Mutex::default(),
             clarify: Arc::new(ClarifyRegistry::new()),
-            approvals: Arc::new(ApprovalRegistry::default()),
+            approvals,
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             lifecycle,
