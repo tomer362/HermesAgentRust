@@ -435,6 +435,7 @@ fn run_bitwarden(root: &Path, action: BitwardenAction) -> Result<()> {
                         "binary": binary.as_ref().map(|path| path.display().to_string()),
                         "override_existing": cfg.get("override_existing").and_then(Value::as_bool).unwrap_or(true),
                         "cache_ttl_seconds": cfg.get("cache_ttl_seconds").and_then(Value::as_i64).unwrap_or(300),
+                        "encrypted_cache": cfg.get("encrypted_cache").cloned().unwrap_or_else(|| json!({"enabled": false, "max_stale_seconds": 0})),
                     }))?
                 );
             } else {
@@ -568,6 +569,7 @@ fn run_bitwarden(root: &Path, action: BitwardenAction) -> Result<()> {
             }
             save_env_secret(root, &token_env, &access_token)?;
             clear_source_caches(root, "bws_cache.json");
+            clear_source_caches(root, "bws_cache.enc.json");
             println!(
                 "Stored {token_env} in profile .env; takes effect on the next Hermes invocation."
             );

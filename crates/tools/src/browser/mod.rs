@@ -39,7 +39,9 @@ use crate::browser::harness::{
     Arg, number_arg, parse_args_with_vars, parse_call, prepare_screenshot, string_arg,
 };
 use crate::browser::policy::PolicyContext;
-use crate::browser::vault::handle_vault_with_runtime;
+use crate::browser::vault::{
+    UnavailableVaultPrompts, VaultPromptSurface, handle_vault_with_runtime_and_prompts,
+};
 use crate::redact::redact_sensitive_text;
 
 pub const BROWSER_CDP_TOOL: &str = "browser_cdp";
@@ -123,10 +125,12 @@ pub fn vault_definition() -> Value {
     json!({
         "name": BROWSER_VAULT_TOOL,
         "description": concat!(
-            "Fill saved logins on the CURRENT browser page without exposing secrets to the conversation. ",
-            "Actions: list (handles and metadata; never passwords), fill (handle; refused unless the page ",
-            "origin exactly matches the item's bound origin), save_login / enter_code / unlock (report ",
-            "prompt/unsupported in this bounded slice). Never type, ask for or repeat a password yourself."
+            "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page without ",
+            "exposing secrets to the conversation. Actions: list (handles and metadata; never ",
+            "passwords; locked password managers appear under `locked`), fill (handle; refused unless ",
+            "the page origin exactly matches the item's bound origin; card fills require explicit user ",
+            "confirmation; an enabled external manager prompts for unlock when a prompt surface is ",
+            "available), save_login / enter_code / unlock. Never type, ask for or repeat a password yourself."
         ),
         "parameters": {
             "type": "object",
@@ -412,6 +416,7 @@ pub struct Browser {
     session_targets: Mutex<HashMap<String, String>>,
     screenshot_sequence: AtomicU64,
     vault_runtime: Option<Arc<VaultRuntime>>,
+    vault_prompts: Arc<dyn VaultPromptSurface>,
 }
 
 impl Browser {
@@ -422,6 +427,7 @@ impl Browser {
             session_targets: Mutex::new(HashMap::new()),
             screenshot_sequence: AtomicU64::new(1),
             vault_runtime: None,
+            vault_prompts: Arc::new(UnavailableVaultPrompts),
         }
     }
 
@@ -429,6 +435,12 @@ impl Browser {
     /// with an injectable command runner) for `browser_vault`.
     pub fn with_vault_runtime(mut self, runtime: Arc<VaultRuntime>) -> Self {
         self.vault_runtime = Some(runtime);
+        self
+    }
+
+    /// Use an explicit user-prompt surface for vault unlock and payment confirmation.
+    pub fn with_vault_prompts(mut self, prompts: Arc<dyn VaultPromptSurface>) -> Self {
+        self.vault_prompts = prompts;
         self
     }
 
@@ -1535,25 +1547,28 @@ impl Browser {
             .and_then(Value::as_str)
             .unwrap_or("");
         let runtime_ref = self.vault_runtime.as_deref();
-        if action == "list" {
+        let prompts = self.vault_prompts.as_ref();
+        if matches!(action, "list" | "unlock" | "save_login") {
             return match runtime_ref {
                 Some(vault_runtime) => {
-                    handle_vault_with_runtime(
+                    handle_vault_with_runtime_and_prompts(
                         &runtime.profile,
                         arguments,
                         None,
                         runtime.timeout(),
                         vault_runtime,
+                        prompts,
                     )
                     .await
                 }
                 None => {
-                    handle_vault_with_runtime(
+                    handle_vault_with_runtime_and_prompts(
                         &runtime.profile,
                         arguments,
                         None,
                         runtime.timeout(),
                         &VaultRuntime::new(),
+                        prompts,
                     )
                     .await
                 }
@@ -1575,22 +1590,24 @@ impl Browser {
         };
         match runtime_ref {
             Some(vault_runtime) => {
-                handle_vault_with_runtime(
+                handle_vault_with_runtime_and_prompts(
                     &runtime.profile,
                     arguments,
                     endpoint.as_deref(),
                     runtime.timeout(),
                     vault_runtime,
+                    prompts,
                 )
                 .await
             }
             None => {
-                handle_vault_with_runtime(
+                handle_vault_with_runtime_and_prompts(
                     &runtime.profile,
                     arguments,
                     endpoint.as_deref(),
                     runtime.timeout(),
                     &VaultRuntime::new(),
+                    prompts,
                 )
                 .await
             }
@@ -2216,6 +2233,359 @@ mod tests {
                     .any(|arg| arg.contains("external-secret-pw"))),
                 "{requests:?}"
             );
+            drop(temp);
+            server.abort();
+        }
+
+        struct TestVaultPrompts {
+            payment: crate::browser::vault::VaultPromptOutcome<()>,
+            unlock: crate::browser::vault::VaultPromptOutcome<String>,
+            calls: Mutex<Vec<String>>,
+        }
+
+        impl TestVaultPrompts {
+            fn new(
+                payment: crate::browser::vault::VaultPromptOutcome<()>,
+                unlock: crate::browser::vault::VaultPromptOutcome<String>,
+            ) -> Arc<Self> {
+                Arc::new(Self {
+                    payment,
+                    unlock,
+                    calls: Mutex::new(Vec::new()),
+                })
+            }
+        }
+
+        impl crate::browser::vault::VaultPromptSurface for TestVaultPrompts {
+            fn unlock(
+                &self,
+                backend: &str,
+                display_name: &str,
+            ) -> crate::browser::vault::VaultPromptOutcome<String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("unlock:{backend}:{display_name}"));
+                self.unlock.clone()
+            }
+
+            fn confirm_payment(
+                &self,
+                label: &str,
+                origin: &str,
+            ) -> crate::browser::vault::VaultPromptOutcome<()> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("confirm_payment:{label}:{origin}"));
+                self.payment.clone()
+            }
+        }
+
+        fn checkout_server(
+            controls: Value,
+            origin: &'static str,
+            evaluations: Arc<Mutex<Vec<String>>>,
+        ) -> impl Fn(&Value) -> (Value, Vec<Value>) + Send + Sync {
+            move |message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Runtime.evaluate" {
+                    let expression = message["params"]["expression"].as_str().unwrap_or("");
+                    evaluations.lock().unwrap().push(expression.to_owned());
+                    let value = if expression == "window.location.href" {
+                        json!(origin)
+                    } else if expression.contains("elements.forEach") {
+                        json!(controls.to_string())
+                    } else if expression.contains("iframe, frame, object, embed") {
+                        json!(false)
+                    } else if expression.contains("let filled = 0") {
+                        json!({"filled": expression.matches("\"index\":").count()})
+                    } else if expression.contains("let landed = 0;") {
+                        json!({
+                            "landed": expression.matches("\"index\":").count(),
+                            "reverted": 0,
+                            "missing": []
+                        })
+                    } else if expression.contains("unstamped") {
+                        json!({"unstamped": true})
+                    } else {
+                        Value::Null
+                    };
+                    return (json!({"result": {"result": {"value": value}}}), Vec::new());
+                }
+                let result = match method {
+                    "Target.getTargets" => {
+                        json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": origin}]})
+                    }
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }
+        }
+
+        #[tokio::test]
+        async fn browser_vault_payment_fill_requires_confirmation_and_address_fill_does_not() {
+            use crate::browser::vault::VaultPromptOutcome;
+
+            let evaluations = Arc::new(Mutex::new(Vec::new()));
+            let payment_controls = json!([
+                {"autocomplete": "cc-number", "formIndex": 0, "index": 0, "label": "Card number", "name": "card", "type": "text"},
+                {"autocomplete": "cc-csc", "formIndex": 0, "index": 1, "label": "CVC", "name": "cvc", "type": "text"},
+                {"autocomplete": "cc-exp", "formIndex": 0, "index": 2, "label": "Expiry", "name": "exp", "type": "text"}
+            ]);
+            let eval_ref = Arc::clone(&evaluations);
+            let (endpoint, server) = spawn(Arc::new(checkout_server(
+                payment_controls,
+                "https://shop.example.com/checkout",
+                eval_ref,
+            )))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\n"
+            ));
+            let store = hermes_config::vault::VaultStore::new(&profile);
+            let card = store
+                .add_item(
+                    "payment",
+                    "Visa",
+                    &json!({
+                        "card_number": "4111111111111111",
+                        "exp_month": "12",
+                        "exp_year": "2030",
+                        "cvc": "123"
+                    }),
+                    Some("https://shop.example.com"),
+                )
+                .unwrap();
+
+            let refused_prompts = TestVaultPrompts::new(
+                VaultPromptOutcome::Declined,
+                VaultPromptOutcome::Unavailable,
+            );
+            let refused_browser =
+                Browser::new(&profile).with_vault_prompts(refused_prompts.clone());
+            let refused: Value = serde_json::from_str(
+                &refused_browser
+                    .browser_vault(&json!({"action": "fill", "handle": card.id}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(refused["success"], false, "{refused}");
+            assert_eq!(refused["error_type"], "payment_declined");
+            assert_eq!(
+                refused_prompts.calls.lock().unwrap().as_slice(),
+                &["confirm_payment:Visa:https://shop.example.com".to_owned()]
+            );
+            assert!(
+                evaluations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|expression| !expression.contains("let filled = 0")),
+                "declined card must not reach the page write"
+            );
+
+            let accepted_prompts = TestVaultPrompts::new(
+                VaultPromptOutcome::Answered(()),
+                VaultPromptOutcome::Unavailable,
+            );
+            let browser = Browser::new(&profile).with_vault_prompts(accepted_prompts.clone());
+            let filled: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "fill", "handle": card.id}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(filled["success"], true, "{filled}");
+            assert_eq!(filled["kind"], "payment");
+            assert_eq!(filled["filled_fields"], 3);
+            assert_eq!(filled["fields"], json!(["cc-csc", "cc-exp", "cc-number"]));
+            assert!(!filled.to_string().contains("4111111111111111"));
+            assert!(!filled.to_string().contains("123"));
+            assert_eq!(accepted_prompts.calls.lock().unwrap().len(), 1);
+            drop(temp);
+            server.abort();
+
+            // Address fills need no payment confirmation, still enforce the origin binding and
+            // write only through the guarded JS path.
+            let address_evaluations = Arc::new(Mutex::new(Vec::new()));
+            let address_controls = json!([
+                {"autocomplete": "address-line1", "formIndex": 0, "index": 0, "label": "Street", "name": "street", "type": "text"},
+                {"autocomplete": "address-level2", "formIndex": 0, "index": 1, "label": "City", "name": "city", "type": "text"},
+                {"autocomplete": "postal-code", "formIndex": 0, "index": 2, "label": "ZIP", "name": "zip", "type": "text"},
+                {"autocomplete": "country", "formIndex": 0, "index": 3, "label": "Country", "name": "country", "type": "text"}
+            ]);
+            let address_ref = Arc::clone(&address_evaluations);
+            let (address_endpoint, address_server) = spawn(Arc::new(checkout_server(
+                address_controls,
+                "https://shop.example.com/address",
+                address_ref,
+            )))
+            .await;
+            let (temp2, profile2) = fixture(&format!(
+                "browser:\n  cdp_url: {address_endpoint}\n  allow_private_urls: true\n"
+            ));
+            let store2 = hermes_config::vault::VaultStore::new(&profile2);
+            let address = store2
+                .add_item(
+                    "address",
+                    "Home",
+                    &json!({
+                        "address_line1": "1 Main St",
+                        "city": "Springfield",
+                        "postal_code": "12345",
+                        "country": "US"
+                    }),
+                    Some("https://shop.example.com"),
+                )
+                .unwrap();
+            let prompts = TestVaultPrompts::new(
+                VaultPromptOutcome::Declined,
+                VaultPromptOutcome::Unavailable,
+            );
+            let browser2 = Browser::new(&profile2).with_vault_prompts(prompts.clone());
+            let filled: Value = serde_json::from_str(
+                &browser2
+                    .browser_vault(&json!({"action": "fill", "handle": address.id}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(filled["success"], true, "{filled}");
+            assert_eq!(filled["kind"], "address");
+            assert_eq!(filled["filled_fields"], 4);
+            assert_eq!(
+                filled["fields"],
+                json!([
+                    "address-level2",
+                    "address-line1",
+                    "country-name",
+                    "postal-code"
+                ])
+            );
+            assert!(prompts.calls.lock().unwrap().is_empty());
+            assert!(!filled.to_string().contains("1 Main St"));
+            drop(temp2);
+            address_server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_vault_unlock_prompts_for_master_password_and_fails_closed_without_surface()
+        {
+            use crate::browser::vault::VaultPromptOutcome;
+
+            let list_json = r#"[{"id":"item1","type":1,"name":"Example","creationDate":"2026-01-01T00:00:00Z","login":{"username":"me@example.com","uris":[{"uri":"https://example.com/login"}]}}]"#;
+            let runner = Arc::new(VaultFakeRunner {
+                outputs: Mutex::new(
+                    vec![
+                        vault_output("bw-session-token\n"),
+                        vault_output(list_json),
+                        vault_output(list_json),
+                        vault_output("external-secret-pw\n"),
+                    ]
+                    .into(),
+                ),
+                requests: Mutex::new(Vec::new()),
+            });
+            let (endpoint, server) = spawn(Arc::new(|message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Runtime.evaluate" {
+                    let expression = message["params"]["expression"].as_str().unwrap_or("");
+                    return (
+                        json!({"result": {"result": {"value": vault_fake_evaluate(expression)}}}),
+                        Vec::new(),
+                    );
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/login"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            let bw = temp.path().join("bw");
+            std::fs::write(&bw, "#!/bin/sh\n").unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                format!(
+                    "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\nvault:\n  bitwarden:\n    binary_path: {}\n",
+                    bw.display()
+                ),
+            )
+            .unwrap();
+            let runtime = Arc::new(hermes_config::vault::VaultRuntime::with_runner(
+                runner.clone(),
+            ));
+
+            // No prompt surface: unlock is refused as unavailable, never guessed, and no CLI runs.
+            let unavailable = TestVaultPrompts::new(
+                VaultPromptOutcome::Declined,
+                VaultPromptOutcome::Unavailable,
+            );
+            let browser = Browser::new(&profile)
+                .with_vault_runtime(Arc::clone(&runtime))
+                .with_vault_prompts(unavailable.clone());
+            let refused: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "unlock", "backend": "bitwarden"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(refused["success"], false, "{refused}");
+            assert_eq!(refused["error_type"], "unlock_unavailable");
+            assert!(runner.requests.lock().unwrap().is_empty());
+            assert_eq!(unavailable.calls.lock().unwrap().len(), 1);
+
+            // With a prompt, the master password goes only to the child env (never argv) and fill
+            // automatically asks to unlock a locked external manager before resolving its secret.
+            let prompts = TestVaultPrompts::new(
+                VaultPromptOutcome::Declined,
+                VaultPromptOutcome::Answered("master-pw".to_owned()),
+            );
+            let browser = Browser::new(&profile)
+                .with_vault_runtime(Arc::clone(&runtime))
+                .with_vault_prompts(prompts.clone());
+            let filled: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "fill", "handle": "bw:item1"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(filled["success"], true, "{filled}");
+            assert_eq!(filled["origin"], "https://example.com");
+            assert!(!filled.to_string().contains("external-secret-pw"));
+            assert_eq!(
+                prompts.calls.lock().unwrap().as_slice(),
+                &["unlock:bitwarden:Bitwarden".to_owned()]
+            );
+            {
+                let requests = runner.requests.lock().unwrap();
+                assert!(
+                    requests.iter().all(|request| {
+                        !request.args.iter().any(|arg| {
+                            arg.contains("master-pw") || arg.contains("external-secret-pw")
+                        })
+                    }),
+                    "{requests:?}"
+                );
+                assert!(requests.iter().any(|request| {
+                    request.env.get("HERMES_BW_MASTER").map(String::as_str) == Some("master-pw")
+                }));
+            }
+
+            let again: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "unlock", "backend": "bitwarden"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(again["success"], true, "{again}");
+            assert_eq!(again["already_unlocked"], true);
+            assert_eq!(prompts.calls.lock().unwrap().len(), 1);
             drop(temp);
             server.abort();
         }

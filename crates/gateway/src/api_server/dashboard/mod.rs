@@ -10,7 +10,7 @@
 //! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`). Remaining gaps
 //! are recorded in `crates/gateway/DASHBOARD_PARITY.md`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -314,6 +314,10 @@ pub(super) struct DashboardState {
     managed_files_root: Mutex<Option<std::path::PathBuf>>,
     /// Injectable media proxy fetch seam (`/api/media/proxy`).
     media_fetcher: Mutex<Arc<dyn managed_files_admin::MediaProxyFetcher>>,
+    /// Exact paths opted into bearer-token-provider auth (upstream `token_auth.register_token_route`).
+    token_routes: Mutex<HashSet<String>>,
+    /// Non-interactive machine-credential providers (`supports_token` / `supports_peer_pass`).
+    token_providers: Mutex<Vec<Arc<dyn DashboardTokenProvider>>>,
 }
 
 impl DashboardState {
@@ -413,6 +417,8 @@ impl DashboardState {
             file_tickets: Mutex::default(),
             managed_files_root: Mutex::default(),
             media_fetcher: Mutex::new(managed_files_admin::default_media_proxy_fetcher()),
+            token_routes: Mutex::default(),
+            token_providers: Mutex::default(),
         }
     }
 
@@ -1153,7 +1159,7 @@ impl DashboardState {
             && !buckets.contains_key(key)
             && let Some(oldest) = buckets
                 .iter()
-                .min_by_key(|(_, bucket)| bucket.front().copied())
+                .min_by_key(|(_, bucket)| bucket.back().copied())
                 .map(|(key, _)| key.clone())
         {
             buckets.remove(&oldest);
@@ -1164,6 +1170,65 @@ impl DashboardState {
         }
         bucket.push_back(now);
         false
+    }
+
+    /// Exact-path opt-in for bearer-token-provider auth (upstream `register_token_route`).
+    #[allow(dead_code)]
+    pub(super) fn register_token_route(&self, path: &str) {
+        let path = path.trim();
+        if path.starts_with('/') {
+            self.token_routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path.to_owned());
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn clear_token_routes(&self) {
+        self.token_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(super) fn is_token_route(&self, path: &str) -> bool {
+        self.token_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(path)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn register_token_provider(&self, provider: Arc<dyn DashboardTokenProvider>) {
+        self.token_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(provider);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn clear_token_providers(&self) {
+        self.token_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// `peer_access` contract advertised in `/api/status`: 1 while a provider takes peer passes.
+    pub(super) fn peer_access_contract(&self) -> u32 {
+        let providers = self
+            .token_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if providers
+            .iter()
+            .any(|provider| provider.supports_peer_pass())
+        {
+            1
+        } else {
+            0
+        }
     }
 
     fn login_rate_limited(&self, ip: &str) -> bool {
@@ -1436,6 +1501,41 @@ pub(super) struct Principal {
     pub(super) session_id: Option<String>,
 }
 
+/// Machine-credential principal returned by a [`DashboardTokenProvider`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TokenPrincipal {
+    pub(super) provider: &'static str,
+    pub(super) subject: String,
+    pub(super) email: String,
+    pub(super) scopes: Vec<String>,
+}
+
+/// Failure split matching upstream: an unreachable provider surfaces 503 if no other provider
+/// accepts the token, while an internal provider bug is ignored and the next provider is tried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum TokenProviderError {
+    Unreachable(String),
+    Internal(String),
+}
+
+/// Route-agnostic machine credential provider seam (upstream `DashboardAuthProvider` with
+/// `supports_token`). Only exact paths registered with [`DashboardState::register_token_route`]
+/// consult providers, so the auth surface of existing routes never widens.
+#[allow(dead_code)]
+pub(super) trait DashboardTokenProvider: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn supports_peer_pass(&self) -> bool {
+        false
+    }
+    fn verify_token(&self, _token: &str) -> Result<Option<TokenPrincipal>, TokenProviderError> {
+        Ok(None)
+    }
+    fn verify_peer_pass(&self, _pass: &str) -> Result<Option<TokenPrincipal>, TokenProviderError> {
+        Ok(None)
+    }
+}
+
 impl Principal {
     pub(super) fn token(via_cookie: bool) -> Self {
         Self {
@@ -1578,6 +1678,60 @@ fn authenticate(state: &DashboardState, headers: &HeaderMap) -> AuthOutcome {
         return AuthOutcome::Unauthenticated("no_cookie");
     }
     AuthOutcome::Unauthenticated("no_cookie")
+}
+
+enum TokenAuthOutcome {
+    Authenticated(Principal),
+    Unauthenticated,
+    Unreachable(&'static str),
+}
+
+/// Try every registered token provider against the bearer token. First accepting provider wins;
+/// a later provider can still accept after an earlier outage; internal errors are skipped.
+fn authenticate_token(state: &DashboardState, headers: &HeaderMap) -> TokenAuthOutcome {
+    let Some(token) = extract_bearer(headers) else {
+        return TokenAuthOutcome::Unauthenticated;
+    };
+    let providers = state
+        .token_providers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut unreachable = None;
+    for provider in providers {
+        match provider.verify_token(&token) {
+            Ok(Some(principal)) => {
+                return TokenAuthOutcome::Authenticated(Principal {
+                    provider: if principal.provider.is_empty() {
+                        provider.name()
+                    } else {
+                        principal.provider
+                    },
+                    via_cookie: false,
+                    identity: Identity {
+                        user_id: principal.subject.clone(),
+                        email: principal.email,
+                        display_name: principal.subject,
+                        org_id: String::new(),
+                        expires_at: 0,
+                        issuer: String::new(),
+                    },
+                    session_id: None,
+                });
+            }
+            Ok(None) => {}
+            Err(TokenProviderError::Unreachable(_)) => {
+                if unreachable.is_none() {
+                    unreachable = Some(provider.name());
+                }
+            }
+            Err(TokenProviderError::Internal(_)) => {}
+        }
+    }
+    match unreachable {
+        Some(name) => TokenAuthOutcome::Unreachable(name),
+        None => TokenAuthOutcome::Unauthenticated,
+    }
 }
 
 fn scheme_is_https(headers: &HeaderMap) -> bool {
@@ -1856,6 +2010,58 @@ pub(super) async fn gate(
         )
     {
         return security_headers(next.run(request).await, &path);
+    }
+    if state.dashboard.is_token_route(&path) {
+        match authenticate_token(&state.dashboard, request.headers()) {
+            TokenAuthOutcome::Authenticated(principal) => {
+                audit::log(
+                    &state.profile_root,
+                    "token_auth_success",
+                    &[
+                        ("provider", json!(principal.provider)),
+                        ("path", json!(path)),
+                        ("ip", json!(client_ip)),
+                    ],
+                );
+                request.extensions_mut().insert(principal);
+                return security_headers(next.run(request).await, &path);
+            }
+            TokenAuthOutcome::Unreachable(provider) => {
+                audit::log(
+                    &state.profile_root,
+                    "token_auth_failure",
+                    &[
+                        ("provider", json!(provider)),
+                        ("reason", json!("provider_unreachable")),
+                        ("path", json!(path)),
+                        ("ip", json!(client_ip)),
+                    ],
+                );
+                let response = (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"detail": format!("Auth provider {provider:?} unreachable")})),
+                )
+                    .into_response();
+                return security_headers(response, &path);
+            }
+            TokenAuthOutcome::Unauthenticated => {
+                audit::log(
+                    &state.profile_root,
+                    "token_auth_failure",
+                    &[
+                        ("reason", json!("no_provider_recognises_token")),
+                        ("path", json!(path)),
+                        ("ip", json!(client_ip)),
+                    ],
+                );
+                let response = (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "unauthenticated", "detail": "Unauthorized"})),
+                )
+                    .into_response();
+                return security_headers(response, &path);
+            }
+        }
     }
     match authenticate(&state.dashboard, request.headers()) {
         AuthOutcome::Authenticated(principal) => {
@@ -3064,7 +3270,7 @@ async fn api_status(State(state): State<GatewayState>) -> Json<Value> {
         "auth_required": auth_required,
         "auth_providers": auth_providers,
         "auth_flows": auth_flows,
-        "peer_access": 0,
+        "peer_access": state.dashboard.peer_access_contract(),
         "nous_session_valid": "unknown",
         "shared_profile_warning": false,
         "components": {
@@ -3635,6 +3841,8 @@ mod models_admin_tests;
 mod ops_tests;
 
 #[cfg(test)]
+mod auth_depth_tests;
+#[cfg(test)]
 mod routes_tests;
 #[cfg(test)]
 mod session_tests;
@@ -3644,6 +3852,7 @@ mod slice2_tests;
 mod slice3_tests;
 #[cfg(test)]
 mod slice4_tests;
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

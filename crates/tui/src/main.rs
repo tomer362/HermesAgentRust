@@ -609,6 +609,9 @@ async fn main() -> anyhow::Result<()> {
         print!("{}", usage());
         return Ok(());
     }
+    if let Some(root) = cli.profile_root.as_deref() {
+        hermes_config::security_posture::log_startup_security_warnings_to_agent_log(root, false);
+    }
     let connector = match build_connector(&cli) {
         Ok(connector) => connector,
         Err(error) => {

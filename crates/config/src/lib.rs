@@ -46,6 +46,7 @@ mod schema_sections;
 pub mod secret_refs;
 pub mod secret_scope;
 pub mod secret_sources;
+pub mod security_posture;
 pub mod skills;
 pub mod terminal;
 pub mod terminal_scope;

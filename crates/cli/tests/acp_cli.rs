@@ -171,6 +171,37 @@ fn acp_version_check_setup_and_setup_browser_surfaces() {
 }
 
 #[test]
+fn acp_stdio_entry_logs_startup_security_posture_to_agent_log() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile_dir = seed(&state, "coder");
+    std::fs::write(
+        profile_dir.join("config.yaml"),
+        "model:\n  default: safe-model\nplatforms:\n  api_server:\n    enabled: true\n    extra:\n      host: 0.0.0.0\n",
+    )
+    .unwrap();
+    let mut child = ChildAcp::spawn(&state, "coder");
+    let (init, _) = child.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {"name": "fake-editor", "version": "1.0"},
+        }),
+    );
+    assert!(init.get("error").is_none(), "{init}");
+    let output = child.finish();
+    assert!(output.status.success(), "{:?}", output.status);
+    let log = std::fs::read_to_string(profile_dir.join("logs/agent.log")).unwrap();
+    assert!(
+        log.contains("WARNING security: Security posture audit found"),
+        "{log}"
+    );
+    assert!(log.contains("NO API_SERVER_KEY"), "{log}");
+}
+
+#[test]
 fn acp_stdio_entry_serves_initialize_sessions_and_clean_shutdown() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");

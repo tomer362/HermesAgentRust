@@ -17,7 +17,7 @@ use hermes_config::document as doc;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::security_posture;
+use hermes_config::security_posture;
 
 const OSV_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
 const OSV_VULN_URL: &str = "https://api.osv.dev/v1/vulns/{vid}";
