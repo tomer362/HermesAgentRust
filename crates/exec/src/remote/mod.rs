@@ -5,6 +5,7 @@
 pub mod daytona;
 pub mod modal;
 pub mod profile_sync;
+pub mod sdk;
 pub mod snapshots;
 pub mod ssh;
 pub mod ssh_sync;

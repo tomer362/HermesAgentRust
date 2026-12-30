@@ -19,6 +19,7 @@ use hermes_config::browser::BrowserSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::browser::holders::{self, ProcessProbe, SystemProcessProbe};
 use crate::media::profile_env;
 
 pub const CHROMIUM_SANDBOX_BYPASS_ARGS: [&str; 2] = ["--no-sandbox", "--disable-dev-shm-usage"];
@@ -434,6 +435,12 @@ pub struct LaunchRecord {
     pub key: String,
     pub engine: String,
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_start_time: Option<u64>,
     pub cdp_url: String,
     pub http_url: String,
     pub user_data_dir: String,
@@ -441,10 +448,21 @@ pub struct LaunchRecord {
     pub owned: bool,
 }
 
+/// What [`LaunchedBrowser::stop_with_probe`] did with a shared profile's browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// No other live holder remained; the process was stopped and the record removed.
+    Stopped,
+    /// Another live process still holds the browser; the record was handed to it instead of
+    /// stopping the process.
+    HandedOver { successor_pid: u32 },
+}
+
 pub struct LaunchedBrowser {
     pub key: String,
     pub engine: String,
     pub pid: Option<u32>,
+    pub start_time: Option<u64>,
     pub cdp_url: String,
     pub http_url: String,
     pub user_data_dir: PathBuf,
@@ -460,9 +478,36 @@ impl LaunchedBrowser {
     }
 
     /// Parent-first stop: SIGTERM (or terminate), bounded wait, SIGKILL fallback, then remove
-    /// the launch record. Idempotent.
+    /// the launch record. When another live Hermes process holds a lease on this shared-profile
+    /// browser, hand the record to it instead of stopping the process (the last holder out
+    /// stops it). Idempotent.
     pub fn stop(&self) {
+        let _ = self.stop_with_probe(&SystemProcessProbe);
+    }
+
+    /// Deterministic holder-aware stop with an injectable process probe.
+    pub fn stop_with_probe(&self, probe: &dyn ProcessProbe) -> Result<StopOutcome, String> {
+        let records = self.record_path.parent().map(Path::to_path_buf);
+        let _lock = match &records {
+            Some(directory) => holders::lock_records(directory).ok(),
+            None => None,
+        };
+        holders::drop_lease(&self.record_path);
+        let record_start_time = std::fs::read_to_string(&self.record_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<LaunchRecord>(&text).ok())
+            .and_then(|record| record.start_time)
+            .or(self.start_time);
         if self.process.is_running() {
+            let holders = holders::other_live_holders(&self.record_path, record_start_time, probe);
+            if let Some(next) = holders::successor(&holders)
+                && self.record_path.exists()
+            {
+                holders::hand_over_record(&self.record_path, next)?;
+                return Ok(StopOutcome::HandedOver {
+                    successor_pid: next.holder_pid,
+                });
+            }
             let _ = self.process.terminate();
             let deadline = Instant::now() + Duration::from_secs(2);
             while self.process.is_running() && Instant::now() < deadline {
@@ -473,6 +518,7 @@ impl LaunchedBrowser {
             }
         }
         let _ = std::fs::remove_file(&self.record_path);
+        Ok(StopOutcome::Stopped)
     }
 }
 
@@ -615,6 +661,7 @@ pub async fn launch_chromium(
         })
         .map_err(|error| format!("failed to launch Chromium: {error}"))?;
     let pid = process.pid();
+    let start_time = pid.and_then(|pid| SystemProcessProbe.start_time(pid));
     let deadline = Instant::now() + options.timeout;
     let found = loop {
         if let Some(found) = read_devtools_active_port(&user_data_dir) {
@@ -649,6 +696,7 @@ pub async fn launch_chromium(
     };
     let cdp_url = format!("ws://127.0.0.1:{port}{path}");
     let http_url = format!("http://127.0.0.1:{port}");
+    let user_data_dir_string = user_data_dir.to_string_lossy().into_owned();
     let record_path = profile
         .join("cache")
         .join("browser")
@@ -661,17 +709,32 @@ pub async fn launch_chromium(
         key: options.key.clone(),
         engine: "chromium".to_owned(),
         pid,
+        start_time,
+        owner_pid: Some(std::process::id()),
+        owner_start_time: SystemProcessProbe.start_time(std::process::id()),
         cdp_url: cdp_url.clone(),
         http_url: http_url.clone(),
-        user_data_dir: user_data_dir.to_string_lossy().into_owned(),
+        user_data_dir: user_data_dir_string.clone(),
         log_path: log_path.to_string_lossy().into_owned(),
         owned: true,
     };
-    let _ = write_record(&record_path, &record);
+    if let Some(directory) = record_path.parent()
+        && let Ok(_lock) = holders::lock_records(directory)
+    {
+        let _ = write_record(&record_path, &record);
+        let _ = holders::write_lease(
+            &record_path,
+            pid,
+            start_time,
+            &user_data_dir_string,
+            &SystemProcessProbe,
+        );
+    }
     Ok(LaunchedBrowser {
         key: options.key.clone(),
         engine: "chromium".to_owned(),
         pid,
+        start_time,
         cdp_url,
         http_url,
         user_data_dir,
@@ -795,6 +858,7 @@ pub async fn launch_lightpanda(
             )
         })?;
     let pid = process.pid();
+    let start_time = pid.and_then(|pid| SystemProcessProbe.start_time(pid));
     let http_url = format!("http://127.0.0.1:{port}");
     let ready = options
         .ready_check
@@ -839,21 +903,37 @@ pub async fn launch_lightpanda(
         return Err(error);
     }
     let record_path = state_dir.join(format!("{session}.json"));
+    let user_data_dir_string = state_dir.to_string_lossy().into_owned();
     let record = LaunchRecord {
         key: options.session.clone(),
         engine: "lightpanda".to_owned(),
         pid,
+        start_time,
+        owner_pid: Some(std::process::id()),
+        owner_start_time: SystemProcessProbe.start_time(std::process::id()),
         cdp_url: http_url.clone(),
         http_url: http_url.clone(),
-        user_data_dir: state_dir.to_string_lossy().into_owned(),
+        user_data_dir: user_data_dir_string.clone(),
         log_path: log_path.to_string_lossy().into_owned(),
         owned: true,
     };
-    let _ = write_record(&record_path, &record);
+    if let Some(directory) = record_path.parent()
+        && let Ok(_lock) = holders::lock_records(directory)
+    {
+        let _ = write_record(&record_path, &record);
+        let _ = holders::write_lease(
+            &record_path,
+            pid,
+            start_time,
+            &user_data_dir_string,
+            &SystemProcessProbe,
+        );
+    }
     Ok(LaunchedBrowser {
         key: options.session.clone(),
         engine: "lightpanda".to_owned(),
         pid,
+        start_time,
         cdp_url: http_url.clone(),
         http_url,
         user_data_dir: state_dir,
@@ -1168,6 +1248,9 @@ mod tests {
             key: "k".to_owned(),
             engine: "chromium".to_owned(),
             pid: Some(1),
+            start_time: Some(10),
+            owner_pid: Some(std::process::id()),
+            owner_start_time: Some(11),
             cdp_url: "ws://127.0.0.1:1/devtools/browser/x".to_owned(),
             http_url: "http://127.0.0.1:1".to_owned(),
             user_data_dir: "/tmp/udd".to_owned(),
@@ -1180,5 +1263,89 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].key, "k");
         assert!(launch_records_json(&profile).is_array());
+    }
+
+    struct LiveProbe;
+    impl ProcessProbe for LiveProbe {
+        fn is_alive(&self, pid: u32) -> bool {
+            pid == 9001 || pid == std::process::id()
+        }
+
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            match pid {
+                9001 => Some(11),
+                _ => Some(1),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_hands_record_to_live_successor_instead_of_killing_shared_browser() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let fake = Arc::new(FakeProcess::new(4242));
+        let spawned = Arc::clone(&fake);
+        let spawner = FakeSpawner::new(move |request| {
+            let user_data_dir = request
+                .argv
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--user-data-dir="))
+                .map(PathBuf::from)
+                .ok_or_else(|| "missing --user-data-dir".to_owned())?;
+            std::fs::write(
+                user_data_dir.join(DEVTOOLS_FILE),
+                "9311\n/devtools/browser/browser-id\n",
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(spawned.clone() as Arc<dyn SpawnedProcess>)
+        });
+        let binary = temp.path().join("fake-chromium");
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut options = ChromiumLaunchOptions::for_key("shared");
+        options.executable = Some(binary);
+        let launched = launch_chromium(&profile, &BrowserSettings::default(), &options, &spawner)
+            .await
+            .unwrap();
+        // Stamp a deterministic browser start time and a live successor lease from another PID.
+        let mut record: LaunchRecord =
+            serde_json::from_str(&std::fs::read_to_string(&launched.record_path).unwrap()).unwrap();
+        record.start_time = Some(77);
+        write_record(&launched.record_path, &record).unwrap();
+        let lease = holders::Lease {
+            holder_pid: 9001,
+            holder_start_time: Some(11),
+            pid: Some(4242),
+            start_time: Some(77),
+            user_data_dir: record.user_data_dir.clone(),
+            ns: holders::ns_identity().map(str::to_owned),
+        };
+        std::fs::write(
+            holders::lease_path(&launched.record_path, 9001),
+            serde_json::to_string(&lease).unwrap(),
+        )
+        .unwrap();
+        let outcome = launched.stop_with_probe(&LiveProbe).unwrap();
+        assert_eq!(
+            outcome,
+            StopOutcome::HandedOver {
+                successor_pid: 9001
+            }
+        );
+        assert!(!fake.was_terminated());
+        assert!(launched.record_path.exists());
+        let handed: LaunchRecord =
+            serde_json::from_str(&std::fs::read_to_string(&launched.record_path).unwrap()).unwrap();
+        assert_eq!(handed.owner_pid, Some(9001));
+        assert_eq!(handed.owner_start_time, Some(11));
+        // The successor lease remains beside the handed-over record for the last holder.
+        let holders = holders::other_live_holders(&launched.record_path, Some(77), &LiveProbe);
+        assert_eq!(holders.len(), 1);
+        assert_eq!(holders[0].holder_pid, 9001);
     }
 }

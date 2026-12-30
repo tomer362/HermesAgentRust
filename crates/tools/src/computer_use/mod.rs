@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+pub mod daemon;
+pub mod doctor;
 pub mod driver;
 pub mod mcp;
 pub mod permissions;

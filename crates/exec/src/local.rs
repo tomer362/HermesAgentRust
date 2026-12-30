@@ -7,11 +7,158 @@ use async_trait::async_trait;
 
 use crate::backend::{CommandSpec, ExecBackend, RawOutcome, Signal, Spawned};
 
+/// Shell program and command flag for non-Unix hosts (Windows `cmd.exe /C`; POSIX fallback
+/// `/bin/sh -c` on other non-Unix targets). Kept pure so tests assert the Windows shape.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn non_unix_shell(windows: bool) -> (&'static str, &'static str) {
+    if windows {
+        ("cmd.exe", "/C")
+    } else {
+        ("/bin/sh", "-c")
+    }
+}
+
 pub struct LocalBackend;
 
+/// Non-Unix local backend: pipe-based execution with an explicit PTY fallback seam (no
+/// pseudo-terminal allocation on these targets; a requested PTY reports `pty_fallback` and
+/// runs in pipe mode). Windows uses `cmd.exe /C`, other non-Unix targets use `/bin/sh -c`.
 #[cfg(not(unix))]
-fn unsupported() -> io::Error {
-    io::Error::other("the terminal tool is only supported on Unix platforms in this port")
+mod non_unix {
+    use std::io;
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    use super::{CommandSpec, RawOutcome, Signal, Spawned, non_unix_shell};
+    use crate::capture::Collector;
+
+    fn command(spec: &CommandSpec) -> Command {
+        let (program, flag) = non_unix_shell(cfg!(windows));
+        let mut command = Command::new(program);
+        command
+            .arg(flag)
+            .arg(&spec.command)
+            .current_dir(&spec.cwd)
+            .envs(spec.env.iter().map(|(key, value)| (key, value)))
+            .stdin(if spec.stdin_data.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    fn exit_code(status: std::process::ExitStatus) -> i64 {
+        status.code().map(i64::from).unwrap_or(-1)
+    }
+
+    pub fn spawn(spec: &CommandSpec) -> io::Result<Spawned> {
+        let pty_fallback = spec
+            .pty
+            .then(|| "the PTY spawn failed (pseudo-terminals are not supported on this platform); using pipe mode".to_owned());
+        let mut child = command(spec).spawn()?;
+        let pid = child.id().unwrap_or(0);
+        if let (Some(data), Some(mut stdin)) = (spec.stdin_data.clone(), child.stdin.take()) {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(data.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+        let stdout = child
+            .stdout
+            .take()
+            .map(|stream| Box::new(stream) as Box<dyn tokio::io::AsyncRead + Send + Unpin>);
+        let stderr = child
+            .stderr
+            .take()
+            .map(|stream| Box::new(stream) as Box<dyn tokio::io::AsyncRead + Send + Unpin>);
+        Ok(Spawned {
+            pid,
+            stdout,
+            stderr,
+            control: None,
+            pty: false,
+            pty_fallback,
+            exit: Box::pin(async move {
+                match child.wait().await {
+                    Ok(status) => Ok(exit_code(status)),
+                    Err(_) => Ok(-1),
+                }
+            }),
+        })
+    }
+
+    async fn read_stream(
+        stream: Option<impl tokio::io::AsyncRead + Unpin>,
+        collector: Arc<Mutex<Collector>>,
+    ) {
+        let Some(mut stream) = stream else {
+            return;
+        };
+        let mut buffer = [0u8; 8192];
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if let Ok(mut collector) = collector.lock() {
+                        collector.push(&buffer[..count]);
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn run(spec: &CommandSpec) -> io::Result<RawOutcome> {
+        let mut child = command(spec).spawn()?;
+        if let (Some(data), Some(mut stdin)) = (spec.stdin_data.clone(), child.stdin.take()) {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(data.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+        let collector = Arc::new(Mutex::new(Collector::with_spill(spec.spill_path.clone())));
+        let stdout_task = tokio::spawn(read_stream(child.stdout.take(), Arc::clone(&collector)));
+        let stderr_task = tokio::spawn(read_stream(child.stderr.take(), Arc::clone(&collector)));
+        let waited = tokio::time::timeout(Duration::from_secs(spec.timeout), child.wait()).await;
+        let (exit, suffix) = match waited {
+            Ok(status) => (exit_code(status?), String::new()),
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                (
+                    124,
+                    format!("\n[Command timed out after {}s]", spec.timeout),
+                )
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+        })
+        .await;
+        let mut collector = collector
+            .lock()
+            .map_err(|_| io::Error::other("output collector poisoned"))?;
+        let (output, dropped_chars) = collector.render(&suffix);
+        let output_total_chars = collector.total_chars();
+        let full_output_path = collector.take_spill();
+        Ok(RawOutcome {
+            output,
+            exit_code: exit,
+            dropped_chars,
+            full_output_path,
+            output_total_chars,
+        })
+    }
 }
 
 #[async_trait]
@@ -26,8 +173,8 @@ impl ExecBackend for LocalBackend {
     }
 
     #[cfg(not(unix))]
-    async fn run(&self, _spec: &CommandSpec) -> io::Result<RawOutcome> {
-        Err(unsupported())
+    async fn run(&self, spec: &CommandSpec) -> io::Result<RawOutcome> {
+        non_unix::run(spec).await
     }
 
     #[cfg(unix)]
@@ -36,8 +183,8 @@ impl ExecBackend for LocalBackend {
     }
 
     #[cfg(not(unix))]
-    fn spawn(&self, _spec: &CommandSpec) -> io::Result<Spawned> {
-        Err(unsupported())
+    fn spawn(&self, spec: &CommandSpec) -> io::Result<Spawned> {
+        non_unix::spawn(spec)
     }
 
     #[cfg(unix)]

@@ -11,10 +11,13 @@
 
 pub mod cdp;
 pub mod cloud;
+pub mod frames;
 pub mod harness;
+pub mod holders;
 pub mod launch;
 pub mod overrides;
 pub mod policy;
+pub mod real_profile;
 pub mod vault;
 
 use std::collections::HashMap;
@@ -26,6 +29,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hermes_config::browser::BrowserSettings;
+use hermes_config::vault::backends::VaultRuntime;
 use hermes_config::web::PrivateUrlPolicy;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -35,7 +39,7 @@ use crate::browser::harness::{
     Arg, number_arg, parse_args_with_vars, parse_call, prepare_screenshot, string_arg,
 };
 use crate::browser::policy::PolicyContext;
-use crate::browser::vault::handle_vault;
+use crate::browser::vault::handle_vault_with_runtime;
 use crate::redact::redact_sensitive_text;
 
 pub const BROWSER_CDP_TOOL: &str = "browser_cdp";
@@ -202,6 +206,12 @@ pub fn status_snapshot(profile: &Path) -> Value {
         "cloud_providers": cloud::provider_status(profile),
         "launch_records": launch::list_launch_records(profile),
         "default_url": overrides::DEFAULT_BROWSER_CDP_URL,
+        "real_profile": {
+            "consent": settings.use_real_profile,
+            "autoclose": settings.real_profile_autoclose,
+            "pin": settings.real_profile_pin,
+            "store": real_profile::real_profile_status(profile, None),
+        },
     })
 }
 
@@ -392,6 +402,8 @@ struct Supervisor {
     endpoint: String,
     client: Arc<CdpClient>,
     pending: Arc<Mutex<Vec<PendingDialog>>>,
+    frames: Arc<Mutex<frames::FrameTracker>>,
+    frames_notify: Arc<tokio::sync::Notify>,
 }
 
 pub struct Browser {
@@ -399,6 +411,7 @@ pub struct Browser {
     supervisors: Mutex<HashMap<String, Arc<Supervisor>>>,
     session_targets: Mutex<HashMap<String, String>>,
     screenshot_sequence: AtomicU64,
+    vault_runtime: Option<Arc<VaultRuntime>>,
 }
 
 impl Browser {
@@ -408,7 +421,15 @@ impl Browser {
             supervisors: Mutex::new(HashMap::new()),
             session_targets: Mutex::new(HashMap::new()),
             screenshot_sequence: AtomicU64::new(1),
+            vault_runtime: None,
         }
+    }
+
+    /// Use an explicit vault runtime (local encrypted vault + configured external managers
+    /// with an injectable command runner) for `browser_vault`.
+    pub fn with_vault_runtime(mut self, runtime: Arc<VaultRuntime>) -> Self {
+        self.vault_runtime = Some(runtime);
+        self
     }
 
     pub fn profile(&self) -> &Path {
@@ -451,16 +472,21 @@ impl Browser {
         }
         let target_id = arguments
             .get("target_id")
-            .or_else(|| arguments.get("frame_id"))
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty());
+        let frame_id = arguments
+            .get("frame_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let guard_target = target_id.or(frame_id);
         let endpoint = match runtime.endpoint().await {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 return error_json(&error, json!({"method": method, "cdp_docs": CDP_DOCS_URL}));
             }
         };
-        if let Some(blocked) = policy::cdp_guard(method, &params, &runtime.policy, target_id).await
+        if let Some(blocked) =
+            policy::cdp_guard(method, &params, &runtime.policy, guard_target).await
         {
             return error_json(
                 &blocked,
@@ -468,6 +494,13 @@ impl Browser {
             );
         }
         let timeout = clamp_timeout(arguments.get("timeout"), 30.0);
+        if let Some(frame_id) = frame_id {
+            return self
+                .browser_cdp_via_supervisor(
+                    &runtime, &endpoint, method, &params, frame_id, timeout, cancel,
+                )
+                .await;
+        }
         let client = match CdpClient::connect(&endpoint, timeout).await {
             Ok(client) => client,
             Err(error) => {
@@ -509,6 +542,105 @@ impl Browser {
                 payload.to_string()
             }
             Err(error) => error_json(&redact_cdp_url(&error), json!({"method": method})),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn browser_cdp_via_supervisor(
+        &self,
+        runtime: &Runtime,
+        endpoint: &str,
+        method: &str,
+        params: &Value,
+        frame_id: &str,
+        timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> String {
+        let supervisor = match self
+            .ensure_supervisor(
+                "default",
+                endpoint,
+                runtime,
+                timeout.min(Duration::from_secs(3)),
+            )
+            .await
+        {
+            Ok(supervisor) => supervisor,
+            Err(error) => {
+                return error_json(
+                    &format!(
+                        "CDP supervisor is not available: {}",
+                        redact_cdp_url(&error)
+                    ),
+                    json!({"method": method, "cdp_docs": CDP_DOCS_URL}),
+                );
+            }
+        };
+        // Frame events arrive asynchronously after Page.enable/Target.setAutoAttach; wait for
+        // the tracker notification (bounded by the call timeout) instead of a fixed sleep.
+        let lookup = |supervisor: &Supervisor| {
+            supervisor
+                .frames
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(frame_id)
+                .cloned()
+        };
+        let mut frame_info = lookup(&supervisor);
+        if frame_info.is_none() {
+            let deadline = Instant::now() + Duration::from_millis(500).min(timeout);
+            loop {
+                let notified = supervisor.frames_notify.notified();
+                frame_info = lookup(&supervisor);
+                if frame_info.is_some() {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                if tokio::time::timeout(remaining, notified).await.is_err() {
+                    break;
+                }
+            }
+        }
+        let Some(frame_info) = frame_info else {
+            return error_json(
+                &format!(
+                    "frame_id {frame_id:?} not found in supervisor state. Call Page.getFrameTree to see the current frames."
+                ),
+                json!({"method": method, "cdp_docs": CDP_DOCS_URL}),
+            );
+        };
+        let Some(child_sid) = frame_info
+            .cdp_session_id
+            .as_deref()
+            .filter(|sid| !sid.is_empty())
+        else {
+            return error_json(
+                &format!(
+                    "frame_id {frame_id:?} is not an out-of-process iframe (no dedicated CDP session). For same-origin iframes, use `browser_cdp(method='Runtime.evaluate', params={{'expression': \"document.querySelector('iframe').contentDocument.title\"}})` at the top-level page instead."
+                ),
+                json!({"method": method, "cdp_docs": CDP_DOCS_URL}),
+            );
+        };
+        match supervisor
+            .client
+            .request(method, params.clone(), Some(child_sid), timeout, cancel)
+            .await
+        {
+            Ok(result) => json!({
+                "success": true,
+                "method": method,
+                "frame_id": frame_id,
+                "session_id": child_sid,
+                "result": redact_cdp_result(method, &result),
+            })
+            .to_string(),
+            Err(error) => error_json(
+                &format!("CDP call via supervisor failed: {}", redact_cdp_url(&error)),
+                json!({"method": method, "frame_id": frame_id, "cdp_docs": CDP_DOCS_URL}),
+            ),
         }
     }
 
@@ -1057,12 +1189,16 @@ impl Browser {
         let mut events = client.subscribe();
         let pending = Arc::new(Mutex::new(Vec::new()));
         let sequence = Arc::new(AtomicU64::new(1));
+        let frames = Arc::new(Mutex::new(frames::FrameTracker::new()));
+        let frames_notify = Arc::new(tokio::sync::Notify::new());
         let supervisor = Arc::new(Supervisor {
             endpoint: endpoint.to_owned(),
             client: Arc::clone(&client),
             pending: Arc::clone(&pending),
+            frames: Arc::clone(&frames),
+            frames_notify: Arc::clone(&frames_notify),
         });
-        // Attach to the first page target (if any) and enable Page events.
+        // Attach to the first page target (if any) and enable Page/Runtime + nested auto-attach.
         let mut page_session: Option<String> = None;
         if let Ok(targets) = client
             .request("Target.getTargets", json!({}), None, timeout, None)
@@ -1093,12 +1229,32 @@ impl Browser {
             let _ = client
                 .request("Page.enable", json!({}), Some(&session_id), timeout, None)
                 .await;
+            let _ = client
+                .request(
+                    "Runtime.enable",
+                    json!({}),
+                    Some(&session_id),
+                    timeout,
+                    None,
+                )
+                .await;
+            let _ = client
+                .request(
+                    "Target.setAutoAttach",
+                    json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+                    Some(&session_id),
+                    timeout,
+                    None,
+                )
+                .await;
         }
         let dialog_policy = runtime.settings.dialog_policy.clone();
         let dialog_timeout = Duration::from_secs_f64(runtime.settings.dialog_timeout_s.max(1.0));
         let event_client = Arc::clone(&client);
         let event_pending = Arc::clone(&pending);
         let event_sequence = Arc::clone(&sequence);
+        let event_frames = Arc::clone(&frames);
+        let event_frames_notify = Arc::clone(&frames_notify);
         let event_session = page_session;
         tokio::spawn(async move {
             let respond =
@@ -1125,7 +1281,71 @@ impl Browser {
                 tokio::select! {
                     event = events.recv() => {
                         let Ok(message) = event else { break; };
-                        if message.get("method").and_then(Value::as_str) != Some("Page.javascriptDialogOpening") {
+                        let method = message
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let event_session_id = message
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        if matches!(
+                            method.as_str(),
+                            "Page.frameAttached"
+                                | "Page.frameNavigated"
+                                | "Page.frameDetached"
+                                | "Target.attachedToTarget"
+                                | "Target.detachedFromTarget"
+                        ) {
+                            let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                            let child_session = {
+                                let mut tracker = event_frames
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                tracker.handle_event(
+                                    &method,
+                                    &params,
+                                    event_session_id.as_deref(),
+                                )
+                            };
+                            event_frames_notify.notify_waiters();
+                            if let Some(child_sid) = child_session {
+                                let _ = event_client
+                                    .request(
+                                        "Page.enable",
+                                        json!({}),
+                                        Some(&child_sid),
+                                        Duration::from_secs(3),
+                                        None,
+                                    )
+                                    .await;
+                                let _ = event_client
+                                    .request(
+                                        "Runtime.enable",
+                                        json!({}),
+                                        Some(&child_sid),
+                                        Duration::from_secs(3),
+                                        None,
+                                    )
+                                    .await;
+                                let _ = event_client
+                                    .request(
+                                        "Target.setAutoAttach",
+                                        json!({
+                                            "autoAttach": true,
+                                            "waitForDebuggerOnStart": false,
+                                            "flatten": true
+                                        }),
+                                        Some(&child_sid),
+                                        Duration::from_secs(3),
+                                        None,
+                                    )
+                                    .await;
+                            }
+                            continue;
+                        }
+                        if method != "Page.javascriptDialogOpening" {
                             continue;
                         }
                         let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -1140,11 +1360,7 @@ impl Browser {
                             .unwrap_or("")
                             .to_owned();
                         let _ = &default_prompt;
-                        let session_id = message
-                            .get("sessionId")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .or_else(|| event_session.clone());
+                        let session_id = event_session_id.or_else(|| event_session.clone());
                         match dialog_policy.as_str() {
                             "auto_accept" => {
                                 respond(true, (kind == "prompt").then(|| default_prompt.clone()), session_id).await;
@@ -1318,8 +1534,30 @@ impl Browser {
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let runtime_ref = self.vault_runtime.as_deref();
         if action == "list" {
-            return handle_vault(&runtime.profile, arguments, None, runtime.timeout()).await;
+            return match runtime_ref {
+                Some(vault_runtime) => {
+                    handle_vault_with_runtime(
+                        &runtime.profile,
+                        arguments,
+                        None,
+                        runtime.timeout(),
+                        vault_runtime,
+                    )
+                    .await
+                }
+                None => {
+                    handle_vault_with_runtime(
+                        &runtime.profile,
+                        arguments,
+                        None,
+                        runtime.timeout(),
+                        &VaultRuntime::new(),
+                    )
+                    .await
+                }
+            };
         }
         let endpoint = match runtime.endpoint().await {
             Ok(endpoint) => Some(endpoint),
@@ -1335,13 +1573,28 @@ impl Browser {
                 None
             }
         };
-        handle_vault(
-            &runtime.profile,
-            arguments,
-            endpoint.as_deref(),
-            runtime.timeout(),
-        )
-        .await
+        match runtime_ref {
+            Some(vault_runtime) => {
+                handle_vault_with_runtime(
+                    &runtime.profile,
+                    arguments,
+                    endpoint.as_deref(),
+                    runtime.timeout(),
+                    vault_runtime,
+                )
+                .await
+            }
+            None => {
+                handle_vault_with_runtime(
+                    &runtime.profile,
+                    arguments,
+                    endpoint.as_deref(),
+                    runtime.timeout(),
+                    &VaultRuntime::new(),
+                )
+                .await
+            }
+        }
     }
 }
 
@@ -1740,6 +1993,215 @@ mod tests {
             assert_eq!(filled["origin"], "https://example.com");
             assert_eq!(filled["filled_fields"], json!(["identifier", "password"]));
             assert!(!filled.to_string().contains("hunter2-secret"));
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_cdp_frame_id_routes_through_live_supervisor_oopif_session() {
+            let evaluate_sessions = Arc::new(Mutex::new(Vec::new()));
+            let sessions_for_server = Arc::clone(&evaluate_sessions);
+            let page_enables = Arc::new(AtomicU64::new(0));
+            let enables_for_server = Arc::clone(&page_enables);
+            let (endpoint, server) = spawn(Arc::new(move |message| {
+                let method = message["method"].as_str().unwrap_or("");
+                let session = message
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                match method {
+                    "Target.getTargets" => (
+                        json!({"result": {"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/"}]}}),
+                        Vec::new(),
+                    ),
+                    "Target.attachToTarget" => {
+                        (json!({"result": {"sessionId": "s1"}}), Vec::new())
+                    }
+                    "Page.enable" if session.as_deref() == Some("s1") => {
+                        enables_for_server.fetch_add(1, Ordering::SeqCst);
+                        (
+                            json!({"result": {}}),
+                            vec![json!({
+                                "method": "Target.attachedToTarget",
+                                "sessionId": "s1",
+                                "params": {
+                                    "sessionId": "oopif-sess",
+                                    "targetInfo": {
+                                        "type": "iframe",
+                                        "targetId": "f-oopif",
+                                        "url": "https://embed.example/frame",
+                                        "title": "Embedded"
+                                    }
+                                }
+                            })],
+                        )
+                    }
+                    "Runtime.evaluate" => {
+                        if let Some(session) = &session {
+                            sessions_for_server.lock().unwrap().push(session.clone());
+                        }
+                        (
+                            json!({"result": {"result": {"value": "iframe-title", "type": "string"}}}),
+                            Vec::new(),
+                        )
+                    }
+                    _ => (json!({"result": {}}), Vec::new()),
+                }
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\n"
+            ));
+            let browser = Browser::new(&profile);
+            let result: Value = serde_json::from_str(
+                &browser
+                    .browser_cdp(
+                        &json!({
+                            "method": "Runtime.evaluate",
+                            "params": {"expression": "document.title"},
+                            "frame_id": "f-oopif"
+                        }),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(result["success"], true, "{result}");
+            assert_eq!(result["frame_id"], "f-oopif");
+            assert_eq!(result["session_id"], "oopif-sess");
+            assert_eq!(result["result"]["result"]["value"], "iframe-title");
+            assert_eq!(
+                *evaluate_sessions.lock().unwrap(),
+                vec!["oopif-sess".to_owned()]
+            );
+            assert_eq!(page_enables.load(Ordering::SeqCst), 1);
+            drop(temp);
+            server.abort();
+        }
+
+        struct VaultFakeRunner {
+            outputs: Mutex<
+                std::collections::VecDeque<hermes_config::secret_sources::command::CommandOutput>,
+            >,
+            requests: Mutex<Vec<hermes_config::secret_sources::command::CommandRequest>>,
+        }
+
+        impl hermes_config::secret_sources::command::CommandRunner for VaultFakeRunner {
+            fn run(
+                &self,
+                request: &hermes_config::secret_sources::command::CommandRequest,
+            ) -> hermes_config::secret_sources::command::CommandOutput {
+                self.requests.lock().unwrap().push(request.clone());
+                let mut outputs = self.outputs.lock().unwrap();
+                if outputs.len() > 1 {
+                    outputs.pop_front().unwrap()
+                } else {
+                    outputs.front().cloned().unwrap_or_else(|| {
+                        hermes_config::secret_sources::command::CommandOutput {
+                            status: 1,
+                            stdout: Vec::new(),
+                            stderr: b"no reply".to_vec(),
+                            timed_out: false,
+                            stdout_capped: false,
+                            stderr_capped: false,
+                            spawn_error: None,
+                        }
+                    })
+                }
+            }
+        }
+
+        fn vault_output(stdout: &str) -> hermes_config::secret_sources::command::CommandOutput {
+            hermes_config::secret_sources::command::CommandOutput {
+                status: 0,
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+                timed_out: false,
+                stdout_capped: false,
+                stderr_capped: false,
+                spawn_error: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn browser_vault_lists_and_fills_unlocked_external_manager_handle() {
+            let list_json = r#"[{"id":"item1","type":1,"name":"Example","creationDate":"2026-01-01T00:00:00Z","login":{"username":"me@example.com","uris":[{"uri":"https://example.com/login"}]}}]"#;
+            let runner = Arc::new(VaultFakeRunner {
+                outputs: Mutex::new(
+                    vec![
+                        vault_output("bw-session-token\n"),
+                        vault_output(list_json),
+                        vault_output(list_json),
+                        vault_output(list_json),
+                        vault_output("external-secret-pw\n"),
+                    ]
+                    .into(),
+                ),
+                requests: Mutex::new(Vec::new()),
+            });
+            let (endpoint, server) = spawn(Arc::new(|message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Runtime.evaluate" {
+                    let expression = message["params"]["expression"].as_str().unwrap_or("");
+                    if expression == "window.location.href" {
+                        return (
+                            json!({"result": {"result": {"value": "https://example.com/login"}}}),
+                            Vec::new(),
+                        );
+                    }
+                    return (
+                        json!({"result": {"result": {"value": "{\"origin\":\"https://example.com\",\"filled_fields\":[\"identifier\",\"password\"],\"identifier_filled\":true}"}}}),
+                        Vec::new(),
+                    );
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/login"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            let bw = temp.path().join("bw");
+            std::fs::write(&bw, "#!/bin/sh\n").unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                format!(
+                    "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\nvault:\n  bitwarden:\n    binary_path: {}\n",
+                    bw.display()
+                ),
+            )
+            .unwrap();
+            let runtime = hermes_config::vault::VaultRuntime::with_runner(runner.clone());
+            runtime.unlock(&profile, "bitwarden", "master-pw").unwrap();
+            let browser = Browser::new(&profile).with_vault_runtime(Arc::new(runtime));
+            let listed: Value =
+                serde_json::from_str(&browser.browser_vault(&json!({"action": "list"})).await)
+                    .unwrap();
+            assert_eq!(listed["success"], true, "{listed}");
+            assert_eq!(listed["items"][0]["handle"], "bw:item1");
+            assert_eq!(listed["items"][0]["backend"], "bitwarden");
+            assert!(!listed.to_string().contains("external-secret-pw"));
+            let filled: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "fill", "handle": "bw:item1"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(filled["success"], true, "{filled}");
+            assert_eq!(filled["origin"], "https://example.com");
+            assert!(!filled.to_string().contains("external-secret-pw"));
+            let requests = runner.requests.lock().unwrap();
+            assert!(
+                requests.iter().all(|request| !request
+                    .args
+                    .iter()
+                    .any(|arg| arg.contains("external-secret-pw"))),
+                "{requests:?}"
+            );
             drop(temp);
             server.abort();
         }
