@@ -294,8 +294,9 @@ impl Profiles {
                     && canon.starts_with('.')
                     && canon.contains(".staging-")
                 {
-                    // A crashed create's hidden staging tree is never listed; discard it.
-                    if fs::remove_dir_all(&path).is_ok() {
+                    // A crashed create's hidden staging tree is never listed; discard it (a
+                    // read-only extracted tree still needs its owner-write bits cleared first).
+                    if crate::profile_remove::remove_tree(&path).is_ok() {
                         report.removed_staging.push(path);
                     }
                 }

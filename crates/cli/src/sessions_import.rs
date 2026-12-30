@@ -8,13 +8,13 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use hermes_contracts::{Message, SessionId};
 use hermes_runtime::Session;
 use hermes_sqlite::SqliteSession;
 use hermes_sqlite::foreign_sessions::{
-    ForeignRoots, ForeignSession, ForeignTurn, gather_foreign_sessions, parse_foreign_session,
-    source_label,
+    ForeignRoots, ForeignSession, ForeignTurn, gather_foreign_sessions, normalize_source,
+    parse_foreign_session, source_label,
 };
 
 const PICK_LIMIT: usize = 25;
@@ -137,15 +137,20 @@ fn pick(source: Option<&str>) -> Option<ForeignSession> {
 }
 
 fn infer_source(path: &str) -> Option<&'static str> {
+    // Fold Windows separators so the same path shapes infer on every platform (a codex match
+    // wins over a claude match, matching upstream).
+    let normalized = path.replace('\\', "/");
     let mut source = None;
-    if path.contains("/.claude/") || (path.ends_with(".jsonl") && path.contains("claude")) {
+    if normalized.contains("/.claude/")
+        || (normalized.ends_with(".jsonl") && normalized.contains("claude"))
+    {
         source = Some("claude");
     }
-    let name = Path::new(path)
+    let name = Path::new(&normalized)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    if path.contains("/.codex/") || name.starts_with("rollout-") {
+    if normalized.contains("/.codex/") || name.starts_with("rollout-") {
         source = Some("codex");
     }
     source
@@ -157,34 +162,34 @@ pub async fn run(
     from: Option<String>,
     path: Option<String>,
 ) -> Result<Option<SessionId>> {
-    let source = from.as_deref().unwrap_or_default();
-    if !source.is_empty() && source != "claude" && source != "codex" {
-        bail!("unknown foreign session source: {source}");
-    }
+    let raw_source = from.as_deref().unwrap_or_default().trim();
+    let source = if raw_source.is_empty() {
+        None
+    } else {
+        Some(
+            normalize_source(raw_source)
+                .ok_or_else(|| anyhow::anyhow!("Unknown foreign session source: {raw_source}"))?,
+        )
+    };
 
     let (source, chosen_path) = if let Some(path) = path {
-        if !Path::new(&path).exists() {
+        if !Path::new(&path).is_file() {
             println!("Error: file not found: {path}");
             return Ok(None);
         }
-        let source = if source.is_empty() {
-            match infer_source(&path) {
+        let source = match source {
+            Some(source) => source.to_owned(),
+            None => match infer_source(&path) {
                 Some(source) => source.to_owned(),
                 None => {
                     println!("Cannot infer source from path; pass --from claude|codex.");
                     return Ok(None);
                 }
-            }
-        } else {
-            source.to_owned()
+            },
         };
         (source, PathBuf::from(path))
     } else {
-        let Some(picked) = pick(if source.is_empty() {
-            None
-        } else {
-            Some(source)
-        }) else {
+        let Some(picked) = pick(source) else {
             return Ok(None);
         };
         (picked.source, picked.path)
@@ -236,4 +241,27 @@ pub async fn run(
     );
     println!("  Continue it with:  hermes --resume {}", id.as_str());
     Ok(Some(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_source;
+
+    #[test]
+    fn infers_sources_across_path_separators_and_prefers_codex() {
+        assert_eq!(
+            infer_source("/tmp/.claude/projects/p/log.jsonl"),
+            Some("claude")
+        );
+        assert_eq!(
+            infer_source(r"C:\Users\me\.claude\projects\p\log.jsonl"),
+            Some("claude")
+        );
+        assert_eq!(
+            infer_source(r"C:\Users\me\.codex\sessions\rollout-x.jsonl"),
+            Some("codex")
+        );
+        assert_eq!(infer_source("/tmp/.claude/rollout-x.jsonl"), Some("codex"));
+        assert_eq!(infer_source("/tmp/random.jsonl"), None);
+    }
 }

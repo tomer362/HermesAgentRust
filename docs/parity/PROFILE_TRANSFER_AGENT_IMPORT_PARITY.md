@@ -70,6 +70,33 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
   security validator, seeds bundled skills for fresh profiles when available, and returns
   `model_set`, `model_error`, `mcp_written`, `skills_disabled`, `hub_installs`, and `warnings`.
 
+### Launch credential mirroring (`--isolated-auth`, `--no-credentials`)
+
+- `crates/config/src/profile_provision.rs` adds `mirror_launch_credentials`: a fresh profile copies
+  the launch/profile `.env` only over the comment-only placeholder (never over a clone's own
+  secrets; channel keys stripped unless `--clone-channels`), merges missing `stt`/`tts`/`voice`
+  config sections comment-preservingly, and produces the `mirrored` receipt (`env`, tri-state
+  `auth`, `model_inherited`, `voice`, warnings). `auth.json` is copied for `--isolated-auth` or a
+  named/cloned source store, with cloned single-use OAuth grants stripped via the existing helper;
+  a named source's subscription logins left in the root produce upstream's warning text. Shared
+  root logins stay un-copied (the profile reads the root store).
+- `CreateOptions` gained `launch_home`, `mirror_credentials` and `share_auth`;
+  `create_with_report` feeds CLI output and the dashboard `mirrored` response. CLI
+  `hermes profile create` exposes `--isolated-auth` / `--no-credentials` (refused with `--clone*`);
+  dashboard `POST /api/profiles` accepts `mirror_credentials` / `share_auth`.
+
+### Agent importer metadata depth
+
+- Grok Bot scheduled routines now become paused cron jobs (or active with `--activate-routines`)
+  with name, prompt, schedule (`cron`/`expr`/`interval`/`every`/`interval_minutes`), timezone and
+  upstream paused reason; event routines are written to
+  `grok-bot-import/<bot>-event-routines.md`. Unparseable routine schedules become warnings.
+- OpenClaw imports read `exec-approvals.json` allowlist patterns, `messages.tts` / `talk.providers`
+  / flat TTS mappings, template and `SecretRef {source: "env", id}` secrets, per-agent
+  `agents/main/agent/auth-profiles.json` credentials, additional channel tokens (Discord, Slack
+  bot/app, Matrix, Mattermost), `tools.web.search.brave.apiKey` and `gateway.auth.token`; all
+  secrets remain behind `--migrate-secrets` and file/exec SecretRefs warn instead of guessing.
+
 ### Profile clone/import config migration consistency
 
 - `crates/config/src/profile_config.rs` adds an injectable profile config migrator hook
@@ -111,6 +138,7 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
     Bot/OpenBot;
   - previews list every planned item and always precede writes; non-interactive sessions stop at
     preview unless `--yes`; `--dry-run` never touches disk;
+  - Grok Bot / OpenClaw routine and metadata handling above; OpenBot import remains workspace-only.
   - Claude Code imports `CLAUDE.md` memory entries, `permissions.allow`/`deny` Bash rules to
     `command_allowlist`/`approvals.deny`, `mcpServers` from `settings.json` and
     `~/.claude.json`, and `skills/*` into `skills/claude-code-imports/`, and registers a digest
@@ -150,8 +178,11 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
   invalid MCP JSON rejection, provider rejection, clone/import config migration consistency vs
   `--clone-all` snapshot preservation, `--sync-imports`.
 - `crates/cli/tests/migrate_agent_cli.rs`: bare source detection, Claude Code / Codex / Cursor
-  dry-run + apply + conflicts/overwrite + sync manifests, OpenClaw mappings/secret gating,
-  Grok Bot credential refusal, OpenBot workspace import.
+  dry-run + apply + conflicts/overwrite + sync manifests, OpenClaw mappings/secret gating plus
+  SecretRef/template resolution, allowlist, TTS and auth-profile metadata, Grok Bot credential
+  refusal and scheduled/event routine import (paused + activated), OpenBot workspace import.
+- `crates/cli/tests/profile_provision_cli.rs`: launch credential mirroring, `--isolated-auth`,
+  `--no-credentials` and clone refusal.
 - `crates/cli/tests/migrate_cli.rs`: updated bare `migrate` expectation (detection report).
 - `crates/gateway/src/api_server/dashboard/admin_tests.rs`: dashboard profile create
   `clone_channels`, `soul`, model/provider, `mcp_servers`, `keep_skills`, `hub_skills` warning,
@@ -161,10 +192,9 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
 
 ## Known gaps
 
-- Credential mirroring/auth sharing (`mirror_credentials`, `share_auth`/`--isolated-auth`,
-  `--no-credentials`, `mirror_launch_credentials` env/voice/auth.json copying) remain unported;
-  fresh profiles still inherit only the launch model seed and clones keep their own `.env`/auth
-  behavior. The `soul` create field is accepted by the dashboard, not exposed as a CLI flag.
+- The `soul` create field is accepted by the dashboard, not exposed as a CLI flag; model
+  inheritance for unpinned clones and provider-specific credential pool merging beyond the
+  single-use OAuth strip remain narrower than upstream.
 - Hub skill provisioning (`hub_skills` async local/remote installs) is reported as a warning and
   not executed; bundled-skill sync only runs when a bundled skill source directory is configured.
 - Channel inventory is the bounded static platform/prefix table (no dynamic plugin
@@ -174,13 +204,12 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
 - Config migration for library-only callers that bypass the CLI (for example dashboard unit tests
   constructing `Profiles` directly) requires the host process to install the migrator hook;
   `--clone-all` snapshots stay unmigrated by design.
-- Agent importer gaps: Grok Bot routines are not created as paused cron jobs (only reported);
-  OpenBot SQLite database imports and chat/schedule state are not ported (workspace directories
-  work); OpenClaw custom provider catalogs, messaging allowlists/bot tokens beyond the single
-  Telegram token/allowlisted env keys, TTS settings, archives, and pre-migration backup archives
-  are not fully mapped; bare `hermes migrate` with a terminal reports detected sources instead of
-  running the interactive multi-select setup offer; the plugin's `hermes import-agent` command,
-  `--sync`, and catalog plugin install path remain outside this slice (only `import-sync.json`
-  registration/carry-over is implemented).
+- Agent importer gaps: OpenBot SQLite database imports and chat/schedule state are not ported
+  (workspace directories work); OpenClaw custom provider catalogs, messaging allowlists and some
+  platform-specific fields beyond the mapped tokens/allowlisted env keys, TTS asset copying,
+  archives, and pre-migration backup archives are not fully mapped; bare `hermes migrate` with a
+  terminal reports detected sources instead of running the interactive multi-select setup offer;
+  the plugin's `hermes import-agent` command, `--sync`, and catalog plugin install path remain
+  outside this slice (only `import-sync.json` registration/carry-over is implemented).
 - Profile transfer archive export remains the existing in-memory tar.gz implementation (1 GiB /
   100k member caps, no Windows read-only/NTFS junction cleanup).
