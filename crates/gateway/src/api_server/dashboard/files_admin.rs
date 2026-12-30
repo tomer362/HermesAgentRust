@@ -183,7 +183,7 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn default_cwd(profile_root: &Path) -> PathBuf {
+pub(super) fn default_cwd(profile_root: &Path) -> PathBuf {
     let raw = read_config(profile_root).unwrap_or_default();
     if let Ok(config) = document::parse_document(&raw)
         && let Ok(Some(Value::String(cwd))) = document::get_path(&config, "terminal.cwd")

@@ -357,7 +357,12 @@ with `include_str!`; CI needs no Node toolchain.
   `git var` and passed through env, worktree paths must be registered and the
   main worktree is refused, plain folders initialize with an empty root commit,
   and `?profile=` guards refuse mutations whose repository lives inside another
-  Hermes profile's directory.
+  Hermes profile's directory. Slice 4 adds bounded `gh` flows through the injectable
+  `GhRunner` seam: `GET /api/git/gh-auth` (5 min cache + `refresh`),
+  `GET /api/git/review/ship-info`, `POST /api/git/review/pr-list` (branch/number
+  GraphQL chunks, own-repo filter) and `POST /api/git/review/create-pr`
+  (best-effort push + `gh pr create --fill`, bounded stderr tail); see
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`.
 - **Profile previews / fan-out**: `GET /api/profiles/sessions` aggregates
   read-only session listings across all local profiles (`profile=all` default,
   or one profile) with limit/offset/archived/order/source/sources/
@@ -434,8 +439,9 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   existing directories are canonicalized; `file` query parameters are confined
   inside the repository (NUL/`..`/symlink escapes and option-shaped refs fail
   400); git is invoked directly without a shell, with prompts disabled and
-  optional locks off; non-repo status is JSON `null`. Mutating git routes and
-  `gh` PR/auth/ship flows are not ported.
+  optional locks off; non-repo status is JSON `null`. Mutating git routes and the
+  slice-4 `gh` auth/ship-info/PR routes are ported (bounded; no interactive gh
+  login or command timeout).
 - **Skills lock / plugin status / memory setup status**: `PUT /api/skills/lock`
   (`{"name","locked"}`) validates the skill through the catalog and persists the
   lock keyed by the skill's directory name in `skills/.usage.json` via
@@ -467,6 +473,20 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   OIDC button when `/api/auth/providers` advertises it, and the chat tab has a
   `Connect WS` affordance that mints a ticket and opens `/api/ws` (chat
   submission still uses the SSE path).
+
+- **Managed-root files / tickets / media proxy (slice 4)**: `GET/DELETE /api/files`,
+  `GET /api/files/read`, `GET /api/files/download`, `GET`/`HEAD /api/files/stream`
+  (Range-aware inline media), `POST /api/files/upload`, `POST /api/files/upload-stream`,
+  `POST /api/files/mkdir` and `POST /api/files/ticket` implement the bounded host-local
+  managed-root browser under `HERMES_DASHBOARD_FILES_ROOT` (or home by default) with
+  canonical containment, sensitive-path denial, 100 MiB cap, broken-symlink placeholders
+  and in-memory path/query-bound download/stream tickets admitted by the dashboard gate
+  for GET/HEAD `/api/fs/download` and `/api/files/stream`. `GET /api/media/proxy` fetches
+  allowlisted image CDNs (`fal.*`, `storage.googleapis.com`) through an injectable
+  `MediaProxyFetcher` seam with redirect allowlist and 25 MiB cap. No SSH workspace,
+  Docker/session sandbox translation, live-SQLite 409 admission, browser-credential
+  ticket generations or multi-range responses; see
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`.
 
 ## Explicit gaps / bounded behavior
 
@@ -653,11 +673,17 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `/dashboard-plugins/` static asset serving (suffix allowlist, consent,
   traversal guard) are ported. Desktop-plugin root/reconcile/list/read routes are
   ported in the admin slice (`/api/desktop-plugins/*`, see
-  `docs/parity/DASHBOARD_ADMIN_ROUTERS_PARITY.md`). Still unported: remote plugin catalog transport,
-  agent-plugin install/enable/disable/update/update-all/remove mutations,
-  auto-update/plugin-provider persistence, Python plugin backend loading and
-  `/api/plugins/*` backend routes, `/ds-assets/` and `/fonts/` serving, and the
-  active-user-theme bootstrap CSS injection into the embedded page.
+  `docs/parity/DASHBOARD_ADMIN_ROUTERS_PARITY.md`). Slice 4 adds bounded
+  agent-plugin mutations: `POST /api/dashboard/agent-plugins/install` (default
+  validated local-directory copy; remote/catalog needs an injected
+  `AgentPluginDriver`), `update-all`, `{name}/enable|disable|update`,
+  `DELETE /api/dashboard/agent-plugins/{name}` and `activate` (home validation +
+  bounded activation summary). Still unported: remote plugin catalog/git
+  transport, Python dependency installation, capability re-pin delta waves, the
+  plugin scan engine, Python plugin backend loading and `/api/plugins/*` backend
+  routes, `/ds-assets/` and `/fonts/` serving, and the active-user-theme
+  bootstrap CSS injection into the embedded page; see
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`.
 - **Other web routers**: the bounded admin-routers slice ports machine-level UI
   preferences, shared-metrics consent, delegation routing, desktop-plugin
   root/list/read/reconcile, safe host-local `/api/fs/*` routes and clipboard image upload,
@@ -680,11 +706,14 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `/api/fs/download` + `/api/media` bounded host-local reads, profile open-terminal seam and
   transcript PR scanning, dashboard plugin auto-update/provider persistence, and the
   computer-use permission grant seam — see
-  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`. Still unported: managed-root
-  files/media proxying (`/api/media/proxy`) and ticket downloads, local models,
-  actions/backend-migration routes, audio streaming WebSockets, real SSH tunnels/token refresh
-  rotation, plugin-platform discovery/install, the CLI import/terminal launch pipelines, and
-  Webapp window/display sockets. Ops/diagnostics/logs/analytics/git are
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`. Slice 4 adds bounded git `gh`
+  auth/ship-info/PR routes, managed-root `/api/files/*` + tickets + `/api/media/proxy`, and
+  agent-plugin install/enable/disable/update/delete/activate mutations — see
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`. Still unported: local models,
+  gateway multiplexer/backend migration and `/api/hermes/update*` action routes, audio
+  streaming WebSockets, real SSH tunnels/token refresh rotation, plugin-platform remote
+  discovery/install, the CLI import/terminal launch pipelines, and Webapp
+  window/launch/socket-ticket/host-terminal/display surfaces. Ops/diagnostics/logs/analytics/git are
   ported to bounded slices; MCP OAuth start/status/cancel/callback routes are
   ported to the bounded slice above. Cron UI/blueprints, ops/diagnostics/logs/
   analytics, git reads/mutations and bounded profile session fan-out/project
