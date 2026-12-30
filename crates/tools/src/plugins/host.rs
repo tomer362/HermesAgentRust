@@ -41,6 +41,7 @@ use crate::mcp::content::{bound_error_text, sanitize_error, tool_error_json};
 use crate::registry::{self, EffectClass};
 use hermes_runtime::TurnHooks;
 
+use super::in_process::{self, InProcessRuntimeStatus};
 use super::manifest::{
     PluginDiscoveryOptions, PluginManifest, current_platform, discover_plugins_with_options,
     enabled_selection, is_enabled, load_order,
@@ -49,6 +50,7 @@ use super::worker::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_LOAD_TIMEOUT, DEFAULT_RESTART_BUDGET, DEFAULT_RESTART_WINDOW,
     DEFAULT_TOOL_TIMEOUT, HostRequestHandler, IsolationMode, MAX_HOOK_TIMEOUT, MAX_LOAD_TIMEOUT,
     WorkerClient, WorkerConfig, WorkerError, shutdown_worker, worker_request,
+    worker_request_optional,
 };
 
 /// Maximum model-facing plugin tool result size (chars), matching MCP's hard cap.
@@ -83,7 +85,11 @@ pub struct PluginRuntimeOptions {
     pub ambient_env: Option<BTreeMap<String, String>>,
     pub profile_env: Option<ProfileEnv>,
     pub load_timeout: Duration,
+    /// `plugins.load_timeout_seconds: 0` disables the per-plugin load deadline.
+    pub load_timeout_disabled: bool,
     pub hook_timeout: Duration,
+    /// `plugins.hook_callback_timeout: 0` disables the callback/middleware deadline.
+    pub hook_timeout_disabled: bool,
     pub tool_timeout: Duration,
     pub start_timeout: Duration,
     pub restart_budget: usize,
@@ -109,7 +115,7 @@ impl PluginRuntimeOptions {
                 .ok()
                 .flatten(),
         );
-        let load_timeout = bounded_seconds(
+        let (load_timeout, load_timeout_disabled) = timeout_setting(
             doc::get_path(config, "plugins.load_timeout_seconds")
                 .ok()
                 .flatten()
@@ -117,7 +123,7 @@ impl PluginRuntimeOptions {
             DEFAULT_LOAD_TIMEOUT,
             MAX_LOAD_TIMEOUT,
         );
-        let hook_timeout = bounded_seconds(
+        let (hook_timeout, hook_timeout_disabled) = timeout_setting(
             doc::get_path(config, "plugins.hook_callback_timeout")
                 .ok()
                 .flatten()
@@ -132,7 +138,9 @@ impl PluginRuntimeOptions {
             ambient_env: None,
             profile_env: None,
             load_timeout,
+            load_timeout_disabled,
             hook_timeout,
+            hook_timeout_disabled,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
             start_timeout: super::worker::DEFAULT_START_TIMEOUT,
             restart_budget: DEFAULT_RESTART_BUDGET,
@@ -161,12 +169,14 @@ fn parse_launcher(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn bounded_seconds(value: Option<f64>, default: Duration, max: Duration) -> Duration {
+fn timeout_setting(value: Option<f64>, default: Duration, max: Duration) -> (Duration, bool) {
     match value {
-        Some(seconds) if seconds.is_finite() && seconds > 0.0 => {
-            Duration::from_secs_f64(seconds.min(max.as_secs_f64()))
-        }
-        _ => default,
+        Some(seconds) if seconds.is_finite() && seconds == 0.0 => (default, true),
+        Some(seconds) if seconds.is_finite() && seconds > 0.0 => (
+            Duration::from_secs_f64(seconds.min(max.as_secs_f64())),
+            false,
+        ),
+        _ => (default, false),
     }
 }
 
@@ -236,6 +246,20 @@ pub struct PluginProviderRegistration {
     pub api_mode: Option<String>,
     pub display_name: Option<String>,
     pub model: Option<String>,
+}
+
+/// One object-taking provider registered through `ctx.register_<kind>_provider(...)` or
+/// `ctx.register_provider_object(...)`. The live object stays in the external worker; the host
+/// stores its validated descriptor and invokes methods through the worker's `provider_call` op.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct PluginObjectProviderRegistration {
+    pub plugin_key: String,
+    pub kind: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub methods: Vec<String>,
+    pub attributes: Value,
 }
 
 /// One bounded system prompt section (`ctx.register_system_prompt_section`).
@@ -379,6 +403,7 @@ struct AppliedRegistrations {
     skills: Vec<PluginSkillRegistration>,
     middleware: BTreeSet<String>,
     providers: Vec<PluginProviderRegistration>,
+    object_providers: Vec<PluginObjectProviderRegistration>,
     auxiliary_tasks: Vec<PluginAuxiliaryTask>,
     sections: Vec<PluginSystemPromptSection>,
 }
@@ -391,6 +416,7 @@ struct LoadedPlugin {
     skills: Vec<PluginSkillRegistration>,
     middleware: BTreeSet<String>,
     providers: Vec<PluginProviderRegistration>,
+    object_providers: Vec<PluginObjectProviderRegistration>,
     auxiliary_tasks: Vec<PluginAuxiliaryTask>,
     sections: Vec<PluginSystemPromptSection>,
     loaded: bool,
@@ -415,6 +441,8 @@ pub struct HostInner {
     worker: WorkerClient,
     state: AsyncMutex<HostState>,
     lifecycle: AsyncMutex<()>,
+    state_io: AsyncMutex<()>,
+    in_process_status: InProcessRuntimeStatus,
     diagnostics: StdMutex<Vec<PluginDiagnostic>>,
     discovered: StdMutex<Vec<PluginManifest>>,
     calls: AtomicU64,
@@ -520,6 +548,49 @@ impl HostRequestHandler for HostRequestAdapter {
                     },
                 )))
             }
+            "state_get" => {
+                let plugin_key = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let default = params.get("default").cloned().unwrap_or(Value::Null);
+                Ok(host.state_get(plugin_key, key).await?.unwrap_or(default))
+            }
+            "state_set" => {
+                let plugin_key = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let value = params.get("value").cloned().unwrap_or(Value::Null);
+                host.state_set(plugin_key, key, value).await?;
+                Ok(Value::Bool(true))
+            }
+            "state_delete" => {
+                let plugin_key = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Ok(Value::Bool(host.state_delete(plugin_key, key).await?))
+            }
+            "state_keys" => {
+                let plugin_key = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Ok(json!(host.state_keys(plugin_key).await?))
+            }
             other => Err(WorkerError::Protocol(format!(
                 "unknown host request method {other:?}"
             ))),
@@ -553,6 +624,12 @@ impl PluginHost {
         let (manifests, mut diagnostic_messages) =
             discover_plugins_with_options(profile, &options.discovery);
         let discovered = manifests.clone();
+        let in_process_status = in_process::status(&config);
+        if options.isolation == IsolationMode::InProcess
+            && let InProcessRuntimeStatus::Unsupported { .. } = &in_process_status
+        {
+            diagnostic_messages.push(in_process::refusal_message(discovered.len()));
+        }
         let mut worker_config = base_worker_config(profile, &options);
         let mut to_load: Vec<PluginManifest> = Vec::new();
         if options.isolation == IsolationMode::Host {
@@ -598,7 +675,11 @@ impl PluginHost {
             .into_iter()
             .map(|message| PluginDiagnostic {
                 plugin: None,
-                level: DiagnosticLevel::Warning,
+                level: if message.starts_with("plugins.in_process.enabled requests") {
+                    DiagnosticLevel::Error
+                } else {
+                    DiagnosticLevel::Warning
+                },
                 message,
             })
             .collect();
@@ -610,6 +691,8 @@ impl PluginHost {
             worker: WorkerClient::new(worker_config),
             state: AsyncMutex::new(HostState::default()),
             lifecycle: AsyncMutex::new(()),
+            state_io: AsyncMutex::new(()),
+            in_process_status,
             diagnostics: StdMutex::new(diagnostics),
             discovered: StdMutex::new(discovered),
             calls: AtomicU64::new(0),
@@ -639,6 +722,20 @@ impl PluginHost {
 
     pub fn isolation(&self) -> IsolationMode {
         self.isolation
+    }
+
+    /// Explicit in-process Python runtime request status (disabled unless configured; fail-closed
+    /// unsupported when requested and no Rust Python embedding backend is linked).
+    pub fn in_process_status(&self) -> &InProcessRuntimeStatus {
+        &self.in_process_status
+    }
+
+    fn load_timeout(&self) -> Option<Duration> {
+        (!self.options.load_timeout_disabled).then_some(self.options.load_timeout)
+    }
+
+    fn hook_timeout(&self) -> Option<Duration> {
+        (!self.options.hook_timeout_disabled).then_some(self.options.hook_timeout)
     }
 
     pub fn profile(&self) -> &Path {
@@ -763,6 +860,7 @@ impl PluginHost {
                     skills: Vec::new(),
                     middleware: BTreeSet::new(),
                     providers: Vec::new(),
+                    object_providers: Vec::new(),
                     auxiliary_tasks: Vec::new(),
                     sections: Vec::new(),
                     loaded: false,
@@ -783,14 +881,8 @@ impl PluginHost {
             return;
         }
         let params = load_params(&manifest);
-        let outcome = worker_request(
-            &self.worker,
-            "load",
-            params,
-            self.options.load_timeout,
-            None,
-        )
-        .await;
+        let outcome =
+            worker_request_optional(&self.worker, "load", params, self.load_timeout(), None).await;
         match outcome {
             Ok(response) => {
                 let applied = self.apply_response(&manifest, &response).await;
@@ -802,6 +894,7 @@ impl PluginHost {
                     plugin.skills = applied.skills;
                     plugin.middleware = applied.middleware;
                     plugin.providers = applied.providers;
+                    plugin.object_providers = applied.object_providers;
                     plugin.auxiliary_tasks = applied.auxiliary_tasks;
                     plugin.sections = applied.sections;
                     plugin.loaded = true;
@@ -863,11 +956,11 @@ impl PluginHost {
                 let Some(manifest) = snapshot else {
                     continue;
                 };
-                match worker_request(
+                match worker_request_optional(
                     &self.worker,
                     "load",
                     load_params(&manifest),
-                    self.options.load_timeout,
+                    self.load_timeout(),
                     None,
                 )
                 .await
@@ -882,6 +975,7 @@ impl PluginHost {
                             plugin.skills = applied.skills;
                             plugin.middleware = applied.middleware;
                             plugin.providers = applied.providers;
+                            plugin.object_providers = applied.object_providers;
                             plugin.auxiliary_tasks = applied.auxiliary_tasks;
                             plugin.sections = applied.sections;
                         }
@@ -948,6 +1042,7 @@ impl PluginHost {
         let commands = self.apply_commands(manifest, response).await;
         let skills = self.apply_skills(manifest, response).await;
         let providers = self.apply_providers(manifest, response).await;
+        let object_providers = self.apply_object_providers(manifest, response).await;
         let auxiliary_tasks = self.apply_auxiliary_tasks(manifest, response).await;
         let sections = self.apply_sections(manifest, response).await;
         AppliedRegistrations {
@@ -957,6 +1052,7 @@ impl PluginHost {
             skills,
             middleware,
             providers,
+            object_providers,
             auxiliary_tasks,
             sections,
         }
@@ -1395,6 +1491,125 @@ impl PluginHost {
                 api_mode: text("api_mode", 64),
                 display_name: text("display_name", 128),
                 model: text("model", 256),
+            });
+        }
+        providers
+    }
+
+    async fn apply_object_providers(
+        &self,
+        manifest: &PluginManifest,
+        response: &Value,
+    ) -> Vec<PluginObjectProviderRegistration> {
+        let plugin_key = manifest.key.clone();
+        let Some(items) = response.get("object_providers").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut providers = Vec::new();
+        let mut local_keys = BTreeSet::new();
+        for item in items {
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if !OBJECT_PROVIDER_KINDS.contains(&kind.as_str()) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("ignoring plugin object provider with unknown kind {kind:?}"),
+                );
+                continue;
+            }
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            if !valid_object_provider_name(&name) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("ignoring plugin {kind} provider with invalid name {name:?}"),
+                );
+                continue;
+            }
+            let lowered = name.to_ascii_lowercase();
+            if object_provider_builtins(&kind)
+                .iter()
+                .any(|builtin| *builtin == lowered)
+            {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin {kind} provider '{name}' shadows a built-in name; skipped"),
+                );
+                continue;
+            }
+            if !local_keys.insert((kind.clone(), name.clone())) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin registered duplicate {kind} provider '{name}'; first kept"),
+                );
+                continue;
+            }
+            {
+                let state = self.state.lock().await;
+                let collision = state.plugins.iter().any(|(other_key, other)| {
+                    other_key != &plugin_key
+                        && other
+                            .object_providers
+                            .iter()
+                            .any(|provider| provider.kind == kind && provider.name == name)
+                });
+                if collision {
+                    self.push_diagnostic(
+                        Some(&plugin_key),
+                        DiagnosticLevel::Warning,
+                        format!(
+                            "plugin {kind} provider '{name}' collides with another plugin's provider; skipped"
+                        ),
+                    );
+                    continue;
+                }
+            }
+            let type_name = item
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.chars().take(128).collect::<String>())
+                .unwrap_or_else(|| "object".to_owned());
+            let mut methods = Vec::new();
+            if let Some(values) = item.get("methods").and_then(Value::as_array) {
+                for value in values {
+                    let Some(method) = value.as_str().map(str::trim) else {
+                        continue;
+                    };
+                    if !valid_method_name(method) || methods.iter().any(|item| item == method) {
+                        continue;
+                    }
+                    methods.push(method.to_owned());
+                    if methods.len() >= 128 {
+                        break;
+                    }
+                }
+            }
+            methods.sort();
+            let attributes = match item.get("attributes") {
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                _ => json!({}),
+            };
+            providers.push(PluginObjectProviderRegistration {
+                plugin_key: plugin_key.clone(),
+                kind,
+                name,
+                type_name,
+                methods,
+                attributes,
             });
         }
         providers
@@ -1916,6 +2131,269 @@ impl PluginHost {
         providers
     }
 
+    /// Validated object-taking provider descriptors registered by loaded plugins, in load order.
+    pub async fn object_provider_registrations(&self) -> Vec<PluginObjectProviderRegistration> {
+        let state = self.state.lock().await;
+        let mut providers = Vec::new();
+        for key in &state.order {
+            if let Some(plugin) = state.plugins.get(key)
+                && plugin.loaded
+                && !plugin.load_failed
+            {
+                providers.extend(plugin.object_providers.iter().cloned());
+            }
+        }
+        providers
+    }
+
+    /// Invoke one method on a plugin-registered provider object in the external worker.
+    /// `args` are positional JSON values and `kwargs` must be an object (or null).
+    pub async fn call_object_provider(
+        &self,
+        kind: &str,
+        name: &str,
+        method: &str,
+        args: Vec<Value>,
+        kwargs: Value,
+    ) -> Result<Value, WorkerError> {
+        if self.isolation != IsolationMode::Host {
+            return Err(WorkerError::Config(
+                "plugins.isolation is not 'host'; plugin provider objects are disabled".to_owned(),
+            ));
+        }
+        let kind = kind.trim().to_ascii_lowercase();
+        let name = name.trim().to_owned();
+        if !valid_method_name(method) {
+            return Err(WorkerError::Config(format!(
+                "invalid provider method {method:?}"
+            )));
+        }
+        let target = {
+            let state = self.state.lock().await;
+            state.order.iter().find_map(|key| {
+                let plugin = state.plugins.get(key)?;
+                (plugin.loaded && !plugin.load_failed)
+                    .then(|| {
+                        plugin
+                            .object_providers
+                            .iter()
+                            .find(|provider| provider.kind == kind && provider.name == name)
+                            .map(|provider| (key.clone(), provider.methods.clone()))
+                    })
+                    .flatten()
+            })
+        };
+        let Some((plugin_key, methods)) = target else {
+            return Err(WorkerError::Config(format!(
+                "plugin {kind} provider '{name}' is not registered"
+            )));
+        };
+        if !methods.iter().any(|candidate| candidate == method) {
+            return Err(WorkerError::Config(format!(
+                "plugin {kind} provider '{name}' has no method '{method}'"
+            )));
+        }
+        let kwargs = if kwargs.is_object() {
+            kwargs
+        } else {
+            json!({})
+        };
+        self.ensure_worker_ready().await?;
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        worker_request(
+            &self.worker,
+            "provider_call",
+            json!({
+                "plugin": plugin_key,
+                "kind": kind,
+                "name": name,
+                "method": method,
+                "args": args,
+                "kwargs": kwargs,
+            }),
+            self.options.tool_timeout,
+            None,
+        )
+        .await
+    }
+
+    /// Emit a plugin event into the worker's bounded event bus. Subscribers registered with
+    /// `ctx.subscribe(event, callback)` receive the payload fields as keyword arguments; callback
+    /// failures are isolated. Returns the number of subscribers invoked.
+    pub async fn emit_event(&self, event: &str, payload: Value) -> Result<usize, WorkerError> {
+        if self.isolation != IsolationMode::Host {
+            return Err(WorkerError::Config(
+                "plugins.isolation is not 'host'; plugin events are disabled".to_owned(),
+            ));
+        }
+        let event = event.trim();
+        if event.is_empty() || event.len() > 128 || event.chars().any(char::is_control) {
+            return Err(WorkerError::Config(
+                "plugin event name must be 1-128 non-control characters".to_owned(),
+            ));
+        }
+        let payload = if payload.is_object() {
+            payload
+        } else {
+            json!({})
+        };
+        self.ensure_worker_ready().await?;
+        let response = worker_request(
+            &self.worker,
+            "emit_event",
+            json!({"event": event, "payload": payload}),
+            self.options.tool_timeout,
+            None,
+        )
+        .await?;
+        Ok(response
+            .get("count")
+            .and_then(Value::as_u64)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0))
+    }
+
+    /// Read one key from the plugin's durable JSON state (`<profile>/plugin-data/<key>/state.json`).
+    pub async fn state_get(
+        &self,
+        plugin_key: &str,
+        key: &str,
+    ) -> Result<Option<Value>, WorkerError> {
+        validate_state_plugin_key(plugin_key)?;
+        validate_state_key(key)?;
+        let _guard = self.state_io.lock().await;
+        let map = self.read_plugin_state(plugin_key)?;
+        Ok(map.get(key).cloned())
+    }
+
+    /// Set one key in the plugin's durable JSON state (bounded to 256 KiB per plugin).
+    pub async fn state_set(
+        &self,
+        plugin_key: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<(), WorkerError> {
+        validate_state_plugin_key(plugin_key)?;
+        validate_state_key(key)?;
+        let _guard = self.state_io.lock().await;
+        let mut map = self.read_plugin_state(plugin_key)?;
+        map.insert(key.to_owned(), value);
+        self.write_plugin_state(plugin_key, &map)
+    }
+
+    pub async fn state_delete(&self, plugin_key: &str, key: &str) -> Result<bool, WorkerError> {
+        validate_state_plugin_key(plugin_key)?;
+        validate_state_key(key)?;
+        let _guard = self.state_io.lock().await;
+        let mut map = self.read_plugin_state(plugin_key)?;
+        let removed = map.remove(key).is_some();
+        if removed {
+            self.write_plugin_state(plugin_key, &map)?;
+        }
+        Ok(removed)
+    }
+
+    pub async fn state_keys(&self, plugin_key: &str) -> Result<Vec<String>, WorkerError> {
+        validate_state_plugin_key(plugin_key)?;
+        let _guard = self.state_io.lock().await;
+        let map = self.read_plugin_state(plugin_key)?;
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    fn plugin_state_path(&self, plugin_key: &str) -> PathBuf {
+        let safe: String = plugin_key
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = if safe.is_empty() || safe == "." || safe == ".." {
+            "plugin".to_owned()
+        } else {
+            safe
+        };
+        self.profile
+            .join("plugin-data")
+            .join(safe)
+            .join("state.json")
+    }
+
+    fn read_plugin_state(
+        &self,
+        plugin_key: &str,
+    ) -> Result<serde_json::Map<String, Value>, WorkerError> {
+        let path = self.plugin_state_path(plugin_key);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(serde_json::Map::new());
+            }
+            Err(error) => {
+                return Err(WorkerError::Config(format!(
+                    "read plugin state failed: {error}"
+                )));
+            }
+        };
+        if text.len() > MAX_PLUGIN_STATE_BYTES {
+            return Err(WorkerError::Config(
+                "plugin state exceeds 256 KiB limit".to_owned(),
+            ));
+        }
+        match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(_) => Err(WorkerError::Config(
+                "plugin state file is not a JSON object".to_owned(),
+            )),
+            Err(_) => Err(WorkerError::Config(
+                "plugin state file contains invalid JSON".to_owned(),
+            )),
+        }
+    }
+
+    fn write_plugin_state(
+        &self,
+        plugin_key: &str,
+        map: &serde_json::Map<String, Value>,
+    ) -> Result<(), WorkerError> {
+        let encoded = serde_json::to_vec_pretty(map)
+            .map_err(|error| WorkerError::Config(format!("encode plugin state: {error}")))?;
+        if encoded.len() > MAX_PLUGIN_STATE_BYTES {
+            return Err(WorkerError::Config(
+                "plugin state exceeds 256 KiB limit".to_owned(),
+            ));
+        }
+        let path = self.plugin_state_path(plugin_key);
+        let Some(parent) = path.parent() else {
+            return Err(WorkerError::Config(
+                "plugin state path has no parent".to_owned(),
+            ));
+        };
+        std::fs::create_dir_all(parent)
+            .map_err(|error| WorkerError::Config(format!("create plugin state dir: {error}")))?;
+        let temporary = parent.join(format!(
+            ".state.{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::write(&temporary, encoded)
+            .map_err(|error| WorkerError::Config(format!("write plugin state: {error}")))?;
+        if std::fs::rename(&temporary, &path).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(WorkerError::Config(
+                "publish plugin state failed".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Auxiliary tasks registered by loaded plugins, sorted by key (`get_plugin_auxiliary_tasks`).
     pub async fn auxiliary_task_registrations(&self) -> Vec<PluginAuxiliaryTask> {
         let state = self.state.lock().await;
@@ -2080,7 +2558,7 @@ impl PluginHost {
                 );
                 continue;
             }
-            let outcome = worker_request(
+            let outcome = worker_request_optional(
                 &self.worker,
                 "middleware",
                 json!({
@@ -2089,7 +2567,7 @@ impl PluginHost {
                     "payload": current,
                     "payload_key": payload_key,
                 }),
-                self.options.hook_timeout,
+                self.hook_timeout(),
                 None,
             )
             .await;
@@ -2333,11 +2811,11 @@ impl PluginHost {
                 }
                 continue;
             }
-            let outcome = worker_request(
+            let outcome = worker_request_optional(
                 &self.worker,
                 "hook",
                 json!({"plugin": key, "hook": hook_name, "payload": payload}),
-                self.options.hook_timeout,
+                self.hook_timeout(),
                 cancel,
             )
             .await;
@@ -2547,6 +3025,89 @@ fn valid_skill_name(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
+const MAX_PLUGIN_STATE_BYTES: usize = 256 * 1024;
+const OBJECT_PROVIDER_KINDS: [&str; 12] = [
+    "image_gen",
+    "video_gen",
+    "web_search",
+    "browser",
+    "terminal_environment",
+    "secret_source",
+    "tts",
+    "transcription",
+    "delegation",
+    "context_engine",
+    "context_reference",
+    "memory",
+];
+
+fn object_provider_builtins(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "image_gen" => &crate::media_providers::BUILTIN_IMAGE_PROVIDERS,
+        "video_gen" => &crate::media_providers::BUILTIN_VIDEO_PROVIDERS,
+        "tts" => &crate::media_providers::BUILTIN_TTS_PROVIDERS,
+        "transcription" => &crate::media_providers::BUILTIN_STT_PROVIDERS,
+        "terminal_environment" => &[
+            "local",
+            "docker",
+            "modal",
+            "daytona",
+            "vercel_sandbox",
+            "ssh",
+        ],
+        "secret_source" => &["onepassword", "bitwarden", "command"],
+        _ => &[],
+    }
+}
+
+fn valid_object_provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        && !name.contains("..")
+}
+
+fn valid_method_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn validate_state_plugin_key(plugin_key: &str) -> Result<(), WorkerError> {
+    if plugin_key.is_empty() || plugin_key.len() > 128 || plugin_key.chars().any(char::is_control) {
+        return Err(WorkerError::Config(
+            "plugin state requires a bounded plugin key".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_state_key(key: &str) -> Result<(), WorkerError> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    {
+        return Err(WorkerError::Config(
+            "plugin state key must be 1-128 characters of [A-Za-z0-9_.-]".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn valid_provider_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -2747,6 +3308,21 @@ mod tests {
             &json!({"plugins": {"isolation": "mystery"}}),
         );
         assert_eq!(unknown.isolation, IsolationMode::InProcess);
+
+        let disabled = PluginRuntimeOptions::from_config(
+            Path::new("."),
+            &json!({"plugins": {"load_timeout_seconds": 0, "hook_callback_timeout": 0}}),
+        );
+        assert!(disabled.load_timeout_disabled);
+        assert!(disabled.hook_timeout_disabled);
+        let negative = PluginRuntimeOptions::from_config(
+            Path::new("."),
+            &json!({"plugins": {"load_timeout_seconds": -1, "hook_callback_timeout": -2}}),
+        );
+        assert!(!negative.load_timeout_disabled);
+        assert!(!negative.hook_timeout_disabled);
+        assert_eq!(negative.load_timeout, Duration::from_secs(10));
+        assert_eq!(negative.hook_timeout, Duration::from_secs(30));
     }
 
     #[test]

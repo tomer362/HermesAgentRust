@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "normal"
+PID_FILE = sys.argv[2] if len(sys.argv) > 2 else ""
 WRITE_LOCK = threading.Lock()
 CANCELLED = set()
 CANCEL_LOCK = threading.Lock()
@@ -117,6 +119,10 @@ def handle_hook(request_id, params):
         time.sleep(5)
         reply(request_id, result={"results": [], "errors": []})
         return
+    if MODE == "hook_delayed":
+        time.sleep(0.25)
+        reply(request_id, result={"results": [{"delayed": True}], "errors": []})
+        return
     if MODE == "hook_raise":
         reply(
             request_id,
@@ -147,6 +153,20 @@ def handle(request_id, method, params):
             reply(request_id, result={"pong": True, "pid": os.getpid()})
         elif method == "load":
             if MODE == "load_slow":
+                time.sleep(30)
+                return
+            if MODE == "load_delayed":
+                time.sleep(0.25)
+            if MODE == "load_slow_child":
+                child = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if PID_FILE:
+                    with open(PID_FILE, "w", encoding="utf-8") as handle:
+                        handle.write(str(child.pid))
                 time.sleep(30)
                 return
             if MODE == "stderr_fail":
