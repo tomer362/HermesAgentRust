@@ -39,6 +39,7 @@ async fn subagent_status_and_tail_reuse_state_meta_and_lineage_markers() {
         child_session_id: Some(child_id.to_string()),
         goal: "inspect parser".to_owned(),
         model: Some("child-model".to_owned()),
+        depth: 1,
         status: "running".to_owned(),
         exit_reason: None,
         started_at: 100.0,
@@ -97,6 +98,13 @@ async fn subagent_status_and_tail_reuse_state_meta_and_lineage_markers() {
         Some("end status=completed")
     );
     assert_eq!(rows[0].parent_session_id.as_deref(), Some(parent.as_str()));
+    assert_eq!(
+        journal.load("sa-0-status").unwrap().status,
+        "completed",
+        "journal load reads the newest durable row"
+    );
+    assert_eq!(journal.list().len(), 1);
+    assert!(journal.load("missing").is_none());
 
     // Lineage markers stamped at spawn survive, with `_delegate_status` mirrored.
     let database = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();

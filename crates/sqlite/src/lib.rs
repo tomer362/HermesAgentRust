@@ -213,7 +213,8 @@ pub use session_search::{
     sanitize_fts_query, search_sessions,
 };
 pub use state_meta::{
-    SqliteStateMeta, state_meta_get_sync, state_meta_list_prefix, state_meta_set_sync,
+    SqliteStateMeta, state_meta_get_sync, state_meta_list_prefix, state_meta_replace_sync,
+    state_meta_set_sync,
 };
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,

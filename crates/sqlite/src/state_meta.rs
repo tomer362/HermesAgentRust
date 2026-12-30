@@ -23,6 +23,42 @@ pub fn state_meta_set_sync(root: &Path, key: &str, value: &str) -> Result<(), Ad
     Ok(())
 }
 
+/// Atomic compare-and-set of one `state_meta` row (creating the table when needed).
+/// Writes `value` only while the stored row is still exactly `expected` (`None` expects no
+/// row); returns whether the write landed.
+pub fn state_meta_replace_sync(
+    root: &Path,
+    key: &str,
+    expected: Option<&str>,
+    value: &str,
+) -> Result<bool, AdapterError> {
+    use rusqlite::TransactionBehavior;
+    let (root, _) = prepare_profile_layout(root)?;
+    let mut connection = connect(&root.join("sessions.sqlite3"))?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT)",
+        [],
+    )?;
+    let current: Option<String> = transaction
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .ok();
+    if current.as_deref() != expected {
+        return Ok(false);
+    }
+    transaction.execute(
+        "INSERT INTO state_meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    transaction.commit()?;
+    Ok(true)
+}
+
 /// Point-read one `state_meta` key synchronously.
 pub fn state_meta_get_sync(root: &Path, key: &str) -> Result<Option<String>, AdapterError> {
     crate::state_meta_get(root, key)
@@ -89,6 +125,10 @@ impl StateMetaStore for SqliteStateMeta {
 
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
         state_meta_set_sync(&self.root, key, value).map_err(|error| error.to_string())
+    }
+
+    fn replace(&self, key: &str, expected: Option<&str>, value: &str) -> Result<bool, String> {
+        state_meta_replace_sync(&self.root, key, expected, value).map_err(|error| error.to_string())
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {

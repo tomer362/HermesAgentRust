@@ -42,6 +42,7 @@ pub mod media_providers;
 pub mod memory_context;
 pub mod memory_provider;
 pub mod memory_review;
+pub mod memory_spill;
 pub mod memory_tool;
 pub mod memory_turn;
 pub mod messaging;

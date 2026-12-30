@@ -12,6 +12,8 @@ use hermes_runtime::subagent::{
     HostBackgroundRunner, RecordingDelivery, SubagentHost, SubagentJournal, SubagentStatusRecord,
     SubagentTask,
 };
+
+// Durable journal test helpers above implement `load`/`list` on `MemoryJournal`.
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model, Session, TextOutput, ToolDispatcher, ToolEffect,
     ToolPreparation,
@@ -41,6 +43,25 @@ struct MemoryJournal {
 impl SubagentJournal for MemoryJournal {
     fn record(&self, record: &SubagentStatusRecord) {
         self.records.lock().unwrap().push(record.clone());
+    }
+
+    fn load(&self, subagent_id: &str) -> Option<SubagentStatusRecord> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|record| record.subagent_id == subagent_id)
+            .cloned()
+    }
+
+    fn list(&self) -> Vec<SubagentStatusRecord> {
+        let mut latest: std::collections::BTreeMap<String, SubagentStatusRecord> =
+            std::collections::BTreeMap::new();
+        for record in self.records.lock().unwrap().iter() {
+            latest.insert(record.subagent_id.clone(), record.clone());
+        }
+        latest.into_values().collect()
     }
 }
 
@@ -346,6 +367,120 @@ impl BackgroundSubagentRunner for CancelRunner {
             "model": "fake-model",
         }))
     }
+}
+
+#[tokio::test]
+async fn continue_after_restart_uses_durable_journal_resume_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Arc::new(MemoryJournal::default());
+    let first_runner = Arc::new(ImmediateRunner::new("first run"));
+    let registry = Arc::new(
+        BackgroundSubagentRegistry::new(
+            Arc::clone(&first_runner) as Arc<dyn BackgroundSubagentRunner>,
+            Arc::new(FakeClock::new(10.0)),
+            dir.path().to_path_buf(),
+        )
+        .with_journal(Arc::clone(&journal) as Arc<dyn SubagentJournal>),
+    );
+    let handle = registry
+        .dispatch(
+            Some("parent-restart".to_owned()),
+            vec![task("durable child")],
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap();
+    let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
+    let first = registry.wait_for_terminal(&id).await;
+    assert_eq!(first["summary"], json!("first run"));
+    assert_eq!(journal.list().len(), 1);
+    let persisted = journal.load(&id).expect("durable record");
+    assert_eq!(persisted.depth, 1);
+    assert!(persisted.resume.is_some());
+
+    // A fresh process has an empty in-memory recent table but the same durable journal.
+    let second_runner = Arc::new(ImmediateRunner::new("continued after restart"));
+    let restarted = Arc::new(
+        BackgroundSubagentRegistry::new(
+            Arc::clone(&second_runner) as Arc<dyn BackgroundSubagentRunner>,
+            Arc::new(FakeClock::new(20.0)),
+            dir.path().to_path_buf(),
+        )
+        .with_journal(Arc::clone(&journal) as Arc<dyn SubagentJournal>),
+    );
+    let wrong_parent = restarted
+        .continue_subagent(
+            Some("foreign"),
+            &id,
+            "continue wrong owner",
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        wrong_parent.contains("No finished subagent"),
+        "{wrong_parent}"
+    );
+    let continued = restarted
+        .continue_subagent(
+            Some("parent-restart"),
+            &id,
+            "continue from durable record",
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(continued["status"], json!("dispatched"));
+    assert_eq!(continued["subagent_ids"], json!([id]));
+    let entry = restarted.wait_for_terminal(&id).await;
+    assert_eq!(entry["summary"], json!("continued after restart"));
+    let requests = second_runner.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests,
+        vec![(
+            id.clone(),
+            Some("child-session-1".to_owned()),
+            "continue from durable record".to_owned()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn spawn_pause_blocks_new_spawns_and_continues_but_keeps_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = Arc::new(ImmediateRunner::new("done"));
+    let registry = Arc::new(BackgroundSubagentRegistry::new(
+        Arc::clone(&runner) as Arc<dyn BackgroundSubagentRunner>,
+        Arc::new(FakeClock::new(10.0)),
+        dir.path().to_path_buf(),
+    ));
+    assert!(!registry.is_spawn_paused());
+    assert!(registry.set_spawn_paused(true));
+    let error = registry
+        .dispatch(
+            Some("parent-pause".to_owned()),
+            vec![task("blocked spawn")],
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error, hermes_runtime::subagent::SPAWN_PAUSED_ERROR);
+    assert_eq!(registry.list(Some("parent-pause"))["count"], json!(0));
+    let continue_error = registry
+        .continue_subagent(
+            Some("parent-pause"),
+            "missing",
+            "continue",
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(continue_error, hermes_runtime::subagent::SPAWN_PAUSED_ERROR);
+    assert!(!registry.set_spawn_paused(false));
+    let handle = registry
+        .dispatch(
+            Some("parent-pause".to_owned()),
+            vec![task("allowed spawn")],
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap();
+    let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
+    let _ = registry.wait_for_terminal(&id).await;
 }
 
 #[tokio::test]
