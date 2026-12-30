@@ -457,6 +457,10 @@ pub(crate) fn create(
         soul: soul.clone(),
         no_skills: truthy(params.get("no_skills")),
         description,
+        launch_home: None,
+        // The RPC handler mirrors credentials itself after honoring mirror_credentials/share_auth.
+        mirror_credentials: false,
+        share_auth: false,
     };
     let path = profiles.create_with(&name, &options).map_err(|error| {
         let message = format!("{error:#}");
