@@ -8,6 +8,7 @@
 //! `allow_once` enum), never fabricating arbitrary fields.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -15,6 +16,7 @@ use serde_json::{Map, Value, json};
 use super::client::McpError;
 use super::content::{sanitize_error, validate_media_block};
 use super::schema::{normalize_input_schema, strip_tool_metadata_text, strip_unicode_tags};
+use super::url_elicitation::UrlCompletionOutcome;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplingRequest {
@@ -643,6 +645,18 @@ pub trait ElicitationHandler: Send + Sync {
     /// ignored by implementations.
     fn on_elicitation_complete(&self, elicitation_id: &str) {
         let _ = elicitation_id;
+    }
+
+    /// Bounded wait for `notifications/elicitation/complete` after an accepted URL-mode
+    /// elicitation during automatic `-32042` retry. Handlers that do not track completion treat
+    /// acceptance as complete.
+    async fn wait_for_url_completion(
+        &self,
+        elicitation_id: &str,
+        timeout: Duration,
+    ) -> UrlCompletionOutcome {
+        let _ = (elicitation_id, timeout);
+        UrlCompletionOutcome::Completed
     }
 }
 

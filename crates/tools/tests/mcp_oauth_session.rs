@@ -14,7 +14,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hermes_tools::mcp::{
-    OAuthConfig, OAuthFlowRegistry, TokenStorage, validate_client_redirect_uri,
+    MemoryOAuthFlowStore, OAuthConfig, OAuthFlowRecord, OAuthFlowRegistry, OAuthFlowStore,
+    TokenStorage, validate_client_redirect_uri,
 };
 use serde_json::{Value, json};
 
@@ -484,4 +485,182 @@ async fn failed_token_exchange_marks_flow_error_and_restores_state() {
     );
     assert!(!TokenStorage::new("failure", Some(home.path())).has_cached_tokens());
     let _ = state;
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+#[tokio::test]
+async fn durable_flow_records_survive_restart_and_pending_records_fail_closed() {
+    let home = tempfile::tempdir().unwrap();
+    let store = MemoryOAuthFlowStore::new();
+
+    // A pre-restart pending record cannot be resumed: hydrating it yields an interrupted error
+    // and rejects callbacks, while the sanitized snapshot is rewritten to disk/store.
+    store
+        .save(
+            home.path(),
+            &OAuthFlowRecord {
+                flow_id: "crashed-flow".to_owned(),
+                server_name: "remote".to_owned(),
+                status: "pending".to_owned(),
+                authorization_url: Some(
+                    "https://idp.example.test/authorize?state=secret".to_owned(),
+                ),
+                error_message: None,
+                created_at: now_secs(),
+                updated_at: now_secs(),
+            },
+        )
+        .unwrap();
+    let registry = OAuthFlowRegistry::with_store(Arc::new(store.clone()));
+    let polled = registry.poll_flow(home.path(), "remote", "crashed-flow");
+    assert_eq!(polled["status"], json!("error"));
+    assert!(
+        polled["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted"),
+        "{polled}"
+    );
+    assert!(polled["auth_url"].is_null(), "{polled}");
+    let callback = registry.deliver_callback_flow(
+        home.path(),
+        "remote",
+        "crashed-flow",
+        Some("code"),
+        Some("secret"),
+        None,
+        None,
+    );
+    assert_eq!(callback["ok"], json!(false));
+    let snapshot = registry
+        .snapshot_flow_by_id(home.path(), "crashed-flow")
+        .unwrap();
+    assert_eq!(snapshot["status"], json!("error"));
+    assert!(snapshot["authorization_url"].is_null(), "{snapshot}");
+    let persisted = store.record(home.path(), "crashed-flow").unwrap();
+    assert_eq!(persisted.status, "error");
+    assert!(persisted.authorization_url.is_none());
+
+    // A completed flow's approval snapshot survives a fresh registry instance over the same store.
+    let base = spawn_auth_server();
+    let oauth = OAuthConfig::default();
+    let started = registry
+        .start_flow(
+            home.path(),
+            "remote",
+            &format!("{base}/mcp"),
+            &oauth,
+            Some("http://127.0.0.1:43220/callback"),
+        )
+        .await
+        .unwrap();
+    let state = query_value(&started.auth_url, "state");
+    let pending_record = store.record(home.path(), &started.session_id).unwrap();
+    assert_eq!(pending_record.status, "pending");
+    assert!(
+        pending_record
+            .authorization_url
+            .as_deref()
+            .is_some_and(|url| url == started.auth_url)
+    );
+    let delivered = registry.deliver_callback_flow(
+        home.path(),
+        "remote",
+        &started.session_id,
+        Some("durable-code"),
+        Some(&state),
+        None,
+        None,
+    );
+    assert_eq!(delivered["ok"], json!(true));
+    wait_status(
+        &registry,
+        home.path(),
+        "remote",
+        &started.session_id,
+        "approved",
+    )
+    .await;
+    let approved_record = store.record(home.path(), &started.session_id).unwrap();
+    assert_eq!(approved_record.status, "approved");
+
+    let restarted = OAuthFlowRegistry::with_store(Arc::new(store.clone()));
+    let approved = restarted.poll_flow(home.path(), "remote", &started.session_id);
+    assert_eq!(approved["status"], json!("approved"));
+    assert_eq!(approved["tokens_present"], json!(true));
+    let snapshot = restarted
+        .snapshot_flow_by_id(home.path(), &started.session_id)
+        .unwrap();
+    assert_eq!(snapshot["status"], json!("approved"));
+    assert_eq!(snapshot["server_name"], json!("remote"));
+    assert_eq!(
+        restarted.cancel_flow(home.path(), "remote", &started.session_id),
+        json!({"ok": true, "status": "approved"})
+    );
+    assert_eq!(
+        restarted.cancel_flow_by_id(home.path(), &started.session_id),
+        Some(json!({"ok": true, "status": "approved"}))
+    );
+
+    // Profile ownership still scopes hydrated records.
+    let other = tempfile::tempdir().unwrap();
+    assert_eq!(
+        restarted
+            .snapshot_flow_by_id(other.path(), &started.session_id)
+            .unwrap_err(),
+        "OAuth flow not found or expired"
+    );
+}
+
+#[tokio::test]
+async fn default_file_flow_store_is_private_and_tolerates_corruption() {
+    let home = tempfile::tempdir().unwrap();
+    let registry = OAuthFlowRegistry::new();
+    let base = spawn_auth_server();
+    let started = registry
+        .start_flow(
+            home.path(),
+            "filed",
+            &format!("{base}/mcp"),
+            &OAuthConfig::default(),
+            Some("http://127.0.0.1:43221/callback"),
+        )
+        .await
+        .unwrap();
+    let dir = home.path().join("mcp-oauth-flows");
+    let flow_path = dir.join(format!("{}.json", started.session_id));
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&flow_path).unwrap()).unwrap();
+    assert_eq!(raw["flow_id"], json!(started.session_id));
+    assert_eq!(raw["status"], json!("pending"));
+    assert!(raw.get("code_verifier").is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&flow_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    std::fs::write(dir.join("broken.json"), "{not json").unwrap();
+    registry.cancel_flow(home.path(), "filed", &started.session_id);
+    let reloaded = OAuthFlowRegistry::new();
+    let polled = reloaded.poll_flow(home.path(), "filed", &started.session_id);
+    assert_eq!(polled["status"], json!("error"));
+    assert!(
+        polled["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"),
+        "{polled}"
+    );
 }
