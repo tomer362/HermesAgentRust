@@ -839,6 +839,28 @@ fn background_delete_requires_curator_managed_skill_and_absorption_target() {
         "archived"
     );
 
+    // Pinned curator-managed skills are refused before any archive, including records keyed by
+    // the exact relative path of a categorized install.
+    create(
+        &foreground,
+        "nested-pin",
+        &SKILL.replace("demo", "nested-pin"),
+    );
+    assert!(skill_usage::mark_agent_created(profile, "nested-pin"));
+    let mut data = skill_usage::load_usage(profile);
+    data.insert(
+        "nested-pin".to_owned(),
+        json!({"pinned": true, "created_by": "agent"}),
+    );
+    skill_usage::save_usage(profile, &data);
+    let nested_pinned = call(
+        &background,
+        json!({"action": "delete", "name": "nested-pin", "absorbed_into": "umbrella"}),
+    );
+    assert_eq!(nested_pinned["success"], false, "{nested_pinned}");
+    assert!(error(&nested_pinned).contains("pinned"));
+    assert!(profile.join("skills/nested-pin/SKILL.md").is_file());
+
     // Pinned curator-managed skills are refused before any archive.
     let pinned_skill = call(
         &background,

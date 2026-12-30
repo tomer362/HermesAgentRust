@@ -435,13 +435,15 @@ fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
             } else {
                 assert_eq!(messages.len(), 3);
                 assert_eq!(messages[1]["content"][0]["id"], "toolu_first");
-                // The persisted runtime identity gives Anthropic a system block, so the system
-                // consumes one of the four breakpoints and the last three history messages
-                // carry the rest.
+                // The persisted runtime identity splits the system prompt into static-prefix and
+                // suffix blocks, consuming two breakpoints; the last two history messages carry
+                // the remaining two.
                 let marker = json!({"type":"ephemeral"});
                 assert_eq!(request["system"][0]["cache_control"], marker);
+                assert_eq!(request["system"][1]["cache_control"], marker);
                 assert!(messages[0]["content"][0].get("cache_control").is_none());
-                assert_eq!(messages[1]["content"][1]["cache_control"], marker);
+                assert!(messages[1]["content"][0].get("cache_control").is_none());
+                assert!(messages[1]["content"][1].get("cache_control").is_none());
                 assert_eq!(messages[2], json!({"role":"user","content":[
                     {"type":"tool_result","tool_use_id":"toolu_first","content":"a","cache_control":marker},
                     {"type":"tool_result","tool_use_id":"toolu_second","content":"b","cache_control":marker}
@@ -1090,7 +1092,10 @@ fn custom_provider_ignores_ambient_openai_key() {
         );
         assert_eq!(
             request["messages"][0]["content"],
-            "Model: test\nPlatform: cli"
+            format!(
+                "{}\n\nModel: test\nPlatform: cli",
+                hermes_tools::HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
+            )
         );
         assert_eq!(request["messages"][1]["content"], "Hi");
         assert_eq!(request["stream"], false);

@@ -96,6 +96,7 @@ mod sessions_repair_prompts;
 mod sessions_retitle;
 mod setup_cmd;
 mod setup_terminal;
+mod skills_config_cmd;
 mod skills_hub_cmd;
 mod skills_opt;
 mod skills_tap;
@@ -1771,6 +1772,53 @@ enum SkillsAction {
         name: String,
         #[arg(long)]
         restore: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Browse all available Skills Hub skills, paginated (official first).
+    Browse {
+        #[arg(long, default_value_t = 1, allow_negative_numbers = true)]
+        page: i64,
+        #[arg(long = "size", default_value_t = 20, allow_negative_numbers = true)]
+        size: i64,
+        #[arg(long, default_value = "all")]
+        source: String,
+    },
+    /// List or toggle per-skill enablement, globally or for one platform.
+    Config {
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long = "enable")]
+        enable: Vec<String>,
+        #[arg(long = "disable")]
+        disable: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Publish a local skill to a registry (GitHub PR or ClawHub submission).
+    Publish {
+        skill_path: String,
+        #[arg(long = "to", default_value = "github")]
+        target: String,
+        #[arg(long, default_value = "")]
+        repo: String,
+    },
+    /// Export/import hub skill configuration and taps.
+    Snapshot {
+        #[command(subcommand)]
+        action: SkillsSnapshotAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillsSnapshotAction {
+    /// Export installed skills and taps to a file (use `-` for stdout).
+    Export { output: String },
+    /// Import taps and install skills from a snapshot file.
+    Import {
+        input: String,
+        #[arg(long)]
+        force: bool,
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -4448,6 +4496,43 @@ async fn run() -> Result<()> {
             SkillsAction::RepairOfficial { name, restore, yes } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_hub_cmd::repair_official(&root, &name, restore, yes)?;
+            }
+            SkillsAction::Browse { page, size, source } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::browse(
+                    &root,
+                    usize::try_from(page.max(1)).unwrap_or(1),
+                    usize::try_from(size.max(1)).unwrap_or(20),
+                    &source,
+                )?;
+            }
+            SkillsAction::Config {
+                platform,
+                enable,
+                disable,
+                json,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_config_cmd::run(&root, platform.as_deref(), &enable, &disable, json)?;
+            }
+            SkillsAction::Publish {
+                skill_path,
+                target,
+                repo,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::publish(&root, &skill_path, &target, &repo)?;
+            }
+            SkillsAction::Snapshot { action } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                match action {
+                    SkillsSnapshotAction::Export { output } => {
+                        skills_hub_cmd::snapshot_export(&root, &output)?;
+                    }
+                    SkillsSnapshotAction::Import { input, force, yes } => {
+                        skills_hub_cmd::snapshot_import(&root, &input, force, yes)?;
+                    }
+                }
             }
         },
         Action::Curator { action } => {
