@@ -547,17 +547,19 @@ impl LoopManager {
         let Some(raw) = &self.raw else {
             return false;
         };
-        let current = self.store.get(&loop_key(&self.session_id)).ok().flatten();
         let new = state.to_json();
-        if current.as_deref() != Some(raw.as_str()) {
-            self.refresh();
-            return false;
-        }
-        if self.store.set(&loop_key(&self.session_id), &new).is_ok() {
-            self.raw = Some(new);
-            true
-        } else {
-            false
+        match self
+            .store
+            .replace(&loop_key(&self.session_id), Some(raw), &new)
+        {
+            Ok(true) => {
+                self.raw = Some(new);
+                true
+            }
+            Ok(false) | Err(_) => {
+                self.refresh();
+                false
+            }
         }
     }
 

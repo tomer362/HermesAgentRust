@@ -63,8 +63,8 @@ use crate::kanban_goal::{GoalJudge, ProductionGoalJudge};
 use crate::lsp::LspService;
 use crate::media_providers::{EnvManagedGateway, ManagedGateway, MediaProviderRegistry};
 use crate::memory_provider::{
-    MemoryManager, ProviderToolContext, memory_provider_tools_enabled, normalize_tool_schema,
-    with_manager,
+    MemoryManager, PRE_COMPRESS_CHECKPOINT_API_VERSION, ProviderToolContext,
+    memory_provider_tools_enabled, normalize_tool_schema, with_manager,
 };
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::messaging::{
@@ -2139,6 +2139,47 @@ impl ToolDispatcher for Tools {
 
     fn turn_hooks(&self) -> Option<&dyn TurnHooks> {
         self.turn_hooks.as_deref()
+    }
+
+    fn supports_memory_pre_compress_checkpoint(&self) -> bool {
+        let Some(manager) = &self.memory_manager else {
+            return false;
+        };
+        with_manager(manager, |manager| {
+            manager.supports_pre_compress_checkpoint(PRE_COMPRESS_CHECKPOINT_API_VERSION)
+        })
+    }
+
+    fn memory_pre_compress(
+        &self,
+        messages: &[Value],
+        evidence: &[Value],
+        require_checkpoint: bool,
+    ) -> Result<String, String> {
+        let Some(manager) = &self.memory_manager else {
+            return if require_checkpoint {
+                Err("no active provider implements checkpoint API v2".to_owned())
+            } else {
+                Ok(String::new())
+            };
+        };
+        with_manager(manager, |manager| {
+            if require_checkpoint
+                && !manager.supports_pre_compress_checkpoint(PRE_COMPRESS_CHECKPOINT_API_VERSION)
+            {
+                return Err("active provider does not implement checkpoint API v2".to_owned());
+            }
+            match manager.on_pre_compress(
+                messages,
+                Some(evidence),
+                require_checkpoint,
+                PRE_COMPRESS_CHECKPOINT_API_VERSION,
+            ) {
+                Ok(context) => Ok(crate::memory_provider::sanitize_memory_context(&context)),
+                Err(error) if require_checkpoint => Err(error),
+                Err(_) => Ok(String::new()),
+            }
+        })
     }
 
     fn set_cancel(&self, cancel: CancellationToken) {

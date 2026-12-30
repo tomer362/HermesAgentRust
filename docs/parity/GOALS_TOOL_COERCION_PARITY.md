@@ -34,6 +34,12 @@ dispatch and `tools/deferral.py` / `tools/tool_search_catalog.py`.
   stale-manager compare-and-set, `abandon_fire`, and compression migration.
 - `runtime::state_meta::StateMetaStore` is the shared persistence seam; `runtime::clock` holds
   the real/fake clocks used by goal and heartbeat tests.
+- **Atomic claims**: `StateMetaStore::replace(key, expected, value)` implements upstream's
+  compare-and-set (`state_meta.replace`) with atomic implementations over `MemoryStateMeta`
+  and `SqliteStateMeta` (SQLite `IMMEDIATE` transaction, `state_meta_replace_sync`). Loop tick
+  fire/complete/abandon/stop writes and heartbeat fire/abandon writes use it, so a stale
+  manager never overwrites a stop, replacement or another driver's claim; tests cover
+  conflicting loop/heartbeat managers on SQLite and direct expected-mismatch semantics.
 
 ## Persisted goal integration (`crates/sqlite`, `crates/cli`, `crates/rpc`)
 
@@ -89,7 +95,8 @@ dispatch and `tools/deferral.py` / `tools/tool_search_catalog.py`.
   re-anchor, migration (no sleeps).
 - `crates/sqlite/tests/state_meta_goals.rs`: `SqliteStateMeta` goal/heartbeat persistence with
   `goal:`/`heartbeat:` rows, legacy async `state_meta_set`/`state_meta_get` interop, prefix
-  listing, evaluation persisting DONE.
+  listing, evaluation persisting DONE, and atomic `replace` CAS semantics with competing
+  loop/heartbeat managers.
 - `crates/tools/tests/arg_coercion_validation.rs`: coercion helpers/nested/refs/nullable/wrap,
   bounded schema validator, dispatcher coercion/missing-required/closed-refusal/unknown warning,
   fuzzy unknown-tool suggestions.

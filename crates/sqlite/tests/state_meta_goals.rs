@@ -117,3 +117,62 @@ async fn sqlite_state_meta_persists_goals_and_heartbeats_with_existing_key_shape
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn sqlite_state_meta_replace_is_an_atomic_compare_and_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("profile");
+    let store = SqliteStateMeta::new(&root);
+    assert!(store.replace("cas:key", None, "v1").unwrap());
+    assert!(!store.replace("cas:key", None, "stale-absent").unwrap());
+    assert_eq!(store.get("cas:key").unwrap().as_deref(), Some("v1"));
+    assert!(!store.replace("cas:key", Some("other"), "v2").unwrap());
+    assert_eq!(store.get("cas:key").unwrap().as_deref(), Some("v1"));
+    assert!(store.replace("cas:key", Some("v1"), "v2").unwrap());
+    assert_eq!(store.get("cas:key").unwrap().as_deref(), Some("v2"));
+    assert_eq!(
+        hermes_sqlite::state_meta_get_sync(&root, "cas:key")
+            .unwrap()
+            .as_deref(),
+        Some("v2")
+    );
+    // Two managers over the same loop row: only the one holding the current snapshot claims.
+    let clock = Arc::new(FakeClock::new(1000.0));
+    let make = || {
+        hermes_runtime::loops::LoopManager::new(
+            "cas-loop",
+            Arc::new(SqliteStateMeta::new(&root)) as Arc<dyn StateMetaStore>,
+            clock.clone() as Arc<dyn Clock>,
+        )
+    };
+    let mut first = make();
+    first
+        .set("watch CI", Some(60), 0, "", None, false, false)
+        .unwrap();
+    let mut stale = make();
+    assert!(first.fire_tick().is_some());
+    assert!(stale.fire_tick().is_none());
+    assert!(stale.state().unwrap().awaiting_response);
+    // Heartbeat claims share the same compare-and-set: only one manager records the fire.
+    let heartbeat_store = Arc::new(SqliteStateMeta::new(&root)) as Arc<dyn StateMetaStore>;
+    let mut first_hb = HeartbeatManager::new(
+        "cas-hb",
+        Arc::clone(&heartbeat_store),
+        clock.clone() as Arc<dyn Clock>,
+    );
+    first_hb.set("tick", 600).unwrap();
+    let mut stale_hb = HeartbeatManager::new(
+        "cas-hb",
+        Arc::clone(&heartbeat_store),
+        clock.clone() as Arc<dyn Clock>,
+    );
+    clock.advance(601.0);
+    assert!(first_hb.due_prompt(None).is_some());
+    assert!(stale_hb.due_prompt(None).is_none());
+    assert_eq!(
+        load_heartbeat(&*heartbeat_store, "cas-hb")
+            .unwrap()
+            .fire_count,
+        1
+    );
+}
