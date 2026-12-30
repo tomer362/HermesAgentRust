@@ -1166,3 +1166,88 @@ partial-delivery semantics, preserving existing adapter transports and tests.
   multiplexed webhook listeners, and the upstream plugin reload outbound-webhook bookkeeping
   remain open as before; bot-loop guard live config hot-reload and the full platform error
   classifier remain bounded heuristics.
+
+---
+
+# Telegram interactive controls, command menu and inline picker depth slice 3
+
+Bounded follow-up on branch `feat/platform-interactivity-depth3` closing Telegram interactivity
+and command-discovery gaps without changing existing Telegram transports, media, webhook/watchdog,
+album, approval/clarify or authz contracts.
+
+## Implemented
+
+### Model and choice pickers (`crates/gateway/src/telegram/pickers.rs`, `picker_labels.rs`)
+- `send_model_picker` posts a MarkdownV2 inline-keyboard provider list (folded with the shared
+  `hermes_providers::catalog::group_providers` families and raw-cased slug preservation), and
+  callback handlers drill provider -> model with paginated providers (10/page) and models
+  (8/page), `◀ Prev` / `Next ▶` / page counter, Back and Cancel, full-id selection callbacks
+  (`mp:/mpg:/mpv:/mg:/mm:/mc:/mb/mx`), optional requester binding from `metadata.user_id` /
+  `author_id`, bounded per-chat state, visible expiry and `model_picker` decisions.
+- Model button labels port `telegram_picker_labels.py`: shared namespace stripping over the whole
+  catalog, middle-elision keeping head/tail with optional `model_labels` suffix chips, look-alike
+  resolution around the differing span, and ordinal fallback so every button is unique.
+- `send_choice_picker` renders flat `cp:<index>` buttons with `✓` current markers, applies the
+  async selection callback, edits the result with MarkdownV2 -> plain fallback while dropping the
+  keyboard, records `choice_picker` decisions and refuses stale/old-message taps.
+- Picker state is bound to the sent message id (an older visible card cannot answer a newer picker
+  in the same chat) and every tap is acknowledged before/independent of the in-place edit so a
+  refused edit never leaves a spinning button.
+
+### Inline command picker (`crates/gateway/src/telegram/inline_picker.rs`)
+- Pure catalog ranking (`filter_catalog`: prefix > name substring > description, hyphen/underscore
+  equivalence, leading `/` stripped), 50-result pagination with offset-scoped unique ids, argument
+  carry-over (`@bot plan migrate auth` -> `/plan migrate auth`), and negative/malformed
+  client-controlled offsets clamped to the first page.
+- `handle_inline_query` answers `answerInlineQuery` with `InlineQueryResultArticle` rows,
+  `cache_time: 10`, `is_personal: true`, and `next_offset`; authorized senders see the injected
+  catalog (`with_inline_catalog`) or configured command menu, unauthorized/missing senders get an
+  empty answer, and answer failures are swallowed. Polling/webhook `allowed_updates` include
+  `inline_query`.
+
+### Vault-code ForceReply capture (`crates/gateway/src/telegram/vault_code.rs`)
+- `send_vault_code_prompt` posts an HTML ForceReply card (site HTML-escaped, hint clamped to 300
+  chars, group selective mention link, `One-time code` placeholder) bound to the author and an
+  injectable millisecond clock (`with_vault_clock_ms`, lazy expiry without timer sleeps).
+- Inbound dispatch checks `consume_vault_code_reply` after authorization and before batching:
+  the author's reply (or any reply to a live/ended card) is deleted, the trimmed code goes only to
+  the `submit` callback, the card is retired with `✓ Code submitted` / ended notice, late replies
+  to retired cards stay swallowed (bounded 512-entry retired set), delete failures and rejected
+  submissions send explicit notices, and the code never appears in API payloads, edits, notices,
+  decisions or logs. Other group members and unauthorized senders remain ordinary messages.
+
+### Command menu registration (`crates/gateway/src/telegram/menu.rs`)
+- Ported name sanitization (Telegram `[a-z0-9_]`, 32-char clamp with collision digit suffix),
+  description Unicode-dash folding and 256-char cap, dynamic-description 40-char clamp, configured
+  `platforms.telegram.extra.command_menu` parsing (`max_commands` 1..=100 default 60,
+  `priority_mode` prepend/append/replace, `priority`), priority-before-cap ranking, and language +
+  payload SHA-256 fingerprint.
+- `set_command_menu` / `with_command_menu` register commands across the `default`,
+  `all_private_chats` and `all_group_chats` scopes with per-scope failure counting (non-fatal),
+  reset lazy forum registrations on fingerprint changes, and `ensure_forum_commands` lazily registers
+  a race-safe `chat` scope once per forum chat on inbound forum dispatch. Configured
+  `command_menu.commands` registers non-fatally after `connect`, and the configured/injected
+  catalog also feeds the inline picker.
+
+## Tests
+- `crates/gateway/src/telegram/tests.rs` fake Bot API additions and loopback/fake-clock tests:
+  model picker drill-down/pagination/Back/Cancel/requester refusal/old-card binding/group folding
+  and failure decision, choice picker current marker/expiry/invalid index/empty choices, inline
+  query authorized pagination/negative offsets/denied/missing user/failure swallow, vault-code
+  author reply deletion/non-disclosure/late retired reply/group isolation/independent fake-clock
+  expiry/delete-failure notice, and command menu scope registration/priority/forum lazy
+  registration/race safety/scope failure counting.
+- Module unit tests: picker-label namespace/middle-elision/look-alike uniqueness, inline catalog
+  ranking/pagination/offset guards, command menu sanitization/clamping/priority/config bounds.
+- Existing Telegram, gateway library and platform adapter tests preserved and passing.
+
+## Remaining gaps
+- Telegram rich-message (`sendRichMessage`) formatting and inbound `edited_message` /
+  `message_reaction` platform-event triggers remain unported, as do DM topic creation/lane
+  persistence and pairing-store-backed callback authorization.
+- Telegram model-picker expensive-model confirmation warning (`combined_selection_warning`) and
+  usage-plan suffix metadata beyond `model_labels`/`plan_line` remain host/provider-catalog gaps.
+- The CLI command registry is not automatically projected into the Telegram menu or inline catalog
+  at startup; hosts configure `platforms.telegram.extra.command_menu.commands`, pass
+  `with_command_menu`, or call `set_command_menu`, and inject `with_inline_catalog` when a full
+  uncapped catalog is desired.

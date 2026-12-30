@@ -31,6 +31,7 @@ pub const WEBHOOK_ALLOWED_UPDATES: &[&str] = &[
     "edited_message",
     "message_reaction",
     "callback_query",
+    "inline_query",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

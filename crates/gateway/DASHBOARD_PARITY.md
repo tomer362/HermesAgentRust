@@ -709,11 +709,15 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`. Slice 4 adds bounded git `gh`
   auth/ship-info/PR routes, managed-root `/api/files/*` + tickets + `/api/media/proxy`, and
   agent-plugin install/enable/disable/update/delete/activate mutations — see
-  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`. Still unported: local models,
-  gateway multiplexer/backend migration and `/api/hermes/update*` action routes, audio
-  streaming WebSockets, real SSH tunnels/token refresh rotation, plugin-platform remote
-  discovery/install, the CLI import/terminal launch pipelines, and Webapp
-  window/launch/socket-ticket/host-terminal/display surfaces. Ops/diagnostics/logs/analytics/git are
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`. Depth slice 2 adds local-models
+  admin (`/api/local-models/*`), gateway multiplexer/backend-migration routes
+  (`/api/gateway/migrate*`), Hermes self-update (`/api/hermes/update*`), Webapp window/launch/
+  socket-ticket handoffs, `/api/host-terminal`, `/api/display/ws` RFB bridge and streaming
+  audio WebSockets (`/api/audio/{speak,transcribe}-stream`) — see
+  `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md` for route semantics, tests and bounded
+  gaps. Still unported: real SSH tunnels/token refresh rotation, plugin-platform remote
+  discovery/install, the CLI import/terminal launch pipelines, and host-terminal persistent-shell
+  retention. Ops/diagnostics/logs/analytics/git are
   ported to bounded slices; MCP OAuth start/status/cancel/callback routes are
   ported to the bounded slice above. Cron UI/blueprints, ops/diagnostics/logs/
   analytics, git reads/mutations and bounded profile session fan-out/project
@@ -770,4 +774,6 @@ above (no `PORT_SPEC` edits here): the themes/plugins/cron/git/profile-scope sli
 `docs/parity/DASHBOARD_ROUTES_DEPTH_PARITY.md` and the 43-route admin slice (UI preferences,
 shared metrics, delegation, desktop plugins, `/api/fs/*` + clipboard image, MCP server/catalog,
 toolset config/provider/env/models/post-setup, credential pool, hooks, curator, host identity)
-in `docs/parity/DASHBOARD_ADMIN_ROUTERS_PARITY.md`.
+in `docs/parity/DASHBOARD_ADMIN_ROUTERS_PARITY.md`, and the runtime depth slice (local models,
+gateway/backend migration, Hermes update, Webapp window/socket/host-terminal/display sockets,
+streaming audio WebSockets) in `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md`.

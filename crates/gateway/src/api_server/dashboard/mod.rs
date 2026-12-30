@@ -7,7 +7,8 @@
 //! and the gateway session routes in `gateway/platforms/api_server.py`, plus the remaining
 //! routers slices (`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md`,
 //! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md` and
-//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`). Remaining gaps
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md` and
+//! `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md`). Remaining gaps
 //! are recorded in `crates/gateway/DASHBOARD_PARITY.md`.
 
 use std::collections::{HashMap, VecDeque};
@@ -45,6 +46,7 @@ mod acp;
 mod actions;
 mod audio_admin;
 mod audit;
+mod backend_migration_admin;
 mod browser_admin;
 mod config_admin;
 mod console;
@@ -65,6 +67,7 @@ mod health_admin;
 mod hooks_admin;
 mod import_admin;
 mod insights;
+mod local_models_admin;
 mod logs;
 mod managed_files_admin;
 mod mcp_admin;
@@ -102,7 +105,9 @@ pub(super) use session_depth::{
 mod skills_admin;
 mod themes_admin;
 mod tools_admin;
+mod update_admin;
 mod vault;
+mod webapp_admin;
 mod webhooks;
 mod workspaces;
 mod ws;
@@ -314,6 +319,28 @@ pub(super) struct DashboardState {
     managed_files_root: Mutex<Option<std::path::PathBuf>>,
     /// Injectable media proxy fetch seam (`/api/media/proxy`).
     media_fetcher: Mutex<Arc<dyn managed_files_admin::MediaProxyFetcher>>,
+    /// Managed local llama.cpp runtime view + download/quickstart job registry.
+    local_models: Arc<local_models_admin::LocalModelsState>,
+    /// Injectable gateway/backend migration host seam.
+    migration_host: Mutex<Arc<dyn backend_migration_admin::MigrationHost>>,
+    /// Injectable Hermes self-update runtime seam.
+    update_runtime: Mutex<Arc<dyn update_admin::UpdateRuntime>>,
+    /// One-use Webapp window/launch handoff tickets bound to the browser credential generation.
+    window_tickets: Mutex<HashMap<String, webapp_admin::WindowTicketRecord>>,
+    /// Monotonic browser credential generation; sign-out rotates it and drops pending handoffs.
+    window_ticket_generation: AtomicU64,
+    /// Serving surface (`gateway`/`dashboard`/`serve`/`webapp`) policy selector.
+    ui_surface: Mutex<String>,
+    /// Injectable owner check for launcher-carried (`launch=true`) window tickets.
+    launch_peer_owner: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Bounded host-terminal socket slots.
+    host_terminal_slots: Arc<tokio::sync::Semaphore>,
+    /// Bounded Bot Desktop display viewer slots.
+    display_slots: Arc<tokio::sync::Semaphore>,
+    /// Injectable host-terminal PTY transport seam.
+    host_terminal_transport: Mutex<Arc<dyn webapp_admin::HostTerminalTransport>>,
+    /// Injectable Bot Desktop RFB transport seam.
+    display_transport: Mutex<Arc<dyn webapp_admin::DisplayTransport>>,
 }
 
 impl DashboardState {
@@ -352,6 +379,8 @@ impl DashboardState {
         terminal_runner: Arc<dyn pty::TerminalRunner>,
     ) -> Self {
         let pty_registry = pty::PtyRegistry::new(Arc::clone(&terminal_runner));
+        let host_terminal_transport =
+            webapp_admin::default_host_terminal_transport(Arc::clone(&terminal_runner));
         Self {
             token: Arc::from(token),
             explicit_token,
@@ -413,6 +442,19 @@ impl DashboardState {
             file_tickets: Mutex::default(),
             managed_files_root: Mutex::default(),
             media_fetcher: Mutex::new(managed_files_admin::default_media_proxy_fetcher()),
+            local_models: Arc::new(local_models_admin::LocalModelsState::new(
+                local_models_admin::default_local_models_runtime(),
+            )),
+            migration_host: Mutex::new(backend_migration_admin::default_migration_host()),
+            update_runtime: Mutex::new(update_admin::default_update_runtime()),
+            window_tickets: Mutex::default(),
+            window_ticket_generation: AtomicU64::new(1),
+            ui_surface: Mutex::new("gateway".to_owned()),
+            launch_peer_owner: Mutex::new(webapp_admin::default_launch_peer_owner()),
+            host_terminal_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            display_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            host_terminal_transport: Mutex::new(host_terminal_transport),
+            display_transport: Mutex::new(webapp_admin::default_display_transport()),
         }
     }
 
@@ -508,6 +550,191 @@ impl DashboardState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(in crate::api_server::dashboard) fn migration_host(
+        &self,
+    ) -> Arc<dyn backend_migration_admin::MigrationHost> {
+        self.migration_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_migration_host(
+        &self,
+        host: Arc<dyn backend_migration_admin::MigrationHost>,
+    ) {
+        *self
+            .migration_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = host;
+    }
+
+    pub(in crate::api_server::dashboard) fn update_runtime(
+        &self,
+    ) -> Arc<dyn update_admin::UpdateRuntime> {
+        self.update_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_update_runtime(
+        &self,
+        runtime: Arc<dyn update_admin::UpdateRuntime>,
+    ) {
+        *self
+            .update_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
+    }
+
+    pub(super) fn ui_surface(&self) -> String {
+        self.ui_surface
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_ui_surface(&self, surface: &str) {
+        *self
+            .ui_surface
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = surface.to_ascii_lowercase();
+    }
+
+    pub(in crate::api_server::dashboard) fn launch_peer_owner(
+        &self,
+    ) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        self.launch_peer_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_launch_peer_owner(
+        &self,
+        owner: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        *self
+            .launch_peer_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = owner;
+    }
+
+    pub(in crate::api_server::dashboard) fn host_terminal_transport(
+        &self,
+    ) -> Arc<dyn webapp_admin::HostTerminalTransport> {
+        self.host_terminal_transport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_host_terminal_transport(
+        &self,
+        transport: Arc<dyn webapp_admin::HostTerminalTransport>,
+    ) {
+        *self
+            .host_terminal_transport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = transport;
+    }
+
+    pub(in crate::api_server::dashboard) fn display_transport(
+        &self,
+    ) -> Arc<dyn webapp_admin::DisplayTransport> {
+        self.display_transport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_display_transport(
+        &self,
+        transport: Arc<dyn webapp_admin::DisplayTransport>,
+    ) {
+        *self
+            .display_transport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = transport;
+    }
+
+    /// Mint a one-use Webapp window/launch handoff ticket bound to the current credential generation.
+    pub(in crate::api_server::dashboard) fn mint_window_ticket(
+        &self,
+        launch: bool,
+        ttl: Duration,
+    ) -> Result<String, ()> {
+        let now = Instant::now();
+        let generation = self.window_ticket_generation.load(Ordering::Relaxed);
+        let mut tickets = self
+            .window_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tickets.retain(|_, record| record.expires_at > now && record.generation == generation);
+        if tickets.len() >= webapp_admin::MAX_WINDOW_TICKETS {
+            return Err(());
+        }
+        let ticket = webapp_admin::random_url_token();
+        tickets.insert(
+            ticket.clone(),
+            webapp_admin::WindowTicketRecord {
+                expires_at: now + ttl,
+                generation,
+                launch,
+            },
+        );
+        Ok(ticket)
+    }
+
+    /// Redeem a one-use window ticket for the current credential, refusing to burn a launcher
+    /// ticket on a connection whose peer is not allowed to spend it.
+    pub(in crate::api_server::dashboard) fn redeem_window_ticket(
+        &self,
+        ticket: &str,
+        peer_allowed: impl FnOnce() -> bool,
+    ) -> Result<String, ()> {
+        let now = Instant::now();
+        let generation = self.window_ticket_generation.load(Ordering::Relaxed);
+        let mut tickets = self
+            .window_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tickets.retain(|_, record| record.expires_at > now && record.generation == generation);
+        let Some(record) = tickets.get(ticket) else {
+            return Err(());
+        };
+        if record.launch && !peer_allowed() {
+            return Err(());
+        }
+        let record = tickets.remove(ticket).ok_or(())?;
+        if record.expires_at <= now || record.generation != generation {
+            return Err(());
+        }
+        Ok(self.token.to_string())
+    }
+
+    /// Rotate the browser credential generation (sign-out): pending window/launch handoffs stop
+    /// redeeming. Existing tabs keep the deployment token; session cookies are revoked separately.
+    pub(in crate::api_server::dashboard) fn rotate_window_credential(&self) {
+        let generation = self
+            .window_ticket_generation
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let mut tickets = self
+            .window_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tickets.retain(|_, record| record.generation == generation);
+        tickets.clear();
     }
 
     pub(super) fn vault_preview(&self) -> Arc<dyn hermes_config::vault::PreviewPageBackend> {
@@ -1472,6 +1699,10 @@ fn is_public_path(path: &str) -> bool {
         || path.starts_with("/dashboard-plugins/")
         || path.starts_with("/api/mcp/oauth/callback/")
         || path == "/webapp/gateway-connections/oauth/callback"
+        || matches!(
+            path,
+            "/webapp/launch" | "/webapp/window" | "/webapp/window-session"
+        )
 }
 
 fn is_unsafe(method: &Method) -> bool {
@@ -2596,8 +2827,12 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(messaging_admin::router())
         .merge(uploads_admin::router())
         .merge(audio_admin::router())
+        .merge(backend_migration_admin::router())
         .merge(transfer_admin::router())
+        .merge(local_models_admin::router())
+        .merge(update_admin::router())
         .merge(webapp_access_admin::router())
+        .merge(webapp_admin::router())
         .merge(gateway_control_admin::router())
         .merge(health_admin::router())
         .merge(import_admin::router())
@@ -2839,6 +3074,7 @@ async fn auth_logout(
     for session_id in &revoked_sessions {
         closed_sockets += state.dashboard.revoke_session_connections(session_id);
     }
+    state.dashboard.rotate_window_credential();
     let provider = revoked
         .first()
         .map(|record| record.provider)
@@ -3636,6 +3872,8 @@ mod ops_tests;
 
 #[cfg(test)]
 mod routes_tests;
+#[cfg(test)]
+mod runtime_depth2_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
