@@ -94,22 +94,45 @@ pub fn resolve(name: &str) -> Option<&'static CommandDef> {
     }
 }
 
-/// Parse a registered slash command into `(canonical_name, argument)`.
+/// Parsed registered slash command: canonical name, alias spelling and raw argument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCommand {
+    pub name: String,
+    pub alias_used: String,
+    pub argument: String,
+}
+
+/// Parse a registered slash command, keeping the alias spelling used by the caller.
 ///
 /// Paths such as `/etc/hosts` and unknown `/words` return `None` so they flow to the model.
-pub fn parse_command(text: &str) -> Option<(String, String)> {
+pub fn parse_command_full(text: &str) -> Option<ParsedCommand> {
     let stripped = text.trim_start();
     let rest = stripped.strip_prefix('/')?;
-    let name = rest.split_whitespace().next().unwrap_or("");
-    if name.is_empty() || name.contains('/') {
+    let alias_used = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if alias_used.is_empty() || alias_used.contains('/') {
         return None;
     }
-    let command = resolve(name)?;
+    let command = resolve(&alias_used)?;
     let argument = rest
         .split_once(char::is_whitespace)
         .map(|(_, argument)| argument.trim().to_owned())
         .unwrap_or_default();
-    Some((command.name.to_owned(), argument))
+    Some(ParsedCommand {
+        name: command.name.to_owned(),
+        alias_used,
+        argument,
+    })
+}
+
+/// Parse a registered slash command into `(canonical_name, argument)`.
+///
+/// Paths such as `/etc/hosts` and unknown `/words` return `None` so they flow to the model.
+pub fn parse_command(text: &str) -> Option<(String, String)> {
+    parse_command_full(text).map(|parsed| (parsed.name, parsed.argument))
 }
 
 pub fn available_commands() -> Vec<Value> {
@@ -145,21 +168,37 @@ pub fn help_text() -> String {
     lines.join("\n")
 }
 
-/// Bounded tool listing from the compiled tool registry (no per-session toolset expansion here).
-pub fn tools_text() -> String {
+/// Bounded tool listing from the compiled tool registry plus this session's editor MCP servers.
+pub fn tools_text_with_mcp(editor_mcp_names: &[String]) -> String {
     let names: Vec<&str> = hermes_tools::registry::ALL
         .iter()
         .filter(|entry| entry.toolset.is_some())
         .map(|entry| entry.name)
         .collect();
-    if names.is_empty() {
+    if names.is_empty() && editor_mcp_names.is_empty() {
         return "No tools available.".to_owned();
     }
-    let mut lines = vec![format!("Available tools ({}):", names.len())];
-    for name in names {
-        lines.push(format!("  {name}"));
+    let mut lines = if names.is_empty() {
+        vec!["No built-in tools available.".to_owned()]
+    } else {
+        let mut lines = vec![format!("Available tools ({}):", names.len())];
+        for name in names {
+            lines.push(format!("  {name}"));
+        }
+        lines
+    };
+    if !editor_mcp_names.is_empty() {
+        lines.push(format!(
+            "Editor MCP servers: {}",
+            editor_mcp_names.join(", ")
+        ));
     }
     lines.join("\n")
+}
+
+/// Bounded tool listing from the compiled tool registry (no per-session toolset expansion here).
+pub fn tools_text() -> String {
+    tools_text_with_mcp(&[])
 }
 
 #[cfg(test)]
@@ -180,6 +219,18 @@ mod tests {
         assert_eq!(parse_command("/tmp/x"), None);
         assert_eq!(parse_command("/unknown words"), None);
         assert_eq!(parse_command("plain text"), None);
+        assert_eq!(
+            parse_command_full("  /new hello"),
+            Some(ParsedCommand {
+                name: "reset".to_owned(),
+                alias_used: "new".to_owned(),
+                argument: "hello".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_command_full("/CLEAR").map(|parsed| parsed.alias_used),
+            Some("clear".to_owned())
+        );
         let names: Vec<&str> = COMMANDS.iter().map(|command| command.name).collect();
         for expected in [
             "help", "model", "tools", "context", "reset", "compress", "steer", "queue", "version",

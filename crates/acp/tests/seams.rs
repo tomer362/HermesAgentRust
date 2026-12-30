@@ -57,6 +57,12 @@ fn fs_bridge_confines_reads_redacts_secrets_and_slices_lines() {
     assert_eq!(missing["content"], "");
 
     // Paths outside cwd, traversal and relative paths are refused without leaking content.
+    let missing_outside = dir.path().join("missing-outside.txt");
+    let missing_outside_error = read(&missing_outside).unwrap_err().to_string();
+    assert!(
+        missing_outside_error.contains("outside the session cwd"),
+        "{missing_outside_error}"
+    );
     let outside_response = read(&outside).unwrap_err().to_string();
     assert!(outside_response.contains("outside the session cwd"));
     assert!(!outside_response.contains("OUTSIDE-SECRET"));

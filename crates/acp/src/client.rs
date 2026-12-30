@@ -98,12 +98,15 @@ pub struct ToolCallProjection {
 pub struct SessionUpdateProjection {
     pub text: String,
     pub reasoning: String,
+    pub user_text: String,
     pub last_message_id: Option<String>,
     pub tool_calls: BTreeMap<String, ToolCallProjection>,
     pub available_commands: Vec<Value>,
     pub current_mode_id: Option<String>,
     pub config_options: Vec<Value>,
     pub title: Option<String>,
+    pub updated_at: Option<String>,
+    pub plan_entries: Vec<Value>,
     pub usage: Option<Value>,
     pub update_kinds: Vec<String>,
 }
@@ -149,7 +152,12 @@ impl SessionUpdateProjection {
                     self.last_message_id = Some(message_id.to_owned());
                 }
             }
-            "user_message_chunk" => {}
+            "user_message_chunk" => {
+                let text = content_text(update.get("content"));
+                if !text.is_empty() {
+                    self.user_text.push_str(&text);
+                }
+            }
             "tool_call" | "tool_call_update" => {
                 let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) else {
                     return true;
@@ -195,11 +203,21 @@ impl SessionUpdateProjection {
                 }
             }
             "session_info_update" => {
-                self.title = update
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|title| !title.trim().is_empty())
-                    .map(str::to_owned);
+                if update.get("title").is_some() {
+                    self.title = update
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|title| !title.trim().is_empty())
+                        .map(str::to_owned);
+                }
+                if let Some(updated_at) = update.get("updatedAt").and_then(Value::as_str) {
+                    self.updated_at = Some(updated_at.to_owned());
+                }
+            }
+            "plan" => {
+                if let Some(entries) = update.get("entries").and_then(Value::as_array) {
+                    self.plan_entries = entries.clone();
+                }
             }
             "usage_update" => {
                 self.usage = Some(json!({
