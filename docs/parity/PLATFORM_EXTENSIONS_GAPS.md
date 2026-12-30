@@ -299,3 +299,12 @@ changing existing Discord/Slack transports, Block Kit, interactions, media polic
 - Slack fake-API/unit: non-requester ephemeral refusal leaving the request pending, long-command
   deny-only card + shared deadline, dedup TTL env/extra precedence and fake-clock expiry/bounds.
 - All existing gateway library tests pass unchanged.
+
+---
+
+# Outbound delivery and CLI send depth slice 2
+
+See `docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md` ("Outbound delivery, dead-target suppression
+and `hermes send` depth slice 2") for the persistent dead-target registry, silence-narration
+suppression, partial split-delivery contract, metadata-aware `send_media_in`, shared outbound
+send module and the new `hermes send` CLI command/tests.

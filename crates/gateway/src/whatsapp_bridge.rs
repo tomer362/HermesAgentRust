@@ -1402,11 +1402,21 @@ impl Platform for WhatsAppBridgePlatform {
             {
                 payload["replyTo"] = json!(reply_to);
             }
+            if index == 0
+                && let Some(mentions) = metadata
+                    .and_then(|metadata| metadata.get("mentions"))
+                    .and_then(Value::as_array)
+                    .filter(|mentions| !mentions.is_empty())
+            {
+                payload["mentions"] = Value::Array(mentions.clone());
+            }
             let result = self
                 .post_bridge_message("/send", payload, Duration::from_secs(30))
                 .await;
             if !result.success {
-                return result;
+                let mut failed = result;
+                failed.mark_partial_delivery(index, chunks.len());
+                return failed;
             }
             last_id = result.message_id.clone();
             if let Some(id) = result.message_id {
@@ -1449,6 +1459,18 @@ impl Platform for WhatsAppBridgePlatform {
         media: &MediaAttachment,
         caption: Option<&str>,
     ) -> SendResult {
+        self.send_media_in(chat_id, media, caption, None, None)
+            .await
+    }
+
+    async fn send_media_in(
+        &self,
+        chat_id: &str,
+        media: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
         let path = &media.location;
         if !Path::new(path).is_file() {
             return SendResult::failed(format!("File not found: {path}"), SendErrorKind::NotFound);
@@ -1479,6 +1501,16 @@ impl Platform for WhatsAppBridgePlatform {
         }
         if let Some(name) = &media.file_name {
             payload["fileName"] = json!(name);
+        }
+        if let Some(reply_to) = reply_to.filter(|value| !value.is_empty()) {
+            payload["replyTo"] = json!(reply_to);
+        }
+        if let Some(mentions) = metadata
+            .and_then(|metadata| metadata.get("mentions"))
+            .and_then(Value::as_array)
+            .filter(|mentions| !mentions.is_empty())
+        {
+            payload["mentions"] = Value::Array(mentions.clone());
         }
         let result = self
             .post_bridge_message("/send-media", payload, Duration::from_secs(120))

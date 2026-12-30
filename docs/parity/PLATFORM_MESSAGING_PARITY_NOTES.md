@@ -1061,3 +1061,107 @@ platform lists.
   remain fail-closed.
 - Shared helpers in `crates/gateway/src/platform_support.rs` cover config coercion, list parsing,
   HTTP error classification, mention-pattern compilation, markdown stripping and secret redaction.
+
+---
+
+# Outbound delivery, dead-target suppression and `hermes send` depth slice 2
+
+Bounded depth extension across outbound delivery routing, the CLI send command, media metadata and
+partial-delivery semantics, preserving existing adapter transports and tests.
+
+## Implemented
+
+### Dead-target registry (`crates/gateway/src/dead_targets.rs`, `delivery.rs`, `messaging.rs`)
+- New persistent `DeadTargetRegistry` at `<profile>/gateway/dead_targets.json` (best-effort atomic
+  JSON writes, corrupt/malformed entries degrade to in-memory state, 200-char reason truncation,
+  case-insensitive platform/trimmed chat keys).
+- `DeliveryRouter` accepts an injectable registry (`with_dead_targets`): known-dead targets are
+  short-circuited before the send closure with `target previously confirmed unreachable`; whole-chat
+  `forbidden`/chat-level `not_found` failures mark the target dead while thread/topic/sub-chat
+  not-found never marks the parent chat; successes clear the flag. `deliver_cron`,
+  `deliver_cron_async`, `retry_cron_due` and `retry_cron_due_async` share the same policy and mark
+  dead-target failure rows abandoned in the durable ledger.
+- `GatewayMessenger` accepts the registry (`with_dead_targets`); `serve::configured_messenger`
+  installs the profile-local registry so cron/webhook/delivery bridge sends skip known-dead chats,
+  mark newly dead ones from adapter errors and self-heal on success.
+
+### Silence-narration suppression (`delivery.rs`, `messaging.rs`, `settings.rs`)
+- Ported upstream `_is_silence_narration` (length-guarded `*(silent)*`, `🔇`, `.`, `…`, `No Reply.`,
+  `no response`, etc.; prose/unwrapped long strings are not matched).
+- `GatewaySettings.filter_silence_narration` (default true, top-level or `gateway.` key, explicit
+  config opt-out) wires into `GatewayMessenger::with_silence_filter`; non-cron delivery drops bare
+  silence narration pre-send while cron artifacts carrying `job_id` remain exempt (a terse cron
+  output is still delivered). `DeliveryRouter::deliver_message_with` applies the same filter with
+  opt-out builder `with_silence_filter`, checking dead targets first.
+
+### Partial split delivery contract (`platform.rs`, adapters, `messaging.rs`, `delivery.rs`)
+- `SendResult` gains `raw_response` (upstream shape) plus `is_partial_delivery`,
+  `delivered_chunks`, `total_chunks` and `mark_partial_delivery`. Split-send failures after at least
+  one delivered chunk now annotate `{"partial_overflow": true, "delivered_chunks": N,
+  "total_chunks": M}` in Telegram edits, Discord, Matrix, Mattermost, Teams, WhatsApp Cloud,
+  WhatsApp bridge, Google Chat, Email, ntfy, SMS and BlueBubbles.
+- `GatewayMessenger` returns `partial_delivery: delivered N/M chunks before failure: ...` for split
+  text/media failures and the durable cron ledger abandons partial rows instead of re-sending the
+  whole payload (no duplicate visible head). `retry_not_before` never retries dead-target or partial
+  delivery errors.
+
+### Media metadata and thread/reply delivery (`platform.rs`, adapters, `messaging.rs`)
+- `Platform::send_media_in` carries reply anchor + metadata (thread id, notify, job id, mentions)
+  through media sends; default delegates to `send_media`. Implemented for Telegram, Discord, Matrix,
+  WhatsApp Cloud, Google Chat, Slack, Mattermost, Teams, Email and WhatsApp bridge (mention JIDs and
+  `replyTo` included in bridge media payloads; WhatsApp bridge text sends also forward first-payload
+  mentions).
+- `GatewayMessenger` artifact uploads now forward merged thread/notify/job metadata through
+  `send_media_in`; text and media chunks share the same metadata block for cron/CLI sends.
+
+### Shared outbound send module and CLI `hermes send` (`crates/gateway/src/messaging/outbound.rs`, `crates/cli/src/send_cmd.rs`, `main.rs`)
+- Shared `extract_media` moved out of the cron scheduler (`MEDIA:` directives, `[[as_document]]`,
+  `[[audio_as_voice]]`, path-policy drops with per-file errors; cron scheduler delegates to it) plus
+  target resolution/home-channel lookup (config/env, `*_HOME_CHANNEL`, `EMAIL_HOME_ADDRESS`,
+  `TELEGRAM_CRON_THREAD_ID`, Matrix `!room:server:$event`, Signal/Teams/SimpleX colon IDs, E.164
+  phone platforms, Slack `user:`/`user_name:`).
+- Upstream-shaped outbound result/error sanitization (`sanitize_error_text`, bounded 900-char
+  adapter errors, `OutboundSendResult::to_json`), caption splitting (`_media_caption_split` rules),
+  attachment kind mapping and WhatsApp mention validation/deduplication.
+- `GatewayMessenger::send_outbound` chunks text against platform capabilities, sends single
+  captionable media with the text as caption, otherwise sends text first then native attachments,
+  forwards mentions only on the first payload, marks partial delivery, reports `media_dropped`
+  partial-success failures and warns when media is omitted for text-only platforms.
+- New CLI subcommand `hermes send` (`--to/-t`, positional body, `--file/-f` incl. `-`/stdin,
+  `--subject/-s`, `--mention` WhatsApp-only validation, `--list/-l [filter]`, `--quiet/-q`,
+  `--json`) uses the configured profile's gateway adapters via `configured_messenger`, resolves
+  home channels, emits human or JSON results/warnings with upstream exit-code behavior and fails
+  closed on unknown/unconfigured platforms and missing home channels.
+
+## Tests
+
+- `dead_targets`: mark/clear roundtrip/normalization, idempotency, persistence across instances,
+  malformed/corrupt files ignored, unwritable-path in-memory fallback, profile path.
+- `delivery`: silence truth table + 64-char guard, filter opt-out and dead-target precedence, dead
+  target short-circuit/self-heal/sub-chat isolation, cron dead-target/partial ledger abandonment,
+  `retry_not_before` None for dead/partial, existing ledger/retry/sweep tests.
+- `messaging`/`outbound`: media extraction/flags/drops, caption split, attachment kinds, target
+  resolution/home/env shapes, mention normalization, error redaction/bounding, JSON result shapes,
+  `send_outbound` caption/mentions/thread/job metadata, partial-delivery marking, unsupported media
+  failure/warning, dead-target cron short-circuit + shared text/media metadata + silence filter.
+- `crates/cli/tests/send_cli.rs`: loopback Telegram Bot API end-to-end for `hermes send` home
+  channel/thread, explicit target/thread, `--file`+`--subject`, piped stdin, `--json`, human/quiet
+  output, `--list` text/JSON/filter errors, usage/mention/unknown/unconfigured/missing-home errors.
+- Existing gateway library suite and adapter tests remain green; SMS split failure asserts the
+  `raw_response` partial-overflow contract.
+
+## Remaining gaps
+
+- `hermes send --list` lists configured platform adapters and home targets; channel-directory
+  discovery/alias resolution (`#channel` names, Slack username lookup, plugin target parsers) and
+  plugin standalone senders for out-of-process delivery are not ported.
+- CLI send does not mirror sent text into the target gateway session or implement cron
+  `send_message` duplicate-target skip; mentions are only forwarded by the WhatsApp bridge.
+- Partial-overflow annotation covers adapter chunk loops listed above and the shared outbound
+  helper; Slack streaming continuation and multi-image batch helpers are not annotated internally.
+- Dead-target short-circuiting is wired to delivery routing/cron cron-messenger sends; direct
+  router final replies and webhook cross-platform response sends do not consult the registry.
+- Webhook durable session-authority admission ledger/per-run receipt finalization, full platform
+  multiplexed webhook listeners, and the upstream plugin reload outbound-webhook bookkeeping
+  remain open as before; bot-loop guard live config hot-reload and the full platform error
+  classifier remain bounded heuristics.

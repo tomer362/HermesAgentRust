@@ -693,6 +693,7 @@ impl Platform for SmsPlatform {
             if !result.success {
                 let mut failed = result;
                 failed.continuation_message_ids = continuation;
+                failed.mark_partial_delivery(index, chunks.len());
                 return failed;
             }
             if let Some(id) = result.message_id {

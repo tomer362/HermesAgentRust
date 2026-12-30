@@ -427,6 +427,10 @@ async fn outbound_send_chunks_authenticates_and_maps_errors() {
     assert_eq!(result.error_kind, Some(SendErrorKind::Transient));
     assert!(result.retryable);
     assert_eq!(result.continuation_message_ids.len(), 1);
+    assert!(result.is_partial_delivery());
+    assert_eq!(result.raw_response["partial_overflow"], json!(true));
+    assert_eq!(result.raw_response["delivered_chunks"], json!(1));
+    assert_eq!(result.raw_response["total_chunks"], json!(2));
     let calls = fake_fail.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 2);
     assert_ne!(calls[0].form["Body"], calls[1].form["Body"]);

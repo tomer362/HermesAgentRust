@@ -1168,87 +1168,11 @@ impl Disposition {
     }
 }
 
-fn media_regex() -> &'static Regex {
-    static MEDIA: OnceLock<Regex> = OnceLock::new();
-    MEDIA.get_or_init(|| {
-        Regex::new(r#"(?i)MEDIA:\s*(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s`'"<>]+))"#)
-            .expect("media regex")
-    })
-}
-
-fn expand_home(raw: &str) -> Option<PathBuf> {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-        return Some(PathBuf::from(home).join(rest));
-    }
-    if raw == "~" {
-        return None;
-    }
-    Some(PathBuf::from(raw))
-}
-
 /// Extract `MEDIA:<path>` directives, strip them (and `[[audio_as_voice]]`/`[[as_document]]`)
 /// from the outgoing text, and validate the files exist as regular files. Dropped paths are
 /// returned as per-file errors so a missing attachment surfaces in run status.
 fn extract_media(content: &str) -> (String, Vec<PathBuf>, Vec<String>) {
-    let mut cleaned = content
-        .replace("[[audio_as_voice]]", "")
-        .replace("[[as_document]]", "");
-    let regex = media_regex();
-    let mut spans = Vec::new();
-    let mut media = Vec::new();
-    let mut errors = Vec::new();
-    for captures in regex.captures_iter(&cleaned) {
-        let Some(full) = captures.get(0) else {
-            continue;
-        };
-        spans.push(full.range());
-        let raw = (1..=4)
-            .find_map(|index| captures.get(index).map(|value| value.as_str()))
-            .unwrap_or("")
-            .trim();
-        if raw.contains('\0') {
-            errors.push("attachment dropped by media path policy: path contains NUL".to_owned());
-            continue;
-        }
-        let Some(candidate) = expand_home(raw) else {
-            errors.push(format!("attachment dropped by media path policy: {raw}"));
-            continue;
-        };
-        if !candidate.is_absolute() {
-            errors.push(format!("attachment dropped by media path policy: {raw}"));
-            continue;
-        }
-        let resolved = std::fs::canonicalize(&candidate).ok();
-        let regular = resolved
-            .as_ref()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .is_some_and(|metadata| metadata.is_file());
-        if !regular {
-            errors.push(format!("attachment dropped by media path policy: {raw}"));
-            continue;
-        }
-        let path = resolved.unwrap_or(candidate);
-        if !media.contains(&path) {
-            media.push(path);
-        }
-    }
-    if !spans.is_empty() {
-        let mut out = String::new();
-        let mut cursor = 0;
-        for range in spans {
-            if range.start >= cursor {
-                out.push_str(&cleaned[cursor..range.start]);
-                cursor = range.end;
-            }
-        }
-        out.push_str(&cleaned[cursor..]);
-        cleaned = out;
-    }
-    while cleaned.contains("\n\n\n") {
-        cleaned = cleaned.replace("\n\n\n", "\n\n");
-    }
-    (cleaned.trim().to_owned(), media, errors)
+    hermes_gateway::messaging::outbound::extract_media_paths(content)
 }
 
 fn delivery_job_snapshot(job: &Map<String, Value>, session_id: Option<&str>) -> Value {

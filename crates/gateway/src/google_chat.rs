@@ -2652,6 +2652,18 @@ impl GoogleChatPlatform {
         attachment: &MediaAttachment,
         caption: Option<&str>,
     ) -> SendResult {
+        self.send_media_options(chat_id, attachment, caption, None, None)
+            .await
+    }
+
+    async fn send_media_options(
+        &self,
+        chat_id: &str,
+        attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
         let location = attachment.location.trim();
         if location.is_empty() {
             return SendResult::failed("media location is empty", SendErrorKind::BadFormat);
@@ -2661,7 +2673,7 @@ impl GoogleChatPlatform {
                 Some(caption) => format!("{caption}\n{location}"),
                 None => location.to_owned(),
             };
-            return self.send(chat_id, &text, None, None).await;
+            return self.send(chat_id, &text, reply_to, metadata).await;
         }
         let path_text = location.strip_prefix("file://").unwrap_or(location);
         let path = Path::new(path_text);
@@ -2690,7 +2702,7 @@ impl GoogleChatPlatform {
             Some(caption) => format!("{caption}\n{notice}"),
             None => notice,
         };
-        let _ = self.send(chat_id, &body, None, None).await;
+        let _ = self.send(chat_id, &body, reply_to, metadata).await;
         SendResult::failed(
             "google_chat: native attachment requires user OAuth — run /setup-files in chat",
             SendErrorKind::Forbidden,
@@ -3251,14 +3263,21 @@ impl Platform for GoogleChatPlatform {
                             "Bot lacks access (removed from space or perms revoked)",
                             false,
                         );
-                        return SendResult::failed(error.to_string(), SendErrorKind::Forbidden);
+                        let mut failed =
+                            SendResult::failed(error.to_string(), SendErrorKind::Forbidden);
+                        failed.mark_partial_delivery(index, chunks.len());
+                        return failed;
                     }
                     if error.status == 404 {
-                        return SendResult::failed("target not found", SendErrorKind::NotFound);
+                        let mut failed =
+                            SendResult::failed("target not found", SendErrorKind::NotFound);
+                        failed.mark_partial_delivery(index, chunks.len());
+                        return failed;
                     }
                     let mut failed = SendResult::failed(error.to_string(), error.kind());
                     failed.retry_after_secs = error.retry_after;
                     failed.continuation_message_ids = continuation;
+                    failed.mark_partial_delivery(index, chunks.len());
                     return failed;
                 }
             }
@@ -3412,6 +3431,18 @@ impl Platform for GoogleChatPlatform {
         caption: Option<&str>,
     ) -> SendResult {
         self.send_media_with(chat_id, media, caption).await
+    }
+
+    async fn send_media_in(
+        &self,
+        chat_id: &str,
+        media: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_media_options(chat_id, media, caption, reply_to, metadata)
+            .await
     }
 
     async fn chat_info(&self, chat_id: &str) -> Value {
