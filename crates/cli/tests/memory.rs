@@ -111,7 +111,10 @@ fn every_provider_adapter_sends_persona_guidance_then_memory_blocks() {
                 .find(needle)
                 .unwrap_or_else(|| panic!("{mode}: missing {needle} in {system}"))
         };
-        assert!(system.starts_with("PERSONA_TEXT\n\nYou have persistent memory"));
+        assert!(system.starts_with(&format!(
+            "PERSONA_TEXT\n\n{}\n\nYou have persistent memory",
+            hermes_tools::HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
+        )));
         assert!(position("PERSONA_TEXT") < position("You have persistent memory"));
         assert!(position("You have persistent memory") < position("MEMORY (your personal notes)"));
         assert!(
