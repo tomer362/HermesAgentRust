@@ -20,8 +20,11 @@ pub const CUA_DRIVER_TEAM_IDS: [&str; 2] = ["4YEC26S9KF", "YCK386LBJ7"];
 pub fn resolve_cua_driver_app_path(driver_cmd: &str) -> Option<PathBuf> {
     let resolved = std::fs::canonicalize(driver_cmd).unwrap_or_else(|_| PathBuf::from(driver_cmd));
     let text = resolved.to_string_lossy();
-    let (head, _) = text.split_once(".app/Contents/MacOS/")?;
-    let bundle = PathBuf::from(format!("{head}.app"));
+    // Normalize separators only for matching; slice the original string so the returned bundle
+    // keeps the platform's native (and Windows verbatim) path spelling.
+    let normalized = text.replace('\\', "/");
+    let start = normalized.find(".app/Contents/MacOS/")?;
+    let bundle = PathBuf::from(&text[..start + ".app".len()]);
     let executable = bundle.join("Contents/MacOS/cua-driver");
     is_executable(&executable).then_some(bundle)
 }
