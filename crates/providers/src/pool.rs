@@ -776,6 +776,8 @@ pub fn label_from_token(token: &str, fallback: &str) -> String {
 #[derive(Debug)]
 pub struct Pool {
     path: PathBuf,
+    root_path: Option<PathBuf>,
+    borrowed_single_use: bool,
     provider: String,
     strategy: Strategy,
     entries: Vec<Credential>,
@@ -832,13 +834,12 @@ impl Pool {
         env: &dyn Fn(&str) -> Option<String>,
     ) -> io::Result<Self> {
         let path = auth_path(profile_root);
-        let mut pool = Self {
-            path,
-            provider: provider.to_owned(),
-            strategy,
-            entries: Vec::new(),
-            max_concurrent: lease::DEFAULT_MAX_CONCURRENT_PER_CREDENTIAL,
-        };
+        let root_path =
+            fork::root_auth_path(profile_root).filter(|root| !fork::same_store(&path, root));
+        let single_use = fork::is_single_use(provider);
+        if single_use {
+            let _ = fork::heal_forked_single_use_grants(profile_root, provider);
+        }
         let parse_entries = |document: &Map<String, Value>| {
             let rows = document
                 .get("credential_pool")
@@ -854,15 +855,42 @@ impl Pool {
             entries.sort_by_key(|entry| entry.priority);
             entries
         };
-        let mut document = read_document(&pool.path)?;
-        pool.entries = parse_entries(&document);
-        if seeding::seed_pool(
-            profile_root,
-            &pool.provider,
-            &mut pool.entries,
-            &document,
-            env,
-        ) {
+        let mut document = read_document(&path)?;
+        let local_has_rows = document
+            .get("credential_pool")
+            .and_then(|pools| pools.get(provider))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty());
+        let mut entries = parse_entries(&document);
+        let mut borrowed = false;
+        let mut borrowed_single_use = false;
+        if !local_has_rows && let Some(root_path) = root_path.as_ref() {
+            let root_document = read_document(root_path).unwrap_or_default();
+            let root_entries = parse_entries(&root_document);
+            if !root_entries.is_empty() {
+                entries = root_entries;
+                borrowed = true;
+                borrowed_single_use = single_use;
+            }
+        }
+        let mut pool = Self {
+            path,
+            root_path,
+            borrowed_single_use,
+            provider: provider.to_owned(),
+            strategy,
+            entries,
+            max_concurrent: lease::DEFAULT_MAX_CONCURRENT_PER_CREDENTIAL,
+        };
+        if !borrowed
+            && seeding::seed_pool(
+                profile_root,
+                &pool.provider,
+                &mut pool.entries,
+                &document,
+                env,
+            )
+        {
             // Re-read under the cross-process lock so concurrent seeders/rotations merge cleanly.
             let _lock = AuthStoreLock::acquire(profile_root).ok();
             document = read_document(&pool.path)?;
@@ -891,7 +919,12 @@ impl Pool {
     }
 
     fn reload(&mut self) -> io::Result<()> {
-        let document = read_document(&self.path)?;
+        let source = if self.borrowed_single_use {
+            self.root_path.as_deref().unwrap_or(&self.path)
+        } else {
+            &self.path
+        };
+        let document = read_document(source)?;
         let rows = document
             .get("credential_pool")
             .and_then(|pools| pools.get(&self.provider))
@@ -909,6 +942,11 @@ impl Pool {
     }
 
     fn persist(&self) -> io::Result<()> {
+        if self.borrowed_single_use
+            && let Some(root_path) = self.root_path.as_ref()
+        {
+            return fork::update_root_pool_rows(root_path, &self.provider, &self.entries);
+        }
         let mut document = read_document(&self.path)?;
         let pools = document
             .entry("credential_pool")
@@ -1022,7 +1060,8 @@ impl Pool {
             <= 1
     }
 
-    /// Every pool key `auth.json` holds entries for, sorted.
+    /// Every pool key `auth.json` holds entries for, sorted (profile rows plus root fallback
+    /// rows when the profile is a named profile).
     pub fn stored_keys(profile_root: &Path) -> io::Result<Vec<String>> {
         let document = read_document(&auth_path(profile_root))?;
         let mut keys: Vec<String> = document
@@ -1030,7 +1069,16 @@ impl Pool {
             .and_then(Value::as_object)
             .map(|pools| pools.keys().cloned().collect())
             .unwrap_or_default();
+        let profile_path = auth_path(profile_root);
+        if let Some(root_path) = fork::root_auth_path(profile_root)
+            && !fork::same_store(&profile_path, &root_path)
+            && let Ok(root) = read_document(&root_path)
+            && let Some(pools) = root.get("credential_pool").and_then(Value::as_object)
+        {
+            keys.extend(pools.keys().cloned());
+        }
         keys.sort();
+        keys.dedup();
         Ok(keys)
     }
 
@@ -1326,6 +1374,16 @@ impl Pool {
     /// Append `credential` after the existing entries (`add_entry`).
     pub fn add(&mut self, mut credential: Credential) -> io::Result<Credential> {
         let _lock = AuthStoreLock::acquire_path(&self.path).ok();
+        if self.borrowed_single_use {
+            // A profile `auth add` owns only the credential it adds; borrowed root rows stay in
+            // root (never copied into the profile store).
+            self.borrowed_single_use = false;
+            self.entries.clear();
+            credential.priority = 0;
+            self.entries.push(credential.clone());
+            self.persist()?;
+            return Ok(credential);
+        }
         self.reload()?;
         credential.priority = self
             .entries
@@ -1458,6 +1516,7 @@ pub struct Failure {
 
 mod binding;
 mod classifier;
+mod fork;
 mod lease;
 mod seeding;
 pub use binding::{Binding, rotates_on};
@@ -1466,6 +1525,7 @@ pub use classifier::{
     FAILURE_REASON_MODEL_ENTITLEMENT, FAILURE_REASON_USAGE_WINDOW, classify_failure,
     normalize_error_context, redact_error_text, should_rotate_reason,
 };
+pub use fork::heal_forked_single_use_grants;
 pub use lease::{DEFAULT_MAX_CONCURRENT_PER_CREDENTIAL, PoolLease};
 
 #[cfg(test)]

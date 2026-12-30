@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod cert;
+
 pub const SCOPE_AI_AZURE_DEFAULT: &str = "https://ai.azure.com/.default";
 const AZURE_REFRESH_LEEWAY_SECONDS: i64 = 300;
 const AZURE_UNKNOWN_EXPIRY_TTL_SECONDS: i64 = 900;
@@ -240,14 +242,34 @@ fn client_certificate_assertion(
     client_id: &str,
     token_endpoint: &str,
     now: i64,
+    password: Option<&str>,
 ) -> Result<String, String> {
     let pem = read_bounded_file(cert_path).ok_or_else(|| {
-        "Azure client certificate file is missing, empty or unreadable".to_owned()
+        "Azure client certificate file is missing, empty or unreadable (PFX/PKCS#12 files are not supported; provide a PEM certificate and key)"
+            .to_owned()
     })?;
     let certificate = decode_pem_block(&pem, "CERTIFICATE")?;
-    let (der, pkcs1) = match decode_pem_block(&pem, "PRIVATE KEY") {
-        Ok(der) => (der, false),
-        Err(_) => (decode_pem_block(&pem, "RSA PRIVATE KEY")?, true),
+    let (der, pkcs1) = if pem.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+        let password = password.ok_or_else(|| {
+            "Azure client certificate is encrypted but AZURE_CLIENT_CERTIFICATE_PASSWORD is not set"
+                .to_owned()
+        })?;
+        let encrypted = decode_pem_block(&pem, "ENCRYPTED PRIVATE KEY")?;
+        let decrypted = cert::decrypt_pkcs8_pbes2(&encrypted, password).map_err(|error| {
+            format!("Azure client certificate private key could not be decrypted: {error}")
+        })?;
+        (decrypted, false)
+    } else {
+        if password.is_some() {
+            return Err(
+                "Azure client certificate password was provided but the private key is not a password-protected PKCS#8 PEM block"
+                    .to_owned(),
+            );
+        }
+        match decode_pem_block(&pem, "PRIVATE KEY") {
+            Ok(der) => (der, false),
+            Err(_) => (decode_pem_block(&pem, "RSA PRIVATE KEY")?, true),
+        }
     };
     let thumbprint = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, &certificate);
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -298,11 +320,7 @@ fn client_certificate_token(
     let tenant = clean(env.get("AZURE_TENANT_ID"))?;
     let client_id = clean(env.get("AZURE_CLIENT_ID"))?;
     let cert_path = clean(env.get("AZURE_CLIENT_CERTIFICATE_PATH"))?;
-    if clean(env.get("AZURE_CLIENT_CERTIFICATE_PASSWORD")).is_some() {
-        return Some(Err(
-            "Azure client certificate password-protected PEM keys are not supported".to_owned(),
-        ));
-    }
+    let password = clean(env.get("AZURE_CLIENT_CERTIFICATE_PASSWORD"));
     let path = expand_home_with(env, &cert_path);
     let scope = scope(native);
     let endpoint = token_endpoint(env, &tenant);
@@ -316,15 +334,17 @@ fn client_certificate_token(
         }
     };
     let cache_key = format!(
-        "cert:{}:{}:{}:{}:{}",
+        "cert:{}:{}:{}:{}:{}:{}",
         endpoint,
         client_id,
         sha256_hex(&cert_bytes),
+        sha256_hex(password.as_deref().unwrap_or("").as_bytes()),
         scope,
         tenant
     );
     Some(cached_token(cache_key, now, || {
-        let assertion = client_certificate_assertion(&path, &client_id, &endpoint, now)?;
+        let assertion =
+            client_certificate_assertion(&path, &client_id, &endpoint, now, password.as_deref())?;
         let body = form_body(&[
             ("grant_type", "client_credentials".to_owned()),
             ("client_id", client_id.clone()),
@@ -703,6 +723,68 @@ fn azd_cli_token(
     }))
 }
 
+/// Bounded PowerShell (`Get-AzAccessToken`) source. Upstream's `DefaultAzureCredential` includes
+/// `PowerShellCredential` on Windows; tests/installations can point `AZURE_POWERSHELL_PATH` at a
+/// fake executable on any platform.
+fn powershell_token(
+    env: &dyn EnvSource,
+    native: &NativeConfig,
+    now: i64,
+) -> Option<Result<String, String>> {
+    let explicit = clean(env.get("AZURE_POWERSHELL_PATH"));
+    if explicit.is_none() && !cfg!(windows) {
+        return None;
+    }
+    let binary = explicit.unwrap_or_else(|| "powershell".to_owned());
+    let scope = scope(native);
+    let resource = resource_from_scope(&scope);
+    let cache_key = format!(
+        "powershell:{}:{}:{}",
+        binary,
+        resource,
+        clean(env.get("AZURE_TENANT_ID")).as_deref().unwrap_or("")
+    );
+    Some(cached_token(cache_key, now, || {
+        let escaped = resource.replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference='Stop'; $t = Get-AzAccessToken -ResourceUrl '{escaped}' -WarningAction SilentlyContinue; if ($null -eq $t) {{ exit 1 }}; [pscustomobject]@{{Token=[string]$t.Token; ExpiresOn=$t.ExpiresOn}} | ConvertTo-Json -Compress"
+        );
+        let args = vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            script,
+        ];
+        let output = run_azure_command(&binary, &args, "Azure PowerShell")?;
+        let output = output.trim().trim_start_matches('\u{feff}');
+        let value: Value = serde_json::from_str(output)
+            .map_err(|_| "Azure PowerShell credential returned invalid JSON".to_owned())?;
+        if let Some(token) = value
+            .as_str()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+        {
+            return Ok((token.to_owned(), None));
+        }
+        let token = value
+            .get("Token")
+            .or_else(|| value.get("token"))
+            .or_else(|| value.get("accessToken"))
+            .or_else(|| value.get("access_token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| "Azure PowerShell credential returned no token".to_owned())?
+            .to_owned();
+        let expires_at = value
+            .get("ExpiresOn")
+            .or_else(|| value.get("expiresOn"))
+            .or_else(|| value.get("expires_on"))
+            .and_then(parse_expiration);
+        Ok((token, expires_at))
+    }))
+}
+
 fn resolve_azure_bearer_token_with(
     env: &dyn EnvSource,
     http: &dyn CredentialHttp,
@@ -762,6 +844,12 @@ fn resolve_azure_bearer_token_with(
             Err(error) => errors.push(error),
         }
     }
+    if let Some(result) = powershell_token(env, native, now) {
+        match result {
+            Ok(token) => return Ok(token),
+            Err(error) => errors.push(error),
+        }
+    }
     Err(
         "No Azure Entra ID credential available. Set AZURE_TENANT_ID/AZURE_CLIENT_ID/AZURE_CLIENT_SECRET, AZURE_CLIENT_CERTIFICATE_PATH, or AZURE_FEDERATED_TOKEN_FILE, enable managed identity, run `az login`/`azd auth login`, or provide AZURE_FOUNDRY_ACCESS_TOKEN / model.api_key."
             .to_owned(),
@@ -785,6 +873,8 @@ mod tests {
     use serde_json::json;
 
     const TEST_CERT_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIEuwIBADANBgkqhkiG9w0BAQEFAASCBKUwggShAgEAAoIBAQDnbhU/fY6YEv7A\n8723iUJhONygQh6rk3RJ7z5354MJtdgr9hUKYnOYaAcHw6wNuXV1YMMQLELjpWRV\nHZPCS7c03pGiB8joye+mn7ZYHNOfectXO7u6zLzr4RruXESrGGY7UOKO+0g1hWL2\nMqCDvlTXeocgMsKZrgdv8IxY42KefxgGVzEvtaKAAortWc9TQfqGJMUr6AltVLKL\nKuGrKUYOi9HQNYeaTmNhzfb4KUdo2VAncfGyb9ktjSbf2HCyki0tgeS44yHchBDO\nKlHF7X/17iLjyOaKuQz9i0AUSn7MeaO5LJPlyhAUjHllL/Cw0RozZZonKnUNhzBq\npxphQidBAgMBAAECgf86pcr8q/TW1Pl6LEqHmGEaAi7m7dqX4GY31kkeWaz7aPm/\nKj1qxEhG9xXRAeU4FSeO91Z3YsAQsHkcmMI5GrbyzvRY+2AOnh39O7wZ2DRI1bSS\nBrEsRXYa0JDilr9QHH7LyVOgqE1EQukxOuMyf6lAceyMXFC0YUXBOFRYskbrow4e\n7O+1CsPTJCJfXlhS8ESD6eZ7KXDZ5p9ySkF83bbfh9JC/stLrhecaqdpPr1NwNNm\nBCG682bchziSydxFQlZeazD1CdfYVhdKVrazGjsYx87jfJC09QO/B0zg9Ao25/VD\nWjrBmCv5UAyNO+sfwO7aTdj7nxnEkMeWWw4zdwkCgYEA/NUTEAxa+ryvj0InWG9k\nXglcfu4HMhCEfJdoQG5PHT6BB8iC9MwQ+VreUBvS/rO+C3ZLz7Bh7tK6yXw2YIbd\nhIj2WYGcWfcL3VG65k/p0+417+m7hIn/ebcOuP+zIEOplpzsK7A0U9jKi0DvbWhv\nClBu92tsLPrfUVilTPmTnVkCgYEA6lRdD1mykJy6PDs3hmhrTrwwrzouGOoEGu6t\nm7O9Pw053hY7enmAckAec7+iJQAcPLHF1BZyBL68VhUq9M7+tu9++bOoPzsU0NQE\n3EPvOsgLcPP05ul0I32PlMOu35lNpNvjtDwy3/i8af2lv4bXO13VyJFx/Yjf6k4k\nwNmLFCkCgYAPQAbrU+N09kacnH/lDKsAJQ5oNZFHismC/lryb/Tjra54urZzb4+i\nisGYEWWTqWHQLS17dIcjsaBEoPJith/Ma7p4QaIdpxIXImPkmnNfLiIgu3dtEinP\nvKPtsraqPoqPJB32sKUnXY8yAROwBLmV5K4czGT0/ZjUvkUSNIeb2QKBgQCJSFGY\n26kElf15qgu2n9g2MYSoNAKrr/YlvS1SqfO2S85aMVY5Q5Of27a7g0rAOJdSa6gF\nv/yekQwPtqkK8XZCwH74VWu9V6SzT3NlhBtUqbwiOZqB6cWTwUzsD9SUxOC7M+Ps\nRNRdaQEha2u+kIXqDuhfb+6DZbwhLhTUMt8LOQKBgBVzJfHLvWARpmiMWSVx+52Z\n2kwtX2IjQNvyZADXvYEmgOsGaRwTvXhUB5LwmzpRYxxWghZudp/wS9qBg+jwJ2BG\nmKPjXqduwkr7ZhgdR0D6qPL3Ern1mHy/9syMyp9Iwl3OuqxjEUjfle+o5QQRczUs\nX6q1EvdjcteWF3Wx5yIN\n-----END PRIVATE KEY-----\n";
+
+    const TEST_ENCRYPTED_CERT_PRIVATE_KEY: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFJTBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQIUQhIDEQnwL5qCH4\nYjkJYwICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEEofBYRXJ0pREG6f\ntm2MnWcEggTAiqJINyElURGFtOGz3k4a92G7aPbQw51/iyPd6ho9mXzpibPYpNg5\nvX4sJ6XW+6erEQC/ysiY61To8gSGXLZmenlPbbmn47pw4VnNLZFa4uTmmNPjN7JG\net8WFJmEoGGa2YrW8Zoin9LcETty7dpLU6jdMp2YpGe7FBktJ9dxLpeZdy7zYXKz\nLEEul7jGFyfJE/EcR8Q6XEHPj3MmZZgi3YzqGaPPGCEAcjUGTQ180Y/yuH7XkelE\n50+DNSUr3kPYN+a7k6tr+LCWuOoiDrCvc1RHCb1LQDZrZc7qOqEkVUWhxt6b5Til\nSyweECLwDJjNvMkexTASXFRL0DAbpjpySefrPxjF/U6Co7v9jR/t0uugMwi7FbiM\nm71fjrJ+aH7yl5FoGorFrLyLlRwYAn4llsfTGnY68WGiXKoMZAQOADJxoksMhOWL\nr8iOtAeTPNgcBad4/ARZInasMGBkXtnzn3+OyBlg58lA0S2g6UpPwQ+fmloBtJT5\n4mMGWYoPviNRtN+YJ3wz6gc2JcWGhHA1i/XxAihhx5e3/jszYP1QPeivB1XTVA2j\nTwBbgS9dmTBSt62cxWsOezNm7MF3CVOr4AUebYuMsPv6yXiRKk1LeMmAIpH3fkuy\nVCtljTvRqxY6K2p3K5zdhPgbZKT0BAwqPFSGZw4/+RdT5p3bWhnYV4T1JysRQuyi\nt80V1G9Fcd5T8uxDgK+57fjKj8/9CpWUO7cQIULFOHH8HPCyubj/7xftQrXnn9Rq\n9VhJ2jk/aY05JWESWNwgLAxOA/rQt8YMOfbPhITTFgHpDwygHfjMItnGmL9g64P/\nX6NgSVzyK7hz3Ox3uHV4fdkW0cadAVVWVo+vVGVi+SdwtnTzpvMI9do2g0ZHZt8F\nT8jhDFe/cdwAHr/n6sgYtoBomXmI9SIDuAFCJSCuqiSc26tbyDE6bu+65FkRTEqj\nAh0fJCUYmp+RZpDH3fuvBondWqgNVmlpxtr/1SaRUxoRgz7F4upT0qBeeYUfqkL/\n5/4kw6crl3U3K2L7oK1gdQGD+oZArBX6eDMd0gJ0poLE+uL2R1QszWTaxVGS38l1\nn4BVl+VnvWOAWGK35E0r0OcqJmpDr25qwIHmF+ixOlez1xn9X3f+CGWHpNhgxV1H\n7vcgmKqCFBWUfIk3qwPLGfoUhyRdXgsNT/1uJaGnEdP4SH4cew5K3al3MIW2Ohtl\nh0QJHhzogucx38DN+uUcaxvRwU714c/Lt6+xgqZX12m+3rNZcpdmXvlUt2+XYzFZ\ntAwdsuECfuuhEGh0b899LwH//QSWEiD4cjRLrEVZDUk9CB5KGe8fr/11Cga4JfA1\n53WJC3/CMG18SlW1vBDW8O8buN6ei19krJdpw/0dyFDtD9jiohcU9caicMcmyqs/\ntMLusPKBXUSMBH1sdvtyABtqbLjHh3z/7FN8nRSmkCPFeAeH75hsBEs7YsL0koIg\nfxHGMWRp0Yh3En9H0QlkKrBNHjbg87xExREbUXVYD52sH/cEef3lbtydifVBnZOC\nLvI2xk/XsPzWJ3K4FJpW6cHe+303wc7mOhPcMrb8hY9XoNfa1nM4EkRB+MshtQEc\nyyuCpTwKgwMLBKGlUlbsTGEk9FiehKbDPA==\n-----END ENCRYPTED PRIVATE KEY-----\n";
 
     fn native(auth_mode: &str) -> NativeConfig {
         NativeConfig {
@@ -1050,6 +1140,97 @@ mod tests {
         assert_eq!(token, "azd-jwt");
         let again = resolve_azure_bearer_token_with(&env, &http, &native, None, 801).unwrap();
         assert_eq!(again, "azd-jwt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn powershell_token_is_parsed_and_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("pwsh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"Token\":\"powershell-jwt\",\"ExpiresOn\":\"2099-01-01T00:00:00Z\"}'\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).unwrap();
+        }
+        let env = MapEnv::new(&[
+            ("AZURE_POWERSHELL_PATH", script.to_str().unwrap()),
+            ("AZURE_TENANT_ID", "tenant"),
+        ]);
+        let http = ScriptedHttp::new(Vec::new());
+        let native = native("entra_id");
+        let token = resolve_azure_bearer_token_with(&env, &http, &native, None, 820).unwrap();
+        assert_eq!(token, "powershell-jwt");
+        let again = resolve_azure_bearer_token_with(&env, &http, &native, None, 821).unwrap();
+        assert_eq!(again, "powershell-jwt");
+    }
+
+    #[test]
+    fn encrypted_pkcs8_client_certificate_decrypts_and_mints_assertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_file = dir.path().join("encrypted-cert.pem");
+        let cert_der = b"encrypted-test-cert-der";
+        let cert_b64 = base64::engine::general_purpose::STANDARD.encode(cert_der);
+        std::fs::write(
+            &cert_file,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{cert_b64}\n-----END CERTIFICATE-----\n{}",
+                TEST_ENCRYPTED_CERT_PRIVATE_KEY
+            ),
+        )
+        .unwrap();
+        let env = MapEnv::new(&[
+            ("AZURE_TENANT_ID", "tenant"),
+            ("AZURE_CLIENT_ID", "client"),
+            ("AZURE_CLIENT_CERTIFICATE_PATH", cert_file.to_str().unwrap()),
+            ("AZURE_CLIENT_CERTIFICATE_PASSWORD", "cert-password"),
+            ("AZURE_AUTHORITY_HOST", "http://127.0.0.1:14"),
+        ]);
+        let http = ScriptedHttp::new(vec![
+            ok_json(json!({"access_token": "encrypted-cert-jwt", "expires_in": 3600})),
+            Err("should be cached".to_owned()),
+        ]);
+        let native = native("entra_id");
+        let token = resolve_azure_bearer_token_with(&env, &http, &native, None, 900).unwrap();
+        assert_eq!(token, "encrypted-cert-jwt");
+        let requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8(requests[0].3.clone().unwrap()).unwrap();
+        let assertion = body
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("client_assertion="))
+            .expect("client_assertion");
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header: Value =
+            serde_json::from_slice(&engine.decode(assertion.split('.').next().unwrap()).unwrap())
+                .unwrap();
+        let thumbprint = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, cert_der);
+        assert_eq!(header["alg"], "RS256");
+        assert_eq!(header["x5t"], engine.encode(thumbprint.as_ref()));
+        assert!(
+            assertion
+                .split('.')
+                .nth(2)
+                .is_some_and(|signature| !signature.is_empty())
+        );
+
+        let wrong = MapEnv::new(&[
+            ("AZURE_TENANT_ID", "tenant"),
+            ("AZURE_CLIENT_ID", "client"),
+            ("AZURE_CLIENT_CERTIFICATE_PATH", cert_file.to_str().unwrap()),
+            ("AZURE_CLIENT_CERTIFICATE_PASSWORD", "wrong-password-secret"),
+            ("AZURE_AUTHORITY_HOST", "http://127.0.0.1:14"),
+        ]);
+        let error = client_certificate_token(&wrong, &ScriptedHttp::new(Vec::new()), &native, 901)
+            .unwrap()
+            .unwrap_err();
+        assert!(!error.contains("wrong-password-secret"), "{error}");
+        assert!(error.contains("decrypted"), "{error}");
     }
 
     #[test]

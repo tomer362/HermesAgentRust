@@ -210,6 +210,10 @@ impl Bedrock {
             .map_err(|error| io::Error::other(format!("invalid Bedrock endpoint: {error}")).into())
     }
 
+    fn sentinel_key(key: Option<&str>) -> bool {
+        key.is_none_or(|key| matches!(key.trim(), "" | "aws-sdk" | "no-key-required"))
+    }
+
     fn authorize_request(
         &self,
         request: RequestBuilder,
@@ -434,9 +438,21 @@ impl Bedrock {
         let bytes = serde_json::to_vec(&body)
             .map_err(|_| io::Error::other("invalid Bedrock request body"))?;
         let key = self.request_key()?;
-        let request = self.client.post(url.clone()).body(bytes.clone());
-        let request = self.authorize_request(request, &url, &bytes, key)?;
-        let response = request.send().await.map_err(transport_failure)?;
+        let mut retried_auth = false;
+        let response = loop {
+            let request = self.client.post(url.clone()).body(bytes.clone());
+            let request = self.authorize_request(request, &url, &bytes, key.clone())?;
+            let response = request.send().await.map_err(transport_failure)?;
+            if response.status().as_u16() == 401
+                && !retried_auth
+                && Self::sentinel_key(key.as_deref())
+            {
+                retried_auth = true;
+                crate::native::clear_aws_cache();
+                continue;
+            }
+            break response;
+        };
         if !response.status().is_success() {
             return Err(response_failure(response).await);
         }
@@ -490,6 +506,7 @@ impl Bedrock {
         let url = self.converse_url(&self.model)?;
         let key = self.request_key()?;
         let mut retried_redacted = false;
+        let mut retried_auth = false;
         loop {
             record_request_trace(
                 &self.request_trace,
@@ -506,6 +523,11 @@ impl Bedrock {
             let response = request.send().await.map_err(reqwest::Error::without_url)?;
             if !response.status().is_success() {
                 let (status, headers, raw) = super::read_error_response(response).await;
+                if status.as_u16() == 401 && !retried_auth && Self::sentinel_key(key.as_deref()) {
+                    retried_auth = true;
+                    crate::native::clear_aws_cache();
+                    continue;
+                }
                 if status.as_u16() == 400 && !retried_redacted {
                     let detail = String::from_utf8_lossy(&raw);
                     if is_redacted_reasoning_rejection(&detail)

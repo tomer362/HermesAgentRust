@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -225,6 +225,274 @@ fn profile_section(
         merged.extend(section.clone());
     }
     merged
+}
+
+/// Shared SSO profile fields resolved from `~/.aws/config` (`sso_session` / `sso-session`
+/// sections or legacy `sso_start_url` + `sso_region`).
+struct SsoProfile {
+    start_url: String,
+    session_name: Option<String>,
+    region: String,
+    account_id: String,
+    role_name: String,
+    endpoint: Option<String>,
+}
+
+fn sha1_hex(data: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+    hex_bytes(digest.as_ref())
+}
+
+fn parse_sso_expiration_seconds(value: &Value) -> Option<i64> {
+    if let Some(number) = value.as_i64() {
+        return Some(if number > 10_000_000_000 {
+            number / 1000
+        } else {
+            number
+        });
+    }
+    let text = value.as_str()?;
+    let trimmed = text.trim();
+    if let Ok(number) = trimmed.parse::<i64>() {
+        return Some(if number > 10_000_000_000 {
+            number / 1000
+        } else {
+            number
+        });
+    }
+    parse_rfc3339(trimmed)
+}
+
+fn sso_cache_dir(env: &dyn EnvSource) -> Option<PathBuf> {
+    if let Some(path) = clean(env.get("AWS_SSO_CACHE_DIR")) {
+        return Some(expand_home_with(env, &path));
+    }
+    env.home()
+        .map(|home| home.join(".aws").join("sso").join("cache"))
+}
+
+fn sso_token_from_value(
+    value: &Value,
+    expected_start_url: &str,
+    now: i64,
+) -> Result<Option<String>, ()> {
+    let Some(access_token) = value
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(None);
+    };
+    if let Some(start_url) = value.get("startUrl").and_then(Value::as_str) {
+        if start_url.trim() != expected_start_url {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    }
+    let expires_at = value
+        .get("expiresAt")
+        .and_then(parse_sso_expiration_seconds)
+        .ok_or(())?;
+    if expires_at <= now {
+        return Err(());
+    }
+    Ok(Some(access_token.to_owned()))
+}
+
+fn sso_access_token(env: &dyn EnvSource, profile: &SsoProfile, now: i64) -> Result<String, String> {
+    let cache_dir = sso_cache_dir(env)
+        .ok_or_else(|| "AWS SSO cache directory is unavailable; run `aws sso login`".to_owned())?;
+    let mut candidates = vec![format!("{}.json", sha1_hex(profile.start_url.as_bytes()))];
+    if let Some(session) = profile.session_name.as_deref() {
+        let session_file = format!("{}.json", sha1_hex(session.as_bytes()));
+        if !candidates.contains(&session_file) {
+            candidates.push(session_file);
+        }
+    }
+    let mut saw_expired = false;
+    let mut best: Option<(i64, String)> = None;
+    for name in &candidates {
+        let path = cache_dir.join(name);
+        let Some(text) = read_bounded_file(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        match sso_token_from_value(&value, &profile.start_url, now) {
+            Ok(Some(token)) => {
+                let expires_at = value
+                    .get("expiresAt")
+                    .and_then(parse_sso_expiration_seconds)
+                    .unwrap_or(i64::MAX);
+                if best.as_ref().is_none_or(|(at, _)| expires_at > *at) {
+                    best = Some((expires_at, token));
+                }
+            }
+            Err(()) => saw_expired = true,
+            Ok(None) => {}
+        }
+    }
+    if best.is_none()
+        && let Ok(entries) = std::fs::read_dir(&cache_dir)
+    {
+        for (index, entry) in entries.flatten().enumerate() {
+            if index >= 128 {
+                break;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(text) = read_bounded_file(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            match sso_token_from_value(&value, &profile.start_url, now) {
+                Ok(Some(token)) => {
+                    let expires_at = value
+                        .get("expiresAt")
+                        .and_then(parse_sso_expiration_seconds)
+                        .unwrap_or(i64::MAX);
+                    if best.as_ref().is_none_or(|(at, _)| expires_at > *at) {
+                        best = Some((expires_at, token));
+                    }
+                }
+                Err(()) => saw_expired = true,
+                Ok(None) => {}
+            }
+        }
+    }
+    if let Some((_, token)) = best {
+        return Ok(token);
+    }
+    if saw_expired {
+        return Err(
+            "AWS SSO cached session token is expired; run `aws sso login` to refresh it".to_owned(),
+        );
+    }
+    Err(format!(
+        "AWS SSO cached session token for profile '{}' was not found; run `aws sso login` to refresh it",
+        profile
+            .session_name
+            .as_deref()
+            .unwrap_or(&profile.account_id)
+    ))
+}
+
+fn sso_profile(
+    env: &dyn EnvSource,
+    native: &NativeConfig,
+    _profile: &str,
+    section: &BTreeMap<String, String>,
+) -> Option<SsoProfile> {
+    let account_id = profile_value(Some(section), "sso_account_id")?;
+    let role_name = profile_value(Some(section), "sso_role_name")?;
+    let session_name = profile_value(Some(section), "sso_session");
+    let config_file = read_ini(&config_path(env));
+    let session_section = session_name.as_deref().and_then(|name| {
+        config_file
+            .get(&format!("sso-session {name}"))
+            .or_else(|| config_file.get(name))
+    });
+    let start_url = profile_value(Some(section), "sso_start_url")
+        .or_else(|| profile_value(session_section, "sso_start_url"))?;
+    let region = profile_value(Some(section), "sso_region")
+        .or_else(|| profile_value(session_section, "sso_region"))
+        .unwrap_or_else(|| resolve_aws_region_with(env, native, ""));
+    let endpoint = clean(env.get("AWS_ENDPOINT_URL_SSO"))
+        .or_else(|| clean(env.get("AWS_SSO_ENDPOINT")))
+        .or_else(|| profile_value(Some(section), "sso_endpoint"))
+        .or_else(|| profile_value(session_section, "sso_endpoint"))
+        .or_else(|| profile_value(session_section, "endpoint_url"));
+    Some(SsoProfile {
+        start_url,
+        session_name,
+        region,
+        account_id,
+        role_name,
+        endpoint,
+    })
+}
+
+fn sso_role_credentials(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    profile: &SsoProfile,
+    now: i64,
+) -> Result<SigCredentials, String> {
+    let token = sso_access_token(env, profile, now)?;
+    let endpoint = profile
+        .endpoint
+        .clone()
+        .unwrap_or_else(|| format!("https://portal.sso.{}.amazonaws.com", profile.region));
+    let endpoint = endpoint.trim_end_matches('/').to_owned();
+    let cache_key = format!(
+        "sso:{}:{}:{}:{}",
+        endpoint,
+        profile.account_id,
+        profile.role_name,
+        sha256_hex(token.as_bytes())
+    );
+    cached(cache_key, now, || {
+        let url = format!(
+            "{endpoint}/federation/credentials?account_id={}&role_name={}",
+            uri_encode(&profile.account_id, true),
+            uri_encode(&profile.role_name, true)
+        );
+        let headers = vec![("x-amz-sso_bearer_token".to_owned(), token.clone())];
+        let response = http.request("GET", &url, &headers, None, STS_TIMEOUT)?;
+        if response.status != 200 {
+            return Err(format!(
+                "AWS SSO GetRoleCredentials failed with HTTP {}",
+                response.status
+            ));
+        }
+        let value: Value = serde_json::from_slice(&response.body)
+            .map_err(|_| "AWS SSO GetRoleCredentials returned invalid JSON".to_owned())?;
+        let credentials = value
+            .get("roleCredentials")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| {
+                "AWS SSO GetRoleCredentials response had no roleCredentials".to_owned()
+            })?;
+        let access_key = credentials
+            .get("accessKeyId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "AWS SSO GetRoleCredentials response had no accessKeyId".to_owned())?
+            .to_owned();
+        let secret_key = credentials
+            .get("secretAccessKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "AWS SSO GetRoleCredentials response had no secretAccessKey".to_owned())?
+            .to_owned();
+        let session_token = credentials
+            .get("sessionToken")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let expires_at = credentials
+            .get("expiration")
+            .and_then(parse_sso_expiration_seconds);
+        Ok(LoadedAwsCredentials {
+            credentials: SigCredentials {
+                access_key,
+                secret_key,
+                session_token,
+            },
+            expires_at,
+            ttl_if_no_expiry: Some(AWS_UNKNOWN_EXPIRY_TTL_SECONDS),
+        })
+    })
 }
 
 fn run_credential_process(command: &str, profile: &str) -> Result<String, String> {
@@ -764,6 +1032,9 @@ fn resolve_named_profile(
             now,
         );
     }
+    if let Some(sso) = sso_profile(env, native, profile, &section) {
+        return sso_role_credentials(env, http, &sso, now);
+    }
     let access = section
         .get("aws_access_key_id")
         .map(|value| value.trim())
@@ -1052,7 +1323,7 @@ fn resolve_aws_auth_with(
             region,
         }),
         Err(_) => Err(
-            "No AWS credentials available for Bedrock. Set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, AWS_PROFILE (shared credentials/config, credential_process, role_arn, or web_identity_token_file), AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, ECS container credentials, or an EC2 instance role, or configure model.api_key / model.credentials / model.profile."
+            "No AWS credentials available for Bedrock. Set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, AWS_PROFILE (shared credentials/config with SSO, credential_process, role_arn, or web_identity_token_file), AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, ECS container credentials, or an EC2 instance role, or configure model.api_key / model.credentials / model.profile."
                 .to_owned(),
         ),
     }
@@ -1481,6 +1752,122 @@ mod tests {
             None,
         );
         assert_eq!(regional.endpoint, "https://sts.us-west-2.amazonaws.com");
+    }
+
+    #[test]
+    fn sso_cache_profile_exchanges_cached_token_and_chains_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let credentials = dir.path().join("credentials");
+        let cache = dir.path().join("sso-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let expires = "2099-01-01T00:00:00Z";
+        std::fs::write(
+            cache.join("token.json"),
+            json!({
+                "startUrl": "https://example.awsapps.com/start",
+                "accessToken": "sso-cache-token-secret",
+                "region": "eu-west-1",
+                "expiresAt": expires
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            "[sso-session hermes]\nsso_start_url = https://example.awsapps.com/start\nsso_region = eu-west-1\nsso_registration_scopes = sso:account:access\n\n[base]\nsso_session = hermes\nsso_account_id = 123456789012\nsso_role_name = Admin\nregion = eu-west-1\n\n[work]\nrole_arn = arn:aws:iam::999999999999:role/cross\nsource_profile = base\nrole_session_name = hermes-sso\n",
+        )
+        .unwrap();
+        std::fs::write(&credentials, "").unwrap();
+        let env = MapEnv::new(&[
+            ("AWS_PROFILE", "work"),
+            ("AWS_CONFIG_FILE", config.to_str().unwrap()),
+            ("AWS_SHARED_CREDENTIALS_FILE", credentials.to_str().unwrap()),
+            ("AWS_SSO_CACHE_DIR", cache.to_str().unwrap()),
+            ("AWS_ENDPOINT_URL_SSO", "http://127.0.0.1:25/sso"),
+            ("AWS_ENDPOINT_URL_STS", "http://127.0.0.1:26/sts"),
+        ]);
+        let http = ScriptedHttp::new(vec![
+            ok_json(json!({
+                "roleCredentials": {
+                    "accessKeyId": "SSOKEY",
+                    "secretAccessKey": "ssosecret",
+                    "sessionToken": "ssotoken",
+                    "expiration": 4102444800000_i64
+                }
+            })),
+            ok_xml(
+                "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>CROSSKEY</AccessKeyId><SecretAccessKey>crosssecret</SecretAccessKey><SessionToken>crosstoken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>",
+            ),
+        ]);
+        let native = NativeConfig {
+            profile: Some("work".to_owned()),
+            region: Some("eu-west-1".to_owned()),
+            ..NativeConfig::default()
+        };
+        let auth =
+            resolve_aws_auth_with(&env, &http, &native, None, "http://127.0.0.1", 3000).unwrap();
+        let (access, secret, token, _) = sig_parts(auth);
+        assert_eq!(access, "CROSSKEY");
+        assert_eq!(secret, "crosssecret");
+        assert_eq!(token.as_deref(), Some("crosstoken"));
+        let requests = http.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, "GET");
+        assert_eq!(
+            requests[0].1,
+            "http://127.0.0.1:25/sso/federation/credentials?account_id=123456789012&role_name=Admin"
+        );
+        assert!(requests[0].2.iter().any(
+            |(key, value)| key == "x-amz-sso_bearer_token" && value == "sso-cache-token-secret"
+        ));
+        assert_eq!(requests[1].1, "http://127.0.0.1:26/sts");
+        assert!(
+            requests[1]
+                .2
+                .iter()
+                .any(|(key, value)| key == "authorization"
+                    && value.starts_with("AWS4-HMAC-SHA256 Credential=SSOKEY/"))
+        );
+        // A second resolve reuses the cached SSO role credentials without another HTTP call.
+        let again =
+            resolve_aws_auth_with(&env, &http, &native, None, "http://127.0.0.1", 3001).unwrap();
+        assert_eq!(sig_parts(again).0, "CROSSKEY");
+        assert_eq!(http.requests().len(), 2);
+
+        // An expired cached token fails closed without echoing the token value.
+        std::fs::write(
+            cache.join("token.json"),
+            json!({
+                "startUrl": "https://example.awsapps.com/start",
+                "accessToken": "expired-sso-secret-token",
+                "region": "eu-west-1",
+                "expiresAt": "1970-01-01T00:00:01Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let legacy_env = MapEnv::new(&[
+            ("AWS_PROFILE", "base"),
+            ("AWS_CONFIG_FILE", config.to_str().unwrap()),
+            ("AWS_SHARED_CREDENTIALS_FILE", credentials.to_str().unwrap()),
+            ("AWS_SSO_CACHE_DIR", cache.to_str().unwrap()),
+            ("AWS_ENDPOINT_URL_SSO", "http://127.0.0.1:25/sso"),
+        ]);
+        let error = resolve_aws_auth_with(
+            &legacy_env,
+            &ScriptedHttp::new(vec![]),
+            &NativeConfig {
+                profile: Some("base".to_owned()),
+                ..NativeConfig::default()
+            },
+            None,
+            "http://127.0.0.1",
+            3002,
+        )
+        .unwrap_err();
+        assert!(error.contains("expired"), "{error}");
+        assert!(!error.contains("expired-sso-secret-token"), "{error}");
     }
 
     #[test]
