@@ -48,6 +48,21 @@ impl std::fmt::Display for ForeignError {
 
 impl std::error::Error for ForeignError {}
 
+/// Normalize a user-supplied source spelling (`claude`, `@codex`, `" Claude "`) to the canonical
+/// `claude` / `codex` key, mirroring upstream's `source.strip().lower().lstrip("@")`.
+pub fn normalize_source(raw: &str) -> Option<&'static str> {
+    match raw
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches('@')
+        .trim()
+    {
+        "claude" | "claude-code" => Some("claude"),
+        "codex" | "codex-cli" => Some("codex"),
+        _ => None,
+    }
+}
+
 pub fn source_label(source: &str) -> &'static str {
     SOURCE_LABELS
         .iter()
@@ -149,9 +164,28 @@ pub struct ForeignRoots {
 }
 
 impl ForeignRoots {
+    /// Explicit roots resolved from the tools' relocation variables (`CLAUDE_CONFIG_DIR` /
+    /// `CODEX_HOME`), with the same `expanduser` and blank-is-unset rules as `_default_root`.
+    /// Unset variables stay `None` so discovery resolves the home default at walk time.
     pub fn from_env() -> Self {
-        Self::default()
+        Self {
+            claude: env_root("claude"),
+            codex: env_root("codex"),
+        }
     }
+}
+
+fn env_root(source: &str) -> Option<PathBuf> {
+    let (env_var, env_subdir) = match source {
+        "claude" => ("CLAUDE_CONFIG_DIR", "projects"),
+        "codex" => ("CODEX_HOME", "sessions"),
+        _ => return None,
+    };
+    std::env::var(env_var)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|value| expand_tilde(&value).join(env_subdir))
 }
 
 fn wrapper_tags() -> &'static Regex {
@@ -185,6 +219,18 @@ pub fn read_json_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Python truthiness for JSON values (upstream checks `if obj.get("isSidechain") or ...`).
+fn json_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|number| number != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+    }
+}
+
 /// Plain text of one content block; tool results, reasoning and unknown types yield nothing.
 fn block_text(block: &Value) -> String {
     match block {
@@ -197,7 +243,11 @@ fn block_text(block: &Value) -> String {
                 .to_owned(),
             Some("tool_use") => format!(
                 "[ran tool: {}]",
-                map.get("name").and_then(Value::as_str).unwrap_or("tool")
+                map.get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("tool")
             ),
             Some("image") => "[image]".to_owned(),
             _ => String::new(),
@@ -308,14 +358,8 @@ pub fn parse_claude_session(path: &Path) -> ParsedForeignSession {
                 }
             }
             Some("user" | "assistant")
-                if !object
-                    .get("isSidechain")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    && !object
-                        .get("isMeta")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false) =>
+                if !json_truthy(object.get("isSidechain"))
+                    && !json_truthy(object.get("isMeta")) =>
             {
                 if cwd.is_none() {
                     cwd = object.get("cwd").and_then(Value::as_str).map(str::to_owned);
@@ -377,8 +421,16 @@ pub fn parse_codex_session(path: &Path) -> ParsedForeignSession {
                 Some("custom_tool_call" | "function_call" | "local_shell_call") => {
                     let name = payload
                         .get("name")
-                        .or_else(|| payload.get("tool"))
                         .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .or_else(|| {
+                            payload
+                                .get("tool")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                        })
                         .unwrap_or("tool");
                     raw_turns.push(("assistant", format!("[ran tool: {name}]")));
                 }
@@ -398,8 +450,8 @@ pub fn parse_codex_session(path: &Path) -> ParsedForeignSession {
 }
 
 pub fn parse_foreign_session(source: &str, path: &Path) -> ParsedForeignSession {
-    match source {
-        "codex" => parse_codex_session(path),
+    match normalize_source(source) {
+        Some("codex") => parse_codex_session(path),
         _ => parse_claude_session(path),
     }
 }
@@ -427,36 +479,45 @@ fn expand_tilde(value: &str) -> PathBuf {
 
 /// Default session store for a source, honoring the tool's own relocation variable.
 fn default_root(source: &str) -> Option<PathBuf> {
-    let (parts, env_var, env_subdir) = match source {
-        "claude" => ((".claude", "projects"), "CLAUDE_CONFIG_DIR", "projects"),
-        "codex" => ((".codex", "sessions"), "CODEX_HOME", "sessions"),
+    let parts = match source {
+        "claude" => (".claude", "projects"),
+        "codex" => (".codex", "sessions"),
         _ => return None,
     };
-    if let Some(override_dir) = std::env::var(env_var)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-    {
-        return Some(expand_tilde(&override_dir).join(env_subdir));
+    if let Some(override_root) = env_root(source) {
+        return Some(override_root);
     }
     home_dir().map(|home| home.join(parts.0).join(parts.1))
 }
 
 /// Candidate paths: claude `*/*.jsonl` (one directory level, top-level files skipped), codex
-/// `rollout-*.jsonl` anywhere below the root.
+/// `rollout-*.jsonl` anywhere below the root. Directory symlinks are not descended (a link could
+/// escape the root or loop); symlinked files are left to `walk_foreign_files`' containment check.
 fn collect_files(dir: &Path, source: &str, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
         let path = entry.path();
-        let Ok(metadata) = fs::metadata(&path) else {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if metadata.is_dir() {
+        let kind = metadata.file_type();
+        if kind.is_dir() {
             if source == "codex" || depth == 0 {
                 collect_files(&path, source, depth + 1, out);
             }
+            continue;
+        }
+        if kind.is_symlink() {
+            // Only a symlink to a regular file is a candidate; a symlinked directory (or a
+            // dangling link) is not descended or read here.
+            if !fs::metadata(&path).is_ok_and(|target| target.is_file()) {
+                continue;
+            }
+        } else if !kind.is_file() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -511,7 +572,7 @@ pub fn walk_foreign_files(source: &str, root: Option<&Path>) -> Vec<(PathBuf, Sy
             found.push((resolved, modified));
         }
     }
-    found.sort_by_key(|item| std::cmp::Reverse(item.1));
+    found.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
     found
 }
 
@@ -559,6 +620,7 @@ pub fn gather_foreign_sessions(
             .mtime
             .partial_cmp(&left.mtime)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.path.cmp(&right.path))
     });
     if limit > 0 {
         sessions.truncate(limit);
@@ -854,6 +916,32 @@ pub fn preview_foreign_session(
     }))
 }
 
+fn title_exists_in_profile(profile_root: &Path, title: &str) -> Result<bool, ForeignError> {
+    let db_path = profile_root.join("sessions.sqlite3");
+    if !db_path.is_file() {
+        return Ok(false);
+    }
+    let connection =
+        crate::connect_existing(&db_path).map_err(|error| ForeignError::Io(error.to_string()))?;
+    let has_table: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_metadata')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !has_table {
+        return Ok(false);
+    }
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_metadata WHERE title = ?1)",
+            [title],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|error| ForeignError::Io(error.to_string()))
+}
+
 /// Import one foreign browser session into this profile (`import_browser_session`).
 /// Idempotent per origin (tool + foreign session id, else tool + path).
 pub async fn import_foreign_browser_session(
@@ -876,7 +964,7 @@ pub async fn import_foreign_browser_session(
     )? {
         return Ok(json!({"session_id": existing, "already_imported": true}));
     }
-    let title = display_title(&parsed, candidate.source);
+    let base_title = display_title(&parsed, candidate.source);
     let cwd = parsed.cwd.filter(|cwd| Path::new(cwd).is_dir());
     let messages: Vec<Message> = parsed.turns.iter().map(ForeignTurn::to_message).collect();
     let origin = Map::from_iter([(
@@ -888,6 +976,22 @@ pub async fn import_foreign_browser_session(
         }),
     )]);
     let id = SessionId::new_interactive();
+    // Titles are globally unique in a profile. Upstream appends the last 12 characters of the
+    // minted session id instead of dropping the imported title on a collision.
+    let title = if title_exists_in_profile(profile_root, &base_title)? {
+        let suffix: String = id
+            .as_str()
+            .chars()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{base_title} ({suffix})")
+    } else {
+        base_title
+    };
     seed_session(
         profile_root.to_path_buf(),
         SeedSession {
@@ -1071,5 +1175,128 @@ mod tests {
         assert_eq!(preview["truncated"], false);
         let error = preview_foreign_session(&profile, Some("short"), &roots).unwrap_err();
         assert!(matches!(error, ForeignError::Invalid(_)));
+    }
+    #[test]
+    fn normalizes_source_spellings_and_tool_name_fallbacks() {
+        assert_eq!(normalize_source(" Claude "), Some("claude"));
+        assert_eq!(normalize_source("@Codex"), Some("codex"));
+        assert_eq!(normalize_source("@claude-code"), Some("claude"));
+        assert_eq!(normalize_source("gemini"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude.jsonl");
+        fs::write(
+            &claude,
+            concat!(
+                r#"{"type":"user","isSidechain":"yes","message":{"role":"user","content":"sidechain should skip"}}"#,
+                "\n",
+                r#"{"type":"user","isMeta":1,"message":{"role":"user","content":"meta should skip"}}"#,
+                "\n",
+                r#"{"type":"user","message":{"role":"user","content":"question"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"tool_use","name":""}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let parsed = parse_claude_session(&claude);
+        assert_eq!(parsed.turns.len(), 2);
+        assert_eq!(parsed.turns[0].content, "question");
+        assert_eq!(parsed.turns[1].content, "answer\n\n[ran tool: tool]");
+        let codex = dir.path().join("rollout-codex.jsonl");
+        fs::write(
+            &codex,
+            r#"{"type":"response_item","payload":{"type":"function_call","name":""}}"#,
+        )
+        .unwrap();
+        let parsed = parse_foreign_session("@CODEX", &codex);
+        assert_eq!(parsed.turns.len(), 2);
+        assert_eq!(parsed.turns[0].role, "user");
+        assert_eq!(parsed.turns[1].content, "[ran tool: tool]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_does_not_descend_directory_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("codex");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("rollout-escape.jsonl"), "{}\n").unwrap();
+        fs::write(root.join("real/rollout-ok.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape-dir")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("loop-dir")).unwrap();
+        let found = walk_foreign_files("codex", Some(&root));
+        let names: Vec<_> = found
+            .iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["rollout-ok.jsonl"], "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn browser_import_disambiguates_a_taken_title_with_the_session_id_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_root = dir.path().join("claude");
+        let project = claude_root.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("session.jsonl"),
+            concat!(
+                r#"{"type":"user","cwd":"/tmp","sessionId":"s-1","message":{"role":"user","content":"Question one"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"role":"assistant","content":"Answer one"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let roots = ForeignRoots {
+            claude: Some(claude_root),
+            codex: Some(dir.path().join("codex")),
+        };
+        let page = list_foreign_sessions(Some("claude"), 0, 25, &roots).unwrap();
+        let handle = page["sessions"][0]["id"].as_str().unwrap().to_owned();
+        let profile = dir.path().join("profile");
+        seed_session(
+            profile.clone(),
+            SeedSession {
+                id: SessionId::new_interactive(),
+                source: "cli".to_owned(),
+                cwd: None,
+                title: Some("Question one".to_owned()),
+                model: None,
+                provider: None,
+                parent_session_id: None,
+                system_prompt: None,
+                messages: vec![Message::User {
+                    content: "existing".to_owned(),
+                }],
+                origin_json: None,
+                profile_name: None,
+            },
+        )
+        .await
+        .unwrap();
+        let imported = import_foreign_browser_session(&profile, Some(&handle), &roots, None)
+            .await
+            .unwrap();
+        let id = imported["session_id"].as_str().unwrap();
+        let connection = rusqlite::Connection::open(profile.join("sessions.sqlite3")).unwrap();
+        let title: String = connection
+            .query_row(
+                "SELECT title FROM session_metadata WHERE session_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let suffix: String = id
+            .chars()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert_eq!(title, format!("Question one ({suffix})"));
     }
 }

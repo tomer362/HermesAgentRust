@@ -6,8 +6,8 @@
 //! interactive confirmation). The importer is deliberately bounded: instructions/memories, skills,
 //! MCP servers (secret-looking env/headers stripped), permission allow/deny rules, a main model
 //! pin, OpenClaw's allowlisted secrets behind `--migrate-secrets`, and an `import-sync.json`
-//! registration for Claude Code / Codex / Cursor. Grok Bot routines and OpenBot's SQLite database
-//! remain explicit gaps.
+//! registration for Claude Code / Codex / Cursor, plus Grok Bot's scheduled/event routine
+//! import. OpenBot's SQLite database remains an explicit gap.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -78,7 +78,7 @@ pub const IMPORT_SOURCES: [ImportSource; 6] = [
     },
 ];
 
-const OPENCLAW_ALLOWED_ENV: [&str; 10] = [
+const OPENCLAW_ALLOWED_ENV: [&str; 12] = [
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -89,6 +89,8 @@ const OPENCLAW_ALLOWED_ENV: [&str; 10] = [
     "ELEVENLABS_API_KEY",
     "TELEGRAM_BOT_TOKEN",
     "VOICE_TOOLS_OPENAI_KEY",
+    "BRAVE_API_KEY",
+    "HERMES_GATEWAY_TOKEN",
 ];
 
 fn home_dir() -> Option<PathBuf> {
@@ -250,6 +252,13 @@ struct SkillImport {
     source: SkillSource,
 }
 
+struct ScheduledRoutine {
+    name: String,
+    schedule: String,
+    prompt: String,
+    timezone: Option<String>,
+}
+
 #[derive(Default)]
 struct ImportPlan {
     label: &'static str,
@@ -265,6 +274,9 @@ struct ImportPlan {
     mcp_servers: BTreeMap<String, Value>,
     env_values: BTreeMap<String, String>,
     skills: Vec<SkillImport>,
+    routines: Vec<ScheduledRoutine>,
+    event_routine_notes: BTreeMap<String, String>,
+    activate_routines: bool,
     warnings: Vec<String>,
     stripped_secrets: Vec<String>,
     digest_source: Option<String>,
@@ -761,6 +773,303 @@ fn json_text<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .filter(|text| !text.is_empty())
 }
 
+fn provider_env_name(provider: &str) -> Option<&'static str> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "deepseek" => Some("DEEPSEEK_API_KEY"),
+        "gemini" | "google" => Some("GEMINI_API_KEY"),
+        "zai" => Some("ZAI_API_KEY"),
+        "minimax" => Some("MINIMAX_API_KEY"),
+        "elevenlabs" => Some("ELEVENLABS_API_KEY"),
+        _ => None,
+    }
+}
+
+/// Env lookup map for OpenClaw template/SecretRef resolution: `~/.openclaw/.env` then the
+/// config's `env` / `env.vars` sub-objects (config values fill gaps).
+fn openclaw_env_map(config: &Value, source: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(text) = fs::read_to_string(source.join(".env")) {
+        for (key, value) in hermes_config::credentials::parse_env_map(&text) {
+            if !value.trim().is_empty() {
+                map.insert(key, value.trim().to_owned());
+            }
+        }
+    }
+    if let Some(env) = config.get("env") {
+        for object in [env.as_object(), env.get("vars").and_then(Value::as_object)]
+            .into_iter()
+            .flatten()
+        {
+            for (key, value) in object {
+                if let Some(value) = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    map.insert(key.clone(), value.to_owned());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn expand_openclaw_env(text: &str, env_map: &BTreeMap<String, String>) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after.find('}')?;
+        let name = after[..end].trim();
+        let value = env_map
+            .get(name)
+            .cloned()
+            .or_else(|| std::env::var(name).ok())
+            .filter(|value| !value.trim().is_empty())?;
+        out.push_str(value.trim());
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn resolve_openclaw_secret(
+    value: &Value,
+    env_map: &BTreeMap<String, String>,
+    plan: &mut ImportPlan,
+    label: &str,
+) -> Option<String> {
+    let value = match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.contains("${") {
+                match expand_openclaw_env(trimmed, env_map) {
+                    Some(expanded) if !expanded.trim().is_empty() => expanded,
+                    _ => {
+                        plan.warnings.push(format!(
+                            "{label}: environment template could not be resolved"
+                        ));
+                        return None;
+                    }
+                }
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Value::Object(map) => {
+            let source = map
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if source != "env" {
+                plan.warnings.push(format!(
+                    "{label}: SecretRef source '{source}' cannot be resolved automatically"
+                ));
+                return None;
+            }
+            let id = map
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?;
+            match env_map
+                .get(id)
+                .cloned()
+                .or_else(|| std::env::var(id).ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                Some(value) => value,
+                None => {
+                    plan.warnings
+                        .push(format!("{label}: SecretRef env '{id}' is not set"));
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    };
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn collect_auth_profile_secrets(value: &Value, out: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let upper = key.to_ascii_uppercase();
+                if OPENCLAW_ALLOWED_ENV.contains(&upper.as_str())
+                    && let Some(text) = child
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                {
+                    out.push((upper, text.to_owned()));
+                    continue;
+                }
+                if let Some(env_name) = provider_env_name(key) {
+                    let credential = match child {
+                        Value::String(text) if !text.trim().is_empty() => {
+                            Some(text.trim().to_owned())
+                        }
+                        Value::Object(block) => {
+                            ["key", "apiKey", "api_key", "token", "access_token"]
+                                .iter()
+                                .find_map(|field| {
+                                    block
+                                        .get(*field)
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|text| !text.is_empty())
+                                        .map(str::to_owned)
+                                })
+                        }
+                        _ => None,
+                    };
+                    if let Some(credential) = credential {
+                        out.push((env_name.to_owned(), credential));
+                        continue;
+                    }
+                }
+                collect_auth_profile_secrets(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_auth_profile_secrets(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_exec_patterns(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) if !text.trim().is_empty() => out.push(text.trim().to_owned()),
+        Value::Array(items) => {
+            for item in items {
+                collect_exec_patterns(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for field in ["pattern", "prefix", "command"] {
+                if let Some(text) = map
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    out.push(text.to_owned());
+                }
+            }
+            for field in [
+                "allowlist",
+                "allow",
+                "approved",
+                "commands",
+                "entries",
+                "approvals",
+                "exec",
+                "rules",
+                "policy",
+                "permissions",
+            ] {
+                if let Some(child) = map.get(field)
+                    && !child.is_null()
+                {
+                    collect_exec_patterns(child, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn openclaw_tts_updates(config: &Value, updates: &mut Vec<(String, Value)>) {
+    let mut providers: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(map) = config
+        .pointer("/messages/tts/providers")
+        .or_else(|| config.pointer("/talk/providers"))
+        .and_then(Value::as_object)
+    {
+        for (provider, block) in map {
+            providers.insert(provider.to_ascii_lowercase(), block.clone());
+        }
+    }
+    let flat = config.pointer("/messages/tts").and_then(Value::as_object);
+    if let Some(flat) = flat {
+        for provider in ["elevenlabs", "openai", "edge", "microsoft"] {
+            if let Some(value) = flat.get(provider)
+                && value.is_object()
+            {
+                providers
+                    .entry(provider.to_owned())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        if let Some(provider) = flat
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+        {
+            updates.push((
+                "tts.provider".to_owned(),
+                json!(provider.to_ascii_lowercase()),
+            ));
+        }
+    }
+    let value_of = |block: &Value, keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|key| {
+            block
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    if let Some(block) = providers.get("elevenlabs") {
+        if let Some(voice) = value_of(block, &["voiceId", "voice_id", "voice"]) {
+            updates.push(("tts.elevenlabs.voice_id".to_owned(), json!(voice)));
+        }
+        if let Some(model) = value_of(block, &["modelId", "model_id", "model"]) {
+            updates.push(("tts.elevenlabs.model_id".to_owned(), json!(model)));
+        }
+        if !updates.iter().any(|(key, _)| key == "tts.provider") {
+            updates.push(("tts.provider".to_owned(), json!("elevenlabs")));
+        }
+    }
+    if let Some(block) = providers.get("openai") {
+        if let Some(model) = value_of(block, &["model", "modelId", "model_id"]) {
+            updates.push(("tts.openai.model".to_owned(), json!(model)));
+        }
+        if let Some(voice) = value_of(block, &["voice", "voiceId", "voice_id"]) {
+            updates.push(("tts.openai.voice".to_owned(), json!(voice)));
+        }
+        if !updates.iter().any(|(key, _)| key == "tts.provider") {
+            updates.push(("tts.provider".to_owned(), json!("openai")));
+        }
+    }
+    if let Some(block) = providers.get("edge").or_else(|| providers.get("microsoft"))
+        && let Some(voice) = value_of(block, &["voice", "voiceId", "voice_id"])
+    {
+        updates.push(("tts.edge.voice".to_owned(), json!(voice)));
+        if !updates.iter().any(|(key, _)| key == "tts.provider") {
+            updates.push(("tts.provider".to_owned(), json!("edge")));
+        }
+    }
+}
+
 fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
     let source = plan.source.clone();
     let config_path = ["openclaw.json", "clawdbot.json", "moltbot.json"]
@@ -778,7 +1087,24 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
     let workspace = ["workspace", "workspace-main", "workspace.default"]
         .iter()
         .map(|name| source.join(name))
-        .find(|path| path.is_dir());
+        .find(|path| path.is_dir())
+        .or_else(|| {
+            fs::read_dir(&source).ok().and_then(|entries| {
+                let mut candidates: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.is_dir()
+                            && path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| name.starts_with("workspace-"))
+                    })
+                    .collect();
+                candidates.sort();
+                candidates.into_iter().next()
+            })
+        });
     if let Some(workspace) = &workspace {
         if let Ok(soul) = fs::read_to_string(workspace.join("SOUL.md"))
             && !soul.trim().is_empty()
@@ -812,6 +1138,19 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
     if let Some(home) = home_dir() {
         collect_skills_from(plan, &home.join(".agents/skills"), None);
     }
+    let env_map = openclaw_env_map(&config, &source);
+    // Exec approvals allowlist (`exec-approvals.json`).
+    if let Some(approvals) = read_json_optional(&source.join("exec-approvals.json"), plan) {
+        let mut patterns = Vec::new();
+        collect_exec_patterns(&approvals, &mut patterns);
+        for pattern in patterns {
+            if !plan.allowlist.contains(&pattern) {
+                plan.allowlist.push(pattern);
+            }
+        }
+    }
+    // TTS settings (canonical providers map, talk fallback, legacy flat keys).
+    openclaw_tts_updates(&config, &mut plan.config_updates);
     // Model mapping (`agents.defaults.model` string or `{primary}` object).
     let model_raw = config
         .pointer("/agents/defaults/model")
@@ -951,16 +1290,9 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
     }
     // Allowlisted secrets behind --migrate-secrets.
     let mut secret_candidates: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(env) = config.get("env") {
-        let sources = [env.get("vars").and_then(Value::as_object), env.as_object()];
-        for source in sources.into_iter().flatten() {
-            for name in OPENCLAW_ALLOWED_ENV {
-                if let Some(value) = source.get(name).and_then(Value::as_str)
-                    && !value.trim().is_empty()
-                {
-                    secret_candidates.insert(name.to_owned(), value.trim().to_owned());
-                }
-            }
+    for (key, value) in &env_map {
+        if OPENCLAW_ALLOWED_ENV.contains(&key.as_str()) {
+            secret_candidates.insert(key.clone(), value.clone());
         }
     }
     if let Some(providers) = config
@@ -968,43 +1300,92 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
         .and_then(Value::as_object)
     {
         for (provider, block) in providers {
-            let Some(api_key) = block.get("apiKey").and_then(Value::as_str) else {
+            let Some(key_name) = provider_env_name(provider) else {
                 continue;
             };
-            let key_name = match provider.to_ascii_lowercase().as_str() {
-                "openrouter" => "OPENROUTER_API_KEY",
-                "openai" => "OPENAI_API_KEY",
-                "anthropic" => "ANTHROPIC_API_KEY",
-                "deepseek" => "DEEPSEEK_API_KEY",
-                "gemini" | "google" => "GEMINI_API_KEY",
-                "zai" => "ZAI_API_KEY",
-                "minimax" => "MINIMAX_API_KEY",
-                "elevenlabs" => "ELEVENLABS_API_KEY",
-                _ => continue,
+            let Some(raw) = block.get("apiKey") else {
+                continue;
             };
-            if !api_key.trim().is_empty() {
-                secret_candidates.insert(key_name.to_owned(), api_key.trim().to_owned());
+            if let Some(api_key) = resolve_openclaw_secret(
+                raw,
+                &env_map,
+                plan,
+                &format!("models.providers.{provider}.apiKey"),
+            ) {
+                secret_candidates.insert(key_name.to_owned(), api_key);
             }
         }
     }
-    if let Some(token) = config
-        .pointer("/channels/telegram/botToken")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            config
-                .pointer("/channels/telegram/accounts/default/botToken")
-                .and_then(Value::as_str)
-        })
-        .filter(|token| !token.trim().is_empty())
-    {
-        secret_candidates.insert("TELEGRAM_BOT_TOKEN".to_owned(), token.trim().to_owned());
+    for pointer in [
+        "/channels/telegram/botToken",
+        "/channels/telegram/accounts/default/botToken",
+    ] {
+        if let Some(raw) = config.pointer(pointer)
+            && let Some(token) = resolve_openclaw_secret(raw, &env_map, plan, pointer)
+        {
+            secret_candidates.insert("TELEGRAM_BOT_TOKEN".to_owned(), token);
+        }
     }
-    if let Ok(env_text) = fs::read_to_string(source.join(".env")) {
-        let parsed = hermes_config::credentials::parse_env_map(&env_text);
-        for name in OPENCLAW_ALLOWED_ENV {
-            if let Some(value) = parsed.get(name).filter(|value| !value.trim().is_empty()) {
-                secret_candidates.insert(name.to_owned(), value.trim().to_owned());
-            }
+    for (key_name, pointers) in [
+        (
+            "DISCORD_BOT_TOKEN",
+            vec![
+                "/channels/discord/token",
+                "/channels/discord/accounts/default/token",
+            ],
+        ),
+        (
+            "SLACK_BOT_TOKEN",
+            vec![
+                "/channels/slack/botToken",
+                "/channels/slack/accounts/default/botToken",
+            ],
+        ),
+        (
+            "SLACK_APP_TOKEN",
+            vec![
+                "/channels/slack/appToken",
+                "/channels/slack/accounts/default/appToken",
+            ],
+        ),
+        (
+            "MATRIX_ACCESS_TOKEN",
+            vec![
+                "/channels/matrix/accessToken",
+                "/channels/matrix/accounts/default/accessToken",
+            ],
+        ),
+        (
+            "MATTERMOST_BOT_TOKEN",
+            vec![
+                "/channels/mattermost/botToken",
+                "/channels/mattermost/accounts/default/botToken",
+            ],
+        ),
+    ] {
+        if let Some(raw) = pointers.iter().find_map(|pointer| config.pointer(pointer))
+            && let Some(token) = resolve_openclaw_secret(raw, &env_map, plan, key_name)
+        {
+            secret_candidates.insert(key_name.to_owned(), token);
+        }
+    }
+    for (key_name, pointer) in [
+        ("BRAVE_API_KEY", "/tools/web/search/brave/apiKey"),
+        ("HERMES_GATEWAY_TOKEN", "/gateway/auth/token"),
+    ] {
+        if let Some(raw) = config.pointer(pointer)
+            && let Some(token) = resolve_openclaw_secret(raw, &env_map, plan, pointer)
+        {
+            secret_candidates.insert(key_name.to_owned(), token);
+        }
+    }
+    if let Ok(text) = fs::read_to_string(source.join("agents/main/agent/auth-profiles.json"))
+        && let Ok(value) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+    {
+        let mut found = Vec::new();
+        collect_auth_profile_secrets(&value, &mut found);
+        for (key_name, credential) in found {
+            secret_candidates.entry(key_name).or_insert(credential);
         }
     }
     if args.migrate_secrets {
@@ -1075,6 +1456,117 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+fn routine_schedule_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        Value::Object(map) => {
+            for key in ["cron", "expr", "expression", "cron_expression"] {
+                if let Some(text) = map
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    return Some(text.to_owned());
+                }
+            }
+            if let Some(text) = map
+                .get("interval")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                return Some(if text.to_ascii_lowercase().starts_with("every ") {
+                    text.to_owned()
+                } else {
+                    format!("every {text}")
+                });
+            }
+            if let Some(minutes) = map.get("interval_minutes").and_then(Value::as_i64)
+                && minutes > 0
+            {
+                return Some(format!("every {minutes}m"));
+            }
+            if let Some(text) = map
+                .get("every")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                return Some(format!("every {text}"));
+            }
+            map.get("schedule").and_then(routine_schedule_value)
+        }
+        _ => None,
+    }
+}
+
+fn routine_schedule(routine: &Value) -> Option<String> {
+    routine
+        .get("schedule")
+        .and_then(routine_schedule_value)
+        .or_else(|| {
+            routine
+                .get("when")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+fn routine_name(routine: &Value, index: usize) -> String {
+    json_text(routine, &["name", "title", "id"])
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Grok Bot routine {}", index + 1))
+}
+
+fn routine_prompt(routine: &Value, name: &str) -> String {
+    json_text(
+        routine,
+        &[
+            "prompt",
+            "instruction",
+            "instructions",
+            "task",
+            "message",
+            "description",
+            "content",
+        ],
+    )
+    .map(str::to_owned)
+    .unwrap_or_else(|| name.to_owned())
+}
+
+fn routine_timezone(routine: &Value) -> Option<String> {
+    json_text(routine, &["timezone", "time_zone", "tz"]).map(str::to_owned)
+}
+
+fn slug(text: &str) -> String {
+    let mut out = String::new();
+    let mut separator = false;
+    for ch in text.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if separator && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch);
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    if out.is_empty() {
+        "grok-bot".to_owned()
+    } else {
+        out
+    }
+}
+
+fn compact_json(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
 fn build_grok_bot(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
     if !plan.source.is_file() {
         bail!(
@@ -1131,19 +1623,58 @@ fn build_grok_bot(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
             add_mcp_map(plan, map);
         }
     }
-    let routines_warning = if args.activate_routines {
-        "Grok Bot routine(s) are not imported by this bounded port (--activate-routines ignored)"
-    } else {
-        "Grok Bot routine(s) are not imported by this bounded port; they stay in Grok Bot"
-    };
-    if let Some(routines) = data
+    plan.activate_routines = args.activate_routines;
+    let bot_name = json_text(data, &["name", "bot_name", "title"])
+        .or_else(|| {
+            data.get("bot")
+                .and_then(|bot| json_text(bot, &["name", "title"]))
+        })
+        .or_else(|| args.bots.first().map(String::as_str))
+        .unwrap_or("grok-bot")
+        .to_owned();
+    let routine_source = data
         .get("routines")
         .or_else(|| data.get("scheduled_routines"))
-        .and_then(Value::as_array)
-        .filter(|routines| !routines.is_empty())
-    {
-        plan.warnings
-            .push(format!("{} {routines_warning}", routines.len()));
+        .or_else(|| data.get("event_routines"))
+        .or_else(|| {
+            data.get("bot").and_then(|bot| {
+                bot.get("routines")
+                    .or_else(|| bot.get("scheduled_routines"))
+            })
+        });
+    if let Some(routines) = routine_source.and_then(Value::as_array) {
+        let event_path = format!("grok-bot-import/{}-event-routines.md", slug(&bot_name));
+        for (index, routine) in routines.iter().enumerate() {
+            let name = routine_name(routine, index);
+            let prompt = routine_prompt(routine, &name);
+            if let Some(schedule) = routine_schedule(routine) {
+                plan.routines.push(ScheduledRoutine {
+                    name,
+                    schedule,
+                    prompt,
+                    timezone: routine_timezone(routine),
+                });
+            } else {
+                let trigger = routine
+                    .get("trigger")
+                    .or_else(|| routine.get("event"))
+                    .or_else(|| routine.get("event_type"))
+                    .or_else(|| routine.get("events"))
+                    .or_else(|| routine.get("on"))
+                    .or_else(|| routine.get("webhook"));
+                let section = format!(
+                    "## {name}\n\nTrigger: {}\n\nInstruction: {}\n\n",
+                    trigger
+                        .map(compact_json)
+                        .unwrap_or_else(|| "unspecified".to_owned()),
+                    prompt.trim()
+                );
+                plan.event_routine_notes
+                    .entry(event_path.clone())
+                    .and_modify(|existing| existing.push_str(&section))
+                    .or_insert_with(|| format!("# {bot_name} event routines\n\n{section}"));
+            }
+        }
     }
     if let Some(skills) = data.get("skills").and_then(Value::as_array) {
         for skill in skills {
@@ -1390,6 +1921,21 @@ fn print_preview(plan: &ImportPlan) {
     }
     for skill in &plan.skills {
         println!("  \u{2713} skill: {}", skill.name);
+    }
+    for routine in &plan.routines {
+        println!(
+            "  \u{2713} routine: {} ({}){}",
+            routine.name,
+            routine.schedule,
+            if plan.activate_routines {
+                ""
+            } else {
+                " [paused]"
+            }
+        );
+    }
+    for path in plan.event_routine_notes.keys() {
+        println!("  \u{2713} event routines note: {path}");
     }
     if !plan.env_values.is_empty() {
         println!(
@@ -1669,6 +2215,57 @@ fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
             (serde_json::to_string_pretty(&Value::Object(manifest))? + "\n").as_bytes(),
         )?;
         temp.persist(&manifest_path).map_err(|error| error.error)?;
+    }
+    for (relative, content) in &plan.event_routine_notes {
+        let Some(relative_path) = safe_relative_path(relative) else {
+            warnings.push(format!(
+                "skipped unsafe event routine note path '{relative}'"
+            ));
+            continue;
+        };
+        let target = root.join(relative_path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut temp =
+            tempfile::NamedTempFile::new_in(target.parent().unwrap_or_else(|| Path::new(".")))?;
+        temp.write_all(content.as_bytes())?;
+        temp.persist(&target).map_err(|error| error.error)?;
+    }
+    for routine in &plan.routines {
+        let request = crate::cron_edit::CreateRequest {
+            schedule: routine.schedule.clone(),
+            prompt: Some(routine.prompt.clone()),
+            name: Some(routine.name.clone()),
+            deliver: Some("local".to_owned()),
+            repeat: None,
+            paused: !plan.activate_routines,
+            paused_reason: (!plan.activate_routines)
+                .then(|| "Imported from Grok Bot; review before enabling.".to_owned()),
+            timezone: routine.timezone.clone(),
+            grace_minutes: None,
+            catch_up: None,
+            wrap_response: None,
+            model: None,
+            provider: None,
+            pinned: false,
+            skills: Vec::new(),
+            script: None,
+            no_agent: false,
+            monitor_script: None,
+            monitor_url: None,
+            workdir: None,
+            interpreter: None,
+            continuity: false,
+            failure_deliver: None,
+            reasoning_effort: None,
+        };
+        if let Err(error) = crate::cron_edit::create(root, request) {
+            warnings.push(format!(
+                "routine '{}' could not be created: {error}",
+                routine.name
+            ));
+        }
     }
     println!(
         "\u{2713} Imported {} setup into {} ({} memory, {} user, {} MCP server(s), {} skill(s))",

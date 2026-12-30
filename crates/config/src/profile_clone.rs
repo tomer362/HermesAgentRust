@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -142,6 +142,112 @@ fn copy_one(from: &Path, to: &Path, private: bool) -> Result<()> {
     }
 }
 
+/// Target of an NTFS directory junction on Windows, else `None`. A junction is a reparse point
+/// that looks like a directory to `symlink_metadata`; copying it as a plain tree would duplicate
+/// external skills (a second same-named candidate) or walk out of the profile root.
+#[cfg(windows)]
+pub(crate) fn junction_target(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return None;
+    }
+    let file_type = metadata.file_type();
+    let target = fs::read_link(path).ok()?;
+    let text = target.to_string_lossy();
+    // Junction substitute names come back in the `\\?\` / `\??\` verbatim namespace even
+    // when Rust reports the reparse point as a directory symlink.
+    let verbatim = text.starts_with(r"\\?\") || text.starts_with(r"\??\");
+    if !verbatim && (file_type.is_symlink() || !file_type.is_dir()) {
+        return None;
+    }
+    Some(strip_verbatim_prefix(&target))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn junction_target(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\??\UNC\"))
+    {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix(r"\??\"))
+    {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(not(windows))]
+fn create_junction(_target: &Path, _destination: &Path) -> io::Result<()> {
+    Err(io::Error::other("junctions are only supported on Windows"))
+}
+
+/// Re-create an NTFS directory junction without unsafe WinAPI calls (`mklink /J` is the built-in
+/// tool and does not require the symlink privilege).
+#[cfg(windows)]
+fn create_junction(target: &Path, destination: &Path) -> io::Result<()> {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(destination)
+        .arg(target)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "could not create junction {} -> {}",
+            destination.display(),
+            target.display()
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn recreate_link(from: &Path, to: &Path) -> io::Result<()> {
+    let target = fs::read_link(from)?;
+    std::os::unix::fs::symlink(target, to)
+}
+
+#[cfg(windows)]
+fn recreate_link(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+    let target = fs::read_link(from)?;
+    let metadata = fs::symlink_metadata(from)?;
+    let is_dir = metadata.file_type().is_symlink_dir()
+        || metadata.file_type().is_dir()
+        || fs::metadata(from).is_ok_and(|meta| meta.is_dir());
+    if !is_dir {
+        return std::os::windows::fs::symlink_file(&target, to);
+    }
+    match std::os::windows::fs::symlink_dir(&target, to) {
+        Ok(()) => Ok(()),
+        Err(symlink_error) => {
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                from.parent().unwrap_or_else(|| Path::new(".")).join(target)
+            };
+            create_junction(&resolved, to).map_err(|_| symlink_error)
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn recreate_link(_from: &Path, _to: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Recursive copy that preserves symlinks (`copytree(symlinks=True)`), skips entries `ignore`
 /// rejects and special files, and keeps permissions. `ignore(depth, dir, name)` runs on the
 /// source side; `root_private` names the root files created owner-only.
@@ -176,8 +282,10 @@ fn copy_tree(
             continue;
         }
         let to = destination.join(&name);
-        let kind = fs::symlink_metadata(&from)?.file_type();
-        if kind.is_symlink() {
+        let metadata = fs::symlink_metadata(&from)?;
+        let kind = metadata.file_type();
+        let junction = junction_target(&from);
+        if kind.is_symlink() || junction.is_some() {
             if materialize_root && depth == 0 && MATERIALIZE.contains(&name.as_str()) {
                 // Resolve in the source: a relative link names a path from there; a dangling
                 // one is dropped.
@@ -188,12 +296,21 @@ fn copy_tree(
                 }
                 continue;
             }
-            #[cfg(unix)]
-            {
-                let target = fs::read_link(&from)?;
-                std::os::unix::fs::symlink(target, &to)
-                    .with_context(|| format!("link {}", to.display()))?;
+            if let Some(target) = junction {
+                // A junctioned skill stays a link to its external original; a dangling junction
+                // is skipped without failing the clone, matching upstream `_copytree_keep_junctions`.
+                if target.is_dir()
+                    && let Err(error) = create_junction(&target, &to)
+                {
+                    eprintln!(
+                        "clone: skipped junction {} -> {} ({error})",
+                        from.display(),
+                        target.display()
+                    );
+                }
+                continue;
             }
+            recreate_link(&from, &to).with_context(|| format!("link {}", to.display()))?;
         } else if kind.is_dir() {
             copy_tree(&from, &to, depth + 1, ignore, materialize_root)?;
             if let Ok(metadata) = fs::metadata(&from) {
