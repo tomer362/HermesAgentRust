@@ -187,8 +187,16 @@ def register(ctx):
     let payload: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(payload["count"], 1, "{payload}");
     let redacted = payload["redacted"].as_str().unwrap();
-    assert!(!redacted.contains("zzhostpat-"), "{redacted}");
-    assert!(redacted.contains("..."), "{redacted}");
+    assert!(!redacted.contains(&"A".repeat(24)), "{redacted}");
+    assert!(redacted.contains("«redacted:"), "{redacted}");
+    let errors = host.unload_plugin("redactor").await.unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(host.loaded_plugins().await.is_empty());
+    let token = format!("zzhostpat-{}", "A".repeat(24));
+    assert_eq!(
+        hermes_tools::redact::redact_sensitive_text(&format!("token {token}"), true),
+        format!("token {token}")
+    );
     hermes_tools::redact::reset_plugin_redaction_patterns();
     host.shutdown().await;
 }
@@ -1432,4 +1440,80 @@ def register(ctx):
     if let Some(loaded) = loaded {
         loaded.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn worker_capability_probing_redact_text_and_unload_cleanup() {
+    let config = json!({
+        "plugins": {
+            "isolation": "host",
+            "enabled": ["caps"],
+            "entries": {
+                "caps": {
+                    "granted_capabilities": ["llm.model_override"],
+                    "allow_platform_actions": true,
+                }
+            }
+        }
+    });
+    let temp = write_profile(&config);
+    let init = r#"
+import json
+
+def register(ctx):
+    def report(args):
+        return json.dumps({
+            "granted": ctx.has_capability("llm.model_override"),
+            "legacy": ctx.has_capability("gateway.platform_actions"),
+            "denied": ctx.has_capability("tools.override"),
+            "unknown": ctx.has_capability("nonsense.capability"),
+            "empty": ctx.has_capability(""),
+        })
+    ctx.register_tool(
+        name="report",
+        toolset="caps",
+        schema={"name": "report", "description": "report", "parameters": {"type": "object", "properties": {}}},
+        handler=report,
+        effect="read_only",
+    )
+    def scrub(args):
+        return ctx.redact_text(
+            "url postgres://user:supersecret@db/app?password=querysecret and token ghp_" + "C" * 36
+        )
+    ctx.register_tool(
+        name="scrub",
+        toolset="caps",
+        schema={"name": "scrub", "description": "scrub", "parameters": {"type": "object", "properties": {}}},
+        handler=scrub,
+        effect="read_only",
+    )
+"#;
+    write_plugin(
+        temp.path(),
+        "caps",
+        "name: caps\nversion: 1.0.0\ndescription: caps\n",
+        init,
+    );
+    hermes_tools::redact::reset_plugin_redaction_patterns();
+    let host = load_host(temp.path(), &config, default_options(temp.path(), &config)).await;
+    let report: Value =
+        serde_json::from_str(&host.call_tool("caps", "report", &json!({})).await.unwrap()).unwrap();
+    assert_eq!(report["granted"], true, "{report}");
+    assert_eq!(report["legacy"], true, "{report}");
+    assert_eq!(report["denied"], false, "{report}");
+    assert_eq!(report["unknown"], false, "{report}");
+    assert_eq!(report["empty"], false, "{report}");
+
+    let scrubbed = host.call_tool("caps", "scrub", &json!({})).await.unwrap();
+    assert!(!scrubbed.contains("supersecret"), "{scrubbed}");
+    assert!(!scrubbed.contains("querysecret"), "{scrubbed}");
+    assert!(!scrubbed.contains(&"C".repeat(20)), "{scrubbed}");
+    assert!(scrubbed.contains("«redacted:"), "{scrubbed}");
+
+    let errors = host.unload_plugin("caps").await.unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(host.loaded_plugins().await.is_empty());
+    assert!(host.call_tool("caps", "report", &json!({})).await.is_err());
+    hermes_tools::redact::reset_plugin_redaction_patterns();
+    host.shutdown().await;
 }

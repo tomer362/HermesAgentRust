@@ -40,6 +40,11 @@ fn bounded_value(value: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(bounded_value).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
+                .filter(|(key, _)| {
+                    !REDACTED_FIELDS
+                        .iter()
+                        .any(|redacted| redacted.eq_ignore_ascii_case(key))
+                })
                 .map(|(key, value)| (key.clone(), bounded_value(value)))
                 .collect(),
         ),
@@ -59,8 +64,26 @@ fn log_with_limits(
     max_bytes: u64,
     backup_count: usize,
 ) {
+    log_with_limits_at(
+        root,
+        event,
+        fields,
+        max_bytes,
+        backup_count,
+        chrono::Utc::now(),
+    );
+}
+
+fn log_with_limits_at(
+    root: &Path,
+    event: &str,
+    fields: &[(&str, Value)],
+    max_bytes: u64,
+    backup_count: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) {
     let mut entry = Map::new();
-    entry.insert("ts".to_owned(), json!(chrono::Utc::now().to_rfc3339()));
+    entry.insert("ts".to_owned(), json!(now.to_rfc3339()));
     entry.insert("event".to_owned(), json!(event));
     for (key, value) in fields {
         if REDACTED_FIELDS
@@ -198,5 +221,41 @@ mod tests {
         }
         assert!(!path.with_file_name("dashboard-auth.log.4").exists());
         assert!(fs::metadata(&path).unwrap().len() < 2000);
+    }
+
+    #[test]
+    fn nested_token_keys_are_dropped_and_timestamp_is_injectable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fixed = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        log_with_limits_at(
+            root,
+            "session_rejected",
+            &[
+                ("reason", json!("expired")),
+                (
+                    "nested",
+                    json!({
+                        "access_token": "nested-secret",
+                        "refresh_token": "nested-refresh",
+                        "keep": "ok",
+                        "deeper": {"ticket": "nested-ticket", "value": "yes"}
+                    }),
+                ),
+            ],
+            5 * 1024 * 1024,
+            3,
+            fixed,
+        );
+        let raw = fs::read_to_string(root.join("logs/dashboard-auth.log")).unwrap();
+        assert!(!raw.contains("nested-secret"));
+        assert!(!raw.contains("nested-refresh"));
+        assert!(!raw.contains("nested-ticket"));
+        let row: Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(row["ts"], "2026-01-02T03:04:05+00:00");
+        assert_eq!(row["nested"]["keep"], "ok");
+        assert_eq!(row["nested"]["deeper"]["value"], "yes");
     }
 }

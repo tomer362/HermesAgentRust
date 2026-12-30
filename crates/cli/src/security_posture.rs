@@ -8,6 +8,7 @@
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
@@ -326,6 +327,43 @@ pub fn render_lines(findings: &[String]) -> Vec<String> {
         .collect()
 }
 
+static STARTUP_AUDIT_RAN: AtomicBool = AtomicBool::new(false);
+
+/// Emit the warning lines for `findings` (used by the once-per-process startup logger).
+pub fn emit_startup_warnings(findings: &[String], log: &mut impl FnMut(&str)) {
+    if findings.is_empty() {
+        return;
+    }
+    log(&format!(
+        "Security posture audit found {} issue(s) — review your deployment:",
+        findings.len()
+    ));
+    for (index, finding) in findings.iter().enumerate() {
+        log(&format!(
+            "  [security {}/{}] {finding}",
+            index + 1,
+            findings.len()
+        ));
+    }
+}
+
+/// Run the posture audit once per process (unless `force`) and emit each finding through `log`.
+/// Mirrors upstream `log_startup_security_warnings`; callers log warnings, never block startup.
+pub fn log_startup_security_warnings(
+    root: &Path,
+    config: &Value,
+    force: bool,
+    log: &mut impl FnMut(&str),
+) -> Vec<String> {
+    if !force && STARTUP_AUDIT_RAN.swap(true, Ordering::SeqCst) {
+        return Vec::new();
+    }
+    STARTUP_AUDIT_RAN.store(true, Ordering::SeqCst);
+    let findings = audit(root, config);
+    emit_startup_warnings(&findings, log);
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +503,38 @@ mod tests {
             render_lines(&warnings(&["hello"])),
             vec!["  \u{26a0} hello".to_owned()]
         );
+    }
+
+    #[test]
+    fn startup_warnings_emit_once_per_process_unless_forced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = serde_json::json!({});
+        STARTUP_AUDIT_RAN.store(false, Ordering::SeqCst);
+        let mut lines = Vec::new();
+        let first = log_startup_security_warnings(root, &config, false, &mut |line| {
+            lines.push(line.to_owned());
+        });
+        assert_eq!(
+            lines.len(),
+            if first.is_empty() { 0 } else { first.len() + 1 }
+        );
+        let second = log_startup_security_warnings(root, &config, false, &mut |line| {
+            lines.push(line.to_owned());
+        });
+        assert!(second.is_empty());
+        let forced = log_startup_security_warnings(root, &config, true, &mut |line| {
+            lines.push(line.to_owned());
+        });
+        assert_eq!(forced.len(), first.len());
+        STARTUP_AUDIT_RAN.store(true, Ordering::SeqCst);
+
+        let mut emitted = Vec::new();
+        emit_startup_warnings(&warnings(&["one", "two"]), &mut |line| {
+            emitted.push(line.to_owned());
+        });
+        assert!(emitted[0].contains("2 issue(s)"), "{emitted:?}");
+        assert!(emitted[1].contains("[security 1/2] one"), "{emitted:?}");
+        assert!(emitted[2].contains("[security 2/2] two"), "{emitted:?}");
     }
 }

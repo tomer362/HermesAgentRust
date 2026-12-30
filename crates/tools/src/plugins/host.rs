@@ -43,8 +43,8 @@ use hermes_runtime::TurnHooks;
 
 use super::in_process::{self, InProcessRuntimeStatus};
 use super::manifest::{
-    PluginDiscoveryOptions, PluginManifest, current_platform, discover_plugins_with_options,
-    enabled_selection, is_enabled, load_order,
+    PluginDiscoveryOptions, PluginManifest, capability_legacy_path, current_platform,
+    discover_plugins_with_options, enabled_selection, is_enabled, load_order,
 };
 use super::worker::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_LOAD_TIMEOUT, DEFAULT_RESTART_BUDGET, DEFAULT_RESTART_WINDOW,
@@ -542,11 +542,27 @@ impl HostRequestHandler for HostRequestAdapter {
                     text,
                     crate::redact::RedactOptions {
                         force,
+                        file_read: true,
+                        secret_file: true,
+                        redact_url_credentials: true,
                         redact_enabled: policy.redact_secrets,
                         keep_phone_numbers: !policy.redact_phone_numbers,
                         ..crate::redact::RedactOptions::default()
                     },
                 )))
+            }
+            "has_capability" => {
+                let plugin_key = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let capability = params
+                    .get("capability")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Ok(Value::Bool(
+                    host.plugin_has_capability(plugin_key, capability).await,
+                ))
             }
             "state_get" => {
                 let plugin_key = params
@@ -881,6 +897,9 @@ impl PluginHost {
             return;
         }
         let params = load_params(&manifest);
+        // A reload replaces the previous generation's registrations, including plugin redaction
+        // patterns (a pattern the new load no longer registers must stop applying).
+        crate::redact::unregister_redaction_patterns(&plugin_key);
         let outcome =
             worker_request_optional(&self.worker, "load", params, self.load_timeout(), None).await;
         match outcome {
@@ -904,6 +923,7 @@ impl PluginHost {
                 }
             }
             Err(error) => {
+                crate::redact::unregister_redaction_patterns(&plugin_key);
                 self.push_diagnostic(
                     Some(&plugin_key),
                     DiagnosticLevel::Error,
@@ -956,6 +976,7 @@ impl PluginHost {
                 let Some(manifest) = snapshot else {
                     continue;
                 };
+                crate::redact::unregister_redaction_patterns(&key);
                 match worker_request_optional(
                     &self.worker,
                     "load",
@@ -981,6 +1002,7 @@ impl PluginHost {
                         }
                     }
                     Err(error) if error.is_timeout() || error.is_closed() => {
+                        crate::redact::unregister_redaction_patterns(&key);
                         self.push_diagnostic(
                             Some(&key),
                             DiagnosticLevel::Error,
@@ -998,6 +1020,7 @@ impl PluginHost {
                         break;
                     }
                     Err(error) => {
+                        crate::redact::unregister_redaction_patterns(&key);
                         self.push_diagnostic(
                             Some(&key),
                             DiagnosticLevel::Error,
@@ -2757,6 +2780,115 @@ impl PluginHost {
         Some(current.clone())
     }
 
+    /// Capability probe backing `ctx.has_capability()`: bundled plugins are trusted for
+    /// `tools.override`, otherwise explicit `granted_capabilities` or the deprecated legacy
+    /// `allow_*` path decides. Unknown ids and unreadable state fail closed.
+    async fn plugin_has_capability(&self, plugin_key: &str, capability: &str) -> bool {
+        let capability = capability.trim();
+        if capability.is_empty() || plugin_key.is_empty() {
+            return false;
+        }
+        let Some(legacy_path) = capability_legacy_path(capability) else {
+            return false;
+        };
+        let (manifest_name, bundled) = {
+            let state = self.state.lock().await;
+            match state.plugins.get(plugin_key) {
+                Some(plugin) => (
+                    Some(plugin.manifest.name.clone()),
+                    plugin.manifest.source == "bundled",
+                ),
+                None => return false,
+            }
+        };
+        if bundled && capability == "tools.override" {
+            return true;
+        }
+        let Some(entries) = self
+            .config
+            .get("plugins")
+            .and_then(|plugins| plugins.get("entries"))
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        let Some(entry) = entries
+            .get(plugin_key)
+            .or_else(|| manifest_name.as_deref().and_then(|name| entries.get(name)))
+        else {
+            return false;
+        };
+        let granted = entry
+            .get("granted_capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|candidate| candidate.trim() == capability)
+            });
+        if granted {
+            return true;
+        }
+        if legacy_path.is_empty() {
+            return false;
+        }
+        let mut value = entry;
+        for part in legacy_path {
+            let Some(next) = value.get(*part) else {
+                return false;
+            };
+            value = next;
+        }
+        match value {
+            Value::Bool(value) => *value,
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+            _ => false,
+        }
+    }
+
+    /// Unload one plugin: run its worker `on_unload` callbacks, drop every host registration and
+    /// remove the redaction patterns it registered. Returns bounded callback error strings.
+    pub async fn unload_plugin(&self, plugin_key: &str) -> Result<Vec<String>, WorkerError> {
+        if self.isolation != IsolationMode::Host {
+            return Ok(Vec::new());
+        }
+        let plugin_key = plugin_key.trim();
+        if plugin_key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let existed = {
+            let mut state = self.state.lock().await;
+            let removed = state.plugins.remove(plugin_key).is_some();
+            state.order.retain(|key| key != plugin_key);
+            removed
+        };
+        crate::redact::unregister_redaction_patterns(plugin_key);
+        if !existed || !self.worker_alive().await {
+            return Ok(Vec::new());
+        }
+        let response = worker_request_optional(
+            &self.worker,
+            "unload",
+            json!({"plugin_key": plugin_key}),
+            Some(self.options.tool_timeout),
+            None,
+        )
+        .await?;
+        Ok(response
+            .get("errors")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     /// Dispatch one lifecycle hook to every loaded plugin that registered it. Results are
     /// returned in plugin load order (only non-null callback results). Timeouts/errors are
     /// isolated per plugin; `pre_tool_call` is policy fail-closed and appends a block directive
@@ -2894,11 +3026,14 @@ impl PluginHost {
 
     /// Shut down the worker process, if any. Safe to call more than once.
     pub async fn shutdown(&self) {
-        let loaded = self.loaded_plugins().await;
+        let keys: Vec<String> = {
+            let state = self.state.lock().await;
+            state.plugins.keys().cloned().collect()
+        };
         shutdown_worker(&self.worker).await;
         let mut state = self.state.lock().await;
         state.loaded_generation = None;
-        for key in loaded {
+        for key in keys {
             crate::redact::unregister_redaction_patterns(&key);
         }
     }

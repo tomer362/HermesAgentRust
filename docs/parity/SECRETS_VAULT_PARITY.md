@@ -154,7 +154,18 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 - Browser tool `browser_vault` (`crates/tools/src/browser/vault.rs`) now uses the encrypted
   profile `VaultStore` (no plaintext `items.json`), lists metadata only, checks origin before
   resolving secrets, supports `fill` and stored-seed `enter_code` (TOTP typed into the page,
-  never returned), and keeps its bounded compatibility wrapper for tests.
+  never returned), and keeps its bounded compatibility wrapper for tests. It attaches one CDP
+  page session before reading the origin and pins every later script/keystroke to it. Login
+  fills inspect/stamp controls with the ported classifier (`crates/config/src/vault/login_controls.rs`),
+  select the best password/identifier control (with form-scoped fallback and OTP/new-password
+  exclusions), write the password via the stamped guarded JS script, type the identifier through
+  trusted CDP `Input.insertText` only when the frame probe is clear (focus is asserted before
+  each insert, origin is re-checked in-page, bulk failures clear and retry key-by-key, and the
+  read-back must report `landed` for every field), remove all inspection stamps on every exit,
+  and report only counts/metadata. `enter_code` classifies OTP controls (including unmistakable
+  single-digit split boxes), fills through the same stamped guard, reads back, and unstamps.
+  Pure classifier/script builders cover login, OTP, and checkout payment/address selections
+  (upstream `vault_login_classifier.py`).
 
 ### Diagnostics and redaction
 
@@ -263,7 +274,12 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   preservation, autofill add/list/rm/lock/sources/key flows, and fake-binary external secret
   source CLI flows.
 - `crates/tools/src/browser/vault.rs` tests updated for encrypted storage: metadata-only listing
-  and encrypted envelope never containing the password.
+  and encrypted envelope never containing the password; the browser CDP loopback tests exercise
+  the classifier/stamped fill/read-back/trusted-typing flow.
+- `crates/config/src/vault/login_controls.rs`: classifier scoring/exclusions, NFKD folding,
+  password/OTP/checkout selection, split-OTP-box rules, stamped script origin guards/no-secret
+  metadata, and tolerant inspected-control parsing. All scripts are tested with deterministic
+  generated-source assertions (no browser/node dependency).
 
 All tests use deterministic temp directories; crypto tests use an injected fixed nonce for the
 roundtrip check and real `ring` randomness for storage operations. No network is required.
@@ -275,11 +291,13 @@ roundtrip check and real `ring` randomness for storage operations. No network is
   `vault.json.enc` files are not readable and there is no migration; the key file format also
   differs.
 - **Vault item model**: login/payment/address items, origin normalization, identifier metadata,
-  allowed origins, TOTP seeds + `enter_code`, and browser autofill fill paths are ported. Remaining
-  gaps: upstream's full login-control classifier/multi-step fill verification and trusted CDP
-  typing, payment-fill user confirmation prompts, plugin login backends, and the browser tool's
-  external-manager backend wiring (external managers are listed/filled via `VaultRuntime` in
-  RPC/dashboard, while `browser_vault action=unlock` still requires a prompt surface).
+  allowed origins, TOTP seeds + `enter_code`, the login-control classifier, multi-step stamped
+  fill verification, and trusted CDP identifier typing are ported. Remaining gaps: the browser
+  tool still fills saved logins only (the checkout classifier/selection helpers are ported, but
+  payment/address fill with user confirmation and plugin login backends are not wired into the
+  tool), external managers are listed/filled via `VaultRuntime` in RPC/dashboard while
+  `browser_vault action=unlock` still requires a prompt surface, and there is no interactive
+  payment confirmation dialog.
 - **Key storage**: opt-in `vault.key_storage: keychain` with `vault.keyref` and
   `vault key migrate --to keychain|file` is ported behind the injectable `KeychainBackend` seam.
   Default command backend uses macOS `security` (which accepts `-w <key>` in argv as its CLI

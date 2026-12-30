@@ -2951,3 +2951,29 @@ async fn webhook_enable_uses_injected_restart_launcher_seam() {
     assert_eq!(body["restart_error"], "restart blocked");
     assert_eq!(body["restart_busy"], true);
 }
+
+#[test]
+fn login_rate_limiter_uses_injectable_clock_window_and_shared_unknown_bucket() {
+    use std::time::Instant;
+
+    let dashboard = DashboardState::with_token("rate-limit-token".to_owned(), true, None);
+    let base = Instant::now();
+    for attempt in 0..10 {
+        assert!(
+            !dashboard.login_rate_limited_at("198.51.100.7", base + Duration::from_millis(attempt)),
+            "attempt {attempt} should be allowed"
+        );
+    }
+    assert!(dashboard.login_rate_limited_at("198.51.100.7", base + Duration::from_secs(1)));
+    // Another client is independent.
+    assert!(!dashboard.login_rate_limited_at("198.51.100.8", base + Duration::from_secs(1)));
+    // Sliding window expiry (strictly before cutoff are dropped).
+    assert!(!dashboard.login_rate_limited_at("198.51.100.7", base + Duration::from_secs(62)));
+
+    // Empty client IPs share one throttling bucket rather than bypassing the limiter.
+    let later = base + Duration::from_secs(200);
+    for attempt in 0..10 {
+        assert!(!dashboard.login_rate_limited_at("", later + Duration::from_millis(attempt)));
+    }
+    assert!(dashboard.login_rate_limited_at("", later + Duration::from_secs(1)));
+}

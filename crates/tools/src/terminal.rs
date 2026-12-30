@@ -1798,9 +1798,11 @@ fn finalize(
     pipeline_status: Option<Vec<i64>>,
     verification: Option<(&Path, &str, &Path)>,
 ) -> String {
-    let output = truncate(&outcome.output, 50_000, outcome.dropped_chars);
-    let output = strip_ansi(&output);
+    // Strip ANSI and redact the entire capture before cutting head/tail: cutting an opaque
+    // registered secret at the truncation boundary would leave fragments that match no rule.
+    let output = strip_ansi(&outcome.output);
     let output = redact_lines(&output, Some(command));
+    let output = truncate(&output, 50_000, outcome.dropped_chars);
     let output = output.trim().to_owned();
     let exit_note = exit_meaning(command, outcome.exit_code);
     let failure_hint = if outcome.exit_code == 0 {
