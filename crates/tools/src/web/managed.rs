@@ -136,6 +136,93 @@ pub(super) fn xai_credentials(profile: Option<&Path>) -> (Option<String>, Option
     }
 }
 
+/// Force-refresh an OAuth xAI token after a 401 and persist the rotated credential.
+/// Mirrors `resolve_xai_http_credentials(force_refresh=True, api_key_hint=...)`: tries the
+/// profile's `providers.xai-oauth` singleton, then a matching `credential_pool.xai-oauth` row.
+/// Returns the new bearer token, or `None` when refresh is unavailable/failed/unchanged.
+pub(super) async fn refresh_xai_token(profile: &Path, stale_token: &str) -> Option<String> {
+    use hermes_providers::oauth::store;
+    use hermes_providers::oauth::xai as xai_oauth;
+    let stale = stale_token.trim();
+    if stale.is_empty() {
+        return None;
+    }
+    let document = store::read_document(profile).ok()?;
+    if let Some(state) = document
+        .get("providers")
+        .and_then(|providers| providers.get("xai-oauth"))
+        .and_then(xai_oauth::credential_from_state)
+    {
+        if state.access_token.trim() != stale {
+            // Another refresh already rotated the singleton; reuse it without a second grant.
+            let token = state.access_token.trim();
+            return (!token.is_empty()).then(|| token.to_owned());
+        }
+        let updated = xai_oauth::refresh_credential(&state).await.ok()?;
+        let token = updated.access_token.trim();
+        if token.is_empty() || token == stale {
+            return None;
+        }
+        if xai_oauth::update_provider_state(profile, &state, &updated).is_err() {
+            return None;
+        }
+        return Some(token.to_owned());
+    }
+    let entries = document
+        .get("credential_pool")
+        .and_then(|pools| pools.get("xai-oauth"))
+        .and_then(Value::as_array)?;
+    let mut matched = None;
+    for entry in entries {
+        if entry.get("last_status").and_then(Value::as_str) == Some("dead") {
+            continue;
+        }
+        let Ok(credential) =
+            serde_json::from_value::<hermes_providers::pool::Credential>(entry.clone())
+        else {
+            continue;
+        };
+        if credential.access_token.trim() == stale {
+            matched = Some(credential);
+            break;
+        }
+    }
+    let previous = matched?;
+    let updated = xai_oauth::refresh_credential(&previous).await.ok()?;
+    let token = updated.access_token.trim();
+    if token.is_empty() || token == stale {
+        return None;
+    }
+    let _lock = hermes_providers::auth_store::AuthStoreLock::acquire(profile).ok();
+    let mut document = store::read_document(profile).ok()?;
+    let rows = document
+        .get_mut("credential_pool")
+        .and_then(|pools| pools.get_mut("xai-oauth"))
+        .and_then(Value::as_array_mut)?;
+    let entry = rows.iter_mut().find(|entry| {
+        entry.get("id").and_then(Value::as_str) == Some(previous.id.as_str())
+            || entry.get("access_token").and_then(Value::as_str) == Some(stale)
+    })?;
+    let replacement = serde_json::to_value(&updated).ok()?;
+    if let (Some(target), Some(source)) = (entry.as_object_mut(), replacement.as_object()) {
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
+    } else {
+        *entry = replacement.clone();
+    }
+    if let Some(refresh) = updated
+        .refresh_token
+        .as_ref()
+        .or(previous.refresh_token.as_ref())
+        && let Some(target) = entry.as_object_mut()
+    {
+        target.insert("refresh_token".to_owned(), Value::String(refresh.clone()));
+    }
+    store::write_document(profile, &document).ok()?;
+    Some(token.to_owned())
+}
+
 /// `plugins/web/openai_native/provider.py::has_codex_credentials`.
 pub(super) fn has_codex_credentials(profile: Option<&Path>) -> bool {
     let Some(store) = read_auth_store(profile) else {

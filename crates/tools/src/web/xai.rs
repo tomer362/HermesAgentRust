@@ -10,7 +10,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::{Settings, backends::pystr, request_error};
+use super::{Settings, backends::pystr, managed, request_error};
 
 pub(super) const DEFAULT_MODEL: &str = "grok-build-0.1";
 const MAX_DOMAIN_FILTERS: usize = 5;
@@ -255,40 +255,59 @@ pub(super) async fn search(settings: &Settings, query: &str, limit: usize) -> Va
         Ok(client) => client,
         Err(error) => return search_fail(&format!("Could not reach xAI: {error}")),
     };
-    let request = client
-        .post(&url)
-        .bearer_auth(api_key)
-        .header("User-Agent", "Hermes-Agent")
-        .json(&payload);
-    let mut response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => {
-            return search_fail(&format!("Could not reach xAI: {}", request_error(error)));
-        }
-    };
-    let status = response.status().as_u16();
-    let mut bytes = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                if bytes.len() + chunk.len() > super::MAX_RESPONSE_BYTES {
-                    return search_fail("xAI web search response exceeded the size limit");
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
+    let mut current_key = api_key.to_owned();
+    let mut retried = false;
+    let (status, text) = loop {
+        let request = client
+            .post(&url)
+            .bearer_auth(&current_key)
+            .header("User-Agent", "Hermes-Agent")
+            .json(&payload);
+        let mut response = match request.send().await {
+            Ok(response) => response,
             Err(error) => {
                 return search_fail(&format!("Could not reach xAI: {}", request_error(error)));
             }
+        };
+        let status = response.status().as_u16();
+        let mut bytes = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > super::MAX_RESPONSE_BYTES {
+                        return search_fail("xAI web search response exceeded the size limit");
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return search_fail(&format!("Could not reach xAI: {}", request_error(error)));
+                }
+            }
         }
-    }
-    let text = String::from_utf8_lossy(&bytes);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // Opaque OAuth tokens cannot be pre-checked for expiry: a first-call 401 forces one
+        // refresh and retry (XAI_API_KEY credentials cannot refresh and skip the retry).
+        if status == 401
+            && !retried
+            && settings.xai_oauth
+            && let Some(profile) = settings.profile.as_deref()
+            && let Some(fresh) = managed::refresh_xai_token(profile, &current_key).await
+            && fresh != current_key
+        {
+            retried = true;
+            current_key = fresh;
+            continue;
+        }
+        break (status, text);
+    };
+    let text = text.as_str();
     if status >= 400 {
         let body: String = text.trim().chars().take(300).collect();
         let message = format!("xAI web search returned HTTP {status}: {body}");
         return search_fail(message.trim_end());
     }
-    let data: Value = match serde_json::from_str(&text) {
+    let data: Value = match serde_json::from_str(text) {
         Ok(data) => data,
         Err(_) => return search_fail("Could not parse xAI Responses API reply as JSON"),
     };

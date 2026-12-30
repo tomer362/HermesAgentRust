@@ -103,6 +103,12 @@ bundled, and no `PORT_SPEC` file was edited.
   TZ, `HERMES_DELEGATED_CHILD_CONTEXT` fence and Kanban identity/DB/board scrub rules ported.
   The tool resolves `terminal.env_passthrough` from the profile config and `ProfileEnv`
   (profile `.env`/layers) and feeds it through the request; integration test covers the child.
+- Project-mode interpreter selection now mirrors upstream `_resolve_child_python`: executable
+  `VIRTUAL_ENV`/`CONDA_PREFIX` candidates must pass a Python 3.8+ probe (bounded 5s wait,
+  process-verdict cache, transient spawn/timeout failures retried); a broken/old venv falls back
+  to the PATH interpreter instead of trying an unrelated `CONDA_PREFIX`. Strict mode ignores the
+  project interpreter; the configured override error is unchanged. The probe/clock/env/path lookup
+  are injectable (`resolve_python_with`, `probe_cached_with`) for deterministic tests.
 - Project/strict cwd behavior preserved and newly asserted (project workspace vs strict
   staging dir, secret scrubbing).
 
@@ -117,7 +123,9 @@ helpers are gated or skipped when unavailable.
   bindings, assert/walrus/f-strings), rejection span text, host-interpreter kills vs
   unrelated commands, profile-flag self-targeting, line-continuation/quote splicing.
 - `crates/exec/src/code/env.rs`: credential scrub, Windows essentials, delegated-child
-  Kanban fence/location, passthrough precedence/provider refusal, toolchain allowlist.
+  Kanban fence/location, passthrough precedence/provider refusal, toolchain allowlist,
+  project interpreter Python 3.8+ probe/executable/fallback matrix, broken-venv vs CONDA_PREFIX,
+  transient probe failure retry/cache and override error.
 - `crates/exec/src/code/process.rs`: `taskkill` argument shapes, watchdog env Windows-only /
   invalid PID fail-open, guarded watchdog source, fake process tree recording.
 - `crates/exec/src/code/runner.rs`: UDS and file transport module generation, local runner
@@ -155,8 +163,10 @@ helpers are gated or skipped when unavailable.
   rather than a background reaper thread.
 - **Env passthrough**: `terminal.env_passthrough` and profile dotenv resolution are ported;
   skill-registered process-wide passthrough, multiplex secret-scope `scoped_passthrough_additions`
-  and local session client toolchain ContextVar overlay are not wired. Project-mode Python
-  3.8+/broken-venv probe and Hermes-owned `PYTHONPATH` stripping are not ported.
+  and local session client toolchain ContextVar overlay are not wired. Hermes-owned `PYTHONPATH`
+  stripping is not ported (this Rust port does not prepend a Python repo root to child PYTHONPATH;
+  it preserves inherited entries after the staging dir). Project-mode interpreter selection now
+  probes Python 3.8+ compatibility and skips broken/old venvs.
 - **Gateway supervision/lifecycle guard**: supervision is detected by the port's pid-file
   gateway pointing at the current process (not launchd/systemd unit detection); profile-flag
   matching only derives a profile name from `.../profiles/<name>`. The inert classifier is a
@@ -178,13 +188,19 @@ Added:
 - `crates/exec/src/code/process.rs`
 - `crates/exec/src/code/remote.rs`
 - `crates/exec/src/code/runner.rs`
+- `crates/tools/src/web/debug.rs`
 - `docs/parity/EXECUTE_CODE_SANDBOX_DEPTH_PARITY.md`
+- `docs/parity/SESSION_SEARCH_DEPTH_PARITY.md`
 
 Moved: none. Deleted: none.
 
 Modified (central edits kept narrow): `crates/exec/Cargo.toml` (`base64`, Unix `libc` for
 Cargo.lock-allowed dependencies), `crates/exec/src/code.rs` (types, cancellation, spill/stale
-collection, module wiring, tests), `crates/exec/src/lib.rs` (exports),
-`crates/exec/src/remote/mod.rs` (`RemoteRequest.stdin_data`), `crates/tools/src/execute_code.rs`
-(tool formatting/lifecycle guard/env passthrough/cancel entry, tests),
-`crates/tools/src/dispatcher.rs` (pass live cancel token), `Cargo.lock`.
+collection, module wiring, tests), `crates/exec/src/code/env.rs` (project interpreter probe),
+`crates/exec/src/lib.rs` (exports), `crates/exec/src/remote/mod.rs` (`RemoteRequest.stdin_data`),
+`crates/sqlite/src/session_search.rs` (title resolution), `crates/tools/src/session_search.rs`
+(title/echo/profile/discovery depth), `crates/tools/src/web.rs` (policy cache, debug, xAI OAuth
+fields, extract metrics), `crates/tools/src/web/{managed,policy,xai,debug}.rs`,
+`crates/tools/src/web/{tests,backend_tests}.rs`, `crates/tools/src/dispatcher.rs` (pass live cancel
+token + bound session id), `docs/parity/{WEB_TOOLS_DEPTH_PARITY,EXECUTE_CODE_SANDBOX_DEPTH_PARITY}.md`,
+`Cargo.lock`.

@@ -108,6 +108,10 @@ pub fn definition() -> Value {
                 "role_filter": {
                     "type": "string",
                     "description": "Optional. Comma-separated roles to include. Discovery defaults to 'user,assistant' (tool output is usually noise). Pass 'user,assistant,tool' to include tool output (debugging tool behaviour) or 'tool' to search tool output only."
+                },
+                "profile": {
+                    "type": "string",
+                    "description": "Optional. Read sessions from another Hermes profile's database (read-only). Use when resolving an `@session:<profile>/<id>` link: pass the profile segment here with session_id as the id segment. Omit to use the current profile."
                 }
             },
             "required": []
@@ -119,6 +123,21 @@ pub fn definition() -> Value {
 pub struct SessionSearch {
     profile: PathBuf,
     current_session_id: Option<String>,
+    confined_cross_profile: bool,
+}
+
+/// The resolved store and guard context for one call.
+struct SearchContext<'a> {
+    profile: &'a Path,
+    link_profile: Option<&'a str>,
+    current_session: Option<&'a str>,
+    profile_named: bool,
+}
+
+struct ResolvedProfile {
+    path: PathBuf,
+    link_profile: Option<String>,
+    profile_named: bool,
 }
 
 impl SessionSearch {
@@ -126,6 +145,7 @@ impl SessionSearch {
         Self {
             profile: profile.to_owned(),
             current_session_id: None,
+            confined_cross_profile: false,
         }
     }
 
@@ -135,9 +155,26 @@ impl SessionSearch {
         self
     }
 
+    /// Confine cross-profile reads to the current profile (a routed secondary tenant).
+    /// Mirrors upstream `_cross_profile_reads_confined`; standalone/default callers allow
+    /// explicit `profile=` reads so `@session:<profile>/<id>` links resolve.
+    pub fn with_confined_cross_profile(mut self, confined: bool) -> Self {
+        self.confined_cross_profile = confined;
+        self
+    }
+
     /// Dispatch the shape selected by the arguments (scroll wins over query, then read,
     /// search-in-session, browse and discovery).
     pub fn invoke(&self, arguments: &Value) -> String {
+        self.invoke_with_current_session(arguments, None)
+    }
+
+    /// Dispatch with the live turn's session id (the dispatcher supplies its bound session).
+    pub fn invoke_with_current_session(
+        &self,
+        arguments: &Value,
+        current_session_id: Option<&str>,
+    ) -> String {
         let query = arguments
             .get("query")
             .and_then(Value::as_str)
@@ -148,7 +185,32 @@ impl SessionSearch {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let session_id = parse_session_id(raw_session_id);
+        let (embedded_profile, session_id) = parse_session_link(raw_session_id);
+        let explicit_profile = arguments
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let requested_profile = explicit_profile.or(embedded_profile);
+
+        let resolved = match self.resolve_profile(requested_profile.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(message) => {
+                let name = requested_profile.as_deref().unwrap_or_default();
+                return tool_error(&format!("profile '{name}': {message}"));
+            }
+        };
+        let context = SearchContext {
+            profile: &resolved.path,
+            link_profile: resolved.link_profile.as_deref(),
+            current_session: if resolved.profile_named {
+                None
+            } else {
+                current_session_id.or(self.current_session_id.as_deref())
+            },
+            profile_named: resolved.profile_named,
+        };
         let around_present = arguments
             .get("around_message_id")
             .is_some_and(|value| !value.is_null());
@@ -157,10 +219,10 @@ impl SessionSearch {
                 return tool_error("scroll requires integer around_message_id");
             };
             let window = clamp_int(arguments.get("window"), 5, 1, 20);
-            return self.scroll(&session_id, around, window);
+            return self.scroll(&context, &session_id, around, window);
         }
         if !session_id.is_empty() && query.is_empty() {
-            return self.read(&session_id);
+            return self.read(&context, &session_id);
         }
         let limit = clamp_int(
             arguments.get("limit"),
@@ -169,7 +231,7 @@ impl SessionSearch {
             10,
         );
         if query.is_empty() {
-            return self.browse(limit);
+            return self.browse(&context, limit);
         }
         let sort = match arguments.get("sort").and_then(Value::as_str) {
             Some(value) if value.trim().eq_ignore_ascii_case("newest") => Some("newest"),
@@ -216,19 +278,51 @@ impl SessionSearch {
             before,
         };
         if !session_id.is_empty() {
-            return self.search_in_session(&session_id, &shape);
+            return self.search_in_session(&context, &session_id, &shape);
         }
-        self.discover(&shape, &exclude)
+        self.discover(&context, &shape, &exclude, None, false)
     }
 
-    fn read(&self, session_id: &str) -> String {
-        let reader = match SessionReader::open(&self.profile) {
+    fn resolve_profile(&self, requested: Option<&str>) -> Result<ResolvedProfile, String> {
+        let Some(requested) = requested else {
+            return Ok(ResolvedProfile {
+                path: self.profile.clone(),
+                link_profile: None,
+                profile_named: false,
+            });
+        };
+        let canonical = hermes_config::profiles::normalize_name(requested)
+            .map_err(|error| error.to_string())?;
+        let current_name = profile_name_of(&self.profile);
+        if self.confined_cross_profile && current_name != "default" && canonical != current_name {
+            return Err(
+                "this profile may only search its own sessions; reading another profile's sessions is limited to the default profile"
+                    .to_owned(),
+            );
+        }
+        let profiles = hermes_config::profiles::Profiles::at(self.profile.clone())
+            .map_err(|error| error.to_string())?;
+        let details = profiles
+            .show_details(&canonical)
+            .map_err(|_| format!("profile '{canonical}' does not exist"))?;
+        if !details.path.is_dir() {
+            return Err(format!("profile '{canonical}' does not exist"));
+        }
+        Ok(ResolvedProfile {
+            path: details.path,
+            link_profile: Some(canonical),
+            profile_named: true,
+        })
+    }
+
+    fn read(&self, context: &SearchContext<'_>, session_id: &str) -> String {
+        let reader = match SessionReader::open(context.profile) {
             Ok(Some(reader)) => reader,
-            Ok(None) => return tool_error(&format!("session_id not found: {session_id}")),
+            Ok(None) => return tool_error(&self.missing_read_error(context, session_id)),
             Err(error) => return tool_error(&error.to_string()),
         };
         let Some(meta) = reader.metadata(session_id) else {
-            return tool_error(&format!("session_id not found: {session_id}"));
+            return tool_error(&self.missing_read_error(context, session_id));
         };
         let rows = match reader.transcript(session_id) {
             Ok(rows) => rows,
@@ -263,7 +357,7 @@ impl SessionSearch {
             "success": true,
             "mode": "read",
             "session_id": session_id,
-            "link": session_link(session_id, None),
+            "link": session_link(session_id, context.link_profile),
             "session_meta": session_meta_block(&meta),
             "message_count": total,
             "truncated": truncated,
@@ -281,8 +375,26 @@ impl SessionSearch {
         result.to_string()
     }
 
-    fn scroll(&self, session_id: &str, around: i64, window: usize) -> String {
-        let reader = match SessionReader::open(&self.profile) {
+    fn missing_read_error(&self, context: &SearchContext<'_>, session_id: &str) -> String {
+        if context.profile_named {
+            format!("session_id not found: {session_id}")
+        } else if self.confined_cross_profile {
+            format!("session_id not found in this profile: {session_id}")
+        } else {
+            format!(
+                "session_id not found in this profile: {session_id}. If it belongs to another profile, pass profile=<name> (or the @session:<profile>/<id> link)."
+            )
+        }
+    }
+
+    fn scroll(
+        &self,
+        context: &SearchContext<'_>,
+        session_id: &str,
+        around: i64,
+        window: usize,
+    ) -> String {
+        let reader = match SessionReader::open(context.profile) {
             Ok(Some(reader)) => reader,
             Ok(None) => return tool_error(&format!("session_id not found: {session_id}")),
             Err(error) => return tool_error(&error.to_string()),
@@ -292,7 +404,7 @@ impl SessionSearch {
             Err(error) => return tool_error(&error.to_string()),
         };
         let owning = state.as_ref().map(|state| state.session_id.clone());
-        if let Some(current) = self.current_session_id.as_deref() {
+        if let Some(current) = context.current_session {
             let anchor_session = owning.as_deref().unwrap_or(session_id);
             if reader
                 .anchor_in_current_live_context(around, anchor_session, current)
@@ -328,12 +440,8 @@ impl SessionSearch {
         }
         let mut around = around;
         if view.window.is_empty()
-            && let Ok(Some((nearest, snapped))) = reader.snap_to_nearest(
-                &effective_session,
-                around,
-                window,
-                self.current_session_id.as_deref(),
-            )
+            && let Ok(Some((nearest, snapped))) =
+                reader.snap_to_nearest(&effective_session, around, window, context.current_session)
         {
             warning = Some(format!(
                 "around_message_id {around} is not in {effective_session}; scrolled to its nearest message, {nearest}"
@@ -378,14 +486,54 @@ impl SessionSearch {
         result.to_string()
     }
 
-    fn discover(&self, shape: &SearchShape<'_>, exclude_session_ids: &[String]) -> String {
+    fn discover(
+        &self,
+        context: &SearchContext<'_>,
+        shape: &SearchShape<'_>,
+        exclude_session_ids: &[String],
+        relaxed_from: Option<&str>,
+        early_empty: bool,
+    ) -> String {
         let query = shape.query;
         let detail = shape.detail;
-        let reader = match SessionReader::open(&self.profile) {
+        let reader = match SessionReader::open(context.profile) {
             Ok(Some(reader)) => reader,
-            Ok(None) => return discover_payload(query, detail, Vec::new(), 0, None, None),
+            Ok(None) => {
+                return discover_payload(
+                    query,
+                    detail,
+                    Vec::new(),
+                    0,
+                    None,
+                    None,
+                    discovery_relaxation(relaxed_from, early_empty),
+                );
+            }
             Err(error) => return tool_error(&error.to_string()),
         };
+        let mut excluded_roots: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for id in exclude_session_ids {
+            excluded_roots.insert(id.clone());
+            let root = reader.resolve_lineage(id);
+            if !root.is_empty() {
+                excluded_roots.insert(root);
+            }
+        }
+        let current_root = context
+            .current_session
+            .map(|current| reader.resolve_lineage(current))
+            .filter(|root| !root.is_empty());
+        let title_result = title_match_result(
+            &reader,
+            query,
+            current_root.as_deref(),
+            shape.after,
+            shape.before,
+            &excluded_roots,
+            context.link_profile,
+        );
+
         let options = MessageSearchOptions {
             roles: Some(
                 shape
@@ -416,28 +564,28 @@ impl SessionSearch {
                 .as_deref()
                 .is_some_and(|source| DEMOTED_SOURCES.contains(&source))
         });
-        if raw.is_empty() {
-            return discover_payload(query, detail, Vec::new(), 0, None, None);
+        if raw.is_empty() && title_result.is_none() {
+            return discover_payload(
+                query,
+                detail,
+                Vec::new(),
+                0,
+                None,
+                None,
+                DiscoveryRelaxation::EarlyEmpty(relaxed_from),
+            );
         }
-        let mut excluded_roots: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        for id in exclude_session_ids {
-            excluded_roots.insert(id.clone());
-            let root = reader.resolve_lineage(id);
-            if !root.is_empty() {
-                excluded_roots.insert(root);
-            }
-        }
-        let current_root = self
-            .current_session_id
-            .as_deref()
-            .map(|current| reader.resolve_lineage(current));
         let mut seen_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut results = Vec::new();
+        if let Some((title_root, entry)) = title_result {
+            seen_roots.insert(title_root);
+            results.push(entry);
+        }
         let mut chosen: Vec<(String, MessageSearchHit)> = Vec::new();
         let mut hidden_rows = 0usize;
         let mut hidden_sessions: Vec<Value> = Vec::new();
         for hit in raw {
-            if chosen.len() >= shape.limit {
+            if seen_roots.len() >= shape.limit {
                 break;
             }
             let raw_sid = hit.session_id.clone();
@@ -450,7 +598,11 @@ impl SessionSearch {
                 && resolved == root
                 && !(reader.session_left_live_context(&raw_sid) || is_compacted)
             {
-                if self.current_session_id.as_deref() != Some(raw_sid.as_str()) {
+                // A predecessor row that only ran session_search holds no evidence:
+                // don't disclose it as hidden history.
+                if context.current_session != Some(raw_sid.as_str())
+                    && !is_search_echo(&reader, &hit)
+                {
                     hidden_rows += 1;
                     if !hidden_sessions
                         .iter()
@@ -466,21 +618,54 @@ impl SessionSearch {
                 }
                 continue;
             }
-            if let Some(current) = self.current_session_id.as_deref()
+            if let Some(current) = context.current_session
                 && raw_sid == current
                 && !is_compacted
             {
+                continue;
+            }
+            if !seen_roots.contains(&resolved) && is_search_echo(&reader, &hit) {
                 continue;
             }
             if seen_roots.insert(resolved.clone()) {
                 chosen.push((resolved, hit));
             }
         }
-        let mut results = Vec::new();
-        for (index, (lineage_root, hit)) in chosen.iter().enumerate() {
-            let full = detail == "full" || index == 0;
+        // The asking session's own rows (or earlier recall calls) held the only all-terms
+        // match and were skipped above. Retry once with an explicit OR query; a hidden-lineage
+        // disclosure is kept as the answer instead.
+        if seen_roots.is_empty()
+            && hidden_rows == 0
+            && relaxed_from.is_none()
+            && let Some(any_term) = hermes_sqlite::any_term_query(query)
+        {
+            let retry_shape = SearchShape {
+                query: &any_term,
+                roles: shape.roles.clone(),
+                limit: shape.limit,
+                sort: shape.sort,
+                detail: shape.detail,
+                after: shape.after,
+                before: shape.before,
+            };
+            return self.discover(
+                context,
+                &retry_shape,
+                exclude_session_ids,
+                Some(query),
+                false,
+            );
+        }
+        for (lineage_root, hit) in &chosen {
+            let full = detail == "full" || results.is_empty();
             let result_detail = if full { "full" } else { "compact" };
-            if let Some(entry) = hydrate_hit(&reader, lineage_root, hit, result_detail) {
+            if let Some(entry) = hydrate_hit(
+                &reader,
+                lineage_root,
+                hit,
+                result_detail,
+                context.link_profile,
+            ) {
                 results.push(entry);
             }
         }
@@ -495,26 +680,32 @@ impl SessionSearch {
             query,
             detail,
             results,
-            chosen.len(),
+            seen_roots.len(),
             hidden,
             Some(LINK_HINT),
+            discovery_relaxation(relaxed_from, false),
         )
     }
 
-    fn search_in_session(&self, session_id: &str, shape: &SearchShape<'_>) -> String {
+    fn search_in_session(
+        &self,
+        context: &SearchContext<'_>,
+        session_id: &str,
+        shape: &SearchShape<'_>,
+    ) -> String {
         let query = shape.query;
         let detail = shape.detail;
         let limit = shape.limit;
         let sort = shape.sort;
         let after = shape.after;
         let before = shape.before;
-        let reader = match SessionReader::open(&self.profile) {
+        let reader = match SessionReader::open(context.profile) {
             Ok(Some(reader)) => reader,
-            Ok(None) => return tool_error(&format!("session_id not found: {session_id}")),
+            Ok(None) => return tool_error(&self.missing_read_error(context, session_id)),
             Err(error) => return tool_error(&error.to_string()),
         };
         if reader.metadata(session_id).is_none() {
-            return tool_error(&format!("session_id not found: {session_id}"));
+            return tool_error(&self.missing_read_error(context, session_id));
         }
         let mut scope = reader.compression_lineage(session_id);
         if scope.is_empty() {
@@ -524,9 +715,8 @@ impl SessionSearch {
             .roles
             .clone()
             .unwrap_or_else(|| vec!["user".to_owned(), "assistant".to_owned()]);
-        let own_sid = self
-            .current_session_id
-            .as_deref()
+        let own_sid = context
+            .current_session
             .filter(|current| scope.iter().any(|segment| segment == current))
             .map(str::to_owned);
         let mut own_hits = Vec::new();
@@ -608,7 +798,7 @@ impl SessionSearch {
             if hits.len() >= limit {
                 break;
             }
-            if let Some(current) = self.current_session_id.as_deref()
+            if let Some(current) = context.current_session
                 && reader
                     .anchor_in_current_live_context(hit.message_id, &hit.session_id, current)
                     .unwrap_or(false)
@@ -622,7 +812,9 @@ impl SessionSearch {
         for (index, hit) in hits.iter().enumerate() {
             let full = detail == "full" || index == 0;
             let result_detail = if full { "full" } else { "compact" };
-            if let Some(entry) = hydrate_hit(&reader, &scope[0], hit, result_detail) {
+            if let Some(entry) =
+                hydrate_hit(&reader, &scope[0], hit, result_detail, context.link_profile)
+            {
                 results.push(entry);
             }
         }
@@ -648,9 +840,9 @@ impl SessionSearch {
         result.to_string()
     }
 
-    fn browse(&self, limit: usize) -> String {
+    fn browse(&self, context: &SearchContext<'_>, limit: usize) -> String {
         let entries = match hermes_sqlite::list_sessions(
-            &self.profile,
+            context.profile,
             &hermes_sqlite::SessionFilters {
                 limit: (limit as u32).saturating_add(15),
                 ..Default::default()
@@ -659,10 +851,9 @@ impl SessionSearch {
             Ok(entries) => entries,
             Err(error) => return tool_error(&error.to_string()),
         };
-        let reader = SessionReader::open(&self.profile).ok().flatten();
+        let reader = SessionReader::open(context.profile).ok().flatten();
         let mut hidden: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if let (Some(current), Some(reader)) = (self.current_session_id.as_deref(), reader.as_ref())
-        {
+        if let (Some(current), Some(reader)) = (context.current_session, reader.as_ref()) {
             hidden.insert(current.to_owned());
             let (root, has_compression) = reader.resolve_to_parent(current);
             if has_compression && !root.is_empty() {
@@ -685,11 +876,11 @@ impl SessionSearch {
                 "when": when(entry.last_active),
                 "source": entry.source,
                 "title": entry.title.as_deref().map(redact_derived_text),
-                "link": session_link(&entry.session_id, None),
+                "link": session_link(&entry.session_id, context.link_profile),
                 "started_at": meta.as_ref().and_then(|meta| meta.started_at),
                 "last_active": entry.last_active,
                 "message_count": entry.message_count,
-                "preview": entry.preview.as_deref().map(redact_derived_text)
+                "preview": entry.preview.as_deref().map(derived_preview).unwrap_or_default()
             }));
         }
         let sessions = results.clone();
@@ -716,13 +907,30 @@ fn insert(target: &mut Value, key: &str, value: Value) {
     }
 }
 
-fn parse_session_id(raw: &str) -> String {
+fn parse_session_link(raw: &str) -> (Option<String>, String) {
     let trimmed = raw.trim();
     let trimmed = trimmed.strip_prefix("@session:").unwrap_or(trimmed);
     match trimmed.split_once('/') {
-        Some((_, id)) if !id.is_empty() => id.to_owned(),
-        _ => trimmed.to_owned(),
+        Some((profile, id)) if !id.is_empty() => {
+            let profile = profile.trim();
+            let profile = (!profile.is_empty()).then(|| profile.to_owned());
+            (profile, id.to_owned())
+        }
+        _ => (None, trimmed.to_owned()),
     }
+}
+
+fn profile_name_of(profile: &Path) -> String {
+    let parent_name = profile
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    if parent_name == Some("profiles")
+        && let Some(name) = profile.file_name().and_then(|name| name.to_str())
+    {
+        return name.to_owned();
+    }
+    "default".to_owned()
 }
 
 fn parse_i64(value: Option<&Value>) -> Option<i64> {
@@ -841,6 +1049,22 @@ fn session_meta_block(meta: &SessionMeta) -> Value {
     })
 }
 
+#[derive(Clone, Copy)]
+enum DiscoveryRelaxation<'a> {
+    None,
+    Relaxed(&'a str),
+    /// Raw exact-AND search returned nothing; carries the original query on a retry.
+    EarlyEmpty(Option<&'a str>),
+}
+
+fn discovery_relaxation(relaxed_from: Option<&str>, early_empty: bool) -> DiscoveryRelaxation<'_> {
+    if early_empty {
+        DiscoveryRelaxation::EarlyEmpty(relaxed_from)
+    } else {
+        relaxed_from.map_or(DiscoveryRelaxation::None, DiscoveryRelaxation::Relaxed)
+    }
+}
+
 fn discover_payload(
     query: &str,
     detail: &str,
@@ -848,6 +1072,7 @@ fn discover_payload(
     sessions_searched: usize,
     hidden: Option<Value>,
     link_hint: Option<&str>,
+    relaxation: DiscoveryRelaxation<'_>,
 ) -> String {
     let count = results.len();
     let mut payload = json!({
@@ -859,13 +1084,28 @@ fn discover_payload(
         "count": count,
         "sessions_searched": sessions_searched
     });
-    if count == 0 && hidden.is_none() {
+    let relaxed_from = match relaxation {
+        DiscoveryRelaxation::Relaxed(relaxed) | DiscoveryRelaxation::EarlyEmpty(Some(relaxed)) => {
+            insert(&mut payload, "relaxed_from", json!(relaxed));
+            Some(relaxed)
+        }
+        _ => None,
+    };
+    if matches!(relaxation, DiscoveryRelaxation::EarlyEmpty(_))
+        || (count == 0 && hidden.is_none() && relaxed_from.is_none())
+    {
         insert(
             &mut payload,
             "message",
             json!(
                 "No matching sessions found. FTS5 ANDs all terms by default — broaden with OR (`alpha OR beta`), exact-match with quoted phrases, exclude with NOT, or prefix-match with `deploy*`."
             ),
+        );
+    } else if relaxed_from.is_some() {
+        insert(
+            &mut payload,
+            "message",
+            json!("No other session matched every term; showing sessions that match any term."),
         );
     }
     if let Some(hidden) = hidden {
@@ -877,11 +1117,202 @@ fn discover_payload(
     payload.to_string()
 }
 
+fn title_match_result(
+    reader: &SessionReader,
+    query: &str,
+    current_lineage_root: Option<&str>,
+    after: Option<f64>,
+    before: Option<f64>,
+    excluded_roots: &std::collections::HashSet<String>,
+    link_profile: Option<&str>,
+) -> Option<(String, Value)> {
+    let title_query = query.trim().trim_matches(['`', '\'', '"']);
+    if title_query.is_empty() {
+        return None;
+    }
+    let session_id = reader.resolve_by_title(title_query)?;
+    let lineage_root = reader.resolve_lineage(&session_id);
+    if current_lineage_root == Some(lineage_root.as_str())
+        && !reader.session_left_live_context(&session_id)
+    {
+        return None;
+    }
+    let metadata = reader
+        .metadata(&session_id)
+        .or_else(|| reader.metadata(&lineage_root));
+    if metadata
+        .as_ref()
+        .is_some_and(|meta| meta.source_is_hidden())
+    {
+        return None;
+    }
+    if excluded_roots.contains(&session_id) || excluded_roots.contains(&lineage_root) {
+        return None;
+    }
+    let started = metadata.as_ref().and_then(|meta| meta.started_at);
+    if after.is_some() || before.is_some() {
+        let started = started?;
+        if after.is_some_and(|bound| started < bound)
+            || before.is_some_and(|bound| started >= bound)
+        {
+            return None;
+        }
+    }
+    let messages = reader.transcript(&session_id).unwrap_or_default();
+    let anchor_id = messages.first().map(|message| message.id);
+    let view = anchor_id.and_then(|anchor| {
+        reader
+            .anchored_view(&session_id, anchor, 5, 3, Some(&["user", "assistant"]))
+            .ok()
+    });
+    let title = redact_derived_text(
+        metadata
+            .as_ref()
+            .and_then(|meta| meta.title.as_deref())
+            .unwrap_or(title_query),
+    );
+    let start_rows: Vec<&SessionMessage> =
+        match view.as_ref().map(|view| view.bookend_start.as_slice()) {
+            Some(rows) if !rows.is_empty() => rows.iter().collect(),
+            _ => messages.iter().take(3).collect(),
+        };
+    let window_rows: Vec<&SessionMessage> = match view.as_ref().map(|view| view.window.as_slice()) {
+        Some(rows) if !rows.is_empty() => rows.iter().collect(),
+        _ => messages.iter().take(5).collect(),
+    };
+    let end_rows: Vec<&SessionMessage> = match view.as_ref().map(|view| view.bookend_end.as_slice())
+    {
+        Some(rows) if !rows.is_empty() => rows.iter().collect(),
+        _ => {
+            let mut tail: Vec<&SessionMessage> = messages.iter().rev().take(3).collect();
+            tail.reverse();
+            tail
+        }
+    };
+    let shape_rows = |rows: &[&SessionMessage], anchor: Option<i64>, max: usize| -> Vec<Value> {
+        rows.iter()
+            .map(|message| {
+                shape_message(message, anchor, Some(max), true, Some(ANCHOR_TOOL_ARGS_MAX))
+            })
+            .collect()
+    };
+    let bookend_start = shape_rows(&start_rows, None, BOOKEND_MAX_CHARS);
+    let shaped_messages = shape_rows(&window_rows, anchor_id, WINDOW_MAX_CHARS);
+    let bookend_end = shape_rows(&end_rows, None, BOOKEND_MAX_CHARS);
+    let messages_before = view.as_ref().map(|view| view.before).unwrap_or(0);
+    let messages_after = view
+        .as_ref()
+        .map(|view| view.after)
+        .unwrap_or_else(|| messages.len().saturating_sub(5));
+    let mut entry = json!({
+        "session_id": session_id,
+        "when": format_timestamp(started),
+        "source": metadata.as_ref().and_then(|meta| meta.source.clone()).unwrap_or_else(|| "unknown".to_owned()),
+        "model": metadata.as_ref().and_then(|meta| meta.model.clone()).unwrap_or_else(|| "unknown".to_owned()),
+        "title": title,
+        "matched_role": "session_title",
+        "match_message_id": anchor_id,
+        "snippet": format!("Session title matched: {title}"),
+        "bookend_start": bookend_start,
+        "messages": shaped_messages,
+        "bookend_end": bookend_end,
+        "messages_before": messages_before,
+        "messages_after": messages_after,
+        "detail": "full",
+        "link": session_link(&session_id, link_profile)
+    });
+    if !lineage_root.is_empty() && lineage_root != session_id {
+        insert(&mut entry, "parent_session_id", json!(lineage_root));
+    }
+    Some((lineage_root, entry))
+}
+
+const RECALL_TOOL_NAMES: [&str; 2] = ["session_search", "tool_search"];
+
+fn json_or_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(text) => serde_json::from_str::<Value>(text).ok(),
+        other => Some(other.clone()),
+    }
+}
+
+fn is_recall_only_call(call: &Value) -> bool {
+    let Some(function) = call.get("function").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(name) = function.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    if RECALL_TOOL_NAMES.contains(&name) {
+        return true;
+    }
+    if name != "tool_call" {
+        return false;
+    }
+    let Some(arguments) = function.get("arguments").and_then(json_or_value) else {
+        return false;
+    };
+    let Some(nested) = arguments.get("calls").and_then(json_or_value) else {
+        return false;
+    };
+    let Some(calls) = nested.as_array() else {
+        return false;
+    };
+    !calls.is_empty()
+        && calls.iter().all(|inner| {
+            inner
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| RECALL_TOOL_NAMES.contains(&name))
+        })
+}
+
+/// True for a text-less assistant row whose tool calls are only recall lookups: it holds
+/// the query words because an earlier agent *searched* for them, not because it did work.
+fn is_search_echo(reader: &SessionReader, hit: &MessageSearchHit) -> bool {
+    if hit.role != "assistant" {
+        return false;
+    }
+    let Ok(Some(row)) = reader.message(hit.message_id) else {
+        return false;
+    };
+    if !row.content_text.trim().is_empty() {
+        return false;
+    }
+    let Some(calls) = row.tool_calls.as_ref().and_then(Value::as_array) else {
+        return false;
+    };
+    !calls.is_empty() && calls.iter().all(is_recall_only_call)
+}
+
+const PREVIEW_MAX_CHARS: usize = 60;
+
+/// Upstream `_derived_preview` over the profile store's raw preview: shape to 60 chars,
+/// drop a word cut at the crop boundary, then strictly redact.
+fn derived_preview(raw: &str) -> String {
+    let collapsed = raw.trim().replace(['\n', '\r'], " ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut shaped = if chars.len() > PREVIEW_MAX_CHARS {
+        let mut text: String = chars[..PREVIEW_MAX_CHARS].iter().collect();
+        text.push_str("...");
+        text
+    } else {
+        collapsed
+    };
+    if shaped.chars().count() == PREVIEW_MAX_CHARS + 3 && shaped.ends_with("...") {
+        let prefix: String = shaped.chars().take(PREVIEW_MAX_CHARS).collect();
+        let trimmed = prefix.trim_end_matches(|c: char| !c.is_whitespace());
+        shaped = format!("{trimmed}...");
+    }
+    redact_derived_text(&shaped)
+}
+
 fn hydrate_hit(
     reader: &SessionReader,
     lineage_root: &str,
     hit: &MessageSearchHit,
     detail: &str,
+    link_profile: Option<&str>,
 ) -> Option<Value> {
     let hit_sid = &hit.session_id;
     let msg_id = hit.message_id;
@@ -976,7 +1407,7 @@ fn hydrate_hit(
         "messages_after": view.after,
         "detail": detail,
         "matches": hit.matches,
-        "link": session_link(hit_sid, None)
+        "link": session_link(hit_sid, link_profile)
     });
     if lineage_root != hit_sid {
         insert(&mut entry, "parent_session_id", json!(lineage_root));
@@ -1900,5 +2331,389 @@ mod tests {
             .find(|message| message["id"] == entry["match_message_id"])
             .unwrap();
         assert!(anchor["content"].as_str().unwrap().contains("zq-4471"));
+    }
+
+    #[test]
+    fn title_match_discovery_hydrates_and_redacts_and_prefers_numbered_continuation() {
+        let temporary = TempDir::new().unwrap();
+        let secret = format!("ghp_{}", "AbCdEfGhIjKlMnOpQrStUvWxYz123456");
+        let mut messages: Vec<(&str, &str, Value)> = Vec::new();
+        messages.push((
+            "s_runbook",
+            "1",
+            payload("user", &format!("release runbook starts with {secret}")),
+        ));
+        for index in 0..4 {
+            messages.push((
+                "s_runbook",
+                "1",
+                payload("assistant", &format!("step {index}")),
+            ));
+        }
+        messages.push(("s_runbook", "1", payload("user", "closing summary")));
+        seed(
+            temporary.path(),
+            &[
+                ("s_runbook", "Release Runbook", "cli", None, None, 100.0),
+                ("s_plain", "Modpack", "cli", None, None, 10.0),
+                ("s_numbered", "Modpack #2", "cli", None, None, 20.0),
+            ],
+            &messages,
+        );
+        let tool = SessionSearch::new(temporary.path());
+        let result: Value = serde_json::from_str(
+            &tool.invoke(&json!({"query": "\"Release Runbook\"", "detail": "adaptive"})),
+        )
+        .unwrap();
+        assert_eq!(result["success"], true);
+        assert_eq!(result["count"], 1);
+        let hit = &result["results"][0];
+        assert_eq!(hit["matched_role"], "session_title");
+        assert_eq!(hit["detail"], "full");
+        assert_eq!(hit["title"], "Release Runbook");
+        assert_eq!(hit["snippet"], "Session title matched: Release Runbook");
+        assert_eq!(hit["messages"][0]["anchor"], true);
+        assert!(!hit["bookend_start"].as_array().unwrap().is_empty());
+        assert!(!result.to_string().contains(&secret));
+
+        let numbered: Value =
+            serde_json::from_str(&tool.invoke(&json!({"query": "Modpack"}))).unwrap();
+        assert_eq!(numbered["count"], 1);
+        assert_eq!(numbered["results"][0]["session_id"], "s_numbered");
+        assert_eq!(numbered["results"][0]["matched_role"], "session_title");
+    }
+
+    #[test]
+    fn own_live_rows_and_search_echo_relax_to_any_term_with_relaxed_from() {
+        let temporary = TempDir::new().unwrap();
+        let recall = json!({"role": "assistant", "content": "", "tool_calls": [{
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "session_search", "arguments": json!({"query": "neoforge spawning pipeline decision"}).to_string()}
+        }]});
+        let bridge_action = json!({"role": "assistant", "content": "", "tool_calls": [{
+            "id": "a1",
+            "type": "function",
+            "function": {"name": "tool_call", "arguments": json!({"calls": [{
+                "name": "write_file",
+                "arguments": {"path": "notes.md", "content": "neoforge spawning pipeline decision"}
+            }]}).to_string()}
+        }]});
+        seed(
+            temporary.path(),
+            &[
+                ("s_old", "Old", "cli", None, None, 10.0),
+                ("s_new", "New", "cli", None, None, 20.0),
+                ("s_live", "Live", "cli", None, None, 30.0),
+            ],
+            &[
+                (
+                    "s_old",
+                    "1",
+                    payload("user", "we picked neoforge for the modpack"),
+                ),
+                (
+                    "s_new",
+                    "1",
+                    payload("assistant", "mob spawning fix shipped"),
+                ),
+                (
+                    "s_live",
+                    "1",
+                    payload("user", "recall the neoforge spawning pipeline decision"),
+                ),
+            ],
+        );
+        let tool = SessionSearch::new(temporary.path()).with_current_session_id("s_live");
+        let result: Value = serde_json::from_str(&tool.invoke(&json!({
+            "query": "neoforge spawning pipeline decision"
+        })))
+        .unwrap();
+        assert_eq!(result["success"], true);
+        assert_eq!(
+            result["relaxed_from"],
+            "neoforge spawning pipeline decision"
+        );
+        assert_eq!(
+            result["message"],
+            "No other session matched every term; showing sessions that match any term."
+        );
+        let ids: Vec<&str> = result["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["session_id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"s_old") || ids.contains(&"s_new"), "{ids:?}");
+        assert!(!ids.contains(&"s_live"));
+
+        let echo_session = format!("s_echo_{}", std::process::id());
+        let action_session = format!("s_action_{}", std::process::id());
+        let echo_tmp = TempDir::new().unwrap();
+        seed(
+            echo_tmp.path(),
+            &[
+                (
+                    &action_session,
+                    "Action",
+                    "cli",
+                    None,
+                    Some("user_exit"),
+                    10.0,
+                ),
+                (&echo_session, "Echo", "cli", None, Some("user_exit"), 20.0),
+            ],
+            &[
+                (&action_session, "1", bridge_action),
+                (&echo_session, "1", recall),
+            ],
+        );
+        let isolated = SessionSearch::new(echo_tmp.path());
+        let only_action: Value = serde_json::from_str(&isolated.invoke(&json!({
+            "query": "neoforge spawning pipeline decision",
+            "sort": "newest"
+        })))
+        .unwrap();
+        let ids: Vec<&str> = only_action["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![action_session.as_str()]);
+    }
+
+    #[test]
+    fn hidden_predecessor_search_echo_is_not_disclosed_and_does_not_block_retry() {
+        let temporary = TempDir::new().unwrap();
+        let recall = json!({"role": "assistant_tool_calls", "calls": [{
+            "id": "c1",
+            "name": "session_search",
+            "arguments": {"query": "xrneoforge xrspawning"}
+        }]});
+        seed(
+            temporary.path(),
+            &[
+                ("s_past", "Past", "cli", None, Some("user_exit"), 10.0),
+                (
+                    "s_root",
+                    "Root",
+                    "telegram",
+                    None,
+                    Some("session_reset"),
+                    20.0,
+                ),
+                ("s_lost", "Lost", "telegram", Some("s_root"), None, 30.0),
+                ("s_cur", "Cur", "telegram", Some("s_lost"), None, 40.0),
+            ],
+            &[
+                ("s_past", "1", payload("assistant", "xrneoforge")),
+                ("s_lost", "1", recall),
+            ],
+        );
+        let tool = SessionSearch::new(temporary.path()).with_current_session_id("s_cur");
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"query": "xrneoforge xrspawning"}))).unwrap();
+        assert_eq!(result["success"], true);
+        assert_eq!(result["results"][0]["session_id"], "s_past");
+        assert!(result.get("hidden_same_lineage").is_none(), "{result}");
+    }
+
+    #[test]
+    fn browse_preview_is_shaped_and_drops_a_key_cut_by_the_crop() {
+        let temporary = TempDir::new().unwrap();
+        let key = format!("AIza{}", "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6");
+        seed(
+            temporary.path(),
+            &[
+                ("s_cut", "Cut", "cli", None, None, 10.0),
+                ("s_dots", "Dots", "cli", None, None, 20.0),
+            ],
+            &[
+                (
+                    "s_cut",
+                    "1",
+                    payload("user", &format!("{} {key} is the key", "x".repeat(40))),
+                ),
+                ("s_dots", "1", payload("user", "wait...")),
+            ],
+        );
+        let tool = SessionSearch::new(temporary.path());
+        let result: Value = serde_json::from_str(&tool.invoke(&json!({}))).unwrap();
+        let rows = result["results"].as_array().unwrap();
+        let cut = rows
+            .iter()
+            .find(|row| row["session_id"] == "s_cut")
+            .unwrap();
+        let preview = cut["preview"].as_str().unwrap();
+        assert!(!preview.contains(&key[..12]), "{preview}");
+        assert!(preview.chars().count() <= 60, "{preview}");
+        let dots = rows
+            .iter()
+            .find(|row| row["session_id"] == "s_dots")
+            .unwrap();
+        assert_eq!(dots["preview"], "wait...");
+    }
+
+    #[test]
+    fn cross_profile_reads_use_profile_argument_or_embedded_link_and_respect_confinement() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        let eva = root.join("profiles").join("eva");
+        let cur = root.join("profiles").join("cur");
+        std::fs::create_dir_all(&eva).unwrap();
+        std::fs::create_dir_all(&cur).unwrap();
+        for dir in [&eva, &cur] {
+            std::fs::write(dir.join("config.yaml"), "{}\n").unwrap();
+        }
+        seed(
+            &eva,
+            &[("s_eva", "Eva", "cli", None, None, 10.0)],
+            &[("s_eva", "1", payload("user", "eva own marker"))],
+        );
+        seed(
+            &cur,
+            &[("s_cur", "Cur", "cli", None, None, 10.0)],
+            &[("s_cur", "1", payload("user", "cur own marker"))],
+        );
+        let root_tool = SessionSearch::new(root);
+        let missing: Value =
+            serde_json::from_str(&root_tool.invoke(&json!({"session_id": "s_eva"}))).unwrap();
+        assert_eq!(missing["success"], false);
+        assert!(
+            missing["error"]
+                .as_str()
+                .unwrap()
+                .contains("profile=<name>")
+        );
+        for arguments in [
+            json!({"session_id": "s_eva", "profile": "eva"}),
+            json!({"session_id": "eva/s_eva"}),
+            json!({"session_id": "@session:eva/s_eva"}),
+        ] {
+            let read: Value = serde_json::from_str(&root_tool.invoke(&arguments)).unwrap();
+            assert_eq!(read["success"], true, "{arguments}: {read}");
+            assert_eq!(read["messages"][0]["content"], "eva own marker");
+            assert_eq!(read["link"], "@session:eva/s_eva");
+        }
+        let bad: Value = serde_json::from_str(
+            &root_tool.invoke(&json!({"session_id": "s_eva", "profile": "../x"})),
+        )
+        .unwrap();
+        assert_eq!(bad["success"], false);
+        assert!(bad["error"].as_str().unwrap().contains("profile '"));
+        let absent: Value = serde_json::from_str(
+            &root_tool.invoke(&json!({"session_id": "x", "profile": "ghost"})),
+        )
+        .unwrap();
+        assert_eq!(absent["success"], false);
+        assert!(absent["error"].as_str().unwrap().contains("does not exist"));
+
+        let confined = SessionSearch::new(&cur).with_confined_cross_profile(true);
+        let refused: Value = serde_json::from_str(
+            &confined.invoke(&json!({"session_id": "s_eva", "profile": "eva"})),
+        )
+        .unwrap();
+        assert_eq!(refused["success"], false);
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("default profile")
+        );
+        let own_missing: Value =
+            serde_json::from_str(&confined.invoke(&json!({"session_id": "s_eva"}))).unwrap();
+        assert_eq!(own_missing["success"], false);
+        assert!(
+            !own_missing["error"]
+                .as_str()
+                .unwrap()
+                .contains("profile=<name>")
+        );
+        let own: Value =
+            serde_json::from_str(&confined.invoke(&json!({"session_id": "cur/s_cur"}))).unwrap();
+        assert_eq!(own["success"], true);
+        assert_eq!(own["messages"][0]["content"], "cur own marker");
+    }
+
+    #[test]
+    fn invoke_with_current_session_hides_live_rows_without_a_builder_override() {
+        let temporary = TempDir::new().unwrap();
+        seed(
+            temporary.path(),
+            &[
+                ("current", "Current", "cli", None, None, 10.0),
+                ("past", "Past", "cli", None, Some("user_exit"), 20.0),
+            ],
+            &[
+                ("current", "1", payload("user", "zephyrwidgets live note")),
+                ("past", "1", payload("user", "zephyrwidgets archived note")),
+            ],
+        );
+        let tool = SessionSearch::new(temporary.path());
+        let result: Value = serde_json::from_str(
+            &tool.invoke_with_current_session(&json!({"query": "zephyrwidgets"}), Some("current")),
+        )
+        .unwrap();
+        assert_eq!(result["count"], 1);
+        assert_eq!(result["results"][0]["session_id"], "past");
+    }
+
+    #[tokio::test]
+    async fn dispatcher_binds_the_scoped_session_into_session_search() {
+        use crate::dispatcher::Tools;
+        use crate::registry::Toolset;
+        use hermes_contracts::{SessionId, ToolCall};
+        use hermes_runtime::ToolDispatcher;
+
+        let temporary = TempDir::new().unwrap();
+        seed(
+            temporary.path(),
+            &[
+                ("current", "Current", "cli", None, None, 10.0),
+                ("past", "Past", "cli", None, Some("user_exit"), 20.0),
+            ],
+            &[
+                ("current", "1", payload("user", "zephyrwidgets live note")),
+                ("past", "1", payload("user", "zephyrwidgets archived note")),
+            ],
+        );
+        let mut tools = Tools::new(false, &[Toolset::SESSION_SEARCH], None, temporary.path());
+        tools.scope_process_registry(&SessionId::try_from("current".to_owned()).unwrap());
+        let raw = tools
+            .invoke(
+                &ToolCall {
+                    id: "c".to_owned(),
+                    name: "session_search".to_owned(),
+                    arguments: json!({"query": "zephyrwidgets"}),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["count"], 1, "{result}");
+        assert_eq!(result["results"][0]["session_id"], "past");
+
+        let profile_result: Value = serde_json::from_str(
+            &tools
+                .invoke(
+                    &ToolCall {
+                        id: "p".to_owned(),
+                        name: "session_search".to_owned(),
+                        arguments: json!({"session_id": "changed-profile-test/s_current"}),
+                    },
+                    &[],
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(profile_result["success"], false);
+        assert!(
+            profile_result["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("profile '"))
+        );
     }
 }

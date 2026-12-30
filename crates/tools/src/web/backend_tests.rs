@@ -1,6 +1,7 @@
 //! The non-Firecrawl backends against a loopback stand-in. Page targets are public literal
 //! addresses, so nothing leaves the machine and no real credential is involved.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -1336,6 +1337,126 @@ async fn xai_annotation_ranges_are_character_based_and_citations_are_the_last_fa
     assert_eq!(rows[1]["url"], "https://b.test");
     assert_eq!(rows[2]["url"], "https://c.test");
     assert_eq!(rows[0]["position"], 1);
+}
+
+static XAI_REFRESH_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+fn xai_401_then_success(path: &str, _: &Value) -> (u16, Value) {
+    if path != "/v1/responses" {
+        return (404, json!({}));
+    }
+    let attempt = XAI_REFRESH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    if attempt == 0 {
+        return (401, json!({"error": "unauthorized"}));
+    }
+    let text = "{\"results\":[{\"title\":\"Fresh\",\"url\":\"https://x.ai/fresh\",\"description\":\"ok\"}]}";
+    (
+        200,
+        json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}),
+    )
+}
+
+static XAI_NO_REFRESH_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+fn xai_always_401(path: &str, _: &Value) -> (u16, Value) {
+    let _ = path;
+    XAI_NO_REFRESH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    (401, json!({"error": "unauthorized"}))
+}
+
+#[tokio::test]
+async fn xai_oauth_401_forces_refresh_and_retries_once() {
+    let (api, api_calls) = serve(xai_401_then_success).await;
+    let (token, token_calls) = serve(|path, _| {
+        if path == "/oauth/token" {
+            (
+                200,
+                json!({
+                    "access_token": "fresh-token",
+                    "refresh_token": "rotated-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                }),
+            )
+        } else {
+            (404, json!({}))
+        }
+    })
+    .await;
+    let profile = tempfile::tempdir().unwrap();
+    let endpoint = format!("{token}/oauth/token");
+    std::fs::write(
+        profile.path().join("auth.json"),
+        json!({
+            "providers": {
+                "xai-oauth": {
+                    "tokens": {
+                        "access_token": "stale-token",
+                        "refresh_token": "first-refresh"
+                    },
+                    "base_url": "https://api.x.ai/v1",
+                    "token_endpoint": endpoint,
+                    "discovery": {"token_endpoint": endpoint}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let web = tool(Settings {
+        config: pinned("xai"),
+        profile: Some(profile.path().to_path_buf()),
+        xai_api_key: Some("stale-token".into()),
+        xai_base_url: Some(format!("{api}/v1")),
+        xai_oauth: true,
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "after refresh"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["data"]["web"][0]["url"], "https://x.ai/fresh");
+    {
+        let calls = api_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            header(&calls[0], "authorization").as_deref(),
+            Some("Bearer stale-token")
+        );
+        assert_eq!(
+            header(&calls[1], "authorization").as_deref(),
+            Some("Bearer fresh-token")
+        );
+    }
+    let tokens = token_calls.lock().unwrap();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].target, "/oauth/token");
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(profile.path().join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        stored["providers"]["xai-oauth"]["tokens"]["access_token"],
+        "fresh-token"
+    );
+    assert_eq!(
+        stored["providers"]["xai-oauth"]["tokens"]["refresh_token"],
+        "rotated-refresh"
+    );
+}
+
+#[tokio::test]
+async fn xai_env_key_401_does_not_refresh_or_retry() {
+    let (api, api_calls) = serve(xai_always_401).await;
+    let web = tool(Settings {
+        config: pinned("xai"),
+        xai_api_key: Some("paid-key".into()),
+        xai_base_url: Some(format!("{api}/v1")),
+        xai_oauth: false,
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], false);
+    assert!(value["error"].as_str().unwrap().contains("HTTP 401"));
+    assert_eq!(api_calls.lock().unwrap().len(), 1);
+    assert_eq!(XAI_NO_REFRESH_ATTEMPTS.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
