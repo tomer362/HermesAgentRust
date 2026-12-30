@@ -22,6 +22,7 @@ pub mod elicitation_form;
 pub mod elicitation_retry;
 pub mod events;
 pub mod host;
+pub mod identity;
 pub mod inbound;
 pub mod interactive;
 pub mod interactive_session;
@@ -86,6 +87,7 @@ pub use host::{
     HostElicitationHandler, HostInteractiveMetrics, HostInteractiveRegistry, HostSamplingHandler,
     HostSamplingMetrics, MAX_PENDING_HOST_REQUESTS,
 };
+pub use identity::{adoption_identity, connection_identity};
 pub use inbound::{CancelledNotification, FrameReplySink, InboundDispatcher, ReplySink};
 pub use interactive::{
     AsyncFnSamplingHandler, ElicitationAction, ElicitationHandler, ElicitationRequest,
@@ -129,7 +131,7 @@ pub use protocol::{
     is_acceptable_discover_version, is_modern_handshake_rejection, is_supported_protocol_version,
     result_protocol_version,
 };
-pub use registry::{McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
+pub use registry::{AdoptionGuard, McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
 pub use sampling::{
     AuxiliarySamplingBackend, ModelSamplingHandler, SamplingBackend, SamplingBackendReply,
     SamplingBackendRequest, SamplingCallContext, SamplingConfig, SamplingLogLevel, SamplingMetrics,

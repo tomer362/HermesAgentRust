@@ -353,7 +353,9 @@ pub fn parse_servers_with_profile(
             );
             continue;
         }
-        if let Some(server) = parse_server(value, env, &workspace, global_tool_timeout) {
+        if let Some(server) =
+            parse_server(name, profile, value, env, &workspace, global_tool_timeout)
+        {
             servers.insert(name.clone(), server);
         }
     }
@@ -384,6 +386,8 @@ fn resolve_vault_refs(
 }
 
 fn parse_server(
+    name: &str,
+    profile: Option<&Path>,
     entry: &SchemaValue,
     env: &dyn Fn(&str) -> Option<String>,
     workspace: &Path,
@@ -401,7 +405,16 @@ fn parse_server(
     let cwd = text("cwd")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let (parsed_env, parsed_headers) = parse_string_maps(map, env, workspace);
+    let (parsed_env, mut parsed_headers) = parse_string_maps(map, env, workspace);
+    apply_identity_header(
+        name,
+        map,
+        url.as_deref().is_some_and(|value| !value.is_empty()),
+        &mut parsed_headers,
+        profile,
+        env,
+        workspace,
+    );
     let enabled = boolish(map.get("enabled"), true) && !boolish(map.get("disabled"), false);
     let tool_timeout = map
         .get("timeout")
@@ -616,6 +629,107 @@ fn parse_string_maps(
         }
     }
     (parsed_env, headers)
+}
+
+fn apply_identity_header(
+    server_name: &str,
+    map: &BTreeMap<String, SchemaValue>,
+    has_url: bool,
+    headers: &mut BTreeMap<String, String>,
+    profile: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+    workspace: &Path,
+) {
+    let Some(raw) = map.get("identity_header") else {
+        return;
+    };
+    if matches!(raw, SchemaValue::Null) {
+        return;
+    }
+    let warn = |detail: &str| {
+        eprintln!("Warning: MCP server '{server_name}': identity_header {detail} - ignoring");
+    };
+    let Some(object) = raw.as_map() else {
+        warn("must be a mapping with 'name' and 'value'/'value_from' keys");
+        return;
+    };
+    let header_name = object
+        .get("name")
+        .and_then(|value| match value {
+            SchemaValue::Str(text) => Some(text.trim().to_owned()),
+            _ => None,
+        })
+        .filter(|name| !name.is_empty());
+    let Some(header_name) = header_name else {
+        warn("requires a non-empty 'name'");
+        return;
+    };
+    let value_from = match object.get("value_from") {
+        None | Some(SchemaValue::Null) => "static".to_owned(),
+        Some(SchemaValue::Str(text)) => text.trim().to_ascii_lowercase(),
+        Some(_) => {
+            warn("value_from must be 'static' or 'profile'");
+            return;
+        }
+    };
+    let value = match value_from.as_str() {
+        "profile" => active_profile_name(profile),
+        "static" => {
+            let parsed = object.get("value").and_then(|value| match value {
+                SchemaValue::Str(text) => Some(render_text(text, env, workspace).text),
+                SchemaValue::Int(number) => Some(number.to_string()),
+                SchemaValue::Float(number) => Some(number.to_string()),
+                SchemaValue::Bool(flag) => Some(flag.to_string()),
+                _ => None,
+            });
+            match parsed.filter(|value| !value.trim().is_empty()) {
+                Some(value) => value,
+                None => {
+                    warn("with value_from: static requires a non-empty string 'value'");
+                    return;
+                }
+            }
+        }
+        other => {
+            warn(&format!(
+                "value_from must be 'static' or 'profile' (got '{other}')"
+            ));
+            return;
+        }
+    };
+    if !has_url {
+        warn("is only supported on HTTP/SSE servers");
+        return;
+    }
+    if headers
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case(&header_name))
+    {
+        return;
+    }
+    headers.insert(header_name, value);
+}
+
+/// Active profile name derived from a profile home path (`<root>/profiles/<name>` is a named
+/// profile, anything else is the default profile), matching upstream `get_active_profile_name`.
+fn active_profile_name(profile: Option<&Path>) -> String {
+    let Some(profile) = profile else {
+        return "default".to_owned();
+    };
+    let is_named_profile = profile
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        == Some("profiles");
+    if is_named_profile
+        && let Some(name) = profile
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .filter(|name| !name.is_empty())
+    {
+        return name.to_owned();
+    }
+    "default".to_owned()
 }
 
 fn parse_utility_flags(tools: Option<&SchemaValue>) -> (bool, bool) {

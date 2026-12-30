@@ -8,11 +8,11 @@
 //! [`EventsConsentHandler`] and fails closed when approval is unavailable. Values are never logged;
 //! routes/state are written atomically at `0600` under the profile home.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -38,6 +38,75 @@ const STATE_FILENAME: &str = "mcp_event_subscriptions.json";
 const ROUTES_FILENAME: &str = "webhook_subscriptions.json";
 
 static EVENT_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+type RefreshWakerKey = (PathBuf, String);
+static REFRESH_WAKERS: LazyLock<Mutex<HashMap<RefreshWakerKey, Vec<Arc<tokio::sync::Notify>>>>> =
+    LazyLock::new(Mutex::default);
+
+fn register_refresh_waker(
+    home: &Path,
+    server_name: &str,
+) -> (Arc<tokio::sync::Notify>, WakerGuard) {
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let key = (home.to_path_buf(), server_name.to_owned());
+    REFRESH_WAKERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(key.clone())
+        .or_default()
+        .push(Arc::clone(&notify));
+    (
+        Arc::clone(&notify),
+        WakerGuard {
+            key,
+            notify: Arc::clone(&notify),
+        },
+    )
+}
+
+struct WakerGuard {
+    key: RefreshWakerKey,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for WakerGuard {
+    fn drop(&mut self) {
+        let mut wakers = REFRESH_WAKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(list) = wakers.get_mut(&self.key) {
+            list.retain(|candidate| !Arc::ptr_eq(candidate, &self.notify));
+            if list.is_empty() {
+                wakers.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Wake every refresh loop for `(home, server_name)` so a newly created subscription's first
+/// refresh is scheduled immediately instead of after the loop's current (up to 1h) sleep.
+pub fn wake_refresh_loops(home: &Path, server_name: &str) {
+    let key = (home.to_path_buf(), server_name.to_owned());
+    let wakers: Vec<Arc<tokio::sync::Notify>> = REFRESH_WAKERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+    for notify in wakers {
+        notify.notify_one();
+    }
+}
+
+/// Test-only visibility into active refresh-loop registrations.
+#[cfg(test)]
+fn refresh_waker_count(home: &Path, server_name: &str) -> usize {
+    REFRESH_WAKERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(home.to_path_buf(), server_name.to_owned()))
+        .map_or(0, Vec::len)
+}
 
 /// Approval request shown for one standing event subscription.
 #[derive(Clone, Debug, PartialEq)]
@@ -366,31 +435,43 @@ fn store_grant(
     url: &str,
     now_unix: f64,
 ) -> Option<Value> {
-    mutate_state(home, |state| {
-        let mut entry = state
-            .get(route_name)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(id) = result.get("id").filter(|value| !value.is_null()) {
-            entry.insert("subscription_id".to_owned(), id.clone());
-        }
-        if let Some(refresh_before) = result.get("refreshBefore").filter(|value| !value.is_null()) {
-            entry.insert("refresh_before".to_owned(), refresh_before.clone());
-        }
-        entry.insert("granted_at".to_owned(), json!(now_unix));
-        entry.insert("url".to_owned(), json!(url));
-        if let Some(cursor) = result
-            .get("cursor")
-            .and_then(Value::as_str)
-            .filter(|cursor| !cursor.is_empty())
-        {
-            entry.insert("cursor".to_owned(), json!(cursor));
-        }
-        let stored = Value::Object(entry);
-        state.insert(route_name.to_owned(), stored.clone());
-        Some(stored)
-    })
+    // Upstream `_mutate_state(..., route_must_exist=route_name)`: an unsubscribe in another
+    // process may have removed the route while the subscribe/refresh request was in flight; do
+    // not resurrect its grant state (the caller releases the granted subscription).
+    let _guard = EVENT_STORE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let route_exists = load_routes(home)
+        .get(route_name)
+        .is_some_and(|route| route.get("mcp_event").is_some_and(Value::is_object));
+    if !route_exists {
+        return None;
+    }
+    let mut state = load_state(home);
+    let mut entry = state
+        .get(route_name)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(id) = result.get("id").filter(|value| !value.is_null()) {
+        entry.insert("subscription_id".to_owned(), id.clone());
+    }
+    if let Some(refresh_before) = result.get("refreshBefore").filter(|value| !value.is_null()) {
+        entry.insert("refresh_before".to_owned(), refresh_before.clone());
+    }
+    entry.insert("granted_at".to_owned(), json!(now_unix));
+    entry.insert("url".to_owned(), json!(url));
+    if let Some(cursor) = result
+        .get("cursor")
+        .and_then(Value::as_str)
+        .filter(|cursor| !cursor.is_empty())
+    {
+        entry.insert("cursor".to_owned(), json!(cursor));
+    }
+    let stored = Value::Object(entry);
+    state.insert(route_name.to_owned(), stored.clone());
+    let _ = write_json_object(&home.join(STATE_FILENAME), &state);
+    Some(stored)
 }
 
 fn drop_state(home: &Path, route_name: &str) {
@@ -684,21 +765,12 @@ pub async fn call_subscribe_event(
     let url = format!("{}/webhooks/{route_name}", public_url.trim_end_matches('/'));
     let stored = store_grant(&home, &route_name, &result, &url, super::oauth::now_unix());
     let Some(stored) = stored else {
-        let _ = client
-            .request(
-                "events/unsubscribe",
-                Some(json!({
-                    "name": name,
-                    "arguments": subscription_arguments,
-                    "delivery": {"url": url}
-                })),
-                timeout,
-            )
-            .await;
+        release_subscription(client, &route, &url, timeout).await;
         return Ok(tool_error_json(&format!(
             "The subscription to '{name}' was removed while it was being made."
         )));
     };
+    wake_refresh_loops(&home, server_name);
     Ok(json!({
         "subscribed": {
             "name": name,
@@ -708,6 +780,21 @@ pub async fn call_subscribe_event(
         }
     })
     .to_string())
+}
+
+async fn release_subscription(client: &McpClient, route: &Value, url: &str, timeout: Duration) {
+    let event = route.get("mcp_event").cloned().unwrap_or_else(|| json!({}));
+    let _ = client
+        .request(
+            "events/unsubscribe",
+            Some(json!({
+                "name": event.get("name").cloned().unwrap_or(Value::Null),
+                "arguments": event.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                "delivery": {"url": url}
+            })),
+            timeout,
+        )
+        .await;
 }
 
 pub async fn call_unsubscribe_event(
@@ -845,6 +932,19 @@ pub async fn refresh_server_subscriptions(
                 next_due = next_due.min(due);
                 continue;
             }
+            // Re-read under the store lock before sending: an unsubscribe that ran while this
+            // pass queued must not be undone by a stale route snapshot.
+            let Some(route) = server_routes(&load_routes(home), server_name)
+                .get(&route_name)
+                .cloned()
+            else {
+                failures.remove(&route_name);
+                continue;
+            };
+            if route.get("enabled").and_then(Value::as_bool) == Some(false) {
+                next_due = next_due.min(due);
+                continue;
+            }
             let params = subscribe_params(&route_name, &route, url_base, states.get(&route_name));
             match client
                 .request("events/subscribe", Some(params), timeout)
@@ -857,7 +957,10 @@ pub async fn refresh_server_subscriptions(
                     if let Some(stored) = stored {
                         due = refresh_due_at(&stored);
                     } else {
-                        due = 0.0;
+                        // The route disappeared while events/subscribe was in flight: release the
+                        // just-granted subscription instead of leaving it orphaned server-side.
+                        release_subscription(client, &route, &url, timeout).await;
+                        continue;
                     }
                 }
                 Err(error) => {
@@ -895,11 +998,13 @@ pub fn refresh_sleep_seconds(next_due: f64, now_unix: f64) -> f64 {
 }
 
 /// Run the bounded subscription refresh loop; cancelled when the task is aborted on shutdown.
+/// A new subscription wakes the loop immediately (`wake_refresh_loops`).
 pub async fn run_refresh_loop(
     client: std::sync::Arc<McpClient>,
     server_name: String,
     home: PathBuf,
 ) {
+    let (notify, _guard) = register_refresh_waker(&home, &server_name);
     let mut failures = BTreeMap::new();
     let mut force = true;
     loop {
@@ -917,13 +1022,22 @@ pub async fn run_refresh_loop(
         .await;
         force = false;
         let delay = refresh_sleep_seconds(next_due, super::oauth::now_unix());
-        tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+        tokio::select! {
+            biased;
+            () = notify.notified() => {}
+            () = tokio::time::sleep(Duration::from_secs_f64(delay)) => {}
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::client::ClientOptions;
+    use crate::mcp::config::ServerConfig;
+    use crate::mcp::protocol::InMemoryTransport;
+    use serde_json::json;
+    use tokio::sync::mpsc;
 
     #[test]
     fn route_name_is_stable_and_arguments_order_independent() {
@@ -976,5 +1090,176 @@ mod tests {
             .unwrap();
         assert_eq!(decoded.len(), 32);
         assert_ne!(secret, new_webhook_secret());
+    }
+
+    #[tokio::test]
+    async fn new_subscription_wakes_refresh_loop_for_due_route() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "platforms:\n  webhook:\n    enabled: true\n    extra:\n      public_url: https://hermes.example.com/\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join(ROUTES_FILENAME),
+            json!({
+                "mcp-initial": {
+                    "secret": "whsec_test",
+                    "prompt": "Event {eventId}",
+                    "mcp_event": {"server": "events", "name": "initial", "arguments": {}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        async fn handshake(server: &crate::mcp::protocol::InMemoryServer) {
+            let init = tokio::time::timeout(Duration::from_secs(2), server.recv_json())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(init["method"], json!("initialize"));
+            server.send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "loop-fake"}
+                }
+            }));
+            let initialized = tokio::time::timeout(Duration::from_secs(2), server.recv_json())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(initialized["method"], json!("notifications/initialized"));
+        }
+        fn respond(server: &crate::mcp::protocol::InMemoryServer, request: &Value, result: Value) {
+            server.send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": result
+            }));
+        }
+        fn config(home: &Path) -> ServerConfig {
+            let mut config = ServerConfig::for_command("in-memory");
+            config.hermes_home = Some(home.to_path_buf());
+            config.connect_timeout = Duration::from_secs(2);
+            config.tool_timeout = Duration::from_secs(2);
+            config
+        }
+
+        // The loop client's fake server signals every events/subscribe it receives.
+        let (subscribe_tx, mut subscribe_rx) = mpsc::unbounded_channel::<String>();
+        let (loop_transport, loop_server) = InMemoryTransport::pair();
+        let loop_task = tokio::spawn(async move {
+            handshake(&loop_server).await;
+            while let Some(message) = loop_server.recv_json().await {
+                match message.get("method").and_then(Value::as_str) {
+                    Some("events/subscribe") => {
+                        let name = message
+                            .pointer("/params/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let _ = subscribe_tx.send(name);
+                        respond(
+                            &loop_server,
+                            &message,
+                            json!({"id": "sub_live", "refreshBefore": "2099-01-01T00:00:00Z"}),
+                        );
+                    }
+                    Some("events/unsubscribe") => respond(&loop_server, &message, json!({})),
+                    Some("ping") => respond(&loop_server, &message, json!({})),
+                    _ => {}
+                }
+            }
+        });
+        let loop_client = Arc::new(
+            McpClient::connect_with_transport(
+                "events",
+                &config(home.path()),
+                loop_transport,
+                ClientOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let loop_handle = tokio::spawn(run_refresh_loop(
+            Arc::clone(&loop_client),
+            "events".to_owned(),
+            home.path().to_path_buf(),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while refresh_waker_count(home.path(), "events") == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "refresh loop never registered"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // First pass (force=true) subscribes the initial route and records a future grant.
+        let first = tokio::time::timeout(Duration::from_secs(2), subscribe_rx.recv())
+            .await
+            .expect("initial refresh pass did not subscribe")
+            .expect("subscribe channel closed");
+        assert_eq!(first, "initial");
+
+        // A new subscription with a due grant is created on another client: it must wake the
+        // sleeping loop (otherwise the loop sleeps up to an hour before refreshing it).
+        let (sub_transport, sub_server) = InMemoryTransport::pair();
+        let sub_task = tokio::spawn(async move {
+            handshake(&sub_server).await;
+            while let Some(message) = sub_server.recv_json().await {
+                match message.get("method").and_then(Value::as_str) {
+                    Some("events/subscribe") => respond(
+                        &sub_server,
+                        &message,
+                        json!({"id": "sub_new", "refreshBefore": "2000-01-01T00:00:00Z"}),
+                    ),
+                    Some("events/unsubscribe") => respond(&sub_server, &message, json!({})),
+                    Some("ping") => respond(&sub_server, &message, json!({})),
+                    _ => {}
+                }
+            }
+        });
+        let sub_client = McpClient::connect_with_transport(
+            "events",
+            &config(home.path()),
+            sub_transport,
+            ClientOptions {
+                events_consent: Some(Arc::new(crate::mcp::FnEventsConsent(|_| true))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let rendered = sub_client
+            .call_utility_rendered(
+                "events",
+                crate::mcp::UtilityKind::SubscribeEvent,
+                json!({"name": "second", "arguments": {}}),
+            )
+            .await;
+        assert!(rendered.contains("subscribed"), "{rendered}");
+        let woken = tokio::time::timeout(Duration::from_secs(3), subscribe_rx.recv())
+            .await
+            .expect("new subscription did not wake the refresh loop")
+            .expect("subscribe channel closed");
+        assert_eq!(woken, "second");
+
+        loop_handle.abort();
+        let _ = loop_handle.await;
+        if let Some(client) = Arc::into_inner(loop_client) {
+            let mut client = client;
+            client.shutdown().await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), loop_task).await;
+        let mut sub_client = sub_client;
+        sub_client.shutdown().await;
+        sub_task.abort();
+        let _ = sub_task.await;
+        assert_eq!(refresh_waker_count(home.path(), "events"), 0);
     }
 }

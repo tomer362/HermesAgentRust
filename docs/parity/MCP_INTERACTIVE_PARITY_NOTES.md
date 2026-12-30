@@ -537,12 +537,72 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
 - `crates/gateway/src/webhook/tests.rs` — terminated control envelope notice delivery, redaction,
   delivery receipt and route/state removal.
 
+## Implemented (cross-profile shared connections, event refresh lifecycle and control envelopes)
+
+- **Cross-profile shared HTTP connections and identities** (`tools/src/mcp/identity.rs`,
+  `session.rs`, `registry.rs`, `config.rs`):
+  - `connection_identity(name, config)` hashes the resolved connection inputs only (route,
+    tool filter, env/headers, auth type, client certificates, TLS/proxy policy, protocol;
+    excludes consuming-profile `trust`/sampling/elicitation/utility/timeout policy and
+    `hermes_home`) and never exposes secrets. `adoption_identity` refuses OAuth (tokens live in
+    the owner profile's store) and stdio (children pinned to the owner profile's home) and
+    returns `None` for unconnectable entries.
+  - `mcp_servers.<name>.identity_header` (`{name, value | value_from: static|profile}`) is
+    resolved per profile at config load, explicit headers of the same name (any casing) win,
+    invalid/stdio entries warn and are ignored, and the resolved header participates in the
+    connection identity (two profiles using `value_from: profile` get distinct connections).
+  - Session connections remain keyed by owning profile. A profile with the same resolved
+    identity adopts another profile's live non-OAuth HTTP connection instead of spawning a
+    second one, rebuilding its tools from the shared connection snapshot with its own tool
+    filter, utility flags and trust gate. Live `tools/list_changed` refreshes update the shared
+    snapshot; owner pruning/shutdown affects only that owner's connections and watchers.
+  - `AdoptionGuard` publishes the owner's identity digest in a shared cell (cleared while
+    reconnecting/failed/removed). Every adopted tool re-checks the admitted digest before
+    dispatch and returns the upstream-style `NOT run` refusal when the owner reconnects with
+    other credentials; the adopter then opens its own connection on the next session refresh.
+    Cached status surfaces report adopted connections as `connected` with the adopter's tool
+    count.
+- **MCP event subscription lifecycle edges** (`tools/src/mcp/events.rs`):
+  - `store_grant` now requires the route (with an `mcp_event` object) to still exist under the
+    event-store lock, matching upstream `_mutate_state(route_must_exist=...)`. A route removed
+    by unsubscribe while `events/subscribe` is in flight never gets durable grant state; both
+    `subscribe_event` and refresh passes release the just-granted subscription with
+    `events/unsubscribe` using the stored event contract and URL, and refresh failures/next-due
+    state stay clean.
+  - Refresh passes re-read the route right before subscribing so an unsubscribe that won while
+    waiting is not undone. A bounded per-`(profile home, server)` waker registry wakes sleeping
+    refresh loops immediately after a successful `subscribe_event` (and unregisters on task
+    drop), so a new subscription's due refresh is not delayed by the loop's up-to-1h sleep.
+- **Webhook MCP control envelopes** (`gateway/src/webhook.rs`):
+  - Any top-level `type` on an MCP event route is treated as a control envelope, including
+    non-string values (acknowledged with `{"status":"ignored","type":null}`) and unknown future
+    types (`{"status":"ignored","type":"<type>"}`), so neither can start an agent run; the
+    verification challenge length bound remains enforced.
+
+### Tests added (cross-profile adoption, events and control edges)
+
+- `crates/tools/tests/mcp_adoption.rs` — loopback Streamable HTTP server: matching profiles
+  adopt one connection (no second initialize) and share its client; changed owner identity
+  refuses the adopted tool with `NOT run` and the adopter reconnects itself; differing headers,
+  `identity_header: profile`, trust gates, cached adopted status, and `identity_header` config
+  parsing (static/profile/invalid/stdio/explicit header precedence).
+- `crates/tools/tests/mcp_events_depth.rs` — in-memory fake server: route removed during
+  `events/subscribe` releases the grant and persists no state (both direct subscribe and
+  refresh pass); `crates/tools/src/mcp/events.rs` unit test covers a new due subscription
+  waking a sleeping refresh loop.
+- `crates/gateway/src/webhook/tests.rs` — unknown and non-string MCP control envelopes return
+  `ignored` without admission, and overlong verification challenges are rejected.
+
 ## Remaining gaps
 
 - **Session wiring**: RPC/gateway turns and interactive CLI refresh between turns (and the CLI
   re-polls slow-starting servers before each turn); an in-flight turn still keeps the tool array
   it started with, and one-off `hermes cron tick`/`cron run` now merge MCP tools but remain
   otherwise prompt-only (native toolsets/scripts/skills stay in the daemon path).
+  Cross-profile adoption covers live HTTP connections in the session connection cache; the
+  standalone `McpSupervisor` still manages one unscoped registry, and there is no owner-reload
+  orphan re-registration callback at the registry layer (the session layer re-evaluates
+  adoption on the adopter's next turn).
 
 - **OAuth (remaining gaps)**: durable flow records are per-profile snapshots rather than
   resumable cross-process flows (a gateway restart reports terminal outcomes and interrupts
@@ -560,15 +620,19 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   recovery remains at the supervisor/explicit `reconnect()` layer (SSE stream resume and protocol
   re-negotiation on reconnect are supported).
 - **Resources/prompts/events (remaining gaps)**: MCP event webhook delivery/signing and
-  verification/terminated/gap control handling are ported, but the experimental delivery modes
-  `poll`/`push` (unimplemented upstream as well) are not ported, a
-  subjective event-approval UI bridge (handlers are injectable; the default fails closed), generated
-  resource subscription utility tools, and prompt/resource content caching / document-cache
-  materialization for binary blobs remain placeholders.
-- **Supervisor (remaining gaps)**: cross-profile connection adoption/shared-connection identities,
-  per-call in-flight cancellation, and a global snapshot push registry (pull snapshots are
-  available via `snapshots()`); lifecycle decisions are available synchronously via
-  `run_maintenance(now)` and an optional background task driven by injectable timers.
+  verification/terminated/gap/ignored control handling plus refresh-loop wake and route-removal
+  release are ported, but the experimental delivery modes `poll`/`push` (unimplemented
+  upstream as well) are not ported, a subjective event-approval UI bridge (handlers are
+  injectable; the default fails closed), generated resource subscription utility tools, and
+  prompt/resource content caching / document-cache materialization for binary blobs remain
+  placeholders. Active OAuth-flow cross-process leases (separate from the token refresh fence)
+  are also not ported: durable flow records remain per-profile snapshots.
+- **Supervisor (remaining gaps)**: the standalone supervisor has no per-profile connection
+  ownership/adoption ledger beyond the session-layer shared HTTP adoption above, per-call
+  in-flight cancellation remains session-bound, and there is no global snapshot push registry
+  (pull snapshots are available via `snapshots()`); lifecycle decisions are available
+  synchronously via `run_maintenance(now)` and an optional background task driven by injectable
+  timers.
 - **CLI/dashboard**: curses/picker tool checklist editing, git-bootstrap catalog installs, and
   dashboard non-OAuth MCP server/catalog REST routes remain unported. RPC
   `mcp.servers.add/set_api_key/test/remove/status` lifecycle methods and catalog `suggest` metadata
