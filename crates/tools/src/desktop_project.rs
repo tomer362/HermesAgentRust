@@ -795,21 +795,20 @@ fn folder_values(connection: &Connection, project_id: &str) -> Result<Vec<Value>
     Ok(folders)
 }
 
-fn load_project_value(
-    connection: &Connection,
-    row: (
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        i64,
-        i64,
-    ),
-) -> Result<Value, String> {
+type ProjectRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+);
+
+fn load_project_value(connection: &Connection, row: ProjectRow) -> Result<Value, String> {
     let (id, slug, name, description, icon, color, board_slug, primary_path, created_at, archived) =
         row;
     let folders = folder_values(connection, &id)?;
