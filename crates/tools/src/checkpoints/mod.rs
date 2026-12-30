@@ -12,6 +12,7 @@
 //! See `docs/parity/CHECKPOINTS_ROLLBACK_PARITY.md`.
 
 mod git;
+pub mod maintenance;
 pub mod manager;
 pub mod profile_rename;
 mod pruner;
@@ -23,6 +24,11 @@ mod tests;
 
 use hermes_runtime::clock::Clock;
 
+pub use maintenance::{
+    AutoPruneOutcome, PruneReport, auto_prune_from_config, checkpoint_base,
+    checkpoint_footprint_notice, checkpoint_footprint_notice_from_config, clear_all, clear_legacy,
+    maybe_auto_prune_checkpoints, prune_checkpoints,
+};
 pub use manager::{
     CheckpointEntry, CheckpointManager, DEFAULT_EXCLUDES, DiffResult, META_REFS_PREFIX,
     PROJECTS_DIRNAME, REFS_PREFIX, RestoreResult, STORE_DIRNAME, TAKEN_AT_TRAILER,

@@ -32,6 +32,7 @@ pub struct LspConfig {
     pub broken_retry_seconds: f64,
     pub idle_timeout: f64,
     pub install_strategy: String,
+    pub package_manager: String,
     pub exclude_roots: Vec<String>,
     pub trusted_workspaces: Vec<String>,
     pub servers: HashMap<String, ServerConfig>,
@@ -47,6 +48,7 @@ impl Default for LspConfig {
             broken_retry_seconds: 0.0,
             idle_timeout: 600.0,
             install_strategy: "auto".to_owned(),
+            package_manager: "npm".to_owned(),
             exclude_roots: Vec::new(),
             trusted_workspaces: Vec::new(),
             servers: HashMap::new(),
@@ -86,6 +88,7 @@ pub fn config_from_source(source: &str) -> LspConfig {
         broken_retry_seconds: lsp.broken_retry_seconds,
         idle_timeout: lsp.idle_timeout,
         install_strategy: lsp.install_strategy,
+        package_manager: lsp.package_manager,
         exclude_roots: lsp.exclude_roots,
         trusted_workspaces: lsp.trusted_workspaces,
         servers: parse_servers(&lsp.servers),
@@ -716,6 +719,30 @@ fn mode_is_executable(_metadata: &std::fs::Metadata) -> bool {
     true
 }
 
+pub(crate) fn candidate_names_for(name: &str, windows: bool) -> Vec<String> {
+    if windows {
+        if name.contains('.') {
+            return vec![name.to_owned()];
+        }
+        let lower = name.to_ascii_lowercase();
+        let shims: &[&str] = match lower.as_str() {
+            "npm" => &["npm.cmd", "npm.exe", "npm"],
+            "npx" => &["npx.cmd", "npx.exe", "npx"],
+            "node" => &["node.exe", "node"],
+            _ => &[],
+        };
+        if !shims.is_empty() {
+            return shims.iter().map(|item| (*item).to_owned()).collect();
+        }
+        return vec![
+            format!("{name}.cmd"),
+            format!("{name}.exe"),
+            name.to_owned(),
+        ];
+    }
+    vec![name.to_owned()]
+}
+
 fn candidate_names(name: &str) -> Vec<String> {
     if cfg!(windows) {
         if name.contains('.') {
@@ -829,6 +856,32 @@ pub fn spawn_command(server: &ServerDef, config: &ServerConfig) -> Option<Vec<St
         }
     }
     None
+}
+
+/// Resolve the spawn command for a server, using an injectable installer for the final
+/// auto-install tier (config override -> PATH -> installer).
+pub fn spawn_command_with_installer(
+    server: &ServerDef,
+    config: &ServerConfig,
+    installer: &super::install::LspInstaller,
+) -> Option<Vec<String>> {
+    if let Some(command) = spawn_command(server, config) {
+        return Some(command);
+    }
+    let key = super::install::recipe_key_for_server(&server.server_id);
+    let bin = installer.try_install(&key)?;
+    let mut path = PathBuf::from(&bin);
+    if server.server_id == "pyright"
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem == "pyright")
+    {
+        path = sibling_langserver(&path).unwrap_or(path);
+    }
+    let mut out = vec![path.display().to_string()];
+    out.extend(server.args.iter().cloned());
+    Some(out)
 }
 
 fn sibling_langserver(path: &Path) -> Option<PathBuf> {

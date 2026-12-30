@@ -184,12 +184,12 @@ impl DiffResult {
 }
 
 /// Cross-process store lock, compatible with `checkpoints_cmd.rs` (`<parent>/.<base>.lock`).
-struct StoreLock {
+pub(crate) struct StoreLock {
     _file: fs::File,
 }
 
 impl StoreLock {
-    fn acquire(base: &Path) -> Result<Self, String> {
+    pub(crate) fn acquire(base: &Path) -> Result<Self, String> {
         let base = normalize_path(base);
         let name = base
             .file_name()

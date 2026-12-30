@@ -369,3 +369,7 @@ Modules: `crates/runtime/src/cron_store_health.rs` (re-exported from `hermes_run
 - Full gateway warning/error log handler attachment happens in the log writer path (sync bridge);
   logs written directly to `gateway.log` by other writers bypass it, and the Python logging
   filter/queue semantics are not replicated.
+
+## Depth 2 extension
+
+See `AGENT_CORE_REMAINDER_DEPTH2_PARITY.md` for prompt-cache replay transport/in-flight trace arming, completion-notice fallback rungs and auxiliary call hooks (including the depth-2 proxy sources/checkpoints/LSP slices).

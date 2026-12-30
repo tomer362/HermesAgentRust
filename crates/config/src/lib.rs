@@ -38,6 +38,7 @@ pub mod profile_remove;
 pub mod profile_transfer;
 pub mod profiles;
 pub mod providers;
+pub mod proxy_sources;
 pub mod redaction;
 pub mod review;
 pub mod schema;

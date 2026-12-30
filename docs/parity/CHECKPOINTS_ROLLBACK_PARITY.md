@@ -128,3 +128,7 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
 - Profile rename migration covers the checkpoint store, metadata refs and ledger; external
   integrations such as profile alias/gateway identity migrations remain in their existing
   slices.
+
+## Depth 2 extension
+
+See `AGENT_CORE_REMAINDER_DEPTH2_PARITY.md` for auto-prune maintenance (`maybe_auto_prune_checkpoints`, `auto_prune_from_config`), startup wiring, clear helpers and the footprint notice.

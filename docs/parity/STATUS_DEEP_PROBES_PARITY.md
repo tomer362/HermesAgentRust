@@ -86,3 +86,7 @@ connectivity probes. It does not touch `PORT_SPEC`.
   platform plugins stay skipped rows, and the Messaging Platforms full-report rows derive from
   env/config enablement rather than a live gateway connected-platforms snapshot.
 - `--deep` probes are sequential (no parallel fan-out).
+
+## Depth 2 extension
+
+See `AGENT_CORE_REMAINDER_DEPTH2_PARITY.md` for the injectable egress `EgressProbe` seam and proxy-sources registry/config/bootstrap/reload implementation.

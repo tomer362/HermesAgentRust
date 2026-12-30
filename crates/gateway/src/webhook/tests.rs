@@ -1047,6 +1047,65 @@ async fn mcp_event_control_and_dynamic_routes() {
 }
 
 #[tokio::test]
+async fn mcp_event_unknown_and_non_string_control_envelopes_are_ignored_without_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let route_name = "mcp-feed";
+    std::fs::write(
+        dir.path().join(DYNAMIC_ROUTES_FILENAME),
+        json!({
+            route_name: {
+                "secret": INSECURE_NO_AUTH,
+                "prompt": "Event {eventId}: {data.feed_id}",
+                "mcp_event": {"server": "ambush", "name": "feed.created"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let platform = WebhookPlatform::new(webhook_config(
+        json!({}),
+        json!({"profile_root": dir.path()}),
+    ))
+    .unwrap();
+    let inner = Arc::clone(&platform.inner);
+    let post = |payload: Value| {
+        let inner = Arc::clone(&inner);
+        let route_name = route_name.to_owned();
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Request-ID", "ctl-1".parse().unwrap());
+            let response = handle_webhook(
+                inner,
+                None,
+                route_name,
+                headers,
+                Bytes::from(payload.to_string()),
+            )
+            .await;
+            (response.status(), response_body(response).await)
+        }
+    };
+
+    let (status, body) = post(json!({"type": "paused", "reason": "maintenance"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"status": "ignored", "type": "paused"}));
+
+    // A top-level `type` is always a control envelope, even when its value is not a string: it is
+    // acknowledged with `type: null` and never starts an agent run (inbound admission is 503 here).
+    let (status, body) = post(json!({"type": {"not": "a string"}})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"status": "ignored", "type": null}));
+
+    let (status, _) = post(json!({"type": "verification", "challenge": "x".repeat(513)})).await;
+    assert_eq!(status, 400);
+    let routes: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join(DYNAMIC_ROUTES_FILENAME)).unwrap(),
+    )
+    .unwrap();
+    assert!(routes.get(route_name).is_some());
+}
+
+#[tokio::test]
 async fn mcp_event_terminated_delivers_bounded_notice_and_drops_route() {
     let dir = tempfile::tempdir().unwrap();
     let route_name = "mcp-feed";

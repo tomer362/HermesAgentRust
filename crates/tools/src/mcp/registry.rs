@@ -3,7 +3,7 @@
 //! names. The dispatcher attaches these through `Tools::with_mcp_tools` / `with_mcp_toolset`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 
@@ -42,6 +42,52 @@ enum ToolClient {
     Lazy(Arc<LazyMcpServer>),
 }
 
+/// Identity check for a tool whose live connection belongs to another profile. The owner's
+/// slot publishes its resolved identity digest in a shared cell; an adopter captures the digest
+/// it was admitted under. A reconnect with other inputs changes/clears the cell, so a call that
+/// selected the shared connection before the change is refused instead of running on the
+/// owner's new credentials.
+#[derive(Clone)]
+pub struct AdoptionGuard {
+    server_name: String,
+    admitted_identity: String,
+    identity_cell: Arc<Mutex<Option<String>>>,
+}
+
+impl AdoptionGuard {
+    pub fn new(
+        server_name: impl Into<String>,
+        admitted_identity: impl Into<String>,
+        identity_cell: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        Self {
+            server_name: server_name.into(),
+            admitted_identity: admitted_identity.into(),
+            identity_cell,
+        }
+    }
+
+    /// Current identity published by the owner slot (`None` while reconnecting/closed).
+    pub fn current_identity(&self) -> Option<String> {
+        self.identity_cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `Ok(())` only while the owner still carries the admitted identity digest.
+    pub fn verify(&self) -> Result<(), String> {
+        if self.current_identity().as_deref() == Some(self.admitted_identity.as_str()) {
+            Ok(())
+        } else {
+            Err(format!(
+                "MCP server '{}': the connection this profile shared with another profile reconnected with different credentials, so the call was NOT run. This profile connects its own on the next MCP refresh.",
+                self.server_name
+            ))
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct McpTool {
     adapted: AdaptedTool,
@@ -49,6 +95,7 @@ pub struct McpTool {
     requires_approval: bool,
     invocation: McpToolInvocation,
     call_context: Option<Arc<SessionInteractiveContext>>,
+    adoption: Option<AdoptionGuard>,
 }
 
 impl McpTool {
@@ -65,6 +112,7 @@ impl McpTool {
             requires_approval,
             invocation,
             call_context: None,
+            adoption: None,
         }
     }
 
@@ -173,6 +221,17 @@ impl McpTool {
         self.call_context.as_ref()
     }
 
+    /// Attach the cross-profile identity check for a tool backed by another profile's live
+    /// connection (no-op for a profile's own connection).
+    pub fn with_adoption_guard(mut self, guard: AdoptionGuard) -> Self {
+        self.adoption = Some(guard);
+        self
+    }
+
+    pub fn adoption_guard(&self) -> Option<&AdoptionGuard> {
+        self.adoption.as_ref()
+    }
+
     /// Call the raw MCP tool, returning the model-facing JSON string (errors become bounded
     /// `{"error": ...}` payloads, matching upstream's handler contract).
     pub async fn call_for_model(&self, arguments: &Value) -> String {
@@ -218,6 +277,11 @@ impl McpTool {
         if cancelled_early {
             return tool_error_json("MCP call interrupted: user cancelled the turn");
         }
+        if let Some(guard) = &self.adoption
+            && let Err(error) = guard.verify()
+        {
+            return tool_error_json(&error);
+        }
         let client = match &self.client {
             ToolClient::Live(client) => Arc::clone(client),
             ToolClient::Lazy(server) => match server.client().await {
@@ -237,6 +301,13 @@ impl McpTool {
                 previous
             }),
         };
+        // Re-check at dispatch time: an owner reconnect that landed while the call context was
+        // being prepared must not serve this profile's call on the new credentials.
+        if let Some(guard) = &self.adoption
+            && let Err(error) = guard.verify()
+        {
+            return tool_error_json(&error);
+        }
         match self.invocation {
             McpToolInvocation::Native => {
                 let progress = self

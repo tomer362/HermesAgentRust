@@ -50,6 +50,7 @@ mod installer_helpers;
 mod interactive;
 mod kanban_cmd;
 mod logs_cmd;
+mod lsp_cmd;
 pub(crate) use hermes_runtime::manual_compress;
 mod mcp_cmd;
 mod mcp_list;
@@ -867,6 +868,11 @@ enum Action {
     Checkpoints {
         #[command(subcommand)]
         action: Option<CheckpointsAction>,
+    },
+    /// Manage Language Server Protocol servers and managed installs.
+    Lsp {
+        #[command(subcommand)]
+        action: Option<lsp_cmd::LspAction>,
     },
     /// Select the default model and provider.
     Model {
@@ -2986,6 +2992,11 @@ async fn run() -> Result<()> {
             }
             let explicit_toolsets = !toolsets.is_empty();
             let config_source = profiles::read_config(&root)?;
+            let _ = hermes_tools::checkpoints::auto_prune_from_config(
+                &root,
+                &config_source,
+                &hermes_runtime::clock::SystemClock,
+            );
             let disabled_toolsets =
                 hermes_tools::toolset_scope::DisabledToolsets::load(&config_source);
             let mut mcp_servers = Vec::new();
@@ -3015,6 +3026,15 @@ async fn run() -> Result<()> {
                 .transpose()
                 .context("open tool workspace")?;
             let interactive_chat = query.is_none() && !retry;
+            if interactive_chat
+                && let Some(notice) =
+                    hermes_tools::checkpoints::checkpoint_footprint_notice_from_config(
+                        &root,
+                        &config_source,
+                    )
+            {
+                eprintln!("{notice}");
+            }
             // Interactive chat uses the profile's toolsets. One-shot chat retains explicit tool selection.
             let toolsets = if !explicit_toolsets && interactive_chat && !fixture_tools {
                 hermes_tools::cli_default_toolsets(&config_source)
@@ -3244,7 +3264,7 @@ async fn run() -> Result<()> {
                     parent_provider: host_provider,
                     parent_base_url: host_base_url,
                     parent_mode: host_mode,
-                    parent_api_key: host_api_key,
+                    parent_api_key: host_api_key.clone(),
                     fixture: fixture_model
                         .as_ref()
                         .and_then(FixtureModel::delegation_schedule),
@@ -3482,11 +3502,33 @@ async fn run() -> Result<()> {
             );
             warm_config.use_prompt_caching = cache_ttl != hermes_config::model::CacheTtl::Disabled;
             warm_config.cache_disabled = cache_ttl == hermes_config::model::CacheTtl::Disabled;
+            let replay = host_api_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+                .map(|key| {
+                    std::sync::Arc::new(
+                        hermes_providers::prompt_cache_lifecycle::HttpWarmReplay::new(
+                            hermes_providers::prompt_cache_lifecycle::ReplayTarget::new(
+                                cache_route.3.wire_name(),
+                                &cache_route.2,
+                                cache_route.1.as_deref().unwrap_or(""),
+                                &cache_route.0,
+                            )
+                            .with_api_key(key),
+                            std::sync::Arc::new(
+                                hermes_providers::prompt_cache_lifecycle::ReqwestReplayHttp,
+                            ),
+                        ),
+                    )
+                        as std::sync::Arc<
+                            dyn hermes_providers::prompt_cache_lifecycle::host::WarmReplay,
+                        >
+                });
             let prompt_cache = hermes_providers::prompt_cache_lifecycle::PromptCacheHost::new(
                 warm_config,
                 clock_store,
                 std::sync::Arc::new(hermes_providers::prompt_cache_lifecycle::ThreadScheduler),
-                None,
+                replay,
             );
             model.set_request_trace(Some(prompt_cache.request_trace()));
             if interactive_chat {
@@ -5268,6 +5310,10 @@ async fn run() -> Result<()> {
                 Some(BundlesAction::Reload) => bundles_cmd::reload(&root)?,
                 Some(BundlesAction::List) | None => bundles_cmd::list(&root)?,
             }
+        }
+        Action::Lsp { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            std::process::exit(lsp_cmd::run(&root, action)?);
         }
         Action::Checkpoints { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
