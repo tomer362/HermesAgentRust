@@ -11,8 +11,9 @@
 //!
 //! Bounded gaps vs upstream: runtime plugin profiles/callbacks (hosted plugins, credential
 //! refresh hooks), live OpenRouter/Nous catalog fetches (injectable [`capabilities::ReasoningCapabilities`]
-//! stand in), the Router disk mirror/background warmer (the catalog cache is in-memory and
-//! seeded through [`seed_router_efforts`]), provider-derived runtime base URLs (Kimi
+//! stand in), background HTTP warming of the Router catalog mirror (memory + per-profile
+//! `<profile>/cache/router_catalog.json` disk mirror seeded through [`seed_router_efforts`] /
+//! [`seed_router_efforts_for_profile`]), provider-derived runtime base URLs (Kimi
 //! `sk-kimi-` → `api.kimi.com`, cached Z.AI base URLs, Actual's macOS CA bundle), provider
 //! `default_max_tokens`/`fixed_temperature` application, and user `model.default_headers` on
 //! auxiliary routes. Native Gemini/Vertex/Bedrock/Azure wire adapters are implemented in
@@ -20,8 +21,10 @@
 //! is noted in `docs/parity/NATIVE_PROVIDER_ADAPTERS_PARITY.md`. Built-in Anthropic, Responses and
 //! prompt-cache behavior is otherwise unchanged.
 
-use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use reqwest::Url;
 use serde_json::{Map, Value, json};
@@ -1281,12 +1284,98 @@ pub fn declared_efforts(
 /// Model id → accepted Router effort levels (`[]` means the model takes no reasoning field).
 pub type RouterEffortMap = BTreeMap<String, Vec<String>>;
 
-struct RouterEffortStore(RwLock<Option<RouterEffortMap>>);
+struct RouterEffortStore {
+    efforts: RwLock<Option<RouterEffortMap>>,
+    disk_checked: Mutex<BTreeSet<PathBuf>>,
+}
+
+/// Upstream router plugin's disk mirror lives under `<profile>/cache/router_catalog.json`; the
+/// pinned source references this TTL for background warm scheduling. Mirrors are read on cold
+/// process starts and rewritten whenever the live `/v1/models` listing is seeded.
+const ROUTER_CATALOG_DISK_TTL_SECONDS: f64 = 24.0 * 3600.0;
 
 static ROUTER_EFFORTS: OnceLock<RouterEffortStore> = OnceLock::new();
 
 fn router_store() -> &'static RouterEffortStore {
-    ROUTER_EFFORTS.get_or_init(|| RouterEffortStore(RwLock::new(None)))
+    ROUTER_EFFORTS.get_or_init(|| RouterEffortStore {
+        efforts: RwLock::new(None),
+        disk_checked: Mutex::new(BTreeSet::new()),
+    })
+}
+
+pub fn router_catalog_disk_path(profile_root: &Path) -> PathBuf {
+    profile_root.join("cache").join("router_catalog.json")
+}
+
+fn save_router_disk(profile_root: &Path, efforts: &RouterEffortMap, now: f64) {
+    if !profile_root.is_dir() {
+        return;
+    }
+    let path = router_catalog_disk_path(profile_root);
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let payload = json!({"ts": now, "efforts": efforts});
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) else {
+        return;
+    };
+    let write = (|| -> std::io::Result<()> {
+        serde_json::to_writer(&mut file, &payload)?;
+        file.write_all(b"\n")?;
+        Ok(())
+    })();
+    if write.is_err() {
+        return;
+    }
+    let _ = file.persist(&path);
+}
+
+/// Read the per-profile router catalog effort mirror. Entries older than the TTL are still
+/// returned (matching upstream's stale-while-revalidate read) but carry their age for callers.
+fn load_router_disk_with_age(profile_root: &Path, now: f64) -> Option<(RouterEffortMap, f64)> {
+    let path = router_catalog_disk_path(profile_root);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let efforts = data.get("efforts")?.as_object()?;
+    if efforts.is_empty() {
+        return None;
+    }
+    let mut parsed = RouterEffortMap::new();
+    for (model, levels) in efforts {
+        let Some(levels) = levels.as_array() else {
+            continue;
+        };
+        parsed.insert(
+            model.clone(),
+            levels
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+    if parsed.is_empty() {
+        return None;
+    }
+    let ts = data.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+    let age = if ts > 0.0 {
+        (now - ts).max(0.0)
+    } else {
+        ROUTER_CATALOG_DISK_TTL_SECONDS
+    };
+    Some((parsed, age))
+}
+
+/// Public read of the per-profile router effort mirror (no memory cache mutation).
+pub fn load_router_catalog_disk(profile_root: &Path, now: f64) -> Option<RouterEffortMap> {
+    load_router_disk_with_age(profile_root, now).map(|(map, _age)| map)
 }
 
 /// Parse a Router `/v1/models` `data` array into the efforts map (`None` when unusable).
@@ -1341,43 +1430,93 @@ pub fn parse_router_models_payload(payload: &Value) -> Option<RouterEffortMap> {
     parse_router_efforts(items)
 }
 
-/// Seed the in-memory Router catalog cache from a `/v1/models` payload.
+/// Seed the in-memory Router catalog cache from a `/v1/models` payload (`seed_router_efforts`),
+/// writing the per-profile disk mirror when an active profile root is bound.
 pub fn seed_router_efforts(payload: &Value) -> Option<RouterEffortMap> {
     let parsed = parse_router_models_payload(payload)?;
-    *router_store()
-        .0
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed.clone());
+    seed_router_memory(parsed.clone());
+    if let Some(root) = hermes_config::credentials::active_root() {
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        save_router_disk(&root, &parsed, now);
+    }
     Some(parsed)
+}
+
+/// Seed memory and the explicit profile's disk mirror from a `/v1/models` payload.
+pub fn seed_router_efforts_for_profile(
+    profile_root: &Path,
+    payload: &Value,
+) -> Option<RouterEffortMap> {
+    let parsed = parse_router_models_payload(payload)?;
+    seed_router_memory(parsed.clone());
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    save_router_disk(profile_root, &parsed, now);
+    Some(parsed)
+}
+
+fn seed_router_memory(parsed: RouterEffortMap) {
+    *router_store()
+        .efforts
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
 }
 
 /// Seed from an explicit map (tests / cached catalog).
 pub fn set_router_efforts(efforts: RouterEffortMap) {
-    *router_store()
-        .0
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(efforts);
+    seed_router_memory(efforts);
 }
 
 pub fn clear_router_efforts() {
     *router_store()
-        .0
+        .efforts
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    router_store()
+        .disk_checked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 pub fn router_efforts_snapshot() -> Option<RouterEffortMap> {
     router_store()
-        .0
+        .efforts
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
+}
+
+fn load_router_disk_once_for_active_root() {
+    let Some(root) = hermes_config::credentials::active_root() else {
+        return;
+    };
+    let unchecked = router_store()
+        .disk_checked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root.clone());
+    if !unchecked {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    if let Some((parsed, _age)) = load_router_disk_with_age(&root, now) {
+        let mut efforts = router_store()
+            .efforts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if efforts.is_none() {
+            *efforts = Some(parsed);
+        }
+    }
 }
 
 pub fn router_supported_efforts(model: &str) -> Option<Vec<String>> {
     let model = model.trim();
     if model.is_empty() {
         return None;
+    }
+    if router_efforts_snapshot().is_none() {
+        load_router_disk_once_for_active_root();
     }
     router_efforts_snapshot().and_then(|map| map.get(model).cloned())
 }
@@ -2103,6 +2242,25 @@ mod tests {
                 .map(|s| (*s).to_owned())
                 .collect::<Vec<_>>()
         );
+
+        // Per-profile disk mirror writes on seed and reads back on a cold cache; a dead or
+        // missing profile home is skipped instead of recreated.
+        let dir = tempfile::tempdir().unwrap();
+        let disk_payload = json!({"data": [
+            {"id": "disk-model", "router": {"capabilities": {"reasoning": {
+                "supported": true, "efforts": [{"value": "low"}, {"value": "high"}]
+            }}}}
+        ]});
+        assert!(seed_router_efforts_for_profile(dir.path(), &disk_payload).is_some());
+        assert!(router_catalog_disk_path(dir.path()).is_file());
+        let disk = load_router_catalog_disk(dir.path(), 0.0).unwrap();
+        assert_eq!(
+            disk.get("disk-model").unwrap(),
+            &vec!["low".to_owned(), "high".to_owned()]
+        );
+        let missing = dir.path().join("gone");
+        let _ = seed_router_efforts_for_profile(&missing, &disk_payload);
+        assert!(!missing.exists());
         clear_router_efforts();
         assert!(router_supported_efforts("grok-4.6").is_none());
     }

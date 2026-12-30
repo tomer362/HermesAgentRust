@@ -298,8 +298,66 @@ lookup requires an explicit metadata host override).
 - `request_policy::tests::qwen_prepare_messages_normalizes_parts_and_marks_system_cache`
 - `crates/cli/tests/provider_request_quirks.rs` qwen loopback body-shape test.
 
-Remaining native gaps: SSO/SSO cache, cross-account role chaining beyond
-`source_profile`/`credential_source`, reactive 401 refresh, AWS profile web-identity
-duration/custom session handling, Gemini workload identity federation, Azure
-PowerShell/VS Code/broker interactive sources and encrypted/PFX client certificates, and
-Bedrock/Gemini advanced cache/reasoning policies.
+Remaining native gaps: web identity STS region/endpoint overrides beyond standard AWS env vars,
+SSO/SSO cache, cross-account role chaining beyond `source_profile`/`credential_source`, reactive
+401 refresh, Bedrock advanced cache/reasoning policy, Gemini workload identity federation, Azure
+client certificates/interactive sources, and default metadata-host project lookup (the bounded
+lookup requires an explicit metadata host override).
+
+## Native credential depth (slice 3)
+
+- **AWS SSO profiles and cache** (`crates/providers/src/native/aws.rs`): `sso_session` /
+  `sso-session <name>` config sections plus legacy `sso_start_url`/`sso_region` profiles resolve
+  cached SSO access tokens from `~/.aws/sso/cache` (or `AWS_SSO_CACHE_DIR`; SHA-1 start-url /
+  session filenames plus a bounded JSON scan matching `startUrl`), fail closed on expired or
+  missing tokens without echoing token material, and exchange them through `GET
+  {endpoint}/federation/credentials` (`x-amz-sso_bearer_token`, endpoint overrides
+  `AWS_ENDPOINT_URL_SSO` / `AWS_SSO_ENDPOINT` / profile `sso_endpoint`) with expiry-aware caching.
+  Cross-account `role_arn` + `source_profile` profiles can now chain off an SSO source profile.
+- **Bedrock reactive 401 refresh** (`crates/providers/src/model/bedrock.rs`,
+  `native::clear_aws_cache`): a 401 on a SigV4-signed Converse/ConverseStream/summary request
+  clears the AWS credential cache, re-resolves the credential chain once and retries the same
+  request; bearer auth is unchanged and a second 401 fails normally.
+- **Gemini/Vertex workload identity federation** (`crates/providers/src/native/google.rs`): ADC
+  `external_account` credentials support file- or URL-sourced subject tokens (URL headers and
+  JSON `format.subject_token_field_name`), exchange at `token_url` with the standard token-exchange
+  form (`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`), optionally call
+  `service_account_impersonation_url` with the federated bearer, cache by credential fingerprint
+  and subject-token digest, and redact failure bodies/tokens.
+- **Azure credential sources and encrypted certificates** (`crates/providers/src/native/azure.rs`,
+  `crates/providers/src/native/azure/cert.rs`): a bounded PowerShell `Get-AzAccessToken` source
+  (Windows default, `AZURE_POWERSHELL_PATH` override, 10 s timeout, parsed `Token`/`ExpiresOn` and
+  cached), and PBES2-encrypted PKCS#8 PEM client keys (PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/
+  256-CBC, `AZURE_CLIENT_CERTIFICATE_PASSWORD`) decrypt in-tree and mint the same RS256
+  client-assertion grant. PFX/PKCS#12 and unsupported encrypted forms fail closed; password given
+  with an unencrypted PEM key still fails closed.
+- **Request-policy edges** (`crates/providers/src/model/gemini.rs`,
+  `crates/providers/src/auxiliary_structured_output.rs`, `auxiliary_client.rs`,
+  `model.rs::take_extra_body_key`): Gemini `maxOutputTokens` headroom now raises the cap only when
+  thinking actually consumes output tokens (hidden thoughts / zero thinking budget keep a small
+  caller cap). Auxiliary requests drop provider-profile-declared unsupported `response_format`
+  types up front (including custom routes whose base URL maps to a profiled provider), retry once
+  without `response_format` on a 400/422 structured-output rejection, and memoize capability
+  rejections per route/model so later calls omit the field before the first request.
+
+### Tests (slice 3)
+
+- `native::aws::tests::sso_cache_profile_exchanges_cached_token_and_chains_role`
+- `native::google::tests::external_account_workload_identity_exchanges_and_impersonates`,
+  `external_account_url_subject_token_honors_headers_and_json_format`
+- `native::azure::tests::powershell_token_is_parsed_and_cached`,
+  `encrypted_pkcs8_client_certificate_decrypts_and_mints_assertion`;
+  `native::azure::cert::tests::aes_decrypts_a_known_fips_197_block`
+- `model::gemini::tests::thinking_headroom_only_applies_when_thoughts_consume_output_tokens`
+- `auxiliary_structured_output::tests::*` and
+  `auxiliary_client::tests::structured_output_rejection_retries_once_and_remembers_capability`
+- `crates/cli/tests/native_providers.rs`:
+  `bedrock_reactive_401_refreshes_credentials_and_retries_once` and
+  `vertex_workload_identity_federation_uses_loopback_sts_and_impersonation`.
+
+Remaining native gaps: AWS SSO device-auth/token refresh write-back (cached CLI tokens are read,
+expired ones require `aws sso login`), `credential_process` rotation beyond expiry caching, AWS
+profile web-identity custom durations, Azure VS Code/broker interactive sources and PFX/PKCS#12
+certificates, Gemini external-account AWS `environment_id` / workforce options, Bedrock/Gemini
+advanced cache/reasoning policies, and auxiliary structured-output downgrade-to-`json_object`
+(the port strips the field like upstream).

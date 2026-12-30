@@ -588,6 +588,247 @@ fn refresh_authorized_user_token(
     })
 }
 
+fn external_account_subject_token(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    credential_path: &Path,
+    external: &Value,
+) -> Result<String, String> {
+    let source = external
+        .get("credential_source")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| "Google external-account credential has no credential_source".to_owned())?;
+    if let Some(file) = source
+        .get("file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let expanded = expand_home_with(env, file);
+        let path = if expanded.is_absolute() || file.starts_with("~/") {
+            expanded
+        } else {
+            let relative = credential_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(file);
+            if relative.is_file() {
+                relative
+            } else {
+                expanded
+            }
+        };
+        let token = read_bounded_file(&path)
+            .map(|text| text.trim().to_owned())
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                "Google external-account subject token file is missing, empty or unreadable"
+                    .to_owned()
+            })?;
+        return Ok(token);
+    }
+    if let Some(url) = source
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| "Google external-account subject token URL is invalid".to_owned())?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("Google external-account subject token URL must be http(s)".to_owned());
+        }
+        let mut headers = Vec::new();
+        if let Some(map) = source.get("headers").and_then(Value::as_object) {
+            for (name, value) in map.iter().take(16) {
+                if let Some(value) = value.as_str()
+                    && !name.trim().is_empty()
+                {
+                    headers.push((name.trim().to_owned(), value.trim().to_owned()));
+                }
+            }
+        }
+        let response = http.request("GET", url, &headers, None, GOOGLE_METADATA_TIMEOUT)?;
+        if response.status != 200 {
+            return Err(format!(
+                "Google external-account subject token URL failed with HTTP {}",
+                response.status
+            ));
+        }
+        let body = String::from_utf8_lossy(&response.body).trim().to_owned();
+        if let Some(format) = source.get("format").filter(|value| value.is_object())
+            && format.get("type").and_then(Value::as_str) == Some("json")
+        {
+            let field = format
+                .get("subject_token_field_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("access_token");
+            let value: Value = serde_json::from_str(&body).map_err(|_| {
+                "Google external-account subject token URL returned invalid JSON".to_owned()
+            })?;
+            let token = value
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| {
+                    "Google external-account subject token URL returned no subject token field"
+                        .to_owned()
+                })?;
+            return Ok(token.to_owned());
+        }
+        if body.is_empty() {
+            return Err(
+                "Google external-account subject token URL returned an empty body".to_owned(),
+            );
+        }
+        return Ok(body);
+    }
+    Err(
+        "Google external-account credential_source must configure a file or url subject token"
+            .to_owned(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mint_external_account_token(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    credential_path: &Path,
+    value: &Value,
+    fingerprint: &str,
+    now: i64,
+) -> Result<String, String> {
+    let audience = value
+        .get("audience")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Google external-account credential has no audience".to_owned())?;
+    let subject_token_type = value
+        .get("subject_token_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("urn:ietf:params:oauth:token-type:jwt");
+    let token_url = value
+        .get("token_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("https://sts.googleapis.com/v1/token");
+    let scope = value
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(GOOGLE_SCOPE);
+    let impersonation_url = value
+        .get("service_account_impersonation_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    for (label, url) in [
+        ("token_url", Some(token_url)),
+        ("service_account_impersonation_url", impersonation_url),
+    ] {
+        if let Some(url) = url {
+            let parsed = reqwest::Url::parse(url)
+                .map_err(|_| format!("Google external-account {label} is not a valid URL"))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(format!("Google external-account {label} must be http(s)"));
+            }
+        }
+    }
+    let subject_token = external_account_subject_token(env, http, credential_path, value)?;
+    let cache_key = format!(
+        "wif:{fingerprint}:{token_url}:{audience}:{}:{}",
+        impersonation_url.unwrap_or(""),
+        sha256_hex(subject_token.as_bytes())
+    );
+    cached_token(cache_key, now, || {
+        let body = form_body(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange".to_owned(),
+            ),
+            ("audience", audience.to_owned()),
+            ("scope", scope.to_owned()),
+            (
+                "requested_token_type",
+                "urn:ietf:params:oauth:token-type:access_token".to_owned(),
+            ),
+            ("subject_token_type", subject_token_type.to_owned()),
+            ("subject_token", subject_token.clone()),
+        ]);
+        let headers = vec![(
+            "content-type".to_owned(),
+            "application/x-www-form-urlencoded".to_owned(),
+        )];
+        let response = http.request(
+            "POST",
+            token_url,
+            &headers,
+            Some(body.as_bytes()),
+            GOOGLE_TOKEN_TIMEOUT,
+        )?;
+        if response.status != 200 {
+            return Err(format!(
+                "Google workload identity token exchange failed with HTTP {}",
+                response.status
+            ));
+        }
+        let (federated, federated_expires) = parse_google_token_response(
+            &response.body,
+            "Google workload identity token exchange",
+            now,
+        )?;
+        let Some(impersonation_url) = impersonation_url else {
+            return Ok((federated, federated_expires));
+        };
+        let payload = json!({
+            "scope": [scope],
+            "lifetime": "3600s",
+        });
+        let headers = vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("authorization".to_owned(), format!("Bearer {federated}")),
+        ];
+        let response = http.request(
+            "POST",
+            impersonation_url,
+            &headers,
+            Some(payload.to_string().as_bytes()),
+            GOOGLE_TOKEN_TIMEOUT,
+        )?;
+        if response.status != 200 {
+            return Err(format!(
+                "Google service-account impersonation failed with HTTP {}",
+                response.status
+            ));
+        }
+        let value: Value = serde_json::from_slice(&response.body)
+            .map_err(|_| "Google service-account impersonation returned invalid JSON".to_owned())?;
+        let token = value
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                "Google service-account impersonation returned no accessToken".to_owned()
+            })?
+            .to_owned();
+        let expires_at = value
+            .get("expireTime")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339)
+            .or(federated_expires);
+        Ok((token, expires_at))
+    })
+}
+
 fn mint_from_credentials_file(
     env: &dyn EnvSource,
     http: &dyn CredentialHttp,
@@ -600,6 +841,13 @@ fn mint_from_credentials_file(
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| "Google credential file is not valid JSON".to_owned())?;
     let fingerprint = sha256_hex(text.as_bytes());
+    if value
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("external_account"))
+    {
+        return mint_external_account_token(env, http, path, &value, &fingerprint, now);
+    }
     if value
         .get("type")
         .and_then(Value::as_str)
@@ -1263,6 +1511,142 @@ mod tests {
             "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/env-proj/locations/us-central1/publishers/google"
         );
     }
+    #[test]
+    fn external_account_workload_identity_exchanges_and_impersonates() {
+        let dir = tempfile::tempdir().unwrap();
+        let subject = dir.path().join("subject.jwt");
+        std::fs::write(&subject, "k8s-subject-token\n").unwrap();
+        let adc = dir.path().join("adc.json");
+        std::fs::write(
+            &adc,
+            json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                "token_url": "http://127.0.0.1:31/v1/token",
+                "credential_source": {"file": subject.to_str().unwrap()},
+                "service_account_impersonation_url": "http://127.0.0.1:31/v1/impersonate",
+                "project_id": "wif-project"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = MapEnv::new(&[("GOOGLE_APPLICATION_CREDENTIALS", adc.to_str().unwrap())]);
+        let http = ScriptedHttp::new(vec![
+            ok_json(json!({"access_token": "federated-token", "expires_in": 3600})),
+            ok_json(json!({
+                "accessToken": "impersonated-token",
+                "expireTime": "2099-01-01T00:00:00Z"
+            })),
+            Err("should be cached".to_owned()),
+        ]);
+        let native = NativeConfig::default();
+        let first = resolve_gemini_auth_with(
+            &env,
+            &http,
+            Some("vertex"),
+            "https://aiplatform.googleapis.com",
+            &native,
+            None,
+            900,
+        )
+        .unwrap();
+        assert!(matches!(first, GeminiAuth::Bearer(token) if token == "impersonated-token"));
+        let requests = http.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, "POST");
+        assert_eq!(requests[0].1, "http://127.0.0.1:31/v1/token");
+        let body = String::from_utf8(requests[0].3.clone().unwrap()).unwrap();
+        assert!(
+            body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange")
+        );
+        assert!(body.contains("subject_token=k8s-subject-token"));
+        assert!(body.contains(
+            "requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+        ));
+        assert_eq!(requests[1].1, "http://127.0.0.1:31/v1/impersonate");
+        assert_eq!(
+            requests[1]
+                .2
+                .iter()
+                .find(|(key, _)| key == "authorization")
+                .map(|(_, value)| value.as_str()),
+            Some("Bearer federated-token")
+        );
+        let impersonation_body: Value =
+            serde_json::from_slice(requests[1].3.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            impersonation_body["scope"][0],
+            "https://www.googleapis.com/auth/cloud-platform"
+        );
+        let again = resolve_gemini_auth_with(
+            &env,
+            &http,
+            Some("vertex"),
+            "https://aiplatform.googleapis.com",
+            &native,
+            None,
+            901,
+        )
+        .unwrap();
+        assert!(matches!(again, GeminiAuth::Bearer(token) if token == "impersonated-token"));
+        assert_eq!(
+            resolve_gemini_project_id_with(&env, &native).as_deref(),
+            Some("wif-project")
+        );
+    }
+
+    #[test]
+    fn external_account_url_subject_token_honors_headers_and_json_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let adc = dir.path().join("adc.json");
+        std::fs::write(
+            &adc,
+            json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/2/pools/p/providers/pr",
+                "token_url": "http://127.0.0.1:32/v1/token",
+                "credential_source": {
+                    "url": "http://127.0.0.1:32/subject",
+                    "headers": {"Metadata": "true"},
+                    "format": {"type": "json", "subject_token_field_name": "token"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = MapEnv::new(&[("GOOGLE_APPLICATION_CREDENTIALS", adc.to_str().unwrap())]);
+        let http = ScriptedHttp::new(vec![
+            ok_json(json!({"token": "url-subject-token"})),
+            ok_json(json!({"access_token": "federated-only", "expires_in": 3600})),
+        ]);
+        let native = NativeConfig::default();
+        let auth = resolve_gemini_auth_with(
+            &env,
+            &http,
+            Some("vertex"),
+            "https://aiplatform.googleapis.com",
+            &native,
+            None,
+            910,
+        )
+        .unwrap();
+        assert!(matches!(auth, GeminiAuth::Bearer(token) if token == "federated-only"));
+        let requests = http.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, "GET");
+        assert_eq!(requests[0].1, "http://127.0.0.1:32/subject");
+        assert!(
+            requests[0]
+                .2
+                .iter()
+                .any(|(key, value)| key == "Metadata" && value == "true")
+        );
+        let body = String::from_utf8(requests[1].3.clone().unwrap()).unwrap();
+        assert!(body.contains("subject_token=url-subject-token"));
+        assert!(body.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform"));
+    }
+
     #[test]
     fn authorized_user_adc_refreshes_token_via_loopback_token_uri() {
         let dir = tempfile::tempdir().unwrap();

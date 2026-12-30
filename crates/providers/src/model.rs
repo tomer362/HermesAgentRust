@@ -208,6 +208,19 @@ impl ChatModel {
         self
     }
 
+    /// Remove one key from the merged extra body, returning its value when it was present.
+    /// Used by the auxiliary structured-output rejection retry to drop `response_format` once.
+    pub fn take_extra_body_key(&mut self, key: &str) -> Option<serde_json::Value> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => model.extra_body.remove(key),
+            Self::Messages(model) => model.extra_body.remove(key),
+            Self::Responses(model) => model.extra_body.remove(key),
+            Self::Bedrock(model) => model.extra_body.remove(key),
+            Self::Gemini(model) => model.extra_body.remove(key),
+        }
+    }
+
     /// Store the configured provider name for request-time policy dispatch (all wire adapters).
     #[must_use]
     pub fn with_provider(mut self, provider: Option<String>) -> Self {

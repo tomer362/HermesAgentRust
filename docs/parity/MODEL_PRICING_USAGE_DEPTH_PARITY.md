@@ -206,3 +206,25 @@ durable per-call accounting behavior are preserved.
 Remaining usage gaps: Portal org-policy gating/router disk mirror for pricing, plugin
 `fetch_account_usage` hooks, Claude plan limits on DirectSDK, and Codex/Anthropic 401
 credential repair retries on the interactive path.
+
+## Pricing/org-policy depth (slice 3)
+
+- **Nous Portal org-policy gating helpers** (`crates/providers/src/live_pricing.rs`):
+  JWT `policy_present` claim parsing (profile `providers.nous` state via
+  `nous_policy_present`, token-level `nous_policy_present_from_state`), allowlist filtering
+  (`restrict_to_nous_policy`: preserves order, keeps `:free` siblings when the base id is allowed,
+  optional rescue to sorted allowlist when curated rows are all gated and `len <= 64`), and
+  `nous_policy_allowed_ids_with` which layers the policy filter over the existing 300 s-cached
+  Nous `/v1/models` pricing fetch (no extra network path).
+- **Router catalog disk mirror** is documented in
+  [`MODEL_CATALOG_DEPTH_PARITY.md`](MODEL_CATALOG_DEPTH_PARITY.md) (shared `request_policy`
+  cache surface used by pricing/catalog readers).
+
+### Tests (slice 3)
+
+- `live_pricing::tests::nous_policy_claim_and_allowlist_filter_preserve_free_siblings`
+- `request_policy::tests::declared_vocabularies_and_router_catalog_parse_clamp` (disk mirror)
+
+Remaining pricing depth: plugin `fetch_account_usage` hooks, Portal org-policy gate wiring into
+CLI/dashboard pickers, provider cost APIs/generation reconciliation, and cross-process pricing
+cache mirroring remain unported.

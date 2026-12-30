@@ -442,6 +442,96 @@ pub async fn fetch_provider_pricing_with(
     cache.store(&scope, api_key, rows, now, ttl)
 }
 
+/// Nous Portal org-policy JWT claim (`policy_present`): `None` when the token is absent,
+/// unreadable or an older mint without the claim (unknown must not read as "no policy").
+pub fn nous_policy_present_from_state(state: Option<&Value>) -> Option<bool> {
+    let token = state?
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    let payload = token.split('.').nth(1)?;
+    let bytes =
+        base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload).ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    match claims.get("policy_present")? {
+        Value::Bool(value) => Some(*value),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `nous_policy_present`: the profile's stored Nous Portal OAuth block decides whether the org's
+/// model/provider policy filter applies.
+pub fn nous_policy_present(profile_root: &Path) -> Option<bool> {
+    let state = crate::oauth::store::load_provider_state(profile_root, "nous")?;
+    nous_policy_present_from_state(Some(&state))
+}
+
+/// `restrict_to_nous_policy`: narrow `model_ids` to the org allowlist preserving order; a
+/// `:free` sibling stays when its base id is allowed. `rescue_empty` returns the sorted allowlist
+/// itself when the curated manifest lacks every allowed id (an empty allowlist read means "no
+/// filter", not "nothing reachable").
+pub fn restrict_to_nous_policy(
+    model_ids: &[String],
+    allowed: Option<&BTreeSet<String>>,
+    rescue_empty: bool,
+) -> Vec<String> {
+    let Some(allowed) = allowed.filter(|allowed| !allowed.is_empty()) else {
+        return model_ids.to_vec();
+    };
+    let kept: Vec<String> = model_ids
+        .iter()
+        .filter(|id| {
+            allowed.contains(id.as_str())
+                || id
+                    .split_once(':')
+                    .is_some_and(|(base, _)| allowed.contains(base))
+        })
+        .cloned()
+        .collect();
+    if rescue_empty && kept.is_empty() && allowed.len() <= 64 {
+        return allowed.iter().cloned().collect();
+    }
+    kept
+}
+
+/// Fetch the Nous Portal catalog with a credential and return the allowed model ids when the
+/// org policy is present (`nous_policy_allowed_ids`). The catalog is cached under the same
+/// endpoint+credential scope and 300s TTL as live pricing.
+#[allow(clippy::too_many_arguments)]
+pub async fn nous_policy_allowed_ids_with(
+    source: &dyn PricingJsonSource,
+    cache: &PricingCache,
+    profile_root: &Path,
+    base_url: &str,
+    api_key: &str,
+    timeout_seconds: f64,
+    force_refresh: bool,
+    now: f64,
+) -> Option<BTreeSet<String>> {
+    if nous_policy_present(profile_root) != Some(true) {
+        return None;
+    }
+    let rows = fetch_provider_pricing_with(
+        source,
+        cache,
+        "nous",
+        base_url,
+        api_key,
+        timeout_seconds,
+        force_refresh,
+        now,
+    )
+    .await;
+    let ids: BTreeSet<String> = rows.into_keys().collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
 fn global_cache_cell() -> &'static Arc<PricingCache> {
     static CACHE: OnceLock<Arc<PricingCache>> = OnceLock::new();
     CACHE.get_or_init(|| Arc::new(PricingCache::new()))
@@ -958,5 +1048,55 @@ mod tests {
         assert!(url_allowed("http://localhost:1234/v1/models"));
         assert!(!url_allowed("http://openrouter.ai/api/v1/models"));
         assert!(!url_allowed("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn nous_policy_claim_and_allowlist_filter_preserve_free_siblings() {
+        use base64::Engine as _;
+        let token = |claims: Value| {
+            let payload =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+            format!("h.{payload}.s")
+        };
+        assert_eq!(
+            nous_policy_present_from_state(Some(&json!({
+                "access_token": token(json!({"policy_present": true}))
+            }))),
+            Some(true)
+        );
+        assert_eq!(
+            nous_policy_present_from_state(Some(&json!({
+                "access_token": token(json!({"policy_present": "false"}))
+            }))),
+            Some(false)
+        );
+        assert_eq!(
+            nous_policy_present_from_state(Some(&json!({
+                "access_token": token(json!({"sub": "old"}))
+            }))),
+            None
+        );
+        assert_eq!(nous_policy_present_from_state(None), None);
+
+        let allowed: BTreeSet<String> = ["model-a", "model-b"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let ids: Vec<String> = ["model-a", "model-a:free", "blocked", "model-b:fast"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            restrict_to_nous_policy(&ids, Some(&allowed), false),
+            vec!["model-a", "model-a:free", "model-b:fast"]
+        );
+        assert_eq!(restrict_to_nous_policy(&ids, None, false), ids);
+        let empty: BTreeSet<String> = BTreeSet::new();
+        assert_eq!(restrict_to_nous_policy(&ids, Some(&empty), false), ids);
+        let curated = vec!["other".to_owned()];
+        assert_eq!(
+            restrict_to_nous_policy(&curated, Some(&allowed), true),
+            vec!["model-a", "model-b"]
+        );
     }
 }

@@ -261,7 +261,10 @@ impl Gemini {
         let thinking = gemini_thinking_config(model, self.reasoning.as_ref());
         let mut generation = serde_json::Map::new();
         let requested = max_tokens.unwrap_or(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS);
-        let cap = if thinking.is_some() {
+        let cap = if thinking
+            .as_ref()
+            .is_some_and(gemini_thinking_requests_headroom)
+        {
             requested.max(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
         } else {
             requested
@@ -844,6 +847,21 @@ fn uses_thinking_level(model: &str) -> bool {
     (bare.starts_with("gemini-") && bare.ends_with("-latest")) || gemini_version(model) >= (3, 0)
 }
 
+fn gemini_thinking_requests_headroom(thinking_config: &Value) -> bool {
+    let Some(object) = thinking_config.as_object() else {
+        return false;
+    };
+    if object.get("includeThoughts").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    let budget_disabled = object
+        .get("thinkingBudget")
+        .and_then(Value::as_i64)
+        .is_some_and(|budget| budget <= 0)
+        && !object.contains_key("thinkingLevel");
+    !object.is_empty() && !budget_disabled
+}
+
 fn gemini_thinking_config(model: &str, reasoning: Option<&ReasoningConfig>) -> Option<Value> {
     let reasoning = reasoning?;
     let bare = bare_gemini_model_id(model).to_ascii_lowercase();
@@ -1420,4 +1438,27 @@ fn function_declaration(tool: &Value, json_schema: bool) -> Option<Value> {
         }
     }
     Some(Value::Object(declaration))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_headroom_only_applies_when_thoughts_consume_output_tokens() {
+        assert!(gemini_thinking_requests_headroom(
+            &json!({"includeThoughts": true, "thinkingLevel": "high"})
+        ));
+        // Hidden thoughts / a zero budget never balloon a small caller cap.
+        assert!(!gemini_thinking_requests_headroom(
+            &json!({"includeThoughts": false, "thinkingLevel": "low"})
+        ));
+        assert!(!gemini_thinking_requests_headroom(
+            &json!({"includeThoughts": false, "thinkingBudget": 0})
+        ));
+        // Gemini 4 still carries a low level with hidden thoughts; includeThoughts false wins.
+        assert!(!gemini_thinking_requests_headroom(
+            &json!({"includeThoughts": false, "thinkingLevel": "low"})
+        ));
+    }
 }

@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 
 use crate::auxiliary;
 use crate::auxiliary_recovery::{self, FailureClass, RetryPolicy};
+use crate::auxiliary_structured_output;
 use crate::model::ChatModel;
 
 const DEFAULT_AUX_TIMEOUT_SECONDS: f64 = 30.0;
@@ -366,6 +367,7 @@ impl AuxiliaryTaskClient {
                 main_reasoning.clone(),
                 extra_body.as_ref(),
                 max_tokens,
+                &self.task,
             );
             match self
                 .run_candidate(
@@ -416,6 +418,7 @@ impl AuxiliaryTaskClient {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut transient_attempts = 0_u8;
         let mut rate_limit_attempts = 0_u8;
+        let mut stripped_structured_output = false;
         let mut attempt_index: u32 = 0;
         let hook_route = model.billing_route();
         loop {
@@ -515,6 +518,47 @@ impl AuxiliaryTaskClient {
                         &observer,
                     );
                     attempt_index = attempt_index.saturating_add(1);
+                    // Parameter repair: a provider 400/422 rejecting the structured-output
+                    // format retries once without `response_format`; a capability rejection is
+                    // remembered per route/model so later calls omit it up front.
+                    if !stripped_structured_output
+                        && auxiliary_structured_output::is_structured_output_rejection(&*error)
+                        && let Some(removed) = model.take_extra_body_key("response_format")
+                    {
+                        stripped_structured_output = true;
+                        let route = model.billing_route();
+                        let route_provider = route.as_ref().map(|route| route.provider.clone());
+                        let route_base = route
+                            .as_ref()
+                            .map(|route| route.base_url.clone())
+                            .unwrap_or_default();
+                        let route_provider = if route_provider
+                            .as_deref()
+                            .is_none_or(|provider| provider.trim().is_empty())
+                        {
+                            model.provider().map(str::to_owned)
+                        } else {
+                            route_provider
+                        };
+                        let format_type = removed.get("type").and_then(Value::as_str).unwrap_or("");
+                        let error_text = auxiliary_recovery::model_failure(&*error)
+                            .and_then(|failure| failure.body.as_deref())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| error.to_string());
+                        let model_name = model
+                            .name()
+                            .map(str::to_owned)
+                            .filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| default_name.to_owned());
+                        auxiliary_structured_output::remember_structured_output_rejection(
+                            route_provider.as_deref(),
+                            &route_base,
+                            &model_name,
+                            format_type,
+                            &error_text,
+                        );
+                        continue;
+                    }
                     let class = auxiliary_recovery::classify_error(&*error);
                     let max_retries = policy.retries_for(&self.task, class);
                     let used = match class {
@@ -733,19 +777,32 @@ fn configure_model(
     main_reasoning: Option<ReasoningConfig>,
     extra_body: Option<&Value>,
     max_tokens: Option<u64>,
+    task: &str,
 ) -> ChatModel {
     if let Some(extra_body) = extra_body
         && extra_body
             .as_object()
             .is_none_or(|object| !object.is_empty())
     {
-        let mut extra_body = extra_body.clone();
         let route = model.billing_route();
         let model_name = model.name().unwrap_or_default().to_owned();
+        let route_provider = route
+            .as_ref()
+            .map(|route| route.provider.as_str())
+            .filter(|provider| !provider.trim().is_empty())
+            .or(provider);
+        let base_url = route.as_ref().map_or("", |route| route.base_url.as_str());
+        let mut extra_body = auxiliary_structured_output::without_unsupported_response_format(
+            extra_body.clone(),
+            route_provider,
+            base_url,
+            Some(&model_name),
+            Some(task),
+        );
         crate::request_policy::apply_temperature_policy(
             &mut extra_body,
             provider,
-            route.as_ref().map_or("", |route| route.base_url.as_str()),
+            base_url,
             &model_name,
         );
         model = model.with_extra_body(Some(extra_body));
@@ -1165,6 +1222,54 @@ mod tests {
         assert_eq!(body["temperature"], 0);
         assert!(body["messages"].to_string().contains("judge system"));
         assert!(body["messages"].to_string().contains("judge user prompt"));
+    }
+
+    #[tokio::test]
+    async fn structured_output_rejection_retries_once_and_remembers_capability() {
+        let (base_url, capture) = serve_sequence(vec![
+            (
+                400,
+                json!({"error": {"message": "This response_format type is unavailable now"}}),
+            ),
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "compliance ok"}
+                    }],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                }),
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "providers:\n  judge_proxy:\n    api: {base_url}\n    key_cmd: echo minted-judge-token\nauxiliary:\n  goal_judge:\n    provider: judge_proxy\n    model: judge-model\n    timeout: 10\n    extra_body: {{response_format: {{type: json_schema, json_schema: {{name: x, schema: {{type: object}}}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        let client = AuxiliaryTaskClient::new(dir.path(), None, "goal_judge");
+        assert_eq!(
+            client.complete(None, "judge").await.unwrap(),
+            "compliance ok"
+        );
+        {
+            let requests = capture.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].1.get("response_format").is_some());
+            assert!(requests[1].1.get("response_format").is_none());
+        }
+        // The capability rejection is remembered per route/model: a later call omits the field
+        // before the first request instead of paying another guaranteed 400.
+        assert_eq!(client.complete(None, "judge").await.unwrap(), "done");
+        {
+            let requests = capture.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[2].1.get("response_format").is_none());
+        }
     }
 
     #[tokio::test]
