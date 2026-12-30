@@ -1145,6 +1145,157 @@ fn bedrock_assume_role_sts_credentials_are_cached_and_signed() {
 }
 
 #[test]
+fn bedrock_reactive_401_refreshes_credentials_and_retries_once() {
+    let (cred_address, cred_task) = serve(vec![
+        text_reply("text/plain", "imds-token"),
+        text_reply("text/plain", "hermes-role\n"),
+        json_reply(json!({
+            "Code": "Success",
+            "AccessKeyId": "OLDKEY",
+            "SecretAccessKey": "oldsecret",
+            "Token": "oldtoken",
+            "Expiration": "2099-01-01T00:00:00Z"
+        })),
+        text_reply("text/plain", "imds-token-2"),
+        text_reply("text/plain", "hermes-role\n"),
+        json_reply(json!({
+            "Code": "Success",
+            "AccessKeyId": "NEWKEY",
+            "SecretAccessKey": "newsecret",
+            "Token": "newtoken",
+            "Expiration": "2099-01-01T00:00:00Z"
+        })),
+    ]);
+    let (address, task) = serve(vec![
+        Reply::Json {
+            status: 401,
+            body: json!({"message": "The security token included in the request is expired"}),
+        },
+        json_reply(json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": "refreshed ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 2, "outputTokens": 1}
+        })),
+    ]);
+    let state = tempdir().unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: bedrock\n  default: amazon.nova-lite-v1:0\n  base_url: http://{address}\n  region: us-east-1\n"
+        ),
+    );
+    let output = hermes(state.path())
+        .env(
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            format!("http://{cred_address}"),
+        )
+        .args(["chat", "-q", "Hi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cred = cred_task.join().unwrap();
+    assert_eq!(
+        cred.len(),
+        6,
+        "the 401 cleared the cache and re-fetched IMDS"
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[0]
+            .header("authorization")
+            .unwrap()
+            .contains("Credential=OLDKEY/")
+    );
+    assert!(
+        seen[1]
+            .header("authorization")
+            .unwrap()
+            .contains("Credential=NEWKEY/")
+    );
+    verify_sigv4(&seen[1], "newsecret", "us-east-1");
+    assert_eq!(committed(&output).as_deref(), Some("refreshed ok"));
+}
+
+#[test]
+fn vertex_workload_identity_federation_uses_loopback_sts_and_impersonation() {
+    let (token_address, token_task) = serve(vec![
+        json_reply(json!({"access_token": "federated-token", "expires_in": 3600})),
+        json_reply(json!({
+            "accessToken": "wif-access-token",
+            "expireTime": "2099-01-01T00:00:00Z"
+        })),
+    ]);
+    let (address, task) = serve(vec![json_reply(json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": "wif ok"}]},
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2}
+    }))]);
+    let state = tempdir().unwrap();
+    let subject = state.path().join("subject.jwt");
+    std::fs::write(&subject, "k8s-subject-token").unwrap();
+    let adc = state.path().join("adc.json");
+    std::fs::write(
+        &adc,
+        json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr",
+            "token_url": format!("http://{token_address}/v1/token"),
+            "credential_source": {"file": subject.to_str().unwrap()},
+            "service_account_impersonation_url": format!("http://{token_address}/v1/impersonate"),
+            "project_id": "wif-project"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: vertex\n  default: google/gemini-4-neon\n  base_url: http://{address}/v1beta1/projects/wif-project/locations/global\n"
+        ),
+    );
+    let output = hermes(state.path())
+        .env("GOOGLE_APPLICATION_CREDENTIALS", adc.to_str().unwrap())
+        .args(["chat", "-q", "Hi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let token_seen = token_task.join().unwrap();
+    assert_eq!(token_seen.len(), 2);
+    assert_eq!(token_seen[0].path, "/v1/token");
+    let sts_body = String::from_utf8(token_seen[0].body.clone()).unwrap();
+    assert!(
+        sts_body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange")
+    );
+    assert!(sts_body.contains("subject_token=k8s-subject-token"));
+    assert_eq!(token_seen[1].path, "/v1/impersonate");
+    assert_eq!(
+        token_seen[1].header("authorization"),
+        Some("Bearer federated-token")
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(
+        seen[0].path,
+        "/v1beta1/projects/wif-project/locations/global/publishers/google/models/gemini-4-neon:generateContent"
+    );
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some("Bearer wif-access-token")
+    );
+    assert_eq!(committed(&output).as_deref(), Some("wif ok"));
+}
+
+#[test]
 fn vertex_service_account_jwt_exchange_uses_loopback_token_endpoint() {
     let (token_address, token_task) = serve(vec![json_reply(json!({
         "access_token": "vertex-sa-jwt",

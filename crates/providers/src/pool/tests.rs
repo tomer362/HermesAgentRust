@@ -967,6 +967,373 @@ fn nous_state_round_trips_agent_key_metadata() {
     );
 }
 
+#[test]
+fn borrowing_profile_reads_root_pool_and_writes_through_update_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("profiles").join("forge");
+    let sibling = root.join("profiles").join("atlas");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(
+        auth_path(root),
+        json!({
+            "version": 1,
+            "providers": {},
+            "credential_pool": {
+                "anthropic": [{
+                    "id": "shared",
+                    "label": "team-grant",
+                    "auth_type": "oauth",
+                    "priority": 0,
+                    "source": "manual:hermes_pkce",
+                    "access_token": "sk-ant-oat01-AT0",
+                    "refresh_token": "sk-ant-ort-RT0",
+                    "expires_at_ms": 4_102_444_800_000_i64
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut pool = Pool::load(&profile, "anthropic", Strategy::FillFirst).unwrap();
+    assert_eq!(pool.entries().len(), 1);
+    assert_eq!(pool.entries()[0].id, "shared");
+    assert!(
+        !auth_path(&profile).exists(),
+        "borrow must not materialize a copy"
+    );
+    let picked = pool.select(1000.0).unwrap().unwrap();
+    assert_eq!(picked.id, "shared");
+    assert!(!auth_path(&profile).exists());
+    let root_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(root)).unwrap()).unwrap();
+    assert_eq!(
+        root_doc["credential_pool"]["anthropic"][0]["request_count"],
+        1
+    );
+
+    // A sibling sees root's updated row through the same fallback.
+    let sibling_pool = Pool::load(&sibling, "anthropic", Strategy::FillFirst).unwrap();
+    assert_eq!(sibling_pool.entries()[0].request_count, 1);
+    assert!(!auth_path(&sibling).exists());
+
+    // A profile `auth add` owns only the row it adds; root's borrowed row is never copied.
+    let fresh = root.join("profiles").join("fresh");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let mut borrowed = Pool::load(&fresh, "anthropic", Strategy::FillFirst).unwrap();
+    assert_eq!(borrowed.entries().len(), 1);
+    borrowed
+        .add(Credential {
+            id: "mine01".to_owned(),
+            label: "mine".to_owned(),
+            auth_type: AUTH_TYPE_OAUTH.to_owned(),
+            priority: 0,
+            source: "manual:hermes_pkce".to_owned(),
+            access_token: "sk-ant-oat01-MINE".to_owned(),
+            refresh_token: Some("rt-mine".to_owned()),
+            last_status: None,
+            last_status_at: None,
+            last_error_code: None,
+            last_error_reason: None,
+            last_error_message: None,
+            last_error_reset_at: None,
+            base_url: Some("https://api.anthropic.com".to_owned()),
+            expires_at: None,
+            last_refresh: None,
+            inference_base_url: None,
+            agent_key: None,
+            request_count: 0,
+            extra: serde_json::Map::new(),
+        })
+        .unwrap();
+    let profile_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(&fresh)).unwrap()).unwrap();
+    let rows = profile_doc["credential_pool"]["anthropic"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "mine01");
+    let reloaded = Pool::load(&fresh, "anthropic", Strategy::FillFirst).unwrap();
+    assert_eq!(reloaded.entries().len(), 1);
+    assert_eq!(reloaded.entries()[0].id, "mine01");
+}
+
+#[test]
+fn heal_consolidates_fresher_profile_fork_and_strips_the_profile_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("profiles").join("forge");
+    std::fs::create_dir_all(&profile).unwrap();
+    let make_store = |refresh: &str, last_refresh: &str, expires: i64| {
+        json!({
+            "version": 1,
+            "providers": {},
+            "credential_pool": {
+                "anthropic": [{
+                    "id": "shared",
+                    "label": "team-grant",
+                    "auth_type": "oauth",
+                    "priority": 0,
+                    "source": "manual:hermes_pkce",
+                    "access_token": format!("sk-ant-oat01-{refresh}"),
+                    "refresh_token": refresh,
+                    "last_refresh": last_refresh,
+                    "expires_at_ms": expires,
+                    "last_status": "exhausted",
+                    "last_error_code": 429
+                }],
+                "openai": [{
+                    "id": "static",
+                    "auth_type": "api_key",
+                    "priority": 0,
+                    "source": "manual",
+                    "access_token": "sk-static-key"
+                }]
+            }
+        })
+    };
+    std::fs::write(
+        auth_path(root),
+        make_store(
+            "sk-ant-ort-RT0",
+            "2026-01-01T00:00:00Z",
+            4_102_444_800_000_i64,
+        )
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        auth_path(&profile),
+        make_store(
+            "sk-ant-ort-RT1",
+            "2026-02-01T00:00:00Z",
+            4_102_444_700_000_i64,
+        )
+        .to_string(),
+    )
+    .unwrap();
+
+    let summary = heal_forked_single_use_grants(&profile, "anthropic").expect("healed");
+    assert_eq!(summary["adopted"], json!(true));
+    assert_eq!(summary["stripped_ids"], json!(["shared"]));
+    let root_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(root)).unwrap()).unwrap();
+    assert_eq!(
+        root_doc["credential_pool"]["anthropic"][0]["refresh_token"],
+        "sk-ant-ort-RT1"
+    );
+    assert!(
+        root_doc["credential_pool"]["anthropic"][0]
+            .get("last_status")
+            .is_none()
+    );
+    let profile_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(&profile)).unwrap()).unwrap();
+    assert!(profile_doc["credential_pool"].get("anthropic").is_none());
+    assert_eq!(
+        profile_doc["credential_pool"]["openai"][0]["access_token"], "sk-static-key",
+        "API-key rows are not touched"
+    );
+    assert!(heal_forked_single_use_grants(&profile, "anthropic").is_none());
+
+    // The profile now borrows root's healed row.
+    let pool = Pool::load(&profile, "anthropic", Strategy::FillFirst).unwrap();
+    assert_eq!(pool.entries().len(), 1);
+    assert_eq!(
+        pool.entries()[0].refresh_token.as_deref(),
+        Some("sk-ant-ort-RT1")
+    );
+}
+
+#[test]
+fn heal_keeps_issue_time_order_provider_blocks_and_independent_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("profiles").join("kid");
+    std::fs::create_dir_all(&profile).unwrap();
+    // Root's pair was issued earlier but expires later; profile's later rotation has a shorter TTL.
+    std::fs::write(
+        auth_path(root),
+        json!({
+            "version": 1,
+            "providers": {
+                "openai-codex": {
+                    "tokens": {"access_token": "at-old", "refresh_token": "rt-old"},
+                    "last_refresh": "2026-01-01T00:00:00Z"
+                }
+            },
+            "credential_pool": {
+                "openai-codex": [{
+                    "id": "shared-id", "auth_type": "oauth", "priority": 0,
+                    "source": "device_code", "access_token": "at-old",
+                    "refresh_token": "rt-old", "last_refresh": "2026-01-01T00:00:00Z",
+                    "expires_at_ms": 4_102_444_800_000_i64
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        auth_path(&profile),
+        json!({
+            "version": 1,
+            "providers": {
+                "openai-codex": {
+                    "tokens": {"access_token": "at-new", "refresh_token": "rt-new"},
+                    "last_refresh": "2026-02-01T00:00:00Z"
+                }
+            },
+            "credential_pool": {
+                "openai-codex": [
+                    {
+                        "id": "independent", "auth_type": "oauth", "priority": 0,
+                        "source": "manual:device_code", "access_token": "at-other",
+                        "refresh_token": "rt-other", "last_refresh": "2026-03-01T00:00:00Z"
+                    },
+                    {
+                        "id": "shared-id", "auth_type": "oauth", "priority": 1,
+                        "source": "device_code", "access_token": "at-new",
+                        "refresh_token": "rt-new", "last_refresh": "2026-02-01T00:00:00Z",
+                        "expires_at_ms": 4_102_444_700_000_i64
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let summary = heal_forked_single_use_grants(&profile, "openai-codex").expect("healed");
+    assert_eq!(summary["adopted"], json!(true));
+    assert_eq!(summary["stripped_ids"], json!(["shared-id"]));
+    assert_eq!(summary["providers_block"], json!(true));
+    let root_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(root)).unwrap()).unwrap();
+    assert_eq!(
+        root_doc["credential_pool"]["openai-codex"][0]["refresh_token"],
+        "rt-new"
+    );
+    assert_eq!(
+        root_doc["providers"]["openai-codex"]["tokens"]["refresh_token"],
+        "rt-new"
+    );
+    let profile_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(&profile)).unwrap()).unwrap();
+    let rows = profile_doc["credential_pool"]["openai-codex"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "independent");
+    assert!(profile_doc["providers"].get("openai-codex").is_none());
+
+    // A profile whose pool row has no root counterpart keeps its independent grant.
+    let independent = root.join("profiles").join("independent");
+    std::fs::create_dir_all(&independent).unwrap();
+    std::fs::write(
+        auth_path(&independent),
+        json!({
+            "version": 1,
+            "credential_pool": {
+                "openai-codex": [{
+                    "id": "only-mine", "auth_type": "oauth", "priority": 0,
+                    "source": "manual:device_code", "access_token": "at-mine",
+                    "refresh_token": "rt-mine"
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(heal_forked_single_use_grants(&independent, "openai-codex").is_none());
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(&independent)).unwrap()).unwrap();
+    assert_eq!(
+        kept["credential_pool"]["openai-codex"][0]["refresh_token"],
+        "rt-mine"
+    );
+}
+
+#[test]
+fn heal_strips_profile_pkce_singleton_and_syncs_root_singleton() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("profiles").join("kid");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        auth_path(root),
+        json!({
+            "version": 1,
+            "credential_pool": {
+                "anthropic": [{
+                    "id": "pkce1", "auth_type": "oauth", "priority": 0,
+                    "source": "hermes_pkce", "access_token": "sk-ant-oat01-AT0",
+                    "refresh_token": "sk-ant-ort-RT0",
+                    "last_refresh": "2026-01-01T00:00:00Z",
+                    "expires_at_ms": 4_102_444_800_000_i64
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".anthropic_oauth.json"),
+        json!({
+            "accessToken": "sk-ant-oat01-AT0",
+            "refreshToken": "sk-ant-ort-RT0",
+            "expiresAt": 4_102_444_800_000_i64
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        auth_path(&profile),
+        json!({
+            "version": 1,
+            "credential_pool": {
+                "anthropic": [{
+                    "id": "pkce1", "auth_type": "oauth", "priority": 0,
+                    "source": "hermes_pkce", "access_token": "sk-ant-oat01-AT1",
+                    "refresh_token": "sk-ant-ort-RT1",
+                    "last_refresh": "2026-02-01T00:00:00Z",
+                    "expires_at_ms": 4_102_444_900_000_i64
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join(".anthropic_oauth.json"),
+        json!({
+            "accessToken": "sk-ant-oat01-AT1",
+            "refreshToken": "sk-ant-ort-RT1",
+            "expiresAt": 4_102_444_900_000_i64
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let summary = heal_forked_single_use_grants(&profile, "anthropic").expect("healed");
+    assert_eq!(summary["adopted"], json!(true));
+    assert_eq!(summary["files"], json!([".anthropic_oauth.json"]));
+    assert!(!profile.join(".anthropic_oauth.json").exists());
+    let root_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(root)).unwrap()).unwrap();
+    assert_eq!(
+        root_doc["credential_pool"]["anthropic"][0]["refresh_token"],
+        "sk-ant-ort-RT1"
+    );
+    let root_singleton: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".anthropic_oauth.json")).unwrap())
+            .unwrap();
+    assert_eq!(root_singleton["refreshToken"], "sk-ant-ort-RT1");
+    let profile_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path(&profile)).unwrap()).unwrap();
+    assert!(profile_doc["credential_pool"].get("anthropic").is_none());
+}
+
 #[tokio::test]
 async fn binding_adopts_peer_rotation_and_drops_removed_rows_without_refreshing() {
     let dir = tempfile::tempdir().unwrap();

@@ -232,6 +232,11 @@ pub fn reset_native_credential_cache() {
     azure::clear_cache();
 }
 
+/// Drop cached AWS credentials (used by reactive auth refresh on a 401).
+pub(crate) fn clear_aws_cache() {
+    aws::clear_cache();
+}
+
 // ── AWS SigV4 helpers (shared with the Bedrock adapter and STS calls) ────────
 
 pub(crate) fn collapse_whitespace(value: &str) -> String {

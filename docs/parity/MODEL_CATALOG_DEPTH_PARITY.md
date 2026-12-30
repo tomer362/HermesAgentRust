@@ -348,3 +348,29 @@ changed.
 Remaining live-catalog gaps: models.dev SWR default-host implicit refresh policy, cross-
 process cache write locking, Router disk mirror/background warmer, Bedrock control-plane
 model discovery, and Vertex/Azure live `/models` discovery.
+
+## Router catalog disk mirror (slice 3)
+
+- **Router efforts disk mirror** (`crates/providers/src/request_policy.rs`):
+  `seed_router_efforts` writes `<active_profile>/cache/router_catalog.json` and
+  `seed_router_efforts_for_profile(profile_root, payload)` writes an explicit profile's mirror in
+  `{ts, efforts}` shape (`router_catalog_disk_path`, `load_router_catalog_disk`); a cold process
+  reads the mirror once per active profile root in `router_supported_efforts` (bounded 1 MiB read,
+  unknown/bare entries filtered; 24 h stale-read TTL constant). Malformed or empty mirrors and
+  dead/missing profile homes are skipped without recreating directories.
+- **Nous Portal org-policy helpers** (`crates/providers/src/live_pricing.rs`):
+  `nous_policy_present_from_state` / `nous_policy_present` decode the `policy_present` JWT claim
+  (bool or `"true"`/`"false"`; unknown stays `None`), `restrict_to_nous_policy` filters model ids
+  by the allowlist preserving `:free` siblings and optional empty-rescue (`<= 64` ids), and
+  `nous_policy_allowed_ids_with` fetches/caches the portal catalog under the same
+  endpoint/credential scope and returns the allowed id set only when the policy claim is present.
+
+### Tests (slice 3)
+
+- `request_policy::tests::declared_vocabularies_and_router_catalog_parse_clamp` covers the disk
+  mirror write/read and dead-home skip.
+- `live_pricing::tests::nous_policy_claim_and_allowlist_filter_preserve_free_siblings`.
+
+Remaining router/policy gaps: the Router HTTP background warmer on a stale mirror and picker wiring
+for `restrict_to_nous_policy` remain unported; the mirror is rewritten by the explicit live
+`/v1/models` listing only.

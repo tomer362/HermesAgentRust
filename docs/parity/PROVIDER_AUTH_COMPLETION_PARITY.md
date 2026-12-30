@@ -259,3 +259,45 @@ Remaining auth/pool gaps: runtime single-use grant fork heal between profiles an
 root-shared pool ownership/borrowed root read-write fallback, Codex quota cooldown
 probe/early reopen, Z.AI active endpoint probing, plugin-provider OAuth/refresh hooks,
 dashboard PKCE submit, and Claude Code Keychain mirroring.
+
+## Root-shared credential pools and fork healing (slice 3)
+
+- **Named-profile root fallback and write-through** (`crates/providers/src/pool.rs`,
+  `crates/providers/src/pool/fork.rs`):
+  - A named profile (`<state-root>/profiles/<name>`) with no local rows for a provider reads the
+    root `auth.json` slice as a read-only fallback (`Pool::load`, `stored_keys`); sibling profiles
+    and the default profile see the same rows.
+  - For single-use refresh providers (`anthropic`, `openai-codex`, `xai-oauth`, `nous`) borrowed
+    rows are marked borrowed; every pool mutation (selection counts, health/cooldown updates,
+    token refresh `update`, resets) writes back to the root rows with an UPDATE-ONLY merge under
+    the root auth-store lock, never materializing a profile-local copy or adding/deleting root
+    rows. A profile `auth add` takes local ownership of only the newly added row without copying
+    borrowed root rows.
+  - Plain `Pool::load` into a profile whose `auth.json` is a symlink/hard link to the root store
+    skips heal/fallback identity ambiguity via `same_store`.
+- **Runtime fork healing** (`heal_forked_single_use_grants`, exported from `pool` and invoked at
+  the start of each single-use `Pool::load`):
+  - Finds profile pool rows sharing lineage with a root OAuth row (same copied id or shared
+    access/refresh token material), keeps the fresher rotation ordered by JWT `iat` then local
+    `last_refresh`/`obtained_at` stamps (expiry only orders unstamped pairs), writes it into root
+    with status/cooldown fields cleared, and strips the profile copy. API-key rows and independent
+    grants with no root counterpart are left intact.
+  - Consolidates forked `providers.<id>` device-code blocks (`openai-codex`, `xai-oauth`, `nous`)
+    into root when lineage is proven/shared and strips the profile block; consolidates copied
+    `.anthropic_oauth.json` singletons into root's singleton (or matching `hermes_pkce` row) and
+    removes the profile file; syncs root's singleton and `hermes_pkce` pool row so root's next
+    load cannot resurrect a spent generation. Idempotent, best-effort (unreadable stores are left
+    untouched), and skipped for aliased root stores.
+
+### Tests (slice 3)
+
+- `crates/providers/src/pool/tests.rs`:
+  `borrowing_profile_reads_root_pool_and_writes_through_update_only`,
+  `heal_consolidates_fresher_profile_fork_and_strips_the_profile_copy`,
+  `heal_keeps_issue_time_order_provider_blocks_and_independent_grants`,
+  `heal_strips_profile_pkce_singleton_and_syncs_root_singleton`.
+
+Remaining auth/pool gaps: root `providers.<id>` singleton seeding fallback for a profile with no
+root pool rows (root's next load seeds it), root singleton write-through on a borrowed Anthropic
+refresh outside heal, Codex quota cooldown probe/early reopen, Z.AI active endpoint probing,
+plugin-provider OAuth/refresh hooks, dashboard PKCE submit, and Claude Code Keychain mirroring.
