@@ -559,3 +559,161 @@ fn openbot_workspace_imports_persona_memories_and_skills() {
     );
     assert!(state.join("skills/openbot-imports/s/SKILL.md").is_file());
 }
+
+#[test]
+fn grok_bot_routines_become_paused_cron_jobs_and_event_notes() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let export = temp.path().join("grok-bot-export.json");
+    std::fs::write(
+        &export,
+        r#"{
+  "name": "Scout",
+  "instructions": "Scout persona",
+  "routines": [
+    {"name": "Daily digest", "schedule": "0 9 * * *", "prompt": "Summarize inbox", "timezone": "UTC"},
+    {"name": "Slack ping", "trigger": {"type": "slack", "channel": "C1"}, "instruction": "Reply to ping"}
+  ]
+}"#,
+    )
+    .unwrap();
+    let state = temp.path().join("state");
+    let imported = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "grok-bot",
+            "--source",
+            export.to_str().unwrap(),
+            "-y",
+        ],
+    );
+    assert!(
+        imported.status.success(),
+        "{} {}",
+        stdout(&imported),
+        stderr(&imported)
+    );
+    let text = stdout(&imported);
+    assert!(text.contains("routine: Daily digest"), "{text}");
+    assert!(text.contains("event routines note"), "{text}");
+    let jobs: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("cron/jobs.json")).unwrap())
+            .unwrap();
+    let jobs = jobs["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0]["name"], "Daily digest");
+    assert_eq!(jobs[0]["prompt"], "Summarize inbox");
+    assert_eq!(jobs[0]["enabled"], false);
+    assert_eq!(jobs[0]["state"], "paused");
+    assert_eq!(jobs[0]["schedule"]["expr"], "0 9 * * *");
+    assert_eq!(jobs[0]["timezone"], "UTC");
+    let note =
+        std::fs::read_to_string(state.join("grok-bot-import/scout-event-routines.md")).unwrap();
+    assert!(
+        note.contains("Slack ping") && note.contains("slack") && note.contains("Reply to ping"),
+        "{note}"
+    );
+
+    let active_state = temp.path().join("active-state");
+    let active = cli(
+        &active_state,
+        &home,
+        &[
+            "migrate",
+            "grok-bot",
+            "--source",
+            export.to_str().unwrap(),
+            "--activate-routines",
+            "-y",
+        ],
+    );
+    assert!(
+        active.status.success(),
+        "{} {}",
+        stdout(&active),
+        stderr(&active)
+    );
+    let jobs: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(active_state.join("cron/jobs.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(jobs["jobs"][0]["enabled"], true);
+    assert_eq!(jobs["jobs"][0]["state"], "scheduled");
+}
+
+#[test]
+fn openclaw_maps_secret_refs_allowlist_tts_and_auth_profiles() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let source = home.join(".openclaw");
+    std::fs::create_dir_all(source.join("agents/main/agent")).unwrap();
+    std::fs::write(
+        source.join("openclaw.json"),
+        r#"{
+  "models": {"providers": {"openrouter": {"baseUrl": "https://openrouter.ai/api/v1", "apiKey": {"source": "env", "id": "OPENROUTER_API_KEY"}}}},
+  "channels": {"discord": {"token": "${DISCORD_TOKEN}"}},
+  "tools": {"web": {"search": {"brave": {"apiKey": "brave-secret"}}}},
+  "messages": {"tts": {"providers": {"elevenlabs": {"voiceId": "voice-1", "modelId": "model-1"}}}}
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join(".env"),
+        "OPENROUTER_API_KEY=sk-from-ref\nDISCORD_TOKEN=discord-secret\n",
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("exec-approvals.json"),
+        r#"{"allowlist": [{"pattern": "git status"}, {"pattern": "npm test"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("agents/main/agent/auth-profiles.json"),
+        r#"{"profiles": {"anthropic": {"apiKey": "sk-auth-profile"}}}"#,
+    )
+    .unwrap();
+    let state = temp.path().join("state");
+    let imported = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "openclaw",
+            "--source",
+            source.to_str().unwrap(),
+            "--migrate-secrets",
+            "-y",
+        ],
+    );
+    assert!(
+        imported.status.success(),
+        "{} {}",
+        stdout(&imported),
+        stderr(&imported)
+    );
+    let text = stdout(&imported);
+    assert!(
+        !text.contains("sk-from-ref") && !text.contains("sk-auth-profile"),
+        "{text}"
+    );
+    let config = parse_yaml(&state.join("config.yaml"));
+    assert_eq!(
+        config["command_allowlist"],
+        serde_json::json!(["git status", "npm test"])
+    );
+    assert_eq!(config["tts"]["provider"], "elevenlabs");
+    assert_eq!(config["tts"]["elevenlabs"]["voice_id"], "voice-1");
+    assert_eq!(config["tts"]["elevenlabs"]["model_id"], "model-1");
+    let env = std::fs::read_to_string(state.join(".env")).unwrap();
+    for expected in [
+        "OPENROUTER_API_KEY=sk-from-ref",
+        "DISCORD_BOT_TOKEN=discord-secret",
+        "BRAVE_API_KEY=brave-secret",
+        "ANTHROPIC_API_KEY=sk-auth-profile",
+    ] {
+        assert!(env.contains(expected), "missing {expected} in {env}");
+    }
+}

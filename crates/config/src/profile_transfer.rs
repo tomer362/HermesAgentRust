@@ -279,8 +279,8 @@ fn masked_envelopes(node: Value) -> Value {
         Value::Array(items) => Value::Array(items.into_iter().map(masked_envelopes).collect()),
         Value::Object(map) => {
             if map.len() == 2
+                && map.get("encoding").is_some()
                 && map.get("value").is_some_and(Value::is_string)
-                && map.get("encoding").is_some_and(Value::is_string)
             {
                 let mut masked = map;
                 let non_empty = masked
@@ -829,9 +829,13 @@ impl<'a> EntryCollector<'a> {
             };
             #[cfg(not(unix))]
             let mode = if file_type.is_dir() { 0o755 } else { 0o644 };
-            if file_type.is_symlink() {
-                let raw_target = fs::read_link(&from)
-                    .with_context(|| format!("read link {}", from.display()))?;
+            let junction = crate::profile_clone::junction_target(&from);
+            if file_type.is_symlink() || junction.is_some() {
+                let raw_target = match junction {
+                    Some(target) => target,
+                    None => fs::read_link(&from)
+                        .with_context(|| format!("read link {}", from.display()))?,
+                };
                 let target_path = if raw_target.is_absolute() {
                     raw_target.clone()
                 } else {
@@ -1021,14 +1025,8 @@ fn prepare_imported_tree(staged: &Path) -> Result<()> {
             && IMPORT_RUNTIME_ROOTS.contains(&name.as_str())
         {
             let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.is_dir() {
-                fs::remove_dir_all(&path)
-                    .with_context(|| format!("remove runtime tree {}", path.display()))?;
-            } else {
-                fs::remove_file(&path)
-                    .with_context(|| format!("remove runtime entry {}", path.display()))?;
-            }
+            crate::profile_remove::remove_tree(&path)
+                .with_context(|| format!("remove runtime entry {}", path.display()))?;
         }
     }
     let config = staged.join("config.yaml");
@@ -1108,6 +1106,18 @@ fn lexical_join_inside(
     Ok(())
 }
 
+/// Removes the hidden staging directory on every exit path, including read-only extracted files
+/// (Windows refuses to unlink those) and failure before publish.
+struct StagingTree {
+    path: PathBuf,
+}
+
+impl Drop for StagingTree {
+    fn drop(&mut self) {
+        let _ = crate::profile_remove::remove_tree_with_retry(&self.path, 2, &|_| {});
+    }
+}
+
 /// Import a profile archive. `name` overrides the archive's single top-level directory name.
 pub fn import_profile(profiles: &Profiles, archive: &Path, name: Option<&str>) -> Result<PathBuf> {
     ensure!(archive.exists(), "Archive not found: {}", archive.display());
@@ -1118,20 +1128,26 @@ pub fn import_profile(profiles: &Profiles, archive: &Path, name: Option<&str>) -
             roots.insert(member.parts[0].clone());
         }
     }
-    ensure!(
-        roots.len() == 1,
-        "Profile archive must contain exactly one top-level directory."
-    );
+    let explicit_name = name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    if roots.len() != 1 {
+        if explicit_name.is_none() {
+            bail!(
+                "Cannot determine profile name from archive. Specify it explicitly: hermes profile import <archive> --name <name>"
+            );
+        }
+        bail!("Profile archive must contain exactly one top-level directory.");
+    }
     let archive_root = roots.into_iter().next().context("archive root")?;
-    let inferred = match name.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => name.to_owned(),
-        None => archive_root.clone(),
-    };
+    let inferred = explicit_name.unwrap_or(archive_root.clone());
     let canon = normalize(&inferred)?;
     ensure!(
         canon != DEFAULT,
         "Cannot import as 'default' — that is the built-in root profile (~/.hermes). Specify a different name: hermes profile import <archive> --name <name>"
     );
+    let _publish = crate::profile_create::publish_guard();
     let base = profiles.state_root().join("profiles");
     fs::create_dir_all(&base).with_context(|| format!("create {}", base.display()))?;
     let base = profiles.named_base()?;
@@ -1139,14 +1155,18 @@ pub fn import_profile(profiles: &Profiles, archive: &Path, name: Option<&str>) -
     if fs::symlink_metadata(&target).is_ok() {
         bail!("{}", exists_message(&canon));
     }
-    let staging = tempfile::Builder::new()
+    let staging_temp = tempfile::Builder::new()
         .prefix(&format!(".{canon}.staging-"))
         .tempdir_in(&base)
         .context("create import staging directory")?;
+    let staging_path = staging_temp.keep();
+    let _staging = StagingTree {
+        path: staging_path.clone(),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&staging_path, fs::Permissions::from_mode(0o700))?;
     }
     // Extract regular files and directories first, deferring symlinks until all real entries
     // exist so no write can travel through an archive-created link.
@@ -1160,9 +1180,7 @@ pub fn import_profile(profiles: &Profiles, archive: &Path, name: Option<&str>) -
                 member.parts.join("/")
             );
         }
-        let destination = staging
-            .path()
-            .join(member.parts.iter().collect::<PathBuf>());
+        let destination = staging_path.join(member.parts.iter().collect::<PathBuf>());
         match &member.kind {
             TarKind::Dir => {
                 fs::create_dir_all(&destination).with_context(|| {
@@ -1189,7 +1207,7 @@ pub fn import_profile(profiles: &Profiles, archive: &Path, name: Option<&str>) -
         }
     }
     for (parts, link_target) in &links {
-        let destination = staging.path().join(parts.iter().collect::<PathBuf>());
+        let destination = staging_path.join(parts.iter().collect::<PathBuf>());
         let normalized_target = link_target.replace('\\', "/");
         ensure!(
             !normalized_target.starts_with('/')
@@ -1203,7 +1221,7 @@ pub fn import_profile(profiles: &Profiles, archive: &Path, name: Option<&str>) -
             link_target,
         )?;
         // No link may be created through another archive link.
-        let mut prefix = staging.path().to_path_buf();
+        let mut prefix = staging_path.clone();
         for part in &parts[..parts.len() - 1] {
             prefix.push(part);
             ensure!(
@@ -1240,16 +1258,30 @@ pub fn import_profile(profiles: &Profiles, archive: &Path, name: Option<&str>) -
         }
     }
     for (parts, mode) in dir_modes.into_iter().rev() {
-        let destination = staging.path().join(parts.iter().collect::<PathBuf>());
+        let destination = staging_path.join(parts.iter().collect::<PathBuf>());
         if fs::symlink_metadata(&destination).is_ok() {
             apply_mode(&destination, mode);
         }
     }
-    let extracted = staging.path().join(&archive_root);
+    let extracted = staging_path.join(&archive_root);
     ensure!(
         extracted.is_dir(),
         "Profile archive root is missing or invalid: {archive_root}"
     );
+    // Final containment pass on the real resolved paths, after every link exists (a target such
+    // as `y/../..` can only escape through another archive link).
+    let resolved_root = fs::canonicalize(&extracted)?;
+    for (parts, _) in &links {
+        let destination = staging_path.join(parts.iter().collect::<PathBuf>());
+        let Ok(resolved) = fs::canonicalize(&destination) else {
+            continue; // dangling in-tree link: lexical containment already checked
+        };
+        ensure!(
+            resolved.starts_with(&resolved_root),
+            "Archive symlink escapes the destination: {}",
+            parts.join("/")
+        );
+    }
     prepare_imported_tree(&extracted)?;
     if fs::symlink_metadata(&target).is_ok() {
         bail!("{}", exists_message(&canon));
@@ -1648,5 +1680,224 @@ mod tests {
         fs::write(&archive, tar_gz_bytes(&entries).unwrap()).unwrap();
         assert!(import_profile(&profiles, &archive, Some("bad")).is_err());
         assert!(!state.path().join("profiles/bad").exists());
+    }
+    #[test]
+    fn failed_import_cleans_read_only_staging_tree() {
+        let state = tempdir().unwrap();
+        let root = fs::canonicalize(state.path()).unwrap();
+        let profiles = Profiles::at(root.clone()).unwrap();
+        let entries = vec![
+            ArchiveEntry {
+                name: "bad".into(),
+                kind: TarKind::Dir,
+                mode: 0o755,
+            },
+            ArchiveEntry {
+                name: "bad/config.yaml".into(),
+                kind: TarKind::Dir,
+                mode: 0o755,
+            },
+            ArchiveEntry {
+                name: "bad/ro".into(),
+                kind: TarKind::Dir,
+                mode: 0o555,
+            },
+            ArchiveEntry {
+                name: "bad/ro/secret".into(),
+                kind: TarKind::File(b"secret".to_vec()),
+                mode: 0o444,
+            },
+        ];
+        let archive = state.path().join("readonly.tar.gz");
+        fs::write(&archive, tar_gz_bytes(&entries).unwrap()).unwrap();
+        let error = import_profile(&profiles, &archive, Some("bad")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("config.yaml must be a regular file"),
+            "{error}"
+        );
+        assert!(!root.join("profiles/bad").exists());
+        let leftovers: Vec<_> = fs::read_dir(root.join("profiles"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn import_name_inference_and_multi_root_errors_match_upstream_wording() {
+        let state = tempdir().unwrap();
+        let root = fs::canonicalize(state.path()).unwrap();
+        let profiles = Profiles::at(root.clone()).unwrap();
+        let entries = vec![
+            ArchiveEntry {
+                name: "one/a".into(),
+                kind: TarKind::File(b"a".to_vec()),
+                mode: 0o644,
+            },
+            ArchiveEntry {
+                name: "two/b".into(),
+                kind: TarKind::File(b"b".to_vec()),
+                mode: 0o644,
+            },
+        ];
+        let archive = state.path().join("multi.tar.gz");
+        fs::write(&archive, tar_gz_bytes(&entries).unwrap()).unwrap();
+        let error = import_profile(&profiles, &archive, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot determine profile name from archive"),
+            "{error}"
+        );
+        let error = import_profile(&profiles, &archive, Some("multi")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("exactly one top-level directory"),
+            "{error}"
+        );
+        assert!(!root.join("profiles/multi").exists());
+
+        let entries = vec![ArchiveEntry {
+            name: "lone".into(),
+            kind: TarKind::File(b"x".to_vec()),
+            mode: 0o644,
+        }];
+        let archive = state.path().join("lone.tar.gz");
+        fs::write(&archive, tar_gz_bytes(&entries).unwrap()).unwrap();
+        assert!(
+            import_profile(&profiles, &archive, None)
+                .unwrap_err()
+                .to_string()
+                .contains("Cannot determine profile name from archive")
+        );
+        assert!(
+            import_profile(&profiles, &archive, Some("lone"))
+                .unwrap_err()
+                .to_string()
+                .contains("exactly one top-level directory")
+        );
+    }
+
+    #[test]
+    fn named_export_drops_uppercase_and_copy_credential_stores() {
+        let state = tempdir().unwrap();
+        let root = fs::canonicalize(state.path()).unwrap();
+        let profiles = Profiles::at(root.clone()).unwrap();
+        let source = profiles
+            .create_with(
+                "source",
+                &crate::profile_create::CreateOptions {
+                    no_skills: true,
+                    ..crate::profile_create::CreateOptions::default()
+                },
+            )
+            .unwrap();
+        fs::write(source.join("config.yaml"), "model:\n  default: m\n").unwrap();
+        for relative in [
+            "auth.json.corrupt",
+            ".env.bak-20260928T084018Z",
+            "GOOGLE_CHAT_USER_TOKENS/upper.json",
+            "home/.git-credentials",
+            "webapp/session-token",
+            "state-snapshots/snap/db",
+            "skills/s/.config/gh/hosts.yml",
+            "skills/s/.aws/credentials",
+        ] {
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "secret").unwrap();
+        }
+        let kept = source.join("skills/s/.config/other/settings.json");
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        fs::write(&kept, "{}").unwrap();
+        let out_dir = tempdir().unwrap();
+        let archive = export_profile(
+            &profiles,
+            "source",
+            Some(&out_dir.path().join("source.tar.gz")),
+            &|text| text.to_owned(),
+        )
+        .unwrap();
+        let names: BTreeSet<String> = read_members(&archive)
+            .unwrap()
+            .into_iter()
+            .map(|member| member.parts.join("/"))
+            .collect();
+        assert!(names.contains("source/skills/s/.config/other/settings.json"));
+        for gone in [
+            "auth.json.corrupt",
+            ".env.bak-20260928T084018Z",
+            "GOOGLE_CHAT_USER_TOKENS/upper.json",
+            "home/.git-credentials",
+            "webapp/session-token",
+            "state-snapshots/snap/db",
+            "skills/s/.config/gh/hosts.yml",
+            "skills/s/.aws/credentials",
+        ] {
+            assert!(
+                !names.contains(&format!("source/{gone}")),
+                "{gone} leaked: {names:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_materializes_redacted_symlink_without_touching_source() {
+        let state = tempdir().unwrap();
+        let root = fs::canonicalize(state.path()).unwrap();
+        let profiles = Profiles::at(root.clone()).unwrap();
+        let source = profiles
+            .create_with(
+                "source",
+                &crate::profile_create::CreateOptions {
+                    no_skills: true,
+                    ..crate::profile_create::CreateOptions::default()
+                },
+            )
+            .unwrap();
+        fs::write(source.join("config.yaml"), "model:\n  default: m\n").unwrap();
+        let outside = tempdir().unwrap();
+        let secret_file = outside.path().join("skill.md");
+        fs::write(&secret_file, "token sk-test-secret-123\n").unwrap();
+        fs::create_dir_all(source.join("skills/linked")).unwrap();
+        let link = source.join("skills/linked/SKILL.md");
+        std::os::unix::fs::symlink(&secret_file, &link).unwrap();
+        let out_dir = tempdir().unwrap();
+        let archive = export_profile(
+            &profiles,
+            "source",
+            Some(&out_dir.path().join("source.tar.gz")),
+            &secret_scrub,
+        )
+        .unwrap();
+        let member = read_members(&archive)
+            .unwrap()
+            .into_iter()
+            .find(|member| member.parts.join("/") == "source/skills/linked/SKILL.md")
+            .unwrap();
+        let TarKind::File(data) = member.kind else {
+            panic!("redacted symlink should materialize as a regular file");
+        };
+        let text = String::from_utf8(data).unwrap();
+        assert!(
+            !text.contains("sk-test-secret-123") && text.contains("«redacted»"),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read_to_string(&secret_file).unwrap(),
+            "token sk-test-secret-123\n"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }

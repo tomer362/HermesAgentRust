@@ -420,3 +420,130 @@ fn clone_sync_imports_carries_manifest_and_keeps_profiles_independent() {
         stdout(&refused)
     );
 }
+
+#[test]
+fn fresh_create_mirrors_launch_credentials_and_honors_policy_flags() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("config.yaml"),
+        "model:\n  provider: openrouter\n  default: launch-model\ntts:\n  provider: edge\n",
+    )
+    .unwrap();
+    std::fs::write(
+        state.join(".env"),
+        "OPENROUTER_API_KEY=sk-model\nTELEGRAM_BOT_TOKEN=1:secret\n",
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("auth.json"),
+        r#"{"version":1,"providers":{},"credential_pool":{"openrouter":[{"id":"root-key","auth_type":"api_key","access_token":"sk-or-root"}],"anthropic":[{"id":"a","auth_type":"oauth","refresh_token":"rt-root","access_token":"at"}]}}"#,
+    )
+    .unwrap();
+
+    let shared = cli(
+        &state,
+        &home,
+        &["profile", "create", "shared", "--no-alias"],
+    );
+    assert!(
+        shared.status.success(),
+        "{} {}",
+        stdout(&shared),
+        stderr(&shared)
+    );
+    let text = stdout(&shared);
+    assert!(text.contains("Copied API keys from 'default'"), "{text}");
+    assert!(
+        text.contains("Logins and subscriptions are shared with the default profile"),
+        "{text}"
+    );
+    let shared_dir = state.join("profiles/shared");
+    let env = std::fs::read_to_string(shared_dir.join(".env")).unwrap();
+    assert!(env.contains("OPENROUTER_API_KEY=sk-model"), "{env}");
+    assert!(!env.contains("TELEGRAM"), "{env}");
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(shared_dir.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["tts"]["provider"], "edge");
+    assert_eq!(config["model"]["default"], "launch-model");
+    assert!(!shared_dir.join("auth.json").exists());
+
+    let isolated = cli(
+        &state,
+        &home,
+        &[
+            "profile",
+            "create",
+            "isolated",
+            "--no-alias",
+            "--isolated-auth",
+        ],
+    );
+    assert!(
+        isolated.status.success(),
+        "{} {}",
+        stdout(&isolated),
+        stderr(&isolated)
+    );
+    assert!(
+        stdout(&isolated).contains("Copied logins from 'default'"),
+        "{}",
+        stdout(&isolated)
+    );
+    let auth = std::fs::read_to_string(state.join("profiles/isolated/auth.json")).unwrap();
+    assert!(auth.contains("root-key"), "{auth}");
+    assert!(
+        !auth.contains("refresh_token") && !auth.contains("rt-root"),
+        "{auth}"
+    );
+
+    let bare = cli(
+        &state,
+        &home,
+        &[
+            "profile",
+            "create",
+            "bare",
+            "--no-alias",
+            "--no-credentials",
+        ],
+    );
+    assert!(bare.status.success(), "{} {}", stdout(&bare), stderr(&bare));
+    let bare_dir = state.join("profiles/bare");
+    assert_eq!(
+        std::fs::read_to_string(bare_dir.join(".env")).unwrap(),
+        hermes_config::profile_config::PLACEHOLDER_ENV
+    );
+    assert!(!bare_dir.join("auth.json").exists());
+    let config_text = std::fs::read_to_string(bare_dir.join("config.yaml")).unwrap();
+    assert!(
+        !config_text.contains("launch-model") && !config_text.contains("edge"),
+        "{config_text}"
+    );
+    assert!(stdout(&bare).contains("Logins and subscriptions are shared with the default profile"));
+
+    let refused = cli(
+        &state,
+        &home,
+        &[
+            "profile",
+            "create",
+            "clone-bare",
+            "--clone",
+            "--no-alias",
+            "--no-credentials",
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(
+        stdout(&refused).contains("--no-credentials cannot be combined with --clone"),
+        "{}",
+        stdout(&refused)
+    );
+    assert!(!state.join("profiles/clone-bare").exists());
+}

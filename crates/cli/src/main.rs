@@ -2593,6 +2593,12 @@ enum ProfileAction {
         /// One- or two-sentence description of what this profile is good at.
         #[arg(long)]
         description: Option<String>,
+        /// Copy the logins (auth.json) once instead of sharing the default profile's.
+        #[arg(long)]
+        isolated_auth: bool,
+        /// Copy no API keys, logins or model from the launch profile.
+        #[arg(long)]
+        no_credentials: bool,
     },
     /// Set the sticky default profile.
     Use { name: String },
@@ -3585,6 +3591,8 @@ async fn run() -> Result<()> {
                     no_alias,
                     no_skills,
                     description,
+                    isolated_auth,
+                    no_credentials,
                 } => profile_cmd::create(
                     &profiles,
                     cli.profile.as_deref(),
@@ -3602,6 +3610,8 @@ async fn run() -> Result<()> {
                         no_alias,
                         no_skills,
                         description,
+                        isolated_auth,
+                        no_credentials,
                     },
                 ),
                 ProfileAction::Use { name } => profile_cmd::use_profile(&profiles, &name),

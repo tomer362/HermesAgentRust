@@ -216,6 +216,14 @@ pub(super) async fn create_profile(
         .get("sync_imports")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mirror_credentials = object
+        .get("mirror_credentials")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let share_auth = object
+        .get("share_auth")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let no_skills = object
         .get("no_skills")
         .and_then(Value::as_bool)
@@ -314,6 +322,12 @@ pub(super) async fn create_profile(
             "--sync-imports requires --clone or --clone-from (there is no import manifest to carry over without a source profile).",
         );
     }
+    if !mirror_credentials && source_name.is_some() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "--no-credentials cannot be combined with --clone / --clone-from / --clone-all (a clone copies the source's keys); create without cloning instead.",
+        );
+    }
     let root = state.profile_root.clone();
     let name_for_write = name.clone();
     let source_for_write = source_name.clone();
@@ -370,6 +384,8 @@ pub(super) async fn create_profile(
                 "soul_set": soul_set,
                 "mcp_server_count": mcp_servers.len(),
                 "keep_skills": keep_skills,
+                "mirror_credentials": mirror_credentials,
+                "share_auth": share_auth,
             }));
         }
         let fresh = source.is_none();
@@ -382,11 +398,15 @@ pub(super) async fn create_profile(
             soul,
             no_skills,
             description: description_for_write,
+            launch_home: None,
+            mirror_credentials,
+            share_auth,
         };
-        let path = profiles
-            .create_with(&name_for_write, &options)
+        let created = profiles
+            .create_with_report(&name_for_write, &options)
             .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
-        let mut warnings: Vec<String> = Vec::new();
+        let path = created.path;
+        let mut warnings: Vec<String> = created.mirror.warnings.clone();
         if fresh
             && !no_skills
             && let Some(bundled) = hermes_config::skills::bundled_skills_dir()
@@ -442,6 +462,7 @@ pub(super) async fn create_profile(
             "mcp_written": report.mcp_written,
             "skills_disabled": report.skills_disabled,
             "hub_installs": [],
+            "mirrored": created.mirror.to_json(),
             "warnings": warnings,
         }))
     })

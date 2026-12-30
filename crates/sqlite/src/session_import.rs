@@ -375,6 +375,11 @@ fn read_python_sessions_with_metadata(
     } else {
         "NULL"
     };
+    let active = if columns.contains("active") {
+        "active"
+    } else {
+        "1"
+    };
     let message_metadata_columns = PYTHON_MESSAGE_COLUMNS
         .iter()
         .map(|(name, _)| {
@@ -386,16 +391,12 @@ fn read_python_sessions_with_metadata(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    // Python's live transcript excludes soft-deleted rows after /undo or /retry.
-    let active_filter = if columns.contains("active") {
-        " AND active = 1"
-    } else {
-        ""
-    };
+    // Python's live transcript excludes soft-deleted rows after /undo or /retry; `active` rides
+    // along so malformed values still fail closed before any destination write.
     let sql = format!(
         "SELECT id, role, content, {tool_call_id}, {tool_calls}, {tool_name}, {effect_disposition}, \
-         {message_metadata_columns} \
-         FROM messages WHERE session_id = ?1{active_filter} ORDER BY id"
+         {active}, {message_metadata_columns} \
+         FROM messages WHERE session_id = ?1 ORDER BY id"
     );
     let mut message_rows = transaction.prepare(&sql).map_err(|error| {
         io::Error::other(format!("unsupported Python snapshot schema: {error}"))
@@ -542,6 +543,8 @@ fn python_session_metadata(
     }
     let parent_session_id = text
         .remove("parent_session_id")
+        .map(|parent| parent.trim().to_owned())
+        .filter(|parent| !parent.is_empty())
         .map(SessionId::try_from)
         .transpose()
         .map_err(|_| {
@@ -829,7 +832,7 @@ fn read_python_session_messages(
     statement: &mut rusqlite::Statement<'_>,
     id: &SessionId,
 ) -> Result<(Vec<Message>, Vec<MessageMetadata>), AdapterError> {
-    let column_count = 7 + PYTHON_MESSAGE_COLUMNS.len();
+    let column_count = 8 + PYTHON_MESSAGE_COLUMNS.len();
     let rows = statement.query_map([id.as_str()], |row| {
         let mut values = Vec::with_capacity(column_count);
         for index in 0..column_count {
@@ -842,7 +845,8 @@ fn read_python_session_messages(
     let mut pending: Option<HashMap<String, String>> = None;
     for row in rows {
         let mut values = row?;
-        let raw_metadata = values.split_off(7);
+        let raw_metadata = values.split_off(8);
+        let raw_active = values.pop().expect("active column");
         let raw_effect = values.pop().expect("effect_disposition column");
         let raw_tool_name = values.pop().expect("tool_name column");
         let raw_calls = values.pop().expect("tool_calls column");
@@ -857,6 +861,20 @@ fn read_python_session_messages(
                 );
             }
         };
+        let active = match raw_active {
+            rusqlite::types::Value::Null => false,
+            rusqlite::types::Value::Integer(0) => false,
+            rusqlite::types::Value::Integer(1) => true,
+            _ => {
+                return Err(io::Error::other(format!(
+                    "malformed Python message at row {row_id}: active is not 0 or 1"
+                ))
+                .into());
+            }
+        };
+        if !active {
+            continue;
+        }
         let effect_text = match &raw_effect {
             rusqlite::types::Value::Null => None,
             rusqlite::types::Value::Text(text) => Some(text.clone()),
