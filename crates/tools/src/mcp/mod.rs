@@ -131,7 +131,8 @@ pub use schema::{
 pub use security::{validate_mcp_server_entry, validate_suspicious_mcp_server_entry};
 pub use session::{
     McpSelection, SessionServerStatus, SessionTools, cached_session_statuses, server_name,
-    session_tools, session_tools_with_context, shutdown_sessions,
+    session_tools, session_tools_with_context, session_tools_with_context_and_servers,
+    shutdown_sessions,
 };
 pub use supervisor::{
     MaintenanceAction, McpSupervisor, SupervisedServer, SupervisedServerSnapshot, SupervisorPolicy,

@@ -223,9 +223,11 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   pre/post LLM-turn and session hooks through `TurnHooks`, and CLI/gateway/RPC/ACP turns load
   `ProfileHookRuntime` (plugin host + shell hooks) into their model routes. Gateway messaging
   lifecycle hooks (`pre_gateway_dispatch`, `post_gateway_admission`, `pre_command`,
-  `on_session_reset`/`on_session_finalize`, `agent_loop_stopped`) and RPC lifecycle hooks
+  `on_session_reset`/`on_session_finalize`, `agent_loop_stopped`), RPC lifecycle hooks
   (`on_session_open`, `pre_command`, `on_session_finalize`, `on_session_delete`,
-  `agent_loop_stopped`) are wired; remaining hooks such as API-request, streaming,
+  `agent_loop_stopped`) and ACP lifecycle hooks (`on_session_open` on
+  new/load/resume/fork, `pre_command` for local slash commands, `on_session_finalize` on
+  disconnect) are wired; remaining hooks such as API-request, streaming,
   gateway platform-event, approval, kanban, cron, auxiliary-call, `pre_verify` transforms and
   `transform_terminal_output`/`transform_llm_output` are not wired (host dispatch can be called
   directly). Gateway API server turns load the runtime per turn while the messaging runner
