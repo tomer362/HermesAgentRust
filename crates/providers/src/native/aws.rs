@@ -1282,8 +1282,6 @@ mod tests {
         std::fs::write(&token_path, "oidc-token-123\n").unwrap();
         let xml = "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>WEBKEY</AccessKeyId><SecretAccessKey>websecret</SecretAccessKey><SessionToken>webtoken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>";
         let http = ScriptedHttp::new(vec![ok_xml(xml), Err("should be cached".to_owned())]);
-        clear_cache();
-
         let profile_env = MapEnv::new(&[
             (
                 "AWS_CONFIG_FILE",
@@ -1342,7 +1340,6 @@ mod tests {
         assert_eq!(again.access_key, "WEBKEY");
 
         // Environment-driven workload identity works without a shared profile.
-        clear_cache();
         let env_http = ScriptedHttp::new(vec![ok_xml(xml), Err("should be cached".to_owned())]);
         let env = MapEnv::new(&[
             ("AWS_WEB_IDENTITY_TOKEN_FILE", token_path.to_str().unwrap()),
@@ -1376,7 +1373,6 @@ mod tests {
         assert_eq!(env_http.requests().len(), 1);
 
         // Missing token file files without echoing token contents.
-        clear_cache();
         let missing = MapEnv::new(&[
             (
                 "AWS_WEB_IDENTITY_TOKEN_FILE",
@@ -1410,7 +1406,6 @@ mod tests {
             ),
         )
         .unwrap();
-        clear_cache();
         let env = MapEnv::new(&[
             (
                 "AWS_CONFIG_FILE",
@@ -1445,7 +1440,6 @@ mod tests {
             "[base]\naws_access_key_id = BASEKEY\naws_secret_access_key = basesecret\n\n[role]\nrole_arn = arn:aws:iam::123456789012:role/demo\nsource_profile = base\nsts_region = ap-southeast-2\nendpoint_url = http://127.0.0.1:24/sts\n",
         )
         .unwrap();
-        clear_cache();
         let env = MapEnv::new(&[
             (
                 "AWS_CONFIG_FILE",
