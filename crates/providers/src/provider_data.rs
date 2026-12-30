@@ -52,6 +52,8 @@ pub struct ProviderData {
     pub auth_type: &'static str,
     pub api_mode: Option<&'static str>,
     pub base_url: &'static str,
+    /// Optional environment variable overriding the route base URL (`ProviderConfig.base_url_env_var`).
+    pub base_url_env_var: Option<&'static str>,
     pub models_url: &'static str,
     pub env_vars: &'static [&'static str],
     pub default_aux_model: Option<&'static str>,
@@ -71,6 +73,12 @@ pub struct ProviderData {
     pub catalog_aliases: bool,
     pub picker_after: Option<&'static str>,
     pub picker_group: Option<PickerGroup>,
+    /// Providers listed after this registry id in upstream's plugin ordering.
+    pub registry_after: Option<&'static str>,
+    /// The profile owns its transport and replays Gemini tool-call signatures.
+    pub replays_tool_call_signatures: bool,
+    /// The profile owns its transport (`strict_client`, errors propagate rather than falling back).
+    pub strict_client: bool,
 }
 
 impl ProviderData {
@@ -82,6 +90,7 @@ impl ProviderData {
         auth_type: "api_key",
         api_mode: None,
         base_url: "",
+        base_url_env_var: None,
         models_url: "",
         env_vars: &[],
         default_aux_model: None,
@@ -100,6 +109,9 @@ impl ProviderData {
         catalog_aliases: false,
         picker_after: None,
         picker_group: None,
+        registry_after: None,
+        replays_tool_call_signatures: false,
+        strict_client: false,
     };
 }
 
@@ -235,6 +247,7 @@ pub static PROVIDER_DATA: &[ProviderData] = &[
         description: "Microsoft Foundry - OpenAI-compatible endpoint (user-supplied base URL)",
         signup_url: "https://ai.azure.com/",
         base_url: "",
+        base_url_env_var: Some("AZURE_FOUNDRY_BASE_URL"),
         env_vars: &["AZURE_FOUNDRY_API_KEY", "AZURE_FOUNDRY_BASE_URL"],
         ..ProviderData::DEFAULT
     },
@@ -245,6 +258,7 @@ pub static PROVIDER_DATA: &[ProviderData] = &[
         auth_type: "aws_sdk",
         api_mode: Some("bedrock_converse"),
         base_url: "https://bedrock-runtime.us-east-1.amazonaws.com",
+        base_url_env_var: Some("BEDROCK_BASE_URL"),
         capabilities: caps(false, true, false, true),
         ..ProviderData::DEFAULT
     },
@@ -340,6 +354,7 @@ pub static PROVIDER_DATA: &[ProviderData] = &[
         description: "Google AI Studio (Native Gemini API)",
         api_mode: Some("chat_completions"),
         base_url: "https://generativelanguage.googleapis.com/v1beta",
+        base_url_env_var: Some("GEMINI_BASE_URL"),
         env_vars: &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
         default_aux_model: Some("gemini-3.6-flash"),
         static_models: &[
@@ -364,6 +379,9 @@ pub static PROVIDER_DATA: &[ProviderData] = &[
         catalog_aliases: true,
         picker_after: Some("huggingface"),
         picker_group: Some(("google", "Google Gemini", "Google AI Studio (API key)")),
+        registry_after: Some("lmstudio"),
+        replays_tool_call_signatures: true,
+        strict_client: true,
         ..ProviderData::DEFAULT
     },
     ProviderData {
@@ -684,6 +702,7 @@ pub static PROVIDER_DATA: &[ProviderData] = &[
         capabilities: caps(true, true, false, false),
         hidden: true,
         picker_after: Some("router"),
+        registry_after: Some("router.com"),
         ..ProviderData::DEFAULT
     },
     ProviderData {

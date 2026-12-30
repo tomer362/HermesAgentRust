@@ -5,6 +5,7 @@
 //! owns everything inside the state root.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
@@ -69,6 +70,107 @@ pub fn stop_gateway(profile: &Path) -> GatewayStop {
     GatewayStop::ForceStopped(record.pid)
 }
 
+/// Add owner write access to one path (and search/read on directories) so a read-only copy can be
+/// removed. Symlinks are never followed or chmodded (the link itself can be unlinked).
+#[allow(clippy::permissions_set_readonly_false)]
+fn make_one_writable(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        let wanted = if metadata.is_dir() {
+            mode | 0o700
+        } else {
+            mode | 0o200
+        };
+        if wanted != mode {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(wanted));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+}
+
+/// Recursively make a tree writable without following symlinks; best-effort per entry.
+fn make_tree_writable(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    make_one_writable(path);
+    if metadata.is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            make_tree_writable(&entry.path());
+        }
+    }
+}
+
+/// `shutil.rmtree` with a short retry loop and a make-writable fallback: a read-only profile copy
+/// (0555 dirs, 0444 files) and transient Windows lock/permission failures are retryable, and
+/// symlinks in the tree are unlinked rather than followed. `sleeper` is injectable so tests stay
+/// deterministic and never wait on a real timer.
+pub(crate) fn remove_tree_with_retry(
+    path: &Path,
+    attempts: usize,
+    sleeper: &dyn Fn(Duration),
+) -> io::Result<()> {
+    let attempts = attempts.max(1);
+    let mut last_error = None;
+    for attempt in 0..attempts {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let result = if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                if fs::symlink_metadata(path).is_err() {
+                    return Ok(());
+                }
+                make_tree_writable(path);
+                if attempt + 1 < attempts {
+                    sleeper(Duration::from_millis(300 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("could not remove profile directory")))
+}
+
+/// Remove a profile directory or file tree, retrying transient failures after clearing read-only
+/// bits. Returns an error naming the remaining path when removal still fails.
+pub fn remove_tree(path: &Path) -> Result<()> {
+    remove_tree_with_retry(path, 3, &sleep).map_err(|error| {
+        anyhow::anyhow!(
+            "Could not remove profile directory {}: {error}",
+            path.display()
+        )
+    })
+}
+
 impl Profiles {
     /// `_existing_profile_dir`: `(canonical name, dir)` of an existing named profile.
     pub(crate) fn existing(&self, name: &str) -> Result<(String, PathBuf)> {
@@ -102,7 +204,7 @@ impl Profiles {
 
     /// Remove a profile directory (after the caller stopped what runs in it).
     pub fn remove_dir(&self, dir: &Path) -> Result<()> {
-        fs::remove_dir_all(dir).with_context(|| format!("Could not remove {}", dir.display()))
+        remove_tree(dir)
     }
 
     /// Everything `rename` refuses, checked up front so nothing is stopped for a doomed rename.
@@ -222,5 +324,35 @@ mod tests {
             GatewayStop::Refused(std::process::id())
         );
         assert_eq!(stop_gateway(other.path()), GatewayStop::NotRunning);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn remove_tree_clears_read_only_bits_and_does_not_follow_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("keep.txt");
+        fs::write(&outside_file, "outside").unwrap();
+        let profiles = Profiles::at(state.path().to_path_buf()).unwrap();
+        let dir = profiles.create("readonly").unwrap();
+        fs::create_dir_all(dir.join("nested/deep")).unwrap();
+        fs::write(dir.join("nested/deep/file.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.join("link-out")).unwrap();
+        fs::set_permissions(
+            dir.join("nested/deep/file.txt"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        fs::set_permissions(dir.join("nested/deep"), fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(dir.join("nested"), fs::Permissions::from_mode(0o500)).unwrap();
+        let sleeps = std::cell::Cell::new(0usize);
+        remove_tree_with_retry(&dir, 2, &|_| sleeps.set(sleeps.get() + 1)).unwrap();
+        assert!(!dir.exists());
+        assert!(outside_file.is_file(), "removal must not follow a symlink");
+        assert!(sleeps.get() <= 1);
+        let file = state.path().join("plain-file");
+        fs::write(&file, "x").unwrap();
+        remove_tree(&file).unwrap();
+        assert!(!file.exists());
     }
 }

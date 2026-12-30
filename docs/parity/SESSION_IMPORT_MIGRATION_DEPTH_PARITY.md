@@ -30,7 +30,22 @@ Destination `messages` columns added (validated on read before any write):
 `api_content`, `display_kind`, `display_metadata`, `display_identity` (BLOB), `display_order`,
 `message_uid`, `absorbed_message_uids` (JSON array), `tool_call_uids` (JSON), `tool_call_uid`.
 Absent source columns or NULL values stay NULL in older destination tables (altered in place inside
-the import transaction).
+the import transaction). The source `active` column is read alongside the payload (NULL/0 rows are
+the rewound rows Python hides; any non-0/1 value rejects the whole import before any destination
+write) and `parent_session_id` is trimmed, with empty/whitespace parents stored as NULL.
+
+### Foreign coding-agent session import (`foreign_sessions.rs`, `sessions_import.rs`)
+
+- Source spellings fold through `normalize_source` (`claude`/`codex`, whitespace, case, `@` prefix);
+  CLI path inference folds Windows separators before matching `.claude` / `.codex` / `rollout-*.jsonl`,
+  and explicit paths must be regular files.
+- Discovery does not descend directory symlinks (escapes/loops can no longer traverse outside the
+  root) while symlinked files are still canonicalized and kept only when resolved inside the root;
+  directory walks and equal-mtime ordering are deterministic.
+- Claude/Codex parsing matches Python truthiness for `isSidechain`/`isMeta` and falls back to
+  `[ran tool: tool]` for an empty tool name.
+- Browser import disambiguates a taken profile title with upstream's ` (<last 12 chars of id>)` suffix
+  instead of dropping the title on the unique-title constraint.
 
 ### Metadata references and usage tables
 
@@ -103,15 +118,26 @@ the import transaction).
   transfer carries board and sync state.
 - Cron jobs, memories, memory-provider config, plugins and Kanban databases travel with the profile
   directory on clone/rename/export/import; runtime trees stay excluded/cleaned as before.
+- Import staging uses a read-only-safe cleanup guard (owner-write bits are restored without
+  following symlinks before removal), runs a final resolved-path containment pass over every
+  archive symlink after all links exist, and aligns upstream's name-inference / multi-root error
+  wording. A process-wide publish lock serializes create/import publication so a racing name is
+  refused with the standard exists error instead of interleaving staging.
 
 ## Tests added / updated
 
 - `crates/sqlite/tests/session_import.rs`: multimodal content + placeholders rendering and stored
   round-trip; existing import tests preserved.
 - `crates/sqlite/tests/session_import_depth.rs`: remaining sidecar columns and malformed-value
-  rejection; `system_prompts` prompt/tool-pin resolution; `session_model_usage` copy + aggregate
+  rejection; malformed/inactive `active` values; whitespace/self/through-destination parent cycle
+  edges; `system_prompts` prompt/tool-pin resolution; `session_model_usage` copy + aggregate
   seed + analytics; malformed usage rejection; atomic batch cycle-edge break with dangling parent
   preserved; batch validation rollback.
+- `crates/sqlite/src/foreign_sessions.rs` unit tests: source spelling normalization, truthy
+  sidechain/meta skipping, empty tool-name fallback, directory-symlink discovery refusal, browser
+  duplicate-title suffix.
+- `crates/cli/tests/sessions_import.rs`: Codex directory-path refusal and Windows/cross-platform
+  `infer_source` unit coverage.
 - `crates/sqlite/tests/profile_identity_rekey.rs`: session/delivery/admission/state_meta/Kanban
   rekey, underscore literal matching, purge behavior.
 - `crates/providers/src/model/reasoning_replay.rs`: foreign/own/legacy/ARN Bedrock issuer tests.

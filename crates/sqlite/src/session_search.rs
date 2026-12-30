@@ -425,6 +425,40 @@ impl SessionReader {
         &self.metadata
     }
 
+    /// Resolve a session title to a session id, preferring the newest `"<title> #N"`
+    /// continuation except for the canonical Bot Chat title (which resolves exactly).
+    /// Mirrors `resolve_session_by_title`; unlike the raw SQL LIKE it matches any
+    /// `"<title> #"` continuation suffix here, bounded by the loaded metadata map.
+    pub fn resolve_by_title(&self, title: &str) -> Option<String> {
+        if title.trim().is_empty() {
+            return None;
+        }
+        let exact = self
+            .metadata
+            .values()
+            .find(|meta| meta.title.as_deref() == Some(title))
+            .map(|meta| meta.session_id.clone());
+        if title == "Bot Chat" {
+            return exact;
+        }
+        let prefix = format!("{title} #");
+        self.metadata
+            .values()
+            .filter(|meta| {
+                meta.title
+                    .as_deref()
+                    .is_some_and(|candidate| candidate.starts_with(&prefix))
+            })
+            .max_by(|left, right| {
+                left.started_at
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&right.started_at.unwrap_or(f64::NEG_INFINITY))
+                    .then_with(|| left.session_id.cmp(&right.session_id))
+            })
+            .map(|meta| meta.session_id.clone())
+            .or(exact)
+    }
+
     fn column_expr(&self, name: &str) -> String {
         if self.message_columns.contains(name) {
             format!("m.{name}")
@@ -1861,6 +1895,42 @@ mod tests {
         let relaxed = search(temporary.path(), "deploying missingword", 10, None);
         assert_eq!(relaxed.len(), 1, "OR-relaxed retry still finds any term");
         assert_eq!(relaxed[0].session_id, "dense");
+    }
+
+    #[test]
+    fn resolve_by_title_prefers_the_newest_numbered_continuation() {
+        let temporary = TempDir::new().unwrap();
+        let connection = Connection::open(temporary.path().join("sessions.sqlite3")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE messages (sequence INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
+                    payload TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE session_metadata (session_id TEXT PRIMARY KEY, title TEXT, source TEXT,
+                    started_at REAL, ended_at REAL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_metadata VALUES('plain','Modpack','cli',10,10),
+                 ('numbered','Modpack #2','cli',20,20),
+                 ('bot','Bot Chat','cli',30,30),
+                 ('bot2','Bot Chat #2','cli',40,40)",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let reader = SessionReader::open(temporary.path()).unwrap().unwrap();
+        assert_eq!(
+            reader.resolve_by_title("Modpack").as_deref(),
+            Some("numbered")
+        );
+        assert_eq!(
+            reader.resolve_by_title("Modpack #2").as_deref(),
+            Some("numbered")
+        );
+        assert_eq!(reader.resolve_by_title("Bot Chat").as_deref(), Some("bot"));
+        assert_eq!(reader.resolve_by_title("missing"), None);
+        assert_eq!(reader.resolve_by_title("  "), None);
     }
 
     #[test]

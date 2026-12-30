@@ -262,3 +262,44 @@ SSO/SSO cache, cross-account role chaining beyond `source_profile`/`credential_s
 401 refresh, Bedrock advanced cache/reasoning policy, Gemini workload identity federation, Azure
 client certificates/interactive sources, and default metadata-host project lookup (the bounded
 lookup requires an explicit metadata host override).
+
+## Native credential depth (slice 2)
+
+- **AWS STS overrides** (`crates/providers/src/native/aws.rs`): `AssumeRole` and
+  `AssumeRoleWithWebIdentity` resolve STS region/endpoint through a shared `sts_config`
+  helper honoring `AWS_ENDPOINT_URL_STS`, `AWS_STS_ENDPOINT`, profile `sts_endpoint` /
+  `endpoint_url`, `AWS_ENDPOINT_URL`, `AWS_STS_REGION`, profile `sts_region`, the standard
+  region variables/profile `region`, and `AWS_STS_REGIONAL_ENDPOINTS=legacy` (profile
+  `sts_regional_endpoints` accepted) which switches the default endpoint to
+  `https://sts.amazonaws.com`. The signing region is part of the assume-role cache key.
+- **Google default metadata project lookup** (`crates/providers/src/native/google.rs`):
+  project-id lookup now falls back to the default GCE metadata host
+  (`http://metadata.google.internal/computeMetadata/v1/project/project-id`) with a bounded
+  1 s timeout when no project id came from env/config/ADC; `GCE_METADATA_HOST` /
+  `GCE_METADATA_IP` still override it. Successful lookups are cached by host.
+- **Azure client certificate and azd sources** (`crates/providers/src/native/azure.rs`):
+  `AZURE_CLIENT_CERTIFICATE_PATH` (unencrypted PEM certificate + PKCS#8/PKCS#1 RSA key)
+  mints an RS256 client assertion with `x5t` (SHA-1 of the certificate DER) and posts the
+  standard `client_credentials` grant with `client_assertion_type=jwt-bearer`, cached by
+  endpoint/client/certificate hash/scope. A non-empty `AZURE_CLIENT_CERTIFICATE_PASSWORD`
+  fails closed (encrypted PEM/PFX unsupported) without echoing secrets. The chain also
+  accepts a bounded `azd auth token --output json --scope ...` source (`AZD_CLI_PATH`
+  override) after Azure CLI.
+- **Qwen message preprocessing** (`request_policy::prepare_messages` + Chat Completions):
+  `qwen-oauth` routes normalize message content to text/image part arrays and mark the
+  first system message with ephemeral `cache_control`, matching `QwenProfile.prepare_messages`.
+
+### Tests (slice 2)
+
+- `native::aws::tests::sts_profile_region_endpoint_and_legacy_overrides_apply`
+- `native::google::tests::default_metadata_host_project_lookup_is_bounded_and_cached`
+- `native::azure::tests::client_certificate_chain_mints_jwt_assertion_and_caches`,
+  `azd_cli_token_is_parsed_and_cached`
+- `request_policy::tests::qwen_prepare_messages_normalizes_parts_and_marks_system_cache`
+- `crates/cli/tests/provider_request_quirks.rs` qwen loopback body-shape test.
+
+Remaining native gaps: SSO/SSO cache, cross-account role chaining beyond
+`source_profile`/`credential_source`, reactive 401 refresh, AWS profile web-identity
+duration/custom session handling, Gemini workload identity federation, Azure
+PowerShell/VS Code/broker interactive sources and encrypted/PFX client certificates, and
+Bedrock/Gemini advanced cache/reasoning policies.

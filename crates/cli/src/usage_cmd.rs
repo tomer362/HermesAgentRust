@@ -46,6 +46,8 @@ struct Snapshot {
     details: Vec<String>,
     unavailable_reason: Option<String>,
     identity: Option<String>,
+    plan_usage: Option<Value>,
+    usage_window: bool,
 }
 
 /// Why a fetch produced no snapshot (`on_error` in upstream).
@@ -73,6 +75,8 @@ fn snapshot(
         details,
         unavailable_reason: None,
         identity: None,
+        plan_usage: None,
+        usage_window: false,
     }
 }
 
@@ -102,7 +106,7 @@ fn remember_snapshot(root: &Path, snapshot: &Snapshot) {
         details: snapshot.details.clone(),
         unavailable_reason: snapshot.unavailable_reason.clone(),
         identity: snapshot.identity.clone(),
-        plan_usage: None,
+        plan_usage: snapshot.plan_usage.clone(),
     };
     let provider = snapshot.provider.clone();
     let identity = snapshot.identity.clone();
@@ -130,7 +134,10 @@ fn resolve_requested_provider(requested: Option<&str>, config: &ModelConfig) -> 
 
 /// `has_account_usage`: whether the provider has a built-in fetcher.
 fn has_account_usage(provider: &str) -> bool {
-    matches!(provider, "openai-codex" | "anthropic" | "openrouter")
+    matches!(
+        provider,
+        "openai-codex" | "anthropic" | "openrouter" | "nous" | "opencode-go"
+    )
 }
 
 /// Fetch and print the account view. Returns the process exit code (0 success, 1 unavailable).
@@ -142,6 +149,8 @@ pub async fn run(root: &Path, requested: Option<&str>, json_output: bool) -> Res
         "openai-codex" => fetch_codex(root).await,
         "anthropic" => fetch_anthropic(root).await,
         "openrouter" => fetch_openrouter(root, &config).await,
+        "nous" => fetch_nous(root).await,
+        "opencode-go" => fetch_opencode_go(root, &config).await,
         _ => Ok(None),
     };
     let snapshot = match fetched {
@@ -223,8 +232,101 @@ fn format_reset(at: &DateTime<FixedOffset>) -> String {
     }
 }
 
-/// `render_account_usage_lines` for the plain (non-usage-window) layout.
+fn render_bar(fraction: f64) -> String {
+    const WIDTH: usize = 10;
+    let value = fraction.clamp(0.0, 1.0);
+    let mut filled = (value * WIDTH as f64).round() as usize;
+    if value > 0.0 && filled == 0 {
+        filled = 1;
+    }
+    if value < 1.0 && filled == WIDTH {
+        filled = WIDTH - 1;
+    }
+    format!("[{}{}]", "|".repeat(filled), " ".repeat(WIDTH - filled))
+}
+
+fn format_percent_used(fraction: f64) -> String {
+    let bp = (fraction.clamp(0.0, 1.0) * 10_000.0).round() as i64;
+    if bp <= 0 {
+        "0%".to_owned()
+    } else if bp < 100 {
+        "<1%".to_owned()
+    } else {
+        format!("{}%", bp / 100)
+    }
+}
+
+fn reset_phrase(at: Option<&DateTime<FixedOffset>>) -> String {
+    let Some(at) = at else {
+        return "resets soon".to_owned();
+    };
+    let seconds = (at.with_timezone(&Utc) - Utc::now()).num_seconds();
+    if seconds <= 0 {
+        return "resets soon".to_owned();
+    }
+    let days = seconds / 86_400;
+    let hours = seconds % 86_400 / 3600;
+    let minutes = seconds % 3600 / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("resets in {days}d {hours}h")
+        } else {
+            format!("resets in {days}d")
+        }
+    } else if hours > 0 {
+        format!("resets in {hours}h")
+    } else if minutes > 0 {
+        format!("resets in {minutes}m")
+    } else {
+        "resets soon".to_owned()
+    }
+}
+
+/// `render_account_usage_lines` for the usage-window and plain layouts.
 fn render_lines(snapshot: &Snapshot) -> Vec<String> {
+    if snapshot.usage_window {
+        let mut lines = match snapshot.plan.as_deref() {
+            Some(plan) => vec![plan.to_owned()],
+            None => vec![
+                snapshot.title.clone(),
+                format!("Provider: {}", snapshot.provider),
+            ],
+        };
+        let width = snapshot
+            .windows
+            .iter()
+            .map(|window| window.label.len())
+            .max()
+            .unwrap_or(0);
+        for window in &snapshot.windows {
+            let label = format!("{:<width$}", window.label, width = width);
+            let mut line = match window.used_percent {
+                None => format!("{label}  unavailable"),
+                Some(used) => {
+                    let fraction = (used / 100.0).clamp(0.0, 1.0);
+                    format!(
+                        "{label}  {}  {} used",
+                        render_bar(fraction),
+                        format_percent_used(fraction)
+                    )
+                }
+            };
+            if window.reset_at.is_some() {
+                line.push_str(&format!(
+                    "  \u{00b7}  {}",
+                    reset_phrase(window.reset_at.as_ref())
+                ));
+            } else if let Some(detail) = &window.detail {
+                line.push_str(&format!("  \u{00b7}  {detail}"));
+            }
+            lines.push(line);
+        }
+        lines.extend(snapshot.details.iter().cloned());
+        if let Some(reason) = &snapshot.unavailable_reason {
+            lines.push(format!("Unavailable: {reason}"));
+        }
+        return lines;
+    }
     let plan = snapshot
         .plan
         .as_deref()
@@ -601,6 +703,159 @@ async fn fetch_codex(root: &Path) -> Result<Option<Snapshot>, Failure> {
     result.plan = title_case_slug(payload.get("plan_type").and_then(Value::as_str));
     result.identity = hermes_providers::usage_windows::fetch::codex_snapshot_identity(&token);
     Ok(Some(result))
+}
+
+fn from_provider_snapshot(snapshot: hermes_providers::usage_windows::UsageSnapshot) -> Snapshot {
+    let fetched_at = snapshot
+        .fetched_at
+        .and_then(|epoch| Utc.timestamp_opt(epoch as i64, 0).single())
+        .unwrap_or_else(Utc::now);
+    let source = match snapshot.source.as_str() {
+        "portal-account" => "portal-account",
+        "go_usage_api" => "go_usage_api",
+        "credits_api" => "credits_api",
+        "usage_api" => "usage_api",
+        "oauth_usage_api" => "oauth_usage_api",
+        _ => "portal-account",
+    };
+    let usage_window = hermes_providers::usage_windows::nous::snapshot_is_usage_window(&snapshot);
+    Snapshot {
+        provider: snapshot.provider,
+        source,
+        title: snapshot.title,
+        plan: snapshot.plan,
+        fetched_at,
+        windows: snapshot
+            .windows
+            .into_iter()
+            .map(|window| Window {
+                label: window.label,
+                used_percent: window.used_percent,
+                reset_at: window
+                    .resets_at
+                    .as_deref()
+                    .and_then(|text| parse_dt(&json!(text))),
+                detail: window.detail,
+                scope: match window.scope.as_str() {
+                    "model" => "model",
+                    _ => "account",
+                },
+            })
+            .collect(),
+        details: snapshot.details,
+        unavailable_reason: snapshot.unavailable_reason,
+        identity: snapshot.identity,
+        plan_usage: snapshot.plan_usage,
+        usage_window,
+    }
+}
+
+fn nous_login_state(root: &Path) -> (Option<String>, Option<String>) {
+    let state = hermes_providers::oauth::store::load_provider_state(root, "nous");
+    let token = state.as_ref().and_then(|state| {
+        state
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                state
+                    .get("tokens")
+                    .and_then(|tokens| tokens.get("access_token"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|token| !token.is_empty())
+                    .map(str::to_owned)
+            })
+    });
+    let portal = state
+        .as_ref()
+        .and_then(|state| state.get("portal_base_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/').to_owned());
+    (token, portal)
+}
+
+async fn fetch_nous(root: &Path) -> Result<Option<Snapshot>, Failure> {
+    let (state_token, stored_portal) = nous_login_state(root);
+    let token = state_token.or_else(|| {
+        pool_pick(root, "nous")
+            .ok()
+            .flatten()
+            .filter(|entry| entry.auth_type == pool::AUTH_TYPE_OAUTH)
+            .map(|entry| entry.access_token.trim().to_owned())
+            .filter(|token| !token.is_empty())
+    });
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let portal = credentials::secret("HERMES_PORTAL_BASE_URL")
+        .or_else(|| credentials::secret("NOUS_PORTAL_BASE_URL"))
+        .map(|url| url.trim().trim_end_matches('/').to_owned())
+        .filter(|url| !url.is_empty())
+        .or(stored_portal)
+        .unwrap_or_else(|| "https://portal.nousresearch.com".to_owned());
+    let headers = [
+        ("Authorization".to_owned(), format!("Bearer {token}")),
+        ("Accept".to_owned(), "application/json".to_owned()),
+    ];
+    let payload = get_json(
+        &client(8)?,
+        &format!("{portal}/api/oauth/account"),
+        &headers,
+    )
+    .await?;
+    if let Some(error) = payload
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+    {
+        return Err(Failure::Fetch(error.trim().to_owned()));
+    }
+    let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+    let snapshot =
+        hermes_providers::usage_windows::nous::build_nous_credits_snapshot(&payload, true, now)
+            .map(from_provider_snapshot);
+    Ok(snapshot)
+}
+
+async fn fetch_opencode_go(root: &Path, config: &ModelConfig) -> Result<Option<Snapshot>, Failure> {
+    let token = credentials::secret("OPENCODE_GO_API_KEY").or_else(|| {
+        pool_pick(root, "opencode-go")
+            .ok()
+            .flatten()
+            .map(|entry| entry.runtime_key().trim().to_owned())
+            .filter(|token| !token.is_empty())
+    });
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let configured_for_go = config
+        .provider
+        .as_deref()
+        .map(|provider| provider.trim().to_ascii_lowercase())
+        .is_none_or(|provider| provider.is_empty() || provider == "opencode-go");
+    let base = config
+        .base_url
+        .as_deref()
+        .filter(|_| configured_for_go)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .or_else(|| credentials::secret("OPENCODE_GO_BASE_URL"));
+    let url = hermes_providers::usage_windows::fetch::opencode_go_usage_url(base.as_deref());
+    let headers = [
+        ("Authorization".to_owned(), format!("Bearer {token}")),
+        ("Accept".to_owned(), "application/json".to_owned()),
+    ];
+    let payload = get_json(&client(10)?, &url, &headers).await?;
+    let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+    let snapshot =
+        hermes_providers::usage_windows::fetch::parse_opencode_go_usage_payload(&payload, now);
+    Ok(Some(from_provider_snapshot(snapshot)))
 }
 
 /// `_is_oauth_token`.

@@ -489,3 +489,122 @@ fn batch_validation_failure_leaves_no_usage_prompt_or_sidecar_rows() {
     assert!(import_python_sessions(&source, &root, &[first, second]).is_err());
     assert!(!root.join("sessions.sqlite3").exists());
 }
+
+#[test]
+fn malformed_or_inactive_message_flags_fail_closed_before_writing() {
+    for value in ["2", "'yes'"] {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("python-snapshot.sqlite3");
+        create_snapshot(&source, &[(1, "user", Some("q"))]);
+        Connection::open(&source)
+            .unwrap()
+            .execute_batch(&format!(
+                "ALTER TABLE messages ADD COLUMN active INTEGER;
+                 UPDATE messages SET active = {value};"
+            ))
+            .unwrap();
+        let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+        let root = temp.path().join("rust-profile");
+        let error = import_python_session(&source, &root, &id)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("active is not 0 or 1"), "{value}: {error}");
+        assert!(!root.join("sessions.sqlite3").exists(), "{value}");
+    }
+
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(1, "user", Some("kept"))]);
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE messages ADD COLUMN active INTEGER DEFAULT 1;
+             INSERT INTO messages(id, session_id, role, content, active)
+                 VALUES (2, '20260103_040506_ab12cd', 'assistant', 'rewound', 0);",
+        )
+        .unwrap();
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    assert_eq!(import_python_session(&source, &root, &id).unwrap(), 1);
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let contents: Vec<String> = connection
+        .prepare("SELECT payload FROM messages WHERE session_id = ?1 ORDER BY sequence")
+        .unwrap()
+        .query_map([id.as_str()], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(contents.len(), 1);
+    assert!(contents[0].contains("kept") && !contents[0].contains("rewound"));
+}
+
+#[test]
+fn parent_ids_are_trimmed_self_edges_cleared_and_existing_cycles_detached() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(1, "user", Some("a"))]);
+    add_session(&source, "20260104_040506_cd34ef", 2, "b");
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch(
+            "UPDATE sessions SET parent_session_id = '  spaced-parent  '
+                 WHERE id = '20260103_040506_ab12cd';
+             UPDATE sessions SET parent_session_id = '20260104_040506_cd34ef'
+                 WHERE id = '20260104_040506_cd34ef';",
+        )
+        .unwrap();
+    let a = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let b = SessionId::from_str("20260104_040506_cd34ef").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_sessions(&source, &root, &[a.clone(), b.clone()]).unwrap();
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let parents: Vec<(String, Option<String>)> = connection
+        .prepare("SELECT session_id, parent_session_id FROM session_metadata ORDER BY session_id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        parents,
+        vec![
+            (a.as_str().to_owned(), Some("spaced-parent".to_owned())),
+            (b.as_str().to_owned(), None),
+        ]
+    );
+
+    // A second snapshot whose parent points back at the already-imported child closes a cycle
+    // through the existing destination row; the imported edge is detached instead of stored.
+    let second_source = temp.path().join("second.sqlite3");
+    let second_connection = Connection::open(&second_source).unwrap();
+    second_connection
+        .execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, parent_session_id TEXT);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT);
+             INSERT INTO sessions(id, source, started_at, parent_session_id)
+                 VALUES ('20260105_040506_ef56ab', 'cli', 3.0, '20260103_040506_ab12cd');
+             INSERT INTO messages(id, session_id, role, content)
+                 VALUES (1, '20260105_040506_ef56ab', 'user', 'cycle');",
+        )
+        .unwrap();
+    drop(second_connection);
+    // Make the existing child point at the session that is about to be imported.
+    connection
+        .execute(
+            "UPDATE session_metadata SET parent_session_id = '20260105_040506_ef56ab' WHERE session_id = ?1",
+            [a.as_str()],
+        )
+        .unwrap();
+    drop(connection);
+    let c = SessionId::from_str("20260105_040506_ef56ab").unwrap();
+    import_python_session(&second_source, &root, &c).unwrap();
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT parent_session_id FROM session_metadata WHERE session_id = ?1",
+            [c.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, None);
+}

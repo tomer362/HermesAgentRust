@@ -44,6 +44,7 @@ pub mod request_trace;
 pub mod route_settings;
 pub mod tls;
 pub mod transports;
+pub mod usage_gauges;
 pub mod usage_windows;
 
 pub use api_mode::ApiMode;

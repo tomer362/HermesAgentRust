@@ -4,11 +4,13 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Map, Value, json};
 
+use crate::credentials::parse_env_map;
 use crate::document;
 use crate::profile_config;
 use crate::skills;
@@ -458,6 +460,264 @@ pub fn apply_provisioning(
         }
     }
     report
+}
+
+/// How a new profile's logins relate to the default root's `auth.json`, matching upstream's
+/// `mirrored["auth"]` tri-state (`bool | "shared"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthMirror {
+    /// No own auth store was copied and none exists; the profile reads the default root's.
+    #[default]
+    NotCopied,
+    /// The profile has its own copied `auth.json`.
+    Copied,
+    /// The profile has no `auth.json` of its own and reads the default profile's (shared).
+    Shared,
+}
+
+impl AuthMirror {
+    pub fn json_value(self) -> Value {
+        match self {
+            Self::NotCopied => Value::Bool(false),
+            Self::Copied => Value::Bool(true),
+            Self::Shared => Value::String("shared".to_owned()),
+        }
+    }
+}
+
+/// What `mirror_launch_credentials` did (the `mirrored` receipt of upstream `profile_provision`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CredentialMirror {
+    pub env: bool,
+    pub auth: AuthMirror,
+    pub model_inherited: bool,
+    pub voice: bool,
+    pub warnings: Vec<String>,
+}
+
+impl CredentialMirror {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "env": self.env,
+            "auth": self.auth.json_value(),
+            "model_inherited": self.model_inherited,
+            "voice": self.voice,
+        })
+    }
+}
+
+fn python_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+fn same_home(left: &Path, right: &Path) -> bool {
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// Write `bytes` to `<profile_dir>/<name>` atomically, owner-only (0600) and never through a
+/// symlink. Replaces an existing placeholder file.
+fn write_private_file(profile_dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let path = profile_dir.join(name);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        ensure!(
+            metadata.file_type().is_file(),
+            "profile {name} must be a regular file"
+        );
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(profile_dir)
+        .with_context(|| format!("stage profile {name}"))?;
+    temp.write_all(bytes)
+        .with_context(|| format!("write profile {name}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temp.as_file().sync_all().ok();
+    temp.persist(&path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("replace profile {name}"))?;
+    Ok(())
+}
+
+/// Mirror the launch profile's `.env` over the seeded comment-only placeholder, never over a
+/// clone's own secrets. Returns whether anything was copied.
+fn mirror_env_file(profile_dir: &Path, launch_home: &Path) -> Result<bool> {
+    let source = launch_home.join(".env");
+    let metadata = match fs::symlink_metadata(&source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", source.display())),
+    };
+    ensure!(
+        metadata.file_type().is_file(),
+        "launch profile .env must be a regular file"
+    );
+    ensure!(
+        metadata.len() <= 1024 * 1024,
+        "launch profile .env exceeds the 1 MiB limit"
+    );
+    let bytes = fs::read(&source).with_context(|| format!("read {}", source.display()))?;
+    let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
+    if parse_env_map(&text).is_empty() {
+        return Ok(false);
+    }
+    let destination = profile_dir.join(".env");
+    if let Ok(existing) = fs::read(&destination) {
+        let existing =
+            String::from_utf8_lossy(existing.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&existing));
+        if !parse_env_map(&existing).is_empty() {
+            return Ok(false);
+        }
+    }
+    write_private_file(profile_dir, ".env", &bytes)?;
+    Ok(true)
+}
+
+fn mirror_auth_file(profile_dir: &Path, auth_home: &Path) -> Result<bool> {
+    let source = auth_home.join("auth.json");
+    match fs::symlink_metadata(&source) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", source.display())),
+    }
+    let destination = profile_dir.join("auth.json");
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Ok(false);
+    }
+    crate::profile_clone::copy_private(&source, &destination)?;
+    Ok(true)
+}
+
+/// Copy the launch config's voice/stt/tts sections into the profile, leaving any section the
+/// profile already has untouched (comment-preserving). Returns whether anything was added.
+fn mirror_voice_sections(profile_dir: &Path, launch_home: &Path) -> Result<bool> {
+    let launch_text = fs::read_to_string(launch_home.join("config.yaml")).unwrap_or_default();
+    let launch =
+        document::parse_document(launch_text.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
+    let Some(launch_map) = launch.as_object() else {
+        return Ok(false);
+    };
+    let sections: Vec<(String, Value)> = ["stt", "tts", "voice"]
+        .into_iter()
+        .filter_map(|key| {
+            launch_map
+                .get(key)
+                .filter(|value| python_truthy(value))
+                .map(|value| (key.to_owned(), value.clone()))
+        })
+        .collect();
+    if sections.is_empty() {
+        return Ok(false);
+    }
+    let profile_text = profile_config::read_config(profile_dir)?;
+    let base = profile_text.trim_start_matches('\u{feff}');
+    let parsed = if base.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        document::parse_document(base).context("parse profile config")?
+    };
+    let existing = parsed.as_object().cloned().unwrap_or_default();
+    let mut updated = base.to_owned();
+    if updated.trim().is_empty() {
+        updated = "model:\n  provider: auto\n  default: \"\"\n".to_owned();
+    }
+    let mut added = false;
+    for (key, value) in sections {
+        if existing.contains_key(&key) {
+            continue;
+        }
+        updated = document::set_text(&updated, &key, &value, false)
+            .with_context(|| format!("copy voice section {key}"))?;
+        added = true;
+    }
+    if added {
+        profile_config::write_config_text(profile_dir, &updated)?;
+    }
+    Ok(added)
+}
+
+/// Mirror launch-profile credentials into a freshly created profile (`profile_provision.py`:
+/// `mirror_launch_credentials`): `.env` over the placeholder (channel keys stripped unless
+/// `clone_channels`), `auth.json` when isolated or cloned from a named source (single-use OAuth
+/// grants dropped), and missing `voice`/`tts`/`stt` config sections. Best-effort per item.
+pub fn mirror_launch_credentials(
+    profile_dir: &Path,
+    profile_name: &str,
+    launch_home: &Path,
+    default_root: &Path,
+    auth_home: &Path,
+    share_auth: bool,
+    clone_channels: bool,
+) -> CredentialMirror {
+    let mut mirrored = CredentialMirror::default();
+    let mut kept_root = Vec::new();
+    match mirror_env_file(profile_dir, launch_home) {
+        Ok(true) => {
+            mirrored.env = true;
+            if !clone_channels
+                && let Err(error) = crate::profile_channels::strip_channel_env_file(
+                    &profile_dir.join(".env"),
+                    &crate::profile_channels::ChannelKeyIndex::for_source(Some(launch_home)),
+                )
+            {
+                mirrored.warnings.push(format!("channel strip: {error:#}"));
+            }
+        }
+        Ok(false) => {}
+        Err(error) => mirrored.warnings.push(format!(".env copy: {error:#}")),
+    }
+    let shared_auth = share_auth && same_home(auth_home, default_root);
+    if !shared_auth {
+        match mirror_auth_file(profile_dir, auth_home) {
+            Ok(true) => {
+                mirrored.auth = AuthMirror::Copied;
+                match crate::profile_clone::strip_single_use_grants(profile_dir, default_root) {
+                    Ok(stripped) => {
+                        let mut kept: BTreeSet<String> = BTreeSet::new();
+                        kept.extend(stripped.pool);
+                        kept.extend(stripped.providers);
+                        kept_root = kept.into_iter().collect();
+                    }
+                    Err(error) => mirrored
+                        .warnings
+                        .push(format!("OAuth grant strip: {error:#}")),
+                }
+            }
+            Ok(false) => {}
+            Err(error) => mirrored.warnings.push(format!("auth.json copy: {error:#}")),
+        }
+    }
+    match mirror_voice_sections(profile_dir, launch_home) {
+        Ok(added) => mirrored.voice = added,
+        Err(error) => mirrored.warnings.push(format!("voice sections: {error:#}")),
+    }
+    if !kept_root.is_empty() && !same_home(auth_home, default_root) {
+        mirrored.warnings.push(format!(
+            "subscription logins not carried over ({}): the profile uses the default profile's; run `hermes -p {profile_name} auth add <provider>` to sign it in separately",
+            kept_root.join(", ")
+        ));
+    }
+    if mirrored.auth != AuthMirror::Copied {
+        mirrored.auth = if profile_dir.join("auth.json").exists() {
+            AuthMirror::NotCopied
+        } else {
+            AuthMirror::Shared
+        };
+    }
+    mirrored
 }
 
 #[cfg(test)]

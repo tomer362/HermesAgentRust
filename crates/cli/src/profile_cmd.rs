@@ -163,6 +163,8 @@ pub struct CreateArgs {
     pub no_alias: bool,
     pub no_skills: bool,
     pub description: Option<String>,
+    pub isolated_auth: bool,
+    pub no_credentials: bool,
 }
 
 fn parse_mcp_server_args(raw: &[String]) -> Result<Vec<Value>, String> {
@@ -245,6 +247,13 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
     }
     let clone_config = args.clone || args.clone_from.is_some();
     let cloned = clone_config || args.clone_all;
+    if cloned && args.no_credentials {
+        die(
+            "Error: --no-credentials cannot be combined with --clone / --clone-from / --clone-all (a clone copies the source's keys); create without cloning instead.",
+            1,
+            false,
+        );
+    }
     if args.clone_channels && !cloned {
         die(
             "Error: --clone-channels only applies to a clone (--clone, --clone-from or --clone-all).",
@@ -266,6 +275,7 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
     } else {
         None
     };
+    let launch_home = profiles.select(selected).ok();
     let options = CreateOptions {
         clone_from: source.as_ref().map(|(dir, _)| dir.clone()),
         clone_all: args.clone_all,
@@ -274,9 +284,13 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
         soul: None,
         no_skills: args.no_skills,
         description: args.description.clone(),
+        launch_home,
+        mirror_credentials: !args.no_credentials,
+        share_auth: !args.isolated_auth,
     };
     let name = args.name.as_str();
-    let path = guard(profiles.create_with(name, &options));
+    let created = guard(profiles.create_with_report(name, &options));
+    let path = created.path.clone();
     println!("\nProfile '{name}' created at {}", path.display());
     if let Some((source_dir, label)) = &source {
         if args.clone_all {
@@ -332,6 +346,51 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
                 );
             }
         }
+    }
+    let launch_label = source
+        .as_ref()
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| {
+            let Some(home) = options.launch_home.as_deref() else {
+                return "default".to_owned();
+            };
+            let is_root = std::fs::canonicalize(home)
+                .ok()
+                .zip(std::fs::canonicalize(profiles.state_root()).ok())
+                .is_some_and(|(home, root)| home == root);
+            if is_root {
+                "default".to_owned()
+            } else {
+                home.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("default")
+                    .to_owned()
+            }
+        });
+    if created.mirror.env {
+        println!("Copied API keys from '{launch_label}' (bot tokens and allowlists left out).");
+    }
+    match created.mirror.auth {
+        hermes_config::profile_provision::AuthMirror::Shared => {
+            let hint = if args.isolated_auth || args.no_credentials {
+                ""
+            } else {
+                " (--isolated-auth copies them)"
+            };
+            println!("Logins and subscriptions are shared with the default profile{hint}.");
+        }
+        hermes_config::profile_provision::AuthMirror::Copied => {
+            println!(
+                "Copied logins from '{launch_label}' (single-use OAuth logins are still read from the default profile)."
+            );
+        }
+        hermes_config::profile_provision::AuthMirror::NotCopied => {}
+    }
+    if created.mirror.model_inherited {
+        println!("Model inherited from '{launch_label}'.");
+    }
+    for warning in &created.mirror.warnings {
+        println!("\u{26a0} {warning}");
     }
     let provision_options = profile_provision::ProvisionOptions {
         model: args.model.clone(),

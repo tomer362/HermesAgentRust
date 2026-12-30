@@ -81,7 +81,7 @@ pub trait UsageFetcher: Send + Sync {
 pub fn has_account_usage(provider: &str) -> bool {
     matches!(
         crate::catalog::normalize_provider(provider).as_str(),
-        "openai-codex" | "anthropic" | "openrouter"
+        "openai-codex" | "anthropic" | "openrouter" | "nous" | "opencode-go"
     )
 }
 

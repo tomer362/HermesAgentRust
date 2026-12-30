@@ -374,3 +374,59 @@ fn provider_default_max_tokens_apply_on_chat_completions() {
     assert_eq!(seen[0].body.as_ref().unwrap()["max_tokens"], 32_000);
     assert!(seen[0].body.as_ref().unwrap().get("temperature").is_none());
 }
+
+#[test]
+fn qwen_oauth_normalizes_message_parts_and_marks_system_cache_control() {
+    let (address, task) = server(vec![completion("qwen ok")]);
+    let state = tempdir().unwrap();
+    write_config(
+        state.path(),
+        "model:\n  provider: qwen-oauth\n  default: qwen3.7-plus\n  api_mode: chat_completions\n",
+    );
+    std::fs::write(
+        state.path().join("auth.json"),
+        json!({
+            "version": 1,
+            "providers": {
+                "qwen-oauth": {
+                    "access_token": "qwen-token",
+                    "label": "qwen"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = hermes(state.path());
+    command
+        .env("HERMES_QWEN_BASE_URL", format!("http://{address}/v1"))
+        .args(["chat", "-q", "Hi"]);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/v1/chat/completions");
+    let body = seen[0].body.as_ref().unwrap();
+    assert_eq!(body["vl_high_resolution_images"], json!(true));
+    let messages = body["messages"].as_array().unwrap();
+    let system = messages
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap();
+    let parts = system["content"].as_array().unwrap();
+    assert_eq!(
+        parts.last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert!(parts.iter().all(|part| part["type"] == "text"));
+    let user = messages
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    assert!(user["content"].is_array());
+}

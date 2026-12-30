@@ -1416,6 +1416,38 @@ impl BackgroundSubagentRegistry {
         entries
     }
 
+    /// All live children across every parent session (`delegation.status`).
+    pub fn list_active_snapshot(&self) -> Vec<Value> {
+        let now = self.clock.now();
+        let state = lock(&self.state);
+        let mut active: Vec<&ActiveChild> = state.active.values().collect();
+        active.sort_by(|left, right| {
+            left.started_at
+                .total_cmp(&right.started_at)
+                .then_with(|| left.subagent_id.cmp(&right.subagent_id))
+        });
+        active
+            .into_iter()
+            .map(|child| {
+                json!({
+                    "subagent_id": child.subagent_id,
+                    "parent_id": Value::Null,
+                    "depth": child.depth,
+                    "goal": child.goal,
+                    "delegation_id": child.delegation_id,
+                    "model": child.model,
+                    "started_at": child.started_at,
+                    "status": child.status,
+                    "running_seconds": round1((now - child.started_at).max(0.0)),
+                    "tool_count": child.activity.tool_count(),
+                    "last_tool": child.activity.last_tool(),
+                    "owner_agent_session_id": child.parent_session_id,
+                    "child_session_id": child.activity.child_session_id(),
+                })
+            })
+            .collect()
+    }
+
     /// Active child counts keyed by parent session id (`subagent.roster`).
     pub fn roster_counts(&self) -> Vec<(String, usize)> {
         let state = lock(&self.state);

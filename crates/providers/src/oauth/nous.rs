@@ -266,9 +266,36 @@ pub fn provider_state_from_credential(credential: &Credential) -> Value {
         "expires_in",
         "grant_obtained_at",
         "refresh_expires_at",
+        "agent_key_id",
+        "agent_key_expires_in",
+        "agent_key_reused",
+        "agent_key_obtained_at",
     ] {
         if let Some(value) = credential.extra.get(key).filter(|value| !value.is_null()) {
             state.insert(key.to_owned(), value.clone());
+        }
+    }
+    if let Some(agent_key) = credential
+        .agent_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        state.insert("agent_key".to_owned(), Value::String(agent_key.to_owned()));
+        if let Some(expires_at) = credential
+            .extra
+            .get("agent_key_expires_at")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .or_else(|| {
+                credential
+                    .expires_at
+                    .clone()
+                    .filter(|value| !value.is_empty())
+                    .map(Value::String)
+            })
+        {
+            state.insert("agent_key_expires_at".to_owned(), expires_at);
         }
     }
     if credential.extra.get("obtained_at").is_none()
@@ -362,6 +389,7 @@ pub fn credential_from_state(state: &Value) -> Option<Credential> {
     credential.refresh_token = refresh;
     credential.inference_base_url = base.clone();
     credential.base_url = base;
+    credential.agent_key = text_field(state, "agent_key");
     credential.expires_at = text_field(state, "expires_at");
     credential.last_refresh = text_field(state, "obtained_at");
     for key in [
@@ -373,6 +401,11 @@ pub fn credential_from_state(state: &Value) -> Option<Credential> {
         "expires_in",
         "grant_obtained_at",
         "refresh_expires_at",
+        "agent_key_id",
+        "agent_key_expires_at",
+        "agent_key_expires_in",
+        "agent_key_reused",
+        "agent_key_obtained_at",
     ] {
         if let Some(value) = state.get(key).filter(|value| !value.is_null()) {
             credential.extra.insert(key.to_owned(), value.clone());
