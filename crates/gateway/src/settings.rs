@@ -33,6 +33,15 @@ const SHORTHAND_PLATFORMS: &[&str] = &[
     "email",
     "sms",
     "api_server",
+    "line",
+    "simplex",
+    "bluebubbles",
+    "buzz",
+    "photon",
+    "raft",
+    "a2a",
+    "msgraph_webhook",
+    "whatsapp",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
