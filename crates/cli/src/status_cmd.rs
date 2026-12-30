@@ -27,6 +27,276 @@ fn configured(root: &Path, env: &ProfileEnv, name: &str) -> bool {
         || crate::dump_cmd::pool_holds_credential(root, name)
 }
 
+fn configured_any(root: &Path, env: &ProfileEnv, names: &[&str]) -> bool {
+    names.iter().any(|name| configured(root, env, name))
+}
+
+const APIKEY_PROVIDERS: [(&str, &[&str]); 6] = [
+    (
+        "Z.AI / GLM",
+        &["GLM_API_KEY", "ZAI_API_KEY", "Z_AI_API_KEY"],
+    ),
+    ("Kimi / Moonshot", &["KIMI_API_KEY"]),
+    ("StepFun Step Plan", &["STEPFUN_API_KEY"]),
+    ("MiniMax", &["MINIMAX_API_KEY"]),
+    ("MiniMax (China)", &["MINIMAX_CN_API_KEY"]),
+    ("DeepInfra", &["DEEPINFRA_API_KEY"]),
+];
+
+const PLATFORM_LABELS: [(&str, &str); 23] = [
+    ("telegram", "Telegram"),
+    ("discord", "Discord"),
+    ("slack", "Slack"),
+    ("whatsapp", "WhatsApp"),
+    ("whatsapp_cloud", "WhatsApp Cloud"),
+    ("signal", "Signal"),
+    ("email", "Email"),
+    ("sms", "SMS"),
+    ("matrix", "Matrix"),
+    ("mattermost", "Mattermost"),
+    ("teams", "Microsoft Teams"),
+    ("irc", "IRC"),
+    ("google_chat", "Google Chat"),
+    ("ntfy", "ntfy"),
+    ("api_server", "API Server"),
+    ("line", "LINE"),
+    ("simplex", "SimpleX"),
+    ("bluebubbles", "BlueBubbles"),
+    ("buzz", "Buzz"),
+    ("photon", "Photon"),
+    ("raft", "Raft"),
+    ("a2a", "A2A"),
+    ("msgraph_webhook", "MS Graph Webhook"),
+];
+
+struct OAuthProviderRow {
+    key: &'static str,
+    label: &'static str,
+    hint: &'static str,
+}
+
+const OAUTH_PROVIDERS: [OAuthProviderRow; 5] = [
+    OAuthProviderRow {
+        key: "nous",
+        label: "Nous Portal",
+        hint: "hermes portal",
+    },
+    OAuthProviderRow {
+        key: "openai-codex",
+        label: "OpenAI Codex",
+        hint: "hermes model",
+    },
+    OAuthProviderRow {
+        key: "qwen-oauth",
+        label: "Qwen OAuth",
+        hint: "hermes model",
+    },
+    OAuthProviderRow {
+        key: "minimax-oauth",
+        label: "MiniMax OAuth",
+        hint: "hermes auth add minimax-oauth",
+    },
+    OAuthProviderRow {
+        key: "xai-oauth",
+        label: "xAI OAuth",
+        hint: "hermes auth add xai-oauth",
+    },
+];
+
+fn string_field<'a>(value: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    value
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn oauth_logged_in(store: Option<&Value>, key: &str) -> bool {
+    let Some(store) = store else {
+        return false;
+    };
+    let state = store
+        .get("providers")
+        .and_then(|providers| providers.get(key));
+    state
+        .and_then(|state| state.get("logged_in"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || string_field(state, "access_token").is_some()
+        || string_field(state.and_then(|state| state.get("tokens")), "access_token").is_some()
+        || string_field(state, "agent_key").is_some()
+        || store
+            .get("credential_pool")
+            .and_then(|pool| pool.get(key))
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    ["access_token", "api_key", "runtime_api_key", "token", "key"]
+                        .iter()
+                        .any(|field| string_field(Some(entry), field).is_some())
+                })
+            })
+}
+
+fn detail(label: &str, value: &str) {
+    println!("    {label:<12}{value}");
+}
+
+fn qwen_expiry(expires_at_ms: f64) -> String {
+    chrono::DateTime::from_timestamp_millis(expires_at_ms as i64)
+        .map(|stamp| stamp.format("%Y-%m-%dT%H:%M:%S+00:00").to_string())
+        .unwrap_or_else(|| expires_at_ms.to_string())
+}
+
+fn home_channel(config: &Value, platform: &str) -> Option<String> {
+    let section = doc::get_path(config, &format!("platforms.{platform}"))
+        .ok()
+        .flatten()?;
+    let home = section.get("home_channel")?;
+    if let Some(chat_id) = home.as_str().map(str::trim).filter(|id| !id.is_empty()) {
+        return Some(chat_id.to_owned());
+    }
+    ["chat_id", "chatId"]
+        .iter()
+        .find_map(|field| home.get(*field).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn effective_provider_id(config: &Value) -> String {
+    let provider = doc::get_path(config, "model.provider")
+        .ok()
+        .flatten()
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if provider.is_empty() {
+        return String::new();
+    }
+    hermes_providers::catalog::normalize_provider(provider)
+}
+
+fn render_oauth_providers(root: &Path, store: Option<&Value>) {
+    for provider in &OAUTH_PROVIDERS {
+        let state = store.and_then(|store| {
+            store
+                .get("providers")
+                .and_then(|providers| providers.get(provider.key))
+        });
+        let logged_in = oauth_logged_in(store, provider.key);
+        let mark = if logged_in { "\u{2713}" } else { "\u{2717}" };
+        let text = if logged_in {
+            "logged in".to_owned()
+        } else {
+            format!("not logged in (run: {})", provider.hint)
+        };
+        kv(&format!("{}:", provider.label), &format!("{mark} {text}"));
+        if logged_in {
+            detail("Auth file:", &root.join("auth.json").display().to_string());
+        }
+        if let Some(refreshed) = string_field(state, "last_refresh") {
+            detail("Refreshed:", refreshed);
+        }
+        if !logged_in && let Some(error) = string_field(state, "error") {
+            detail("Error:", error);
+        }
+        if provider.key == "minimax-oauth" {
+            if logged_in && let Some(region) = string_field(state, "region") {
+                detail("Region:", region);
+            }
+            if let Some(expiry) = string_field(state, "access_expires_at") {
+                detail("Access exp:", expiry);
+            }
+        }
+        if provider.key == "qwen-oauth"
+            && let Some(expires) = state
+                .and_then(|state| state.get("expires_at_ms"))
+                .and_then(Value::as_f64)
+        {
+            detail("Access exp:", &qwen_expiry(expires));
+        }
+        if provider.key == "nous" {
+            if let Some(url) = string_field(state, "portal_base_url")
+                && logged_in
+            {
+                detail("Portal URL:", url);
+            }
+            if let Some(expiry) = string_field(state, "access_expires_at")
+                && logged_in
+            {
+                detail("Access exp:", expiry);
+            }
+            if let Some(expiry) = string_field(state, "agent_key_expires_at")
+                && logged_in
+            {
+                detail("Key exp:", expiry);
+            }
+            if let Some(refresh) = state
+                .and_then(|state| state.get("has_refresh_token"))
+                .and_then(Value::as_bool)
+                && logged_in
+            {
+                detail("Refresh:", if refresh { "yes" } else { "no" });
+            }
+        }
+    }
+}
+
+fn render_apikey_providers(
+    root: &Path,
+    env: &ProfileEnv,
+    lmstudio: Option<&crate::status_probes::ProbeRow>,
+) {
+    println!();
+    println!("\u{25c6} API-Key Providers");
+    for (label, variables) in APIKEY_PROVIDERS {
+        let ok = configured_any(root, env, variables);
+        println!(
+            "  {label:<16} {} {}",
+            if ok { "\u{2713}" } else { "\u{2717}" },
+            if ok {
+                "configured"
+            } else {
+                "not configured (run: hermes model)"
+            }
+        );
+    }
+    if let Some(row) = lmstudio {
+        println!("  {:<16} {}", "LM Studio", row.rendered());
+    }
+}
+
+fn render_messaging_platforms(config: &Value, platforms: &[String]) {
+    println!();
+    println!("\u{25c6} Messaging Platforms");
+    let mut rows: Vec<(&str, &str)> = PLATFORM_LABELS.to_vec();
+    rows.sort_by_key(|(_, label)| label.to_ascii_lowercase());
+    for (name, label) in rows {
+        let connected = platforms.iter().any(|platform| platform == name);
+        let detail_text = if connected {
+            match home_channel(config, name) {
+                Some(home) => format!("configured (home: {home})"),
+                None => "configured".to_owned(),
+            }
+        } else {
+            "not configured".to_owned()
+        };
+        println!(
+            "  {label:<12}  {} {detail_text}",
+            if connected { "\u{2713}" } else { "\u{2717}" }
+        );
+    }
+}
+
+fn render_footer() {
+    println!();
+    println!("{}", "\u{2500}".repeat(60));
+    println!("  Run 'hermes doctor' for detailed diagnostics");
+    println!("  Run 'hermes setup' to configure");
+    println!();
+}
+
 fn model_label(config: &Value) -> String {
     doc::get_path(config, "model.default")
         .ok()
@@ -111,6 +381,20 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
         Some(crate::status_probes::deep_report(root, &config, &env, &platforms).await)
     } else if full {
         Some(crate::status_probes::local_report(root, &config, &env))
+    } else {
+        None
+    };
+    let lmstudio = if (full || deep) && effective_provider_id(&config) == "lmstudio" {
+        Some(
+            crate::status_probes::probe_lmstudio(
+                root,
+                &config,
+                &env,
+                &crate::status_probes::HttpRunner,
+                crate::status_probes::probe_timeout(),
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -224,16 +508,10 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
                 kv("Provider:", &line);
             }
         }
+        render_oauth_providers(root, store.as_ref());
 
-        println!();
-        println!("◆ Platforms");
-        if platforms.is_empty() {
-            kv("Platforms:", "none configured");
-        } else {
-            for platform in &platforms {
-                kv(&format!("{platform}:"), "configured");
-            }
-        }
+        render_apikey_providers(root, &env, lmstudio.as_ref());
+        render_messaging_platforms(&config, &platforms);
 
         if let Some(report) = &probe_report {
             println!();
@@ -304,6 +582,7 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
                 }
             }
         }
+        render_footer();
     } else {
         println!("  Run 'hermes status --full' for every section");
     }

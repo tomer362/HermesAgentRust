@@ -44,10 +44,22 @@ configuration surfaces on top of the existing non-interactive commands and confi
   catalogs render the existing unpriced menu byte-for-byte. `hermes fallback add` and the
   auxiliary-model provider picker reuse the same cached-pricing renderer.
 - Custom endpoint wizard: URL validation (`http://`/`https://`), current URL/key defaults,
-  local `/v1` hint, API compatibility mode picker (auto/chat/codex/anthropic), model name, context
+  local `/v1` hint, bounded live `/models` verification through the injectable
+  `EndpointProbeRunner` seam (`crates/providers/src/endpoint_probe.rs`: primary base then
+  `base±/v1`, bearer or Anthropic headers, chat-model filtering), verified/unverified copy,
+  fallback working base URL detection and save, detected-model confirm/select menu, manual
+  model fallback, API compatibility mode picker (auto/chat/codex/anthropic), model name, context
   length parsing (`128k`, `128,000`, invalid warning), display name, endpoint-scoped `.env` key
-  reference (`secret_refs::endpoint_api_key_env`), `custom_providers` upsert without inlining the
-  key, and reasoning effort selection.
+  reference (`secret_refs::endpoint_api_key_env`, reusing an existing Hermes-written
+  `known_endpoint_key_env`, repointing shared legacy env names, and refusing cross-endpoint
+  overwrites), `custom_providers` upsert without inlining the key, and reasoning effort
+  selection.
+- Anthropic auth submenu (`_model_flow_anthropic` / `_anthropic_authenticate`): existing env,
+  pool or Claude Code credentials offer use/reauthenticate/cancel (default reuse on blank/EOF);
+  new auth offers `Claude Pro/Max subscription (OAuth login)` (links valid Claude Code
+  credentials or accepts a pasted `sk-ant-oat...` setup-token, clearing the API-key slot), an
+  Anthropic API key (saved to `.env`, clearing the setup-token slot), or cancel. The bounded
+  port guides users to `claude setup-token` instead of spawning the interactive CLI itself.
 - Named `custom_providers` / `providers.<key>` entries preserve raw `${VAR}`/`key_env` references
   (no plaintext secret in config.yaml), update the selected model/default_model and clear stale
   primary route fields when persisted.
@@ -100,6 +112,15 @@ configuration surfaces on top of the existing non-interactive commands and confi
 - Chain writes reload config after the picker so custom-provider/credential side effects are not
   clobbered; duplicate/same-primary selections leave the chain untouched.
 
+### Session picker (`crates/cli/src/sessions_cmd.rs`)
+
+- Bare `hermes sessions` follows upstream `cmd_sessions`: interactive `browse` on a terminal,
+  `list` otherwise; explicit `sessions browse` / `hermes browse` always open the line picker.
+- The numbered fallback mirrors upstream's copy (`Browse sessions ...`, `Select [1-N]`,
+  `Invalid input...`, `Invalid selection...`, `Resuming session: <id>`) through the injectable
+  `pick_session_with_io` seam, retries invalid input, handles EOF/blank/`q`/`quit`/`exit`, and
+  supports `/text` filtering over title, preview, id, source and workspace.
+
 ### Config migration and setup flows (`crates/cli/src/config_interactive.rs`, `setup_cmd.rs`)
 
 - `hermes config migrate` now runs the interactive required-env prompt path (upstream
@@ -122,14 +143,26 @@ configuration surfaces on top of the existing non-interactive commands and confi
 
 - `crates/cli/tests/interactive_pickers.rs`: scripted-stdin subprocess tests covering provider
   alias/auth status/key entry/clear/replace, custom endpoint URL/key/mode/model/context/reasoning,
-  raw env-reference preservation for legacy and keyed custom providers, model aliases and custom
-  models, cached pricing columns, excluded providers and logged-out OAuth, loopback Nous
-  device-code login flags and persistence, auxiliary-model task pinning/custom endpoint env
-  reference/delegation top-level writes/memory_query_rewrite no-reasoning/reset-all preserving
-  settings/task auto reset, MoA configure (preserve extras/enabled, add named preset, missing
-  providers), fallback add (duplicates/primary/custom model/custom endpoint reload), config
-  migrate optional env and skill prompts, setup model/agent/telemetry/terminal/tools/reset/
-  non-interactive/errors, and the `model --json` non-interactive surface.
+  live loopback endpoint probing (detected model selection, verified/unverified copy, working
+  `/v1` fallback base URL save, known key-env reuse and cross-endpoint overwrite refusal),
+  Anthropic auth submenu (API-key save, pasted setup-token, existing env reuse, Claude Code
+  auto-detection), raw env-reference preservation for legacy and keyed custom providers, model
+  aliases and custom models, cached pricing columns, excluded providers and logged-out OAuth,
+  loopback Nous device-code login flags and persistence, auxiliary-model task
+  pinning/custom endpoint env reference/delegation top-level writes/memory_query_rewrite
+  no-reasoning/reset-all preserving settings/task auto reset, MoA configure (preserve
+  extras/enabled, add named preset, missing providers), fallback add (duplicates/primary/custom
+  model/custom endpoint reload), config migrate optional env and skill prompts, setup
+  model/agent/telemetry/terminal/tools/reset/non-interactive/errors, and the `model --json`
+  non-interactive surface.
+- `crates/cli/tests/sessions_browse.rs`: scripted-stdin session picker selection, invalid-input
+  retry, `/text` filtering, cancel/EOF, empty-store output and bare `sessions` non-TTY list
+  fallback; `sessions_cmd` unit tests cover the injectable picker seam and default-action choice.
+- `crates/providers/src/endpoint_probe.rs` unit tests (scripted runner): primary/fallback base
+  URL candidates, bearer vs Anthropic headers, chat-model filtering/deduplication, unverified
+  result shape, LM Studio root normalization, embedding filtering, reachable-empty, auth
+  rejection and malformed/transport failures; `crates/config/src/secret_refs.rs` tests cover
+  known/shared endpoint key envs and comment-preserving repointing.
 - Unit tests in `prompt.rs`, `model_setup.rs`, `model_setup/aux_config.rs` (current-route
   formatting, reasoning-capability task list, custom-origin comparison), `config_interactive.rs`,
   `setup_cmd.rs`, `setup_terminal.rs` (backend prompts, env/config writes, secret non-echo, SSH
@@ -143,12 +176,18 @@ configuration surfaces on top of the existing non-interactive commands and confi
   numbered/injected line prompt is used everywhere.
 - `model --ca-bundle` / `--insecure` are accepted by the CLI parser but the shared OAuth client
   owns its TLS trust store, so they are not forwarded to the device-code client yet.
-- Codex CLI ambient-login detection/import during `hermes model`, Anthropic OAuth/Claude Code
-  submenu, plugin-registered auxiliary tasks in the aux-config menu, Portal free/paid tier
-  partitioning and live `/v1/models` probing for custom endpoints remain open. The model
-  picker's pricing columns read the cached models.dev registry offline only; live pricing
-  fetchers feed `--json`/dashboard refresh as before, and cached usage-gauge window rows
-  (`model_picker_usage`) remain a separate dashboard/JSON surface.
+- Codex CLI ambient-login auto-import during `hermes model` is intentionally absent: upstream
+  removed shared-file auto-import (#12360) and keeps explicit adoption in
+  `hermes auth add openai-codex --from-cli`, which this port implements. Portal free/paid tier
+  partitioning remains open; named custom provider model discovery remains on-demand through the
+  edit/config surfaces rather than the picker. The model picker's pricing columns read the cached
+  models.dev registry offline only; live pricing fetchers feed `--json`/dashboard refresh as
+  before, and cached usage-gauge window rows (`model_picker_usage`) remain a separate
+  dashboard/JSON surface.
+- Context-length auto-detection feedback after a blank custom-endpoint context prompt is not
+  printed yet (the value is still saved only when provided); Anthropic's guided OAuth path links
+  existing Claude Code credentials or accepts a pasted setup-token instead of spawning
+  `claude setup-token` itself.
 - `hermes setup tts|gateway` and the full setup summary/Tool Gateway opt-in remain open.
 - `hermes setup terminal` does not install Python SDK extras or offer Modal managed-subscription
   mode; plugin-registered terminal backends are not listed. Vercel's existing Vercel access token

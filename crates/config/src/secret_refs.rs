@@ -325,6 +325,126 @@ pub fn other_endpoint_reads(
     })
 }
 
+/// Credential blocks paired with their config-key segments (for comment-preserving rewrites).
+fn credential_blocks_with_paths(config: &Value) -> Vec<(Vec<String>, &Map<String, Value>)> {
+    let mut blocks = Vec::new();
+    let Some(root) = config.as_object() else {
+        return blocks;
+    };
+    for key in ["model", "delegation"] {
+        if let Some(block) = root.get(key).and_then(Value::as_object) {
+            blocks.push((vec![key.to_owned()], block));
+        }
+    }
+    for section in ["auxiliary", "providers"] {
+        if let Some(map) = root.get(section).and_then(Value::as_object) {
+            for (name, block) in map {
+                if let Some(block) = block.as_object() {
+                    blocks.push((vec![section.to_owned(), name.clone()], block));
+                }
+            }
+        }
+    }
+    for section in ["custom_providers", "fallback_providers"] {
+        if let Some(rows) = root.get(section).and_then(Value::as_array) {
+            for (index, block) in rows.iter().enumerate() {
+                if let Some(block) = block.as_object() {
+                    blocks.push((vec![section.to_owned(), index.to_string()], block));
+                }
+            }
+        }
+    }
+    if let Some(block) = root.get("fallback_model").and_then(Value::as_object) {
+        blocks.push((vec!["fallback_model".to_owned()], block));
+    }
+    blocks
+}
+
+fn config_key_path(segments: &[String]) -> String {
+    segments
+        .iter()
+        .map(|part| part.replace('\\', "\\\\").replace('.', "\\."))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn endpoint_key_envs(config: &Value, base_url: &str) -> Vec<(String, bool)> {
+    if base_url.trim().is_empty() {
+        return Vec::new();
+    }
+    let wanted = canonical_endpoint(base_url);
+    let mut found = Vec::new();
+    for (_, block) in credential_blocks_with_paths(config) {
+        let Some(name) = block.get("key_env").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if !name.starts_with("HERMES_CUSTOM_") && !name.starts_with("HERMES_PROVIDER_") {
+            continue;
+        }
+        let block_url = block_base_url(Some(block));
+        if block_url.is_empty() || canonical_endpoint(&block_url) != wanted {
+            continue;
+        }
+        let shared = other_endpoint_reads(config, name, base_url, None);
+        found.push((name.to_owned(), shared));
+    }
+    found
+}
+
+/// Hermes-written `key_env` of a `providers` / `custom_providers` row already registered for
+/// `base_url`, unless another endpoint also reads it (`known_endpoint_key_env`). User-chosen
+/// variable names are never reused.
+pub fn known_endpoint_key_env(config: &Value, base_url: &str) -> Option<String> {
+    endpoint_key_envs(config, base_url)
+        .into_iter()
+        .find_map(|(name, shared)| (!shared).then_some(name))
+}
+
+/// Legacy host:port `key_env` names this endpoint's blocks share with another endpoint
+/// (`shared_endpoint_key_envs`).
+pub fn shared_endpoint_key_envs(config: &Value, base_url: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for (name, shared) in endpoint_key_envs(config, base_url) {
+        if shared && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Point every block of `text` for `base_url` whose `key_env` is `old_env` at `new_env`
+/// (`repoint_endpoint_key_env`), preserving comments and unrelated blocks.
+pub fn repoint_endpoint_key_env_text(
+    text: &str,
+    base_url: &str,
+    old_env: &str,
+    new_env: &str,
+) -> anyhow::Result<String> {
+    if old_env == new_env || base_url.trim().is_empty() {
+        return Ok(text.to_owned());
+    }
+    let parsed = crate::document::parse_document(text)?;
+    let wanted = canonical_endpoint(base_url);
+    let mut paths = Vec::new();
+    for (path, block) in credential_blocks_with_paths(&parsed) {
+        if block.get("key_env").and_then(Value::as_str) != Some(old_env) {
+            continue;
+        }
+        let block_url = block_base_url(Some(block));
+        if !block_url.is_empty() && canonical_endpoint(&block_url) == wanted {
+            paths.push(path);
+        }
+    }
+    let mut updated = text.to_owned();
+    for mut path in paths {
+        path.push("key_env".to_owned());
+        let key = config_key_path(&path);
+        updated =
+            crate::document::set_text(&updated, &key, &Value::String(new_env.to_owned()), false)?;
+    }
+    Ok(updated)
+}
+
 /// Base URL of the credential block at `parts` (for cross-endpoint write refusal).
 pub fn config_path_base_url(parts: &[String], raw: &Value) -> String {
     let parts = literal_path(parts, raw);
@@ -705,6 +825,59 @@ mod tests {
         assert_eq!(
             config_path_api_key_env(&parts, &raw),
             Some("HERMES_MODEL_API_KEY".to_owned())
+        );
+    }
+
+    #[test]
+    fn known_shared_and_repointed_endpoint_key_envs() {
+        let raw = json!({
+            "providers": {
+                "lab": {"base_url": "https://lab.example/v1", "key_env": "HERMES_CUSTOM_LAB_V1_OLD_API_KEY"}
+            },
+            "custom_providers": [
+                {"name": "Lab", "base_url": "https://lab.example/v1", "key_env": "HERMES_CUSTOM_LAB_V1_OLD_API_KEY"},
+                {"name": "Other", "base_url": "https://other.example/v1", "key_env": "HERMES_CUSTOM_LAB_V1_OLD_API_KEY"}
+            ]
+        });
+        assert_eq!(known_endpoint_key_env(&raw, "https://lab.example/v1"), None);
+        assert_eq!(
+            shared_endpoint_key_envs(&raw, "https://lab.example/v1"),
+            vec!["HERMES_CUSTOM_LAB_V1_OLD_API_KEY".to_owned()]
+        );
+
+        let solo = json!({
+            "custom_providers": [
+                {"name": "Lab", "base_url": "https://lab.example/v1", "key_env": "HERMES_CUSTOM_LAB_12345678_API_KEY"},
+                {"name": "Other", "base_url": "https://other.example/v1", "key_env": "OPENAI_API_KEY"}
+            ]
+        });
+        assert_eq!(
+            known_endpoint_key_env(&solo, "https://lab.example:443/v1/"),
+            Some("HERMES_CUSTOM_LAB_12345678_API_KEY".to_owned())
+        );
+        assert!(shared_endpoint_key_envs(&solo, "https://lab.example/v1").is_empty());
+        assert_eq!(
+            known_endpoint_key_env(&solo, "https://missing.example"),
+            None
+        );
+
+        let text = "model:\n  provider: custom\nproviders:\n  lab:\n    base_url: https://lab.example/v1\n    key_env: HERMES_CUSTOM_LAB_V1_OLD_API_KEY\n    # keep this comment\n  other:\n    base_url: https://other.example/v1\n    key_env: HERMES_CUSTOM_LAB_V1_OLD_API_KEY\n";
+        let repointed = repoint_endpoint_key_env_text(
+            text,
+            "https://lab.example/v1",
+            "HERMES_CUSTOM_LAB_V1_OLD_API_KEY",
+            "HERMES_CUSTOM_LAB_V1_NEW_API_KEY",
+        )
+        .unwrap();
+        assert!(repointed.contains("# keep this comment"), "{repointed}");
+        let parsed = document::parse_document(&repointed).unwrap();
+        assert_eq!(
+            parsed["providers"]["lab"]["key_env"],
+            "HERMES_CUSTOM_LAB_V1_NEW_API_KEY"
+        );
+        assert_eq!(
+            parsed["providers"]["other"]["key_env"],
+            "HERMES_CUSTOM_LAB_V1_OLD_API_KEY"
         );
     }
 

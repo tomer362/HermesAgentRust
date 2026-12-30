@@ -1,6 +1,6 @@
 //! `hermes sessions ...` subcommands.
 
-use std::io::{self, Write as _};
+use std::io::{self, BufRead, IsTerminal, Write as _};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -276,8 +276,111 @@ pub enum SessionsAction {
 }
 
 /// `hermes sessions browse` / `hermes browse`: bounded numbered picker over stored sessions.
-/// The upstream curses UI is not ported; this line-oriented picker prints the same leading
+/// The upstream curses UI is not ported; the line-oriented picker mirrors upstream's fallback
+/// prompt/error copy, supports `/text` filtering, prints the same leading
 /// "Resuming session: <id>" line after a selection and leaves the relaunch to the caller.
+pub(crate) fn pick_session_with_io(
+    entries: &[hermes_sqlite::SessionListingEntry],
+    input: &mut dyn BufRead,
+    output: &mut dyn io::Write,
+    tty: bool,
+) -> io::Result<Option<String>> {
+    if entries.is_empty() {
+        writeln!(output, "No sessions found.")?;
+        return Ok(None);
+    }
+    let mut visible: Vec<usize> = (0..entries.len()).collect();
+    loop {
+        writeln!(
+            output,
+            "\n  Browse sessions  (enter number to resume, q to cancel, /text to search)\n"
+        )?;
+        for (position, entry_index) in visible.iter().enumerate() {
+            let entry = &entries[*entry_index];
+            let label = entry
+                .title
+                .as_deref()
+                .or(entry.preview.as_deref())
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(&entry.session_id);
+            let label: String = label.chars().take(50).collect();
+            let label = label.escape_debug().to_string();
+            let source: String = entry
+                .source
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(6)
+                .collect();
+            writeln!(
+                output,
+                "  {:>3}. {:<50}  {:>5}  {:<10}  {}",
+                position + 1,
+                label,
+                entry.message_count,
+                relative_time(entry.last_active),
+                source.escape_debug()
+            )?;
+        }
+        write!(output, "\n  Select [1-{}]: ", visible.len())?;
+        output.flush()?;
+        let mut line = String::new();
+        let read = input.read_line(&mut line)?;
+        if read == 0 {
+            if tty {
+                writeln!(output)?;
+            }
+            return Ok(None);
+        }
+        let answer = line.trim();
+        if answer.is_empty()
+            || matches!(answer.to_ascii_lowercase().as_str(), "q" | "quit" | "exit")
+        {
+            return Ok(None);
+        }
+        if let Some(query) = answer.strip_prefix('/') {
+            let needle = query.trim().to_lowercase();
+            if needle.is_empty() {
+                visible = (0..entries.len()).collect();
+                continue;
+            }
+            let matched: Vec<usize> = (0..entries.len())
+                .filter(|index| {
+                    let entry = &entries[*index];
+                    [
+                        entry.title.as_deref(),
+                        entry.preview.as_deref(),
+                        Some(entry.session_id.as_str()),
+                        entry.source.as_deref(),
+                        entry.workspace.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.to_lowercase().contains(&needle))
+                })
+                .collect();
+            if matched.is_empty() {
+                writeln!(output, "  No sessions match '{}'.", query.trim())?;
+            } else {
+                visible = matched;
+            }
+            continue;
+        }
+        match answer.parse::<usize>() {
+            Ok(number) if (1..=visible.len()).contains(&number) => {
+                return Ok(Some(entries[visible[number - 1]].session_id.clone()));
+            }
+            Ok(_) => writeln!(
+                output,
+                "  Invalid selection. Enter 1-{} or q to cancel.",
+                visible.len()
+            )?,
+            Err(_) => writeln!(output, "  Invalid input. Enter a number or q to cancel.")?,
+        }
+    }
+}
+
 pub async fn browse(
     profiles: &Profiles,
     profile: Option<&str>,
@@ -301,45 +404,69 @@ pub async fn browse(
         println!("No sessions found.");
         return Ok(());
     }
-    println!("Browse sessions ({}):", entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        let label = entry
-            .title
-            .as_deref()
-            .or(entry.preview.as_deref())
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .unwrap_or(&entry.session_id);
-        let label: String = label.chars().take(60).collect();
-        println!(
-            "  {:>3}. {}  [{}]  ({} msgs)",
-            index + 1,
-            label.escape_debug(),
-            entry.session_id,
-            entry.message_count
-        );
-    }
-    print!("Select a session by number (q to cancel): ");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    let read = io::stdin().read_line(&mut line).unwrap_or(0);
-    let answer = line.trim();
-    if read == 0 || answer.is_empty() || answer.eq_ignore_ascii_case("q") {
-        println!("Cancelled.");
-        return Ok(());
-    }
-    match answer.parse::<usize>() {
-        Ok(number) if number >= 1 && number <= entries.len() => {
-            let selected = &entries[number - 1];
-            println!("Resuming session: {}", selected.session_id);
-            println!("Run: hermes chat --resume {}", selected.session_id);
+    let stdin = io::stdin();
+    let tty = stdin.is_terminal();
+    let stdout = io::stdout();
+    let selected = {
+        let mut input = stdin.lock();
+        let mut output = stdout.lock();
+        pick_session_with_io(&entries, &mut input, &mut output, tty)?
+    };
+    match selected {
+        Some(session_id) => {
+            println!("Resuming session: {session_id}");
+            println!("Run: hermes chat --resume {session_id}");
         }
-        _ => println!("No session number {answer}."),
+        None => println!("Cancelled."),
     }
     Ok(())
 }
 
-pub async fn run(profiles: &Profiles, profile: Option<&str>, action: SessionsAction) -> Result<()> {
+fn default_sessions_action(tty: bool) -> SessionsAction {
+    if tty {
+        SessionsAction::Browse {
+            source: None,
+            limit: 500,
+            all: false,
+        }
+    } else {
+        SessionsAction::List {
+            limit: 20,
+            all: false,
+            source: None,
+            title: None,
+            workspace: None,
+            min_messages: None,
+            max_messages: None,
+            min_tokens: None,
+            max_tokens: None,
+            min_cost: None,
+            max_cost: None,
+            min_tool_calls: None,
+            max_tool_calls: None,
+            newer_than: None,
+            before: None,
+            after: None,
+            end_reason: None,
+            cwd: None,
+            model: None,
+            provider: None,
+            user: None,
+            chat_id: None,
+            chat_type: None,
+            branch: None,
+        }
+    }
+}
+
+pub async fn run(
+    profiles: &Profiles,
+    profile: Option<&str>,
+    action: Option<SessionsAction>,
+) -> Result<()> {
+    let action = action.unwrap_or_else(|| {
+        default_sessions_action(io::stdin().is_terminal() && io::stdout().is_terminal())
+    });
     match action {
         SessionsAction::Browse { source, limit, all } => {
             browse(profiles, profile, source, limit, all).await?;
@@ -1477,5 +1604,88 @@ fn resolve_parent(path: PathBuf) -> PathBuf {
             .canonicalize()
             .map_or_else(|_| path.clone(), |parent| parent.join(name)),
         _ => path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn entry(id: &str, title: &str, source: &str) -> hermes_sqlite::SessionListingEntry {
+        hermes_sqlite::SessionListingEntry {
+            session_id: id.to_owned(),
+            title: Some(title.to_owned()),
+            source: Some(source.to_owned()),
+            message_count: 3,
+            last_active: 0.0,
+            pinned: false,
+            workspace: None,
+            archived: false,
+            hidden: false,
+            preview: None,
+        }
+    }
+
+    #[test]
+    fn picker_selects_retries_invalid_and_filters_with_search() {
+        let entries = vec![
+            entry("alpha-id", "Alpha project", "cli"),
+            entry("beta-id", "Beta project", "telegram"),
+        ];
+        let mut output = Vec::new();
+        {
+            let mut input = Cursor::new(b"nope\n9\n/Beta\n1\n");
+            let selected = pick_session_with_io(&entries, &mut input, &mut output, false).unwrap();
+            assert_eq!(selected.as_deref(), Some("beta-id"));
+        }
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Browse sessions"), "{text}");
+        assert!(
+            text.contains("Invalid input. Enter a number or q to cancel."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Invalid selection. Enter 1-2 or q to cancel."),
+            "{text}"
+        );
+        assert!(text.contains("Beta project"), "{text}");
+    }
+
+    #[test]
+    fn picker_handles_eof_quit_and_empty_results() {
+        let entries = vec![entry("alpha-id", "Alpha", "cli")];
+        let mut output = Vec::new();
+        let mut input = Cursor::new(b"");
+        assert_eq!(
+            pick_session_with_io(&entries, &mut input, &mut output, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            pick_session_with_io(&[], &mut Cursor::new(b"1\n"), &mut output, false).unwrap(),
+            None
+        );
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("No sessions found."), "{text}");
+        assert!(text.ends_with('\n'), "{text:?}");
+
+        let mut output = Vec::new();
+        let mut input = Cursor::new(b"q\n");
+        assert_eq!(
+            pick_session_with_io(&entries, &mut input, &mut output, false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn bare_sessions_defaults_to_browse_on_a_tty_and_list_otherwise() {
+        assert!(matches!(
+            default_sessions_action(true),
+            SessionsAction::Browse { .. }
+        ));
+        assert!(matches!(
+            default_sessions_action(false),
+            SessionsAction::List { .. }
+        ));
     }
 }
