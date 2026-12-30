@@ -69,6 +69,9 @@ pub fn terminate_child_tree(child: &mut Child, grace: Duration) {
 /// Whether a live process exists for `pid` (best-effort; used by cleanup tests/diagnostics).
 #[cfg(unix)]
 pub fn process_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let Ok(raw) = i32::try_from(pid) else {
         return false;
     };
@@ -80,6 +83,9 @@ pub fn process_exists(pid: u32) -> bool {
 
 #[cfg(not(unix))]
 pub fn process_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let mut command = std::process::Command::new("tasklist");
     command.args(["/FI", &format!("PID eq {pid}"), "/NH"]);
     command

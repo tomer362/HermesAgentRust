@@ -89,6 +89,7 @@ const SAFE_ENV_KEYS: &[&str] = &[
     "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR",
 ];
 const SAFE_ENV_KEYS_CASE_INSENSITIVE: &[&str] = &[
+    "PATH",
     "ALLUSERSPROFILE",
     "APPDATA",
     "COMMONPROGRAMFILES",

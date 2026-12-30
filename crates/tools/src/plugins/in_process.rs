@@ -152,6 +152,6 @@ mod tests {
             env.get("HERMES_HOME").map(String::as_str),
             Some(temp.path().to_string_lossy().as_ref())
         );
-        assert!(env.contains_key("PATH"));
+        assert!(env.keys().any(|key| key.eq_ignore_ascii_case("PATH")));
     }
 }
