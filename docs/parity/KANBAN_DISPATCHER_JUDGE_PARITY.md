@@ -100,6 +100,43 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
   and allows the handoff. `continue`, `wait` and `blocked` reject with guidance and leave
   the task untouched. Non-goal cards skip the judge unchanged.
 - Existing goal-mode block/schedule restrictions are preserved.
+- Production goal judge: `ProductionGoalJudge` in `kanban_goal.rs` routes the async gate
+  (`GoalJudge::judge_async` / `enforce_goal_gate_async`) through the shared
+  `AuxiliaryTaskClient` on the `goal_judge` task (config provider/model/base_url/timeout/
+  fallback chain), parses both `{"verdict": ...}` and legacy `{"done": bool}` JSON replies
+  with fail-open `continue` on malformed output and wait-without-target downgrade to
+  continue, and is installed by default in registry/dispatcher-built Kanban tools while
+  `with_kanban_goal_judge`/`set_kanban_goal_judge` keep deterministic injection. Judge
+  transport errors remain fail-open warnings, preserving the upstream no-wedge contract.
+
+### Worktree workspaces (`crates/sqlite`)
+
+- `kanban_workspace.rs` adds an injectable `GitRunner` seam (`SystemGitRunner` production,
+  deterministic fake in tests) and `resolve_task_workspace_with_git`: worktree kinds anchor
+  at a repo root (`<repo>/.worktrees/<task-id>` on branch `wt/<task-id>`), reuse an existing
+  linked checkout on the task's own branch, fall back to the canonical worktree when a
+  decomposed child inherits a sibling's checkout, reuse an existing branch without `-b`,
+  refuse non-absolute/non-repo paths and missing board default workdirs, and persist the
+  resolved workspace path. `cleanup_workspace_after_terminal_with_git` removes linked
+  worktrees only when clean and every commit is reachable from a remote-tracking ref,
+  deletes only the auto-generated `wt/<id>` branch, defers when another live task shares
+  the path, and checks active children.
+
+### Dispatcher supervision (`crates/gateway`)
+
+- `kanban_supervision.rs` adds the injectable `WorkerProcessProbe` seam
+  (`SystemProcessProbe` production with Linux `/proc` start-time fingerprints and
+  cross-platform liveness/termination commands; `UnavailableProcessProbe` legacy default)
+  and a deterministic pure `respawn_guard_reason` guard (recent auth/quota blocker,
+  `rate_limited` cooldown, `recent_success` unless requeued, `active_pr` unless handed off
+  after the newest PR comment; review lane skips the last two).
+- `dispatch_tick_with_probe` extends live-worker claims via `extend_worker_claim_at`,
+  grants a crash grace window and reclaims dead/recycled PIDs as `crashed`, enforces
+  per-task `max_runtime_seconds` with termination (`timed_out`), counts both against the
+  failure breaker (auto-block/`gave_up`), records the PID start-time fingerprint on spawn,
+  and reports `crashed`/`timed_out`/`extended_claims`/`respawn_guarded`. Existing
+  `dispatch_tick` keeps the legacy no-probe default; CLI tick/daemon and the gateway
+  watcher opt into the production supervision flags + `SystemProcessProbe`.
 
 ### CLI (`crates/cli`)
 
@@ -125,19 +162,25 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
   accounting/auto-block, tick lock contention, dry-run/review planning, fake
   platform messenger notification + artifact upload/cursor, failure rewind/drop,
   archived unsubscribe, and `GatewayMessenger` platform-level send/upload.
+- `crates/sqlite/tests/kanban_worktree.rs`: fake-git worktree anchoring/branch
+  reuse/persistence/refusals and clean-vs-dirty/unpushed/shared cleanup policy.
+- `crates/gateway/tests/kanban_supervision.rs`: fake-clock live claim extension, crash
+  grace/recycled-PID reap + breaker, max-runtime termination/auto-block, and respawn guard
+  auth/recent-success/active-PR decisions.
+- `crates/tools/tests/kanban_goal_gate.rs` adds a loopback fake auxiliary server proving
+  the default production judge wiring, request prompt/model/max_tokens/evidence capture,
+  reject/allow transitions, and JSON/legacy parsing edge cases.
 - `crates/cli/tests/kanban_cli.rs`: explicit opt-in refusal, fake-clock tick
   claim/spawn/reclaim, a real dispatched worker editing a file and completing its card
   against a loopback model, unknown-assignee failure, scratch scope refusal, bounded fake-clock daemon passes and iteration validation.
 
 ## Known gaps / intentional deviations
 
-- **Goal gate has no production judge**: no real auxiliary `goal_judge` client is wired
-  in Rust yet, only the injectable trait, so production goal-mode handoffs are currently
-  allowed with a warning (upstream's behavior when no judge is configured). The full Ralph-style
-  `run_kanban_goal_loop` continuation/finalize/budget/quality-gate loop is not ported; the session
-  `GoalManager` controller now lives in `crates/runtime/src/goal.rs` (see
-  `docs/parity/GOALS_TOOL_COERCION_PARITY.md`), with CLI/RPC persisted goal gates/wait/contract
-  state but no production judge wired into their auto-continuation yet.
+- **Goal continuation loop**: the production goal judge now gates handoffs, but the full
+  Ralph-style `run_kanban_goal_loop` continuation/finalize/budget/quality-gate loop and the
+  upstream goal quality-gate command runner are not ported; the session `GoalManager`
+  controller lives in `crates/runtime/src/goal.rs` (see
+  `docs/parity/GOALS_TOOL_COERCION_PARITY.md`).
 - **Notifier wake paths** (`notify+wake`/`wake`, synthetic self-post, session-key
   replay, active delegations), multiplex/profile routing authorization, multi-board
   enumeration/route dedupe, locale catalog formatting, review-reason redaction/path
@@ -147,22 +190,26 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
   chunking and merge thread metadata. Notifier event formatting is a deterministic
   subset (not the upstream i18n catalog), and task title lookup uses the configured
   board.
-- **Dispatcher supervision gaps**: no PID fingerprint/liveness checks, crash
-  detection from worker exit trailers, live-worker claim extension, `max_runtime`
-  enforcement, tmux teardown, worker log rotation, lifecycle hook
-  firing, protocol-violation streak, respawn guard, memory-pressure concurrency
-  caps, profile allowlist preflight, auto-decompose loop, review-lane
-  forced `sdlc-review` skill, or per-board corrupt-DB quarantine. The gateway
-  dispatcher runs one tick for the default board per interval; CLI tick runs one
-  explicitly named board. `max_in_progress` is used as a `max_spawn` fallback.
-- **Worktree workspaces** are rejected with an actionable error; only `scratch`
-  (managed) and `dir` are resolved. Shared-workspace scans only inspect the same
-  board DB (no sibling-board scan), and cleanup relies on canonical+lexical
-  containment without a full TOCTOU-hardened directory handle walk. Prose-discovered
-  artifacts (`_merge_completion_prose_artifacts`) are not extracted; only declared
-  `metadata["artifacts"]` paths are staged. Staged artifact copies use capped
-  chunked copies; symlink targets resolving outside scratch are treated as
-  non-scratch paths (not copied).
+- **Dispatcher supervision gaps**: crash classification from worker exit trailers,
+  protocol-violation streaks, tmux teardown, worker log rotation, lifecycle hook firing,
+  memory-pressure concurrency caps, profile allowlist preflight, auto-decompose loop,
+  review-lane forced `sdlc-review` skill and per-board corrupt-DB quarantine remain
+  unported. PID fingerprints are only captured on Linux (`/proc/<pid>/stat` starttime;
+  other platforms fall back to PID liveness without recycle detection), the production
+  probe uses external `kill`/`tasklist` commands, and rate-limited runs can only be
+  guarded once a runner records the `rate_limited` outcome. The gateway dispatcher runs
+  one tick for the default board per interval; CLI tick runs one explicitly named board.
+  `max_in_progress` is used as a `max_spawn` fallback.
+- **Worktree workspaces**: board `default_workdir` metadata is not stored in the port's
+  board schema, so a no-`workspace_path` worktree task is refused with the upstream
+  guidance and callers must pass an absolute repo/path; shared-workspace scans only
+  inspect the same board DB (no sibling-board scan), cleanup uses explicit git checks
+  rather than a TOCTOU-hardened directory handle walk, and LSP client release / Windows
+  cwd-retreat retry are omitted. Prose-discovered artifacts
+  (`_merge_completion_prose_artifacts`) are not extracted; only declared
+  `metadata["artifacts"]` paths are staged. Staged artifact copies use capped chunked
+  copies; symlink targets resolving outside scratch are treated as non-scratch paths
+  (not copied).
 - **Worker runner** launches a detached subprocess (`chat -q`) and records its pid;
   it does not speak the upstream worker admission/handshake protocol, goal
   continuation loop, remote profile env overlay, secret scrubbing, or restart-safe

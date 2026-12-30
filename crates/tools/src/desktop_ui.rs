@@ -1,7 +1,8 @@
-//! Desktop GUI affordances: `desktop_preview`, `drive_preview`, `annotate_preview`, `focus_pane`,
-//! `gui_tour`, `read_window_below`, `set_theme` and `show_tip`.
+//! Desktop GUI affordances: `read_terminal`, `close_terminal`, `desktop_preview`, `drive_preview`,
+//! `annotate_preview`, `focus_pane`, `gui_tour`, `read_window_below`, `set_theme` and `show_tip`.
 //!
-//! Mirrors upstream `tools/desktop_ui.py`, `tools/preview_tool.py`, `tools/open_preview_tool.py`,
+//! Mirrors upstream `tools/desktop_ui.py`, `tools/read_terminal_tool.py`,
+//! `tools/close_terminal_tool.py`, `tools/preview_tool.py`, `tools/open_preview_tool.py`,
 //! `tools/read_preview_tool.py`, `tools/drive_preview_tool.py`, `tools/annotate_preview_tool.py`,
 //! `tools/focus_pane_tool.py`, `tools/tour_tool.py`, `tools/set_theme_tool.py`,
 //! `tools/tip_tool.py` and `tools/read_window_tool.py` at the pinned commit.
@@ -22,6 +23,8 @@ use serde_json::{Map, Value, json};
 use crate::profile_config;
 use crate::redact::redact_sensitive_text;
 
+pub const READ_TERMINAL_TOOL: &str = "read_terminal";
+pub const CLOSE_TERMINAL_TOOL: &str = "close_terminal";
 pub const DESKTOP_PREVIEW_TOOL: &str = "desktop_preview";
 pub const DRIVE_PREVIEW_TOOL: &str = "drive_preview";
 pub const ANNOTATE_PREVIEW_TOOL: &str = "annotate_preview";
@@ -52,6 +55,11 @@ pub(crate) const PREVIEW_EMPTY_ERROR: &str = "No GUI window answered with a page
 const READ_PREVIEW_DESKTOP_ONLY: &str = "read_preview is only available in the Hermes desktop app.";
 const READ_PREVIEW_EMPTY_ERROR: &str = "No preview tab answered: no page is loaded (call open_preview first), or the bridge timed out. If the pane IS open, the desktop app may be older than this backend — update it and retry.";
 const READ_WINDOW_EMPTY_ERROR: &str = "Could not determine the window underneath (the desktop app did not answer, or window enumeration is unavailable on this system).";
+const READ_TERMINAL_DESKTOP_ONLY: &str =
+    "read_terminal is only available in the Hermes desktop app.";
+const READ_TERMINAL_EMPTY_ERROR: &str = "No in-app terminal answered: nothing is open, or the bridge timed out. If the terminal pane IS open, the desktop app may be older than this backend — update it and retry.";
+const CLOSE_TERMINAL_DESKTOP_ONLY: &str =
+    "close_terminal is only available in the Hermes desktop app.";
 
 /// Outcome of moving a live GUI session's workspace during `desktop_project` switch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +113,27 @@ pub trait DesktopBackend: Send + Sync {
         Ok(self
             .request("window.read", Value::Null)?
             .unwrap_or(Value::Null))
+    }
+
+    /// `terminal.read` round-trip used by `read_terminal`: the renderer serializes its active
+    /// xterm buffer (+ line metadata) as JSON; an empty answer means no live pane answered.
+    fn read_terminal(&self, start: Option<i64>, count: Option<i64>) -> Result<Value, String> {
+        let mut payload = Map::new();
+        if let Some(start) = start {
+            payload.insert("start".to_owned(), json!(start));
+        }
+        if let Some(count) = count {
+            payload.insert("count".to_owned(), json!(count));
+        }
+        Ok(self
+            .request("terminal.read", Value::Object(payload))?
+            .unwrap_or(Value::Null))
+    }
+
+    /// `terminal.close` event used by `close_terminal`; `Ok(false)` means no desktop emitter
+    /// answered. The process itself keeps running and buffering.
+    fn close_terminal(&self, process_id: &str) -> Result<bool, String> {
+        self.emit("terminal.close", json!({"process_id": process_id}))
     }
 
     /// Blocking card callback used by `manage_catalog`, `manage_connections` and `setup_beat`.
@@ -205,6 +234,8 @@ fn coerce_int(value: &Value) -> Option<i64> {
 /// `desktop_ui.user_enabled`-style check used by registry `check_fn`s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopKind {
+    ReadTerminal,
+    CloseTerminal,
     DesktopPreview,
     DrivePreview,
     AnnotatePreview,
@@ -218,6 +249,8 @@ pub enum DesktopKind {
 impl DesktopKind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::ReadTerminal => READ_TERMINAL_TOOL,
+            Self::CloseTerminal => CLOSE_TERMINAL_TOOL,
             Self::DesktopPreview => DESKTOP_PREVIEW_TOOL,
             Self::DrivePreview => DRIVE_PREVIEW_TOOL,
             Self::AnnotatePreview => ANNOTATE_PREVIEW_TOOL,
@@ -231,6 +264,8 @@ impl DesktopKind {
 
     pub fn definition(self) -> Value {
         match self {
+            Self::ReadTerminal => read_terminal_definition(),
+            Self::CloseTerminal => close_terminal_definition(),
             Self::DesktopPreview => desktop_preview_definition(),
             Self::DrivePreview => drive_preview_definition(),
             Self::AnnotatePreview => annotate_preview_definition(),
@@ -246,7 +281,8 @@ impl DesktopKind {
     /// checkpoint). Read-only queries stay replay-safe.
     pub fn requests_effect(self, args: &Value) -> bool {
         match self {
-            Self::ReadWindowBelow => false,
+            Self::ReadWindowBelow | Self::ReadTerminal => false,
+            Self::CloseTerminal => true,
             Self::DrivePreview => {
                 let action = string_arg(args, "action")
                     .unwrap_or("")
@@ -297,6 +333,8 @@ impl DesktopTool {
 
     pub fn invoke(&self, args: &Value) -> String {
         match self.kind {
+            DesktopKind::ReadTerminal => self.read_terminal(args),
+            DesktopKind::CloseTerminal => self.close_terminal(args),
             DesktopKind::DesktopPreview => self.desktop_preview(args),
             DesktopKind::DrivePreview => self.drive_preview(args),
             DesktopKind::AnnotatePreview => self.annotate_preview(args),
@@ -305,6 +343,58 @@ impl DesktopTool {
             DesktopKind::ReadWindowBelow => self.read_window_below(),
             DesktopKind::SetTheme => self.set_theme(args),
             DesktopKind::ShowTip => self.show_tip(args),
+        }
+    }
+
+    fn read_terminal(&self, args: &Value) -> String {
+        if !self.backend.available() {
+            return tool_error(READ_TERMINAL_DESKTOP_ONLY);
+        }
+        let mut start: Option<i64> = None;
+        if let Some(value) = args.get("start_line").filter(|value| !value.is_null()) {
+            match coerce_int(value) {
+                Some(number) => start = Some(number.max(0)),
+                None => return tool_error("start_line and count must be integers."),
+            }
+        }
+        let mut count: Option<i64> = None;
+        if let Some(value) = args.get("count").filter(|value| !value.is_null()) {
+            match coerce_int(value) {
+                Some(number) => count = Some(number.max(1)),
+                None => return tool_error("start_line and count must be integers."),
+            }
+        }
+        match self.backend.read_terminal(start, count) {
+            Err(error) => tool_error(format!("Failed to read terminal: {error}")),
+            Ok(value) if empty_answer(&value) => tool_error(READ_TERMINAL_EMPTY_ERROR),
+            Ok(value) => passthrough_json(value),
+        }
+    }
+
+    fn close_terminal(&self, args: &Value) -> String {
+        let process_id = string_arg(args, "process_id").unwrap_or("").trim();
+        if process_id.is_empty() {
+            return tool_error(
+                "process_id is required (the background process whose tab to close).",
+            );
+        }
+        match self.backend.close_terminal(process_id) {
+            Ok(true) => json!({
+                "status": "ok",
+                "closed": process_id,
+                "note": "Closed the read-only terminal tab. The process was not killed; its output remains available and the user can reopen the tab from the status stack."
+            })
+            .to_string(),
+            Ok(false) => json!({
+                "status": "error",
+                "error": CLOSE_TERMINAL_DESKTOP_ONLY
+            })
+            .to_string(),
+            Err(error) => json!({
+                "status": "error",
+                "error": error
+            })
+            .to_string(),
         }
     }
 
@@ -974,6 +1064,37 @@ fn is_existing_directory(target: &str) -> bool {
     local_fs_path(target)
         .and_then(|path| std::fs::metadata(path).ok())
         .is_some_and(|metadata| metadata.is_dir())
+}
+
+fn read_terminal_definition() -> Value {
+    json!({
+        "name": READ_TERMINAL_TOOL,
+        "description": "Read the in-app terminal pane beside this chat. No args = visible screen + total_lines; page scrollback with start_line (0 = oldest) + count. JSON: {total_lines, start, end, viewport_rows, cursor_row, text}.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "start_line": {"type": "integer", "description": "0-indexed first line (0 = oldest). Omit for the visible screen."},
+                "count": {"type": "integer", "description": "Lines to read from start_line. Defaults to the visible row count."}
+            }
+        }
+    })
+}
+
+fn close_terminal_definition() -> Value {
+    json!({
+        "name": CLOSE_TERMINAL_TOOL,
+        "description": "Hide a background process's desktop terminal tab; the process keeps running. Tabs mirror terminal(background=true) runs. This does NOT kill the process — it only drops the tab/view; the output keeps buffering and the user can reopen it from the status stack. Use it to tidy up when a background process's live terminal is no longer worth showing. To actually stop the process, use process(action='kill') instead.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "process_id": {
+                    "type": "string",
+                    "description": "The background process's session id (from terminal(background=true) output or process(action='list')) whose tab should be closed."
+                }
+            },
+            "required": ["process_id"]
+        }
+    })
 }
 
 fn desktop_preview_definition() -> Value {

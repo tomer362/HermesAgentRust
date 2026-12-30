@@ -11,10 +11,13 @@ use hermes_contracts::{SessionId, ToolCall};
 use hermes_runtime::{ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
 use hermes_tools::Tools;
 use hermes_tools::connections::{HostedConnectors, HostedTarget};
+use hermes_tools::desktop_host::DesktopHost;
 use hermes_tools::desktop_ui::{DesktopBackend, WorkspaceMove};
 use hermes_tools::registry::{self, ApprovalPolicy, EffectClass, Toolset};
 use hermes_tools::setup_beat::{self, Facts, SetupBeatTool};
 use serde_json::{Value, json};
+use std::thread;
+use std::time::Duration;
 use tempfile::TempDir;
 
 struct Fixture {
@@ -278,6 +281,18 @@ fn registry_wires_all_auxiliary_tools_into_toolsets_effects_and_approvals() {
             ApprovalPolicy::Auto,
         ),
         (
+            "read_terminal",
+            "desktop_ui",
+            EffectClass::ReadOnly,
+            ApprovalPolicy::Auto,
+        ),
+        (
+            "close_terminal",
+            "desktop_ui",
+            EffectClass::External,
+            ApprovalPolicy::SelfChecked,
+        ),
+        (
             "desktop_preview",
             "desktop_ui",
             EffectClass::External,
@@ -521,6 +536,8 @@ async fn desktop_tools_fail_closed_without_a_backend_and_respect_display_switche
     let fixture = Fixture::new();
     let tools = Tools::new(false, &[Toolset::DESKTOP_UI], None, &fixture.profile);
     for name in [
+        "read_terminal",
+        "close_terminal",
         "desktop_preview",
         "drive_preview",
         "annotate_preview",
@@ -533,6 +550,16 @@ async fn desktop_tools_fail_closed_without_a_backend_and_respect_display_switche
         assert!(tools.has_tool(name), "missing {name}");
     }
     for (name, arguments, needle) in [
+        (
+            "read_terminal",
+            json!({"start_line": 0, "count": 5}),
+            "read_terminal is only available",
+        ),
+        (
+            "close_terminal",
+            json!({"process_id": "proc-1"}),
+            "close_terminal is only available",
+        ),
         (
             "desktop_preview",
             json!({"action": "open", "url": "https://example.com"}),
@@ -580,6 +607,104 @@ async fn desktop_tools_fail_closed_without_a_backend_and_respect_display_switche
     assert!(!tools.has_tool("gui_tour"));
     assert!(!tools.has_tool("show_tip"));
     assert!(tools.has_tool("set_theme"));
+}
+
+#[tokio::test]
+async fn read_terminal_and_close_terminal_round_trip_through_desktop_host() {
+    let fixture = Fixture::new();
+    let host = DesktopHost::new();
+    host.attach();
+    let tools = Tools::new(false, &[Toolset::DESKTOP_UI], None, &fixture.profile)
+        .with_desktop_backend(host.backend());
+    let responder = {
+        let host = host.clone();
+        thread::spawn(move || {
+            let request = host
+                .wait_for_request(Duration::from_secs(2))
+                .expect("terminal.read request");
+            assert_eq!(request.method, "terminal.read");
+            assert_eq!(request.payload, json!({"start": 2, "count": 3}));
+            assert!(host.answer(
+                &request.id,
+                Value::String(
+                    json!({"total_lines": 9, "start": 2, "end": 5, "text": "line two"}).to_string()
+                )
+            ));
+        })
+    };
+    let read = invoke(
+        &tools,
+        "read_terminal",
+        json!({"start_line": "2", "count": 3}),
+    )
+    .await;
+    assert_eq!(read["total_lines"], 9);
+    assert_eq!(read["text"], "line two");
+    responder.join().unwrap();
+
+    let invalid = invoke(&tools, "read_terminal", json!({"start_line": "lots"})).await;
+    assert!(
+        invalid["error"]
+            .as_str()
+            .unwrap()
+            .contains("must be integers"),
+        "{invalid}"
+    );
+    let empty_host = DesktopHost::new();
+    empty_host.attach();
+    let empty_tools = Tools::new(false, &[Toolset::DESKTOP_UI], None, &fixture.profile)
+        .with_desktop_backend(empty_host.backend());
+    let empty_responder = {
+        let host = empty_host.clone();
+        thread::spawn(move || {
+            let request = host
+                .wait_for_request(Duration::from_secs(2))
+                .expect("empty terminal.read request");
+            assert!(host.answer(&request.id, Value::String(String::new())));
+        })
+    };
+    let empty = invoke(&empty_tools, "read_terminal", json!({})).await;
+    assert!(
+        empty["error"]
+            .as_str()
+            .unwrap()
+            .contains("No in-app terminal answered"),
+        "{empty}"
+    );
+    empty_responder.join().unwrap();
+
+    let closed = invoke(&tools, "close_terminal", json!({"process_id": "proc-42"})).await;
+    assert_eq!(closed["status"], "ok", "{closed}");
+    assert_eq!(closed["closed"], "proc-42");
+    assert!(closed["note"].as_str().unwrap().contains("not killed"));
+    assert_eq!(
+        host.take_event(),
+        Some(hermes_tools::desktop_host::HostEvent {
+            event: "terminal.close".to_owned(),
+            payload: json!({"process_id": "proc-42"})
+        })
+    );
+    let missing = invoke(&tools, "close_terminal", json!({"process_id": "  "})).await;
+    assert!(
+        missing["error"]
+            .as_str()
+            .unwrap()
+            .contains("process_id is required"),
+        "{missing}"
+    );
+    let off_desktop = invoke(
+        &Tools::new(false, &[Toolset::DESKTOP_UI], None, &fixture.profile),
+        "close_terminal",
+        json!({"process_id": "proc-42"}),
+    )
+    .await;
+    assert_eq!(off_desktop["status"], "error");
+    assert!(
+        off_desktop["error"]
+            .as_str()
+            .unwrap()
+            .contains("close_terminal is only available")
+    );
 }
 
 #[tokio::test]

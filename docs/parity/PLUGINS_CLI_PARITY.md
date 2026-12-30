@@ -209,7 +209,9 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   skip/rewrite, `post_gateway_admission` handled/reply, `pre_command`, `on_session_reset`,
   `on_session_finalize`, `agent_loop_stopped`); RPC hooks (`on_session_open`, `pre_command`,
   `on_session_finalize` messages on `session.close`, `on_session_delete`,
-  `agent_loop_stopped`); `hermes acp --accept-hooks` propagated through `ProfileTurnRunner` into
-  `ProfileBackend`. Remaining hooks listed in `crates/tools/src/plugins/GAPS.md` (API-request,
-  streaming, approval, kanban, cron, auxiliary-call, platform events) and gateway API per-turn
-  host reload remain bounded gaps.
+  `agent_loop_stopped`); ACP lifecycle hooks (`on_session_open` on new/load/resume/fork,
+  `pre_command` for local slash commands, `on_session_finalize` on disconnect) via
+  `AcpRunner::invoke_hook`/`ProfileTurnRunner`; `hermes acp --accept-hooks` propagated through
+  `ProfileTurnRunner` into `ProfileBackend`. Remaining hooks listed in
+  `crates/tools/src/plugins/GAPS.md` (API-request, streaming, approval, kanban, cron,
+  auxiliary-call, platform events) and gateway API per-turn host reload remain bounded gaps.

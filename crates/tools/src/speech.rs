@@ -25,6 +25,8 @@ use crate::media_providers::{
     TtsRequest,
 };
 use crate::speech_command;
+use crate::speech_local;
+use crate::speech_tags::{self, AuxiliarySpeechTagRewriter, SpeechTagRewriter};
 
 pub const TTS_TOOL: &str = "text_to_speech";
 pub const TRANSCRIBE_TOOL: &str = "transcribe_audio";
@@ -157,6 +159,7 @@ pub struct TextToSpeech {
     providers: Arc<MediaProviderRegistry>,
     managed_gateway: Arc<dyn ManagedGateway>,
     command_runner: Arc<dyn CommandRunner>,
+    tag_rewriter: Arc<dyn SpeechTagRewriter>,
 }
 
 impl TextToSpeech {
@@ -166,6 +169,7 @@ impl TextToSpeech {
             providers: Arc::new(MediaProviderRegistry::new()),
             managed_gateway: Arc::new(EnvManagedGateway),
             command_runner: Arc::new(ProcessCommandRunner),
+            tag_rewriter: Arc::new(AuxiliarySpeechTagRewriter::new(profile, None)),
         }
     }
 
@@ -175,6 +179,7 @@ impl TextToSpeech {
             providers,
             managed_gateway: Arc::clone(&self.managed_gateway),
             command_runner: Arc::clone(&self.command_runner),
+            tag_rewriter: Arc::clone(&self.tag_rewriter),
         }
     }
 
@@ -184,6 +189,7 @@ impl TextToSpeech {
             providers: Arc::clone(&self.providers),
             managed_gateway: gateway,
             command_runner: Arc::clone(&self.command_runner),
+            tag_rewriter: Arc::clone(&self.tag_rewriter),
         }
     }
 
@@ -193,6 +199,17 @@ impl TextToSpeech {
             providers: Arc::clone(&self.providers),
             managed_gateway: Arc::clone(&self.managed_gateway),
             command_runner: runner,
+            tag_rewriter: Arc::clone(&self.tag_rewriter),
+        }
+    }
+
+    pub fn with_tag_rewriter(&self, rewriter: Arc<dyn SpeechTagRewriter>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: Arc::clone(&self.command_runner),
+            tag_rewriter: rewriter,
         }
     }
 
@@ -207,6 +224,7 @@ impl TextToSpeech {
             providers,
             managed_gateway: gateway,
             command_runner,
+            tag_rewriter: Arc::clone(&self.tag_rewriter),
         }
     }
 
@@ -586,6 +604,18 @@ impl TextToSpeech {
             )
             .await;
         }
+        if matches!(provider, "neutts" | "kittentts" | "piper") {
+            return speech_local::synthesize_local_tts(
+                self.command_runner.as_ref(),
+                &self.profile,
+                provider,
+                config,
+                speed,
+                text,
+                target,
+            )
+            .await;
+        }
         let bytes = match provider {
             "openai" => {
                 self.openai_speech(text, &extension, config, speed, instructions, managed)
@@ -786,6 +816,14 @@ impl TextToSpeech {
         config: &TtsConfig,
         speed: f64,
     ) -> Result<Vec<u8>, String> {
+        let tagged;
+        let text = if config.xai.auto_speech_tags {
+            tagged =
+                speech_tags::apply_xai_auto_speech_tags(text, self.tag_rewriter.as_ref()).await;
+            tagged.as_str()
+        } else {
+            text
+        };
         let base_url = media::endpoint_override(
             &self.profile,
             &config.xai.base_url,
@@ -853,8 +891,20 @@ impl TextToSpeech {
         } else {
             config.gemini.model.trim()
         };
+        let persona = if config.gemini.persona_prompt_file.trim().is_empty() {
+            String::new()
+        } else {
+            speech_tags::read_persona_prompt(&self.profile, &config.gemini.persona_prompt_file)
+                .unwrap_or_default()
+        };
+        let script = if speech_tags::gemini_audio_tags_enabled(model, config.gemini.audio_tags) {
+            speech_tags::rewrite_gemini_audio_tags(text, &persona, self.tag_rewriter.as_ref()).await
+        } else {
+            text.to_owned()
+        };
+        let prompt_text = speech_tags::compose_gemini_prompt(&script, &persona);
         let payload = json!({
-            "contents": [{"parts": [{"text": text}]}],
+            "contents": [{"parts": [{"text": prompt_text}]}],
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
                 "speechConfig": {
@@ -1709,7 +1759,7 @@ impl TranscribeAudio {
         }
         if provider == "local" {
             return Err(format!(
-                "STT provider '{provider}' is not available in this port (local faster-whisper is a gap; configure HERMES_LOCAL_STT_COMMAND for the local command path). Configure stt.provider: openai/groq/mistral/xai/elevenlabs/deepinfra or a command/plugin provider."
+                "STT provider '{provider}' has no configured local runtime in this Rust port (the Python faster-whisper engine is not bundled). Configure stt.local.command or HERMES_LOCAL_STT_COMMAND with an installed local whisper/ffmpeg runtime, or configure stt.provider: openai/groq/mistral/xai/elevenlabs/deepinfra."
             ));
         }
         let is_builtin = media_providers::BUILTIN_STT_PROVIDERS.contains(&provider.as_str());
@@ -1880,6 +1930,7 @@ impl TranscribeAudio {
             language: config.openai.language.clone(),
             base_url: config.openai.base_url.clone(),
             max_text_length: None,
+            command: String::new(),
         };
         let (section, default_base, default_model, env_key_names, base_envs) = match provider {
             "groq" => (

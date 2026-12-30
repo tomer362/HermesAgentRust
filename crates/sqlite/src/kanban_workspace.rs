@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use rusqlite::TransactionBehavior;
 use serde_json::{Value, json};
@@ -46,6 +47,244 @@ fn canonical_loose(path: &Path) -> PathBuf {
 
 /// Managed scratch workspace roots for this store/board. `HERMES_KANBAN_WORKSPACES_ROOT`
 /// overrides the default profile layout.
+/// One `git` invocation result for the worktree seam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitOutput {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl GitOutput {
+    pub fn ok(stdout: impl Into<String>) -> Self {
+        Self {
+            status: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    pub fn failed(status: i32, stderr: impl Into<String>) -> Self {
+        Self {
+            status,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+}
+
+/// Injectable git command seam for linked worktree creation/cleanup. Tests supply a
+/// deterministic fake; production runs `git` with a fully explicit argv (no shell).
+pub trait GitRunner: Send + Sync {
+    fn run(&self, cwd: Option<&Path>, args: &[String]) -> Result<GitOutput, String>;
+}
+
+/// System git runner used by production workspace resolution and cleanup.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemGitRunner;
+
+impl GitRunner for SystemGitRunner {
+    fn run(&self, cwd: Option<&Path>, args: &[String]) -> Result<GitOutput, String> {
+        let mut command = Command::new("git");
+        if let Some(cwd) = cwd {
+            command.arg("-C").arg(cwd);
+        }
+        command.args(args);
+        let output = command
+            .output()
+            .map_err(|error| format!("failed to run git: {error}"))?;
+        Ok(GitOutput {
+            status: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+fn git_output(git: &dyn GitRunner, cwd: &Path, args: &[&str]) -> KanbanResult<GitOutput> {
+    let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    git.run(Some(cwd), &owned).map_err(KanbanError::Invalid)
+}
+
+fn git_stdout(git: &dyn GitRunner, cwd: &Path, args: &[&str]) -> Option<String> {
+    let output = git_output(git, cwd, args).ok()?;
+    (output.status == 0)
+        .then(|| output.stdout.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+fn git_toplevel(git: &dyn GitRunner, path: &Path) -> Option<PathBuf> {
+    let out = git_stdout(git, path, &["rev-parse", "--show-toplevel"])?;
+    Some(PathBuf::from(out))
+}
+
+fn git_common_dir(git: &dyn GitRunner, path: &Path) -> Option<PathBuf> {
+    let out = git_stdout(
+        git,
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Some(PathBuf::from(out))
+}
+
+fn git_current_branch(git: &dyn GitRunner, path: &Path) -> Option<String> {
+    git_stdout(git, path, &["branch", "--show-current"])
+}
+
+fn git_branch_exists(git: &dyn GitRunner, repo_root: &Path, branch: &str) -> bool {
+    let reference = format!("refs/heads/{branch}");
+    git_output(git, repo_root, &["show-ref", "--verify", &reference])
+        .is_ok_and(|output| output.status == 0)
+}
+
+fn is_linked_worktree_checkout(git: &dyn GitRunner, path: &Path) -> bool {
+    let Some(out) = git_stdout(
+        git,
+        path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    ) else {
+        return false;
+    };
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines.len() == 2 && canonical_loose(Path::new(lines[0])) != canonical_loose(Path::new(lines[1]))
+}
+
+fn nearest_existing_path(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    while !current.exists() && current != current.parent().unwrap_or(current.as_path()) {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent.to_path_buf();
+    }
+    current
+}
+
+fn repo_root_for_worktree_target(git: &dyn GitRunner, path: &Path) -> Option<PathBuf> {
+    let mut current = canonical_loose(&nearest_existing_path(path));
+    loop {
+        if let Some(root) = git_toplevel(git, &current) {
+            return Some(root);
+        }
+        if current == current.parent().unwrap_or(current.as_path()) {
+            return None;
+        }
+        let parent = current.parent()?.to_path_buf();
+        current = parent;
+    }
+}
+
+fn ensure_git_worktree(
+    git: &dyn GitRunner,
+    repo_root: &Path,
+    target: &Path,
+    branch_name: &str,
+) -> KanbanResult<()> {
+    let repo_common = git_common_dir(git, repo_root);
+    if target.exists()
+        && repo_common.is_some()
+        && git_common_dir(git, target).map(|path| canonical_loose(&path))
+            == repo_common.as_ref().map(|path| canonical_loose(path))
+    {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let target_text = target.to_string_lossy().into_owned();
+    let output = if git_branch_exists(git, repo_root, branch_name) {
+        git_output(
+            git,
+            repo_root,
+            &["worktree", "add", &target_text, branch_name],
+        )?
+    } else {
+        git_output(
+            git,
+            repo_root,
+            &["worktree", "add", "-b", branch_name, &target_text, "HEAD"],
+        )?
+    };
+    if output.status != 0 {
+        let detail = if !output.stderr.trim().is_empty() {
+            output.stderr.trim()
+        } else {
+            output.stdout.trim()
+        };
+        return Err(KanbanError::Invalid(format!(
+            "git worktree add failed for {} on branch {branch_name}: {detail}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_worktree_workspace(
+    git: &dyn GitRunner,
+    task: &Task,
+    board: &str,
+) -> KanbanResult<PathBuf> {
+    let branch_name = format!("wt/{}", task.id);
+    let Some(raw) = task.workspace_path.as_deref() else {
+        return Err(KanbanError::Invalid(format!(
+            "task {} has workspace_kind=worktree but no workspace_path, and board {board:?} has no default_workdir set. Set a board default workdir (a git repo) or create the task with --workspace worktree:<absolute-repo-path>.",
+            task.id
+        )));
+    };
+    let requested = PathBuf::from(raw.trim());
+    if !requested.is_absolute() {
+        return Err(KanbanError::Invalid(format!(
+            "task {} has non-absolute worktree path {raw:?}; use an absolute path",
+            task.id
+        )));
+    }
+    let requested_resolved = canonical_loose(&requested);
+    if requested.exists() && is_linked_worktree_checkout(git, &requested) {
+        let actual_branch = git_current_branch(git, &requested);
+        if actual_branch.as_deref() == Some(branch_name.as_str()) {
+            return Ok(requested_resolved);
+        }
+        if let Some(fallback_root) = requested
+            .parent()
+            .and_then(|parent| repo_root_for_worktree_target(git, parent))
+        {
+            let fallback = fallback_root.join(".worktrees").join(&task.id);
+            if canonical_loose(&fallback) != requested_resolved {
+                ensure_git_worktree(git, &fallback_root, &fallback, &branch_name)?;
+                return Ok(canonical_loose(&fallback));
+            }
+        }
+        return Ok(requested_resolved);
+    }
+    if let Some(repo_root) = git_toplevel(git, &requested)
+        && canonical_loose(&repo_root) == requested_resolved
+    {
+        let anchored = repo_root.join(".worktrees").join(&task.id);
+        ensure_git_worktree(git, &repo_root, &anchored, &branch_name)?;
+        return Ok(canonical_loose(&anchored));
+    }
+    let Some(repo_root) = requested
+        .parent()
+        .and_then(|parent| repo_root_for_worktree_target(git, parent))
+    else {
+        return Err(KanbanError::Invalid(format!(
+            "task {} worktree path {raw:?} is not inside a git repo and does not point at a git repo root",
+            task.id
+        )));
+    };
+    ensure_git_worktree(git, &repo_root, &requested, &branch_name)?;
+    Ok(requested)
+}
+
 pub fn managed_workspace_roots(db_path: &Path, board: &str) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(override_root) = std::env::var("HERMES_KANBAN_WORKSPACES_ROOT")
@@ -197,6 +436,50 @@ pub(crate) struct PreparedArtifacts {
     pub guard: StagedCopiesGuard,
 }
 
+/// Remove a linked worktree only when it holds no work: clean tree and every commit
+/// reachable from a remote-tracking ref. Anything uncertain preserves it (best effort).
+pub fn remove_worktree_if_clean(git: &dyn GitRunner, task_id: &str, path: &Path) -> bool {
+    let workspace = path.to_path_buf();
+    if !workspace.is_dir() || !is_linked_worktree_checkout(git, &workspace) {
+        return false;
+    }
+    let Some(common) = git_common_dir(git, &workspace) else {
+        return false;
+    };
+    if common.file_name().and_then(|name| name.to_str()) != Some(".git") {
+        return false;
+    }
+    let Some(repo_root) = common.parent() else {
+        return false;
+    };
+    if canonical_loose(&workspace) == canonical_loose(repo_root) {
+        return false;
+    }
+    let dirty = git_output(git, &workspace, &["status", "--porcelain"])
+        .ok()
+        .filter(|output| output.status == 0)
+        .map(|output| !output.stdout.trim().is_empty());
+    if dirty != Some(false) {
+        return false;
+    }
+    let reachable = git_output(git, &workspace, &["branch", "-r", "--contains", "HEAD"])
+        .ok()
+        .filter(|output| output.status == 0)
+        .map(|output| !output.stdout.trim().is_empty());
+    if reachable != Some(true) {
+        return false;
+    }
+    let path_text = workspace.to_string_lossy().into_owned();
+    let removed = git_output(git, repo_root, &["worktree", "remove", &path_text])
+        .is_ok_and(|output| output.status == 0);
+    if !removed {
+        return false;
+    }
+    let branch = format!("wt/{task_id}");
+    let _ = git_output(git, repo_root, &["branch", "-D", &branch]);
+    true
+}
+
 impl KanbanStore {
     fn workspaces_root_default(&self, board: &str) -> PathBuf {
         if let Ok(override_root) = std::env::var("HERMES_KANBAN_WORKSPACES_ROOT")
@@ -216,9 +499,10 @@ impl KanbanStore {
     }
 
     /// Resolve (and materialize) a task's workspace, persisting `workspace_path` on change.
-    /// `scratch` creates `<workspaces-root>/<task-id>/`; `dir` requires an absolute path.
+    /// `scratch` creates `<workspaces-root>/<task-id>/`; `dir` requires an absolute path;
+    /// `worktree` creates/reuses a linked git worktree through the system git runner.
     pub fn resolve_task_workspace(&self, board: &str, task_id: &str) -> KanbanResult<PathBuf> {
-        self.resolve_task_workspace_with_root(board, task_id, None)
+        self.resolve_task_workspace_with_git(board, task_id, None, &SystemGitRunner)
     }
 
     pub fn resolve_task_workspace_with_root(
@@ -226,6 +510,16 @@ impl KanbanStore {
         board: &str,
         task_id: &str,
         root_override: Option<&Path>,
+    ) -> KanbanResult<PathBuf> {
+        self.resolve_task_workspace_with_git(board, task_id, root_override, &SystemGitRunner)
+    }
+
+    pub fn resolve_task_workspace_with_git(
+        &self,
+        board: &str,
+        task_id: &str,
+        root_override: Option<&Path>,
+        git: &dyn GitRunner,
     ) -> KanbanResult<PathBuf> {
         let board = validate_board_slug(board)?;
         let task = self.task_for_dispatch(&board, task_id)?;
@@ -279,11 +573,7 @@ impl KanbanStore {
                 }
                 candidate
             }
-            "worktree" => {
-                return Err(KanbanError::Invalid(format!(
-                    "task {task_id} uses workspace_kind=worktree, which this bounded port does not create; use scratch or dir"
-                )));
-            }
+            "worktree" => resolve_worktree_workspace(git, &task, &board)?,
             other => {
                 return Err(KanbanError::Invalid(format!(
                     "unknown workspace_kind: {other}"
@@ -487,12 +777,61 @@ impl KanbanStore {
         Ok(true)
     }
 
-    /// Best-effort post-completion scratch workspace cleanup with containment and sharing
-    /// guards, plus deferred parent cleanup when all children are terminal.
+    fn defer_shared_workspace_event(
+        &self,
+        board: &str,
+        task_id: &str,
+        workspace: &Path,
+    ) -> KanbanResult<()> {
+        let mut connection = self.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        append_event(
+            &transaction,
+            board,
+            task_id,
+            None,
+            "workspace_cleanup_deferred_shared",
+            Some(json!({"path": workspace.to_string_lossy(), "reason": "shared"})),
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn remove_worktree_workspace(
+        &self,
+        board: &str,
+        task_id: &str,
+        workspace: &Path,
+        git: &dyn GitRunner,
+    ) -> KanbanResult<bool> {
+        if !workspace.is_dir() {
+            return Ok(false);
+        }
+        if self.has_active_children(board, task_id)? {
+            return Ok(false);
+        }
+        if self.workspace_shared(board, task_id, workspace)? {
+            self.defer_shared_workspace_event(board, task_id, workspace)?;
+            return Ok(false);
+        }
+        Ok(remove_worktree_if_clean(git, task_id, workspace))
+    }
+
+    /// Best-effort post-completion scratch/worktree workspace cleanup with containment,
+    /// sharing and worktree-safety guards, plus deferred parent cleanup when children finish.
     pub fn cleanup_workspace_after_terminal(
         &self,
         board: &str,
         task_id: &str,
+    ) -> KanbanResult<bool> {
+        self.cleanup_workspace_after_terminal_with_git(board, task_id, &SystemGitRunner)
+    }
+
+    pub fn cleanup_workspace_after_terminal_with_git(
+        &self,
+        board: &str,
+        task_id: &str,
+        git: &dyn GitRunner,
     ) -> KanbanResult<bool> {
         let board = validate_board_slug(board)?;
         let task = match self.task_for_dispatch(&board, task_id) {
@@ -504,23 +843,30 @@ impl KanbanStore {
         if matches!(
             task.status.as_str(),
             "done" | "archived" | "failed" | "cancelled"
-        ) && task.workspace_kind == "scratch"
-            && let Some(raw) = task.workspace_path.as_deref()
+        ) && let Some(raw) = task.workspace_path.as_deref()
             && !raw.trim().is_empty()
         {
             let workspace = PathBuf::from(raw.trim());
-            removed = self
-                .remove_managed_scratch(&board, task_id, &workspace, &roots)
-                .unwrap_or(false);
+            match task.workspace_kind.as_str() {
+                "scratch" => {
+                    removed = self
+                        .remove_managed_scratch(&board, task_id, &workspace, &roots)
+                        .unwrap_or(false);
+                }
+                "worktree" => {
+                    removed = self
+                        .remove_worktree_workspace(&board, task_id, &workspace, git)
+                        .unwrap_or(false);
+                }
+                _ => {}
+            }
         }
         if let Ok(parents) = self.parent_ids(&board, task_id) {
             for parent_id in parents {
                 let Ok(parent) = self.task_for_dispatch(&board, &parent_id) else {
                     continue;
                 };
-                if !matches!(parent.status.as_str(), "done" | "archived")
-                    || parent.workspace_kind != "scratch"
-                {
+                if !matches!(parent.status.as_str(), "done" | "archived") {
                     continue;
                 }
                 let Some(raw) = parent.workspace_path.as_deref() else {
@@ -530,10 +876,16 @@ impl KanbanStore {
                     continue;
                 }
                 let workspace = PathBuf::from(raw.trim());
-                if self
-                    .remove_managed_scratch(&board, &parent_id, &workspace, &roots)
-                    .unwrap_or(false)
-                {
+                let parent_removed = match parent.workspace_kind.as_str() {
+                    "scratch" => self
+                        .remove_managed_scratch(&board, &parent_id, &workspace, &roots)
+                        .unwrap_or(false),
+                    "worktree" => self
+                        .remove_worktree_workspace(&board, &parent_id, &workspace, git)
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if parent_removed {
                     removed = true;
                 }
             }
