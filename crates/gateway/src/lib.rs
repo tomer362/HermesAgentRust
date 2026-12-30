@@ -47,6 +47,7 @@ pub mod profile_routing;
 pub mod proxy;
 pub mod raft;
 pub mod registry;
+pub mod review_idle_queue;
 pub mod router;
 pub mod routes;
 pub mod serve;

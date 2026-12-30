@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -68,6 +68,8 @@ pub struct SubagentStatusRecord {
     pub child_session_id: Option<String>,
     pub goal: String,
     pub model: Option<String>,
+    #[serde(default)]
+    pub depth: u32,
     pub status: String,
     pub exit_reason: Option<String>,
     pub started_at: f64,
@@ -86,7 +88,22 @@ pub struct SubagentStatusRecord {
 /// Persistence seam for durable status/transcript-tail records.
 pub trait SubagentJournal: Send + Sync {
     fn record(&self, record: &SubagentStatusRecord);
+
+    /// Load the newest durable record for `subagent_id`, when the journal supports reads
+    /// (SQLite does). Used by `action='continue'` after a restart dropped the in-process
+    /// retained resume record.
+    fn load(&self, _subagent_id: &str) -> Option<SubagentStatusRecord> {
+        None
+    }
+
+    /// All durable records, for restart listing/recovery.
+    fn list(&self) -> Vec<SubagentStatusRecord> {
+        Vec::new()
+    }
 }
+
+/// Upstream `set_spawn_paused` refusal text for new spawns/continues.
+pub const SPAWN_PAUSED_ERROR: &str = "Delegation spawning is paused. Clear the pause via the TUI (`p` in /agents) or the `delegation.pause` RPC before retrying.";
 
 /// Completion/notification delivery seam. The default implementation enqueues events on the
 /// shared [`NoticeLifecycle`] completion queue used by process notices and rendered by
@@ -530,6 +547,7 @@ pub struct BackgroundSubagentRegistry {
     journal_lock: Mutex<()>,
     state: Mutex<RegistryState>,
     changed_tx: watch::Sender<u64>,
+    spawn_paused: Arc<AtomicBool>,
 }
 
 impl BackgroundSubagentRegistry {
@@ -557,7 +575,25 @@ impl BackgroundSubagentRegistry {
                 units: HashMap::new(),
             }),
             changed_tx,
+            spawn_paused: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Share the operator spawn-pause flag with a host (e.g. the RPC `delegation.pause`
+    /// control) so a pause also blocks new spawns/continues.
+    #[must_use]
+    pub fn with_spawn_pause_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.spawn_paused = flag;
+        self
+    }
+
+    pub fn set_spawn_paused(&self, paused: bool) -> bool {
+        self.spawn_paused.store(paused, Ordering::Relaxed);
+        paused
+    }
+
+    pub fn is_spawn_paused(&self) -> bool {
+        self.spawn_paused.load(Ordering::Relaxed)
     }
 
     /// Use a system clock (convenience for CLI/RPC wiring).
@@ -686,6 +722,7 @@ impl BackgroundSubagentRegistry {
             child_session_id,
             goal: active.goal.clone(),
             model,
+            depth: active.depth,
             status: status.to_owned(),
             exit_reason,
             started_at: active.started_at,
@@ -755,6 +792,9 @@ impl BackgroundSubagentRegistry {
     ) -> Result<Value, String> {
         if tasks.is_empty() {
             return Err("No tasks provided. Pass tasks=[{goal: '...', context: '...'}, ...] — one entry per subagent (a single task is a one-entry array).".to_owned());
+        }
+        if self.is_spawn_paused() {
+            return Err(SPAWN_PAUSED_ERROR.to_owned());
         }
         let limits = self.runner.limits();
         let depth = self.runner.depth();
@@ -924,6 +964,9 @@ impl BackgroundSubagentRegistry {
         if sid.is_empty() || text.is_empty() {
             return Err("action='continue' requires subagent_id (a finished child of yours) and a non-empty 'message' (its next instruction).".to_owned());
         }
+        if self.is_spawn_paused() {
+            return Err(SPAWN_PAUSED_ERROR.to_owned());
+        }
         let limits = self.runner.limits();
         let depth = self.runner.depth();
         if depth >= limits.max_spawn_depth {
@@ -933,33 +976,76 @@ impl BackgroundSubagentRegistry {
             ));
         }
         let now = self.clock.now();
-        let (active, resume) = {
+        let not_found = || {
+            format!(
+                "No finished subagent '{sid}' in this conversation's spawn tree can be continued (unknown id, not yours, or no longer retained). Spawn a new task instead."
+            )
+        };
+        let no_resume = || {
+            format!(
+                "No finished subagent '{sid}' in this conversation's spawn tree can be continued (no retained resume session). Spawn a new task instead."
+            )
+        };
+        let still_running = || {
+            format!(
+                "Subagent '{sid}' is still running: use action='steer' to send it this message."
+            )
+        };
+        // Prefer the retained in-process record; after a restart the durable journal record is
+        // the source (`resumable_subagents` parity), still owner-scoped and resume-spec checked.
+        let (parent_session_id, child_depth, task_index, resume) = {
             let mut state = lock(&self.state);
             if state.active.contains_key(sid) {
-                return Err(format!(
-                    "Subagent '{sid}' is still running: use action='steer' to send it this message."
-                ));
+                return Err(still_running());
             }
-            let owned = state.recent.get(sid).is_some_and(|record| {
-                parent_session_id
+            if let Some(record) = state.recent.get(sid).cloned() {
+                if !parent_session_id
                     .is_none_or(|parent| record.parent_session_id.as_deref() == Some(parent))
-            });
-            if !owned {
-                return Err(format!(
-                    "No finished subagent '{sid}' in this conversation's spawn tree can be continued (unknown id, not yours, or no longer retained). Spawn a new task instead."
-                ));
+                {
+                    return Err(not_found());
+                }
+                let Some(resume) = record.resume.clone() else {
+                    return Err(no_resume());
+                };
+                state.recent.remove(sid);
+                state.recent_order.retain(|existing| existing != sid);
+                (
+                    record.parent_session_id,
+                    record.depth,
+                    record.task_index,
+                    resume,
+                )
+            } else {
+                drop(state);
+                let Some(record) = self.journal.as_ref().and_then(|journal| journal.load(sid))
+                else {
+                    return Err(not_found());
+                };
+                if !parent_session_id
+                    .is_none_or(|parent| record.parent_session_id.as_deref() == Some(parent))
+                {
+                    return Err(not_found());
+                }
+                let Some(resume) = record.resume.clone() else {
+                    return Err(no_resume());
+                };
+                let child_depth = if record.depth > 0 { record.depth } else { 1 };
+                let task_index = resume.task_index;
+                let mut state = lock(&self.state);
+                if state.active.contains_key(sid) {
+                    return Err(still_running());
+                }
+                state.recent.remove(sid);
+                state.recent_order.retain(|existing| existing != sid);
+                (record.parent_session_id, child_depth, task_index, resume)
             }
-            let record = state.recent.get(sid).cloned().expect("checked above");
-            let Some(resume) = record.resume.clone() else {
-                return Err(format!(
-                    "No finished subagent '{sid}' in this conversation's spawn tree can be continued (no retained resume session). Spawn a new task instead."
-                ));
-            };
+        };
+        let (active, resume) = {
             let delegation_id = Self::new_delegation_id();
             let writer = LiveTranscriptWriter::create(
                 &self.profile_root,
                 &delegation_id,
-                0,
+                task_index,
                 text,
                 None,
                 now,
@@ -975,14 +1061,14 @@ impl BackgroundSubagentRegistry {
             let active = ActiveChild {
                 subagent_id: sid.to_owned(),
                 delegation_id: delegation_id.clone(),
-                task_index: 0,
-                depth: record.depth,
-                role: if limits.orchestrator_enabled && record.depth < limits.max_spawn_depth {
+                task_index,
+                depth: child_depth,
+                role: if limits.orchestrator_enabled && child_depth < limits.max_spawn_depth {
                     SubagentRole::Orchestrator
                 } else {
                     SubagentRole::Leaf
                 },
-                parent_session_id: record.parent_session_id.clone(),
+                parent_session_id: parent_session_id.clone(),
                 goal: text.to_owned(),
                 context: None,
                 group: None,
@@ -1000,11 +1086,11 @@ impl BackgroundSubagentRegistry {
             let session_key = options
                 .session_key
                 .clone()
-                .or_else(|| record.parent_session_id.clone())
+                .or_else(|| parent_session_id.clone())
                 .unwrap_or_default();
             let unit = UnitState {
                 delegation_id: delegation_id.clone(),
-                parent_session_id: record.parent_session_id.clone(),
+                parent_session_id: parent_session_id.clone(),
                 session_key,
                 origin_session_id: options.origin_session_id.clone(),
                 origin_ui_session_id: options.origin_ui_session_id.clone().unwrap_or_default(),
@@ -1018,9 +1104,8 @@ impl BackgroundSubagentRegistry {
                 results: BTreeMap::new(),
                 pending: 1,
             };
+            let mut state = lock(&self.state);
             state.units.insert(delegation_id.clone(), unit);
-            state.recent.remove(sid);
-            state.recent_order.retain(|existing| existing != sid);
             state.active.insert(sid.to_owned(), active.clone());
             (active, resume)
         };

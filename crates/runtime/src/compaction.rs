@@ -22,6 +22,7 @@ pub mod hygiene;
 pub mod lean;
 pub mod marker;
 mod media;
+mod memory;
 pub mod micro;
 pub mod native;
 mod prefixes;
@@ -38,6 +39,7 @@ pub use estimate::{estimate_request_tokens, estimate_tools_tokens};
 pub use failure::{FailureKind, ModelFailure, SummaryFailure};
 pub use fallback::build_static_fallback_summary;
 pub use guard::CompactionGuard;
+pub use memory::{CHECKPOINT_REMEDIATION, checkpoint_unavailable, direct_messages, raw_messages};
 pub use prefixes::HISTORICAL_SUMMARY_PREFIXES;
 pub use scaffold::typed_user_text;
 pub use strategy::TailMode;
@@ -2599,6 +2601,17 @@ pub fn build_summary_request(
     window: &Window,
     policy: &CompactionPolicy,
 ) -> Result<Vec<Value>, RequestError> {
+    build_summary_request_with_memory_context(window, policy, "")
+}
+
+/// Summary request with optional pre-compress provider context appended to the user-role
+/// source material (`_memory_provider_section`).
+pub fn build_summary_request_with_memory_context(
+    window: &Window,
+    policy: &CompactionPolicy,
+    memory_context: &str,
+) -> Result<Vec<Value>, RequestError> {
+    let memory_section = memory::memory_provider_section(memory_context);
     let redact: &dyn Fn(&str) -> String = &policy.redact;
     let lean = policy.tail_mode.is_lean();
     let records = serialize_records(&window.turns, redact);
@@ -2649,13 +2662,15 @@ pub fn build_summary_request(
             format!(
                 "{preamble}\n\nYou are updating a context compaction summary. A previous compaction produced the summary below. New conversation turns have occurred since then and need to be incorporated.\n\nUpdate the summary using this exact structure. PRESERVE all existing information that is still relevant. ADD new completed actions to the numbered list (continue numbering). Move items from \"In Progress\" to \"Completed Actions\" when done. Move answered questions to \"Resolved Questions\". Update \"Active State\" to reflect current state. Remove information only if it is clearly obsolete. CRITICAL: Update \"{HISTORICAL_TASK_HEADING}\" to reflect the user's most recent unfulfilled input \u{2014} this includes any question, decision request, or discussion turn that the assistant has not yet answered. Only write \"None\" if the last exchange was fully resolved.\n\n{sections}"
             ),
-            format!("PREVIOUS SUMMARY:\n{previous}\n\nNEW TURNS TO INCORPORATE:\n{material}"),
+            format!(
+                "PREVIOUS SUMMARY:\n{previous}\n\nNEW TURNS TO INCORPORATE:\n{material}{memory_section}"
+            ),
         ),
         None => (
             format!(
                 "{preamble}\n\nCreate a structured checkpoint summary for the conversation after earlier turns are compacted. The summary should preserve enough detail for continuity without re-reading the original turns.\n\nUse this exact structure:\n\n{sections}"
             ),
-            format!("TURNS TO SUMMARIZE:\n{material}"),
+            format!("TURNS TO SUMMARIZE:\n{material}{memory_section}"),
         ),
     };
     if has_user {

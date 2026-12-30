@@ -243,6 +243,12 @@ impl DelegateTask {
                 ));
             }
         }
+        if self
+            .registry()
+            .is_some_and(|registry| registry.is_spawn_paused())
+        {
+            return Err(hermes_runtime::subagent::SPAWN_PAUSED_ERROR.to_owned());
+        }
         let limits = host.limits();
         let depth = host.depth();
         if depth >= limits.max_spawn_depth {

@@ -102,6 +102,29 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 - `MemoryTurnHooks` / `CompositeTurnHooks` drive `on_turn_start` + `prefetch`
   on `pre_llm_call` (skipping trivial prompts) and `sync_turn` +
   `queue_prefetch` on `post_llm_call`, composed with plugin-host hooks.
+- **Compaction checkpoint handoff** (`crates/runtime/src/compaction/memory.rs`,
+  `crates/runtime/src/lib.rs`, `crates/tools/src/dispatcher.rs`): `MemoryProvider` gained
+  `on_pre_compress_checked(messages, require_checkpoint)` (default delegates to
+  `on_pre_compress`; v2 providers can honor the signal/fail closed). `MemoryManager` passes
+  the required signal only to v2 providers, normalizes transcript rows into raw v1 messages
+  and direct user/assistant evidence for v2, and redacts/bounds provider context
+  (`sanitize_memory_context`, strict URL-credential redaction, 6k cap with
+  `HERMES-CONTEXT-COMPRESSION` elision marker). The runtime turn loop invokes the hook
+  before an automatic summary, injects the escaped `MEMORY PROVIDER CONTEXT` JSON-string
+  block into the summary request, and fails closed (`BLOCKED_MISSING_PREREQUISITE:
+  required pre-compress checkpoint unavailable: ...`) when `compression.checkpoint_required`
+  is armed with no capable/failing provider. Detached review forks exempt the gate like
+  upstream `_persist_disabled` forks.
+- **Recall spill and lifecycle edges** (`crates/tools/src/memory_spill.rs`,
+  `crates/tools/src/memory_provider.rs`): oversized external prefetch results spill to
+  private per-session files under `hook_outputs` (or configured directory) when
+  `hooks.output_spill.enabled` and the memory opt-in ceiling permit, with the upstream
+  preview header/head/tail; builtin recall never spills. `TurnStartContext` carries
+  platform, message_count, tool_count, author trio and previous_message (populated by the
+  runtime `pre_llm_call` payload); `MemoryTurnHooks` exposes the deterministic recall
+  indicator and returns it alongside the fenced context. `commit_session_boundary` runs
+  old-session extraction strictly before provider rebinding (a panicking extraction still
+  switches), and `claim_teardown` gives session-end/soft-release one idempotent owner.
 
 ### Tool integration (`crates/tools/src/dispatcher.rs`)
 
@@ -213,9 +236,9 @@ See `docs/parity/BACKGROUND_REVIEW_PARITY.md` for the background-review depth sl
   auxiliary `memory_query_rewrite` LLM route; this port implements deterministic
   normalization/validation plus the injectable `QueryRewriter` seam, not the
   LLM call itself.
-- **Compression hook**: `MemoryManager::on_pre_compress` (v1/v2 checkpoint) exists
-  and is tested, but the runtime compaction loop does not yet call it (no
-  `checkpoint_required` memory-provider gate).
+- **Compression hook**: automatic turn-loop compaction now runs the pre-compress checkpoint gate;
+  the manual `/compress` preparation path and background-review compaction do not yet pass
+  provider context through (review forks intentionally exempt the required gate).
 - **Dashboard/provider setup extras**: Python provider dependency preparation
   (`hermes pm install`, pyproject/manifest admission) is exposed only as the optional
   `MemorySetupRunner::prepare_python_dependencies` seam; default builds still render the
@@ -297,3 +320,11 @@ See `docs/parity/BACKGROUND_REVIEW_PARITY.md` for the background-review depth sl
 - `crates/cli/tests/background_review.rs`: `display.memory_notifications` off/verbose end-to-end.
 - `crates/cli/src/memory_host.rs` unit test: registry injection, provider tool/prompt
   attachment and memory turn hooks through the CLI host helper.
+- `crates/runtime/tests/memory_checkpoint.rs`: automatic compaction passes raw/evidence
+  rows and composes the escaped provider context into the summary request;
+  `checkpoint_required` capability/provider failures block the turn without summarizing;
+  best-effort failures still compact.
+- `crates/tools/tests/memory_depth.rs`: v2 require signal/failure propagation, legacy
+  capability/raw input, strict context redaction/bounding, private external recall spill
+  and opt-in ceiling, no builtin spill, turn-hook metadata/recall indicator, boundary
+  ordering and teardown claim idempotence.

@@ -26,6 +26,7 @@ use hermes_runtime::TurnHooks;
 pub struct MemoryTurnHooks {
     manager: Arc<std::sync::Mutex<MemoryManager>>,
     last_user: std::sync::Mutex<String>,
+    last_recall_indicator: std::sync::Mutex<String>,
     turn_counter: AtomicU64,
     root: Option<std::path::PathBuf>,
     platform: &'static str,
@@ -33,13 +34,7 @@ pub struct MemoryTurnHooks {
 
 impl MemoryTurnHooks {
     pub fn new(manager: Arc<std::sync::Mutex<MemoryManager>>) -> Self {
-        Self {
-            manager,
-            last_user: std::sync::Mutex::new(String::new()),
-            turn_counter: AtomicU64::new(0),
-            root: None,
-            platform: "cli",
-        }
+        Self::with(manager, None, "cli")
     }
 
     pub fn with_profile(
@@ -47,11 +42,20 @@ impl MemoryTurnHooks {
         root: std::path::PathBuf,
         platform: &'static str,
     ) -> Self {
+        Self::with(manager, Some(root), platform)
+    }
+
+    fn with(
+        manager: Arc<std::sync::Mutex<MemoryManager>>,
+        root: Option<std::path::PathBuf>,
+        platform: &'static str,
+    ) -> Self {
         Self {
             manager,
             last_user: std::sync::Mutex::new(String::new()),
+            last_recall_indicator: std::sync::Mutex::new(String::new()),
             turn_counter: AtomicU64::new(0),
-            root: Some(root),
+            root,
             platform,
         }
     }
@@ -66,6 +70,14 @@ impl MemoryTurnHooks {
     /// Last user message captured before the current model call.
     pub fn last_user_message(&self) -> String {
         self.last_user
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Deterministic recall indicator of the most recent `pre_llm_call` prefetch ("" if none).
+    pub fn last_recall_indicator(&self) -> String {
+        self.last_recall_indicator
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -92,29 +104,63 @@ impl TurnHooks for MemoryTurnHooks {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                let platform = payload
+                    .get("platform")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(self.platform)
+                    .to_owned();
+                let text = |key: &str| payload.get(key).and_then(Value::as_str).map(str::to_owned);
+                let context = TurnStartContext {
+                    model,
+                    platform,
+                    message_count: payload
+                        .get("message_count")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or_default(),
+                    tool_count: payload
+                        .get("tool_count")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or_default(),
+                    author_id: text("author_id"),
+                    author_name: text("author_name"),
+                    author_is_bot: payload
+                        .get("author_is_bot")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    previous_message: text("previous_message").unwrap_or_default(),
+                };
                 *self
                     .last_user
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = message.clone();
                 let turn = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                let recall = with_manager(&self.manager, |manager| {
+                let (recall, indicator) = with_manager(&self.manager, |manager| {
                     if let Some(root) = &self.root
                         && manager.bound_home().is_none()
                     {
                         let init = MemoryProviderInit::new(root, &session_id, self.platform);
                         manager.initialize_all(&session_id, &init);
                     }
-                    let context = TurnStartContext {
-                        model,
-                        ..TurnStartContext::default()
-                    };
                     manager.on_turn_start(turn, &message, &context);
-                    if is_trivial_prompt(&message) {
+                    let recall = if is_trivial_prompt(&message) {
                         String::new()
                     } else {
                         manager.prefetch_all(&message, &session_id)
-                    }
+                    };
+                    let indicator = if recall.trim().is_empty() {
+                        String::new()
+                    } else {
+                        manager.describe_recall()
+                    };
+                    (recall, indicator)
                 });
+                *self
+                    .last_recall_indicator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = indicator.clone();
                 if recall.trim().is_empty() {
                     Vec::new()
                 } else {
@@ -122,7 +168,7 @@ impl TurnHooks for MemoryTurnHooks {
                     if block.is_empty() {
                         Vec::new()
                     } else {
-                        vec![json!({"context": block})]
+                        vec![json!({"context": block, "recall_indicator": indicator})]
                     }
                 }
             }

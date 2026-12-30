@@ -322,6 +322,24 @@ pub trait ToolDispatcher: Sync + Send {
     fn turn_hooks(&self) -> Option<&dyn TurnHooks> {
         None
     }
+
+    /// Whether an active memory provider implements the fail-closed pre-compress checkpoint API
+    /// (v2). Hosts without memory-provider support answer false.
+    fn supports_memory_pre_compress_checkpoint(&self) -> bool {
+        false
+    }
+
+    /// Run the pre-compress memory-provider hook with the raw transcript (`messages`) and the
+    /// normalized direct-message evidence list (`evidence`). Returned context must already be
+    /// redacted and bounded by the host; `Err` is propagated when `require_checkpoint` is armed.
+    fn memory_pre_compress(
+        &self,
+        _messages: &[serde_json::Value],
+        _evidence: &[serde_json::Value],
+        _require_checkpoint: bool,
+    ) -> Result<String, String> {
+        Ok(String::new())
+    }
 }
 
 /// Lifecycle hooks invoked by the native turn loop at tool, LLM-turn and session boundaries.
@@ -851,12 +869,27 @@ async fn run_turn_core(
                 _ => None,
             })
             .unwrap_or_default();
+        // Last real user message before this turn (`_previous_user_message_text`); the
+        // current turn's user row is the newest one in `transcript`, so skip it.
+        let previous_message = transcript
+            .iter()
+            .rev()
+            .filter_map(|message| match message {
+                Message::User { content } if !content.starts_with(crate::STEER_MARKER_OPEN) => {
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+            .skip(1)
+            .find(|content| !content.trim().is_empty())
+            .unwrap_or_default();
         let results = hooks
             .invoke_hook(
                 "pre_llm_call",
                 serde_json::json!({
                     "session_id": session.id().as_str(),
                     "user_message": last_user,
+                    "previous_message": previous_message,
                     "message_count": transcript.len(),
                     "is_first_turn": is_first_turn,
                     "model": serde_json::Value::Null,
@@ -933,6 +966,28 @@ async fn run_turn_core(
                 planned
             };
             if let Some(window) = planned {
+                let require_checkpoint = policy.checkpoint_required;
+                let memory_context = if require_checkpoint
+                    && !tools.supports_memory_pre_compress_checkpoint()
+                {
+                    return Err(TurnError::Blocked(compaction::checkpoint_unavailable(
+                        "no active provider implements checkpoint API v2",
+                        true,
+                    )));
+                } else {
+                    let raw = compaction::raw_messages(&transcript);
+                    let evidence = compaction::direct_messages(&transcript);
+                    match tools.memory_pre_compress(&raw, &evidence, require_checkpoint) {
+                        Ok(context) => context,
+                        Err(reason) if require_checkpoint => {
+                            return Err(TurnError::Blocked(compaction::checkpoint_unavailable(
+                                &format!("provider checkpoint API v2 failed: {reason}"),
+                                false,
+                            )));
+                        }
+                        Err(_) => String::new(),
+                    }
+                };
                 // Pre-LLM skips (`_fallback_streak_skip`, `_feasibility_skip`): compact with the
                 // deterministic summary and no model call.
                 let feasibility_skip = guard.fallback_streak_skip(now())
@@ -943,7 +998,11 @@ async fn run_turn_core(
                 let mut request_ready = true;
                 let request = if feasibility_skip {
                     Vec::new()
-                } else if let Ok(request) = compaction::build_summary_request(&window, policy) {
+                } else if let Ok(request) = compaction::build_summary_request_with_memory_context(
+                    &window,
+                    policy,
+                    &memory_context,
+                ) {
                     request
                 } else {
                     request_ready = false;

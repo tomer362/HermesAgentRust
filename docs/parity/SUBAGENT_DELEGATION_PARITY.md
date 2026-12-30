@@ -35,8 +35,16 @@ Bounded port of upstream `403e21026342e4fb5856fee10926213e10b9e678` from
 
 - `subagent_status` / `SqliteSubagentJournal` persist status, exit reason, model,
   child session id, live transcript path, bounded transcript tail, summary/error
-  preview and resume spec under existing `state_meta` rows keyed
-  `subagent.status.<subagent_id>`.
+  preview, depth and resume spec under existing `state_meta` rows keyed
+  `subagent.status.<subagent_id>`. `SubagentJournal` gained `load`/`list`; `action='continue'`
+  falls back to the newest durable record's resume spec after a restart (owner-scoped by
+  parent session, depth/task index restored), while the retained in-process record stays
+  first-choice.
+- **Spawn pause**: `BackgroundSubagentRegistry` owns an injectable `Arc<AtomicBool>`
+  (`with_spawn_pause_flag`, `set_spawn_paused`, `is_spawn_paused`); new dispatches and
+  continues fail closed with upstream's `Delegation spawning is paused...` message while
+  list/steer/stop stay available. RPC `delegation.pause` shares the flag with the profile
+  backend's registry, so the existing `delegation.pause|status` RPCs gate real spawns.
 - Child lineage uses the existing `set_delegation_lineage` markers
   (`source='subagent'`, `parent_session_id`, `model_config._delegate_from` /
   `_subagent_id`); terminal/status transitions mirror `_delegate_status` onto the
@@ -90,13 +98,18 @@ Bounded port of upstream `403e21026342e4fb5856fee10926213e10b9e678` from
   continue, validation errors, notice draining and ProfileBackend sync default.
 - `crates/cli/tests/delegation_controls.rs`: `/agents`/`/stop` interactive
   wiring and child approval inheritance through the real CLI binary.
+- `crates/runtime/tests/subagent_background.rs`: durable-journal continue after restart
+  (ownership check, restored child session/resume spec), spawn pause blocking
+  dispatch/continue while keeping list.
+- `crates/sqlite/tests/subagent_status.rs`: journal `load`/`list` and persisted depth.
 
 ## Gaps / intentional deviations
 
 - No stale-runner heartbeat/stall monitor, early per-task failure notice,
   durable delivery claim/ack, crash/restart auto-resume scheduler or worktree
-  isolation. Durable status rows are readable/listed after restart, but
-  `action='continue'` currently requires the retained in-process resume record.
+  isolation. Durable status rows are readable/listed after restart and a record with a
+  persisted resume spec can be continued via `action='continue'`, but records without a
+  saved child session/resume spec still require re-dispatch.
 - CLI drains completion notices at turn boundaries rather than waking an idle
   line-oriented prompt; it prints the rendered notice instead of automatically
   starting a fresh model turn. RPC emits no model re-entry for completion
