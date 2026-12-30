@@ -199,6 +199,44 @@ fn tokens_apply_to_a_credential() {
 }
 
 #[test]
+fn tokens_apply_uses_jwt_issued_lifetime_for_expiry() {
+    use base64::Engine as _;
+    let now = chrono::Utc::now().timestamp();
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let claims = json!({
+        "scope": "inference:invoke",
+        "iat": now - 10,
+        "exp": now + 890
+    });
+    let access = format!(
+        "{}.{}.sig",
+        engine.encode(r#"{"alg":"RS256"}"#),
+        engine.encode(claims.to_string())
+    );
+    let mut credential = Credential::api_key("n".into(), String::new(), None);
+    let tokens = json!({"access_token": access, "expires_in": 3600});
+    apply_tokens(&mut credential, tokens.as_object().unwrap());
+    let expires_at =
+        crate::pool::parse_timestamp(&Value::String(credential.expires_at.clone().unwrap()))
+            .unwrap();
+    assert!(
+        expires_at >= (now + 880) as f64 && expires_at <= (now + 920) as f64,
+        "{expires_at} vs {now}"
+    );
+    assert_eq!(
+        credential.extra.get("agent_key_expires_at"),
+        Some(&Value::String(credential.expires_at.clone().unwrap()))
+    );
+    assert!(
+        credential
+            .extra
+            .get("agent_key_obtained_at")
+            .and_then(Value::as_str)
+            .is_some()
+    );
+}
+
+#[test]
 fn only_portal_backed_oauth_entries_refresh() {
     let mut credential = Credential::api_key("n".into(), "k".into(), None);
     assert!(refresh_portal(&credential).is_none());

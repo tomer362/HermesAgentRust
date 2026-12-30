@@ -229,3 +229,33 @@ Upstream references: `agent/credential_pool.py` (`load_pool`, `_seed_from_env`,
   supported for seeding/status) and Anthropic profile-to-root `.anthropic_oauth.json` borrowing.
 - Automatic interactive Codex CLI adoption during `hermes model` (still via `auth add --from-cli`
   and terminal-refresh self-heal) and Codex app-server runtime.
+
+## Pool/auth recovery edges (slice 2)
+
+- **Nous invoke-JWT validation** (`crates/providers/src/pool.rs`,
+  `crates/providers/src/oauth/nous.rs`, `crates/providers/src/oauth.rs`):
+  - `Credential::runtime_key` validates JWT-shaped `agent_key`s (scope
+    `inference:invoke`, bounded expiry using issued lifetime when `iat`/arrival are known,
+    configurable via stored expiry hints), falls back to a usable `access_token`, and fails
+    closed for an expired Nous JWT access token; legacy non-JWT fixture tokens keep their
+    previous behavior.
+  - `providers.nous` singleton state round-trips `agent_key` and its metadata
+    (`agent_key_expires_at`, `agent_key_obtained_at`, `agent_key_expires_in`,
+    `agent_key_reused`, `agent_key_id`); `apply_tokens` derives expiry from the invoke
+    JWT's issued lifetime and records the agent-key metadata.
+- **Pool binding store sync** (`crates/providers/src/pool/binding.rs`): before refreshing
+  or recovering a pool-backed credential, the binding adopts a peer process's rotation or
+  health change from `auth.json`, drops a row another process removed without renewing or
+  writing it back, never refreshes a dead/benched row, and retries with a peer-rotated key
+  without a duplicate refresh POST.
+
+### Tests (slice 2)
+
+- `crates/providers/src/pool/tests.rs`: invoke-JWT scope/expiry/fallback cases, Nous state
+  agent-key round-trip, and binding peer-rotation/removed-row behavior.
+- `crates/providers/src/oauth/tests.rs`: JWT issued-lifetime expiry on token application.
+
+Remaining auth/pool gaps: runtime single-use grant fork heal between profiles and
+root-shared pool ownership/borrowed root read-write fallback, Codex quota cooldown
+probe/early reopen, Z.AI active endpoint probing, plugin-provider OAuth/refresh hooks,
+dashboard PKCE submit, and Claude Code Keychain mirroring.

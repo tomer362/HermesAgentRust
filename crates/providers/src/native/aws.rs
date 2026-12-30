@@ -381,18 +381,51 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn sts_endpoint(env: &dyn EnvSource, native: &NativeConfig) -> String {
-    if let Some(endpoint) = clean(env.get("AWS_ENDPOINT_URL_STS"))
-        .or_else(|| clean(env.get("AWS_STS_ENDPOINT")))
-        .or_else(|| clean(env.get("AWS_ENDPOINT_URL")))
-    {
-        return endpoint.trim_end_matches('/').to_owned();
-    }
+struct StsConfig {
+    endpoint: String,
+    region: String,
+}
+
+fn profile_value(section: Option<&BTreeMap<String, String>>, key: &str) -> Option<String> {
+    section
+        .and_then(|section| section.get(key))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Resolve STS endpoint and signing region from the standard AWS environment overrides, the
+/// active shared-config/credentials profile (`sts_region`, `sts_endpoint` / `endpoint_url`,
+/// `sts_regional_endpoints`), and the route configuration.
+fn sts_config(
+    env: &dyn EnvSource,
+    native: &NativeConfig,
+    section: Option<&BTreeMap<String, String>>,
+) -> StsConfig {
     let region = clean(env.get("AWS_STS_REGION"))
+        .or_else(|| profile_value(section, "sts_region"))
         .or_else(|| clean(env.get("AWS_REGION")))
         .or_else(|| clean(env.get("AWS_DEFAULT_REGION")))
         .unwrap_or_else(|| resolve_aws_region_with(env, native, ""));
-    format!("https://sts.{region}.amazonaws.com")
+    let endpoint = clean(env.get("AWS_ENDPOINT_URL_STS"))
+        .or_else(|| clean(env.get("AWS_STS_ENDPOINT")))
+        .or_else(|| profile_value(section, "sts_endpoint"))
+        .or_else(|| profile_value(section, "endpoint_url"))
+        .or_else(|| clean(env.get("AWS_ENDPOINT_URL")));
+    if let Some(endpoint) = endpoint {
+        return StsConfig {
+            endpoint: endpoint.trim_end_matches('/').to_owned(),
+            region,
+        };
+    }
+    let legacy = clean(env.get("AWS_STS_REGIONAL_ENDPOINTS"))
+        .or_else(|| profile_value(section, "sts_regional_endpoints"))
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("legacy"));
+    let endpoint = if legacy {
+        "https://sts.amazonaws.com".to_owned()
+    } else {
+        format!("https://sts.{region}.amazonaws.com")
+    };
+    StsConfig { endpoint, region }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -407,14 +440,13 @@ fn assume_role(
     external_id: Option<&str>,
     now: i64,
 ) -> Result<SigCredentials, String> {
-    let endpoint = sts_endpoint(env, native);
-    let region = clean(env.get("AWS_STS_REGION"))
-        .or_else(|| clean(env.get("AWS_REGION")))
-        .or_else(|| clean(env.get("AWS_DEFAULT_REGION")))
-        .unwrap_or_else(|| resolve_aws_region_with(env, native, ""));
+    let section = profile_section(env, native, source_key);
+    let StsConfig { endpoint, region } =
+        sts_config(env, native, (!section.is_empty()).then_some(&section));
     let cache_key = format!(
-        "sts:{}:{}:{}:{}:{}:{}:{}",
+        "sts:{}:{}:{}:{}:{}:{}:{}:{}",
         endpoint,
+        region,
         role_arn,
         session_name,
         external_id.unwrap_or(""),
@@ -538,6 +570,7 @@ fn assume_role_with_web_identity(
     env: &dyn EnvSource,
     http: &dyn CredentialHttp,
     native: &NativeConfig,
+    section: Option<&BTreeMap<String, String>>,
     token_path: &Path,
     role_arn: &str,
     session_name: &str,
@@ -547,7 +580,7 @@ fn assume_role_with_web_identity(
         .map(|text| text.trim().to_owned())
         .filter(|token| !token.is_empty())
         .ok_or_else(|| "AWS web identity token file is missing, empty or unreadable".to_owned())?;
-    let endpoint = sts_endpoint(env, native);
+    let StsConfig { endpoint, .. } = sts_config(env, native, section);
     let cache_key = format!(
         "web_identity:{}:{}:{}:{}",
         endpoint,
@@ -670,6 +703,7 @@ fn resolve_named_profile(
                 env,
                 http,
                 native,
+                Some(&section),
                 &path,
                 role_arn,
                 session_name,
@@ -966,8 +1000,16 @@ fn resolve_aws_auth_with(
         let session_name =
             clean(env.get("AWS_ROLE_SESSION_NAME")).unwrap_or_else(|| "hermes-session".to_owned());
         let path = expand_home_with(env, &token_file);
-        let credentials =
-            assume_role_with_web_identity(env, http, native, &path, &role_arn, &session_name, now)?;
+        let credentials = assume_role_with_web_identity(
+            env,
+            http,
+            native,
+            None,
+            &path,
+            &role_arn,
+            &session_name,
+            now,
+        )?;
         return Ok(AwsAuth::SigV4 {
             access_key: credentials.access_key,
             secret_key: credentials.secret_key,
@@ -1352,6 +1394,99 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("web identity token file"));
+    }
+
+    #[test]
+    fn sts_profile_region_endpoint_and_legacy_overrides_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token");
+        std::fs::write(&token_path, "oidc-token-override\n").unwrap();
+        let xml = "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>WEBKEY</AccessKeyId><SecretAccessKey>websecret</SecretAccessKey><SessionToken>webtoken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>";
+        std::fs::write(
+            dir.path().join("config"),
+            format!(
+                "[work]\nrole_arn = arn:aws:iam::123456789012:role/web\nweb_identity_token_file = {}\nsts_region = eu-west-1\nsts_endpoint = http://127.0.0.1:23/sts\n",
+                token_path.display()
+            ),
+        )
+        .unwrap();
+        clear_cache();
+        let env = MapEnv::new(&[
+            (
+                "AWS_CONFIG_FILE",
+                dir.path().join("config").to_str().unwrap(),
+            ),
+            (
+                "AWS_SHARED_CREDENTIALS_FILE",
+                dir.path().join("creds").to_str().unwrap(),
+            ),
+        ]);
+        let http = ScriptedHttp::new(vec![ok_xml(xml)]);
+        let native = NativeConfig {
+            profile: Some("work".to_owned()),
+            ..NativeConfig::default()
+        };
+        let auth = resolve_aws_auth_with(
+            &env,
+            &http,
+            &native,
+            None,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            2000,
+        )
+        .unwrap();
+        assert_eq!(sig_parts(auth).0, "WEBKEY");
+        assert_eq!(http.requests()[0].1, "http://127.0.0.1:23/sts");
+
+        // AssumeRole signs with the profile's sts_region and uses its endpoint_url override.
+        let credentials = dir.path().join("credentials");
+        std::fs::write(
+            &credentials,
+            "[base]\naws_access_key_id = BASEKEY\naws_secret_access_key = basesecret\n\n[role]\nrole_arn = arn:aws:iam::123456789012:role/demo\nsource_profile = base\nsts_region = ap-southeast-2\nendpoint_url = http://127.0.0.1:24/sts\n",
+        )
+        .unwrap();
+        clear_cache();
+        let env = MapEnv::new(&[
+            (
+                "AWS_CONFIG_FILE",
+                dir.path().join("config").to_str().unwrap(),
+            ),
+            ("AWS_SHARED_CREDENTIALS_FILE", credentials.to_str().unwrap()),
+            ("AWS_PROFILE", "role"),
+        ]);
+        let http = ScriptedHttp::new(vec![ok_xml(
+            "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>ROLEKEY</AccessKeyId><SecretAccessKey>rolesecret</SecretAccessKey><SessionToken>roletoken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>",
+        )]);
+        let auth = resolve_aws_auth_with(
+            &env,
+            &http,
+            &NativeConfig::default(),
+            None,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            2001,
+        )
+        .unwrap();
+        assert_eq!(sig_parts(auth).0, "ROLEKEY");
+        let request = &http.requests()[0];
+        assert_eq!(request.1, "http://127.0.0.1:24/sts");
+        assert!(request.2.iter().any(|(key, value)| key == "authorization"
+            && value.contains("/ap-southeast-2/sts/aws4_request")));
+
+        // Legacy regional endpoints resolve to the global STS endpoint unless overridden.
+        let section = BTreeMap::from([("sts_regional_endpoints".to_owned(), "legacy".to_owned())]);
+        let global = sts_config(
+            &MapEnv::new(&[("AWS_STS_REGION", "us-west-2")]),
+            &NativeConfig::default(),
+            Some(&section),
+        );
+        assert_eq!(global.endpoint, "https://sts.amazonaws.com");
+        assert_eq!(global.region, "us-west-2");
+        let regional = sts_config(
+            &MapEnv::new(&[("AWS_STS_REGION", "us-west-2")]),
+            &NativeConfig::default(),
+            None,
+        );
+        assert_eq!(regional.endpoint, "https://sts.us-west-2.amazonaws.com");
     }
 
     #[test]

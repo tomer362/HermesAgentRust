@@ -1342,3 +1342,28 @@ fn model_name_normalization_matches_upstream() {
     assert_eq!(detect_vendor("qwen3.5-plus"), Some("qwen".to_owned()));
     assert_eq!(detect_vendor("unknown-model"), None);
 }
+
+#[test]
+fn native_provider_descriptors_expose_env_override_and_transport_flags() {
+    let gemini = provider_data::provider_data("gemini").unwrap();
+    assert_eq!(gemini.base_url_env_var, Some("GEMINI_BASE_URL"));
+    assert!(gemini.replays_tool_call_signatures);
+    assert!(gemini.strict_client);
+    assert_eq!(gemini.registry_after, Some("lmstudio"));
+
+    assert_eq!(
+        provider_data::provider_data("bedrock")
+            .unwrap()
+            .base_url_env_var,
+        Some("BEDROCK_BASE_URL")
+    );
+    assert_eq!(
+        provider_data::provider_data("azure-foundry")
+            .unwrap()
+            .base_url_env_var,
+        Some("AZURE_FOUNDRY_BASE_URL")
+    );
+    let solstice = provider_data::provider_data("solstice").unwrap();
+    assert_eq!(solstice.registry_after, Some("router.com"));
+    assert_eq!(solstice.picker_after, Some("router"));
+}
