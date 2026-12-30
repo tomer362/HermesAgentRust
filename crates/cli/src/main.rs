@@ -94,6 +94,7 @@ mod save_transcript;
 mod secrets_cmd;
 mod security_cmd;
 mod security_posture;
+mod send_cmd;
 mod sessions_cmd;
 mod sessions_export;
 mod sessions_filters;
@@ -523,6 +524,36 @@ enum Action {
         summary: bool,
         #[command(subcommand)]
         action: Option<tools_cmd::ToolsAction>,
+    },
+    /// Send a message to a configured messaging platform.
+    Send {
+        /// Delivery target: `platform` (home channel), `platform:chat_id`, or
+        /// `platform:chat_id:thread_id`.
+        #[arg(short = 't', long = "to", value_name = "TARGET")]
+        to: Option<String>,
+        /// Message text. If omitted, read from --file or piped stdin (also an optional list
+        /// filter with --list).
+        #[arg(value_name = "MESSAGE")]
+        message: Option<String>,
+        /// Read message body from a text file (`-` forces stdin). Use `MEDIA:<path>` in the
+        /// message text for native attachments.
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<String>,
+        /// Prepend a subject/header line before the message body.
+        #[arg(short = 's', long = "subject", value_name = "LINE")]
+        subject: Option<String>,
+        /// WhatsApp only: add a native participant mention (repeatable; phone number or JID).
+        #[arg(long = "mention", value_name = "PHONE_OR_JID")]
+        mentions: Vec<String>,
+        /// List available targets. Optional positional filter: `hermes send --list telegram`.
+        #[arg(short = 'l', long = "list")]
+        list: bool,
+        /// Suppress stdout on success (exit code only).
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+        /// Emit raw JSON result instead of human-readable output.
+        #[arg(long = "json")]
+        json: bool,
     },
     /// Dump setup summary for support/debugging.
     Dump {
@@ -5673,6 +5704,35 @@ async fn run() -> Result<()> {
                 MemoryAction::Setup { provider } => memory_cmd::setup(&root, provider.as_deref())?,
                 MemoryAction::Off => memory_cmd::off(&root)?,
                 MemoryAction::Reset { yes, target } => memory_cmd::reset(&root, yes, &target)?,
+            }
+        }
+        Action::Send {
+            to,
+            message,
+            file,
+            subject,
+            mentions,
+            list,
+            quiet,
+            json,
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let code = send_cmd::run(
+                &root,
+                send_cmd::SendOptions {
+                    to,
+                    message,
+                    file,
+                    subject,
+                    mentions,
+                    list,
+                    quiet,
+                    json,
+                },
+            )
+            .await?;
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Action::Dump { show_keys } => {

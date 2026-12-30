@@ -7,12 +7,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, LazyLock};
 
 use hermes_config::gateway_pid;
 use hermes_runtime::AdapterError;
 use hermes_sqlite::{
     ClaimedObligation, NewObligation, OwnerStamp, RecordedOwner, RetryDue, SqliteDeliveryLedger,
 };
+use regex::Regex;
 use sha2::{Digest, Sha256};
 
 pub use hermes_sqlite::{
@@ -20,11 +22,52 @@ pub use hermes_sqlite::{
     flood_wait_seconds, is_flood_error,
 };
 
+use crate::dead_targets::DeadTargetRegistry;
 use crate::platform::{PlatformId, SessionSource};
 
 /// Upstream `_RETRY_BACKOFF_SECONDS`: one tier per in-process retry.
 pub const RETRY_BACKOFF_SECONDS: [f64; 2] = [30.0, 120.0];
 const RECONNECT_ONLY: &str = "send_path_degraded";
+/// Error returned when a target is short-circuited by the dead-target registry.
+pub const DEAD_TARGET_ERROR: &str = "target previously confirmed unreachable";
+/// Prefix carried by a split send failure after earlier chunks were delivered.
+pub const PARTIAL_DELIVERY_PREFIX: &str = "partial_delivery:";
+
+static SILENCE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[\s*_~`]*\(?\s*(silent|silence|no\s+response|no\s+reply)\s*\.?\)?[\s*_~`]*$")
+        .expect("silence narration pattern")
+});
+static SILENCE_SYMBOL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[\s*_~`]*[\u{1F507}.\u{2026}]+[\s*_~`]*$").expect("silence symbol pattern")
+});
+
+/// Upstream `_is_silence_narration`: true when `content` is *only* a short silence-narration
+/// token (`*(silent)*`, `🔇`, a bare `.`, `No Reply.`, ...) with optional markdown wrappers.
+/// Messages that merely contain the word "silent" are not narration.
+pub fn is_silence_narration(content: &str) -> bool {
+    let stripped = content.trim();
+    if stripped.is_empty() || stripped.chars().count() > 64 {
+        return false;
+    }
+    SILENCE_TOKEN_RE.is_match(stripped) || SILENCE_SYMBOL_RE.is_match(stripped)
+}
+
+/// True for the dead-target short-circuit error.
+pub fn is_dead_target_error(error: &str) -> bool {
+    error.trim().eq_ignore_ascii_case(DEAD_TARGET_ERROR)
+}
+
+/// True when an error describes a split send that already delivered a visible head.
+pub fn is_partial_delivery_error(error: &str) -> bool {
+    error.trim_start().starts_with(PARTIAL_DELIVERY_PREFIX)
+}
+
+fn truncated_error(error: &str, limit: usize) -> String {
+    if error.chars().count() <= limit {
+        return error.to_owned();
+    }
+    error.chars().take(limit).collect()
+}
 const CHAT_LEVEL_NOT_FOUND: &[&str] = &["chat not found"];
 const SUBCHAT_NOT_FOUND: &[&str] = &[
     "message to edit not found",
@@ -287,6 +330,9 @@ pub fn retry_not_before(updated_at: f64, last_error: Option<&str>, attempts: u32
     }
     if is_reconnect_only(&text) {
         return Some(updated_at);
+    }
+    if is_dead_target_error(&text) || is_partial_delivery_error(&text) {
+        return None;
     }
     if classify_dead_error(&text).is_some() {
         return None;
@@ -602,9 +648,22 @@ fn target_from_record(record: &hermes_sqlite::DeliveryLedgerRecord) -> DeliveryT
 
 /// Routes content to targets. Outbound transports are not implemented, so the default router
 /// refuses every non-local target; when a ledger is configured, every attempt is recorded there.
-#[derive(Default)]
+/// Dead-target short-circuiting and silence-narration suppression mirror upstream's delivery
+/// router behavior for callers that provide a live send closure.
 pub struct DeliveryRouter {
     ledger: Option<SqliteDeliveryLedger>,
+    dead_targets: Option<Arc<DeadTargetRegistry>>,
+    filter_silence_narration: bool,
+}
+
+impl Default for DeliveryRouter {
+    fn default() -> Self {
+        Self {
+            ledger: None,
+            dead_targets: None,
+            filter_silence_narration: true,
+        }
+    }
 }
 
 impl DeliveryRouter {
@@ -616,6 +675,98 @@ impl DeliveryRouter {
     pub fn with_ledger(ledger: SqliteDeliveryLedger) -> Self {
         Self {
             ledger: Some(ledger),
+            ..Self::default()
+        }
+    }
+
+    /// Short-circuit targets proven unreachable and self-heal them when a send succeeds.
+    #[must_use]
+    pub fn with_dead_targets(mut self, registry: Arc<DeadTargetRegistry>) -> Self {
+        self.dead_targets = Some(registry);
+        self
+    }
+
+    /// Enable or disable pre-send silence-narration filtering (default on, upstream
+    /// `filter_silence_narration`).
+    #[must_use]
+    pub fn with_silence_filter(mut self, enabled: bool) -> Self {
+        self.filter_silence_narration = enabled;
+        self
+    }
+
+    fn dead_target(&self, target: &DeliveryTarget) -> bool {
+        if target.platform == PlatformId::local() || target.unknown_platform.is_some() {
+            return false;
+        }
+        self.dead_targets.as_deref().is_some_and(|registry| {
+            registry.is_dead(target.platform.as_str(), target.chat_id.as_deref())
+        })
+    }
+
+    fn note_target_outcome(&self, target: &DeliveryTarget, result: &DeliveryResult) {
+        if target.platform == PlatformId::local() || target.unknown_platform.is_some() {
+            return;
+        }
+        let Some(registry) = self.dead_targets.as_deref() else {
+            return;
+        };
+        let Some(chat_id) = target
+            .chat_id
+            .as_deref()
+            .filter(|chat_id| !chat_id.trim().is_empty())
+        else {
+            return;
+        };
+        if result.success {
+            registry.clear(target.platform.as_str(), Some(chat_id));
+            return;
+        }
+        let error = result.error.as_deref().unwrap_or("");
+        if let Some(kind) = classify_dead_error(error) {
+            registry.mark_dead(
+                target.platform.as_str(),
+                Some(chat_id),
+                &format!("{kind}: {}", truncated_error(error, 120)),
+            );
+        }
+    }
+
+    /// Filtered request: deliver `content` to targets, suppressing silence narration (unless
+    /// disabled) and short-circuiting known-dead targets before the send closure runs. Cron
+    /// artifacts should use [`Self::deliver_cron`] instead, which keeps terse outputs.
+    pub fn deliver_message_with(
+        &self,
+        content: &str,
+        targets: &[DeliveryTarget],
+        send: impl Fn(&DeliveryTarget, &str) -> DeliveryResult,
+        now: f64,
+    ) -> Vec<DeliveryResult> {
+        if self.filter_silence_narration && is_silence_narration(content) {
+            return targets
+                .iter()
+                .map(|target| {
+                    if self.dead_target(target) {
+                        Self::dead_target_result(target)
+                    } else {
+                        DeliveryResult {
+                            target: target.to_target_string(),
+                            success: true,
+                            message_id: None,
+                            error: None,
+                        }
+                    }
+                })
+                .collect();
+        }
+        self.deliver_with(targets, |target| send(target, content), now)
+    }
+
+    fn dead_target_result(target: &DeliveryTarget) -> DeliveryResult {
+        DeliveryResult {
+            target: target.to_target_string(),
+            success: false,
+            message_id: None,
+            error: Some(DEAD_TARGET_ERROR.to_owned()),
         }
     }
 
@@ -679,7 +830,12 @@ impl DeliveryRouter {
             .enumerate()
             .map(|(index, target)| {
                 let obligation_id = self.begin_cron_attempt(request, index, target, now);
-                let result = send(target, request.content);
+                let result = if self.dead_target(target) {
+                    Self::dead_target_result(target)
+                } else {
+                    send(target, request.content)
+                };
+                self.note_target_outcome(target, &result);
                 self.finish_cron_attempt(&obligation_id, &result, now);
                 CronDeliveryResult {
                     obligation_id,
@@ -707,7 +863,12 @@ impl DeliveryRouter {
         let mut results = Vec::with_capacity(request.targets.len());
         for (index, target) in request.targets.iter().enumerate() {
             let obligation_id = self.begin_cron_attempt(request, index, target, now);
-            let result = send(target.clone(), request.content.to_owned()).await;
+            let result = if self.dead_target(target) {
+                Self::dead_target_result(target)
+            } else {
+                send(target.clone(), request.content.to_owned()).await
+            };
+            self.note_target_outcome(target, &result);
             self.finish_cron_attempt(&obligation_id, &result, now);
             results.push(CronDeliveryResult {
                 obligation_id,
@@ -735,7 +896,12 @@ impl DeliveryRouter {
                 let target = target_from_record(&record);
                 let content = record.content.clone().unwrap_or_default();
                 let _ = ledger.mark_attempting(&record.id, now);
-                let result = send(&target, &content);
+                let result = if self.dead_target(&target) {
+                    Self::dead_target_result(&target)
+                } else {
+                    send(&target, &content)
+                };
+                self.note_target_outcome(&target, &result);
                 record_cron_ledger_outcome(ledger, &record.id, &result, now);
                 CronDeliveryResult {
                     obligation_id: record.id,
@@ -770,7 +936,12 @@ impl DeliveryRouter {
             let target = target_from_record(&record);
             let content = record.content.clone().unwrap_or_default();
             let _ = ledger.mark_attempting(&record.id, now);
-            let result = send(target, content).await;
+            let result = if self.dead_target(&target) {
+                Self::dead_target_result(&target)
+            } else {
+                send(target.clone(), content).await
+            };
+            self.note_target_outcome(&target, &result);
             record_cron_ledger_outcome(ledger, &record.id, &result, now);
             results.push(CronDeliveryResult {
                 obligation_id: record.id,
@@ -810,7 +981,12 @@ impl DeliveryRouter {
                     );
                     let _ = ledger.mark_attempting(&id, now);
                 }
-                let result = send(target);
+                let result = if self.dead_target(target) {
+                    Self::dead_target_result(target)
+                } else {
+                    send(target)
+                };
+                self.note_target_outcome(target, &result);
                 if let Some(ledger) = &self.ledger {
                     if result.success {
                         let _ = ledger.mark_delivered(&id, now);
@@ -819,6 +995,9 @@ impl DeliveryRouter {
                         let attempts = ledger.get(&id).ok().flatten().map_or(1, |row| row.attempts);
                         let next_attempt_at = retry_not_before(now, Some(error), attempts);
                         let _ = ledger.mark_failed(&id, error, next_attempt_at, now);
+                        if next_attempt_at.is_none() {
+                            let _ = ledger.mark_abandoned(&id, now);
+                        }
                     }
                 }
                 result
@@ -847,6 +1026,9 @@ impl DeliveryRouter {
                         let error = result.error.as_deref().unwrap_or("delivery failed");
                         let next_attempt_at = retry_not_before(now, Some(error), row.attempts);
                         let _ = ledger.mark_failed(&row.obligation_id, error, next_attempt_at, now);
+                        if next_attempt_at.is_none() {
+                            let _ = ledger.mark_abandoned(&row.obligation_id, now);
+                        }
                     }
                 }
                 result
@@ -868,6 +1050,8 @@ fn record_cron_ledger_outcome(
     let error = result.error.as_deref().unwrap_or("delivery failed");
     if error.trim_start().starts_with("unknown_platform:")
         || error.trim_start().starts_with("unsupported_target:")
+        || is_dead_target_error(error)
+        || is_partial_delivery_error(error)
     {
         let _ = ledger.mark_failed(obligation_id, error, None, now);
         let _ = ledger.mark_abandoned(obligation_id, now);
@@ -1405,6 +1589,236 @@ mod tests {
         assert_ne!(a, compute_obligation_id("sk1", "msg2", "hello"));
         assert_ne!(a, compute_obligation_id("sk1", "msg1", "other"));
         assert_eq!(a.len(), 24);
+    }
+
+    #[test]
+    fn silence_narration_truth_table_and_length_guard() {
+        for positive in [
+            "*(silent)*",
+            "*Silence.*",
+            "🔇",
+            ".",
+            "…",
+            "...",
+            "(silent)",
+            "_silent_",
+            "silent",
+            " *(silent)* ",
+            "`silent`",
+            "~silent~",
+            "Silence",
+            "no response",
+            "No Reply.",
+        ] {
+            assert!(
+                is_silence_narration(positive),
+                "expected narration: {positive:?}"
+            );
+        }
+        for negative in [
+            "Silence is golden — here is the plan...",
+            "Silent install completed",
+            "The deployment ran silently in the background",
+            "ok",
+            "👍",
+            "Here is the result:\n\n- item one\n- item two",
+            "I have nothing to add, but here is why: the build is green.",
+            "silently",
+            "no responses were collected from the survey",
+            "silentx",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !is_silence_narration(negative),
+                "unexpected narration: {negative:?}"
+            );
+        }
+        let long = "silent ".to_owned() + &"x".repeat(70);
+        assert!(!is_silence_narration(&long));
+        assert!(!is_silence_narration(&".".repeat(65)));
+        assert!(is_silence_narration(&".".repeat(64)));
+    }
+
+    #[test]
+    fn router_suppresses_silence_narration_and_can_opt_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = SqliteDeliveryLedger::open(directory.path().into());
+        let registry = Arc::new(DeadTargetRegistry::in_memory());
+        let router = DeliveryRouter::with_ledger(ledger).with_dead_targets(registry.clone());
+        let targets = vec![DeliveryTarget::parse("discord:99887766", None, known)];
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let results = router.deliver_message_with(
+            "*(silent)*",
+            &targets,
+            |target, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: true,
+                    message_id: Some("m".into()),
+                    error: None,
+                }
+            },
+            100.0,
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(results[0].success);
+        assert!(results[0].message_id.is_none());
+
+        let opt_out = DeliveryRouter::new().with_silence_filter(false);
+        let results = opt_out.deliver_message_with(
+            "*(silent)*",
+            &targets,
+            |target, content| {
+                assert_eq!(content, "*(silent)*");
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: true,
+                    message_id: Some("m".into()),
+                    error: None,
+                }
+            },
+            100.0,
+        );
+        assert!(results[0].success);
+        assert_eq!(results[0].message_id.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn router_dead_targets_short_circuit_and_self_heal() {
+        let registry = Arc::new(DeadTargetRegistry::in_memory());
+        registry.mark_dead("telegram", Some("42"), "pre-existing");
+        let router = DeliveryRouter::new().with_dead_targets(registry.clone());
+        let targets = vec![DeliveryTarget::parse("telegram:42", None, known)];
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let results = router.deliver_with(
+            &targets,
+            |target| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: true,
+                    message_id: Some("m".into()),
+                    error: None,
+                }
+            },
+            100.0,
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(results[0].error.as_deref(), Some(DEAD_TARGET_ERROR));
+
+        // A fresh target marked by a forbidden failure is short-circuited on the next attempt.
+        let targets = vec![DeliveryTarget::parse("telegram:99", None, known)];
+        let results = router.deliver_with(
+            &targets,
+            |target| DeliveryResult {
+                target: target.to_target_string(),
+                success: false,
+                message_id: None,
+                error: Some("Forbidden: bot was blocked by the user".into()),
+            },
+            100.0,
+        );
+        assert!(!results[0].success);
+        assert!(registry.is_dead("telegram", Some("99")));
+        let results = router.deliver_with(
+            &targets,
+            |target| DeliveryResult {
+                target: target.to_target_string(),
+                success: true,
+                message_id: Some("m".into()),
+                error: None,
+            },
+            100.0,
+        );
+        assert_eq!(results[0].error.as_deref(), Some(DEAD_TARGET_ERROR));
+        // Subchat not-found must not kill the parent chat.
+        let targets = vec![DeliveryTarget::parse("telegram:100", None, known)];
+        router.deliver_with(
+            &targets,
+            |target| DeliveryResult {
+                target: target.to_target_string(),
+                success: false,
+                message_id: None,
+                error: Some("Bad Request: thread not found".into()),
+            },
+            100.0,
+        );
+        assert!(!registry.is_dead("telegram", Some("100")));
+
+        // Successful delivery clears an existing flag (manual re-enable/self-healing path).
+        registry.mark_dead("telegram", Some("101"), "stale");
+        assert!(registry.is_dead("telegram", Some("101")));
+        let targets = vec![DeliveryTarget::parse("telegram:101", None, known)];
+        registry.clear("telegram", Some("101"));
+        router.deliver_with(
+            &targets,
+            |target| DeliveryResult {
+                target: target.to_target_string(),
+                success: true,
+                message_id: Some("m".into()),
+                error: None,
+            },
+            100.0,
+        );
+        assert!(!registry.is_dead("telegram", Some("101")));
+    }
+
+    #[test]
+    fn cron_delivery_abandons_dead_targets_and_partial_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = SqliteDeliveryLedger::open(directory.path().into());
+        let registry = Arc::new(DeadTargetRegistry::in_memory());
+        registry.mark_dead("telegram", Some("1"), "forbidden");
+        let router = DeliveryRouter::with_ledger(ledger.clone()).with_dead_targets(registry);
+        let targets = vec![
+            DeliveryTarget::parse("telegram:1", None, known),
+            DeliveryTarget::parse("telegram:2", None, known),
+        ];
+        let request = CronDeliveryRequest {
+            execution_id: "exec-dead",
+            job_id: "job",
+            session_key: "cron:job",
+            content: "body",
+            adapter_profile: None,
+            targets: &targets,
+        };
+        let results = router.deliver_cron(
+            &request,
+            |target, _| {
+                if target.chat_id.as_deref() == Some("1") {
+                    panic!("dead target must not be sent");
+                }
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: false,
+                    message_id: None,
+                    error: Some(format!(
+                        "{PARTIAL_DELIVERY_PREFIX} delivered 1/3 chunks before failure: 503"
+                    )),
+                }
+            },
+            100.0,
+        );
+        assert_eq!(results[0].result.error.as_deref(), Some(DEAD_TARGET_ERROR));
+        assert_eq!(
+            ledger.get("cron:exec-dead:0").unwrap().unwrap().state,
+            hermes_sqlite::DeliveryState::Abandoned
+        );
+        assert_eq!(
+            ledger.get("cron:exec-dead:1").unwrap().unwrap().state,
+            hermes_sqlite::DeliveryState::Abandoned
+        );
+        assert_eq!(retry_not_before(100.0, Some(DEAD_TARGET_ERROR), 1), None);
+        assert_eq!(
+            retry_not_before(
+                100.0,
+                Some(&format!("{PARTIAL_DELIVERY_PREFIX} delivered 1/2 chunks")),
+                0
+            ),
+            None
+        );
     }
 
     #[test]

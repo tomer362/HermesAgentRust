@@ -164,7 +164,14 @@ pub fn configured_messenger(
     let registry = PlatformRegistry::with_builtin();
     let platforms =
         messaging_platforms_for_profile(&registry, &settings, &*env, Some(profile_root));
-    let messenger = Arc::new(crate::messaging::GatewayMessenger::default());
+    let dead_targets = Arc::new(crate::dead_targets::DeadTargetRegistry::at_profile(
+        profile_root,
+    ));
+    let messenger = Arc::new(
+        crate::messaging::GatewayMessenger::default()
+            .with_dead_targets(dead_targets)
+            .with_silence_filter(settings.filter_silence_narration),
+    );
     for (platform, _) in platforms {
         platform.attach_messenger(messenger.clone());
         messenger.register(platform);
