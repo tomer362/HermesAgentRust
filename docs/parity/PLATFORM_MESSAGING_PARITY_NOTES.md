@@ -821,8 +821,9 @@ tests.
   pairing-store callback authorization remain as noted above; rich formatted messages
   (`sendRichMessage` / MarkdownV2 entity splitting) are not ported.
 - Matrix: end-to-end encryption/Olm/Megolm, encrypted media, cross-signing, catch-up replay
-  windows/checkpoint persistence, model/choice reaction pickers, proxies beyond `proxy_url`/env and
-  named-group DM conflict rules remain open.
+  windows/checkpoint persistence, proxies beyond `proxy_url`/env and named-group DM conflict rules
+  remain open; reaction-driven model/choice pickers now ship (see
+  `docs/parity/PLATFORM_EXTENSIONS_GAPS.md` slice 4).
 - Signal: daemon lock/health-monitor jitter parity (SSE health probe is bounded, no SSE event
   reconnection jitter), AAC->M4A remux, full attachment error notice parity for authorization
   failures, typing stop RPC and profile/group display-name caches remain open.

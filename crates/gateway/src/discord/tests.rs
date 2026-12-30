@@ -3463,3 +3463,321 @@ async fn vault_code_prompt_opens_author_modal_and_never_echoes_code() {
     );
     let _ = base;
 }
+
+#[tokio::test]
+async fn choice_picker_sends_select_resolves_callback_and_handles_refusal_expiry() {
+    let (fake, base) = api_server().await;
+    let platform =
+        Arc::new(platform_with_bot(&base).with_allowed_users(["42".to_owned(), "7".to_owned()]));
+    let (sender, _receiver) = mpsc::channel(8);
+    let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let calls_clone = calls.clone();
+    let callback: ChoiceSelectedCallback = Arc::new(move |chat, value| {
+        let calls = calls_clone.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push((chat, value.clone()));
+            Ok(format!("Applied {value}"))
+        })
+    });
+    let choices = vec![
+        json!({"value": "low", "label": "Low", "is_current": true}),
+        json!({"value": "high", "label": "High"}),
+    ];
+    let sent = platform
+        .send_choice_picker(
+            "500",
+            "Reasoning effort\nChoose an effort",
+            &choices,
+            "sess-choice",
+            Some(callback.clone()),
+            Some(&json!({"user_id": "42"})),
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let message_id = sent.message_id.clone().unwrap();
+    let posted = fake.calls("POST", "/messages").pop().unwrap();
+    assert!(
+        posted.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("Reasoning effort")
+    );
+    let select = &posted.body["components"][0]["components"][0];
+    assert_eq!(select["custom_id"], CHOICE_PICKER_SELECT);
+    assert_eq!(select["options"][0]["value"], "low");
+    assert_eq!(select["options"][0]["description"], "Current");
+    assert_eq!(select["options"][1]["value"], "high");
+    let component = |id: &str, user: &str, values: Value| {
+        json!({
+            "id": id, "type": 3, "token": id, "application_id": "1100",
+            "data": {"custom_id": CHOICE_PICKER_SELECT, "component_type": 3, "values": values},
+            "channel_id": "500", "guild_id": "700",
+            "member": {"user": {"id": user, "username": "u"}, "roles": []},
+            "message": {"id": message_id},
+        })
+    };
+    // Another user's click is refused privately and leaves the picker live.
+    assert!(
+        platform
+            .handle_interaction(&component("cp0", "7", json!(["high"])), &sender)
+            .await
+    );
+    let refusal = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(refusal.body["type"], json!(4));
+    assert!(
+        refusal.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Only <@42>")
+    );
+    assert!(
+        platform
+            .choice_picker_state
+            .lock()
+            .unwrap()
+            .contains_key(&message_id)
+    );
+    // The owner picks a value: the callback runs and the message is edited.
+    assert!(
+        platform
+            .handle_interaction(&component("cp1", "42", json!(["high"])), &sender)
+            .await
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[("500".to_owned(), "high".to_owned())]
+    );
+    let update = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(update.body["type"], json!(7));
+    assert_eq!(update.body["data"]["content"], json!("Applied high"));
+    assert_eq!(update.body["data"]["components"], json!([]));
+    let decision = platform.interaction_decisions().pop().unwrap();
+    assert_eq!(decision["kind"], json!("choice_picker"));
+    assert_eq!(decision["value"], json!("high"));
+    assert_eq!(decision["session_key"], json!("sess-choice"));
+    assert!(platform.choice_picker_state.lock().unwrap().is_empty());
+    // A repeated click on the retired picker edits the stale message instead of firing.
+    assert!(
+        platform
+            .handle_interaction(&component("cp2", "42", json!(["low"])), &sender)
+            .await
+    );
+    let stale = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(stale.body["type"], json!(7));
+    assert!(
+        stale.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Selection expired")
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    let empty = platform
+        .send_choice_picker("500", "Nothing", &[], "sess-choice", Some(callback), None)
+        .await;
+    assert!(!empty.success);
+    assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+}
+
+#[tokio::test]
+async fn model_picker_expensive_warning_requires_confirmation_and_can_cancel() {
+    let (fake, base) = api_server().await;
+    let warning: ModelWarningCallback = Arc::new(|_provider: String, model: String| {
+        Box::pin(async move {
+            (model.contains("pro")).then(|| ModelWarning {
+                title: "Expensive Model Warning".to_owned(),
+                message: format!("{model} costs a lot"),
+            })
+        })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Option<ModelWarning>> + Send>>
+    });
+    let platform = Arc::new(
+        platform_with_bot(&base)
+            .with_allowed_users(["42".to_owned()])
+            .with_model_warning(warning),
+    );
+    let (sender, _receiver) = mpsc::channel(8);
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_clone = calls.clone();
+    let callback: ModelSelectedCallback = Arc::new(move |_chat, model, _provider| {
+        let calls = calls_clone.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push(model);
+            Ok("Switched!".to_owned())
+        })
+    });
+    let providers = vec![json!({
+        "slug": "provider",
+        "name": "Provider",
+        "models": ["cheap", "pro"],
+        "total_models": 2,
+    })];
+    let metadata = json!({"user_id": "42"});
+    let sent = platform
+        .send_model_picker(
+            "500",
+            &providers,
+            "cheap",
+            "provider",
+            "sess-warn",
+            Some(callback.clone()),
+            Some(&metadata),
+        )
+        .await;
+    assert!(sent.success);
+    let message_id = sent.message_id.unwrap();
+    let component = |id: &str, custom_id: &str, values: Value| {
+        json!({
+            "id": id, "type": 3, "token": id, "application_id": "1100",
+            "data": {"custom_id": custom_id, "component_type": 3, "values": values},
+            "channel_id": "500", "guild_id": "700",
+            "member": {"user": {"id": "42", "username": "u"}, "roles": []},
+            "message": {"id": message_id},
+        })
+    };
+    assert!(
+        platform
+            .handle_interaction(
+                &component("w1", MODEL_PICKER_PROVIDER_SELECT, json!(["provider"])),
+                &sender,
+            )
+            .await
+    );
+    assert!(
+        platform
+            .handle_interaction(
+                &component(
+                    "w2",
+                    &format!("{MODEL_PICKER_MODEL_SELECT_PREFIX}0"),
+                    json!(["pro"])
+                ),
+                &sender,
+            )
+            .await
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    let callback_update = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback_update.body["type"], json!(7));
+    let content = callback_update.body["data"]["content"].as_str().unwrap();
+    assert!(content.contains("Expensive Model Warning"));
+    assert!(content.contains("pro costs a lot"));
+    let buttons = callback_update.body["data"]["components"][0]["components"]
+        .as_array()
+        .unwrap();
+    assert_eq!(buttons[0]["custom_id"], MODEL_PICKER_EXPENSIVE_CONFIRM);
+    assert_eq!(buttons[1]["custom_id"], MODEL_PICKER_EXPENSIVE_CANCEL);
+    assert!(
+        platform
+            .model_picker_state
+            .lock()
+            .unwrap()
+            .contains_key(&message_id)
+    );
+    // Cancel removes the picker without firing the switch callback.
+    assert!(
+        platform
+            .handle_interaction(
+                &component("w3", MODEL_PICKER_EXPENSIVE_CANCEL, json!([])),
+                &sender,
+            )
+            .await
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(platform.model_picker_state.lock().unwrap().is_empty());
+
+    // Selecting the expensive model again and confirming applies the switch.
+    let sent = platform
+        .send_model_picker(
+            "500",
+            &providers,
+            "cheap",
+            "provider",
+            "sess-warn",
+            Some(callback.clone()),
+            Some(&metadata),
+        )
+        .await;
+    let message_id = sent.message_id.unwrap();
+    let component = |id: &str, custom_id: &str, values: Value| {
+        json!({
+            "id": id, "type": 3, "token": id, "application_id": "1100",
+            "data": {"custom_id": custom_id, "component_type": 3, "values": values},
+            "channel_id": "500", "guild_id": "700",
+            "member": {"user": {"id": "42", "username": "u"}, "roles": []},
+            "message": {"id": message_id},
+        })
+    };
+    platform
+        .handle_interaction(
+            &component("w4", MODEL_PICKER_PROVIDER_SELECT, json!(["provider"])),
+            &sender,
+        )
+        .await;
+    platform
+        .handle_interaction(
+            &component(
+                "w5",
+                &format!("{MODEL_PICKER_MODEL_SELECT_PREFIX}0"),
+                json!(["pro"]),
+            ),
+            &sender,
+        )
+        .await;
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(
+        platform
+            .handle_interaction(
+                &component("w6", MODEL_PICKER_EXPENSIVE_CONFIRM, json!([])),
+                &sender,
+            )
+            .await
+    );
+    assert_eq!(calls.lock().unwrap().as_slice(), &["pro".to_owned()]);
+    assert!(platform.model_picker_state.lock().unwrap().is_empty());
+    let decision = platform.interaction_decisions().pop().unwrap();
+    assert_eq!(decision["kind"], json!("model_picker"));
+    assert_eq!(decision["custom_id"], MODEL_PICKER_EXPENSIVE_CONFIRM);
+    assert_eq!(decision["model_id"], json!("pro"));
+}
+
+#[tokio::test]
+async fn discord_send_multiple_images_batches_ten_and_rejects_empty() {
+    let (fake, base) = api_server().await;
+    let platform = platform_with_bot(&base);
+    let temp = tempfile::tempdir().unwrap();
+    let mut images = Vec::new();
+    for index in 0..12 {
+        let path = temp.path().join(format!("img{index}.png"));
+        std::fs::write(&path, b"png-data").unwrap();
+        images.push((path.to_string_lossy().into_owned(), format!("alt {index}")));
+    }
+    let result = Platform::send_multiple_images(&platform, "500", &images, None).await;
+    assert!(result.success, "{:?}", result.error);
+    let posts = fake.calls("POST", "/messages");
+    assert_eq!(posts.len(), 2);
+    let first = String::from_utf8_lossy(&posts[0].raw);
+    let second = String::from_utf8_lossy(&posts[1].raw);
+    assert!(first.contains("alt 0"));
+    assert!(first.contains("img0.png"));
+    assert!(first.contains("img9.png"));
+    assert!(!first.contains("img10.png"));
+    assert!(second.contains("img10.png"));
+    assert!(second.contains("img11.png"));
+    let empty = Platform::send_multiple_images(&platform, "500", &[], None).await;
+    assert!(!empty.success);
+    assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+    let missing = Platform::send_multiple_images(
+        &platform,
+        "500",
+        &[(
+            temp.path()
+                .join("missing.png")
+                .to_string_lossy()
+                .into_owned(),
+            String::new(),
+        )],
+        None,
+    )
+    .await;
+    assert!(!missing.success);
+}

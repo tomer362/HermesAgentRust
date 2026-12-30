@@ -51,16 +51,19 @@ use crate::platform::{
 use crate::registry::{PlatformEntry, PlatformSource};
 
 mod allowlist;
+mod choice_picker;
 mod commands;
 mod debounce;
 mod forum;
 mod interactions;
 mod liveness;
+mod media_batch;
 mod model_picker;
 mod recovery;
 mod vault_code;
 
 pub use allowlist::clean_discord_id;
+pub use choice_picker::{CHOICE_PICKER_SELECT, ChoiceSelectedCallback, ChoiceSelectedFuture};
 pub use commands::{
     CommandMutation, CommandSyncPlan, CommandSyncSummary, canonical_command_payload,
     patchable_command_payload, plan_command_sync,
@@ -79,8 +82,9 @@ pub use liveness::{
 };
 pub use model_picker::{
     MODEL_PICKER_BACK_BUTTON, MODEL_PICKER_CANCEL_BUTTON, MODEL_PICKER_CANCEL_BUTTON_MODEL,
+    MODEL_PICKER_EXPENSIVE_CANCEL, MODEL_PICKER_EXPENSIVE_CONFIRM,
     MODEL_PICKER_MODEL_SELECT_PREFIX, MODEL_PICKER_PROVIDER_SELECT, ModelSelectedCallback,
-    ModelSelectedFuture,
+    ModelSelectedFuture, ModelWarning, ModelWarningCallback,
 };
 pub use recovery::MissedBackfillConfig;
 pub use vault_code::{
@@ -552,6 +556,8 @@ pub struct DiscordPlatform {
     clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
     approval_sessions: Mutex<HashMap<String, String>>,
     model_picker_state: Mutex<HashMap<String, model_picker::ModelPickerState>>,
+    model_warning: Mutex<Option<ModelWarningCallback>>,
+    choice_picker_state: Mutex<HashMap<String, choice_picker::ChoicePickerState>>,
     vault_code_cards: Mutex<HashMap<String, vault_code::VaultCodeCard>>,
     live_auth: Mutex<Option<LiveAuthCallback>>,
     authorization_refresh: Mutex<Option<AuthorizationRefresh>>,
@@ -1095,6 +1101,8 @@ impl DiscordPlatform {
             clarify_registry: Mutex::default(),
             approval_sessions: Mutex::default(),
             model_picker_state: Mutex::default(),
+            model_warning: Mutex::default(),
+            choice_picker_state: Mutex::default(),
             vault_code_cards: Mutex::default(),
             live_auth: Mutex::default(),
             authorization_refresh: Mutex::default(),
@@ -1150,6 +1158,16 @@ impl DiscordPlatform {
         callback: impl Fn() -> (HashSet<String>, HashSet<String>) + Send + Sync + 'static,
     ) -> Self {
         self.authorization_refresh = Mutex::new(Some(std::sync::Arc::new(callback)));
+        self
+    }
+
+    /// Install a selection-warning guard for the Discord model picker (expensive model, policy).
+    #[must_use]
+    pub fn with_model_warning(self, callback: ModelWarningCallback) -> Self {
+        *self
+            .model_warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(callback);
         self
     }
 
@@ -2828,6 +2846,12 @@ impl DiscordPlatform {
                 .await;
             return true;
         }
+        if choice_picker::is_choice_picker_component(custom_id) {
+            let _ = self
+                .handle_choice_picker_component(payload, id, token, custom_id, &user_id, &user_name)
+                .await;
+            return true;
+        }
         let approval_choice = match custom_id {
             "hermes_approve_once" => Some("once"),
             "hermes_approve_session" => Some("session"),
@@ -4161,6 +4185,15 @@ impl Platform for DiscordPlatform {
     ) -> SendResult {
         self.send_media_with(chat_id, media_attachment, caption, reply_to, metadata)
             .await
+    }
+
+    async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        DiscordPlatform::send_multiple_images(self, chat_id, images, metadata).await
     }
 
     async fn send_typing(&self, chat_id: &str) -> Result<()> {

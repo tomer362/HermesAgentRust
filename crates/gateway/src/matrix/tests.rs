@@ -1236,3 +1236,447 @@ async fn reaction_approval_prompt_resolves_live_waiter_and_refuses_outsider() {
         });
     assert!(notice.is_some());
 }
+
+async fn run_reaction_sync(
+    platform: &MatrixPlatform,
+    fake: &FakeMatrix,
+    events: Vec<Value>,
+    batch: &str,
+) {
+    fake.syncs.lock().unwrap().push_back(json!({
+        "next_batch": batch,
+        "rooms": {"join": {"!room:example.org": {"timeline": {"events": events}}}},
+    }));
+    let (sender, _receiver) = mpsc::channel(8);
+    platform.run_sync_once(None, &sender).await.unwrap();
+}
+
+fn reaction_event(id: &str, sender: &str, target: &str, key: &str) -> Value {
+    json!({
+        "event_id": id,
+        "type": "m.reaction",
+        "sender": sender,
+        "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}},
+    })
+}
+
+#[tokio::test]
+async fn reaction_model_picker_resolves_callback_enforces_requester_auth_and_redacts() {
+    let (fake, base) = matrix_server().await;
+    let platform = Arc::new(
+        MatrixPlatform::new(config(&base))
+            .unwrap()
+            .with_env(Arc::new(|name: &str| {
+                (name == "MATRIX_ALLOWED_USERS")
+                    .then(|| "@alice:example.org,@bob:example.org".to_owned())
+            })),
+    );
+    assert!(platform.connect().await.unwrap());
+    let calls = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let callback_calls = calls.clone();
+    let callback: ModelSelectedCallback = Arc::new(move |room, model, provider| {
+        let calls = callback_calls.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push((room, model, provider));
+            Ok("✅ Model switched".to_owned())
+        })
+    });
+    let providers = vec![
+        json!({
+            "slug": "p1", "name": "Provider One",
+            "models": ["p1/a", "p1/b"],
+            "model_labels": {"p1/b": "3×"},
+            "plan_line": "Plan limit 50% used",
+        }),
+        json!({"slug": "p2", "name": "Provider Two", "models": ["p2/c"]}),
+    ];
+    let result = platform
+        .send_model_picker(
+            "!room:example.org",
+            &providers,
+            "p1/a",
+            "p1",
+            "sess-1",
+            Some(callback),
+            Some(&json!({"requester_user_id": "@alice:example.org"})),
+        )
+        .await;
+    assert!(result.success, "{:?}", result.error);
+    let prompt_event = result.message_id.clone().unwrap();
+    let prompt_call = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    let body = prompt_call.body["body"].as_str().unwrap();
+    assert!(body.contains(MODEL_PICKER_TITLE));
+    assert!(body.contains("Current model: `p1/a`"));
+    assert!(body.contains("Provider: Provider One"));
+    assert!(body.contains("⚠️ Plan limit 50% used"));
+    assert!(body.contains(&format!(
+        "{} `p1/a` — Provider One",
+        MATRIX_MODEL_PICKER_REACTIONS[0]
+    )));
+    assert!(body.contains(&format!(
+        "{} `p1/b` — Provider One · 3×",
+        MATRIX_MODEL_PICKER_REACTIONS[1]
+    )));
+    assert!(body.contains(&format!(
+        "{} `p2/c` — Provider Two",
+        MATRIX_MODEL_PICKER_REACTIONS[2]
+    )));
+    let seeded: Vec<String> = fake
+        .calls_matching("PUT", "/send/m.reaction/")
+        .into_iter()
+        .filter_map(|call| call.body["m.relates_to"]["key"].as_str().map(str::to_owned))
+        .collect();
+    for emoji in MATRIX_MODEL_PICKER_REACTIONS.iter().take(3) {
+        assert!(seeded.contains(&(*emoji).to_owned()));
+    }
+
+    run_reaction_sync(
+        &platform,
+        &fake,
+        vec![
+            reaction_event(
+                "$r1",
+                "@mallory:example.org",
+                &prompt_event,
+                MATRIX_MODEL_PICKER_REACTIONS[0],
+            ),
+            reaction_event(
+                "$r2",
+                "@bob:example.org",
+                &prompt_event,
+                MATRIX_MODEL_PICKER_REACTIONS[0],
+            ),
+            reaction_event("$r3", "@alice:example.org", &prompt_event, "✅"),
+        ],
+        "s-refuse",
+    )
+    .await;
+    assert!(
+        platform
+            .picker_prompts
+            .lock()
+            .unwrap()
+            .contains_key(&prompt_event)
+    );
+    let bodies: Vec<String> = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .into_iter()
+        .filter_map(|call| call.body["body"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|text| text == picker::PICKER_UNAUTHORIZED)
+    );
+    assert!(
+        bodies
+            .iter()
+            .any(|text| text == picker::PICKER_NOT_REQUESTER)
+    );
+    assert!(
+        bodies
+            .iter()
+            .any(|text| text == picker::PICKER_INVALID_MODEL_REACTION)
+    );
+
+    run_reaction_sync(
+        &platform,
+        &fake,
+        vec![reaction_event(
+            "$r4",
+            "@alice:example.org",
+            &prompt_event,
+            MATRIX_MODEL_PICKER_REACTIONS[1],
+        )],
+        "s-resolve",
+    )
+    .await;
+    assert!(platform.picker_prompts.lock().unwrap().is_empty());
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[(
+            "!room:example.org".to_owned(),
+            "p1/b".to_owned(),
+            "p1".to_owned()
+        )]
+    );
+    let confirmation = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .into_iter()
+        .find(|call| call.body["body"].as_str() == Some("✅ Model switched"));
+    assert!(confirmation.is_some());
+    assert!(
+        fake.calls_matching("PUT", "/redact/").len() >= 3,
+        "seeded model reactions are redacted after resolution"
+    );
+    // A duplicate tap after resolution is ignored and never re-fires the callback.
+    run_reaction_sync(
+        &platform,
+        &fake,
+        vec![reaction_event(
+            "$r5",
+            "@alice:example.org",
+            &prompt_event,
+            MATRIX_MODEL_PICKER_REACTIONS[1],
+        )],
+        "s-dupe",
+    )
+    .await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reaction_choice_picker_reports_callback_errors_and_expires_lazily() {
+    let (fake, base) = matrix_server().await;
+    let platform = Arc::new(
+        MatrixPlatform::new(config(&base))
+            .unwrap()
+            .with_env(Arc::new(|name: &str| {
+                (name == "MATRIX_ALLOWED_USERS").then(|| "@alice:example.org".to_owned())
+            })),
+    );
+    assert!(platform.connect().await.unwrap());
+    let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let callback_calls = calls.clone();
+    let callback: ChoiceSelectedCallback = Arc::new(move |room, value| {
+        let calls = callback_calls.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push((room, value.clone()));
+            if value == "high" {
+                Err("reasoning backend unavailable".to_owned())
+            } else {
+                Ok(format!("Reasoning set to {value}"))
+            }
+        })
+    });
+    let choices = vec![
+        json!({"value": "low", "label": "Low", "is_current": true}),
+        json!({"value": "high", "label": "High"}),
+    ];
+    let result = platform
+        .send_choice_picker(
+            "!room:example.org",
+            "Reasoning effort",
+            &choices,
+            "sess-2",
+            Some(callback.clone()),
+            None,
+        )
+        .await;
+    assert!(result.success);
+    let prompt_event = result.message_id.clone().unwrap();
+    let prompt_body = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap()
+        .body["body"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(prompt_body.contains("Reasoning effort"));
+    assert!(prompt_body.contains("Low ← current"));
+    assert!(prompt_body.contains("High"));
+
+    run_reaction_sync(
+        &platform,
+        &fake,
+        vec![reaction_event(
+            "$rc1",
+            "@alice:example.org",
+            &prompt_event,
+            MATRIX_CHOICE_PICKER_REACTIONS[1],
+        )],
+        "s-choice-error",
+    )
+    .await;
+    assert!(platform.picker_prompts.lock().unwrap().is_empty());
+    let failed = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .into_iter()
+        .find(|call| {
+            call.body["body"].as_str().is_some_and(|text| {
+                text.contains("Failed to apply selection: reasoning backend unavailable")
+            })
+        });
+    assert!(failed.is_some(), "callback error must be reported");
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[("!room:example.org".to_owned(), "high".to_owned())]
+    );
+
+    // Empty choice lists fail closed without posting a prompt.
+    let empty = platform
+        .send_choice_picker(
+            "!room:example.org",
+            "Nothing",
+            &[],
+            "sess-2",
+            Some(callback),
+            None,
+        )
+        .await;
+    assert!(!empty.success);
+    assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+
+    // Lazy expiry: a zero timeout makes the prompt immediately stale; the callback never fires.
+    let expiring = MatrixPlatform::new(config(&base))
+        .unwrap()
+        .with_picker_timeout(Duration::ZERO)
+        .with_env(Arc::new(|name: &str| {
+            (name == "MATRIX_ALLOWED_USERS").then(|| "@alice:example.org".to_owned())
+        }));
+    assert!(expiring.connect().await.unwrap());
+    let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called_clone = called.clone();
+    let expiring_callback: ChoiceSelectedCallback = Arc::new(move |_room, _value| {
+        let called = called_clone.clone();
+        Box::pin(async move {
+            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("should not run".to_owned())
+        })
+    });
+    let expiring_result = expiring
+        .send_choice_picker(
+            "!room:example.org",
+            "Stale",
+            &choices,
+            "sess-3",
+            Some(expiring_callback),
+            None,
+        )
+        .await;
+    assert!(expiring_result.success);
+    let stale_event = expiring_result.message_id.unwrap();
+    run_reaction_sync(
+        &expiring,
+        &fake,
+        vec![reaction_event(
+            "$rc2",
+            "@alice:example.org",
+            &stale_event,
+            MATRIX_CHOICE_PICKER_REACTIONS[0],
+        )],
+        "s-choice-expired",
+    )
+    .await;
+    assert!(expiring.picker_prompts.lock().unwrap().is_empty());
+    assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn reaction_approval_requester_binding_can_be_relaxed_by_config() {
+    let (fake, base) = matrix_server().await;
+    let platform = Arc::new(
+        MatrixPlatform::new(config(&base))
+            .unwrap()
+            .with_env(Arc::new(|name: &str| {
+                (name == "MATRIX_ALLOWED_USERS")
+                    .then(|| "@alice:example.org,@bob:example.org".to_owned())
+            })),
+    );
+    assert!(platform.connect().await.unwrap());
+    let registry = Arc::new(crate::approval::ApprovalRegistry::default());
+    platform.attach_approval_registry(registry.clone());
+    let request_id = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-approval",
+        tool_name: "terminal",
+        description: "who may answer",
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: request_id.clone(),
+        session_key: "sess-approval".to_owned(),
+        command: "echo hi".to_owned(),
+        description: None,
+        allow_once: true,
+        allow_session: false,
+        allow_permanent: false,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    let sent = crate::platform::Platform::send_approval(
+        &*platform,
+        "!room:example.org",
+        &card,
+        Some(&json!({"requester_user_id": "@alice:example.org"})),
+    )
+    .await;
+    assert!(sent.success);
+    let prompt_event = sent.message_id.unwrap();
+    run_reaction_sync(
+        &platform,
+        &fake,
+        vec![reaction_event(
+            "$ra1",
+            "@bob:example.org",
+            &prompt_event,
+            "✅",
+        )],
+        "s-approval-requester",
+    )
+    .await;
+    assert!(registry.get_pending(&request_id).is_some());
+    let refusal = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .into_iter()
+        .find(|call| call.body["body"].as_str() == Some(picker::PICKER_NOT_REQUESTER));
+    assert!(refusal.is_some());
+    run_reaction_sync(
+        &platform,
+        &fake,
+        vec![reaction_event(
+            "$ra2",
+            "@alice:example.org",
+            &prompt_event,
+            "✅",
+        )],
+        "s-approval-requester-ok",
+    )
+    .await;
+    assert!(registry.get_pending(&request_id).is_none());
+}
+
+#[tokio::test]
+async fn send_multiple_images_uploads_each_image_with_position_captions() {
+    let (fake, base) = matrix_server().await;
+    let platform = MatrixPlatform::new(config(&base)).unwrap();
+    assert!(platform.connect().await.unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let mut images = Vec::new();
+    for name in ["one.png", "two.png"] {
+        let path = temp.path().join(name);
+        std::fs::write(&path, b"png-bytes").unwrap();
+        images.push((
+            format!("file://{}", path.to_string_lossy()),
+            name.to_owned(),
+        ));
+    }
+    let result = crate::platform::Platform::send_multiple_images(
+        &platform,
+        "!room:example.org",
+        &images,
+        Some(&json!({"thread_id": "$root"})),
+    )
+    .await;
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(fake.calls_matching("POST", "/upload").len(), 2);
+    let sends = fake.calls_matching("PUT", "/send/m.room.message/");
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[0].body["msgtype"], json!("m.image"));
+    assert_eq!(sends[0].body["body"], json!("one.png (1/2)"));
+    assert_eq!(sends[0].body["m.relates_to"]["rel_type"], json!("m.thread"));
+    assert_eq!(sends[1].body["body"], json!("two.png (2/2)"));
+    let empty =
+        crate::platform::Platform::send_multiple_images(&platform, "!room:example.org", &[], None)
+            .await;
+    assert!(!empty.success);
+    assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+}

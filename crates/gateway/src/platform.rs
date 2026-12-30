@@ -403,6 +403,45 @@ pub trait Platform: Send + Sync {
         self.send_media(chat_id, media, caption).await
     }
 
+    /// Deliver a batch of `(location, alt_text)` images. Platforms with a native batch upload
+    /// override this; the default sends each image through [`Self::send_media_in`] and reports
+    /// success when at least one image was delivered (upstream `BasePlatformAdapter`).
+    async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if images.is_empty() {
+            return SendResult::failed("no images to send", SendErrorKind::BadFormat);
+        }
+        let mut delivered = false;
+        for (location, alt_text) in images {
+            let caption = alt_text.trim();
+            let media = MediaAttachment {
+                kind: MessageType::Photo,
+                location: location.clone(),
+                mime_type: None,
+                file_name: None,
+            };
+            let result = self
+                .send_media_in(
+                    chat_id,
+                    &media,
+                    (!caption.is_empty()).then_some(caption),
+                    None,
+                    metadata,
+                )
+                .await;
+            delivered |= result.success;
+        }
+        if delivered {
+            SendResult::ok(None)
+        } else {
+            SendResult::failed("all images failed to send", SendErrorKind::Unknown)
+        }
+    }
+
     /// Chat info with at least `name` and `type` (`dm`, `group`, `channel`).
     async fn chat_info(&self, chat_id: &str) -> Value {
         serde_json::json!({"name": chat_id, "type": "dm"})
