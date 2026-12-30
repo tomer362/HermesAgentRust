@@ -1489,7 +1489,8 @@ mod tests {
                 "security-audit",
                 "prompt-size",
                 "dump",
-                "config-migrate"
+                "config-migrate",
+                "computer-use-grant"
             ]
         );
     }
