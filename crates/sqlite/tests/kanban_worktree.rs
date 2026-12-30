@@ -66,7 +66,10 @@ impl GitRunner for FakeGit {
             }
             ["rev-parse", "--path-format=absolute", "--git-common-dir"] => {
                 if within_repo {
-                    Ok(GitOutput::ok(format!("{}/.git\n", self.repo.display())))
+                    Ok(GitOutput::ok(format!(
+                        "{}\n",
+                        self.repo.join(".git").display()
+                    )))
                 } else {
                     Ok(GitOutput::failed(128, "not a git repository"))
                 }
@@ -80,13 +83,17 @@ impl GitRunner for FakeGit {
                 if !within_repo {
                     return Ok(GitOutput::failed(128, "not a git repository"));
                 }
-                let common = format!("{}/.git", self.repo.display());
+                let common = self.repo.join(".git");
                 let git_dir = if cwd == self.repo {
                     common.clone()
                 } else {
-                    format!("{}/.git", cwd.display())
+                    cwd.join(".git")
                 };
-                Ok(GitOutput::ok(format!("{git_dir}\n{common}\n")))
+                Ok(GitOutput::ok(format!(
+                    "{}\n{}\n",
+                    git_dir.display(),
+                    common.display()
+                )))
             }
             ["branch", "--show-current"] => {
                 let branch = cwd
