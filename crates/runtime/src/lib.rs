@@ -1106,6 +1106,7 @@ async fn run_turn_core(
                             stored_base = covered;
                             view_base = transcript.len();
                             guard.record_completed_with(used_fallback, feasibility_skip);
+                            guard.reset_micro_state();
                             // The prompt cache is already broken at this boundary: rebuild the
                             // prompt so memory and persona changes reach a long session.
                             if let Some(rebuilt) = tools.rebuild_system_prompt()
@@ -1389,9 +1390,69 @@ async fn run_turn_core(
                     reasoning,
                 };
                 session
-                    .append(&[message])
+                    .append(std::slice::from_ref(&message))
                     .await
                     .map_err(adapter("commit turn"))?;
+                // Upstream `finalize_turn` post-turn micro-compaction: absorb the oldest
+                // uncompacted exchange into the rolling summary. Off by default (each pass
+                // rewrites the prompt prefix), skipped under checkpoint_required, and bounded:
+                // failures never fail the committed turn.
+                if let Some(policy) = &limits.compaction
+                    && policy.micro_compact
+                    && !policy.checkpoint_required
+                {
+                    let mut view = transcript.clone();
+                    view.push(message.clone());
+                    let original_tokens = compaction::estimate_messages_tokens(&view);
+                    let mut micro = compaction::micro::MicroCompaction::new(policy.micro_config());
+                    micro.hydrate_from_guard(&guard);
+                    let session_ref: &mut _ = &mut *session;
+                    let model_ref: &mut _ = &mut *model;
+                    let cancel_ref: &CancellationToken = &cancel;
+                    let deadline_ref = deadline.as_mut();
+                    let outcome = micro
+                        .pass_async(&view, policy, |request| async move {
+                            match summarize_on_route(
+                                session_ref,
+                                model_ref,
+                                SummaryRoute::Configured,
+                                &request.messages,
+                                cancel_ref,
+                                deadline_ref,
+                            )
+                            .await
+                            {
+                                Ok(Ok(text)) => Some(text),
+                                _ => None,
+                            }
+                        })
+                        .await;
+                    if let Some(rewritten) =
+                        compaction::micro::MicroCompaction::outcome_messages(&outcome)
+                        && rewritten != view.as_slice()
+                        && compaction::estimate_messages_tokens(rewritten) < original_tokens
+                    {
+                        let covered = stored_base + (view.len() - view_base);
+                        let record = compaction::Compaction {
+                            covered,
+                            messages: rewritten.to_vec(),
+                        };
+                        // Best effort, like the fork's finalizer: keep the durable view unchanged
+                        // when the store rejects the replacement.
+                        if session.save_compaction(&record).await.is_ok() {
+                            micro.store_into_guard(&mut guard);
+                            persist_guard(session, &guard, &mut saved_guard).await?;
+                        }
+                    } else if matches!(
+                        outcome,
+                        compaction::micro::MicroOutcome::SummarizeFailed { .. }
+                            | compaction::micro::MicroOutcome::ExchangeSkipped { .. }
+                            | compaction::micro::MicroOutcome::Cadence
+                    ) {
+                        micro.store_into_guard(&mut guard);
+                        persist_guard(session, &guard, &mut saved_guard).await?;
+                    }
+                }
                 return Ok(CommittedTurn {
                     session_id: session.id().clone(),
                     response,

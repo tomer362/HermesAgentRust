@@ -3,11 +3,14 @@
 //! gateway shares with the CLI (`background_review`, `session_prompt`, `compaction`).
 #![forbid(unsafe_code)]
 
+pub mod a2a;
 pub mod api_server;
 pub mod approval;
 pub mod authz;
 pub mod background_review;
+pub mod bluebubbles;
 pub mod bot_loop_guard;
+pub mod buzz;
 pub mod chunking;
 pub mod clarify;
 pub mod code_skew;
@@ -24,18 +27,23 @@ pub mod inbound_context;
 pub mod irc;
 pub mod kanban_dispatch;
 pub mod kanban_notify;
+pub mod line;
 pub mod logging;
 pub mod matrix;
 pub mod mattermost;
 pub mod media;
 pub mod messaging;
 pub mod monitoring;
+pub mod msgraph_webhook;
 pub mod ntfy;
 pub mod pairing;
+pub mod photon;
 pub mod platform;
 pub mod platform_lock;
+pub mod platform_support;
 pub mod profile_routing;
 pub mod proxy;
+pub mod raft;
 pub mod registry;
 pub mod router;
 pub mod routes;
@@ -44,6 +52,7 @@ pub mod session_key;
 pub mod session_prompt;
 pub mod settings;
 pub mod signal;
+pub mod simplex;
 pub mod slack;
 pub mod sms;
 pub mod teams;
@@ -51,6 +60,7 @@ pub mod telegram;
 pub mod unauthorized;
 pub mod warning_notifications;
 pub mod webhook;
+pub mod whatsapp_bridge;
 pub mod whatsapp_cloud;
 
 /// Pinned upstream base version reported by gateway compatibility payloads. `HERMES_VERSION`

@@ -236,6 +236,58 @@ fn resolve_with_provider(
     resolve_with(model, base_url, config, false)
 }
 
+/// Summary-call reasoning controls (`_CodexCompletionsAdapter._build_responses_kwargs`): task
+/// `extra_body.reasoning` wins over the model reasoning config; falsy effort falls back to
+/// `medium`, disabled becomes `effort: "none"` where supported, and chat-era OpenAI models get
+/// no reasoning field at all.
+pub(super) fn summary_fields_for_provider(
+    model: &str,
+    base_url: &str,
+    config: Option<&ReasoningConfig>,
+    extra_reasoning: Option<&Value>,
+    is_xai: bool,
+    provider: Option<&str>,
+    router_efforts: Option<&BTreeMap<String, Vec<String>>>,
+) -> (Option<Value>, Vec<&'static str>) {
+    if extra_reasoning.is_none() && config.is_none() {
+        return (None, Vec::new());
+    }
+    let derived;
+    let config = match extra_reasoning {
+        Some(Value::Object(map)) => {
+            let enabled = map.get("enabled").and_then(Value::as_bool) != Some(false);
+            if !enabled {
+                derived = Some(ReasoningConfig::Disabled);
+            } else {
+                let effort = map
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|effort| !effort.is_empty())
+                    .unwrap_or("medium");
+                if effort.eq_ignore_ascii_case("none") {
+                    derived = Some(ReasoningConfig::Disabled);
+                } else {
+                    derived = Some(ReasoningConfig::Effort(effort.to_owned()));
+                }
+            }
+            derived.as_ref()
+        }
+        _ => config,
+    };
+    fields_for_provider(
+        model,
+        base_url,
+        config,
+        is_xai,
+        provider,
+        router_efforts,
+        false,
+        None,
+        false,
+    )
+}
+
 /// Provider/host-aware `enabled` (profile-declared vocabularies applied).
 pub(super) fn enabled_with_provider(
     model: &str,

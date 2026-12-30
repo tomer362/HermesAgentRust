@@ -808,6 +808,15 @@ fn platform_known(name: &str) -> bool {
             | "webhook"
             | "api_server"
             | "local"
+            | "whatsapp"
+            | "line"
+            | "simplex"
+            | "bluebubbles"
+            | "buzz"
+            | "photon"
+            | "raft"
+            | "a2a"
+            | "msgraph_webhook"
     )
 }
 
@@ -825,6 +834,14 @@ const HOME_PLATFORMS: &[&str] = &[
     "irc",
     "google_chat",
     "ntfy",
+    "whatsapp",
+    "line",
+    "simplex",
+    "bluebubbles",
+    "buzz",
+    "photon",
+    "raft",
+    "a2a",
 ];
 
 /// Home channels resolved from the owning profile's `.env`/process env and `config.yaml`
