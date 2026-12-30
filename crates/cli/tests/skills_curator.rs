@@ -729,3 +729,99 @@ fn curator_run_uses_auxiliary_curator_runner_and_dry_run_skips_mutations() {
             .contains("UMBRELLA-BUILDING")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn curator_purge_respects_ttl_lists_dry_run_and_records_rollbackable_ledger_entry() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(
+        profile.join("config.yaml"),
+        "curator:\n  enabled: true\n  stale_after_days: 14\n  archive_after_days: 30\n  archive_ttl_days: 30\n",
+    )
+    .unwrap();
+    let archived = profile.join("skills/.archive/demo");
+    std::fs::create_dir_all(&archived).unwrap();
+    std::fs::write(archived.join("SKILL.md"), SKILL).unwrap();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::open(&archived)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    std::fs::write(
+        profile.join("skills/.usage.json"),
+        serde_json::to_string_pretty(&json!({
+            "demo": {
+                "created_by": "agent",
+                "state": "archived",
+                "archived_at": "2020-01-01T00:00:00+00:00",
+                "created_at": "2020-01-01T00:00:00+00:00"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // TTL 0 (config default / explicit) disables purge with exit code 1.
+    let disabled = cli(&state, &["curator", "purge", "--days", "0"]);
+    assert_eq!(disabled.status.code(), Some(1));
+    assert!(
+        stdout(&disabled).contains("purge disabled"),
+        "{}",
+        stdout(&disabled)
+    );
+
+    let dry = cli(&state, &["curator", "purge", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let text = stdout(&dry);
+    assert!(text.contains("Archived skills older than 30d:"), "{text}");
+    assert!(text.contains("demo"), "{text}");
+    assert!(text.contains("dry run"), "{text}");
+    assert!(archived.join("SKILL.md").is_file());
+
+    let purged = cli(&state, &["curator", "purge", "--yes"]);
+    assert!(
+        purged.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&purged.stderr)
+    );
+    assert!(
+        stdout(&purged).contains("purged 1 archived skill(s)"),
+        "{}",
+        stdout(&purged)
+    );
+    assert!(!archived.exists());
+    let entry = hermes_tools::skill_ledger::list_entries(&profile, Some("demo"), None)
+        .into_iter()
+        .find(|row| row["action"] == "purge")
+        .expect("purge ledger entry");
+    assert_eq!(entry["actor"], "user");
+    assert_eq!(entry["evidence"]["ttl_days"], 30);
+    assert_eq!(entry["after"], json!([]));
+    let entry_id = entry["id"].as_str().unwrap();
+
+    // Purge rows are rollback-able from the content-addressed before blobs.
+    let rolled = cli(&state, &["curator", "rollback", entry_id, "--yes"]);
+    assert!(
+        rolled.status.success(),
+        "stderr={} stdout={}",
+        String::from_utf8_lossy(&rolled.stderr),
+        String::from_utf8_lossy(&rolled.stdout)
+    );
+    let text = stdout(&rolled);
+    assert!(text.contains("files:  1"), "{text}");
+    assert!(text.contains("rolled back entry"), "{text}");
+    assert!(archived.join("SKILL.md").is_file());
+    assert!(
+        std::fs::read_to_string(archived.join("SKILL.md"))
+            .unwrap()
+            .contains("Step one.")
+    );
+}

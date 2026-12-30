@@ -218,14 +218,17 @@ bounded real implementations or explicit refusals.
 
 ## Gaps / bounded behavior
 
-- Audio streaming WebSockets (`/api/audio/speak-stream`, `/api/audio/transcribe-stream`), real
-  warm-up/unload lifecycle for local TTS/STT engines, and full streaming STT capability probing are
-  not ported; leases only track holders and call the injectable warm seam (default no-op).
+- Audio streaming WebSockets (`/api/audio/speak-stream`, `/api/audio/transcribe-stream`) are
+  now ported in `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md` (bounded PCM/STT seams; default
+  live STT remains unavailable). Real warm-up/unload lifecycle for local TTS/STT engines and
+  full streaming STT capability probing remain gaps; leases only track holders and call the
+  injectable warm seam (default no-op).
 - Webapp browser surface gating (`ui_surface == "webapp"`), Webapp window/launch/session/socket
-  tickets, `/api/host-terminal`, `/api/display/ws` RFB bridge, host idle/retirement fences, SSH
-  ownership runtime nonce management and full system stats (memory/disk/load/uptime) remain
-  unported. Web Access omits Portal client registration/bundle building; its owner check rejects
-  cookie sessions rather than a full native-grant model.
+  tickets, `/api/host-terminal`, `/api/display/ws` RFB bridge are now ported in
+  `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md` (bounded seams/gaps there); host
+  idle/retirement fences, SSH ownership runtime nonce management and full system stats
+  (memory/disk/load/uptime) remain unported. Web Access omits Portal client registration/bundle
+  building; its owner check rejects cookie sessions rather than a full native-grant model.
 - Gateway connections: SSH tunnel/remote-serve lifecycle, OAuth access-token refresh/rotation on
   use, token-set undecrypted handling, cross-process store lock contention timing, and importing
   Desktop userData stores are not ported; OAuth route errors are bounded 400/502 distinctions.

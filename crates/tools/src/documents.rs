@@ -13,6 +13,7 @@ mod pdf;
 mod pptx;
 mod rtf;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write as _};
 use std::sync::LazyLock;
@@ -26,6 +27,10 @@ pub const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_XLSX_ROWS_PER_SHEET: usize = 5_000;
 const MAX_XLSX_COLS: usize = 256;
 const MAX_NOTEBOOK_OUTPUT_CHARS: usize = 20_000;
+const MAX_ZIP_ENTRIES: usize = 4_096;
+const MAX_PACKAGE_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_XML_DEPTH: usize = 128;
+const MAX_XML_ELEMENTS: usize = 4_000_000;
 const SQLITE_PREVIEW_ROWS: usize = 5;
 const SQLITE_MAX_TABLES: usize = 200;
 const SQLITE_CELL_CHARS: usize = 80;
@@ -647,22 +652,57 @@ fn extract_notebook(data: &[u8], display_path: &str) -> Result<String, Extractio
 struct ZipArchive<'a> {
     data: &'a [u8],
     entries: BTreeMap<String, (u16, usize, usize, usize)>, // method, compressed offset, csize, usize
+    budget: Cell<usize>,
+}
+
+fn safe_zip_entry_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') || name.starts_with('/') {
+        return false;
+    }
+    if name.len() >= 3 && name.as_bytes()[1] == b':' && name.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
+    }
+    !name
+        .split('/')
+        .any(|segment| segment == ".." || segment.contains('\\'))
 }
 
 impl<'a> ZipArchive<'a> {
     fn open(data: &'a [u8], kind: &str) -> Result<Self, ExtractionError> {
+        Self::open_with_budget(data, kind, MAX_PACKAGE_DECOMPRESSED_BYTES)
+    }
+
+    fn open_with_budget(
+        data: &'a [u8],
+        kind: &str,
+        budget: usize,
+    ) -> Result<Self, ExtractionError> {
         let eocd = find_eocd(data).ok_or_else(|| {
             extraction_error(format!(
                 "Not a valid {kind}: missing end of central directory"
             ))
         })?;
         let total = read_u16(data, eocd + 10).ok_or_else(|| invalid_zip(kind))? as usize;
+        if total > MAX_ZIP_ENTRIES {
+            return Err(extraction_error(format!(
+                "Not a valid {kind}: archive has {total} entries, exceeding the {MAX_ZIP_ENTRIES} entry limit"
+            )));
+        }
         let offset = read_u32(data, eocd + 16).ok_or_else(|| invalid_zip(kind))? as usize;
+        if offset > data.len() {
+            return Err(invalid_zip(kind));
+        }
         let mut cursor = offset;
         let mut entries = BTreeMap::new();
         for _ in 0..total {
             if read_u32(data, cursor) != Some(0x0201_4b50) {
                 return Err(invalid_zip(kind));
+            }
+            let flags = read_u16(data, cursor + 8).ok_or_else(|| invalid_zip(kind))?;
+            if flags & 0x0001 != 0 {
+                return Err(extraction_error(format!(
+                    "Not a valid {kind}: encrypted archive entries are not supported"
+                )));
             }
             let method = read_u16(data, cursor + 10).ok_or_else(|| invalid_zip(kind))?;
             let compressed_size =
@@ -675,24 +715,77 @@ impl<'a> ZipArchive<'a> {
                 read_u16(data, cursor + 32).ok_or_else(|| invalid_zip(kind))? as usize;
             let local_offset =
                 read_u32(data, cursor + 42).ok_or_else(|| invalid_zip(kind))? as usize;
-            let name_start = cursor + 46;
-            let name_end = name_start + name_len;
-            let name = data
+            let name_start = cursor.checked_add(46).ok_or_else(|| invalid_zip(kind))?;
+            let name_end = name_start
+                .checked_add(name_len)
+                .ok_or_else(|| invalid_zip(kind))?;
+            let name_bytes = data
                 .get(name_start..name_end)
                 .ok_or_else(|| invalid_zip(kind))?;
-            let name = String::from_utf8_lossy(name).into_owned();
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            if !safe_zip_entry_name(&name) {
+                return Err(extraction_error(format!(
+                    "Not a valid {kind}: unsafe archive entry name {name:?}"
+                )));
+            }
             if read_u32(data, local_offset) != Some(0x0403_4b50) {
+                return Err(invalid_zip(kind));
+            }
+            let local_flags = read_u16(data, local_offset + 6).ok_or_else(|| invalid_zip(kind))?;
+            if local_flags & 0x0001 != 0 {
+                return Err(extraction_error(format!(
+                    "Not a valid {kind}: encrypted archive entries are not supported"
+                )));
+            }
+            let local_method = read_u16(data, local_offset + 8).ok_or_else(|| invalid_zip(kind))?;
+            if local_method != method {
                 return Err(invalid_zip(kind));
             }
             let local_name_len =
                 read_u16(data, local_offset + 26).ok_or_else(|| invalid_zip(kind))? as usize;
             let local_extra_len =
                 read_u16(data, local_offset + 28).ok_or_else(|| invalid_zip(kind))? as usize;
-            let payload = local_offset + 30 + local_name_len + local_extra_len;
-            entries.insert(name, (method, payload, compressed_size, uncompressed_size));
-            cursor = name_end + extra_len + comment_len;
+            let local_name_start = local_offset
+                .checked_add(30)
+                .ok_or_else(|| invalid_zip(kind))?;
+            let local_name_end = local_name_start
+                .checked_add(local_name_len)
+                .ok_or_else(|| invalid_zip(kind))?;
+            if data.get(local_name_start..local_name_end) != Some(name_bytes) {
+                return Err(invalid_zip(kind));
+            }
+            let payload = local_name_end
+                .checked_add(local_extra_len)
+                .ok_or_else(|| invalid_zip(kind))?;
+            if entries
+                .insert(name, (method, payload, compressed_size, uncompressed_size))
+                .is_some()
+            {
+                return Err(extraction_error(format!(
+                    "Not a valid {kind}: duplicate archive entry"
+                )));
+            }
+            cursor = name_end
+                .checked_add(extra_len)
+                .and_then(|value| value.checked_add(comment_len))
+                .ok_or_else(|| invalid_zip(kind))?;
         }
-        Ok(Self { data, entries })
+        Ok(Self {
+            data,
+            entries,
+            budget: Cell::new(budget),
+        })
+    }
+
+    fn consume_budget(&self, kind: &str, amount: usize) -> Result<(), ExtractionError> {
+        let remaining = self.budget.get();
+        if amount > remaining {
+            return Err(extraction_error(format!(
+                "Not a valid {kind}: archive extraction exceeds the bounded total package size"
+            )));
+        }
+        self.budget.set(remaining - amount);
+        Ok(())
     }
 
     fn read(&self, name: &str, kind: &str) -> Result<Vec<u8>, ExtractionError> {
@@ -700,9 +793,12 @@ impl<'a> ZipArchive<'a> {
         else {
             return Err(extraction_error(format!("Missing {name}")));
         };
+        let end = payload
+            .checked_add(compressed_size)
+            .ok_or_else(|| invalid_zip(kind))?;
         let raw = self
             .data
-            .get(payload..payload + compressed_size)
+            .get(payload..end)
             .ok_or_else(|| invalid_zip(kind))?;
         if uncompress_size_bounded(uncompressed_size).is_none() {
             return Err(extraction_error(format!(
@@ -719,6 +815,7 @@ impl<'a> ZipArchive<'a> {
                         "Not a valid {kind}: entry exceeds the bounded package part size"
                     )));
                 }
+                self.consume_budget(kind, raw.len())?;
                 Ok(raw.to_vec())
             }
             8 => {
@@ -732,6 +829,7 @@ impl<'a> ZipArchive<'a> {
                         "Not a valid {kind}: entry exceeds the bounded package part size"
                     )));
                 }
+                self.consume_budget(kind, decoded.len())?;
                 Ok(decoded)
             }
             _ => Err(extraction_error(format!(
@@ -828,6 +926,7 @@ impl<'a> XmlParser<'a> {
     fn parse(mut self) -> Result<Element, ExtractionError> {
         let mut stack: Vec<Element> = Vec::new();
         let mut root = None;
+        let mut elements_seen = 0usize;
         while let Some(markup) = self.source[self.position..].find('<') {
             let start = self.position + markup;
             if start > self.position {
@@ -896,6 +995,10 @@ impl<'a> XmlParser<'a> {
                 } else {
                     tag
                 };
+                elements_seen = elements_seen.saturating_add(1);
+                if elements_seen > MAX_XML_ELEMENTS {
+                    return Err(xml_error("too many elements"));
+                }
                 let element = parse_start_tag(body)?;
                 if self_closing {
                     if let Some(parent) = stack.last_mut() {
@@ -905,6 +1008,9 @@ impl<'a> XmlParser<'a> {
                         break;
                     }
                 } else {
+                    if stack.len() >= MAX_XML_DEPTH {
+                        return Err(xml_error("nesting too deep"));
+                    }
                     stack.push(element);
                 }
             }
@@ -1632,6 +1738,62 @@ mod tests {
                 .0
                 .contains("Not a valid XLSX")
         );
+    }
+
+    #[test]
+    fn archive_guards_reject_encryption_traversal_entry_floods_and_bombs() {
+        let zip = zip_stored(&[("word/document.xml", b"<w:document/>")]);
+        let central = zip
+            .windows(4)
+            .position(|window| window == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        let mut encrypted = zip.clone();
+        encrypted[central + 8] = 1;
+        let error = extract_docx(&encrypted).unwrap_err().0;
+        assert!(error.contains("encrypted"), "{error}");
+
+        let traversal = zip_stored(&[("../evil.xml", b"<x/>")]);
+        let error = extract_docx(&traversal).unwrap_err().0;
+        assert!(error.contains("unsafe archive entry name"), "{error}");
+
+        let names: Vec<String> = (0..=MAX_ZIP_ENTRIES)
+            .map(|index| format!("word/x{index}.xml"))
+            .collect();
+        let files: Vec<(&str, &[u8])> =
+            names.iter().map(|name| (name.as_str(), &b""[..])).collect();
+        let flooded = zip_stored(&files);
+        let error = extract_docx(&flooded).unwrap_err().0;
+        assert!(error.contains("entry limit"), "{error}");
+
+        let budget_zip = zip_stored(&[("word/document.xml", b"0123456789")]);
+        let archive = ZipArchive::open_with_budget(&budget_zip, "DOCX", 4).unwrap();
+        let error = archive.read("word/document.xml", "DOCX").unwrap_err().0;
+        assert!(error.contains("bounded total package size"), "{error}");
+
+        // A declared uncompressed size past the per-part cap is rejected before inflating.
+        let mut header_bomb = zip_stored(&[("word/document.xml", b"ok")]);
+        let central = header_bomb
+            .windows(4)
+            .position(|window| window == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        let oversized = (MAX_DOCUMENT_BYTES as u32 + 1).to_le_bytes();
+        header_bomb[central + 24..central + 28].copy_from_slice(&oversized);
+        let error = extract_docx(&header_bomb).unwrap_err().0;
+        assert!(error.contains("bounded package part size"), "{error}");
+    }
+
+    #[test]
+    fn xml_parser_rejects_deep_nesting_and_mismatched_tags() {
+        let nested = format!(
+            "<w:document xmlns:w=\"x\">{}{}</w:document>",
+            "<w:p>".repeat(MAX_XML_DEPTH + 2),
+            "</w:p>".repeat(MAX_XML_DEPTH + 2)
+        );
+        let error = parse_xml(nested.as_bytes(), "word/document.xml")
+            .unwrap_err()
+            .0;
+        assert!(error.contains("nesting too deep"), "{error}");
+        assert!(parse_xml(b"<a><b></a></b>", "x.xml").is_err());
     }
 
     #[test]

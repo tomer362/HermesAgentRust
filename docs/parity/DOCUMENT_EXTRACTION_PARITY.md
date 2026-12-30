@@ -45,6 +45,19 @@ through `read_file.rs`, `search_files/content.rs`, `directory.rs` and
   fallback for minimal BIFF files), and PowerPoint `.ppt`/`.pps`/`.pot` text
   atoms.
 
+## Package safety and parser bounds
+
+- OOXML/ODF/EPUB ZIP reading (`documents.rs` `ZipArchive`) caps the central directory at
+  4,096 entries, rejects encrypted entries and duplicate/unsafe names (absolute, drive-letter,
+  traversal, NUL/backslash segments), verifies local headers match central-directory
+  method/name, uses checked offset arithmetic, and enforces both the 50 MB per-part cap and a
+  256 MiB package-wide decompressed budget so repeated part reads cannot inflate a zip bomb.
+  The shared XML parser caps nesting depth (128) and total elements (4,000,000) before any
+  recursive extractor walk. Legacy CFB reading caps directory entries and FAT sectors, and PDF
+  object parsing bounds direct plus object-stream objects at 200,000.
+- `documents.rs` unit tests cover encrypted-entry refusal, traversal names, entry floods,
+  package decompression budgets, declared-size bombs, deep XML nesting and mismatched tags.
+
 ## Converter seam and metadata
 
 `DocumentConverter` is the injectable seam for optional/legacy converters.

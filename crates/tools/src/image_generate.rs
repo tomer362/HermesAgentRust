@@ -138,6 +138,8 @@ impl ImageGenerate {
         } else {
             provider.clone()
         };
+        let mut declared_controls: Vec<String> = Vec::new();
+        let mut style_source_role = false;
         let (can_edit, max_refs, supports_upscale, lead) = match schema_provider.as_str() {
             "openai" => (
                 true,
@@ -193,6 +195,19 @@ impl ImageGenerate {
                         .get("supports_upscale")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    declared_controls = capabilities
+                        .get("creative_controls")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    style_source_role =
+                        capabilities.get("source_image_role").and_then(Value::as_str) == Some("style");
                     let lead = if can_edit {
                         "Generate or edit images with the configured provider. Pass image_url to edit / transform an existing image. Use this rather than calling image APIs or scripts directly. Returns the result in the `image` field — a URL or an absolute file path; reference it in your response using the current platform's file-delivery convention."
                     } else {
@@ -226,7 +241,11 @@ impl ImageGenerate {
         if can_edit {
             properties.insert(
                 "image_url".to_owned(),
-                json!({"type": "string", "description": "Source image to edit/transform (image-to-image). A public URL or an absolute local file path from the conversation. Omit for text-to-image."}),
+                json!({"type": "string", "description": if style_source_role {
+                    "Style reference: its look is copied, the image itself is not edited. A public URL or an absolute local file path. Describe the subject in the prompt. Omit for text-to-image."
+                } else {
+                    "Source image to edit/transform (image-to-image). A public URL or an absolute local file path from the conversation. Omit for text-to-image."
+                }}),
             );
             if max_refs > 1 {
                 properties.insert(
@@ -268,6 +287,12 @@ impl ImageGenerate {
                 "resolution".to_owned(),
                 json!({"type": "string", "enum": ["1K", "2K"], "description": "Krea 3 output resolution."}),
             );
+        } else {
+            for control in declared_controls {
+                if let Some(property) = creative_control_property(&control) {
+                    properties.insert(control, property);
+                }
+            }
         }
         json!({
             "name": TOOL,
@@ -1075,7 +1100,9 @@ fn static_error_type(error_type: &str) -> &'static str {
         "modality_unsupported" => "modality_unsupported",
         "empty_response" => "empty_response",
         "io_error" => "io_error",
-        "no_model" | "no_model_available" => "no_model",
+        "no_model" => "no_model",
+        "no_model_available" => "no_model_available",
+        "missing_dependency" => "missing_dependency",
         "timeout" => "timeout",
         "connection_error" => "connection_error",
         "job_failed" => "job_failed",
@@ -1088,6 +1115,45 @@ struct ManagedFalRequest {
     base_url: String,
     api_key: Option<String>,
     managed: bool,
+}
+
+fn creative_control_property(name: &str) -> Option<Value> {
+    Some(match name {
+        "creativity" => json!({
+            "type": "string",
+            "enum": ["raw", "low", "medium", "high"],
+            "description": "Prompt expansion: raw (none), low, medium or high."
+        }),
+        "thinking" => json!({
+            "type": "string",
+            "enum": ["fast", "high"],
+            "description": "How much the model plans before generating: fast (default) or high for complex multi-step edits."
+        }),
+        "resolution" => json!({
+            "type": "string",
+            "enum": ["1K", "2K"],
+            "description": "Output size: 1K (default) or 2K when small text or fine detail matters."
+        }),
+        "intensity" => json!({
+            "type": "integer",
+            "minimum": -100,
+            "maximum": 100,
+            "description": "Style intensity, -100 muted to 100 highly stylized. 0 neutral."
+        }),
+        "complexity" => json!({
+            "type": "integer",
+            "minimum": -100,
+            "maximum": 100,
+            "description": "Composition density, -100 minimal to 100 dense. 0 neutral."
+        }),
+        "movement" => json!({
+            "type": "integer",
+            "minimum": -100,
+            "maximum": 100,
+            "description": "Motion in the scene, -100 static to 100 dynamic. 0 neutral."
+        }),
+        _ => return None,
+    })
 }
 
 fn normalize_aspect(value: &str) -> String {

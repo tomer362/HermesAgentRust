@@ -7,8 +7,8 @@
 //! (`video_gen.<provider>.base_url` / provider env vars) for loopback tests.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hermes_config::media::VideoGenConfig;
 use serde_json::{Map, Value, json};
@@ -29,13 +29,59 @@ const DEFAULT_FAL_BASE_URL: &str = "https://queue.fal.run";
 const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const MAX_INLINE_IMAGE_CHARS: usize = 3_500_000;
+const OPENROUTER_REFERER: &str = "https://github.com/NousResearch/hermes-agent";
+const OPENROUTER_TITLE: &str = "Hermes Agent";
+const OPENROUTER_CATALOG_TTL_SECS: f64 = 300.0;
+const OPENROUTER_MAX_REFERENCE_IMAGES: usize = 3;
+const OPENROUTER_MAX_VIDEO_BYTES: usize = 200 * 1024 * 1024;
+const OPENROUTER_ALL_ASPECT_RATIOS: [&str; 9] = [
+    "16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9", "9:21",
+];
+const OPENROUTER_RESOLUTION_HEIGHTS: [(&str, i64); 8] = [
+    ("480p", 480),
+    ("540p", 540),
+    ("720p", 720),
+    ("768p", 768),
+    ("1080p", 1080),
+    ("1K", 1024),
+    ("2K", 1440),
+    ("4K", 2160),
+];
+const OPENROUTER_DEFAULT_MODEL: &str = "minimax/hailuo-3-max";
 
 const GENERIC_DESCRIPTION: &str = "Generate video from text, a still image or reference images (configured model). Pass `image_url` to animate an image or `reference_image_urls` for reference-to-video. Video edit/extend workflows are not part of this unified surface; use a dedicated provider-specific tool when one is available. The backend and model family are user-configured via `hermes tools` → Video Generation; the agent does not pick them. Long-running generations may take 30 seconds to several minutes — the call blocks until the video is ready. Returns the result in the `video` field — either an HTTP URL or an absolute file path; reference it in your response using the current platform's file-delivery convention.";
+
+#[derive(Clone, Debug, PartialEq)]
+struct OpenRouterVideoEntry {
+    id: String,
+    name: Option<String>,
+    supported_durations: Vec<i64>,
+    supported_resolutions: Vec<String>,
+    supported_aspect_ratios: Vec<String>,
+    supported_frame_images: Vec<String>,
+    generate_audio: bool,
+    seed: bool,
+}
+
+#[derive(Clone)]
+struct OpenRouterCatalogCache {
+    entries: Vec<OpenRouterVideoEntry>,
+    fetched_at: f64,
+}
+
+fn system_now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
 
 pub struct VideoGenerate {
     profile: PathBuf,
     providers: Arc<MediaProviderRegistry>,
     managed_gateway: Arc<dyn ManagedGateway>,
+    openrouter_catalog: Arc<Mutex<Option<OpenRouterCatalogCache>>>,
+    clock: Arc<dyn Fn() -> f64 + Send + Sync>,
 }
 
 impl VideoGenerate {
@@ -44,6 +90,8 @@ impl VideoGenerate {
             profile: profile.to_owned(),
             providers: Arc::new(MediaProviderRegistry::new()),
             managed_gateway: Arc::new(EnvManagedGateway),
+            openrouter_catalog: Arc::new(Mutex::new(None)),
+            clock: Arc::new(system_now_secs),
         }
     }
 
@@ -52,6 +100,8 @@ impl VideoGenerate {
             profile: self.profile.clone(),
             providers,
             managed_gateway: Arc::clone(&self.managed_gateway),
+            openrouter_catalog: Arc::clone(&self.openrouter_catalog),
+            clock: Arc::clone(&self.clock),
         }
     }
 
@@ -60,6 +110,8 @@ impl VideoGenerate {
             profile: self.profile.clone(),
             providers: Arc::clone(&self.providers),
             managed_gateway: gateway,
+            openrouter_catalog: Arc::clone(&self.openrouter_catalog),
+            clock: Arc::clone(&self.clock),
         }
     }
 
@@ -72,6 +124,19 @@ impl VideoGenerate {
             profile: self.profile.clone(),
             providers,
             managed_gateway: gateway,
+            openrouter_catalog: Arc::clone(&self.openrouter_catalog),
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
+    /// Inject the OpenRouter catalog cache clock (deterministic TTL tests).
+    pub fn with_clock(&self, clock: Arc<dyn Fn() -> f64 + Send + Sync>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            openrouter_catalog: Arc::clone(&self.openrouter_catalog),
+            clock,
         }
     }
 
@@ -208,13 +273,92 @@ impl VideoGenerate {
     }
 
     fn capabilities_for(&self, config: &VideoGenConfig, provider: &str) -> Capabilities {
-        if matches!(provider, "fal" | "xai" | "openrouter") {
+        if matches!(provider, "fal" | "xai") {
             return capabilities(config, &self.profile, provider);
+        }
+        if provider == "openrouter" {
+            let model = configured_model(config, &self.profile, "openrouter");
+            return openrouter_capabilities(self.sync_openrouter_entry(&model).as_ref());
         }
         if let Some(provider_impl) = self.providers.video(provider) {
             return capabilities_from_value(&provider_impl.capabilities());
         }
         capabilities(config, &self.profile, provider)
+    }
+
+    fn cached_openrouter_entries(&self) -> Option<Vec<OpenRouterVideoEntry>> {
+        let guard = self
+            .openrouter_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .map(|cache| cache.entries.clone())
+            .filter(|entries| !entries.is_empty())
+    }
+
+    fn sync_openrouter_entry(&self, model: &str) -> Option<OpenRouterVideoEntry> {
+        self.cached_openrouter_entries()
+            .and_then(|entries| openrouter_entry(&entries, model))
+            .or_else(|| openrouter_entry(&openrouter_fallback_catalog(), model))
+    }
+
+    async fn load_openrouter_entries(&self, base_url: &str) -> Vec<OpenRouterVideoEntry> {
+        let now = (self.clock)();
+        if let Some(entries) = {
+            let guard = self
+                .openrouter_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.as_ref().and_then(|cache| {
+                (now - cache.fetched_at < OPENROUTER_CATALOG_TTL_SECS && !cache.entries.is_empty())
+                    .then(|| cache.entries.clone())
+            })
+        } {
+            return entries;
+        }
+        let entries = match self.fetch_openrouter_catalog(base_url).await {
+            Ok(entries) if !entries.is_empty() => entries,
+            _ => return openrouter_fallback_catalog(),
+        };
+        let mut guard = self
+            .openrouter_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(OpenRouterCatalogCache {
+            entries: entries.clone(),
+            fetched_at: now,
+        });
+        entries
+    }
+
+    async fn fetch_openrouter_catalog(
+        &self,
+        base_url: &str,
+    ) -> Result<Vec<OpenRouterVideoEntry>, String> {
+        let client = http_client(5, Duration::from_secs(10)).map_err(|(error, _)| error)?;
+        let url = format!("{base_url}/videos/models");
+        let (status, bytes, _) =
+            openrouter_get(&client, &url, None, media::MAX_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "OpenRouter video catalog failed (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&bytes)
+            ));
+        }
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "OpenRouter video catalog was not valid JSON".to_owned())?;
+        Ok(parse_openrouter_catalog(&parsed))
+    }
+
+    async fn openrouter_entry_for(
+        &self,
+        base_url: &str,
+        model: &str,
+    ) -> Option<OpenRouterVideoEntry> {
+        let entries = self.load_openrouter_entries(base_url).await;
+        openrouter_entry(&entries, model)
     }
 
     pub async fn invoke(&self, arguments: &Value) -> String {
@@ -997,62 +1141,44 @@ impl VideoGenerate {
             ));
         };
         let model = if configured_model.trim().is_empty() {
-            "minimax/hailuo-3-max".to_owned()
+            OPENROUTER_DEFAULT_MODEL.to_owned()
         } else {
             configured_model.trim().to_owned()
         };
+        let catalog_entry = self.openrouter_entry_for(&base_url, &model).await;
         let refs: Vec<String> = reference_image_urls
-            .map(|items| items.iter().take(3).cloned().collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .take(OPENROUTER_MAX_REFERENCE_IMAGES)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
-        let aspect = if COMMON_ASPECT_RATIOS.contains(&aspect_ratio) {
-            aspect_ratio
-        } else {
-            DEFAULT_ASPECT_RATIO
-        };
-        let resolution = if COMMON_RESOLUTIONS.contains(&resolution) {
-            resolution
-        } else {
-            DEFAULT_RESOLUTION
-        };
-        let mut payload = Map::new();
-        payload.insert("model".to_owned(), json!(model));
-        payload.insert("prompt".to_owned(), json!(prompt));
-        payload.insert("aspect_ratio".to_owned(), json!(aspect));
-        payload.insert("resolution".to_owned(), json!(resolution));
-        let used_duration = duration.unwrap_or(8).clamp(1, 30);
-        payload.insert("duration".to_owned(), json!(used_duration));
-        if let Some(url) = image_url {
-            payload.insert(
-                "frame_images".to_owned(),
-                json!([{
-                    "type": "image_url",
-                    "image_url": {"url": url},
-                    "frame_type": "first_frame"
-                }]),
-            );
-        }
-        if !refs.is_empty() {
-            payload.insert(
-                "input_references".to_owned(),
-                json!(
-                    refs.iter()
-                        .map(|url| json!({"type": "image_url", "image_url": {"url": url}}))
-                        .collect::<Vec<_>>()
-                ),
-            );
-        }
-        if let Some(audio) = audio {
-            payload.insert("generate_audio".to_owned(), json!(audio));
-        }
-        if let Some(seed) = seed {
-            payload.insert("seed".to_owned(), json!(seed));
-        }
+        let payload = build_openrouter_payload(
+            catalog_entry.as_ref(),
+            &model,
+            prompt,
+            image_url.as_deref(),
+            &refs,
+            duration,
+            aspect_ratio,
+            resolution,
+            audio,
+            seed,
+        );
+        let response_aspect = payload
+            .get("aspect_ratio")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let response_duration = payload.get("duration").and_then(Value::as_i64).unwrap_or(0);
         let client = http_client(60, Duration::from_secs(120))?;
-        let (status, bytes) = post_json(
+        let (status, bytes, _) = openrouter_post(
             &client,
             &format!("{base_url}/videos"),
             Some(&api_key),
-            &Value::Object(payload),
+            &payload,
         )
         .await
         .map_err(|error| {
@@ -1096,10 +1222,11 @@ impl VideoGenerate {
                     "timeout",
                 ));
             }
-            let (status, bytes) = get_json(
+            let (status, bytes, _) = openrouter_get(
                 &client,
                 &format!("{base_url}/videos/{job_id}"),
                 Some(&api_key),
+                media::MAX_RESPONSE_BYTES,
             )
             .await
             .map_err(|error| (format!("OpenRouter poll failed: {error}"), "api_error"))?;
@@ -1137,14 +1264,19 @@ impl VideoGenerate {
             return Err((message, "job_failed"));
         }
         let content_url = format!("{base_url}/videos/{job_id}/content");
-        let (status, bytes) = get_json(&client, &content_url, Some(&api_key))
-            .await
-            .map_err(|error| {
-                (
-                    format!("OpenRouter video download failed: {error}"),
-                    "api_error",
-                )
-            })?;
+        let (status, bytes, content_type) = openrouter_get(
+            &client,
+            &content_url,
+            Some(&api_key),
+            OPENROUTER_MAX_VIDEO_BYTES,
+        )
+        .await
+        .map_err(|error| {
+            (
+                format!("OpenRouter video download failed: {error}"),
+                "api_error",
+            )
+        })?;
         if !status.is_success() {
             return Err((
                 format!(
@@ -1155,14 +1287,30 @@ impl VideoGenerate {
                 "api_error",
             ));
         }
+        if let Some(content_type) = content_type.as_deref()
+            && !content_type.starts_with("video/")
+        {
+            return Err((
+                format!(
+                    "OpenRouter video download returned non-video content type: {content_type}"
+                ),
+                "api_error",
+            ));
+        }
         if bytes.is_empty() {
             return Err(("Video was empty (0 bytes).".to_owned(), "empty_response"));
         }
         let directory = self.profile.join("cache/generated/videos");
         std::fs::create_dir_all(&directory)
             .map_err(|error| (format!("Could not save video: {error}"), "io_error"))?;
-        let extension = if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        let extension = if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+            || content_type.as_deref() == Some("video/webm")
+        {
             "webm"
+        } else if content_type.as_deref() == Some("video/quicktime") {
+            "mov"
+        } else if content_type.as_deref() == Some("video/x-matroska") {
+            "mkv"
         } else {
             "mp4"
         };
@@ -1170,17 +1318,303 @@ impl VideoGenerate {
         std::fs::write(&path, &bytes)
             .map_err(|error| (format!("Could not save video: {error}"), "io_error"))?;
         let saved = std::fs::canonicalize(&path).unwrap_or(path);
-        Ok(json!({
+        let mut result = json!({
             "success": true,
             "video": saved.display().to_string(),
             "model": model,
             "prompt": prompt,
             "modality": if had_image { "image" } else { "text" },
-            "aspect_ratio": aspect,
-            "duration": used_duration,
+            "aspect_ratio": response_aspect,
+            "duration": response_duration,
             "provider": "openrouter",
             "job_id": job_id
-        }))
+        });
+        if let Some(cost) = job
+            .get("usage")
+            .and_then(|usage| usage.get("cost"))
+            .filter(|cost| !cost.is_null())
+        {
+            result["cost"] = cost.clone();
+        }
+        Ok(result)
+    }
+}
+
+fn openrouter_fallback_catalog() -> Vec<OpenRouterVideoEntry> {
+    vec![OpenRouterVideoEntry {
+        id: OPENROUTER_DEFAULT_MODEL.to_owned(),
+        name: Some("MiniMax: Hailuo 3 Max".to_owned()),
+        supported_durations: (5..=15).collect(),
+        supported_resolutions: vec!["768p".to_owned(), "480p".to_owned()],
+        supported_aspect_ratios: ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        supported_frame_images: vec!["first_frame".to_owned(), "last_frame".to_owned()],
+        generate_audio: false,
+        seed: false,
+    }]
+}
+
+fn parse_openrouter_catalog(data: &Value) -> Vec<OpenRouterVideoEntry> {
+    let Some(entries) = data.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let object = entry.as_object()?;
+            let id = object.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let strings = |key: &str| -> Vec<String> {
+                object
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let durations: Vec<i64> = object
+                .get("supported_durations")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            item.as_i64()
+                                .or_else(|| item.as_f64().map(|value| value as i64))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(OpenRouterVideoEntry {
+                id: id.to_owned(),
+                name: object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                supported_durations: durations,
+                supported_resolutions: strings("supported_resolutions"),
+                supported_aspect_ratios: strings("supported_aspect_ratios"),
+                supported_frame_images: strings("supported_frame_images"),
+                generate_audio: object
+                    .get("generate_audio")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                seed: object.get("seed").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .filter(|entry| !entry.supported_durations.is_empty())
+        .collect()
+}
+
+fn openrouter_entry(entries: &[OpenRouterVideoEntry], model: &str) -> Option<OpenRouterVideoEntry> {
+    entries.iter().find(|entry| entry.id == model).cloned()
+}
+
+fn ratio_value(value: &str) -> Option<f64> {
+    let (width, height) = value.split_once(':')?;
+    let width: f64 = width.trim().parse().ok()?;
+    let height: f64 = height.trim().parse().ok()?;
+    (height != 0.0).then_some(width / height)
+}
+
+fn nearest_duration(value: i64, supported: &[i64]) -> i64 {
+    if supported.is_empty() || supported.contains(&value) {
+        return value;
+    }
+    supported
+        .iter()
+        .copied()
+        .min_by_key(|candidate| ((*candidate - value).abs(), *candidate))
+        .unwrap_or(value)
+}
+
+fn nearest_resolution(value: &str, supported: &[String]) -> String {
+    if supported.is_empty() || supported.iter().any(|candidate| candidate == value) {
+        return value.to_owned();
+    }
+    let height_of = |candidate: &str| -> Option<i64> {
+        OPENROUTER_RESOLUTION_HEIGHTS
+            .iter()
+            .find(|(name, _)| *name == candidate)
+            .map(|(_, height)| *height)
+    };
+    let Some(target) = height_of(value) else {
+        return supported[0].clone();
+    };
+    supported
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| {
+            height_of(candidate).map(|height| ((height - target).abs(), index, candidate))
+        })
+        .min_by_key(|(distance, index, _)| (*distance, *index))
+        .map(|(_, _, candidate)| candidate.clone())
+        .unwrap_or_else(|| supported[0].clone())
+}
+
+fn nearest_aspect_ratio(value: &str, supported: &[String]) -> String {
+    if supported.is_empty() || supported.iter().any(|candidate| candidate == value) {
+        return value.to_owned();
+    }
+    let Some(target) = ratio_value(value) else {
+        return supported[0].clone();
+    };
+    supported
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| {
+            ratio_value(candidate).map(|ratio| ((ratio - target).abs(), index, candidate))
+        })
+        .min_by(|left, right| {
+            left.0
+                .partial_cmp(&right.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.1.cmp(&right.1))
+        })
+        .map(|(_, _, candidate)| candidate.clone())
+        .unwrap_or_else(|| supported[0].clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_openrouter_payload(
+    entry: Option<&OpenRouterVideoEntry>,
+    model: &str,
+    prompt: &str,
+    image_url: Option<&str>,
+    reference_image_urls: &[String],
+    duration: Option<i64>,
+    aspect_ratio: &str,
+    resolution: &str,
+    audio: Option<bool>,
+    seed: Option<i64>,
+) -> Value {
+    let mut payload = Map::new();
+    payload.insert("model".to_owned(), json!(model));
+    payload.insert("prompt".to_owned(), json!(prompt));
+    if !aspect_ratio.trim().is_empty() {
+        let aspect = match entry {
+            Some(entry) => {
+                nearest_aspect_ratio(aspect_ratio.trim(), &entry.supported_aspect_ratios)
+            }
+            None => aspect_ratio.trim().to_owned(),
+        };
+        payload.insert("aspect_ratio".to_owned(), json!(aspect));
+    }
+    if !resolution.trim().is_empty() {
+        let resolution = match entry {
+            Some(entry) => nearest_resolution(resolution.trim(), &entry.supported_resolutions),
+            None => resolution.trim().to_owned(),
+        };
+        payload.insert("resolution".to_owned(), json!(resolution));
+    }
+    if let Some(duration) = duration {
+        let duration = match entry {
+            Some(entry) => nearest_duration(duration, &entry.supported_durations),
+            None => duration,
+        };
+        payload.insert("duration".to_owned(), json!(duration));
+    }
+    if let Some(url) = image_url {
+        payload.insert(
+            "frame_images".to_owned(),
+            json!([{
+                "type": "image_url",
+                "image_url": {"url": url},
+                "frame_type": "first_frame"
+            }]),
+        );
+    }
+    if !reference_image_urls.is_empty() {
+        payload.insert(
+            "input_references".to_owned(),
+            json!(
+                reference_image_urls
+                    .iter()
+                    .take(OPENROUTER_MAX_REFERENCE_IMAGES)
+                    .map(|url| json!({"type": "image_url", "image_url": {"url": url}}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    if let Some(audio) = audio
+        && entry.is_some_and(|entry| entry.generate_audio)
+    {
+        payload.insert("generate_audio".to_owned(), json!(audio));
+    }
+    if let Some(seed) = seed
+        && entry.is_some_and(|entry| entry.seed)
+    {
+        payload.insert("seed".to_owned(), json!(seed));
+    }
+    Value::Object(payload)
+}
+
+fn openrouter_capabilities(entry: Option<&OpenRouterVideoEntry>) -> Capabilities {
+    let Some(entry) = entry else {
+        return Capabilities {
+            modalities: vec!["text", "image"],
+            aspect_ratios: OPENROUTER_ALL_ASPECT_RATIOS
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            resolutions: OPENROUTER_RESOLUTION_HEIGHTS
+                .iter()
+                .map(|(name, _)| (*name).to_owned())
+                .collect(),
+            min_duration: 1,
+            max_duration: 30,
+            supports_audio: true,
+            audio_always_on: false,
+            supports_negative_prompt: false,
+            supports_seed: true,
+            supports_upscale: false,
+            max_reference_images: OPENROUTER_MAX_REFERENCE_IMAGES,
+        };
+    };
+    let mut durations = entry.supported_durations.clone();
+    durations.sort_unstable();
+    Capabilities {
+        modalities: if entry.supported_frame_images.is_empty() {
+            vec!["text"]
+        } else {
+            vec!["text", "image"]
+        },
+        aspect_ratios: if entry.supported_aspect_ratios.is_empty() {
+            OPENROUTER_ALL_ASPECT_RATIOS
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect()
+        } else {
+            entry.supported_aspect_ratios.clone()
+        },
+        resolutions: if entry.supported_resolutions.is_empty() {
+            OPENROUTER_RESOLUTION_HEIGHTS
+                .iter()
+                .map(|(name, _)| (*name).to_owned())
+                .collect()
+        } else {
+            entry.supported_resolutions.clone()
+        },
+        min_duration: durations.first().copied().unwrap_or(1),
+        max_duration: durations.last().copied().unwrap_or(30),
+        supports_audio: entry.generate_audio,
+        audio_always_on: false,
+        supports_negative_prompt: false,
+        supports_seed: entry.seed,
+        supports_upscale: false,
+        max_reference_images: OPENROUTER_MAX_REFERENCE_IMAGES,
     }
 }
 
@@ -1274,6 +1708,8 @@ fn static_video_error_type(error_type: &str) -> &'static str {
         "timeout" => "timeout",
         "job_failed" => "job_failed",
         "no_model" => "no_model",
+        "no_model_available" => "no_model_available",
+        "missing_dependency" => "missing_dependency",
         "too_many_references" => "too_many_references",
         _ => "provider_error",
     }
@@ -1862,6 +2298,64 @@ pub(crate) async fn get_json(
     Ok((status, bytes))
 }
 
+async fn openrouter_post(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+    body: &Value,
+) -> Result<(reqwest::StatusCode, Vec<u8>, Option<String>), String> {
+    let mut request = client
+        .post(url)
+        .header("HTTP-Referer", OPENROUTER_REFERER)
+        .header("X-Title", OPENROUTER_TITLE)
+        .header("x-idempotency-key", uuid::Uuid::new_v4().to_string())
+        .json(body);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.map_err(request_error)?;
+    let status = response.status();
+    let content_type = response_content_type(&response);
+    let bytes = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+    Ok((status, bytes, content_type))
+}
+
+async fn openrouter_get(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+    max_bytes: usize,
+) -> Result<(reqwest::StatusCode, Vec<u8>, Option<String>), String> {
+    let mut request = client
+        .get(url)
+        .header("HTTP-Referer", OPENROUTER_REFERER)
+        .header("X-Title", OPENROUTER_TITLE);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.map_err(request_error)?;
+    let status = response.status();
+    let content_type = response_content_type(&response);
+    let bytes = media::read_body_bounded(response, max_bytes).await?;
+    Ok((status, bytes, content_type))
+}
+
+fn response_content_type(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|value| !value.is_empty())
+}
+
 fn request_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
         "request timed out".to_owned()
@@ -2088,6 +2582,99 @@ mod tests {
         );
         assert_eq!(resolve_family("unknown").0, DEFAULT_FAL_MODEL);
         assert!(resolve_family("ltx-2.5").1.supports_image());
+    }
+
+    #[test]
+    fn openrouter_catalog_parsing_clamps_payload_and_falls_back() {
+        let catalog = parse_openrouter_catalog(&json!({"data": [
+            {
+                "id": "test/video",
+                "name": "Test",
+                "supported_durations": [5, 7],
+                "supported_resolutions": ["480p", "768p"],
+                "supported_aspect_ratios": ["16:9", "1:1"],
+                "supported_frame_images": ["first_frame"],
+                "generate_audio": false,
+                "seed": false
+            },
+            {"id": "edit/only", "supported_durations": []}
+        ]}));
+        assert_eq!(catalog.len(), 1);
+        let entry = &catalog[0];
+        assert_eq!(nearest_duration(6, &entry.supported_durations), 5);
+        assert_eq!(nearest_duration(99, &entry.supported_durations), 7);
+        assert_eq!(
+            nearest_resolution("720p", &entry.supported_resolutions),
+            "768p"
+        );
+        assert_eq!(
+            nearest_resolution("1080p", &entry.supported_resolutions),
+            "768p"
+        );
+        assert_eq!(
+            nearest_aspect_ratio("4:3", &entry.supported_aspect_ratios),
+            "1:1"
+        );
+
+        let payload = build_openrouter_payload(
+            Some(entry),
+            "test/video",
+            "cat",
+            Some("https://x/frame.png"),
+            &["https://x/ref.png".to_owned()],
+            Some(6),
+            "16:9",
+            "720p",
+            Some(true),
+            Some(42),
+        );
+        assert_eq!(payload["duration"], 5);
+        assert_eq!(payload["resolution"], "768p");
+        assert_eq!(payload["aspect_ratio"], "16:9");
+        assert!(payload.get("generate_audio").is_none());
+        assert!(payload.get("seed").is_none());
+
+        // Unknown models pass requests through unclamped so new models work before cache refresh.
+        let unknown = build_openrouter_payload(
+            None,
+            "new/model",
+            "cat",
+            None,
+            &[],
+            Some(12),
+            "21:9",
+            "1080p",
+            Some(true),
+            Some(7),
+        );
+        assert_eq!(unknown["duration"], 12);
+        assert_eq!(unknown["resolution"], "1080p");
+        assert_eq!(unknown["aspect_ratio"], "21:9");
+        assert!(unknown.get("generate_audio").is_none());
+
+        // Default-model fallback snapshot matches the upstream offline snapshot.
+        let fallback = openrouter_fallback_catalog();
+        let default_entry = openrouter_entry(&fallback, OPENROUTER_DEFAULT_MODEL).unwrap();
+        let caps = openrouter_capabilities(Some(&default_entry));
+        assert_eq!((caps.min_duration, caps.max_duration), (5, 15));
+        assert!(!caps.supports_audio);
+        assert!(!caps.supports_seed);
+        assert_eq!(caps.max_reference_images, 3);
+        let payload = build_openrouter_payload(
+            Some(&default_entry),
+            OPENROUTER_DEFAULT_MODEL,
+            "cat",
+            None,
+            &[],
+            Some(20),
+            "16:9",
+            "720p",
+            Some(true),
+            Some(1),
+        );
+        assert_eq!(payload["duration"], 15);
+        assert_eq!(payload["resolution"], "768p");
+        assert!(payload.get("generate_audio").is_none());
     }
 
     #[test]

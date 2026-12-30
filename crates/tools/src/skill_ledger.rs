@@ -504,6 +504,20 @@ pub fn append_entry(
     after: Vec<Value>,
     evidence: Option<Value>,
 ) -> Option<String> {
+    append_entry_with_actor(profile, action, skill, before, after, evidence, None)
+}
+
+/// Append one ledger row with an explicit actor (`"user"`, `"curator"`, `"agent"`); `None`
+/// falls back to the derived actor. Used by CLI purge so the audit row records user action.
+pub fn append_entry_with_actor(
+    profile: &Path,
+    action: &str,
+    skill: &str,
+    before: Vec<Value>,
+    after: Vec<Value>,
+    evidence: Option<Value>,
+    actor: Option<&str>,
+) -> Option<String> {
     append_raw(
         profile,
         action,
@@ -511,7 +525,7 @@ pub fn append_entry(
         before,
         after,
         evidence.unwrap_or_else(|| json!({})),
-        None,
+        actor,
     )
 }
 

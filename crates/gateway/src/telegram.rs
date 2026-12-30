@@ -8,13 +8,20 @@
 //! free-response chats/topics. Outbound: `sendMessage`/media multipart uploads (policy checked),
 //! `editMessageText` with overflow chunking, `sendMessageDraft` streaming drafts,
 //! `setMessageReaction` (+ lifecycle 👀/👍/👎), `sendChatAction` typing, inline-keyboard
-//! approval/slash-confirm/clarify prompts with authorized callback-query handling.
+//! approval/slash-confirm/clarify prompts with authorized callback-query handling, model/choice
+//! pickers (`telegram/pickers.rs`, `picker_labels.rs`), inline-mode command picker
+//! (`telegram/inline_picker.rs`), browser-vault ForceReply code capture (`telegram/vault_code.rs`)
+//! and command-menu registration with lazy forum scopes (`telegram/menu.rs`). MarkdownV2
+//! formatting, albums, webhooks, fallback IPs, the polling watchdog and document text inlining are
+//! implemented in `telegram/{format,album,webhook,network,watchdog}.rs`.
 //!
-//! Remaining gaps: MarkdownV2/rich-message formatting (replies are plain text), albums/media
-//! groups, webhooks, proxies/fallback IPs, the polling stall watchdog, DM topic lanes, inbound
-//! reaction/edit event triggers, and document text inlining.
+//! Remaining gaps: rich-message (`sendRichMessage`) formatting, inbound `edited_message` /
+//! `message_reaction` platform-event triggers, DM topic creation/lane persistence, Telegram
+//! expensive-model confirmation/plan-usage suffix metadata, automatic projection of the CLI
+//! command registry into the configured/injected command menu, and pairing-store-backed callback
+//! authorization.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -37,8 +44,13 @@ use crate::registry::{PlatformEntry, PlatformSource};
 
 mod album;
 mod format;
+mod inline_picker;
 mod interactions;
+mod menu;
 mod network;
+mod picker_labels;
+mod pickers;
+mod vault_code;
 mod watchdog;
 mod webhook;
 pub mod interactions_api {
@@ -46,10 +58,19 @@ pub mod interactions_api {
 }
 use album::{ALBUM_LIMIT, AlbumBuffer};
 use format::markdown_to_markdown_v2;
+pub use inline_picker::{InlineCommand, InlineResult, build_inline_results, filter_catalog};
 use interactions::{
     CallbackAction, CallbackQuery, approval_buttons_for, clarify_buttons, inline_keyboard,
     is_stale_query_error, parse_callback_query, slash_confirm_buttons, truncate_utf16,
 };
+pub use menu::{
+    BotCommand, CommandMenuConfig, MenuCandidate, MenuSource, PriorityMode, TelegramMenuSummary,
+    build_menu_commands,
+};
+pub use pickers::{
+    ChoiceSelectedCallback, ChoiceSelectedFuture, ModelSelectedCallback, ModelSelectedFuture,
+};
+pub use vault_code::{VaultCodeClock, VaultCodeSubmit};
 use watchdog::{PollingWatchdog, WatchdogAction};
 use webhook::TelegramWebhookConfig;
 
@@ -136,6 +157,17 @@ pub struct TelegramPlatform {
     clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
     interaction_decisions: Mutex<Vec<Value>>,
     next_prompt_id: AtomicU64,
+    model_picker_state: Mutex<HashMap<String, pickers::ModelPickerState>>,
+    choice_picker_state: Mutex<HashMap<String, pickers::ChoicePickerState>>,
+    inline_catalog: Mutex<Vec<InlineCommand>>,
+    vault_code_replies: Mutex<HashMap<(String, String), vault_code::CodeReply>>,
+    vault_code_retired: Mutex<VecDeque<((String, String), String)>>,
+    vault_clock_ms: VaultCodeClock,
+    menu_commands_override: Mutex<Option<Vec<MenuCandidate>>>,
+    command_menu_commands: Mutex<Vec<BotCommand>>,
+    menu_fingerprint: Mutex<String>,
+    forum_commands_registered: Mutex<HashSet<String>>,
+    forum_commands_lock: tokio::sync::Mutex<()>,
 }
 
 /// A Bot API failure: `error_code`, `description`, `parameters.retry_after`.
@@ -696,6 +728,17 @@ impl TelegramPlatform {
             clarify_registry: Mutex::default(),
             interaction_decisions: Mutex::default(),
             next_prompt_id: AtomicU64::new(1),
+            model_picker_state: Mutex::default(),
+            choice_picker_state: Mutex::default(),
+            inline_catalog: Mutex::default(),
+            vault_code_replies: Mutex::default(),
+            vault_code_retired: Mutex::default(),
+            vault_clock_ms: vault_code::default_vault_clock(),
+            menu_commands_override: Mutex::default(),
+            command_menu_commands: Mutex::default(),
+            menu_fingerprint: Mutex::default(),
+            forum_commands_registered: Mutex::default(),
+            forum_commands_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -920,6 +963,35 @@ impl TelegramPlatform {
     #[must_use]
     pub fn with_max_download_bytes(mut self, bytes: u64) -> Self {
         self.max_download_bytes = bytes;
+        self
+    }
+
+    /// Inject the inline-mode command catalog (`@bot <query>`); without an injection the
+    /// configured command menu is used.
+    #[must_use]
+    pub fn with_inline_catalog(self, commands: Vec<InlineCommand>) -> Self {
+        *self
+            .inline_catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = commands;
+        self
+    }
+
+    /// Inject the command menu registered on connect / lazily for forum chats.
+    #[must_use]
+    pub fn with_command_menu(self, commands: Vec<(String, String)>) -> Self {
+        *self
+            .menu_commands_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(menu::menu_override(commands));
+        self
+    }
+
+    /// Override the clock used for vault-code prompt expiry (tests / deterministic hosts).
+    #[must_use]
+    pub fn with_vault_clock_ms(mut self, clock: VaultCodeClock) -> Self {
+        self.vault_clock_ms = clock;
         self
     }
 
@@ -1672,6 +1744,9 @@ impl TelegramPlatform {
             .await;
             return true;
         }
+        if self.handle_picker_callback(&query).await {
+            return true;
+        }
         let Some(action) = CallbackAction::parse(&query.data) else {
             self.answer_callback_query(&query.id, None, false).await;
             return false;
@@ -2205,15 +2280,25 @@ impl TelegramPlatform {
             let _ = self.handle_callback_query(update).await;
             return true;
         }
+        if update.get("inline_query").is_some() {
+            self.handle_inline_query(update).await;
+            return true;
+        }
         let Some(message) = update.get("message") else {
             return true;
         };
+        if message.get("text").is_some() && self.consume_vault_code_reply(message).await {
+            return true;
+        }
         let Some(mut event) = message_event(message) else {
             return true;
         };
         let bot = self.bot();
         if !self.should_process_message(message, &event, bot.as_ref()) {
             return true;
+        }
+        if event.source.chat_type == ChatType::Forum {
+            let _ = self.ensure_forum_commands(&event.source.chat_id).await;
         }
         if let Some(bot) = bot.as_ref().filter(|bot| !bot.id.is_empty())
             && message
@@ -2711,6 +2796,10 @@ impl Platform for TelegramPlatform {
             .await
             .context("Telegram deleteWebhook")?;
         }
+        let candidates = self.configured_menu_candidates();
+        if !candidates.is_empty() {
+            let _ = self.set_command_menu_candidates(&candidates).await;
+        }
         Ok(true)
     }
 
@@ -2742,7 +2831,7 @@ impl Platform for TelegramPlatform {
         heartbeat.tick().await;
         loop {
             let allowed_updates = if self.callbacks {
-                json!(["message", "callback_query"])
+                json!(["message", "callback_query", "inline_query"])
             } else {
                 json!(["message"])
             };
