@@ -1,13 +1,37 @@
 //! The user-managed website blocklist, as `tools/website_policy.py` reads it:
 //! `security.website_blocklist` in the profile's `config.yaml` plus optional shared list files.
-//! A malformed config fails open (no policy), so a typo cannot disable every web tool. The policy
-//! is read on every call rather than cached for 30 seconds, so edits apply at once.
+//! A malformed config fails open (no policy), so a typo cannot disable every web tool. The parsed
+//! policy is cached per profile for 30 seconds (`Policy::load_cached`, used by the web tools);
+//! `Policy::load` stays uncached for direct callers/tests.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use hermes_config::web::WebsiteBlocklist;
 use serde_json::{Value, json};
+
+/// How long a parsed policy stays cached (`_CACHE_TTL_SECONDS`).
+pub const CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+enum CachedPolicy {
+    Disabled,
+    Enabled(Policy),
+}
+
+static POLICY_CACHE: LazyLock<Mutex<HashMap<PathBuf, (Instant, CachedPolicy)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Drop every cached policy (tests/config changes).
+#[cfg(test)]
+pub(crate) fn clear_cache() {
+    POLICY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
 
 /// One normalized blocklist rule and where it came from (`config` or a shared file path).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,11 +150,48 @@ impl Policy {
         })
     }
 
-    /// Load the profile's policy; any config error fails open.
+    /// Load the profile's policy without caching; any config error fails open.
     pub fn load(profile: &Path) -> Option<Self> {
-        let source = crate::profile_config::read_config(profile).ok()?;
-        let list = WebsiteBlocklist::parse(&source).ok()?;
-        Self::from_blocklist(&list, profile)
+        Self::load_uncached(profile).ok().flatten()
+    }
+
+    fn load_uncached(profile: &Path) -> Result<Option<Self>, ()> {
+        let source = crate::profile_config::read_config(profile).map_err(|_| ())?;
+        let list = WebsiteBlocklist::parse(&source).map_err(|_| ())?;
+        Ok(Self::from_blocklist(&list, profile))
+    }
+
+    /// Load the profile's policy through the shared 30-second cache. Malformed configs are
+    /// never cached, so a fixed config takes effect immediately.
+    pub fn load_cached(profile: &Path) -> Option<Self> {
+        Self::load_cached_at(profile, Instant::now())
+    }
+
+    pub(super) fn load_cached_at(profile: &Path, now: Instant) -> Option<Self> {
+        let key = std::fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf());
+        {
+            let cache = POLICY_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((stored_at, entry)) = cache.get(&key)
+                && now.saturating_duration_since(*stored_at) < CACHE_TTL
+            {
+                return match entry {
+                    CachedPolicy::Disabled => None,
+                    CachedPolicy::Enabled(policy) => Some(policy.clone()),
+                };
+            }
+        }
+        let loaded = Self::load_uncached(profile).ok()?;
+        let entry = match &loaded {
+            Some(policy) => CachedPolicy::Enabled(policy.clone()),
+            None => CachedPolicy::Disabled,
+        };
+        POLICY_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, (now, entry));
+        loaded
     }
 
     /// `None` when the URL is allowed, else the matching rule.
@@ -403,5 +464,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(Policy::load(dir.path()).unwrap(), policy(&["a.com"]));
+    }
+
+    #[test]
+    fn cached_policy_is_profile_scoped_and_refreshes_after_ttl() {
+        clear_cache();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let disabled = "security:\n  website_blocklist:\n    enabled: false\n";
+        let second_yaml =
+            "security:\n  website_blocklist:\n    enabled: true\n    domains: [blocked.test]\n";
+        std::fs::write(first.path().join("config.yaml"), disabled).unwrap();
+        std::fs::write(second.path().join("config.yaml"), second_yaml).unwrap();
+        let t0 = Instant::now();
+        assert!(Policy::load_cached_at(first.path(), t0).is_none());
+        assert_eq!(
+            Policy::load_cached_at(second.path(), t0).unwrap(),
+            policy(&["blocked.test"])
+        );
+        let edited =
+            "security:\n  website_blocklist:\n    enabled: true\n    domains: [bad.test]\n";
+        std::fs::write(first.path().join("config.yaml"), edited).unwrap();
+        let before_ttl = t0 + Duration::from_secs(29);
+        assert!(
+            Policy::load_cached_at(first.path(), before_ttl).is_none(),
+            "a fresh cached disabled policy must not re-read within the TTL"
+        );
+        assert!(
+            Policy::load_cached_at(second.path(), before_ttl)
+                .unwrap()
+                .check("https://blocked.test")
+                .is_some()
+        );
+        let after_ttl = t0 + CACHE_TTL + Duration::from_secs(1);
+        assert_eq!(
+            Policy::load_cached_at(first.path(), after_ttl).unwrap(),
+            policy(&["bad.test"])
+        );
+
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::write(
+            broken.path().join("config.yaml"),
+            "security:\n  website_blocklist:\n    enabled: true\n    domains: oops\n",
+        )
+        .unwrap();
+        assert!(Policy::load_cached_at(broken.path(), t0).is_none());
+        std::fs::write(
+            broken.path().join("config.yaml"),
+            "security:\n  website_blocklist:\n    enabled: true\n    domains: [fixed.test]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Policy::load_cached_at(broken.path(), t0).unwrap(),
+            policy(&["fixed.test"]),
+            "malformed configs must not populate the cache"
+        );
+        clear_cache();
     }
 }

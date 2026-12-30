@@ -8,8 +8,12 @@
 //! identity is scrubbed while preserving the inheritance fence marker, DB/board location and
 //! the upstream `HERMES_DELEGATED_CHILD_CONTEXT` marker.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use hermes_config::code_execution::ExecutionMode;
 
@@ -319,18 +323,18 @@ where
     scrubbed
 }
 
-pub(crate) fn find_on_path(names: &[&str]) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+fn find_on_path_in(names: &[&str], path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let path = path_var?;
     for dir in std::env::split_paths(&path) {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if executable_file(&candidate) {
                 return Some(candidate);
             }
             #[cfg(windows)]
             {
                 let exe = dir.join(format!("{name}.exe"));
-                if exe.is_file() {
+                if executable_file(&exe) {
                     return Some(exe);
                 }
             }
@@ -339,12 +343,110 @@ pub(crate) fn find_on_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn project_interpreter() -> Option<PathBuf> {
+pub(crate) fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+    find_on_path_in(names, std::env::var_os("PATH").as_deref())
+}
+
+fn executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Upstream's Python 3.8+ interpreter probe (the RPC stubs need 3.8+).
+const PYTHON_VERSION_PROBE: &str = "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)";
+const PYTHON_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+static PYTHON_PROBE_CACHE: LazyLock<Mutex<HashMap<PathBuf, bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Run `python -c` with a bounded wait. `None` means the interpreter could not be
+/// spawned or timed out (transient; retried next call); `Some(false)` is a real
+/// compatibility verdict.
+fn spawn_python_probe(path: &Path) -> Option<bool> {
+    let mut command = std::process::Command::new(path);
+    command
+        .arg("-c")
+        .arg(PYTHON_VERSION_PROBE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + PYTHON_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                // Production-only bounded wait; tests inject a deterministic probe.
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn probe_cached_with(
+    cache: &Mutex<HashMap<PathBuf, bool>>,
+    path: &Path,
+    probe: &dyn Fn(&Path) -> Option<bool>,
+) -> Option<bool> {
+    if let Some(value) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+        .copied()
+    {
+        return Some(value);
+    }
+    let outcome = probe(path)?;
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.to_path_buf(), outcome);
+    Some(outcome)
+}
+
+fn python_probe(path: &Path) -> Option<bool> {
+    probe_cached_with(&PYTHON_PROBE_CACHE, path, &spawn_python_probe)
+}
+
+fn project_interpreter_with(
+    env: &dyn Fn(&str) -> Option<String>,
+    probe: &dyn Fn(&Path) -> Option<bool>,
+) -> Option<PathBuf> {
     for variable in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
-        let Some(prefix) = std::env::var_os(variable) else {
+        let Some(raw) = env(variable) else {
             continue;
         };
-        let prefix = PathBuf::from(prefix);
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let prefix = PathBuf::from(raw);
         let candidates = if cfg!(windows) {
             vec![
                 prefix.join("Scripts").join("python.exe"),
@@ -356,16 +458,27 @@ fn project_interpreter() -> Option<PathBuf> {
                 prefix.join("bin").join("python3"),
             ]
         };
-        if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
-            return Some(found);
+        for candidate in candidates {
+            if !executable_file(&candidate) {
+                continue;
+            }
+            if probe(&candidate).unwrap_or(false) {
+                return Some(candidate);
+            }
+            // A broken or Python < 3.8 project interpreter falls back immediately;
+            // an unrelated CONDA_PREFIX must not replace it.
+            return None;
         }
     }
     None
 }
 
-pub(crate) fn resolve_python(
+fn resolve_python_with(
     mode: ExecutionMode,
     override_path: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+    path_lookup: &dyn Fn(&[&str]) -> Option<PathBuf>,
+    probe: &dyn Fn(&Path) -> Option<bool>,
 ) -> Result<PathBuf, String> {
     if let Some(path) = override_path {
         if path.is_file() {
@@ -377,14 +490,27 @@ pub(crate) fn resolve_python(
         ));
     }
     let interpreter = if mode == ExecutionMode::Project {
-        project_interpreter()
+        project_interpreter_with(env, probe)
     } else {
         None
     }
-    .or_else(|| find_on_path(&["python3", "python"]));
+    .or_else(|| path_lookup(&["python3", "python"]));
     interpreter.ok_or_else(|| {
         "Python 3 is not available in the local terminal environment. Install Python to use execute_code.".to_owned()
     })
+}
+
+pub(crate) fn resolve_python(
+    mode: ExecutionMode,
+    override_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    resolve_python_with(
+        mode,
+        override_path,
+        &|name| std::env::var(name).ok(),
+        &find_on_path,
+        &python_probe,
+    )
 }
 
 #[cfg(test)]
@@ -583,5 +709,140 @@ mod tests {
         assert_eq!(scrubbed.get("GOPATH").map(String::as_str), Some("/go"));
         assert!(!scrubbed.contains_key("GOROOT"));
         assert!(!scrubbed.contains_key("NODE_AUTH_TOKEN"));
+    }
+
+    fn fake_python(root: &Path) -> PathBuf {
+        let path = if cfg!(windows) {
+            root.join("Scripts").join("python.exe")
+        } else {
+            root.join("bin").join("python")
+        };
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn project_interpreter_uses_a_passing_python38_probe_and_falls_back_otherwise() {
+        let temporary = tempfile::tempdir().unwrap();
+        let venv = temporary.path().join("venv");
+        let candidate = fake_python(&venv);
+        let fallback = PathBuf::from("/system/python3");
+        let env = |name: &str| (name == "VIRTUAL_ENV").then(|| venv.to_string_lossy().into_owned());
+        let lookup = |_: &[&str]| Some(fallback.clone());
+
+        let usable = |_: &Path| Some(true);
+        assert_eq!(
+            resolve_python_with(ExecutionMode::Project, None, &env, &lookup, &usable).unwrap(),
+            candidate
+        );
+        assert_eq!(
+            resolve_python_with(ExecutionMode::Strict, None, &env, &lookup, &usable).unwrap(),
+            fallback,
+            "strict mode ignores the project interpreter"
+        );
+
+        let incompatible = |_: &Path| Some(false);
+        assert_eq!(
+            resolve_python_with(ExecutionMode::Project, None, &env, &lookup, &incompatible)
+                .unwrap(),
+            fallback
+        );
+        let broken = |_: &Path| None;
+        assert_eq!(
+            resolve_python_with(ExecutionMode::Project, None, &env, &lookup, &broken).unwrap(),
+            fallback
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let uncalled = |_: &Path| panic!("non-executable candidates must not be probed");
+            assert_eq!(
+                resolve_python_with(ExecutionMode::Project, None, &env, &lookup, &uncalled)
+                    .unwrap(),
+                fallback
+            );
+        }
+    }
+
+    #[test]
+    fn broken_venv_does_not_fall_through_to_conda_and_override_error_is_unchanged() {
+        let temporary = tempfile::tempdir().unwrap();
+        let venv = temporary.path().join("venv");
+        let conda = temporary.path().join("conda");
+        let _ = fake_python(&venv);
+        let conda_python = fake_python(&conda);
+        let fallback = PathBuf::from("/system/python3");
+        let env = |name: &str| match name {
+            "VIRTUAL_ENV" => Some(venv.to_string_lossy().into_owned()),
+            "CONDA_PREFIX" => Some(conda.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let lookup = |_: &[&str]| Some(fallback.clone());
+        let rejected = |path: &Path| {
+            assert_ne!(
+                path, conda_python,
+                "CONDA_PREFIX must not replace a broken venv"
+            );
+            Some(false)
+        };
+        assert_eq!(
+            resolve_python_with(ExecutionMode::Project, None, &env, &lookup, &rejected).unwrap(),
+            fallback
+        );
+        let error = resolve_python_with(
+            ExecutionMode::Project,
+            Some(Path::new("/missing/python")),
+            &env,
+            &lookup,
+            &|_| Some(true),
+        )
+        .unwrap_err();
+        assert!(error.contains("Python 3 is not available at the configured interpreter"));
+    }
+
+    #[test]
+    fn python_probe_retries_transient_failure_and_caches_real_verdicts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Mutex::new(HashMap::new());
+        let calls = AtomicUsize::new(0);
+        let path = Path::new("/opt/venv/bin/python");
+        let transient_then_usable = |_: &Path| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => None,
+                _ => Some(true),
+            }
+        };
+        assert_eq!(
+            probe_cached_with(&cache, path, &transient_then_usable),
+            None
+        );
+        assert_eq!(
+            probe_cached_with(&cache, path, &transient_then_usable),
+            Some(true)
+        );
+        assert_eq!(
+            probe_cached_with(&cache, path, &transient_then_usable),
+            Some(true)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let calls = AtomicUsize::new(0);
+        let old = |_: &Path| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(false)
+        };
+        let other = Path::new("/usr/bin/python3");
+        assert_eq!(probe_cached_with(&cache, other, &old), Some(false));
+        assert_eq!(probe_cached_with(&cache, other, &old), Some(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

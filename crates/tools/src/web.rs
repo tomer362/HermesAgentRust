@@ -8,6 +8,7 @@
 mod backends;
 mod cache;
 mod ddgs;
+mod debug;
 mod keyless;
 mod managed;
 pub mod policy;
@@ -126,6 +127,10 @@ pub struct Settings {
     /// xAI Web Search credentials (OAuth auth store or `XAI_API_KEY`).
     pub xai_api_key: Option<String>,
     pub xai_base_url: Option<String>,
+    /// True when `xai_api_key` came from the OAuth store (401 can force-refresh once).
+    pub xai_oauth: bool,
+    /// The selected profile directory (auth/debug/log state); `None` in fixed test settings.
+    pub profile: Option<PathBuf>,
     /// openai-codex OAuth tokens present in the profile auth store.
     pub codex_available: bool,
     /// Nous Tool Gateway credentials / origins (`TOOL_GATEWAY_*`, `web.backend: nous`).
@@ -167,7 +172,7 @@ impl Settings {
             .and_then(|root| crate::profile_config::read_config(root).ok())
             .map(|source| PrivateUrlPolicy::parse(&source))
             .unwrap_or_default();
-        let (xai_api_key, xai_base_url, _xai_oauth) = managed::xai_credentials(profile);
+        let (xai_api_key, xai_base_url, xai_oauth) = managed::xai_credentials(profile);
         Self {
             api_key: read("FIRECRAWL_API_KEY"),
             api_url: read("FIRECRAWL_API_URL"),
@@ -193,11 +198,13 @@ impl Settings {
             ddgs_available: true,
             xai_api_key,
             xai_base_url,
+            xai_oauth,
+            profile: profile.map(Path::to_path_buf),
             codex_available: managed::has_codex_credentials(profile),
             nous_token: managed::nous_token(profile),
             firecrawl_gateway_url: Some(managed::gateway_url("firecrawl")),
             perplexity_gateway_url: Some(managed::gateway_url("perplexity")),
-            policy: profile.and_then(policy::Policy::load),
+            policy: profile.and_then(policy::Policy::load_cached),
             cache_dir: profile.map(cache::cache_dir),
             allow_private: resolve_allow_private(
                 read("HERMES_ALLOW_PRIVATE_URLS").as_deref(),
@@ -236,6 +243,8 @@ pub fn available() -> bool {
 pub struct Web {
     fixed: Option<Settings>,
     profile: Option<PathBuf>,
+    debug: std::sync::Mutex<Option<debug::DebugSession>>,
+    debug_log_dir: Option<PathBuf>,
 }
 
 impl Web {
@@ -243,7 +252,15 @@ impl Web {
         Self {
             fixed: None,
             profile: Some(profile.to_path_buf()),
+            debug: std::sync::Mutex::new(None),
+            debug_log_dir: None,
         }
+    }
+
+    /// Record web-tool debug sessions under `dir` even without `WEB_TOOLS_DEBUG` (tests/embeds).
+    pub fn with_debug_log_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.debug_log_dir = Some(dir.into());
+        self
     }
 
     #[cfg(test)]
@@ -251,6 +268,53 @@ impl Web {
         Self {
             fixed: Some(settings),
             profile: None,
+            debug: std::sync::Mutex::new(None),
+            debug_log_dir: None,
+        }
+    }
+
+    fn debug_enabled(&self) -> bool {
+        if self.debug_log_dir.is_some() {
+            return true;
+        }
+        std::env::var("WEB_TOOLS_DEBUG")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"))
+    }
+
+    fn debug_directory(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.debug_log_dir {
+            return Some(dir.clone());
+        }
+        let profile = self.profile.as_ref().or_else(|| {
+            self.fixed
+                .as_ref()
+                .and_then(|settings| settings.profile.as_ref())
+        })?;
+        Some(profile.join("logs"))
+    }
+
+    fn record_debug(&self, call_name: &str, data: Value) {
+        if !self.debug_enabled() {
+            return;
+        }
+        let Some(dir) = self.debug_directory() else {
+            return;
+        };
+        let mut session = self
+            .debug
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if session.is_none() {
+            *session = Some(debug::DebugSession::new(
+                debug::TOOL_NAME,
+                dir,
+                uuid::Uuid::new_v4().to_string(),
+            ));
+        }
+        if let Some(session) = session.as_mut() {
+            session.log_call(call_name, data);
+            // Best effort, like upstream's DebugSession.save error handling.
+            let _ = session.save();
         }
     }
 
@@ -281,18 +345,67 @@ impl Web {
         if cancelled(cancel) {
             return interrupted_error();
         }
+        let parameters = json!({"query": query, "limit": limit});
         let name = backends::search_backend_name(&settings);
         let Some(backend) = Backend::from_name(&name) else {
-            return pretty(&backends::search_failure(
-                &backends::strict_selection_error("search", &name),
-            ));
+            let message = backends::strict_selection_error("search", &name);
+            let response = pretty(&backends::search_failure(&message));
+            self.record_debug(
+                "web_search_tool",
+                json!({
+                    "parameters": parameters,
+                    "error": message,
+                    "results_count": 0,
+                    "original_response_size": 0,
+                    "final_response_size": response.chars().count()
+                }),
+            );
+            return response;
         };
         let future = cache::memoized_search(&settings.config, &name, query, limit, |fetch| {
             paid_search(&settings, &name, backend, query, fetch)
         });
         match wait_cancellable(future, cancel).await {
-            Some(Ok(response)) => pretty(&response),
-            Some(Err(error)) => error,
+            Some(Ok(response)) => {
+                let output = pretty(&response);
+                let results_count = response
+                    .pointer("/data/web")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                self.record_debug(
+                    "web_search_tool",
+                    json!({
+                        "parameters": parameters,
+                        "error": Value::Null,
+                        "results_count": results_count,
+                        "original_response_size": 0,
+                        "final_response_size": output.chars().count()
+                    }),
+                );
+                output
+            }
+            Some(Err(error)) => {
+                let message = serde_json::from_str::<Value>(&error)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| error.clone());
+                self.record_debug(
+                    "web_search_tool",
+                    json!({
+                        "parameters": parameters,
+                        "error": message,
+                        "results_count": 0,
+                        "original_response_size": 0,
+                        "final_response_size": error.chars().count()
+                    }),
+                );
+                error
+            }
             None => interrupted_error(),
         }
     }
@@ -315,6 +428,7 @@ impl Web {
             .and_then(Value::as_array)
             .map(|urls| urls.iter().take(MAX_URLS).cloned().collect())
             .unwrap_or_default();
+        let raw_char_limit = arguments.get("char_limit").cloned().unwrap_or(Value::Null);
         let char_limit = text::effective_char_limit(
             arguments.get("char_limit"),
             settings.config.extract_char_limit,
@@ -322,6 +436,7 @@ impl Web {
 
         let mut fixed: Vec<Option<Entry>> = items.iter().map(|_| None).collect();
         let mut fetch = Vec::new();
+        let mut normalized_urls: Vec<String> = Vec::new();
         for (index, item) in items.iter().enumerate() {
             let Some(raw) = extract_url(item) else {
                 fixed[index] = Some(Entry::failure(
@@ -336,6 +451,7 @@ impl Web {
             if contains_secret(&raw) || contains_secret(&url) {
                 return json!({"success": false, "error": SECRET_URL}).to_string();
             }
+            normalized_urls.push(url.clone());
             if !safety::is_safe_url(&url, settings.allow_private, &settings.fake_ip_ranges).await {
                 fixed[index] = Some(Entry::failure(&url, BLOCKED_PRIVATE.to_owned()));
                 continue;
@@ -437,14 +553,59 @@ impl Web {
             }
         }
         let mut entries: Vec<Entry> = fixed.into_iter().flatten().collect();
+        let parameters = json!({
+            "urls": normalized_urls,
+            "format": "markdown",
+            "char_limit": raw_char_limit
+        });
+        let pages_extracted = entries.len();
+        let pre_results: Vec<Value> = entries.iter().map(Entry::json).collect();
+        let original_response_size = json!({"results": pre_results}).to_string().chars().count();
+        let mut pages_truncated = 0usize;
+        let mut truncation_metrics = Vec::new();
         for entry in &mut entries {
-            entry.finish(char_limit, settings.cache_dir.as_deref());
+            if let Some(metric) = entry.finish(char_limit, settings.cache_dir.as_deref()) {
+                pages_truncated += 1;
+                truncation_metrics.push(json!({
+                    "url": entry.url,
+                    "original_size": metric.original,
+                    "sent_size": metric.sent
+                }));
+            }
         }
         if entries.is_empty() {
-            return tool_error("Content was inaccessible or not found");
+            let error = tool_error("Content was inaccessible or not found");
+            self.record_debug(
+                "web_extract_tool",
+                json!({
+                    "parameters": parameters,
+                    "error": Value::Null,
+                    "pages_extracted": pages_extracted,
+                    "pages_truncated": pages_truncated,
+                    "original_response_size": original_response_size,
+                    "final_response_size": error.chars().count(),
+                    "truncation_metrics": truncation_metrics,
+                    "processing_applied": ["truncate_and_store", "base64_image_conversion"]
+                }),
+            );
+            return error;
         }
         let trimmed: Vec<Value> = entries.iter().map(Entry::json).collect();
-        text::strip_base64_images(&pretty(&json!({"results": trimmed})))
+        let cleaned_result = text::strip_base64_images(&pretty(&json!({"results": trimmed})));
+        self.record_debug(
+            "web_extract_tool",
+            json!({
+                "parameters": parameters,
+                "error": Value::Null,
+                "pages_extracted": pages_extracted,
+                "pages_truncated": pages_truncated,
+                "original_response_size": original_response_size,
+                "final_response_size": cleaned_result.chars().count(),
+                "truncation_metrics": truncation_metrics,
+                "processing_applied": ["truncate_and_store", "base64_image_conversion"]
+            }),
+        );
+        cleaned_result
     }
 }
 
@@ -742,6 +903,12 @@ impl Web {
     }
 }
 
+/// Truncation sizes reported in a debug session's `truncation_metrics`.
+struct FinishMetric {
+    original: usize,
+    sent: usize,
+}
+
 /// One extract result before trimming to `url`, `title`, `content`, `error`.
 struct Entry {
     url: String,
@@ -777,8 +944,9 @@ impl Entry {
     }
 
     /// Apply the budget: binary payloads become errors, pages over `limit` are windowed and
-    /// stored in full under `cache/web` when `cache_dir` is available.
-    fn finish(&mut self, limit: usize, cache_dir: Option<&Path>) {
+    /// stored in full under `cache/web` when `cache_dir` is available. Returns the truncation
+    /// metric for a successful page (upstream's debug `truncation_metrics` entry).
+    fn finish(&mut self, limit: usize, cache_dir: Option<&Path>) -> Option<FinishMetric> {
         if self.error.is_some() {
             if !self.content.is_empty() {
                 let body = redacted(&text::strip_base64_images(&self.content));
@@ -789,25 +957,29 @@ impl Entry {
                 };
                 self.content = text::truncate_with_footer(&body, limit, stored.as_deref()).0;
             }
-            return;
+            return None;
         }
         if self.raw.is_empty() {
-            return;
+            return None;
         }
         if let Some(kind) = text::binary_kind(&self.raw) {
             self.content.clear();
             self.error = Some(format!(
                 "URL returned binary content ({kind}), not a page. Download it with the terminal (curl -L -o) and use read_file (SQLite/Office/PDF auto-extract) or terminal utilities on the file."
             ));
-            return;
+            return None;
         }
         let clean = redacted(&text::strip_base64_images(&self.raw));
-        let stored = if clean.chars().count() > limit {
+        let original = clean.chars().count();
+        let stored = if original > limit {
             cache_dir.and_then(|dir| cache::store_full_text(dir, &self.url, &clean))
         } else {
             None
         };
-        self.content = text::truncate_with_footer(&clean, limit, stored.as_deref()).0;
+        let (content, truncated) = text::truncate_with_footer(&clean, limit, stored.as_deref());
+        let sent = content.chars().count();
+        self.content = content;
+        truncated.then_some(FinishMetric { original, sent })
     }
 
     fn json(&self) -> Value {

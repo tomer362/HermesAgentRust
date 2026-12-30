@@ -1293,6 +1293,9 @@ impl Tools {
     /// registries owned by this tool set, so they outlive it.
     pub fn with_process_registry(mut self, registry: Registry) -> Self {
         let registry = Arc::new(registry);
+        if !registry.owner_key().is_empty() {
+            self.session_id = Some(registry.owner_key().to_owned());
+        }
         self.process_registry_root = Some(Arc::clone(&registry));
         for tool in &mut self.tools {
             match tool {
@@ -1303,6 +1306,9 @@ impl Tools {
                     terminal.use_registry(Arc::clone(&registry));
                 }
                 Tool::Process(process) => *process = Arc::clone(&registry),
+                Tool::ExecuteCode(execute) if !registry.owner_key().is_empty() => {
+                    execute.scope_owner(registry.owner_key());
+                }
                 _ => {}
             }
         }
@@ -2534,7 +2540,9 @@ impl Tools {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
             Some(Tool::Clarify(clarify)) => Ok(clarify.invoke(&call.arguments).await),
-            Some(Tool::SessionSearch(search)) => Ok(search.invoke(&call.arguments)),
+            Some(Tool::SessionSearch(search)) => {
+                Ok(search.invoke_with_current_session(&call.arguments, self.session_id.as_deref()))
+            }
             Some(Tool::Memory(store)) => {
                 let reply = lock(store).call(&call.arguments);
                 if let Some(manager) = &self.memory_manager
