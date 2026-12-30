@@ -317,10 +317,12 @@ pub fn backend(config: ModalConfig, runner: Arc<dyn SandboxRunner>) -> SandboxBa
 mod tests {
     use super::*;
 
+    type ExecCall = (String, Vec<String>, u64);
+
     #[derive(Clone)]
     struct FakeModalSdk {
         creates: Arc<Mutex<Vec<ModalCreateRequest>>>,
-        execs: Arc<Mutex<Vec<(String, Vec<String>, u64)>>>,
+        execs: Arc<Mutex<Vec<ExecCall>>>,
         stdin: Arc<Mutex<Vec<u8>>>,
         finished: Arc<Mutex<usize>>,
         terminated: Arc<Mutex<Vec<String>>>,
@@ -461,19 +463,21 @@ mod tests {
             .upload_file(host.path(), "/root/.hermes/a b.txt")
             .await
             .unwrap();
-        let execs = sdk.execs.lock().unwrap();
-        let upload_exec = execs.last().unwrap();
-        assert_eq!(upload_exec.0, "sb-1");
-        assert_eq!(upload_exec.2, 30);
-        let script = upload_exec.1.last().unwrap();
-        assert!(script.contains("mkdir -p /root/.hermes"), "{script}");
-        assert!(
-            script.contains("base64 -d > '/root/.hermes/a b.txt'"),
-            "{script}"
-        );
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(sdk.stdin.lock().unwrap().clone())
-            .unwrap();
+        let decoded = {
+            let execs = sdk.execs.lock().unwrap();
+            let upload_exec = execs.last().unwrap();
+            assert_eq!(upload_exec.0, "sb-1");
+            assert_eq!(upload_exec.2, 30);
+            let script = upload_exec.1.last().unwrap();
+            assert!(script.contains("mkdir -p /root/.hermes"), "{script}");
+            assert!(
+                script.contains("base64 -d > '/root/.hermes/a b.txt'"),
+                "{script}"
+            );
+            base64::engine::general_purpose::STANDARD
+                .decode(sdk.stdin.lock().unwrap().clone())
+                .unwrap()
+        };
         assert_eq!(decoded, b"hello profile");
         assert_eq!(*sdk.finished.lock().unwrap(), 1);
 

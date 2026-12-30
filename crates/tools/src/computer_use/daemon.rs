@@ -254,8 +254,10 @@ mod tests {
     use super::*;
     use crate::computer_use::driver::CommandOutput;
 
+    type Reply = (Vec<&'static str>, Result<CommandOutput, String>);
+
     struct FakeRunner {
-        replies: std::sync::Mutex<Vec<(Vec<&'static str>, Result<CommandOutput, String>)>>,
+        replies: std::sync::Mutex<Vec<Reply>>,
         calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
     }
 

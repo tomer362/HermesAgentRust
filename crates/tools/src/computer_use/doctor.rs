@@ -220,11 +220,13 @@ fn drive_fallback_probes(
 ) -> Result<FallbackProbes, HealthFailure> {
     let mut client = open_client(opener)?;
     let init = client.initialize(timeout).map_err(HealthFailure::Fatal)?;
-    let mut probes = FallbackProbes::default();
-    probes.init_version = init
-        .pointer("/serverInfo/version")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let mut probes = FallbackProbes {
+        init_version: init
+            .pointer("/serverInfo/version")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        ..FallbackProbes::default()
+    };
     match client.call_tool("check_permissions", json!({}), timeout) {
         Ok(result) if result.is_error => {
             probes.permissions_error = Some(first_text(&result, "check_permissions isError"));
@@ -1057,18 +1059,15 @@ pub fn render_doctor_text(outcome: &DoctorOutcome, color: bool) -> String {
     lines.join("\n")
 }
 
+/// Re-openable MCP transport factory handed to composite health probes.
+pub type McpTransportOpener = Box<dyn FnMut() -> Result<Box<dyn McpTransport>, String>>;
+
 /// Production MCP opener using the resolved driver's manifest `mcp_invocation`.
 pub fn stdio_transport_opener(
     profile: &Path,
     runner: &std::sync::Arc<dyn DriverRunner>,
     override_cmd: Option<&str>,
-) -> Result<
-    (
-        String,
-        Box<dyn FnMut() -> Result<Box<dyn McpTransport>, String>>,
-    ),
-    String,
-> {
+) -> Result<(String, McpTransportOpener), String> {
     let binary = crate::computer_use::driver::resolve_cua_driver_cmd(profile, override_cmd)
         .ok_or_else(|| "cua-driver is not installed".to_owned())?;
     let binary_text = binary.to_string_lossy().into_owned();

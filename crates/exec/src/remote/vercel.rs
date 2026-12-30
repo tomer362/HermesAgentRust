@@ -662,6 +662,9 @@ mod tests {
         assert!(result.is_err());
     }
 
+    type RunCommandCall = (String, String, Vec<String>, String);
+    type WriteCall = (String, String, Vec<u8>, Option<u32>);
+
     #[derive(Default)]
     struct FakeVercelSdk {
         create_failures: Mutex<std::collections::VecDeque<VercelSdkError>>,
@@ -669,9 +672,9 @@ mod tests {
         sandbox_cwd: Mutex<Option<String>>,
         status: Mutex<String>,
         waits: Mutex<Vec<(String, u64)>>,
-        run_commands: Mutex<Vec<(String, String, Vec<String>, String)>>,
+        run_commands: Mutex<Vec<RunCommandCall>>,
         home_output: Mutex<String>,
-        writes: Mutex<Vec<(String, String, Vec<u8>, Option<u32>)>>,
+        writes: Mutex<Vec<WriteCall>>,
         write_failures: Mutex<std::collections::VecDeque<VercelSdkError>>,
         snapshot_id: Mutex<Option<String>>,
         stops: Mutex<Vec<String>>,
@@ -897,25 +900,27 @@ mod tests {
         assert_eq!(output.output, "ran");
         assert_eq!(output.exit_code, 0);
         // One failed write retried, then the staged file is written mode 0600.
-        let writes = sdk.writes.lock().unwrap();
-        assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].0, "sandbox-1");
-        assert!(writes[0].1.starts_with("/tmp/.hermes-stdin-"));
-        assert_eq!(writes[0].2, b"stdin-payload");
-        assert_eq!(writes[0].3, Some(0o600));
-        let staged_path = writes[0].1.clone();
-        drop(writes);
-        let commands = sdk.run_commands.lock().unwrap();
-        let (sandbox, program, args, cwd) = commands.last().unwrap();
-        assert_eq!(sandbox, "sandbox-1");
-        assert_eq!(program, "bash");
-        assert_eq!(cwd, DEFAULT_CWD);
-        assert_eq!(args[0], "-lc");
-        assert!(args[1].contains("exec 0< "), "{}", args[1]);
-        assert!(args[1].contains(&staged_path));
-        assert!(args[1].contains("export A='one two'"));
-        assert!(args[1].contains("cat"));
-        drop(commands);
+        let staged_path = {
+            let writes = sdk.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].0, "sandbox-1");
+            assert!(writes[0].1.starts_with("/tmp/.hermes-stdin-"));
+            assert_eq!(writes[0].2, b"stdin-payload");
+            assert_eq!(writes[0].3, Some(0o600));
+            writes[0].1.clone()
+        };
+        {
+            let commands = sdk.run_commands.lock().unwrap();
+            let (sandbox, program, args, cwd) = commands.last().unwrap();
+            assert_eq!(sandbox, "sandbox-1");
+            assert_eq!(program, "bash");
+            assert_eq!(cwd, DEFAULT_CWD);
+            assert_eq!(args[0], "-lc");
+            assert!(args[1].contains("exec 0< "), "{}", args[1]);
+            assert!(args[1].contains(&staged_path));
+            assert!(args[1].contains("export A='one two'"));
+            assert!(args[1].contains("cat"));
+        }
         assert_eq!(
             runner.snapshot("task").await.unwrap().as_deref(),
             Some("snap-new")
