@@ -72,6 +72,7 @@ pub fn stop_gateway(profile: &Path) -> GatewayStop {
 
 /// Add owner write access to one path (and search/read on directories) so a read-only copy can be
 /// removed. Symlinks are never followed or chmodded (the link itself can be unlinked).
+#[allow(clippy::permissions_set_readonly_false)]
 fn make_one_writable(path: &Path) {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return;
