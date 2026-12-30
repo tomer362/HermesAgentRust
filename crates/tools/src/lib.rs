@@ -82,6 +82,7 @@ pub mod terminal;
 pub mod threat_scan;
 pub mod todo;
 pub mod tool_names;
+pub mod toolset_distributions;
 pub mod toolset_scope;
 pub mod video_generate;
 pub mod video_probe;
