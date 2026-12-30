@@ -319,3 +319,32 @@ changed.
   probing runs for loopback/config-resolved endpoints or injected probes by default rather
   than dialing arbitrary cloud hosts. `/api/analytics/models` still has no `?profile=` sibling
   scope.
+
+## Live model fetch and descriptor depth (slice 2)
+
+- **Anthropic paginated model listing** (`crates/providers/src/live_catalog.rs`): follows
+  `has_more`/`last_id` cursors for up to 12 pages with `x-api-key` and
+  `anthropic-version: 2023-06-01`, deduping ids across pages.
+- **Provider-specific catalog fetches**:
+  - CommandCode/CommandCode Anthropic honor a custom `base_url` (`{base}/models`) and use
+    the public unauthenticated listing; Anthropic-family rows are filtered for
+    `commandcode-anthropic`.
+  - Meta AI drops `muse-image-*` / `muse-voice-*` rows.
+  - Kimi Coding uses `{base}/v1/models` on the confirmed `https://api.kimi.com/coding`
+    surface and keeps `k3` only there; other endpoints filter `k3` out.
+  - Router's live listing also seeds the Responses reasoning-effort cache
+    (`request_policy::seed_router_efforts`).
+- **Provider descriptors** (`crates/providers/src/provider_data.rs`): added
+  `base_url_env_var`, `registry_after`, `replays_tool_call_signatures` and `strict_client`
+  fields with the upstream values for the native/Gemini/Solstice/Azure/Bedrock rows.
+
+### Tests (slice 2)
+
+- `crates/providers/src/live_catalog/tests.rs`: endpoint overrides (CommandCode custom base,
+  Kimi coding), provider filters, Anthropic cursor pagination with header assertions, and
+  Router effort seeding over loopback HTTP.
+- `crates/providers/tests/provider_catalog.rs`: descriptor field assertions.
+
+Remaining live-catalog gaps: models.dev SWR default-host implicit refresh policy, cross-
+process cache write locking, Router disk mirror/background warmer, Bedrock control-plane
+model discovery, and Vertex/Azure live `/models` discovery.

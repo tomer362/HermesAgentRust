@@ -23,6 +23,7 @@ use super::warm::{UsageFetcher, UsageWarmRequest};
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const ANTHROPIC_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 const ANTHROPIC_UNAVAILABLE_REASON: &str =
     "Anthropic account limits are only available for OAuth-backed Claude accounts.";
 
@@ -550,8 +551,64 @@ fn openrouter_credentials(root: &Path, request: &UsageWarmRequest) -> Option<(St
     Some((token, base))
 }
 
+/// `OpenCodeGoProfile.fetch_account_usage` payload (`/zen/go/v1/usage`): percent-based rolling,
+/// weekly and monthly subscription windows.
+pub fn parse_opencode_go_usage_payload(payload: &Value, now: f64) -> UsageSnapshot {
+    let usage = payload
+        .get("usage")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut windows = Vec::new();
+    for (key, label) in [
+        ("rolling", "Rolling window"),
+        ("weekly", "Weekly"),
+        ("monthly", "Monthly"),
+    ] {
+        let Some(window) = usage.get(key).filter(|window| window.is_object()) else {
+            continue;
+        };
+        let Some(percent) = match window.get("percent") {
+            Some(Value::Number(number)) => number.as_f64(),
+            Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+        .filter(|value| value.is_finite()) else {
+            continue;
+        };
+        windows.push(UsageWindow {
+            label: label.to_owned(),
+            used_percent: Some(percent),
+            resets_at: reset_text(window.get("resetsAt")),
+            scope: "account".to_owned(),
+            detail: None,
+        });
+    }
+    UsageSnapshot {
+        provider: "opencode-go".to_owned(),
+        source: "go_usage_api".to_owned(),
+        title: "Account limits".to_owned(),
+        plan: None,
+        fetched_at: Some(now),
+        windows,
+        details: Vec::new(),
+        unavailable_reason: None,
+        identity: None,
+        plan_usage: None,
+    }
+}
+
+/// `opencode-go` usage URL: the literal `/zen/go/v1/usage` endpoint (callers may pass an
+/// explicit base URL for loopback fixtures).
+pub fn opencode_go_usage_url(base_url: Option<&str>) -> String {
+    match base_url.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(base) => format!("{}/usage", base.trim_end_matches('/')),
+        None => OPENCODE_GO_USAGE_URL.to_owned(),
+    }
+}
+
 /// Production account-usage fetcher: resolves profile credentials read-only, calls the injected
-/// JSON source and parses Codex/Anthropic/OpenRouter payloads.
+/// JSON source and parses Codex/Anthropic/OpenRouter/Nous/OpenCode Go payloads.
 pub struct BuiltinUsageFetcher {
     profile_root: PathBuf,
     source: Arc<dyn UsageJsonSource>,
@@ -665,12 +722,63 @@ impl BuiltinUsageFetcher {
     }
 }
 
+impl BuiltinUsageFetcher {
+    fn fetch_nous(
+        &self,
+        request: &UsageWarmRequest,
+        now: f64,
+    ) -> Result<Option<UsageSnapshot>, String> {
+        crate::usage_windows::nous::fetch_nous_portal_snapshot(
+            self.source.as_ref(),
+            self.profile_root.as_path(),
+            request,
+            now,
+        )
+    }
+
+    fn fetch_opencode_go(
+        &self,
+        request: &UsageWarmRequest,
+        now: f64,
+    ) -> Result<Option<UsageSnapshot>, String> {
+        let root = self.profile_root.as_path();
+        let token = request
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .or_else(|| profile_secret(root, "OPENCODE_GO_API_KEY"))
+            .or_else(|| {
+                Pool::load(root, "opencode-go", Strategy::FillFirst)
+                    .ok()
+                    .and_then(|pool| {
+                        pool.peek(crate::pool::now())
+                            .map(|entry| entry.runtime_key().trim().to_owned())
+                    })
+                    .filter(|token| !token.is_empty())
+            });
+        let Some(token) = token else {
+            return Ok(None);
+        };
+        let headers = vec![
+            ("Authorization".to_owned(), format!("Bearer {token}")),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
+        let url = opencode_go_usage_url(request.base_url.as_deref());
+        let payload = self.source.get_json(&url, &headers, 10.0)?;
+        Ok(Some(parse_opencode_go_usage_payload(&payload, now)))
+    }
+}
+
 impl UsageFetcher for BuiltinUsageFetcher {
     fn fetch(&self, request: &UsageWarmRequest, now: f64) -> Result<Option<UsageSnapshot>, String> {
         match normalize_provider(&request.provider).as_str() {
             "openai-codex" => self.fetch_codex(request, now),
             "anthropic" => self.fetch_anthropic(request, now),
             "openrouter" => self.fetch_openrouter(request, now),
+            "nous" => self.fetch_nous(request, now),
+            "opencode-go" => self.fetch_opencode_go(request, now),
             _ => Ok(None),
         }
     }

@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 pub mod fetch;
+pub mod nous;
 pub mod warm;
 
 /// A snapshot older than this renders as unknown instead of a confident gauge.

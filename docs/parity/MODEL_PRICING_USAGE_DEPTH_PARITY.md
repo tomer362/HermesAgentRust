@@ -166,3 +166,43 @@ durable per-call accounting behavior are preserved.
   Vision usage covers the in-tree `vision_analyze` / `video_analyze` HTTP calls only.
 - Bedrock control-plane model discovery, Vertex/Azure live `/models` pricing and
   Bedrock Mantle fast-tier request routing remain outside this slice.
+
+## Account usage and gauges depth (slice 2)
+
+- **Nous Portal account snapshot + usage gauges** (`crates/providers/src/usage_gauges.rs`,
+  `crates/providers/src/usage_windows/nous.rs`):
+  - server-owned `gauges` parsing (basis points, `all`/`top_tier` scopes, duplicate/bad
+    entries dropped, implausible reset stamps hidden, binding/top-tier gauge helpers and
+    Hermes words for `day`/`week`/`month`/`top_tier`); accepts JSON arrays or header strings.
+  - Portal `/api/oauth/account` payload normalization into `UsageSnapshot` (`portal-account`):
+    usage-window rows (`Today`, `This week`, `This month`, `Large models (monthly)` plus
+    server labels for unknown ids), top-tier-used / payment-pause / keep-going lines,
+    top-up credits, renewal, legacy subscription-cap gauge, dollar details and top-up URL.
+  - `x-nous-credits-*` header validation (`parse_credits_headers`) and
+    `apply_header_gauge` overlay raising stale portal percentages from the latest response
+    without lowering them or resurrecting a pre-reset gauge; `header_gauge_snapshot` helper.
+  - `BuiltinUsageFetcher` now resolves Portal credentials read-only from the profile
+    `providers.nous` singleton/pool and fetches the portal account through the injectable
+    `UsageJsonSource` (bounded HTTP source allows HTTPS/loopback only), with portal base URL
+    from env or stored state.
+- **OpenCode Go usage** (`crates/providers/src/usage_windows/fetch.rs`): percent-based
+  rolling/weekly/monthly windows (`go_usage_api`) parsed from the injected JSON source,
+  wired into `BuiltinUsageFetcher` and `has_account_usage`.
+- **CLI** (`crates/cli/src/usage_cmd.rs`): `hermes usage --provider nous` and
+  `--provider opencode-go` now fetch through the same parsers, render the stacked
+  usage-window layout for portal window plans, and persist non-secret snapshots to the
+  profile usage cache.
+
+### Tests (slice 2)
+
+- `crates/providers/src/usage_gauges.rs`, `crates/providers/src/usage_windows/nous.rs`
+  unit tests (gauge parsing, portal window/legacy/degraded payloads, header contract and
+  overlay).
+- `crates/providers/tests/provider_usage_depth.rs`: injected JSON and loopback HTTP sources
+  for Nous Portal and OpenCode Go, no-secret assertions, parser edge cases.
+- `crates/cli/tests/usage_account.rs`: `hermes usage --provider nous` JSON/human/cache and
+  `--provider opencode-go` loopback tests.
+
+Remaining usage gaps: Portal org-policy gating/router disk mirror for pricing, plugin
+`fetch_account_usage` hooks, Claude plan limits on DirectSDK, and Codex/Anthropic 401
+credential repair retries on the interactive path.

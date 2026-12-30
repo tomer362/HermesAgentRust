@@ -210,12 +210,73 @@ impl Credential {
         }
     }
 
-    /// The key requests carry: Nous keeps its inference credential in `agent_key`.
+    /// The key requests carry: Nous keeps its inference credential in `agent_key`, which must
+    /// be a usable NAS invoke JWT (scope `inference:invoke`, not near expiry). A JWT-shaped
+    /// `agent_key` that fails validation falls back to a usable `access_token`; legacy plain
+    /// tokens (fixtures / older logins) keep their historical behavior.
     pub fn runtime_key(&self) -> &str {
-        match &self.agent_key {
-            Some(key) if !key.trim().is_empty() => key,
-            _ => &self.access_token,
+        if let Some(agent_key) = self
+            .agent_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            if !is_jwt_shaped(agent_key) {
+                return self
+                    .agent_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .unwrap_or(&self.access_token);
+            }
+            let hint_expires = self
+                .extra
+                .get("agent_key_expires_at")
+                .and_then(Value::as_str);
+            let hint_obtained = self
+                .extra
+                .get("agent_key_obtained_at")
+                .and_then(Value::as_str);
+            if nous_invoke_jwt_usable(
+                agent_key,
+                self.extra.get("scope"),
+                hint_expires,
+                hint_obtained,
+                now(),
+            ) {
+                return agent_key;
+            }
         }
+        let access = self.access_token.trim();
+        if access.is_empty() {
+            return "";
+        }
+        let nous_hint = self
+            .extra
+            .get("provider")
+            .and_then(Value::as_str)
+            .is_some_and(|provider| provider.eq_ignore_ascii_case("nous"))
+            || self.extra.contains_key("agent_key")
+            || self
+                .extra
+                .get("scope")
+                .is_some_and(|scope| scope_text_contains(scope, "inference:invoke"));
+        if nous_hint && is_jwt_shaped(access) {
+            if nous_invoke_jwt_usable(
+                access,
+                self.extra.get("scope"),
+                self.expires_at.as_deref(),
+                self.extra
+                    .get("obtained_at")
+                    .and_then(Value::as_str)
+                    .or(self.last_refresh.as_deref()),
+                now(),
+            ) {
+                return self.access_token.trim();
+            }
+            return "";
+        }
+        &self.access_token
     }
 
     /// `PooledCredential.runtime_base_url`: Nous routes to its inference URL when recorded;
@@ -591,6 +652,81 @@ pub fn normalize_priorities(provider: &str, entries: &mut [Credential]) -> bool 
         }
     }
     changed
+}
+
+fn decode_jwt_claims(token: &str) -> Option<Value> {
+    let payload = token.split('.').nth(1)?;
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let decoded = engine.decode(payload.trim_end_matches('=')).ok()?;
+    let value: Value = serde_json::from_slice(&decoded).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn is_jwt_shaped(token: &str) -> bool {
+    token.matches('.').count() == 2 && decode_jwt_claims(token).is_some()
+}
+
+fn scope_contains(value: &Value, wanted: &str) -> bool {
+    match value {
+        Value::String(text) => text
+            .replace(',', " ")
+            .split_whitespace()
+            .any(|scope| scope == wanted),
+        Value::Array(items) => items.iter().any(|item| scope_contains(item, wanted)),
+        _ => false,
+    }
+}
+
+fn scope_text_contains(value: &Value, wanted: &str) -> bool {
+    scope_contains(value, wanted)
+}
+
+const NOUS_INVOKE_JWT_MIN_TTL_SECONDS: f64 = 120.0;
+
+/// `_nous_invoke_jwt_status(...) is None`: a Nous NAS invoke JWT with `inference:invoke`
+/// scope and enough remaining lifetime. Expiry is judged by the token's issued lifetime when
+/// `iat` and its local arrival stamp are both known.
+fn nous_invoke_jwt_usable(
+    token: &str,
+    scope: Option<&Value>,
+    expires_at: Option<&str>,
+    obtained_at: Option<&str>,
+    now: f64,
+) -> bool {
+    let Some(claims) = decode_jwt_claims(token) else {
+        return false;
+    };
+    let has_scope = scope.is_some_and(|value| scope_contains(value, "inference:invoke"))
+        || claims
+            .get("scope")
+            .is_some_and(|value| scope_contains(value, "inference:invoke"))
+        || claims
+            .get("scp")
+            .is_some_and(|value| scope_contains(value, "inference:invoke"));
+    if !has_scope {
+        return false;
+    }
+    let exp = claims.get("exp").and_then(Value::as_f64);
+    let iat = claims.get("iat").and_then(Value::as_f64);
+    let deadline = match (exp, iat) {
+        (Some(exp), Some(iat)) if exp > iat => {
+            let received =
+                obtained_at.and_then(|text| parse_timestamp(&Value::String(text.to_owned())));
+            match received {
+                Some(received) => Some(received + (exp - iat)),
+                None => Some(exp),
+            }
+        }
+        (Some(exp), _) => Some(exp),
+        _ => None,
+    };
+    match deadline {
+        Some(deadline) => deadline > now + NOUS_INVOKE_JWT_MIN_TTL_SECONDS,
+        None => expires_at
+            .and_then(|text| parse_timestamp(&Value::String(text.to_owned())))
+            .is_some_and(|deadline| deadline > now + NOUS_INVOKE_JWT_MIN_TTL_SECONDS),
+    }
 }
 
 /// `label_from_token`: the email-like claim of a JWT access token, else `fallback`.

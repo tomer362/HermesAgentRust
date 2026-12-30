@@ -1135,6 +1135,75 @@ fn regex_denied(model: &str) -> bool {
             .is_some_and(|ch| matches!(ch, '-' | ':' | '.' | '@'))
 }
 
+fn normalize_qwen_parts(content: &[Value]) -> Option<Vec<Value>> {
+    let mut parts = Vec::new();
+    let mut changed = false;
+    for part in content {
+        match part {
+            Value::String(text) => {
+                parts.push(json!({"type": "text", "text": text}));
+                changed = true;
+            }
+            Value::Object(object) => {
+                if object.get("image_url").is_some_and(Value::is_object) {
+                    changed = true;
+                }
+                parts.push(part.clone());
+            }
+            _ => changed = true,
+        }
+    }
+    (!parts.is_empty() && changed).then_some(parts)
+}
+
+/// Provider message preprocessing (`QwenProfile.prepare_messages`): normalize content to
+/// list-of-dicts and inject ephemeral `cache_control` on the first system message.
+pub fn prepare_messages(provider: Option<&str>, base_url: &str, messages: &mut [Value]) {
+    if resolve_profile_name(provider, base_url).as_deref() != Some("qwen-oauth") {
+        return;
+    }
+    let mut system_idx = None;
+    for (idx, message) in messages.iter_mut().enumerate() {
+        let Some(object) = message.as_object_mut() else {
+            continue;
+        };
+        if system_idx.is_none() && object.get("role").and_then(Value::as_str) == Some("system") {
+            system_idx = Some(idx);
+        }
+        match object.get("content").cloned() {
+            Some(Value::String(text)) => {
+                object.insert(
+                    "content".to_owned(),
+                    json!([{"type": "text", "text": text}]),
+                );
+            }
+            Some(Value::Array(parts)) => {
+                if let Some(normalized) = normalize_qwen_parts(&parts) {
+                    object.insert("content".to_owned(), Value::Array(normalized));
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(idx) = system_idx else {
+        return;
+    };
+    let Some(object) = messages.get_mut(idx).and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(Value::Array(parts)) = object.get("content") else {
+        return;
+    };
+    if parts.is_empty() || !parts.last().is_some_and(Value::is_object) {
+        return;
+    }
+    let mut updated = parts.clone();
+    if let Some(Value::Object(last)) = updated.last_mut() {
+        last.insert("cache_control".to_owned(), json!({"type": "ephemeral"}));
+    }
+    object.insert("content".to_owned(), Value::Array(updated));
+}
+
 /// Build the complete request policy plan for a chat-completions request.
 pub fn build_request_plan(ctx: &ProviderRequestContext<'_>) -> ProviderRequestPlan {
     let profile = resolve_profile_name(ctx.provider, ctx.base_url);
@@ -2134,5 +2203,37 @@ mod tests {
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["reasoning_effort"], "high");
         assert_eq!(body["messages"], json!([]));
+    }
+    #[test]
+    fn qwen_prepare_messages_normalizes_parts_and_marks_system_cache() {
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": ["hello", {"image_url": {"url": "x"}}, 7]}),
+            json!({"role": "assistant", "content": "plain"}),
+        ];
+        prepare_messages(
+            Some("qwen-oauth"),
+            "https://portal.qwen.ai/v1",
+            &mut messages,
+        );
+        assert_eq!(
+            messages[0]["content"],
+            json!([{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}])
+        );
+        assert_eq!(
+            messages[1]["content"],
+            json!([{"type": "text", "text": "hello"}, {"image_url": {"url": "x"}}])
+        );
+        assert_eq!(
+            messages[2]["content"],
+            json!([{"type": "text", "text": "plain"}])
+        );
+        let mut untouched = vec![json!({"role": "system", "content": "sys"})];
+        prepare_messages(
+            Some("deepseek"),
+            "https://api.deepseek.com/v1",
+            &mut untouched,
+        );
+        assert_eq!(untouched[0]["content"], "sys");
     }
 }

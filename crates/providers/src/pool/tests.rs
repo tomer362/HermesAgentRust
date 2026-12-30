@@ -885,3 +885,133 @@ async fn binding_recover_error_classifies_body_redacts_secret_and_records_verdic
             .all(|entry| entry.last_status.is_none())
     );
 }
+
+fn jwt_with_claims(claims: Value) -> String {
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!(
+        "{}.{}.sig",
+        engine.encode(r#"{"alg":"RS256"}"#),
+        engine.encode(claims.to_string())
+    )
+}
+
+#[test]
+fn nous_runtime_key_prefers_usable_invoke_jwt_and_falls_back_when_expired() {
+    let future = crate::pool::now() + 3600.0;
+    let expired = crate::pool::now() - 3600.0;
+    let usable = jwt_with_claims(json!({
+        "scope": "inference:invoke",
+        "exp": future,
+        "iat": crate::pool::now()
+    }));
+    let mut credential = Credential::api_key("nous".into(), "plain-access".into(), None);
+    credential.auth_type = AUTH_TYPE_OAUTH.to_owned();
+    credential.extra.insert("provider".into(), json!("nous"));
+    credential.agent_key = Some(usable.clone());
+    assert_eq!(credential.runtime_key(), usable);
+
+    let stale = jwt_with_claims(json!({
+        "scope": "inference:invoke",
+        "exp": expired,
+        "iat": expired - 3600.0
+    }));
+    credential.agent_key = Some(stale);
+    assert_eq!(credential.runtime_key(), "plain-access");
+
+    let no_scope = jwt_with_claims(json!({"scope": "openid", "exp": future}));
+    credential.agent_key = Some(no_scope);
+    assert_eq!(credential.runtime_key(), "plain-access");
+
+    // A Nous JWT access token past expiry is unusable rather than returned as the key.
+    credential.agent_key = None;
+    credential.access_token = jwt_with_claims(json!({
+        "scope": "inference:invoke",
+        "exp": expired,
+        "iat": expired - 3600.0
+    }));
+    assert_eq!(credential.runtime_key(), "");
+}
+
+#[test]
+fn nous_state_round_trips_agent_key_metadata() {
+    let state = json!({
+        "access_token": "access-jwt",
+        "refresh_token": "refresh",
+        "inference_base_url": "https://inference.test/v1",
+        "portal_base_url": "https://portal.test",
+        "scope": "inference:invoke",
+        "expires_at": "2099-01-01T00:00:00+00:00",
+        "obtained_at": "2026-01-01T00:00:00+00:00",
+        "agent_key": "agent-jwt",
+        "agent_key_expires_at": "2099-01-01T00:00:00+00:00",
+        "agent_key_obtained_at": "2026-01-01T00:00:00+00:00",
+        "agent_key_expires_in": 3600,
+        "agent_key_reused": false
+    });
+    let credential = crate::oauth::nous::credential_from_state(&state).unwrap();
+    assert_eq!(credential.agent_key.as_deref(), Some("agent-jwt"));
+    assert_eq!(
+        credential
+            .extra
+            .get("agent_key_expires_at")
+            .and_then(Value::as_str),
+        Some("2099-01-01T00:00:00+00:00")
+    );
+    let rebuilt = crate::oauth::nous::provider_state_from_credential(&credential);
+    assert_eq!(rebuilt["agent_key"], "agent-jwt");
+    assert_eq!(rebuilt["agent_key_expires_at"], "2099-01-01T00:00:00+00:00");
+    assert_eq!(
+        rebuilt["agent_key_obtained_at"],
+        "2026-01-01T00:00:00+00:00"
+    );
+}
+
+#[tokio::test]
+async fn binding_adopts_peer_rotation_and_drops_removed_rows_without_refreshing() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = json!({
+        "version": 1,
+        "credential_pool": {
+            "openrouter": [{
+                "id": "c1",
+                "label": "main",
+                "auth_type": "oauth",
+                "priority": 0,
+                "source": "manual",
+                "access_token": "old-token",
+                "refresh_token": "old-refresh",
+                "expires_at": "2000-01-01T00:00:00+00:00"
+            }]
+        }
+    });
+    std::fs::write(auth_path(dir.path()), old.to_string()).unwrap();
+    let mut binding = Binding::attach(dir.path(), "openrouter").unwrap().unwrap();
+    assert_eq!(binding.key(), "old-token");
+    let rotated = json!({
+        "version": 1,
+        "credential_pool": {
+            "openrouter": [{
+                "id": "c1",
+                "label": "main",
+                "auth_type": "oauth",
+                "priority": 0,
+                "source": "manual",
+                "access_token": "peer-new",
+                "refresh_token": "peer-refresh",
+                "expires_at": "2099-01-01T00:00:00+00:00"
+            }]
+        }
+    });
+    std::fs::write(auth_path(dir.path()), rotated.to_string()).unwrap();
+    assert_eq!(binding.ensure_fresh().await.as_deref(), Some("peer-new"));
+    assert_eq!(binding.key(), "peer-new");
+    assert_eq!(
+        binding.credential().refresh_token.as_deref(),
+        Some("peer-refresh")
+    );
+
+    // Another process removed the row: never renew or write it back.
+    std::fs::write(auth_path(dir.path()), json!({"version": 1}).to_string()).unwrap();
+    assert!(binding.ensure_fresh().await.is_none());
+}
