@@ -123,10 +123,11 @@ behavior or explicit refusals.
 
 - Gateway lifecycle routes do not implement multiplexer/standalone refusal messages or live
   session previews before spawning; the spawned CLI child owns those checks. `/api/gateway/
-  migrate*`, `/api/hermes/update*`, `/api/gateway/drain` status polling via `/api/status`
-  gateway state and `/api/actions/{name}/status` tailing for lifecycle actions remain
-  unported; the restart route uses the existing restart launcher rather than the upstream
-  in-flight/cooldown reuse cache.
+  migrate*` and `/api/hermes/update*` are now ported in
+  `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md`; `/api/gateway/drain` status polling via
+  `/api/status` gateway state and `/api/actions/{name}/status` tailing for lifecycle actions
+  remain unported; the restart route uses the existing restart launcher rather than the
+  upstream in-flight/cooldown reuse cache.
 - Standalone `hermes serve` is not a separate listener in this port; idle/retirement defaults
   to gateway-owned refusal. The fence has no admission counter/work gate and no cross-process
   retirement ownership.

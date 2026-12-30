@@ -5,7 +5,9 @@
 //! voice listing, base64 TTS speak, base64 audio transcription upload, TTS/STT lease warm-up
 //! toggles and the GPT-Live WebRTC SDP session exchange through an injectable `AudioRuntime` seam
 //! (default drives the shared Rust speech tools + bounded HTTP calls; tests inject fakes). Live
-//! streaming WebSockets `/api/audio/speak-stream` and `/api/audio/transcribe-stream` remain gaps.
+//! streaming WebSockets `/api/audio/speak-stream` (text deltas -> int16 mono PCM) and
+//! `/api/audio/transcribe-stream` (PCM frames -> partial/final text) use scoped socket tickets,
+//! origin checks, bounded frames and injectable streaming seams.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -14,20 +16,29 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
 
 use super::super::GatewayState;
-use super::{json_error, redact::redact_text, scope};
+use super::{audit, json_error, redact::redact_text, scope, ws};
 use hermes_config::env_file;
 use hermes_config::media::MediaConfig;
 use hermes_tools::media::media_config;
 
 const MAX_TRANSCRIPTION_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_VOICES_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_AUDIO_STREAM_FRAME_BYTES: usize = 256 * 1024;
+const MAX_SPEAK_STREAM_TEXT_BYTES: usize = 64 * 1024;
+const MAX_SPEAK_SYNTHESIS_CHARS: usize = 4000;
+const MAX_SPEAK_BUFFER_CHARS: usize = 16 * 1024;
+const MAX_SPEAK_PCM_CHUNK_BYTES: usize = 32 * 1024;
+const DEFAULT_SPEAK_SAMPLE_RATE: u32 = 24_000;
 const DEFAULT_LIVE_MODEL: &str = "gpt-live-1";
 const DEFAULT_LIVE_VOICE: &str = "marin";
 const DEFAULT_LIVE_BASE_URL: &str = "https://api.openai.com/v1";
@@ -40,9 +51,25 @@ pub(super) struct SpeakOutput {
 }
 
 #[derive(Debug)]
+pub(super) struct SpeakPcm {
+    pub(super) bytes: Vec<u8>,
+    pub(super) sample_rate: u32,
+    pub(super) channels: u16,
+}
+
+#[derive(Debug)]
 pub(super) struct TranscribeOutput {
     pub(super) transcript: String,
     pub(super) provider: Option<String>,
+}
+
+/// One open streaming STT session; partial text is sent through the runtime's channel.
+#[async_trait]
+pub(super) trait TranscribeStreamSession: Send {
+    fn set_input_rate(&mut self, sample_rate: u32) -> Result<(), String>;
+    async fn push_audio(&mut self, bytes: Vec<u8>) -> Result<(), String>;
+    async fn finalize(self: Box<Self>) -> Result<TranscribeOutput, String>;
+    fn cancel(self: Box<Self>);
 }
 
 #[derive(Debug)]
@@ -92,6 +119,25 @@ pub(super) trait AudioRuntime: Send + Sync {
     ) -> Result<Value, LiveError>;
     async fn warm_tts(&self, profile: &Path, lease: &str) -> Result<Value, String>;
     async fn warm_stt(&self, profile: &Path, lease: &str) -> Result<Value, String>;
+
+    /// Open a live streaming STT session; `Ok(None)` means the configured provider has no live
+    /// STT so the client falls back to `POST /api/audio/transcribe`.
+    async fn open_transcribe_stream(
+        &self,
+        _profile: &Path,
+        _partials: mpsc::Sender<String>,
+    ) -> Result<Option<Box<dyn TranscribeStreamSession>>, String> {
+        Ok(None)
+    }
+
+    /// Synthesize one sentence into signed 16-bit mono PCM for `/api/audio/speak-stream`.
+    async fn synthesize_sentence(
+        &self,
+        profile: &Path,
+        text: &str,
+    ) -> Result<SpeakPcm, SpeakError> {
+        synthesize_sentence_default(profile, text).await
+    }
 }
 
 pub(super) struct DefaultAudioRuntime;
@@ -1242,10 +1288,699 @@ pub(super) async fn stt_lease(
     Json(response).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Streaming TTS / STT WebSockets
+// ---------------------------------------------------------------------------
+
+fn decode_wav_pcm(bytes: &[u8]) -> Result<SpeakPcm, SpeakError> {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(SpeakError::Internal(
+            "streaming TTS requires a WAV-capable provider (non-WAV decode is unavailable)"
+                .to_owned(),
+        ));
+    }
+    let mut offset = 12usize;
+    let mut format: Option<(u16, u16, u32, u16)> = None;
+    let mut data: Option<&[u8]> = None;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let start = offset + 8;
+        let Some(end) = start.checked_add(size) else {
+            break;
+        };
+        if end > bytes.len() {
+            break;
+        }
+        if id == b"fmt " && size >= 16 {
+            let audio_format = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+            let channels = u16::from_le_bytes([bytes[start + 2], bytes[start + 3]]);
+            let sample_rate = u32::from_le_bytes([
+                bytes[start + 4],
+                bytes[start + 5],
+                bytes[start + 6],
+                bytes[start + 7],
+            ]);
+            let bits = u16::from_le_bytes([bytes[start + 14], bytes[start + 15]]);
+            format = Some((audio_format, channels, sample_rate, bits));
+        } else if id == b"data" {
+            data = Some(&bytes[start..end]);
+        }
+        offset = end + (size & 1);
+    }
+    let Some((audio_format, channels, sample_rate, bits)) = format else {
+        return Err(SpeakError::Internal(
+            "WAV audio has no fmt chunk".to_owned(),
+        ));
+    };
+    if audio_format != 1 || bits != 16 || channels != 1 || sample_rate == 0 {
+        return Err(SpeakError::Internal(
+            "streaming TTS requires 16-bit mono PCM WAV audio".to_owned(),
+        ));
+    }
+    let Some(data) = data else {
+        return Err(SpeakError::Internal(
+            "WAV audio has no data chunk".to_owned(),
+        ));
+    };
+    let even = data.len() - (data.len() % 2);
+    Ok(SpeakPcm {
+        bytes: data[..even].to_vec(),
+        sample_rate,
+        channels,
+    })
+}
+
+async fn synthesize_sentence_default(profile: &Path, text: &str) -> Result<SpeakPcm, SpeakError> {
+    let tool = hermes_tools::speech::TextToSpeech::new(profile);
+    let raw = tool.invoke(&json!({"text": text})).await;
+    let value = parse_speech_json(&raw).map_err(SpeakError::Internal)?;
+    if value.get("success").and_then(Value::as_bool) != Some(true) {
+        let error = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Speech synthesis failed");
+        return Err(SpeakError::BadRequest(redact_text(error)));
+    }
+    let file_path = value
+        .get("file_path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| SpeakError::Internal("Audio file missing".to_owned()))?;
+    let metadata = std::fs::symlink_metadata(file_path)
+        .map_err(|_| SpeakError::Internal("Audio file missing".to_owned()))?;
+    if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 * 1024 {
+        return Err(SpeakError::Internal("Audio file missing".to_owned()));
+    }
+    let bytes = std::fs::read(file_path)
+        .map_err(|error| SpeakError::Internal(format!("Could not read audio: {error}")));
+    let _ = std::fs::remove_file(file_path);
+    decode_wav_pcm(&bytes?)
+}
+
+fn strip_markdown_for_speak(text: &str) -> String {
+    let mut kept = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let trimmed = line
+            .trim_start()
+            .trim_start_matches('#')
+            .trim_start_matches('>');
+        for ch in trimmed.chars() {
+            if !matches!(ch, '*' | '_' | '`' | '#') {
+                kept.push(ch);
+            }
+        }
+        kept.push(' ');
+    }
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn take_speak_sentences(buffer: &mut String, force: bool) -> Vec<String> {
+    let mut sentences = Vec::new();
+    loop {
+        let chars: Vec<(usize, char)> = buffer.char_indices().collect();
+        let mut split_at = None;
+        for (index, (offset, ch)) in chars.iter().enumerate() {
+            if !matches!(ch, '.' | '!' | '?' | '…' | ':') {
+                continue;
+            }
+            let end = *offset + ch.len_utf8();
+            let next = chars.get(index + 1).map(|(_, next)| *next);
+            if next.is_some_and(char::is_whitespace) || (force && next.is_none()) {
+                split_at = Some(end);
+                break;
+            }
+        }
+        let Some(end) = split_at else {
+            break;
+        };
+        let sentence = buffer[..end].trim().to_owned();
+        buffer.drain(..end);
+        let rest = buffer.trim_start().to_owned();
+        *buffer = rest;
+        if !sentence.is_empty() {
+            sentences.push(sentence);
+        }
+    }
+    if force {
+        let rest = buffer.trim().to_owned();
+        buffer.clear();
+        if !rest.is_empty() {
+            sentences.push(rest);
+        }
+    } else if buffer.chars().count() > MAX_SPEAK_BUFFER_CHARS {
+        let mut end = buffer.len();
+        for (offset, ch) in buffer.char_indices() {
+            if offset >= MAX_SPEAK_BUFFER_CHARS && ch.is_whitespace() {
+                end = offset;
+                break;
+            }
+        }
+        if end == buffer.len() {
+            end = buffer
+                .char_indices()
+                .nth(MAX_SPEAK_BUFFER_CHARS)
+                .map(|(offset, _)| offset)
+                .unwrap_or(buffer.len());
+        }
+        let sentence = buffer[..end].trim().to_owned();
+        let rest = buffer[end..].trim_start().to_owned();
+        *buffer = rest;
+        if !sentence.is_empty() {
+            sentences.push(sentence);
+        }
+    }
+    sentences
+}
+
+fn split_speak_pieces(text: &str, cap: usize) -> Vec<String> {
+    let cap = if cap == 0 {
+        MAX_SPEAK_SYNTHESIS_CHARS
+    } else {
+        cap
+    };
+    let mut pieces = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let word_chars = word.chars().count();
+        if word_chars > cap {
+            if !current.is_empty() {
+                pieces.push(std::mem::take(&mut current));
+            }
+            let chars: Vec<char> = word.chars().collect();
+            for slice in chars.chunks(cap) {
+                pieces.push(slice.iter().collect());
+            }
+            continue;
+        }
+        let candidate = current.chars().count() + usize::from(!current.is_empty()) + word_chars;
+        if !current.is_empty() && candidate > cap {
+            pieces.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        pieces.push(current);
+    }
+    pieces
+}
+
+enum SpeakInput {
+    Delta(String),
+    Done,
+}
+
+enum SpeakStreamEvent {
+    Pcm(SpeakPcm),
+    Failed,
+    Done,
+}
+
+async fn synthesize_speak_pieces(
+    runtime: &Arc<dyn AudioRuntime>,
+    root: &Path,
+    sentence: &str,
+    event_tx: &mpsc::Sender<SpeakStreamEvent>,
+) -> bool {
+    let cleaned = strip_markdown_for_speak(sentence);
+    if cleaned.is_empty() {
+        return true;
+    }
+    for piece in split_speak_pieces(&cleaned, MAX_SPEAK_SYNTHESIS_CHARS) {
+        match runtime.synthesize_sentence(root, &piece).await {
+            Ok(pcm) if !pcm.bytes.is_empty() => {
+                if event_tx.send(SpeakStreamEvent::Pcm(pcm)).await.is_err() {
+                    return false;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                let _ = event_tx.send(SpeakStreamEvent::Failed).await;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn serve_speak_stream(
+    socket: WebSocket,
+    runtime: Arc<dyn AudioRuntime>,
+    root: std::path::PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let (mut sink, mut incoming) = socket.split();
+    let (text_tx, mut text_rx) = mpsc::channel::<SpeakInput>(64);
+    let (event_tx, mut event_rx) = mpsc::channel::<SpeakStreamEvent>(32);
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stopped = Arc::clone(&stopped);
+    let worker_runtime = Arc::clone(&runtime);
+    let worker_root = root.clone();
+    let worker = tokio::spawn(async move {
+        let mut buffer = String::new();
+        while let Some(input) = text_rx.recv().await {
+            if worker_stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            match input {
+                SpeakInput::Delta(delta) => {
+                    buffer.push_str(&delta);
+                    for sentence in take_speak_sentences(&mut buffer, false) {
+                        if !synthesize_speak_pieces(
+                            &worker_runtime,
+                            &worker_root,
+                            &sentence,
+                            &event_tx,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                }
+                SpeakInput::Done => {
+                    let sentences = take_speak_sentences(&mut buffer, true);
+                    for sentence in sentences {
+                        if !synthesize_speak_pieces(
+                            &worker_runtime,
+                            &worker_root,
+                            &sentence,
+                            &event_tx,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                    if event_tx.send(SpeakStreamEvent::Done).await.is_err() {
+                        return;
+                    }
+                    return;
+                }
+            }
+        }
+    });
+    let mut start_sent = false;
+    let mut produced_audio = false;
+    let mut synthesis_failed = false;
+    let mut stopped_by_client = false;
+    let mut text_done = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                ws::send_close(&mut sink, 4401, "Signed out").await;
+                stopped_by_client = true;
+                break;
+            }
+            event = event_rx.recv() => {
+                match event {
+                    Some(SpeakStreamEvent::Pcm(pcm)) => {
+                        produced_audio = true;
+                        if !start_sent {
+                            start_sent = true;
+                            let start = json!({
+                                "type": "start",
+                                "sample_rate": pcm.sample_rate,
+                                "channels": pcm.channels,
+                            });
+                            if sink
+                                .send(Message::Text(start.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                stopped_by_client = true;
+                                break;
+                            }
+                        }
+                        let mut failed = false;
+                        for chunk in pcm.bytes.chunks(MAX_SPEAK_PCM_CHUNK_BYTES) {
+                            if sink
+                                .send(Message::Binary(chunk.to_vec().into()))
+                                .await
+                                .is_err()
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
+                            stopped_by_client = true;
+                            break;
+                        }
+                    }
+                    Some(SpeakStreamEvent::Failed) => {
+                        synthesis_failed = true;
+                    }
+                    Some(SpeakStreamEvent::Done) | None => break,
+                }
+            }
+            message = incoming.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.as_str().len() > MAX_SPEAK_STREAM_TEXT_BYTES {
+                            ws::send_close(&mut sink, 1009, "Message too big").await;
+                            stopped_by_client = true;
+                            break;
+                        }
+                        let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else {
+                            stopped_by_client = true;
+                            break;
+                        };
+                        if let Some(delta) = frame
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            && !text_done
+                            && text_tx
+                                .send(SpeakInput::Delta(delta.to_owned()))
+                                .await
+                                .is_err()
+                        {
+                            stopped_by_client = true;
+                            break;
+                        }
+                        if frame.get("stop").and_then(Value::as_bool) == Some(true) {
+                            stopped_by_client = true;
+                            break;
+                        }
+                        if frame.get("done").and_then(Value::as_bool) == Some(true) && !text_done {
+                            text_done = true;
+                            if text_tx.send(SpeakInput::Done).await.is_err() {
+                                stopped_by_client = true;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Binary(_)))
+                    | Some(Ok(Message::Close(_)))
+                    | Some(Err(_))
+                    | None => {
+                        stopped_by_client = true;
+                        break;
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                }
+            }
+        }
+    }
+    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(text_tx);
+    worker.abort();
+    if !stopped_by_client {
+        if synthesis_failed && !produced_audio {
+            let _ = sink
+                .send(Message::Text(
+                    json!({"type": "fallback"}).to_string().into(),
+                ))
+                .await;
+        } else {
+            if !start_sent {
+                let start = json!({
+                    "type": "start",
+                    "sample_rate": DEFAULT_SPEAK_SAMPLE_RATE,
+                    "channels": 1,
+                });
+                let _ = sink.send(Message::Text(start.to_string().into())).await;
+            }
+            let _ = sink
+                .send(Message::Text(json!({"type": "end"}).to_string().into()))
+                .await;
+        }
+    }
+    let _ = sink.close().await;
+}
+
+/// `WEBSOCKET /api/audio/speak-stream`: incremental text -> raw int16 mono PCM.
+pub(super) async fn speak_stream_ws(
+    State(state): State<GatewayState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let auth = match ws::ws_authenticate(&state, &headers, &query, "speak-stream", false) {
+        Ok(auth) => auth,
+        Err(reason) => return ws::reject_auth(reason),
+    };
+    if !ws::websocket_origin_allowed(&headers) {
+        return json_error(StatusCode::FORBIDDEN, "Origin mismatch");
+    }
+    let profile = match ws::ws_profile_scope(&state, &query, true) {
+        Ok(profile) => profile,
+        Err(response) => return response,
+    };
+    let Ok(permit) = state.dashboard.ws_slots.clone().try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many open dashboard WebSocket connections",
+        );
+    };
+    let (guard, cancel) = ws::register_connection(&state, &auth.principal);
+    let runtime = audio_runtime(&state);
+    audit::log(
+        &state.profile_root,
+        "audio_stream_open",
+        &[
+            ("socket", json!("speak-stream")),
+            ("provider", json!(auth.principal.provider)),
+            ("user_id", json!(auth.principal.identity.user_id)),
+            ("profile", json!(profile.name)),
+        ],
+    );
+    let root = profile.root;
+    let upgrade = ws::with_selected_protocol(upgrade, &auth);
+    upgrade
+        .max_message_size(MAX_AUDIO_STREAM_FRAME_BYTES)
+        .max_frame_size(MAX_AUDIO_STREAM_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            let _guard = guard;
+            serve_speak_stream(socket, runtime, root, cancel).await;
+        })
+}
+
+async fn serve_transcribe_stream(
+    socket: WebSocket,
+    runtime: Arc<dyn AudioRuntime>,
+    root: std::path::PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let (mut sink, mut incoming) = socket.split();
+    let (partial_tx, mut partial_rx) = mpsc::channel::<String>(64);
+    let opened = runtime.open_transcribe_stream(&root, partial_tx).await;
+    let Some(mut session) = opened.ok().flatten() else {
+        let _ = sink
+            .send(Message::Text(
+                json!({"type": "error", "message": "no live STT for the configured provider"})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        let _ = sink.close().await;
+        return;
+    };
+    let rate = loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                ws::send_close(&mut sink, 4401, "Signed out").await;
+                session.cancel();
+                return;
+            }
+            message = incoming.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.as_str().len() > MAX_AUDIO_STREAM_FRAME_BYTES {
+                            ws::send_close(&mut sink, 1009, "Message too big").await;
+                            session.cancel();
+                            return;
+                        }
+                        let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else {
+                            session.cancel();
+                            let _ = sink.close().await;
+                            return;
+                        };
+                        let parsed_rate = frame
+                            .get("sample_rate")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        if !(8000..=48000).contains(&parsed_rate) {
+                            session.cancel();
+                            let _ = sink.close().await;
+                            return;
+                        }
+                        break parsed_rate as u32;
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_)))
+                    | Some(Ok(Message::Close(_)))
+                    | Some(Err(_))
+                    | None => {
+                        session.cancel();
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    if session.set_input_rate(rate).is_err() {
+        session.cancel();
+        let _ = sink.close().await;
+        return;
+    }
+    let mut ended = false;
+    let mut partials_open = true;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                ws::send_close(&mut sink, 4401, "Signed out").await;
+                session.cancel();
+                return;
+            }
+            partial = partial_rx.recv(), if partials_open => {
+                match partial {
+                    Some(text) => {
+                        let payload = json!({"type": "partial", "text": text});
+                        if sink
+                            .send(Message::Text(payload.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            session.cancel();
+                            return;
+                        }
+                    }
+                    None => partials_open = false,
+                }
+            }
+            message = incoming.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.as_str().len() > MAX_AUDIO_STREAM_FRAME_BYTES {
+                            ws::send_close(&mut sink, 1009, "Message too big").await;
+                            break;
+                        }
+                        let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else {
+                            break;
+                        };
+                        if frame.get("eos").and_then(Value::as_bool) == Some(true) {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if bytes.len() > MAX_AUDIO_STREAM_FRAME_BYTES {
+                            ws::send_close(&mut sink, 1009, "Message too big").await;
+                            break;
+                        }
+                        if session.push_audio(bytes.to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                }
+            }
+        }
+    }
+    if !ended {
+        session.cancel();
+        let _ = sink.close().await;
+        return;
+    }
+    let result = session.finalize().await;
+    while let Ok(text) = partial_rx.try_recv() {
+        let payload = json!({"type": "partial", "text": text});
+        if sink
+            .send(Message::Text(payload.to_string().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let payload = match result {
+        Ok(output) => json!({
+            "type": "final",
+            "transcript": output.transcript,
+            "provider": output.provider.unwrap_or_default(),
+        }),
+        Err(error) => json!({"type": "error", "message": redact_text(&error)}),
+    };
+    let _ = sink.send(Message::Text(payload.to_string().into())).await;
+    let _ = sink.close().await;
+}
+
+/// `WEBSOCKET /api/audio/transcribe-stream`: PCM frames -> partial/final transcription text.
+pub(super) async fn transcribe_stream_ws(
+    State(state): State<GatewayState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let auth = match ws::ws_authenticate(&state, &headers, &query, "transcribe-stream", false) {
+        Ok(auth) => auth,
+        Err(reason) => return ws::reject_auth(reason),
+    };
+    if !ws::websocket_origin_allowed(&headers) {
+        return json_error(StatusCode::FORBIDDEN, "Origin mismatch");
+    }
+    let profile = match ws::ws_profile_scope(&state, &query, true) {
+        Ok(profile) => profile,
+        Err(response) => return response,
+    };
+    let Ok(permit) = state.dashboard.ws_slots.clone().try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many open dashboard WebSocket connections",
+        );
+    };
+    let (guard, cancel) = ws::register_connection(&state, &auth.principal);
+    let runtime = audio_runtime(&state);
+    audit::log(
+        &state.profile_root,
+        "audio_stream_open",
+        &[
+            ("socket", json!("transcribe-stream")),
+            ("provider", json!(auth.principal.provider)),
+            ("user_id", json!(auth.principal.identity.user_id)),
+            ("profile", json!(profile.name)),
+        ],
+    );
+    let root = profile.root;
+    let upgrade = ws::with_selected_protocol(upgrade, &auth);
+    upgrade
+        .max_message_size(MAX_AUDIO_STREAM_FRAME_BYTES)
+        .max_frame_size(MAX_AUDIO_STREAM_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            let _guard = guard;
+            serve_transcribe_stream(socket, runtime, root, cancel).await;
+        })
+}
+
 pub(super) fn router() -> axum::Router<GatewayState> {
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/api/audio/transcribe", post(transcribe_audio_upload))
+        .route("/api/audio/transcribe-stream", get(transcribe_stream_ws))
         .route("/api/audio/voice-config", get(get_voice_config))
         .route("/api/audio/voice-live/status", get(get_voice_live_status))
         .route(
@@ -1254,6 +1989,7 @@ pub(super) fn router() -> axum::Router<GatewayState> {
         )
         .route("/api/audio/elevenlabs/voices", get(get_elevenlabs_voices))
         .route("/api/audio/speak", post(speak_text))
+        .route("/api/audio/speak-stream", get(speak_stream_ws))
         .route("/api/audio/tts-lease", post(tts_lease))
         .route("/api/audio/stt-lease", post(stt_lease))
 }

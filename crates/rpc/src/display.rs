@@ -86,10 +86,55 @@ impl Default for Lease {
     }
 }
 
+/// What a single-use `/api/display/ws` ticket admits: the profile home whose RFB socket the
+/// viewer may dial and the viewer id its lease belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayTicketInfo {
+    pub hermes_home: String,
+    pub viewer_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct DisplayTicket {
+    expires_at: f64,
+    info: DisplayTicketInfo,
+}
+
+const DISPLAY_TICKET_TTL_SECONDS: f64 = 30.0;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DisplayRuntimeState {
     lease: Lease,
     viewers: HashMap<Option<u64>, HashSet<String>>,
+    tickets: HashMap<String, DisplayTicket>,
+}
+
+impl DisplayRuntimeState {
+    /// Mint a single-use 30s ticket pinned to this profile home + viewer id.
+    pub(crate) fn mint_ticket(&mut self, profile_root: &Path, viewer_id: &str) -> String {
+        let now = now_secs();
+        self.tickets.retain(|_, ticket| ticket.expires_at > now);
+        let ticket = format!("display_{}", uuid::Uuid::new_v4().simple());
+        self.tickets.insert(
+            ticket.clone(),
+            DisplayTicket {
+                expires_at: now + DISPLAY_TICKET_TTL_SECONDS,
+                info: DisplayTicketInfo {
+                    hermes_home: profile_root.display().to_string(),
+                    viewer_id: viewer_id.to_owned(),
+                },
+            },
+        );
+        ticket
+    }
+
+    /// Consume a display ticket once; expired/unknown tickets answer None.
+    pub(crate) fn consume_ticket(&mut self, ticket: &str) -> Option<DisplayTicketInfo> {
+        let now = now_secs();
+        self.tickets.retain(|_, record| record.expires_at > now);
+        let record = self.tickets.remove(ticket)?;
+        (record.expires_at > now).then_some(record.info)
+    }
 }
 
 fn viewer_hash(viewer_id: &str) -> String {
@@ -298,7 +343,7 @@ pub(crate) fn handle(
                 .unwrap_or_default()
                 .to_owned();
             let viewer_id = mint_viewer_id(state, peer_id, &requested);
-            let ticket = format!("display_{}", uuid::Uuid::new_v4().simple());
+            let ticket = state.mint_ticket(profile_root, &viewer_id);
             let runtime = backend.status(profile_root).map_err(display_error)?;
             let mut result = snapshot(profile_root, params, &state.lease, runtime);
             if let Some(object) = result.as_object_mut() {
