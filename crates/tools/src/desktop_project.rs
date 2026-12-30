@@ -125,32 +125,7 @@ impl DesktopProjectTool {
     }
 
     fn connect(&self) -> Result<Connection, String> {
-        std::fs::create_dir_all(&self.profile)
-            .map_err(|error| format!("open projects store: {error}"))?;
-        let connection = Connection::open(self.profile.join("projects.db"))
-            .map_err(|error| format!("open projects store: {error}"))?;
-        connection
-            .execute_batch(SCHEMA_SQL)
-            .map_err(|error| format!("initialize projects store: {error}"))?;
-        // Additive columns for older stores (upstream `_OPTIONAL_PROJECT_COLUMNS`).
-        for column in ["board_slug", "primary_path", "icon", "color"] {
-            let exists: bool = connection
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name = ?1)",
-                    [column],
-                    |row| row.get(0),
-                )
-                .map_err(|error| format!("inspect projects store: {error}"))?;
-            if !exists {
-                connection
-                    .execute(
-                        &format!("ALTER TABLE projects ADD COLUMN {column} TEXT"),
-                        [],
-                    )
-                    .map_err(|error| format!("migrate projects store: {error}"))?;
-            }
-        }
-        Ok(connection)
+        project_store_connection(&self.profile)
     }
 
     fn list(&self) -> String {
@@ -735,6 +710,745 @@ pub fn dashboard_workspace_listing(profile: &Path) -> Result<Value, String> {
         }
     }
     Ok(json!({"projects": projects, "repos": repos}))
+}
+
+/// Normalize and validate a project slug (upstream `projects_db.normalize_slug`).
+pub fn normalize_slug(slug: Option<&str>) -> Result<Option<String>, String> {
+    let trimmed = slug.map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bytes = trimmed.as_bytes();
+    let valid = bytes.len() <= 64
+        && !bytes.is_empty()
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        });
+    if !valid {
+        return Err(format!(
+            "invalid project slug {slug:?}: must be 1-64 chars, lowercase alphanumerics / hyphens / underscores, not starting with '-' or '_'"
+        ));
+    }
+    Ok(Some(trimmed))
+}
+
+fn project_store_connection(profile: &Path) -> Result<Connection, String> {
+    std::fs::create_dir_all(profile).map_err(|error| format!("open projects store: {error}"))?;
+    let connection = Connection::open(profile.join("projects.db"))
+        .map_err(|error| format!("open projects store: {error}"))?;
+    connection
+        .execute_batch(SCHEMA_SQL)
+        .map_err(|error| format!("initialize projects store: {error}"))?;
+    // Additive columns for older stores (upstream `_OPTIONAL_PROJECT_COLUMNS`).
+    for column in ["board_slug", "primary_path", "icon", "color"] {
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name = ?1)",
+                [column],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("inspect projects store: {error}"))?;
+        if !exists {
+            connection
+                .execute(
+                    &format!("ALTER TABLE projects ADD COLUMN {column} TEXT"),
+                    [],
+                )
+                .map_err(|error| format!("migrate projects store: {error}"))?;
+        }
+    }
+    Ok(connection)
+}
+
+fn project_store_connect(profile: &Path) -> Result<Connection, String> {
+    project_store_connection(profile)
+}
+
+fn folder_values(connection: &Connection, project_id: &str) -> Result<Vec<Value>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT path, label, is_primary, added_at FROM project_folders \
+             WHERE project_id = ?1 ORDER BY is_primary DESC, added_at ASC",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([project_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut folders = Vec::new();
+    for row in rows {
+        let (path, label, is_primary, added_at) = row.map_err(|error| error.to_string())?;
+        folders.push(json!({
+            "path": path,
+            "label": label,
+            "is_primary": is_primary != 0,
+            "added_at": added_at,
+        }));
+    }
+    Ok(folders)
+}
+
+fn load_project_value(
+    connection: &Connection,
+    row: (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+    ),
+) -> Result<Value, String> {
+    let (id, slug, name, description, icon, color, board_slug, primary_path, created_at, archived) =
+        row;
+    let folders = folder_values(connection, &id)?;
+    Ok(json!({
+        "id": id,
+        "slug": slug,
+        "name": name,
+        "description": description,
+        "icon": icon,
+        "color": color,
+        "board_slug": board_slug,
+        "primary_path": primary_path,
+        "archived": archived != 0,
+        "created_at": created_at,
+        "folders": folders,
+    }))
+}
+
+const PROJECT_SELECT: &str = "SELECT id, slug, name, description, icon, color, board_slug, primary_path, created_at, COALESCE(archived, 0) FROM projects";
+
+type ProjectTuple = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+);
+
+fn project_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+/// List every stored project with its folders, optionally including archived rows.
+pub fn store_list_projects(profile: &Path, include_archived: bool) -> Result<Vec<Value>, String> {
+    let connection = project_store_connect(profile)?;
+    let sql = if include_archived {
+        format!("{PROJECT_SELECT} ORDER BY created_at ASC")
+    } else {
+        format!("{PROJECT_SELECT} WHERE COALESCE(archived, 0) = 0 ORDER BY created_at ASC")
+    };
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], project_tuple)
+        .map_err(|error| error.to_string())?;
+    let mut projects = Vec::new();
+    for row in rows {
+        projects.push(load_project_value(
+            &connection,
+            row.map_err(|error| error.to_string())?,
+        )?);
+    }
+    Ok(projects)
+}
+
+/// Look up a stored project by id first, then by lowercased slug.
+pub fn store_get_project(profile: &Path, id_or_slug: &str) -> Result<Option<Value>, String> {
+    let connection = project_store_connect(profile)?;
+    let row = connection
+        .query_row(
+            &format!("{PROJECT_SELECT} WHERE id = ?1"),
+            [id_or_slug],
+            project_tuple,
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .or_else(|| {
+            connection
+                .query_row(
+                    &format!("{PROJECT_SELECT} WHERE slug = ?1"),
+                    [id_or_slug.to_ascii_lowercase()],
+                    project_tuple,
+                )
+                .optional()
+                .ok()
+                .flatten()
+        });
+    match row {
+        Some(row) => Ok(Some(load_project_value(&connection, row)?)),
+        None => Ok(None),
+    }
+}
+
+/// Active project pointer for the profile.
+pub fn store_active_id(profile: &Path) -> Result<Option<String>, String> {
+    let connection = project_store_connect(profile)?;
+    connection
+        .query_row(
+            "SELECT value FROM project_meta WHERE key = 'active_id'",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|row| row.flatten())
+        .map_err(|error| error.to_string())
+}
+
+/// Set (or clear, with `None`) the profile's active project pointer.
+pub fn store_set_active(profile: &Path, project_id: Option<&str>) -> Result<(), String> {
+    let connection = project_store_connect(profile)?;
+    match project_id {
+        Some(id) => connection
+            .execute(
+                "INSERT INTO project_meta (key, value) VALUES ('active_id', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [id],
+            )
+            .map_err(|error| error.to_string())
+            .map(|_| ()),
+        None => connection
+            .execute("DELETE FROM project_meta WHERE key = 'active_id'", [])
+            .map_err(|error| error.to_string())
+            .map(|_| ()),
+    }
+}
+
+/// Create a project from a JSON params object; matches upstream `create_project`.
+pub fn store_create_project(profile: &Path, params: &Value) -> Result<Value, String> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if name.is_empty() {
+        return Err("project name must not be empty".to_owned());
+    }
+    let slug = normalize_slug(params.get("slug").and_then(Value::as_str))?;
+    let slug_candidate = slug.unwrap_or_else(|| slugify(name));
+    let primary = params
+        .get("primary_path")
+        .and_then(Value::as_str)
+        .map(normalize_path)
+        .filter(|path| !path.is_empty());
+    let mut folder_paths: Vec<String> = Vec::new();
+    if let Some(items) = params.get("folders").and_then(Value::as_array) {
+        for item in items {
+            let Some(path) = item.as_str() else {
+                continue;
+            };
+            let normalized = normalize_path(path);
+            if !normalized.is_empty() && !folder_paths.contains(&normalized) {
+                folder_paths.push(normalized);
+            }
+        }
+    }
+    let primary = if let Some(primary) = primary {
+        if !folder_paths.contains(&primary) {
+            folder_paths.insert(0, primary.clone());
+        }
+        Some(primary)
+    } else {
+        folder_paths.first().cloned()
+    };
+    let connection = project_store_connect(profile)?;
+    if let Some(primary) = primary.as_deref()
+        && let Some(existing) = find_by_primary_path(&connection, primary)?
+    {
+        return Err(format!(
+            "folder already belongs to project '{}' ({}); switch to it instead of creating a duplicate",
+            existing.slug, existing.id
+        ));
+    }
+    let board_slug = match params.get("board_slug").and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() => normalize_slug(Some(value))?,
+        _ => None,
+    };
+    let now = now_secs();
+    let id = format!("p_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let slug = unique_slug(&connection, &slug_candidate)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "INSERT INTO projects (id, slug, name, description, icon, color, board_slug, primary_path, created_at, archived) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+            params![
+                id,
+                slug,
+                name,
+                params.get("description").and_then(Value::as_str),
+                params.get("icon").and_then(Value::as_str),
+                params.get("color").and_then(Value::as_str),
+                board_slug,
+                primary,
+                now,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    for path in &folder_paths {
+        transaction
+            .execute(
+                "INSERT INTO project_folders (project_id, path, label, is_primary, added_at) \
+                 VALUES (?1, ?2, NULL, ?3, ?4)",
+                params![
+                    id,
+                    path,
+                    i64::from(primary.as_deref() == Some(path.as_str())),
+                    now
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    store_get_project(profile, &id)?.ok_or_else(|| "no such project".to_owned())
+}
+
+fn require_project_id(profile: &Path, id: &str) -> Result<String, String> {
+    let connection = project_store_connect(profile)?;
+    let resolved: Option<String> = connection
+        .query_row(
+            "SELECT id FROM projects WHERE id = ?1 OR slug = ?2",
+            params![id, id.to_ascii_lowercase()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    resolved.ok_or_else(|| "no such project".to_owned())
+}
+
+/// Patch display fields of one project; absent keys are left untouched, `""` clears.
+pub fn store_update_project(profile: &Path, id: &str, params: &Value) -> Result<Value, String> {
+    let id = require_project_id(profile, id)?;
+    let connection = project_store_connect(profile)?;
+    let mut sets: Vec<&str> = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(name) = params.get("name").and_then(Value::as_str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("project name must not be empty".to_owned());
+        }
+        sets.push("name = ?");
+        values.push(name.to_owned().into());
+    }
+    for key in ["description", "icon", "color", "board_slug"] {
+        if let Some(value) = params.get(key).and_then(Value::as_str) {
+            let stored: Option<String> = if key == "board_slug" {
+                if value.trim().is_empty() {
+                    None
+                } else {
+                    normalize_slug(Some(value))?
+                }
+            } else if value.is_empty() {
+                None
+            } else {
+                Some(value.to_owned())
+            };
+            sets.push(match key {
+                "description" => "description = ?",
+                "icon" => "icon = ?",
+                "color" => "color = ?",
+                _ => "board_slug = ?",
+            });
+            values.push(stored.into());
+        }
+    }
+    if !sets.is_empty() {
+        values.push(id.clone().into());
+        let sql = format!("UPDATE projects SET {} WHERE id = ?", sets.join(", "));
+        connection
+            .execute(&sql, rusqlite::params_from_iter(values))
+            .map_err(|error| error.to_string())?;
+    }
+    store_get_project(profile, &id)?.ok_or_else(|| "no such project".to_owned())
+}
+
+/// Attach a folder to a project, optionally making it primary.
+pub fn store_add_folder(
+    profile: &Path,
+    id: &str,
+    path: &str,
+    label: Option<&str>,
+    is_primary: bool,
+) -> Result<Value, String> {
+    let id = require_project_id(profile, id)?;
+    let normalized = normalize_path(path);
+    if normalized.is_empty() {
+        return Err("folder path must not be empty".to_owned());
+    }
+    let connection = project_store_connect(profile)?;
+    let now = now_secs();
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO project_folders (project_id, path, label, is_primary, added_at) \
+             VALUES (?1, ?2, ?3, 0, ?4)",
+            params![id, normalized, label, now],
+        )
+        .map_err(|error| error.to_string())?;
+    if let Some(label) = label {
+        transaction
+            .execute(
+                "UPDATE project_folders SET label = ?1 WHERE project_id = ?2 AND path = ?3",
+                params![label, id, normalized],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    let has_primary: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_folders WHERE project_id = ?1 AND is_primary = 1)",
+            [&id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if is_primary || !has_primary {
+        transaction
+            .execute(
+                "UPDATE project_folders SET is_primary = 0 WHERE project_id = ?1",
+                [&id],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "UPDATE project_folders SET is_primary = 1 WHERE project_id = ?1 AND path = ?2",
+                params![id, normalized],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "UPDATE projects SET primary_path = ?1 WHERE id = ?2",
+                params![normalized, id],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    store_get_project(profile, &id)?.ok_or_else(|| "no such project".to_owned())
+}
+
+/// Detach a folder; repoint the primary to the next folder or clear it.
+pub fn store_remove_folder(profile: &Path, id: &str, path: &str) -> Result<Value, String> {
+    let id = require_project_id(profile, id)?;
+    let normalized = normalize_path(path);
+    let connection = project_store_connect(profile)?;
+    let was_primary: Option<i64> = connection
+        .query_row(
+            "SELECT is_primary FROM project_folders WHERE project_id = ?1 AND path = ?2",
+            params![id, normalized],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "DELETE FROM project_folders WHERE project_id = ?1 AND path = ?2",
+            params![id, normalized],
+        )
+        .map_err(|error| error.to_string())?;
+    if was_primary.unwrap_or(0) != 0 {
+        let next: Option<String> = connection
+            .query_row(
+                "SELECT path FROM project_folders WHERE project_id = ?1 ORDER BY added_at ASC LIMIT 1",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        match next {
+            Some(next) => set_primary_locked(&connection, &id, &next)?,
+            None => {
+                connection
+                    .execute(
+                        "UPDATE projects SET primary_path = NULL WHERE id = ?1",
+                        [&id],
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    store_get_project(profile, &id)?.ok_or_else(|| "no such project".to_owned())
+}
+
+/// Make one attached folder the project's primary path.
+pub fn store_set_primary(profile: &Path, id: &str, path: &str) -> Result<Value, String> {
+    let id = require_project_id(profile, id)?;
+    let normalized = normalize_path(path);
+    let connection = project_store_connect(profile)?;
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_folders WHERE project_id = ?1 AND path = ?2)",
+            params![id, normalized],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if exists {
+        set_primary_locked(&connection, &id, &normalized)?;
+    }
+    store_get_project(profile, &id)?.ok_or_else(|| "no such project".to_owned())
+}
+
+fn set_primary_locked(connection: &Connection, project_id: &str, path: &str) -> Result<(), String> {
+    connection
+        .execute(
+            "UPDATE project_folders SET is_primary = 0 WHERE project_id = ?1",
+            [project_id],
+        )
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "UPDATE project_folders SET is_primary = 1 WHERE project_id = ?1 AND path = ?2",
+            params![project_id, path],
+        )
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "UPDATE projects SET primary_path = ?1 WHERE id = ?2",
+            params![path, project_id],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Archive or restore a project.
+pub fn store_archive_project(profile: &Path, id: &str, restore: bool) -> Result<(), String> {
+    let id = require_project_id(profile, id)?;
+    let connection = project_store_connect(profile)?;
+    connection
+        .execute(
+            "UPDATE projects SET archived = ?1 WHERE id = ?2",
+            params![i64::from(!restore), id],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Hard-delete a project and its folder rows.
+pub fn store_delete_project(profile: &Path, id: &str) -> Result<(), String> {
+    let id = require_project_id(profile, id)?;
+    let connection = project_store_connect(profile)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute("DELETE FROM project_folders WHERE project_id = ?1", [&id])
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute("DELETE FROM projects WHERE id = ?1", [&id])
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())
+}
+
+/// The active (non-archived) project owning `path`; the longest matching folder wins.
+pub fn store_project_for_path(profile: &Path, path: &str) -> Result<Option<Value>, String> {
+    if path.trim().is_empty() {
+        return Ok(None);
+    }
+    let normalized = PathBuf::from(normalize_path(path));
+    let target = normalized.canonicalize().unwrap_or(normalized);
+    let connection = project_store_connect(profile)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT p.id, p.slug, p.name, p.primary_path, pf.path FROM project_folders pf \
+             JOIN projects p ON p.id = pf.project_id WHERE COALESCE(p.archived, 0) = 0",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut best: Option<(usize, String)> = None;
+    for row in rows {
+        let (id, _slug, _name, _primary, folder) = row.map_err(|error| error.to_string())?;
+        let normalized_folder = PathBuf::from(normalize_path(&folder));
+        let folder_path = normalized_folder
+            .canonicalize()
+            .unwrap_or(normalized_folder);
+        if target == folder_path || target.starts_with(&folder_path) {
+            let depth = folder_path.components().count();
+            if best
+                .as_ref()
+                .is_none_or(|(best_depth, _)| depth > *best_depth)
+            {
+                best = Some((depth, id));
+            }
+        }
+    }
+    match best {
+        Some((_, id)) => store_get_project(profile, &id),
+        None => Ok(None),
+    }
+}
+
+/// Cached git repositories discovered by scans (most-recently-seen first).
+pub fn store_list_discovered_repos(profile: &Path) -> Result<Vec<Value>, String> {
+    let connection = project_store_connect(profile)?;
+    let mut statement = connection
+        .prepare("SELECT root, label, last_seen FROM discovered_repos ORDER BY last_seen DESC")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(json!({
+                "root": row.get::<_, String>(0)?,
+                "label": row.get::<_, Option<String>>(1)?,
+                "last_seen": row.get::<_, i64>(2)?,
+            }))
+        })
+        .map_err(|error| error.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())
+}
+
+/// Persist scanned `(root, label)` rows with optional replace and policy marker.
+pub fn store_record_discovered_repos(
+    profile: &Path,
+    repos: &[(String, Option<String>)],
+    replace: bool,
+    policy_key: Option<&str>,
+) -> Result<usize, String> {
+    let connection = project_store_connect(profile)?;
+    let now = now_secs();
+    let mut rows = Vec::new();
+    for (root, label) in repos {
+        let root = normalize_path(root);
+        if root.is_empty() {
+            continue;
+        }
+        let label = label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                Path::new(&root)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(root.as_str())
+                    .to_owned()
+            });
+        rows.push((root, label));
+    }
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    if replace {
+        transaction
+            .execute("DELETE FROM discovered_repos", [])
+            .map_err(|error| error.to_string())?;
+    }
+    for (root, label) in &rows {
+        transaction
+            .execute(
+                "INSERT INTO discovered_repos(root, label, last_seen) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(root) DO UPDATE SET label = excluded.label, last_seen = excluded.last_seen",
+                params![root, label, now],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(policy_key) = policy_key {
+        transaction
+            .execute(
+                "INSERT INTO project_meta (key, value) VALUES ('repo_discovery_policy', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [policy_key],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(rows.len())
+}
+
+/// Clear cached discovered repos and optionally record a policy marker.
+pub fn store_clear_discovered_repos(
+    profile: &Path,
+    policy_key: Option<&str>,
+) -> Result<(), String> {
+    let connection = project_store_connect(profile)?;
+    connection
+        .execute("DELETE FROM discovered_repos", [])
+        .map_err(|error| error.to_string())?;
+    if let Some(policy_key) = policy_key {
+        connection
+            .execute(
+                "INSERT INTO project_meta (key, value) VALUES ('repo_discovery_policy', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [policy_key],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Reconcile cached repos with a changed discovery policy key.
+pub fn store_reconcile_discovery_policy(
+    profile: &Path,
+    policy_key: &str,
+    preserve_unversioned: bool,
+) -> Result<bool, String> {
+    let connection = project_store_connect(profile)?;
+    let current: Option<String> = connection
+        .query_row(
+            "SELECT value FROM project_meta WHERE key = 'repo_discovery_policy'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    if current.as_deref() == Some(policy_key) {
+        return Ok(false);
+    }
+    let cleared = current.is_some() || !preserve_unversioned;
+    if cleared {
+        connection
+            .execute("DELETE FROM discovered_repos", [])
+            .map_err(|error| error.to_string())?;
+    }
+    connection
+        .execute(
+            "INSERT INTO project_meta (key, value) VALUES ('repo_discovery_policy', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [policy_key],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(cleared)
 }
 
 #[cfg(test)]
