@@ -19,6 +19,7 @@ use filters::PredictorConfig;
 
 use super::{ExtractionError, comma_number, extraction_error, shell_quote};
 
+const MAX_PDF_OBJECTS: usize = 200_000;
 const MAX_PDF_PAGES: usize = 2_000;
 const MAX_PDF_OUTPUT_CHARS: usize = 8 * 1024 * 1024;
 pub(super) const MAX_DECODED_STREAM_BYTES: usize = 32 * 1024 * 1024;
@@ -495,7 +496,7 @@ fn parse_objects(data: &[u8]) -> BTreeMap<u32, PdfObject> {
         let Some((_, number, _generation, after_obj)) = find_object_header(data, cursor) else {
             break;
         };
-        if objects.len() > 200_000 {
+        if objects.len() >= MAX_PDF_OBJECTS {
             break;
         }
         let mut parser = PdfParser::new(data, after_obj);
@@ -598,12 +599,24 @@ fn parse_objects(data: &[u8]) -> BTreeMap<u32, PdfObject> {
         if first > decoded.len() || count > 100_000 {
             continue;
         }
+        if objects.len() >= MAX_PDF_OBJECTS {
+            continue;
+        }
         let header = String::from_utf8_lossy(&decoded[..first]);
         let numbers: Vec<usize> = header
             .split_whitespace()
+            .take(
+                MAX_PDF_OBJECTS
+                    .saturating_sub(objects.len())
+                    .saturating_mul(2)
+                    .min(200_000),
+            )
             .filter_map(|token| token.parse().ok())
             .collect();
         for pair in numbers.as_chunks::<2>().0.iter().take(count) {
+            if objects.len() >= MAX_PDF_OBJECTS {
+                break;
+            }
             let (obj_number, offset) = (pair[0] as u32, pair[1]);
             if objects.contains_key(&obj_number) {
                 continue;

@@ -1457,6 +1457,12 @@ async fn media_provider_registry_plugin_discovery_and_fake_dispatch() {
                 .contains_key("creativity")
         );
     }
+    let definition = image.definition();
+    let properties = &definition["parameters"]["properties"];
+    assert!(properties.get("intensity").is_some(), "{definition}");
+    assert!(properties.get("creativity").is_none(), "{definition}");
+    assert!(properties.get("image_url").is_some(), "{definition}");
+    assert_eq!(properties["reference_image_urls"]["maxItems"], 2);
 
     let video = VideoGenerate::new(&fixture.profile).with_providers(Arc::clone(&registry));
     let still = fixture.write_file("still.png", &noise_png(400, 400));
@@ -2588,4 +2594,325 @@ async fn xai_video_edit_and_extend_tools_loopback_shapes_and_validation() {
     assert!(tools.has_tool("xai_video_edit"));
     assert!(tools.has_tool("xai_video_extend"));
     assert_eq!(registry::toolset_of("xai_video_edit"), Some("video_gen"));
+}
+
+struct RecordingSleeper {
+    sleeps: Arc<Mutex<Vec<f64>>>,
+}
+
+#[async_trait]
+impl hermes_tools::media::MediaSleeper for RecordingSleeper {
+    async fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().unwrap().push(duration.as_secs_f64());
+    }
+}
+
+#[tokio::test]
+async fn vision_media_download_retry_uses_injected_sleeper_and_rejects_cross_kind() {
+    let (base, calls) = serve_sequence(vec![
+        (503, "busy".to_owned(), "text/plain"),
+        (200, "GIF89a".to_owned(), "image/gif"),
+        (
+            200,
+            json!({"choices": [{"message": {"content": "retried image"}}]}).to_string(),
+            "application/json",
+        ),
+    ])
+    .await;
+    let fixture = Fixture::new(&format!(
+        "auxiliary:\n  vision:\n    provider: openai\n    model: vision-model\n    base_url: {base}\n    api_key: vision-key\n    temperature: 0.25\nsecurity:\n  allow_private_urls: true\n"
+    ));
+    let sleeps = Arc::new(Mutex::new(Vec::new()));
+    let vision = VisionAnalyze::new(&fixture.profile).with_sleeper(Arc::new(RecordingSleeper {
+        sleeps: Arc::clone(&sleeps),
+    }));
+    let value = parse(
+        &vision
+            .invoke_vision(&json!({
+                "image_url": format!("{base}/pixel.gif"),
+                "question": "q"
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["analysis"], "retried image");
+    assert_eq!(*sleeps.lock().unwrap(), vec![2.0]);
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "{recorded:?}");
+        assert_eq!(recorded[0].path, "/pixel.gif");
+        assert_eq!(recorded[1].path, "/pixel.gif");
+        assert_eq!(recorded[2].path, "/chat/completions");
+        let body = body_json(&recorded[2]);
+        assert_eq!(body["temperature"], 0.25);
+    }
+
+    // Image downloads fail fast on 404 instead of retrying.
+    let (base404, calls404) = serve(|_| (404, "gone".to_owned(), "text/plain")).await;
+    let fixture404 = Fixture::new(&format!(
+        "auxiliary:\n  vision:\n    provider: openai\n    model: vision-model\n    base_url: {base404}\n    api_key: vision-key\nsecurity:\n  allow_private_urls: true\n"
+    ));
+    let sleeps404 = Arc::new(Mutex::new(Vec::new()));
+    let vision404 =
+        VisionAnalyze::new(&fixture404.profile).with_sleeper(Arc::new(RecordingSleeper {
+            sleeps: Arc::clone(&sleeps404),
+        }));
+    let value = parse(
+        &vision404
+            .invoke_vision(&json!({
+                "image_url": format!("{base404}/missing.png"),
+                "question": "q"
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], false, "{value}");
+    assert!(value["error"].as_str().unwrap().contains("HTTP 404"));
+    assert_eq!(calls404.lock().unwrap().len(), 1);
+    assert!(sleeps404.lock().unwrap().is_empty());
+
+    // Video downloads retry the full failure class (including 404) with exponential backoff.
+    let sleeps_video = Arc::new(Mutex::new(Vec::new()));
+    let vision_video =
+        VisionAnalyze::new(&fixture404.profile).with_sleeper(Arc::new(RecordingSleeper {
+            sleeps: Arc::clone(&sleeps_video),
+        }));
+    let before = calls404.lock().unwrap().len();
+    let value = parse(
+        &vision_video
+            .invoke_video(&json!({
+                "video_url": format!("{base404}/missing.mp4"),
+                "question": "q"
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], false, "{value}");
+    assert!(value["error"].as_str().unwrap().contains("HTTP 404"));
+    assert_eq!(calls404.lock().unwrap().len(), before + 3);
+    assert_eq!(*sleeps_video.lock().unwrap(), vec![2.0, 4.0]);
+
+    // A PNG passed as a video is rejected by type sniffing before provider dispatch.
+    let png_as_video = fixture404.write_file("still.mp4", PNG);
+    let provider_calls_before = calls404.lock().unwrap().len();
+    let value = parse(
+        &vision404
+            .invoke_video(&json!({
+                "video_url": png_as_video.display().to_string(),
+                "question": "q"
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], false, "{value}");
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("source is an image"),
+        "{value}"
+    );
+    let mp4_as_image = fixture404.write_file("clip.png", b"\x00\x00\x00\x18ftypmp42");
+    let value = parse(
+        &vision404
+            .invoke_vision(&json!({
+                "image_url": mp4_as_image.display().to_string(),
+                "question": "q"
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], false, "{value}");
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a recognized image"),
+        "{value}"
+    );
+    assert_eq!(calls404.lock().unwrap().len(), provider_calls_before);
+}
+
+#[tokio::test]
+async fn vision_temperature_is_forwarded_on_all_wire_shapes() {
+    let (base, calls) = serve(|call| {
+        if call.path == "/v1/messages" {
+            (
+                200,
+                json!({"content": [{"type": "text", "text": "anthropic ok"}]}).to_string(),
+                "application/json",
+            )
+        } else if call.path.starts_with("/v1beta/models/") {
+            (
+                200,
+                json!({"candidates": [{"content": {"parts": [{"text": "gemini ok"}]}}]})
+                    .to_string(),
+                "application/json",
+            )
+        } else {
+            (
+                200,
+                json!({"choices": [{"message": {"content": "openai ok"}}]}).to_string(),
+                "application/json",
+            )
+        }
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "auxiliary:\n  vision:\n    provider: openai\n    model: vision-model\n    base_url: {base}\n    api_key: vision-key\n    temperature: 0.35\n"
+    ));
+    let image = fixture.write_file("pixel.png", PNG);
+    let vision = VisionAnalyze::new(&fixture.profile);
+    for (provider, model) in [
+        ("openai", "vision-model"),
+        ("anthropic", "claude-test"),
+        ("gemini", "gemini-test"),
+    ] {
+        std::fs::write(
+            fixture.profile.join("config.yaml"),
+            format!(
+                "auxiliary:\n  vision:\n    provider: {provider}\n    model: {model}\n    base_url: {base}\n    api_key: vision-key\n    temperature: 0.35\n"
+            ),
+        )
+        .unwrap();
+        let value = parse(
+            &vision
+                .invoke_vision(&json!({
+                    "image_url": image.display().to_string(),
+                    "question": "q"
+                }))
+                .await,
+        );
+        assert_eq!(value["success"], true, "{provider}: {value}");
+    }
+    let recorded = calls.lock().unwrap();
+    let openai = body_json(&recorded[0]);
+    assert_eq!(openai["temperature"], 0.35);
+    let anthropic = body_json(&recorded[1]);
+    assert_eq!(anthropic["temperature"], 0.35);
+    let gemini = body_json(&recorded[2]);
+    assert_eq!(gemini["generationConfig"]["temperature"], 0.35);
+}
+
+#[tokio::test]
+async fn openrouter_video_catalog_clamps_payload_caches_and_reports_cost() {
+    let (base, calls) = serve_dynamic(|call, _| match (call.method.as_str(), call.path.as_str()) {
+        ("GET", "/videos/models") => (
+            200,
+            json!({"data": [
+                {
+                    "id": "test/video",
+                    "name": "Test Video",
+                    "supported_durations": [5, 7],
+                    "supported_resolutions": ["480p", "768p"],
+                    "supported_aspect_ratios": ["16:9", "1:1"],
+                    "supported_frame_images": ["first_frame"],
+                    "generate_audio": false,
+                    "seed": false
+                },
+                {
+                    "id": "test/edit-only",
+                    "supported_durations": [],
+                    "supported_resolutions": [],
+                    "supported_aspect_ratios": [],
+                    "supported_frame_images": [],
+                    "generate_audio": false,
+                    "seed": false
+                }
+            ]})
+            .to_string(),
+            "application/json",
+        ),
+        ("POST", "/videos") => (200, json!({"id": "job-1"}).to_string(), "application/json"),
+        ("GET", "/videos/job-1") => (
+            200,
+            json!({"status": "completed", "usage": {"cost": 0.42}}).to_string(),
+            "application/json",
+        ),
+        ("GET", "/videos/job-1/content") => (200, "video-bytes".to_owned(), "video/mp4"),
+        _ => (404, "not found".to_owned(), "text/plain"),
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "video_gen:\n  provider: openrouter\n  openrouter:\n    model: test/video\n    base_url: {base}\n"
+    ));
+    fixture.env("OPENROUTER_API_KEY", "or-key");
+    let now = Arc::new(Mutex::new(1_000.0f64));
+    let now_for_clock = Arc::clone(&now);
+    let tool = VideoGenerate::new(&fixture.profile)
+        .with_clock(Arc::new(move || *now_for_clock.lock().unwrap()));
+    let arguments = json!({
+        "prompt": "cat",
+        "duration": 6,
+        "aspect_ratio": "16:9",
+        "resolution": "720p",
+        "audio": true,
+        "seed": 42,
+        "image_url": "https://example.test/frame.png",
+        "reference_image_urls": ["https://example.test/ref.png"]
+    });
+    let value = parse(&tool.invoke(&arguments).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "openrouter");
+    assert_eq!(value["model"], "test/video");
+    assert_eq!(value["aspect_ratio"], "16:9");
+    assert_eq!(value["duration"], 5);
+    assert_eq!(value["cost"], 0.42);
+    let saved = PathBuf::from(value["video"].as_str().unwrap());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"video-bytes");
+    {
+        let recorded = calls.lock().unwrap();
+        let post = recorded
+            .iter()
+            .find(|call| call.method == "POST" && call.path == "/videos")
+            .unwrap();
+        assert_eq!(header(post, "authorization"), "Bearer or-key");
+        assert_eq!(
+            header(post, "http-referer"),
+            "https://github.com/NousResearch/hermes-agent"
+        );
+        assert_eq!(header(post, "x-title"), "Hermes Agent");
+        let body = body_json(post);
+        assert_eq!(body["model"], "test/video");
+        assert_eq!(body["prompt"], "cat");
+        assert_eq!(body["duration"], 5);
+        assert_eq!(body["aspect_ratio"], "16:9");
+        assert_eq!(body["resolution"], "768p");
+        assert_eq!(body["frame_images"][0]["frame_type"], "first_frame");
+        assert_eq!(
+            body["frame_images"][0]["image_url"]["url"],
+            "https://example.test/frame.png"
+        );
+        assert_eq!(
+            body["input_references"][0]["image_url"]["url"],
+            "https://example.test/ref.png"
+        );
+        assert!(body.get("generate_audio").is_none(), "{body}");
+        assert!(body.get("seed").is_none(), "{body}");
+    }
+
+    // Cached catalog shapes the dynamic schema for the selected model.
+    let definition = tool.definition();
+    let properties = &definition["parameters"]["properties"];
+    assert_eq!(properties["duration"]["minimum"], 5);
+    assert_eq!(properties["duration"]["maximum"], 7);
+    assert_eq!(properties["resolution"]["enum"], json!(["480p", "768p"]));
+    assert_eq!(properties["aspect_ratio"]["enum"], json!(["16:9", "1:1"]));
+    assert!(properties.get("audio").is_none(), "{definition}");
+    assert!(properties.get("seed").is_none(), "{definition}");
+    assert!(properties.get("image_url").is_some(), "{definition}");
+    assert_eq!(properties["reference_image_urls"]["maxItems"], 3);
+
+    // TTL cache: repeated call within 300s reuses the catalog; past TTL refreshes it.
+    let value = parse(&tool.invoke(&arguments).await);
+    assert_eq!(value["success"], true, "{value}");
+    let catalog_calls = |calls: &Calls| {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.path == "/videos/models")
+            .count()
+    };
+    assert_eq!(catalog_calls(&calls), 1);
+    *now.lock().unwrap() = 1_301.0;
+    let value = parse(&tool.invoke(&arguments).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(catalog_calls(&calls), 2);
 }
