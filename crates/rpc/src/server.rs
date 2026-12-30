@@ -1954,6 +1954,14 @@ impl RpcServer {
                 .as_ref()
                 .and_then(|config| config.compression.micro_compact)
                 .unwrap_or(false),
+            micro_compact_every_n_turns: config
+                .as_ref()
+                .and_then(|config| config.compression.micro_compact_every_n_turns)
+                .unwrap_or(1),
+            micro_compact_defrag_threshold_tokens: config
+                .as_ref()
+                .and_then(|config| config.compression.micro_compact_defrag_threshold_tokens)
+                .unwrap_or(2_000),
             codex_responses_native: config
                 .as_ref()
                 .and_then(|config| config.compression.codex_responses_native)
@@ -1965,6 +1973,34 @@ impl RpcServer {
                 .as_ref()
                 .and_then(|config| config.compression.checkpoint_required)
                 .unwrap_or(false),
+            hygiene_hard_message_limit: config
+                .as_ref()
+                .and_then(|config| config.compression.hygiene_hard_message_limit)
+                .unwrap_or(5_000),
+            hygiene_timeout_seconds: config
+                .as_ref()
+                .and_then(|config| config.compression.hygiene_timeout_seconds)
+                .unwrap_or(30.0),
+            hygiene_total_ceiling_seconds: config
+                .as_ref()
+                .and_then(|config| config.compression.hygiene_total_ceiling_seconds)
+                .unwrap_or(600.0),
+            hygiene_failure_cooldown_seconds: config
+                .as_ref()
+                .and_then(|config| config.compression.hygiene_failure_cooldown_seconds)
+                .unwrap_or(300.0),
+            hygiene_max_turn_hold_seconds: config
+                .as_ref()
+                .and_then(|config| config.compression.hygiene_max_turn_hold_seconds)
+                .unwrap_or(10.0),
+            context_timeout_seconds: config
+                .as_ref()
+                .and_then(|config| config.compression.context_timeout_seconds)
+                .unwrap_or(120.0),
+            context_total_ceiling_seconds: config
+                .as_ref()
+                .and_then(|config| config.compression.context_total_ceiling_seconds)
+                .unwrap_or(600.0),
             ..CompactionPolicy::default()
         };
         let mut messages = state.messages.clone();
@@ -1973,18 +2009,20 @@ impl RpcServer {
         {
             messages = stored;
         }
+        let system_prompt = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.system_prompt.as_deref())
+            .unwrap_or("");
         let breakdown = compute_context_breakdown(&ContextInputs {
             model: Some(&model),
-            system_prompt: metadata
-                .as_ref()
-                .and_then(|metadata| metadata.system_prompt.as_deref())
-                .unwrap_or(""),
+            system_prompt,
             messages: &messages,
             context_length: policy.context_length,
             max_tokens: policy.max_tokens,
             ..ContextInputs::default()
         });
-        let budget = context::context_budget(&policy, &messages, None);
+        let budget =
+            context::context_budget_with_request(&policy, &messages, None, system_prompt, &[]);
         Ok(json!({
             "input_tokens": input,
             "output_tokens": output,

@@ -1730,6 +1730,7 @@ async fn prepare_gateway_turn_with_surfaces(
         .context("read selected profile model settings")?;
     let mut compaction = crate::compaction::policy(&config);
     compaction.archive_root = Some(profile_root.to_path_buf());
+    let native_local_trigger = Some(compaction.threshold_tokens());
     let mut custom = providers::main_route_for_profile(Some(profile_root), &config, None, None);
     let mut selected_model = config
         .model
@@ -2181,7 +2182,7 @@ async fn prepare_gateway_turn_with_surfaces(
         session_scope: Some(session_id.clone()),
         native: config.native.clone(),
     };
-    let mut model = auxiliary::apply_for_native_with_headers(
+    let mut model = auxiliary::apply_for_native_with_headers_and_trigger(
         profile_root,
         Some(&session_id),
         model,
@@ -2190,6 +2191,7 @@ async fn prepare_gateway_turn_with_surfaces(
         &config.custom_providers,
         &config.native,
         &config.default_headers,
+        native_local_trigger,
     );
     if let Some(service_tier) = turn_route.and_then(|route| route.service_tier.clone()) {
         model.set_service_tier(Some(service_tier));

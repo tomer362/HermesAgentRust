@@ -8,9 +8,9 @@
 use hermes_contracts::Message;
 
 use super::{
-    HANDOFF_MARKER_PREFIX, HISTORICAL_TASK_HEADING, LEGACY_ACTIVE_TASK_HEADING,
-    LEGACY_SUMMARY_PREFIX, MERGED_SUMMARY_DELIMITER, SUMMARY_PREFIX, SYNTHETIC_USER_PREFIXES,
-    is_blank_user, is_summary, strip_handoff,
+    HANDOFF_MARKER_PREFIX, HISTORICAL_SUMMARY_PREFIXES, HISTORICAL_TASK_HEADING,
+    LEGACY_ACTIVE_TASK_HEADING, LEGACY_SUMMARY_PREFIX, MERGED_SUMMARY_DELIMITER, SUMMARY_PREFIX,
+    SYNTHETIC_USER_PREFIXES, is_blank_user, is_summary, strip_handoff,
 };
 
 /// Synthetic continuation marker upstream appends when no human turn survived compaction.
@@ -60,6 +60,9 @@ fn is_paraphrased_handoff_head(text: &str) -> bool {
 pub fn starts_with_summary_prefix(text: &str, paraphrased: bool) -> bool {
     text.starts_with(SUMMARY_PREFIX)
         || text.starts_with(LEGACY_SUMMARY_PREFIX)
+        || HISTORICAL_SUMMARY_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
         || (paraphrased && is_paraphrased_handoff_head(text))
 }
 
@@ -232,6 +235,25 @@ mod tests {
         // Marker alone without compaction vocabulary or snapshot is not a handoff.
         let quoted = format!("{HANDOFF_MARKER_PREFIX}\njust a quote");
         assert_eq!(classify_summary_content(&quoted, true), None);
+    }
+
+    #[test]
+    fn historical_summary_prefixes_classify_and_strip() {
+        for prefix in HISTORICAL_SUMMARY_PREFIXES {
+            let content = format!("{prefix}\nbody");
+            assert_eq!(
+                classify_summary_content(&content, false),
+                Some(SummaryShape::Standalone)
+            );
+            assert!(is_summary(&Message::User {
+                content: content.clone()
+            }));
+            assert_eq!(super::super::strip_summary_prefix(&content), "body");
+        }
+        // Current and legacy prefixes still classify alongside the historical generations.
+        assert!(starts_with_summary_prefix(LEGACY_SUMMARY_PREFIX, false));
+        assert_eq!(HISTORICAL_SUMMARY_PREFIXES.len(), 5);
+        assert!(!HISTORICAL_SUMMARY_PREFIXES.contains(&SUMMARY_PREFIX));
     }
 
     #[test]

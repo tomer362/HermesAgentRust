@@ -13,15 +13,18 @@ use hermes_contracts::{Message, ToolCall};
 use serde_json::{Value, json};
 
 mod archive;
+mod estimate;
 pub mod failure;
 mod fallback;
 pub mod guard;
 pub mod handoff;
+pub mod hygiene;
 pub mod lean;
 pub mod marker;
 mod media;
 pub mod micro;
 pub mod native;
+mod prefixes;
 pub mod prune;
 mod scaffold;
 pub mod strategy;
@@ -31,9 +34,11 @@ pub use archive::{
     ARCHIVE_LIST_HEADING, ARCHIVE_POINTER_SEP, PRUNED_SUBDIR, WrittenArchives, discard_archives,
     strip_archive_list, write_pruned_original,
 };
+pub use estimate::{estimate_request_tokens, estimate_tools_tokens};
 pub use failure::{FailureKind, ModelFailure, SummaryFailure};
 pub use fallback::build_static_fallback_summary;
 pub use guard::CompactionGuard;
+pub use prefixes::HISTORICAL_SUMMARY_PREFIXES;
 pub use scaffold::typed_user_text;
 pub use strategy::TailMode;
 
@@ -137,6 +142,15 @@ pub struct CompactionPolicy {
     pub codex_responses_native: bool,
     pub codex_responses_compact_threshold: Option<u64>,
     pub checkpoint_required: bool,
+    /// `compression.hygiene_*`: gateway pre-agent hygiene knobs and timeouts.
+    pub hygiene_hard_message_limit: usize,
+    pub hygiene_timeout_seconds: f64,
+    pub hygiene_total_ceiling_seconds: f64,
+    pub hygiene_failure_cooldown_seconds: f64,
+    pub hygiene_max_turn_hold_seconds: f64,
+    /// `compression.context_*`: in-agent progress-aware compression timeouts.
+    pub context_timeout_seconds: f64,
+    pub context_total_ceiling_seconds: f64,
     /// Injectable deterministic clock for cooldown/anti-thrash transitions.
     pub clock: Option<Arc<dyn crate::reliability::RetryClock>>,
 }
@@ -176,6 +190,13 @@ impl Default for CompactionPolicy {
             codex_responses_native: false,
             codex_responses_compact_threshold: None,
             checkpoint_required: false,
+            hygiene_hard_message_limit: hygiene::DEFAULT_HARD_MESSAGE_LIMIT,
+            hygiene_timeout_seconds: hygiene::DEFAULT_TIMEOUT_SECONDS,
+            hygiene_total_ceiling_seconds: hygiene::DEFAULT_TOTAL_CEILING_SECONDS,
+            hygiene_failure_cooldown_seconds: hygiene::DEFAULT_FAILURE_COOLDOWN_SECONDS,
+            hygiene_max_turn_hold_seconds: hygiene::DEFAULT_MAX_TURN_HOLD_SECONDS,
+            context_timeout_seconds: hygiene::DEFAULT_CONTEXT_TIMEOUT_SECONDS,
+            context_total_ceiling_seconds: hygiene::DEFAULT_CONTEXT_TOTAL_CEILING_SECONDS,
             clock: None,
         }
     }
@@ -244,6 +265,61 @@ impl CompactionPolicy {
         tokens
     }
 
+    /// Micro-compaction configuration derived from `compression.micro_compact*`;
+    /// `checkpoint_required` disables rolling micro-compaction (upstream `agent_init`).
+    pub fn micro_config(&self) -> micro::MicroConfig {
+        micro::MicroConfig {
+            enabled: self.micro_compact && !self.checkpoint_required,
+            every_n_turns: self.micro_compact_every_n_turns.max(1),
+            defrag_threshold_tokens: self.micro_compact_defrag_threshold_tokens.max(1),
+        }
+    }
+
+    /// Gateway session-hygiene settings derived from this policy.
+    pub fn hygiene_settings(&self) -> hygiene::HygieneSettings {
+        hygiene::HygieneSettings::from_policy(self)
+    }
+
+    /// In-agent progress-aware compression wait budgets (`compression.context_*`), with the
+    /// configured auxiliary compression timeout floor when supplied.
+    pub fn context_timeouts(&self, aux_timeout_seconds: Option<f64>) -> hygiene::ContextTimeouts {
+        hygiene::resolve_context_timeouts(
+            self.context_timeout_seconds,
+            self.context_total_ceiling_seconds,
+            aux_timeout_seconds,
+        )
+    }
+
+    /// Request-size token estimate (`estimate_request_tokens_rough`): transcript + system
+    /// prompt + tool schemas.
+    pub fn estimate_request_tokens(
+        &self,
+        messages: &[Message],
+        system_prompt: &str,
+        tools: &[Value],
+    ) -> u64 {
+        estimate_request_tokens(messages, system_prompt, tools)
+    }
+
+    /// `should_compress` over a full request estimate (system prompt and tool schemas included)
+    /// with the provider's real prompt size still flooring the rough figure.
+    pub fn should_compact_with_request(
+        &self,
+        messages: &[Message],
+        provider_prompt_tokens: Option<u64>,
+        system_prompt: &str,
+        tools: &[Value],
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let pressure = crate::reliability::context::pressure_with_real_floor(
+            estimate_request_tokens(messages, system_prompt, tools),
+            provider_prompt_tokens,
+        );
+        pressure >= self.threshold_tokens()
+    }
+
     /// `ContextCompressor.tail_token_budget` in lean or legacy tail mode.
     pub fn tail_token_budget(&self) -> u64 {
         let threshold = self.threshold_tokens();
@@ -295,14 +371,7 @@ impl CompactionPolicy {
         messages: &[Message],
         provider_prompt_tokens: Option<u64>,
     ) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        let pressure = crate::reliability::context::pressure_with_real_floor(
-            estimate_messages_tokens(messages),
-            provider_prompt_tokens,
-        );
-        pressure >= self.threshold_tokens()
+        self.should_compact_with_request(messages, provider_prompt_tokens, "", &[])
     }
 }
 
@@ -467,6 +536,9 @@ fn is_summary_text(content: &str) -> bool {
     content.starts_with(SUMMARY_PREFIX)
         || content.starts_with(LEGACY_SUMMARY_PREFIX)
         || content.starts_with(HANDOFF_MARKER_PREFIX)
+        || HISTORICAL_SUMMARY_PREFIXES
+            .iter()
+            .any(|prefix| content.starts_with(prefix))
         || content.contains(MERGED_SUMMARY_DELIMITER)
 }
 
@@ -489,7 +561,11 @@ fn strip_summary_prefix(summary: &str) -> String {
     if let Some((_, after)) = text.split_once(MERGED_SUMMARY_DELIMITER) {
         text = after.trim();
     }
-    for prefix in [SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX, HANDOFF_MARKER_PREFIX] {
+    for prefix in [SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX]
+        .into_iter()
+        .chain(HISTORICAL_SUMMARY_PREFIXES.iter().copied())
+        .chain(std::iter::once(HANDOFF_MARKER_PREFIX))
+    {
         if let Some(rest) = text.strip_prefix(prefix) {
             text = rest.trim_start();
             break;

@@ -700,11 +700,15 @@ fn is_reserved_tool(name: &str) -> bool {
 }
 
 /// The fork's in-memory conversation: the parent's history, then the review prompt and replies.
+/// Compaction state stays local to the fork (upstream `_detach_fork_compression`): the parent's
+/// session row and transcript are never mutated.
 struct ReviewSession {
     id: SessionId,
     messages: Vec<Message>,
     /// One record per model call the fork made, for the parent session's accounting.
     usage: Vec<UsageRecord>,
+    compaction: Option<hermes_runtime::compaction::Compaction>,
+    guard: Option<hermes_runtime::compaction::CompactionGuard>,
 }
 
 #[async_trait]
@@ -719,6 +723,34 @@ impl Session for ReviewSession {
 
     async fn append(&mut self, messages: &[Message]) -> Result<(), AdapterError> {
         self.messages.extend_from_slice(messages);
+        Ok(())
+    }
+
+    async fn compaction(
+        &self,
+    ) -> Result<Option<hermes_runtime::compaction::Compaction>, AdapterError> {
+        Ok(self.compaction.clone())
+    }
+
+    async fn save_compaction(
+        &mut self,
+        compaction: &hermes_runtime::compaction::Compaction,
+    ) -> Result<(), AdapterError> {
+        self.compaction = Some(compaction.clone());
+        Ok(())
+    }
+
+    async fn compaction_guard(
+        &self,
+    ) -> Result<Option<hermes_runtime::compaction::CompactionGuard>, AdapterError> {
+        Ok(self.guard.clone())
+    }
+
+    async fn save_compaction_guard(
+        &mut self,
+        guard: &hermes_runtime::compaction::CompactionGuard,
+    ) -> Result<(), AdapterError> {
+        self.guard = Some(guard.clone());
         Ok(())
     }
 
@@ -1520,7 +1552,13 @@ async fn run_review(
             history
         },
         usage: Vec::new(),
+        compaction: None,
+        guard: None,
     };
+    // Detached in-memory compaction bounds oversized snapshots without touching parent state
+    // (upstream `_detach_fork_compression` + deferred compression gates). Archive writes are
+    // disabled for the fork.
+    let review_compaction = review_compaction_policy(&setup.root);
     // `summarize` reads rows past the replayed history, so count from where the prompt lands.
     let replayed = session.messages.len();
     let (sender, mut receiver) = mpsc::channel(32);
@@ -1548,7 +1586,7 @@ async fn run_review(
         TurnLimits {
             max_model_calls: MAX_MODEL_CALLS,
             timeout: review_timeout(&setup.root),
-            compaction: None,
+            compaction: review_compaction,
             max_input_tokens: budget,
         },
     )
@@ -1660,6 +1698,18 @@ async fn record_usage(setup: &ReviewSetup, parent: &SessionId, usage: &[UsageRec
         )
         .await;
     }
+}
+
+/// The detached review fork's compaction policy from the selected profile (`compression.*`),
+/// with archive writes disabled. A malformed config keeps the fork uncompacted.
+fn review_compaction_policy(
+    root: &std::path::Path,
+) -> Option<hermes_runtime::compaction::CompactionPolicy> {
+    let raw = hermes_config::profile_config::read_config(root).ok()?;
+    let config = hermes_config::model::ModelConfig::parse_for_profile(root, &raw).ok()?;
+    let mut policy = crate::compaction::policy(&config);
+    policy.archive_root = None;
+    Some(policy)
 }
 
 fn review_task_settings(root: &std::path::Path) -> AuxiliaryTaskSettings {
@@ -2432,6 +2482,42 @@ mod tests {
         let reply = tools.invoke(&secret, &[]).await.unwrap();
         assert!(!reply.contains("do-not-read"), "{reply}");
         assert!(reply.contains("error"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn review_session_keeps_compaction_detached_from_parent_state() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "model: {context_length: 4000}\ncompression: {tail_mode: legacy, protect_first_n: 1}\n",
+        )
+        .unwrap();
+        let policy = review_compaction_policy(root.path()).expect("policy");
+        assert_eq!(policy.context_length, 4_000);
+        assert!(policy.archive_root.is_none());
+        assert_eq!(
+            policy.tail_mode,
+            hermes_runtime::compaction::TailMode::Legacy
+        );
+        let mut session = ReviewSession {
+            id: "background_review".parse().unwrap(),
+            messages: vec![user("hello")],
+            usage: Vec::new(),
+            compaction: None,
+            guard: None,
+        };
+        let compaction = hermes_runtime::compaction::Compaction {
+            covered: 1,
+            messages: vec![user("summary")],
+        };
+        session.save_compaction(&compaction).await.unwrap();
+        assert_eq!(session.compaction().await.unwrap(), Some(compaction));
+        let guard = hermes_runtime::compaction::CompactionGuard {
+            ineffective_count: 1,
+            ..Default::default()
+        };
+        session.save_compaction_guard(&guard).await.unwrap();
+        assert_eq!(session.compaction_guard().await.unwrap(), Some(guard));
     }
 
     #[tokio::test]

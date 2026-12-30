@@ -261,7 +261,19 @@ pub fn context_budget(
     messages: &[Message],
     provider_prompt_tokens: Option<u64>,
 ) -> ContextBudget {
-    let rough = compaction::estimate_messages_tokens(messages);
+    context_budget_with_request(policy, messages, provider_prompt_tokens, "", &[])
+}
+
+/// Budget over the full request estimate (system prompt + transcript + tool schemas), with the
+/// provider's real prompt size still flooring the rough figure.
+pub fn context_budget_with_request(
+    policy: &CompactionPolicy,
+    messages: &[Message],
+    provider_prompt_tokens: Option<u64>,
+    system_prompt: &str,
+    tools: &[serde_json::Value],
+) -> ContextBudget {
+    let rough = compaction::estimate_request_tokens(messages, system_prompt, tools);
     let pressure = pressure_with_real_floor(rough, provider_prompt_tokens);
     let threshold = policy.threshold_tokens();
     let should_compact = policy.enabled && pressure >= threshold;
@@ -562,5 +574,30 @@ mod tests {
         assert_eq!(pressure_with_real_floor(100, Some(50)), 100);
         assert_eq!(pressure_with_real_floor(100, None), 100);
         assert_eq!(pressure_with_real_floor(100, Some(0)), 100);
+    }
+
+    #[test]
+    fn request_budget_counts_system_prompt_and_tool_schemas() {
+        let policy = CompactionPolicy {
+            context_length: 10_000,
+            ..CompactionPolicy::default()
+        };
+        let messages = [Message::User {
+            content: "short".into(),
+        }];
+        let tools = vec![json!({
+            "type":"function",
+            "function":{"name":"terminal","description":"run","parameters":{"type":"object"}}
+        })];
+        let plain = context_budget(&policy, &messages, None);
+        let request = context_budget_with_request(&policy, &messages, None, "rules", &tools);
+        assert!(request.used > plain.used);
+        assert_eq!(
+            request.used,
+            compaction::estimate_request_tokens(&messages, "rules", &tools)
+        );
+        let real = context_budget_with_request(&policy, &messages, Some(60_000), "rules", &tools);
+        assert_eq!(real.used, 60_000);
+        assert!(real.should_compact);
     }
 }
