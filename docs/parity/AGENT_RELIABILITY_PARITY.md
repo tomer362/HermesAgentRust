@@ -66,6 +66,11 @@ New module `crates/runtime/src/reliability/`:
 - Tracks the provider-reported prompt size across iterations and feeds it to the compaction
   trigger through `CompactionPolicy::should_compact_with_prompt` (`crates/runtime/src/compaction.rs`),
   flooring the rough estimate with real provider pressure (bounded once per turn as before).
+- Request-size estimates (`compaction::estimate_request_tokens` / `context_budget_with_request`)
+  add system-prompt and tool-schema overhead for host budget surfaces, and the same turn loop
+  now invokes post-turn micro-compaction (`MicroCompaction::pass_async`) with guard-persisted
+  cadence/failure state when `compression.micro_compact` is enabled; compaction hygiene timeout
+  state lives in `compaction::hygiene` with injectable explicit clock values (no sleeps).
 - Collapses request-only continuation trails/hints without mutating the stored transcript;
   commits only the final assistant answer (or the safety notice when a ladder ends).
 - Keeps existing tool preparation/approval/execution order; only validated `ModelReply::ToolCalls`
@@ -115,7 +120,8 @@ New module `crates/runtime/src/reliability/`:
 - Existing CLI `run_one_turn` / gateway API-server / background-review call sites continue to
   use legacy `run_turn` behavior (provider thinking nudges and truncation recovery are
   unchanged); only the RPC profile backend opts into runtime empty-retry configuration. Wiring
-  the remaining hosts to `run_turn_*_with_policy` is a follow-up.
+  the remaining hosts to `run_turn_*_with_policy` is a follow-up. Background review now carries
+  detached in-memory compaction state/policy without changing its turn-loop reliability policy.
 - The empty-retry fallback-provider chain and `(empty)` sentinel commit from upstream are not
   ported; the runtime still returns `TurnError::Empty` after the bounded ladder, matching the
   gateway's existing `empty_response_exhausted` mapping.
