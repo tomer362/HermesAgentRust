@@ -596,3 +596,12 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
   `hermes_cli/security.py`/`secrets.py` are not
   present as top-level files at the pinned revision (only subcommand parsers
   and the modules noted above).
+
+### Release tooling, docs metadata, evals and batch/trajectory compression (depth 2)
+
+See [`RELEASE_EVALS_BATCH_PARITY.md`](RELEASE_EVALS_BATCH_PARITY.md) for the deterministic port of
+batch runner/toolset distributions, trajectory compression, eval fixture/scoring/report/receipt
+edges, strict candidate validation/assembly/transition/checksum/provenance and Windows AppInstaller
+packaging, llms/docs link/downloads page generation, installer/launch helpers and their
+differential harness cases. The live agent/model, tokenizer/provider, R2 upload and live installer
+stages remain gaps listed there.
