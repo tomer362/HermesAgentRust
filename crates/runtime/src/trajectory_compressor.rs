@@ -1315,9 +1315,7 @@ mod tests {
     }
 
     impl Recorder {
-        fn new(
-            outputs: Vec<Result<SummaryOutput>>,
-        ) -> (Self, Calls, SeenRequests) {
+        fn new(outputs: Vec<Result<SummaryOutput>>) -> (Self, Calls, SeenRequests) {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let seen = Arc::new(Mutex::new(Vec::new()));
             (

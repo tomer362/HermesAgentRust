@@ -47,9 +47,16 @@
 //! profile create/describe/configure/assets, tools config/reload/CLI/one-shot/agents,
 //! free-tier and shared-metrics consent/reporting, battery/diagnostics, delegation/handoff
 //! rows and image generation/render seams; see `docs/parity/RPC_REMAINING_SLICE3_PARITY.md`.
+//!
+//! Slice 4 adds the remaining contract-listed methods: `learning.*` (journey graph frames/node
+//! mutations), `inbox.list`/`inbox.read`, prompt admission controls (`prompt.receipt`/`cancel`/
+//! `resolve_unknown`/`steer_queued`/`replace_queued`), `pet.*`, workers (`worker.register`/
+//! `adopt`/`persist`), queue producers (`a2a.forward`, `kanban.run`) and `preview.restart`; see
+//! `docs/parity/RPC_REMAINING_SLICE4_PARITY.md`.
 
 #![forbid(unsafe_code)]
 
+pub mod admissions;
 pub mod attachments;
 pub mod backend;
 pub mod billing;
@@ -72,12 +79,16 @@ pub mod groups_service;
 pub mod host;
 pub mod i18n;
 pub mod image;
+pub mod inbox;
 pub mod insights;
+pub mod learning;
 mod mcp;
 mod model_keys;
 pub mod onboarding;
 pub mod paste;
+pub mod pets;
 pub mod plugins;
+pub mod producers;
 pub mod profiles_admin;
 pub mod projects;
 pub mod protocol;
@@ -98,6 +109,7 @@ pub mod tools_ops;
 pub mod transport;
 pub mod vault;
 pub mod voice;
+pub mod workers;
 pub mod workspace;
 
 pub use attachments::{ClipboardImageSource, ClipboardRead, PdfRenderer};
@@ -113,6 +125,10 @@ pub use display::DisplayBackend;
 pub use free_tier::{FreeTierBackend, FreeTierFailure};
 pub use host::{BatteryBackend, BatteryReading};
 pub use image::{GeneratedImage, ImageBackend};
+pub use pets::{
+    PetBackend, PetDraft, PetGenerateRequest, PetHatchOutcome, PetHatchRequest, PetRuntimeState,
+    UnavailablePetBackend,
+};
 pub use protocol::{
     HANDLER_ERROR, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     RpcError, RpcRequest, error_frame, error_response, event_frame, normalize_request,
@@ -127,3 +143,4 @@ pub use shared_metrics::SharedMetricsBackend;
 pub use shell::{ShellExecutor, ShellOutput};
 pub use transport::{accept_websocket, run_stdio, serve_stdio, serve_websocket};
 pub use voice::{VoiceBackend, VoiceRequirements, WakeRequirements};
+pub use workers::{LocalWorkerProcessProbe, WorkerProbeRefusal, WorkerProcessProbe};

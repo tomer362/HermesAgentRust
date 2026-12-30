@@ -29,6 +29,7 @@ mod kanban_workspace;
 mod message_reactions;
 mod outbound_webhook_queue;
 mod profile_identity;
+mod prompt_admissions;
 mod prompt_refresh;
 mod response_store;
 mod run_idempotency;
@@ -44,6 +45,7 @@ mod tool_pin;
 mod usage_analytics;
 pub mod verification_evidence;
 mod webhook_ledger;
+mod worker_executions;
 mod workspace_roots;
 
 pub use approval::{SqliteApprovalGrants, read_permanent_approvals};
@@ -57,7 +59,10 @@ pub use cron_executions::{
     MAX_TERMINAL_EXECUTIONS as MAX_TERMINAL_CRON_EXECUTIONS,
 };
 pub use cron_history::{CronRunRecord, cron_run_history};
-pub use cron_inbox::{INBOX_MARKER as CRON_INBOX_MARKER, file_cron_inbox};
+pub use cron_inbox::{
+    CONTINUED_MARKER as CRON_INBOX_CONTINUED_MARKER, CronInboxItem,
+    INBOX_MARKER as CRON_INBOX_MARKER, file_cron_inbox, list_cron_inbox, mark_cron_inbox_read,
+};
 pub use cron_incidents::{
     INCIDENT_STATES, Incident, ack_incident, classify_failure_type,
     close_incidents_for_recovered_job, close_incidents_for_recovered_job_at, error_signature,
@@ -154,6 +159,13 @@ pub use profile_identity::{
     ProfilePurgeCounts, ProfileRekeyCounts, purge_profile_identity, rekey_profile_identity,
     session_profile_name,
 };
+pub use prompt_admissions::{
+    MAX_TERMINAL_PROMPT_ADMISSIONS, NewPromptAdmission, PROMPT_ADMISSION_QUEUE_MAX,
+    PromptAdmissionError, PromptAdmissionRow, admit_prompt, cancel_prompt_admission,
+    find_prompt_admission, mark_prompt_admission_unknown_if_foreign, next_prompt_generation,
+    prompt_admission, settle_prompt_admission, settle_prompt_steers, start_prompt_admission,
+    steer_prompt_admission,
+};
 pub use prompt_refresh::{
     applied_prompt_epoch, compression_tip, count_sessions_with_stored_prompt, prompt_refresh_epoch,
     request_prompt_refresh, stamp_prompt_epoch,
@@ -224,6 +236,10 @@ pub use webhook_ledger::{
     CoalescePendingRow, MAX_COALESCE_ROWS as MAX_WEBHOOK_COALESCE_ROWS,
     MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, MAX_RATE_ROWS as MAX_WEBHOOK_RATE_ROWS,
     SqliteWebhookLedger, WebhookAdmissionClaim, WebhookReceipt,
+};
+pub use worker_executions::{
+    WorkerError, WorkerExecutionRow, adopt_worker_execution, persist_worker_operation,
+    register_worker_execution, verify_worker_claim, worker_execution,
 };
 pub use workspace_roots::{
     ProjectTreeSession, SessionCwdUsage, distinct_session_cwds, project_tree_sessions,
@@ -1961,6 +1977,23 @@ pub struct SessionExportMetadata {
     pub cost_source: Option<String>,
     pub pricing_version: Option<String>,
     pub system_prompt: Option<String>,
+}
+
+/// Whether one session metadata row exists, ensuring the profile session schema first so a
+/// read on a database file created by another subsystem (e.g. `state_meta`) cannot fail on a
+/// missing table.
+pub fn session_metadata_exists(root: &Path, session_id: &str) -> Result<bool, AdapterError> {
+    let (root, _) = prepare_profile_layout(root)?;
+    let mut connection = connect(&root.join("sessions.sqlite3"))?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    initialize_session_schema(&transaction)?;
+    let exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_metadata WHERE session_id = ?1)",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    transaction.commit()?;
+    Ok(exists)
 }
 
 pub async fn session_export_metadata(

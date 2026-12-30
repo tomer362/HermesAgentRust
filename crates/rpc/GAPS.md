@@ -5,8 +5,9 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
 `methods_session.py`, `methods_session_interrupt.py`, `methods_prompt.py`,
 `event_replay.py`, `contracts/registry.py`, `contracts/liveness.py`,
 `contracts/events.py` and `contracts/sessions.py`.
-See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md`, `docs/parity/RPC_REMAINING_SLICE2_PARITY.md`
-and `docs/parity/RPC_REMAINING_SLICE3_PARITY.md` for the slice notes.
+See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md`, `docs/parity/RPC_REMAINING_SLICE2_PARITY.md`,
+`docs/parity/RPC_REMAINING_SLICE3_PARITY.md` and `docs/parity/RPC_REMAINING_SLICE4_PARITY.md`
+for the slice notes.
 
 ## Implemented wire/transport core
 
@@ -109,6 +110,13 @@ and `docs/parity/RPC_REMAINING_SLICE3_PARITY.md` for the slice notes.
   `desktop_dislike`/`desktop_daily`/`desktop_long_frames`; host `system.battery`,
   `diagnostics.share_nous`; delegation/handoff `delegation.status`, `delegation.pause`,
   `handoff.request`, `handoff.state`, `handoff.fail`; image `image.generate`, `image.render`.
+- Slice 4 remaining contract methods (see `docs/parity/RPC_REMAINING_SLICE4_PARITY.md`):
+  learning `learning.frames`/`detail`/`delete`/`edit`; Inbox `inbox.list`/`inbox.read`;
+  prompt admission controls `prompt.receipt`/`cancel`/`resolve_unknown`/`steer_queued`/
+  `replace_queued`; pets `pet.cancel`/`cells`/`disable`/`export`/`gallery`/`generate`/
+  `generate.status`/`hatch`/`info`/`info.meta`/`remove`/`rename`/`scale`/`select`/`thumb`;
+  workers `worker.register`/`adopt`/`persist`; queue producers `a2a.forward`, `kanban.run`;
+  and `preview.restart`.
 - Background subagent methods (`subagent.list`/`roster`/`tail`/`steer`/
   `interrupt`/`continue`): live registry snapshots plus persisted SQLite status
   records, bounded transcript tails, steering queues and hard interrupts,
@@ -149,13 +157,14 @@ and `docs/parity/RPC_REMAINING_SLICE3_PARITY.md` for the slice notes.
 - **Parity audit**: the pinned upstream `tui_gateway` handlers/contracts expose
   294 contract-declared method names (excluding the `plugin.{plugin_id}.{name}`
   namespace pattern; the generated `rpc_methods.tsv` only captures 148 static
-  `@method(...)` decorators). This crate implements 262 of those upstream names
-  (core/extended slices, hosted-room replication, slice 2 and 52 from slice 3)
-  plus port extensions (`gateway.ping`, `session.fork`, `session.stats`,
-  `subagent.continue`, `mcp.interactive.*`, `groups.driver`). The remaining 32
-  contract-listed names are listed below; inventory row statuses are tracked in
-  `PORT_SPEC/inventory/rpc_methods.tsv` (PORT_SPEC edits were intentionally
-  deferred for slice 3).
+  `@method(...)` decorators). This crate implements all 294 upstream names
+  (core/extended slices, hosted-room replication, slice 2, slice 3 and the
+  remaining 32 in slice 4) plus port extensions (`gateway.ping`, `session.fork`,
+  `session.stats`, `subagent.continue`, `mcp.interactive.*`, `groups.driver`).
+  No contract-listed method answers `-32601` any more; the bounded behavior and
+  fail-closed seams of the final slice are documented below. Inventory row
+  statuses are tracked in `PORT_SPEC/inventory/rpc_methods.tsv` (PORT_SPEC edits
+  remain intentionally deferred).
 
 ## Behavioral gaps within implemented methods
 
@@ -543,18 +552,95 @@ and `docs/parity/RPC_REMAINING_SLICE3_PARITY.md` for the slice notes.
   64×16 cells; only local PNG/BMP are decoded by the built-in codec (JPEG/WebP/TIFF/GIF
   render as `off`), and iTerm icons/placements are not emitted.
 
-## Unported upstream methods (answer `-32601`)
+## Slice 4 bounded implementation notes
 
-Inventory rows not registered by this crate (32 remaining contract-listed names, excluding the
-`plugin.{plugin_id}.{name}` namespace pattern):
+- **Learning** (`crates/tools/src/learning.rs`, shared with the dashboard
+  `/api/learning/*` routes; `crates/rpc/src/learning.rs`): `learning.frames` renders the
+  upstream timeline frames/legend/categories/buckets/summary/axis play-through from the local
+  profile learning graph (learned skills from `skills/.usage.json` + `MEMORY.md`/`USER.md`
+  cards), with upstream default/clamp behavior (`cols`>=20, `rows`>=10, `frames` 2..240).
+  `learning.detail`/`edit`/`delete` reuse the shared node mutation helpers: memory edits/deletes
+  go through the locked `MemoryStore` mutation path; skill edits go through
+  `SkillManage::apply_user`; skill deletes respect pins and archive through
+  `skill_usage::archive_skill` (restorable). Mutations return `{ok, message}` instead of RPC
+  errors; base bundled skills and external mounts are not treated as learned, and prompt cache
+  invalidation is process-local/bounded.
+- **Inbox** (`crates/rpc/src/inbox.rs`, `crates/sqlite/src/cron_inbox.rs`): `inbox.list` reads
+  live `cron_inbox`-marked rows from the profile session store (newest 200 window sorted by
+  delivery time, `limit` 1..200, `unread_count` over that window, `running` derived from
+  `ended_at`/continued marker); `inbox.read` marks one item's shared `last_read_at` watermark
+  read/unread across its compression lineage, refusing non-items as canonical `not_found`.
+  `files=0`/continued watermark details are simplified to the local store's marker semantics.
+- **Prompt admission controls** (`crates/rpc/src/admissions.rs`,
+  `crates/sqlite/src/prompt_admissions.rs`): durable `rpc_prompt_admissions` ledger stores
+  request/admission ids, payload digest, `queued`/`started`/`unknown`/`terminal` status,
+  outcome, owner process instance, execution generation and terminal result/usage.
+  `prompt.submit` keeps the legacy `{"status":"streaming"|"queued"}` shape when no request id
+  is supplied; supplying `submission_id`/`input_id` also names the admission and adds
+  `admission_id` to that reply. Snapshot `inflight`/`queued` and `message.complete` expose the
+  admission id. `prompt.receipt` returns upstream `AdmissionStatus` (with optional terminal
+  `result`/`usage` for `include_result`); a `started` row owned by another server instance is
+  normalized to `unknown` on read. `prompt.cancel` retires queued rows and interrupts a
+  matching started live turn (settling `interrupted` in the call); `prompt.resolve_unknown`
+  acknowledges an `unknown` generation as terminal `interrupted` (replay-safe);
+  `prompt.steer_queued` transfers a queued prompt into the running turn's steer queue
+  (`started` read while transferring, settling `steered` on completion or `interrupted` on
+  failure); `prompt.replace_queued` cancels the old queued row and admits the edited prompt at
+  the FIFO tail in one SQLite transaction with bound exact retry. Bounded gaps: repeated
+  `steering` transfers settle with the receiving turn instead of requeuing unconsumed text;
+  queued rows are not automatically drained after a full process restart; no per-capability
+  actor permissions; authority epoch stays the server's single epoch (generation + owner
+  instance fence restarts); queue cap matches the live queue's 16-slot bound for actual
+  execution.
+- **Pets** (`crates/rpc/src/pets.rs`): local `<profile>/pets/<slug>/` store with `pet.json` +
+  spritesheet, `display.pet.*` config writes, `pet.info`/`info.meta` send-once revision,
+  `pet.gallery` installed-only/offline + injectable manifest rows, `pet.select`/`remove`/
+  `rename` (dir/thumb/config follow), `pet.export` as a stored-entry `.zip` base64,
+  `pet.thumb` cached PNG data URI, `pet.disable`/`scale` (clamped 0.1..3.0),
+  `pet.cells` Unicode half-block cell frames and kitty virtual placements, plus
+  `pet.cancel`/`generate.status`/`generate`/`hatch` staged under
+  `<profile>/cache/pet-gen/<token>/`. `PetBackend` is injectable for petdex manifest/install/
+  remote thumbnail fetch and generation/hatch; the default fails closed without network or an
+  image provider (`generate.status` false/empty, generate/hatch/install `5031`,
+  gallery installed-only, thumb local-only). Sheets decode with the built-in PNG/BMP codec
+  only (WebP pets still ship bytes/metadata but render no frames/thumbnails), reference/generated
+  images are PNG data URLs, generation progress streams init/draft events, hatch installs
+  without activating, and remote URLs are restricted to `petdex.dev` hosts before reaching the
+  seam.
+- **Workers** (`crates/rpc/src/workers.rs`, `crates/sqlite/src/worker_executions.rs`):
+  durable `rpc_worker_executions`/`rpc_worker_receipts` ledger for `worker.register` (compute
+  only, idle session if prompt admissions/workers are active), `worker.adopt` and
+  `worker.persist`. The producer claim binds profile/session/execution/generation/pid/birth/
+  secret, checks a live-process proof through the injectable `WorkerProcessProbe` seam
+  (default local pid liveness + start-time fingerprint) and stores a hashed claim digest.
+  Persistence receipts are sequence-fenced and digest-idempotent in one transaction; the
+  bounded operation subset is `execution.finish`, `transcript.append`, `session.title`,
+  `session.activity`, `session.end`, `session.lifecycle`, `usage.main` and `usage.auxiliary`;
+  other upstream operations (`child.reserve`, `delegation.*`, lease/compression/sidecar ops)
+  fail closed as `invalid_params`. The legacy RPC transport has one local trust domain, so
+  worker-adoption capability tickets are not modeled.
+- **Queue producers** (`crates/rpc/src/producers.rs`): `a2a.forward` validates the exact
+  identity tuple, maps it deterministically to a profile session in
+  `state_meta` (`a2a.session.<hash>`, next generation after a deleted row), resumes/seeds the
+  session and admits `input_id` through the ordinary prompt ledger, returning
+  `AdmissionStatus` + `session_id` + stored `result`. `kanban.run` validates the board slug,
+  reads the profile/override `kanban.db` claim (`running` task + matching current run/lock),
+  refuses stale/mismatched claims, appends the durable `owner_admitted` marker, ensures a
+  deterministic producer session and admits a queued card prompt returning
+  `{session_id, receipt}`. Bounded gaps: no native-owner ticket authorization (local RPC trust
+  domain), no finite-card marker/worker process reservation, no cross-profile handoff, and the
+  kanban worker context/env binding is not injected into a host turn.
+- **Preview restart** (`preview.restart` in `crates/rpc/src/server.rs`): validates a live
+  session and required URL (`4012`), validates/forwards cwd/context into the upstream restart
+  prompt rules, emits `preview.restart.progress`/`preview.restart.complete` with a `preview_*`
+  task id and runs through the injectable `SideAgentRunner` seam (default auxiliary one-shot).
+  It does not spawn a full hidden tool-using agent, set a per-task terminal cwd override, or
+  stream per-tool progress.
 
-- **Learning / inbox / queue producers**: `learning.delete`, `learning.detail`, `learning.edit`,
-  `learning.frames`, `inbox.list`, `inbox.read`, `kanban.run`, `a2a.forward`.
-- **Prompt admission controls**: `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`,
-  `prompt.resolve_unknown`, `prompt.steer_queued` (the existing `prompt.submit` response shape
-  `{"status":"streaming"}` is preserved).
-- **Pets / desktop extras**: `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`,
-  `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info`,
-  `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb`,
-  `preview.restart`.
-- **Workers**: `worker.adopt`, `worker.persist`, `worker.register`.
+## Remaining method-surface status
+
+All 294 contract-listed upstream method names are now registered (no unported `-32601`
+rows). The former unported groups — learning/inbox/queue producers, prompt admission
+controls, pets/preview extras and workers — are implemented with the bounded seams and gaps
+documented in "Slice 4 bounded implementation notes" above. Behavioral gaps within
+implemented methods remain listed in the sections above.

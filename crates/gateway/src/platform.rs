@@ -191,6 +191,10 @@ pub struct SendResult {
     pub retry_after_secs: Option<f64>,
     /// Ids of the extra chunks of a split payload; `message_id` is then the last one.
     pub continuation_message_ids: Vec<String>,
+    /// Adapter-reported metadata (upstream `SendResult.raw_response`), e.g. a partial split
+    /// failure carries `{"partial_overflow": true, "delivered_chunks": 1, "total_chunks": 3}`.
+    /// Boxed so the error variant stays small for adapters returning `Result<_, SendResult>`.
+    pub raw_response: Box<Value>,
 }
 
 impl SendResult {
@@ -210,6 +214,46 @@ impl SendResult {
             retryable: matches!(kind, SendErrorKind::Transient | SendErrorKind::RateLimited),
             ..Self::default()
         }
+    }
+
+    /// True when earlier chunks of a split payload were delivered before a later chunk failed.
+    pub fn is_partial_delivery(&self) -> bool {
+        self.raw_response
+            .get("partial_overflow")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
+    /// Mark a split send as partly delivered (upstream `send_chunks`: `partial_overflow`,
+    /// `delivered_chunks`, `total_chunks`). The visible head must never be re-sent as a whole.
+    pub fn mark_partial_delivery(&mut self, delivered_chunks: usize, total_chunks: usize) {
+        if delivered_chunks == 0 || delivered_chunks >= total_chunks {
+            return;
+        }
+        let mut raw = match *std::mem::replace(&mut self.raw_response, Box::new(Value::Null)) {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        raw.insert("partial_overflow".to_owned(), Value::Bool(true));
+        raw.insert("delivered_chunks".to_owned(), Value::from(delivered_chunks));
+        raw.insert("total_chunks".to_owned(), Value::from(total_chunks));
+        *self.raw_response = Value::Object(raw);
+    }
+
+    /// Number of chunks delivered before a partial failure, when known.
+    pub fn delivered_chunks(&self) -> Option<usize> {
+        self.raw_response
+            .get("delivered_chunks")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+    }
+
+    /// Total chunks of a partial split payload, when known.
+    pub fn total_chunks(&self) -> Option<usize> {
+        self.raw_response
+            .get("total_chunks")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
     }
 }
 
@@ -343,6 +387,20 @@ pub trait Platform: Send + Sync {
         _caption: Option<&str>,
     ) -> SendResult {
         unsupported("send_media")
+    }
+
+    /// Media delivery carrying the same outbound metadata/reply anchor as [`Self::send`]
+    /// (Threads, topics, notification flags). Adapters with metadata-aware media APIs override
+    /// this; the default falls back to [`Self::send_media`].
+    async fn send_media_in(
+        &self,
+        chat_id: &str,
+        media: &MediaAttachment,
+        caption: Option<&str>,
+        _reply_to: Option<&str>,
+        _metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_media(chat_id, media, caption).await
     }
 
     /// Chat info with at least `name` and `type` (`dm`, `group`, `channel`).

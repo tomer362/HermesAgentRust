@@ -1,8 +1,11 @@
 # Upstream inventory and coverage audit
 
 Reconciled audit of the pinned upstream (`403e21026342e4fb5856fee10926213e10b9e678`)
-against `dev/port` at `5b80529` (#352), incorporating the 115 merged feature commits that
-landed after `6acfe13` (#238) plus the earlier reconciliation. The checklist in
+against `dev/port` at `5b80529` (#352), with the post-#352 reconciliation through
+`e79e830` (#385) recorded in `parity.md` and `TODO.md`, incorporating the merged feature
+commits that landed after `6acfe13` (#238) plus the earlier reconciliation. The TSV row
+statuses below retain the #352 baseline except where explicitly re-tallied; per-feature
+parity docs and `parity.md` carry the newer evidence. The checklist in
 [TODO.md](TODO.md) records the work queue; [parity.md](parity.md) records behavioral
 evidence and per-feature gap references under `docs/parity/`. Every row still has to reach
 "done" (or an explicit human scope decision) with parity evidence before the port is
@@ -17,9 +20,9 @@ The generator extracts static registrations only. In particular:
 - **RPC inventory is partial**: the generator emits 148 static `@method(...)` rows, while the
   pinned `tui_gateway/` handlers plus contract declarations expose 294 method names (dynamic
   decorators such as `@_session_method`, `@_correction_method`, `@_room_method`, contract
-  `method(...)`/`canonical_method(...)` declarations and bot-relay loops). `104` upstream
-  method names are registered in `crates/rpc`; the remaining `190` are enumerated in
-  `crates/rpc/GAPS.md` and summarized in the ordered gap list below.
+  `method(...)`/`canonical_method(...)` declarations and bot-relay loops). All `294` upstream
+  contract-listed RPC names are implemented as of #385 (#356/#371/#376/#385); bounded
+  behavioral gaps are recorded in `crates/rpc/GAPS.md`.
 - **Dashboard auth and some routers are missing from the generator**: routes in
   `hermes_cli/dashboard_auth/routes.py` and `hermes_cli/memory_oauth.py` are not visited by
   `gen_routes`; the reconciled TSV adds the 11 auth routes and 2 memory-OAuth routes that are
@@ -51,8 +54,8 @@ The generator extracts static registrations only. In particular:
 | Slash commands | ~95 / 106 TSV rows | 55 partial, 51 none (CLI/gateway/RPC/TUI ported subsets) |
 | Messaging platforms | 22 + API server + webhooks | 15 partial (API server, webhook, Telegram, Discord, Slack, WhatsApp Cloud, Signal, Matrix, Mattermost, Teams, Email, SMS, IRC, Google Chat, ntfy), 9 none |
 | Model provider plugins | 38 plugin dirs / 44 profiles + 21 auth-flow rows | 97 partial rows, 6 none; 3 wire adapters + native Bedrock/Gemini/Vertex/Azure, OAuth/device/PKCE flows, custom providers |
-| RPC methods | 294 contract/handler names across `tui_gateway` (148 static rows in TSV) | 104 upstream names + port extensions; 190 contract-listed unported |
-| Dashboard routes | 399 TSV rows after adding missed auth/memory-OAuth routes | 172 partial, 227 none |
+| RPC methods | 294 contract/handler names across `tui_gateway` (148 static rows in TSV) | 294/294 upstream contract-listed names implemented (#385) + port extensions; behavioral gaps in `crates/rpc/GAPS.md` |
+| Dashboard routes | 399 TSV rows after adding missed auth/memory-OAuth routes | 172 baseline partial; additional admin/remaining-router slices merged (#354/#363/#373/#383) not yet re-tallied in TSV |
 
 ## Coverage by subsystem
 

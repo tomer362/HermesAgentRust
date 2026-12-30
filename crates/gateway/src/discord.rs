@@ -4088,6 +4088,7 @@ impl Platform for DiscordPlatform {
                 Err(error) => {
                     let mut failed = SendResult::failed(error.to_string(), error.kind());
                     failed.retry_after_secs = error.retry_after;
+                    failed.mark_partial_delivery(ids.len(), chunks.len());
                     failure = Some(failed);
                     break;
                 }
@@ -4147,6 +4148,18 @@ impl Platform for DiscordPlatform {
         caption: Option<&str>,
     ) -> SendResult {
         self.send_media_with(chat_id, media_attachment, caption, None, None)
+            .await
+    }
+
+    async fn send_media_in(
+        &self,
+        chat_id: &str,
+        media_attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_media_with(chat_id, media_attachment, caption, reply_to, metadata)
             .await
     }
 

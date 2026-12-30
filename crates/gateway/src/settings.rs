@@ -336,6 +336,8 @@ pub struct GatewaySettings {
     pub write_sessions_json: bool,
     /// `gateway.unmanaged_idle_exit_seconds`; zero disables the idle-exit hook.
     pub idle_exit_seconds: u64,
+    /// Suppress bare silence narration (`*(silent)*`, `🔇`, `.`) on non-cron outbound delivery.
+    pub filter_silence_narration: bool,
     pub platforms: BTreeMap<String, PlatformConfig>,
     pub kanban: KanbanRuntimeSettings,
 }
@@ -353,6 +355,7 @@ impl Default for GatewaySettings {
             session_reset: SessionResetPolicy::default(),
             write_sessions_json: true,
             idle_exit_seconds: 600,
+            filter_silence_narration: true,
             platforms: BTreeMap::new(),
             kanban: KanbanRuntimeSettings::default(),
         }
@@ -515,6 +518,7 @@ impl GatewaySettings {
             session_reset: SessionResetPolicy::from_config(config),
             write_sessions_json: coerce_bool(pick("write_sessions_json"), true),
             idle_exit_seconds,
+            filter_silence_narration: coerce_bool(pick("filter_silence_narration"), true),
             platforms: merge_platforms(config, gateway),
             kanban: kanban_runtime_settings(config, env),
         }
@@ -674,6 +678,16 @@ mod tests {
             &no_env,
         );
         assert_eq!(configured.idle_exit_seconds, 0);
+
+        let silenced =
+            GatewaySettings::from_config(&json!({"filter_silence_narration": false}), &no_env);
+        assert!(!silenced.filter_silence_narration);
+        let gateway_silenced = GatewaySettings::from_config(
+            &json!({"gateway": {"filter_silence_narration": "off"}}),
+            &no_env,
+        );
+        assert!(!gateway_silenced.filter_silence_narration);
+        assert!(GatewaySettings::default().filter_silence_narration);
     }
 
     #[test]

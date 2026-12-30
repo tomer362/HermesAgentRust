@@ -7,12 +7,12 @@ individual feature rows as its contracts are inventoried. Attach the exact
 upstream revision, fixture or test invocation, compared outputs, and merged PR
 for every verified row.
 
-> **Supersession note (reconciled at `6acfe13`, refreshed at `5b80529`):**
+> **Supersession note (reconciled at `6acfe13`, refreshed at `5b80529` and `e79e830`):**
 > sections are kept in merge order. Where an earlier section records a gap that
 > a later merged feature closed, the "Reconciliation through `dev/port` at
-> `5b80529` (#352)" section at the end and [TODO.md](TODO.md)/
-> [inventory.md](inventory.md) are authoritative. Older notes are retained for
-> historical evidence and PR attribution.
+> `e79e830` (#385)" section at the end (and its `5b80529` (#352) predecessor) plus
+> [TODO.md](TODO.md)/[inventory.md](inventory.md) are authoritative. Older notes are
+> retained for historical evidence and PR attribution.
 
 | Capability | Upstream reference | Acceptance evidence | Status |
 | --- | --- | --- | --- |
@@ -4184,3 +4184,66 @@ protocol gaps (190 upstream RPC methods, TUI/ACP gaps); (3) close dashboard rout
 approval-authority gaps; (5) agent/provider/aux/native-adapter/reliability gaps; (6) tools/
 MCP/plugins/skills/terminal/media/browser/CPU/kanban gaps; (7) operations/vault/security/
 profile-migration gaps; (8) inventory generator extraction gaps.
+
+## Reconciliation through `dev/port` at `e79e830` (#385)
+
+Refreshed against upstream pinned `403e21026342e4fb5856fee10926213e10b9e678` after the
+merged feature wave #353–#385. Detailed behavior, tests and bounded gaps live in the
+linked `docs/parity/*` and crate parity notes; this section supersedes older gap lists.
+
+- **CLI, config, pickers, status and release tooling**: auxiliary model menu/pricing/tools
+  UI depth (#353/#384), custom endpoint + LM Studio probing and Anthropic auth submenu,
+  full/deep status rows and sessions browse/filter (#384), release metadata/artifact
+  verification/git-fleet update seams and gateway/backup edges (#372), legacy gateway
+  service migration and `--messaging-off` backup switching (#372). Remaining picker/status/
+  release gaps in `INTERACTIVE_PICKERS_PARITY.md`, `STATUS_DEEP_PROBES_PARITY.md`,
+  `TOOLS_CONFIG_UI_PARITY.md`, `PACKAGING_OPERATIONS_PARITY.md`.
+- **Dashboard and TUI**: theme/plugin/cron/git/profile routes (#354), admin routers (#363),
+  remaining routers slices 2 and 3 covering pairing, skills hub, profiles, portal,
+  connections, messaging, uploads, audio, transfer, webapp, gateway control, health
+  retirement, ops import, downloads/media and profile/admin controls (#373/#383), TUI
+  skin/statusbar/picker/slash/prompt seams (#359) and terminal/OSC 7501/IDE setup/runtime
+  seams (#382). Remaining route/SPA/TUI gaps in `DASHBOARD_PARITY.md`,
+  `DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md`,
+  `DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`, `TUI_RICH_DEPTH_PARITY.md`.
+- **RPC, ACP and protocol**: extended session/spawn/compression/side-agent methods (#356),
+  remaining slice 2 local stores/runtime seams (#371), slice 3 session/activity/tools/
+  metrics/images/handoff methods (#376), and slice 4 learning/inbox/prompt admissions/pets/
+  workers/producers — **294/294 contract-listed upstream RPC names implemented** (#385);
+  ACP server/client terminal, elicitation, hooks, MCP pass-through (#369) and conversation
+  controls/persistence/relay limits/projection (#381). Behavioral gaps remain in
+  `crates/rpc/GAPS.md`, `RPC_REMAINING_SLICE{2,3,4}_PARITY.md`, `ACP_SERVER_PARITY.md`.
+- **Gateway, platforms and delivery**: remaining platform adapters LINE/SimpleX/BlueBubbles/
+  Buzz/Photon/Raft/A2A/MS Graph/WhatsApp bridge (#362), Discord/Slack interactive approvals
+  and follow-ups (#355), durable approvals/coalescing/policy, hosted-room waiters/replicas/
+  publication/service/peer HTTP, daemon queue drain, webhook admission/profile routing,
+  outbound queue retention and bot-chain gates (#365); platform/messaging/outbound slice 2
+  is active. Gaps in `PLATFORM_MESSAGING_PARITY_NOTES.md`, `PLATFORM_EXTENSIONS_GAPS.md`,
+  `GATEWAY_APPROVAL_PARITY.md`, `WEBHOOK_EMAIL_SMS_PARITY_NOTES.md`.
+- **Providers, auth, catalog and usage**: provider pool seeding/locks/leases/classifiers and
+  native route/auth seams (#361), AWS STS config, Google metadata project lookup, Azure
+  client-cert/azd sources, Qwen request policy, live catalog pagination/filtering, Portal/
+  Nous and OpenCode Go usage gauges, Nous JWT agent-key and peer-rotation recovery (#378).
+  Gaps in `NATIVE_PROVIDER_ADAPTERS_PARITY.md`, `MODEL_CATALOG_DEPTH_PARITY.md`,
+  `MODEL_PRICING_USAGE_DEPTH_PARITY.md`, `PROVIDER_AUTH_COMPLETION_PARITY.md`.
+- **Agent/runtime/tools/media**: compaction remainder strategies/estimates/hygiene/summary
+  seams (#366), background review/memory provider seams (#358), differential parity fixes
+  (#360, 27/27 passing), media/speech gateways and xAI video/desktop host/kanban judge/
+  worktree/supervision (#364), browser launcher/cloud/real-profile/CUA daemon/vendor SDK/
+  sudo askpass (#370), session search/web tools/execute-code interpreter (#374), MCP OAuth
+  flow records/URL elicitation retry/terminated notices (#375), cron health/memory/OTLP/log
+  sinks (#380), skills roots/readiness/scanner/curator/hub (#368), plugins PM/admission/
+  object providers/in-process refusal/process groups (#367). Remaining gaps in the linked
+  `docs/parity/*` and `crates/*/GAPS.md`.
+- **Operations, security and migration**: vault login/OTP/checkout classification with
+  stamped CDP fill verification, approval display/structured redaction, plugin capability/
+  unload cleanup and dashboard audit/rate limiter/posture (#379); session import/profile
+  transfer credential mirroring/OAuth stripping/cross-platform clone-remove/agent import
+  metadata (#377). Remaining gaps in `SECRETS_VAULT_PARITY.md`,
+  `SECURITY_REDACTION_PARITY.md`, `PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`,
+  `SESSION_IMPORT_MIGRATION_DEPTH_PARITY.md`.
+- **Still open for release**: live/platform verification and macOS Arm64 release build/CI;
+  live-credential/daemon/vendor SDK verification; remaining dashboard routes and SPA/TUI,
+  messaging/outbound/webhook, provider/native/auth, tool/MCP/plugin/skills/terminal/media/
+  browser/kanban, ops/vault/security/migration, release/evals/docs and inventory-generator
+  gaps recorded in the per-feature parity docs and [inventory.md](inventory.md).

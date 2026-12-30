@@ -2044,7 +2044,11 @@ impl Platform for WhatsAppCloudPlatform {
                         }
                     }
                 }
-                Err(error) => return self.failure(error),
+                Err(error) => {
+                    let mut failed = self.failure(error);
+                    failed.mark_partial_delivery(index, chunks.len());
+                    return failed;
+                }
             }
         }
         if continuation.is_empty() {
@@ -2120,6 +2124,18 @@ impl Platform for WhatsAppCloudPlatform {
         caption: Option<&str>,
     ) -> SendResult {
         self.send_media_with(chat_id, attachment, caption, None, None)
+            .await
+    }
+
+    async fn send_media_in(
+        &self,
+        chat_id: &str,
+        attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_media_with(chat_id, attachment, caption, reply_to, metadata)
             .await
     }
 
