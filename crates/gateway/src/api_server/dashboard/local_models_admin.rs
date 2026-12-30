@@ -812,7 +812,7 @@ fn ram_bytes() -> (u64, u64) {
                 return (total, available.min(total));
             }
         }
-        return (0, 0);
+        (0, 0)
     }
     #[cfg(target_os = "macos")]
     {
