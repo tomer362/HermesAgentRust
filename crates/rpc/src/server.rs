@@ -570,6 +570,17 @@ impl RpcServer {
         self
     }
 
+    /// Consume a single-use display ticket minted by `display.observe` (used by `/api/display/ws`).
+    pub fn consume_display_ticket(
+        &self,
+        ticket: &str,
+    ) -> Option<crate::display::DisplayTicketInfo> {
+        crate::display::DisplayRuntimeState::consume_ticket(
+            &mut lock(&self.inner.display_state),
+            ticket,
+        )
+    }
+
     /// Inject the hosted connector registry used by `connectors.*` / `connection.respond`.
     pub fn with_connector_registry(
         self,
