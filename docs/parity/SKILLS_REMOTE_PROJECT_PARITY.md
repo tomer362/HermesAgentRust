@@ -14,6 +14,45 @@ override is configured, so offline/CI runs stay local.
 
 ## Implemented
 
+### Depth slice 3 (router orchestration, GitHub rate limits, skills.sh retries/stale cache, CLI failure classification)
+
+- **Router orchestration** (`skills_hub/remote.rs`, `sources.rs`, `hermes_index.rs`):
+  `SkillSource::is_available` with `HermesIndexSource` availability; when the centralized index is
+  available for `all`/provider-filtered search, the external API registries it covers
+  (`github`, `skills-sh`, `clawhub`, `lobehub`, `well-known`) are skipped. An empty index result for
+  a non-empty query consults the displaced registries (`skills-sh`, `clawhub`, `lobehub`,
+  `well-known`; never GitHub) under a separate 8s fallback budget, while provider-filter misses
+  skip fallback. Fan-out runs in a bounded detached worker pool with an overall 30s wall-clock
+  deadline (injectable via `with_overall_timeout`/`with_index_miss_fallback_budget`), reporting
+  sorted `timed_out` source ids through `search_with_progress_timed` / `BrowsePage::timed_out`
+  and per-source progress; `is_rate_limited`, `source_is_available`,
+  `source_is_rate_limited`, `rejected_credentials` and `inspect_with_source` expose adapter
+  status. CLI `skills browse` labels slow skipped sources; dashboard hub search returns
+  `timed_out` and hub sources reports live index availability / GitHub rate-limit state.
+- **GitHub adapter depth** (`skills_hub/sources.rs`): API GET retries rate-limit 403/429 and 5xx
+  failures up to 3 attempts with `Retry-After` / `X-RateLimit-Reset` (clamped 60s) or
+  exponential backoff capped 30s through an injectable sleeper and clock, flags terminal
+  rate-limit exhaustion, keeps the 401 credential chain, and treats a raw-host transport failure
+  as permanently API-fallback for that source. Tap skill listings are cached in the shared
+  `IndexCache` (keyed by repo/path/bucket, with `with_cache`), repo-root `skills.sh.json`
+  grouping sidecars stamp `extra.category` (falling back to the tap bucket), and the default tap
+  list includes the science bucket taps. `HttpResponse::header` is case-insensitive.
+- **skills.sh adapter depth** (`skills_hub/sources.rs`): sitemap walks send `Accept-Encoding: gzip`
+  and retry failed shards up to 5 attempts with injected/no-op-capable exponential sleeps
+  (2/4/8/8s), never publishing partial shard holes; search, detail-page, sitemap and featured
+  listing caches fall back to stale disk entries when a refresh fails.
+- **CLI hub error classification** (`crates/cli/src/skills_hub_cmd.rs`): failed installs/updates
+  classify stale index entries (metadata resolved but files gone, unless rate-limited or
+  credentials were rejected), rejected GitHub credentials, and GitHub rate-limit exhaustion with
+  upstream hint text and non-zero exits.
+- **Curator CLI/archive/trust edges** (`crates/cli/src/curator_cmd.rs`, `skills_trust.rs`,
+  `skill_usage.rs`, `skill_ledger.rs`): `hermes curator purge [--days N] [--dry-run] [--yes]`
+  deletes archived skills older than `curator.archive_ttl_days` (or `--days`, disabled at 0),
+  using the newer of the archived usage record timestamp and directory mtime, capturing
+  complete-package before-blobs and appending a user-actored `purge` ledger row that
+  `curator rollback` restores; rollback previews print the touched file count. `skills trust`
+  skill counting ignores symlinks/escape roots and bounds recursion.
+
 ### Follow-up depth slice (roots, readiness/preprocessing, guidance, scanner and hub depth)
 
 - **Project/external roots and same-tier resolution** (`crates/tools/src/skills_list.rs`,
@@ -250,11 +289,13 @@ override is configured, so offline/CI runs stay local.
 - Remote adapters now cover official/GitHub/ClawHub/skills.sh/URL plus the centralized Hermes
   index, LobeHub, browse.sh and well-known endpoints, ClawHub owner enrichment, skills.sh detail
   security-audit metadata and cached scan provenance, the GitHub PAT/`gh`/GitHub App credential
-  chain with rejected-token retry, ClawHub 429 `Retry-After` backoff and shared cross-process
-  disk caches for ClawHub/LobeHub/browse.sh plus Hermes index. Still not ported: GitHub
-  API 403/429 rate-limit waits beyond the 401 credential chain, ClawHub full-catalog wall-clock
-  budget tuning, skills.sh search/sitemap/featured detail disk caches and featured-homepage
-  fallback when sitemap shards are unreachable, and owner-enrichment concurrency (the port is
+  chain with rejected-token retry, GitHub 403/429 rate-limit waits with `Retry-After` /
+  `X-RateLimit-Reset` serialized through injectable sleeper/clock and terminal exhaustion flags,
+  tap-listing disk caches + `skills.sh.json` grouping sidecar, router index-skip/index-miss
+  fallback budgets/overall timeout + timed-out reporting, skills.sh sitemap shard retries/gzip
+  headers and stale cache fallback, ClawHub 429 `Retry-After` backoff and shared cross-process
+  disk caches for ClawHub/LobeHub/browse.sh/GitHub taps plus Hermes index. Still not ported:
+  ClawHub full-catalog wall-clock budget tuning and owner-enrichment concurrency (the port is
   sequential with the same failure abort and budget).
 - CLI `skills update` requires remote adapters enabled and runs synchronously; no TUI/gateway
   update confirmation surface. Remote `skills inspect` requires metadata or a bundle from the
@@ -267,9 +308,8 @@ override is configured, so offline/CI runs stay local.
 - `skills publish` CLI has no interactive credential prompt (uses `GitHubAuth` env/`gh`/App
   chain); `skills config` is non-interactive flags/list instead of the upstream curses checklist;
   `skills browse` requires remote adapters enabled (offline local browse remains `skills list`).
-  `skills search`/`browse` do not yet apply the upstream Hermes-index source skip / index-miss
-  fallback budget; skills.sh search/detail caches are per-key TTL entries without stale-fallback
-  on fetch error.
+  `skills search`/`browse` now apply the Hermes-index source skip / index-miss fallback budget
+  and skills.sh caches fall back to stale entries on fetch error.
 - Scanner rule simplifications without look-around remain (some `deception_hide`/`forget_rules`
   contextual exemptions are approximated by hand; Python tokenization is a bounded lexical view
   rather than a full tokenizer); linter rule set matches upstream `skill_linter.py` (no
@@ -313,5 +353,11 @@ override is configured, so offline/CI runs stay local.
   `skill_ledger.rs` (complete-package backup fill), `skills_hub/publish.rs` + `snapshot.rs`
   (fake-HTTP GitHub flow, validation, snapshot/tap parsing), `dispatcher.rs` (help guidance),
   `crates/cli/tests/{skills_hub_seam,skills_opt,skills_trust}.rs`,
-  `crates/tools/tests/skills_hub_depth.rs` (parallel search/progress/browse/skills.sh cache) and
-  `crates/cli/tests/skills_depth.rs` (config/browse/snapshot/publish CLI).
+  `crates/tools/tests/skills_hub_depth.rs` (parallel search/progress/browse/skills.sh cache plus
+  depth-slice-3 index skip/fallback, timeout/budget, status aggregation, sitemap retries/gzip,
+  stale search/detail cache and grouping parser tests), `crates/tools/tests/skills_hub_remote.rs`
+  (GitHub rate-limit retry/clock/flag and tap-listing cache/grouping tests),
+  `crates/cli/tests/skills_depth.rs` (config/browse/snapshot/publish CLI),
+  `crates/cli/tests/skills_hub_remote.rs` (stale-index/generic install failure classification),
+  `crates/cli/tests/skills_curator.rs` (purge TTL/dry-run/ledger/rollback) and
+  `crates/cli/tests/skills_trust.rs` (symlinked skill count/listing confinement).

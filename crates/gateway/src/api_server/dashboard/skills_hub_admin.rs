@@ -190,7 +190,8 @@ pub(super) async fn hub_sources(
             }));
         };
         let ids = router.source_ids();
-        let index_available = ids.iter().any(|id| id == "hermes-index");
+        let index_available =
+            ids.iter().any(|id| id == "hermes-index") && router.source_is_available("hermes-index");
         let featured: Vec<Value> = if index_available {
             router
                 .search("", "hermes-index", 12)
@@ -211,7 +212,7 @@ pub(super) async fn hub_sources(
                     "searchable": !(index_available && API_SOURCES.contains(&id.as_str())),
                 });
                 if id == "github" {
-                    entry["rate_limited"] = json!(false);
+                    entry["rate_limited"] = json!(router.source_is_rate_limited("github"));
                 }
                 if id == "hermes-index" {
                     entry["available"] = json!(index_available);
@@ -325,27 +326,24 @@ pub(super) async fn hub_search(
                 "installed": installed_identifiers(&root),
             });
         };
-        let metas = router.search(&q, &source, limit);
-        let mut counts = Map::new();
-        let results: Vec<Value> = metas
-            .iter()
-            .map(|meta| {
-                *counts
-                    .entry(meta.source.clone())
-                    .or_insert_with(|| json!(0)) = json!(
-                    counts
-                        .get(&meta.source)
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        + 1
-                );
-                meta_payload(meta)
-            })
+        let (all, source_counts, timed_out) =
+            router.search_with_progress_timed(&q, &source, limit, None);
+        let mut metas = skills_hub::sources::dedupe_by_trust(all.iter());
+        metas.sort_by_key(|meta| match meta.trust_level.as_str() {
+            "builtin" => 0,
+            "trusted" => 1,
+            _ => 2,
+        });
+        metas.truncate(limit.max(1));
+        let results: Vec<Value> = metas.iter().map(meta_payload).collect();
+        let counts: Map<String, Value> = source_counts
+            .into_iter()
+            .map(|(key, value)| (key, json!(value)))
             .collect();
         json!({
             "results": results,
             "source_counts": Value::Object(counts),
-            "timed_out": [],
+            "timed_out": timed_out,
             "installed": installed_identifiers(&root),
         })
     })

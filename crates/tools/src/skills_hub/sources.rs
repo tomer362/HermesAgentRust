@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -104,6 +105,21 @@ pub trait SkillSource: Send + Sync {
     fn trust_level_for(&self, identifier: &str) -> String {
         let _ = identifier;
         "community".to_owned()
+    }
+
+    /// Whether the source has a usable catalog/index right now (centralized Hermes index).
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    /// Whether the adapter hit a terminal upstream rate limit during this instance's work.
+    fn is_rate_limited(&self) -> bool {
+        false
+    }
+
+    /// Human labels for credentials the adapter's auth chain rejected with 401.
+    fn rejected_credentials(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -536,14 +552,56 @@ pub fn default_github_taps() -> Vec<GitHubTap> {
         ("Shopify/Shopify-AI-Toolkit", "skills/"),
         ("garrytan/gstack", ""),
     ];
-    taps.iter()
+    let mut taps: Vec<GitHubTap> = taps
+        .iter()
         .map(|(repo, path)| GitHubTap {
             repo: (*repo).to_owned(),
             path: (*path).to_owned(),
             bucket: None,
         })
-        .collect()
+        .collect();
+    taps.push(GitHubTap {
+        repo: "K-Dense-AI/scientific-agent-skills".into(),
+        path: "skills/".into(),
+        bucket: Some("science".into()),
+    });
+    for category in [
+        "biology",
+        "chemistry",
+        "cloud-compute",
+        "coding",
+        "data-engineering",
+        "databases",
+        "document-parsing",
+        "llm-tools",
+        "ml-inference",
+        "ml-training",
+        "other",
+        "physics",
+        "quantum",
+        "research",
+        "scholar-evaluation",
+        "visualization",
+        "writing",
+    ] {
+        taps.push(GitHubTap {
+            repo: "synthetic-sciences/openscience".into(),
+            path: format!("backend/cli/skills/{category}/"),
+            bucket: Some("science".into()),
+        });
+    }
+    taps
 }
+
+/// Disk-cache key for one tap's skill listing (`tools/skills_hub_github.py::_tap_cache_key`).
+pub fn tap_cache_key(repo: &str, path: &str, bucket: Option<&str>) -> String {
+    format!("{repo}_{path}_{}", bucket.unwrap_or(""))
+        .replace('/', "_")
+        .replace(' ', "_")
+}
+
+type GroupingMap = BTreeMap<String, String>;
+type GroupingCache = Arc<Mutex<BTreeMap<String, Option<GroupingMap>>>>;
 
 #[derive(Clone)]
 pub struct GitHubSource {
@@ -552,6 +610,12 @@ pub struct GitHubSource {
     api_base: String,
     raw_base: String,
     taps: Vec<GitHubTap>,
+    cache: Option<IndexCache>,
+    skillsh_groupings: GroupingCache,
+    rate_limited: Arc<AtomicBool>,
+    raw_unusable: Arc<AtomicBool>,
+    sleep: Arc<dyn Fn(Duration) + Send + Sync>,
+    now: Arc<dyn Fn() -> f64 + Send + Sync>,
 }
 
 impl GitHubSource {
@@ -563,6 +627,17 @@ impl GitHubSource {
             api_base: "https://api.github.com".into(),
             raw_base: "https://raw.githubusercontent.com".into(),
             taps: default_github_taps(),
+            cache: None,
+            skillsh_groupings: Arc::new(Mutex::new(BTreeMap::new())),
+            rate_limited: Arc::new(AtomicBool::new(false)),
+            raw_unusable: Arc::new(AtomicBool::new(false)),
+            sleep: Arc::new(|duration: Duration| std::thread::sleep(duration)),
+            now: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs_f64())
+                    .unwrap_or(0.0)
+            }),
         }
     }
 
@@ -600,12 +675,115 @@ impl GitHubSource {
         self
     }
 
+    /// Shared index cache for tap listings (`_cached_metas` / `_cache_metas`).
+    #[must_use]
+    pub fn with_cache(mut self, cache: Option<IndexCache>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Replace the retry sleeper (tests inject a recording/no-op closure; production sleeps).
+    #[must_use]
+    pub fn with_sleep(mut self, sleep: impl Fn(Duration) + Send + Sync + 'static) -> Self {
+        self.sleep = Arc::new(sleep);
+        self
+    }
+
+    /// Replace the wall clock used for `X-RateLimit-Reset` arithmetic (tests inject a fixed clock).
+    #[must_use]
+    pub fn with_now(mut self, now: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
+        self.now = Arc::new(now);
+        self
+    }
+
+    fn sleep_for(&self, delay: Duration) {
+        (self.sleep)(delay);
+    }
+
+    /// Whether the GitHub API rate limit was exhausted terminally during operations.
+    pub fn is_rate_limited(&self) -> bool {
+        self.rate_limited.load(Ordering::SeqCst)
+    }
+
     fn api_url(&self, path: &str) -> String {
         format!("{}/{}", self.api_base, path.trim_start_matches('/'))
     }
 
-    /// GitHub API GET with 401 credential rejection/retry. Returns the final response (including
-    /// a terminal 4xx/5xx) or `None` when transport failed.
+    fn cached_metas(&self, key: &str) -> Option<Vec<SkillMeta>> {
+        let cache = self.cache.as_ref()?;
+        let data = cache.read_json(key)?;
+        let items = data.as_array()?;
+        Some(items.iter().filter_map(meta_from_cache_json).collect())
+    }
+
+    fn cache_metas(&self, key: &str, metas: &[SkillMeta]) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let rows: Vec<Value> = metas.iter().map(meta_to_cache_json).collect();
+        cache.write_json(key, &Value::Array(rows));
+    }
+
+    fn is_rate_limit_response(response: &super::http::HttpResponse) -> bool {
+        response.status == 429
+            || (response.status == 403
+                && response
+                    .header("x-ratelimit-remaining")
+                    .is_some_and(|value| value.trim() == "0"))
+    }
+
+    /// One credential's API GET with bounded retry/backoff on rate limits, 5xx and transport
+    /// errors (`GitHubSource._github_get`): 3 attempts, `Retry-After` /
+    /// `X-RateLimit-Reset` capped at 60s, exponential backoff capped at 30s. Terminal rate-limit
+    /// exhaustion sets `rate_limited` so callers can surface a hint.
+    fn get_api_with_retry(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Option<super::http::HttpResponse> {
+        const MAX_ATTEMPTS: usize = 3;
+        let mut backoff = 1.0_f64;
+        let mut last_response = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            let last_attempt = attempt + 1 >= MAX_ATTEMPTS;
+            let mut wait = backoff;
+            let response = self.client.get(url, headers)?;
+            last_response = Some(response.clone());
+            if response.status == 200 || response.status == 401 {
+                return Some(response);
+            }
+            if response.status == 403 || response.status == 429 {
+                let limited = Self::is_rate_limit_response(&response);
+                if !limited || last_attempt {
+                    if limited {
+                        self.rate_limited.store(true, Ordering::SeqCst);
+                    }
+                    return Some(response);
+                }
+                let retry_after = parse_retry_after_seconds(&response.headers);
+                if let Some(seconds) = retry_after {
+                    wait = seconds.min(60.0);
+                } else if let Some(reset) = response
+                    .header("x-ratelimit-reset")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .and_then(|value| value.parse::<f64>().ok())
+                {
+                    let delta = reset - (self.now)();
+                    if delta > 0.0 && delta <= 60.0 {
+                        wait = delta;
+                    }
+                }
+            } else if !(500..600).contains(&response.status) || last_attempt {
+                return Some(response);
+            }
+            self.sleep_for(Duration::from_secs_f64(wait.max(0.0)));
+            backoff = (backoff * 2.0).min(30.0);
+        }
+        last_response
+    }
+
+    /// GitHub API GET with 401 credential rejection/retry and rate-limit/transient backoff.
     fn get_api_response(
         &self,
         path: &str,
@@ -616,7 +794,7 @@ impl GitHubSource {
         let url = super::http::with_query(&base, query)?;
         for _ in 0..4 {
             let headers = self.auth.headers(accept);
-            let response = self.client.get(&url, &headers)?;
+            let response = self.get_api_with_retry(&url, &headers)?;
             if response.status == 401
                 && let Some(sent) = headers.get("Authorization")
             {
@@ -635,7 +813,9 @@ impl GitHubSource {
     }
 
     fn fetch_file_bytes(&self, repo: &str, path: &str, ref_value: Option<&str>) -> Option<Vec<u8>> {
-        if let Some(reference) = ref_value.filter(|value| !value.is_empty()) {
+        if let Some(reference) = ref_value.filter(|value| !value.is_empty())
+            && !self.raw_unusable.load(Ordering::SeqCst)
+        {
             let raw_url = format!(
                 "{}/{}/{}/{}",
                 self.raw_base,
@@ -643,8 +823,10 @@ impl GitHubSource {
                 reference,
                 encode_path(path)
             );
-            if let Some(bytes) = self.client.get_bytes(&raw_url, &BTreeMap::new()) {
-                return Some(bytes);
+            match self.client.get(&raw_url, &BTreeMap::new()) {
+                Some(response) if response.status == 200 => return Some(response.body),
+                None => self.raw_unusable.store(true, Ordering::SeqCst),
+                Some(_) => {}
             }
         }
         let query: Vec<(&str, &str)> = ref_value
@@ -682,12 +864,118 @@ impl GitHubSource {
         Some((branch, entries, sha))
     }
 
+    /// Parse a repo-root `skills.sh.json` grouping sidecar into `{skill_name: title}`;
+    /// `None` when absent/unusable. First grouping wins.
+    pub fn parse_skillsh_groupings(content: &str) -> Option<GroupingMap> {
+        let data: Value = serde_json::from_str(content).ok()?;
+        let groupings = data.as_object()?.get("groupings")?.as_array()?;
+        let mut mapping = BTreeMap::new();
+        for group in groupings {
+            let Some(group) = group.as_object() else {
+                continue;
+            };
+            let Some(title) = group.get("title").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(members) = group.get("skills").and_then(Value::as_array) else {
+                continue;
+            };
+            for member in members {
+                if let Some(member) = member.as_str().filter(|member| !member.is_empty()) {
+                    mapping
+                        .entry(member.to_owned())
+                        .or_insert_with(|| title.to_owned());
+                }
+            }
+        }
+        Some(mapping)
+    }
+
+    fn get_skillsh_groupings(&self, repo: &str) -> Option<GroupingMap> {
+        if let Ok(cache) = self.skillsh_groupings.lock()
+            && let Some(cached) = cache.get(repo)
+        {
+            return cached.clone();
+        }
+        let value = self
+            .fetch_file_bytes(repo, "skills.sh.json", None)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| Self::parse_skillsh_groupings(&text));
+        if let Ok(mut cache) = self.skillsh_groupings.lock() {
+            cache.insert(repo.to_owned(), value.clone());
+        }
+        value
+    }
+
     fn skill_file_path(skill_path: &str, filename: &str) -> String {
         if skill_path.is_empty() {
             filename.to_owned()
         } else {
             format!("{skill_path}/{filename}")
         }
+    }
+
+    /// List every skill directory under a tap path, served from the shared disk cache when
+    /// present. Stamps `skills.sh.json` groupings (preferred) or the tap-level `bucket` onto
+    /// `extra.category`.
+    pub fn list_skills_in_repo(
+        &self,
+        repo: &str,
+        path: &str,
+        bucket: Option<&str>,
+    ) -> Vec<SkillMeta> {
+        let cache_key = tap_cache_key(repo, path, bucket);
+        if let Some(cached) = self.cached_metas(&cache_key) {
+            return cached;
+        }
+        let prefix = path.trim_matches('/');
+        let contents_path = if prefix.is_empty() {
+            format!("repos/{repo}/contents/")
+        } else {
+            format!("repos/{repo}/contents/{prefix}")
+        };
+        let Some(entries) = self.get_json(&contents_path, &[]) else {
+            return Vec::new();
+        };
+        let Some(entries) = entries.as_array() else {
+            return Vec::new();
+        };
+        let groupings = self.get_skillsh_groupings(repo);
+        let mut skills = Vec::new();
+        for entry in entries {
+            if entry.get("type").and_then(Value::as_str) != Some("dir") {
+                continue;
+            }
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name.starts_with('.') || name.starts_with('_') {
+                continue;
+            }
+            let identifier = if prefix.is_empty() {
+                format!("{repo}/{name}")
+            } else {
+                format!("{repo}/{prefix}/{name}")
+            };
+            let Some(mut meta) = self.inspect(&identifier) else {
+                continue;
+            };
+            let category = groupings
+                .as_ref()
+                .and_then(|mapping| {
+                    mapping
+                        .get(&meta.name)
+                        .or_else(|| mapping.get(name))
+                        .cloned()
+                })
+                .or_else(|| bucket.map(str::to_owned));
+            if let Some(category) = category {
+                meta.extra.insert("category".into(), json!(category));
+            }
+            skills.push(meta);
+        }
+        self.cache_metas(&cache_key, &skills);
+        skills
     }
 
     pub(crate) fn find_skill_in_repo_tree(&self, repo: &str, skill_name: &str) -> Option<String> {
@@ -759,6 +1047,14 @@ impl SkillSource for GitHubSource {
         crate::skills_guard::resolve_trust_level(identifier).to_owned()
     }
 
+    fn is_rate_limited(&self) -> bool {
+        GitHubSource::is_rate_limited(self)
+    }
+
+    fn rejected_credentials(&self) -> Vec<String> {
+        self.auth.rejected()
+    }
+
     fn search(&self, query: &str, limit: usize) -> Vec<SkillMeta> {
         self.search_with_provider(query, limit, "")
     }
@@ -781,39 +1077,7 @@ impl SkillSource for GitHubSource {
             {
                 continue;
             }
-            let prefix = tap.path.trim_matches('/');
-            let contents_path = if prefix.is_empty() {
-                format!("repos/{}/contents/", tap.repo)
-            } else {
-                format!("repos/{}/contents/{prefix}", tap.repo)
-            };
-            let Some(entries) = self.get_json(&contents_path, &[]) else {
-                continue;
-            };
-            let Some(entries) = entries.as_array() else {
-                continue;
-            };
-            for entry in entries {
-                if entry.get("type").and_then(Value::as_str) != Some("dir") {
-                    continue;
-                }
-                let Some(name) = entry.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                if name.starts_with('.') || name.starts_with('_') {
-                    continue;
-                }
-                let identifier = if prefix.is_empty() {
-                    format!("{}/{}", tap.repo, name)
-                } else {
-                    format!("{}/{}/{}", tap.repo, prefix, name)
-                };
-                let Some(mut meta) = self.inspect(&identifier) else {
-                    continue;
-                };
-                if let Some(bucket) = &tap.bucket {
-                    meta.extra.insert("category".into(), json!(bucket));
-                }
+            for meta in self.list_skills_in_repo(&tap.repo, &tap.path, tap.bucket.as_deref()) {
                 if matches_query(&query, &meta) {
                     results.push(meta);
                 }
@@ -885,11 +1149,7 @@ impl SkillSource for GitHubSource {
                     }
                     continue;
                 }
-                if rel == "SKILL.md" {
-                    if skip_bundle_file(rel) {
-                        continue;
-                    }
-                } else if skip_bundle_file(rel) {
+                if skip_bundle_file(rel) && rel != "SKILL.md" {
                     continue;
                 }
                 let safe = match validate_bundle_rel_path(rel, true) {
@@ -970,6 +1230,7 @@ pub struct SkillsShSource {
     base_url: String,
     github: GitHubSource,
     cache: Option<IndexCache>,
+    sleep: Arc<dyn Fn(Duration) + Send + Sync>,
 }
 
 impl SkillsShSource {
@@ -979,6 +1240,7 @@ impl SkillsShSource {
             base_url: base_url.trim_end_matches('/').to_owned(),
             github,
             cache: None,
+            sleep: Arc::new(|duration: Duration| std::thread::sleep(duration)),
         }
     }
 
@@ -986,6 +1248,17 @@ impl SkillsShSource {
     pub fn with_cache(mut self, cache: Option<IndexCache>) -> Self {
         self.cache = cache;
         self
+    }
+
+    /// Replace the sitemap retry sleeper (tests inject a recording/no-op closure).
+    #[must_use]
+    pub fn with_sleep(mut self, sleep: impl Fn(Duration) + Send + Sync + 'static) -> Self {
+        self.sleep = Arc::new(sleep);
+        self
+    }
+
+    fn sleep_for(&self, delay: Duration) {
+        (self.sleep)(delay);
     }
 
     fn cache_metas(&self, key: &str, metas: &[SkillMeta]) {
@@ -998,6 +1271,18 @@ impl SkillsShSource {
     fn cached_metas(&self, key: &str) -> Option<Vec<SkillMeta>> {
         let cache = self.cache.as_ref()?;
         let rows = cache.read_json(key)?;
+        let items = rows.as_array()?;
+        Some(
+            items
+                .iter()
+                .filter_map(meta_from_cache_json)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn stale_metas(&self, key: &str) -> Option<Vec<SkillMeta>> {
+        let cache = self.cache.as_ref()?;
+        let rows = cache.read_json_stale(key)?;
         let items = rows.as_array()?;
         Some(
             items
@@ -1229,9 +1514,19 @@ impl SkillsShSource {
         {
             return Some(object.clone());
         }
+        let stale = self.cache.as_ref().and_then(|cache| {
+            cache
+                .read_json_stale(&key)
+                .and_then(|value| value.as_object().cloned())
+                .filter(|object| !object.is_empty())
+        });
         let url = format!("{}/{canonical}", self.base_url);
-        let html = self.client.get_text(&url, &BTreeMap::new())?;
-        let detail = self.parse_detail_page(canonical, &html)?;
+        let Some(html) = self.client.get_text(&url, &BTreeMap::new()) else {
+            return stale;
+        };
+        let Some(detail) = self.parse_detail_page(canonical, &html) else {
+            return stale;
+        };
         if let Some(cache) = &self.cache {
             cache.write_json(&key, &Value::Object(detail.clone()));
         }
@@ -1292,6 +1587,14 @@ impl SkillSource for SkillsShSource {
         self.github.trust_level_for(&canonical)
     }
 
+    fn is_rate_limited(&self) -> bool {
+        self.github.is_rate_limited()
+    }
+
+    fn rejected_credentials(&self) -> Vec<String> {
+        SkillSource::rejected_credentials(&self.github)
+    }
+
     fn search(&self, query: &str, limit: usize) -> Vec<SkillMeta> {
         if query.trim().is_empty() {
             return self.sitemap_catalog(limit);
@@ -1308,6 +1611,10 @@ impl SkillSource for SkillsShSource {
             &BTreeMap::new(),
             &[("q", query), ("limit", &limit_text)],
         ) else {
+            if let Some(mut stale) = self.stale_metas(&cache_key) {
+                stale.truncate(limit.max(1));
+                return stale;
+            }
             return Vec::new();
         };
         let Some(items) = data.get("skills").and_then(Value::as_array) else {
@@ -1437,6 +1744,12 @@ impl SkillsShSource {
             return cached;
         }
         let Some(html) = self.client.get_text(&self.base_url, &BTreeMap::new()) else {
+            if let Some(mut stale) = self.stale_metas(CACHE_KEY) {
+                if limit > 0 {
+                    stale.truncate(limit);
+                }
+                return stale;
+            }
             return Vec::new();
         };
         static LINK: OnceLock<Regex> = OnceLock::new();
@@ -1496,7 +1809,8 @@ impl SkillsShSource {
             }
             return cached;
         }
-        let headers = BTreeMap::new();
+        // skills.sh serves per-skill sitemaps brotli-compressed; pin gzip/identity like upstream.
+        let headers = BTreeMap::from([("Accept-Encoding".to_owned(), "gzip".to_owned())]);
         let index_url = "https://www.skills.sh/sitemap.xml".to_owned();
         let index_url = if self.base_url.starts_with("http://127.0.0.1") {
             format!("{}/sitemap.xml", self.base_url)
@@ -1504,6 +1818,12 @@ impl SkillsShSource {
             index_url
         };
         let Some(index_xml) = self.client.get_text(&index_url, &headers) else {
+            if let Some(mut stale) = self.stale_metas(CACHE_KEY) {
+                if limit > 0 {
+                    stale.truncate(limit);
+                }
+                return stale;
+            }
             return self.featured_skills(limit);
         };
         let loc_re = Regex::new(r"<loc>([^<]+)</loc>").unwrap();
@@ -1519,11 +1839,27 @@ impl SkillsShSource {
             .filter(|url| url.contains("sitemap-skills"))
             .collect();
         if shard_urls.is_empty() {
+            if let Some(mut stale) = self.stale_metas(CACHE_KEY) {
+                if limit > 0 {
+                    stale.truncate(limit);
+                }
+                return stale;
+            }
             return self.featured_skills(limit);
         }
         let mut partial = false;
         for shard_url in shard_urls {
-            let Some(xml) = self.client.get_text(&shard_url, &headers) else {
+            let mut fetched = None;
+            for attempt in 0..5 {
+                if let Some(xml) = self.client.get_text(&shard_url, &headers) {
+                    fetched = Some(xml);
+                    break;
+                }
+                if attempt < 4 {
+                    self.sleep_for(Duration::from_secs((2u64 << attempt).min(8)));
+                }
+            }
+            let Some(xml) = fetched else {
                 partial = true;
                 continue;
             };
@@ -1569,6 +1905,12 @@ impl SkillsShSource {
             }
         }
         if results.is_empty() {
+            if let Some(mut stale) = self.stale_metas(CACHE_KEY) {
+                if limit > 0 {
+                    stale.truncate(limit);
+                }
+                return stale;
+            }
             return self.featured_skills(limit);
         }
         if !partial {

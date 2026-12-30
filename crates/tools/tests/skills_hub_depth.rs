@@ -337,3 +337,540 @@ fn provider_filtered_search_passes_provider_and_filters_non_matching_sources() {
     let _ = router.search("q", "counted", 1);
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
+
+// ── Depth slice 3: index-aware orchestration, timeouts, retries/stale caches ─────────────────
+
+use std::sync::Condvar;
+use std::time::{Duration, SystemTime};
+
+struct TrackedSource {
+    id: &'static str,
+    available: bool,
+    results: Vec<SkillMeta>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl SkillSource for TrackedSource {
+    fn source_id(&self) -> &str {
+        self.id
+    }
+
+    fn is_available(&self) -> bool {
+        self.available
+    }
+
+    fn search(&self, _query: &str, _limit: usize) -> Vec<SkillMeta> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.results.clone()
+    }
+
+    fn inspect(&self, _identifier: &str) -> Option<SkillMeta> {
+        None
+    }
+
+    fn fetch(&self, _identifier: &str) -> Option<hermes_tools::skills_hub::SkillBundle> {
+        None
+    }
+}
+
+struct BlockingSource {
+    id: &'static str,
+    release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl SkillSource for BlockingSource {
+    fn source_id(&self) -> &str {
+        self.id
+    }
+
+    fn search(&self, _query: &str, _limit: usize) -> Vec<SkillMeta> {
+        let (lock, condvar) = &*self.release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = condvar.wait(released).unwrap();
+        }
+        Vec::new()
+    }
+
+    fn inspect(&self, _identifier: &str) -> Option<SkillMeta> {
+        None
+    }
+
+    fn fetch(&self, _identifier: &str) -> Option<hermes_tools::skills_hub::SkillBundle> {
+        None
+    }
+}
+
+#[test]
+fn router_index_skip_index_miss_fallback_and_provider_miss_behave_like_upstream() {
+    let index_calls = Arc::new(AtomicUsize::new(0));
+    let sh_calls = Arc::new(AtomicUsize::new(0));
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+    let empty_index = || {
+        Box::new(TrackedSource {
+            id: "hermes-index",
+            available: true,
+            results: Vec::new(),
+            calls: Arc::clone(&index_calls),
+        }) as Box<dyn SkillSource>
+    };
+    let sh_with = |results: Vec<SkillMeta>| {
+        Box::new(TrackedSource {
+            id: "skills-sh",
+            available: true,
+            results,
+            calls: Arc::clone(&sh_calls),
+        }) as Box<dyn SkillSource>
+    };
+    let gh = || {
+        Box::new(TrackedSource {
+            id: "github",
+            available: true,
+            results: vec![meta("humanizar", "github", "github/humanizar", "community")],
+            calls: Arc::clone(&gh_calls),
+        }) as Box<dyn SkillSource>
+    };
+    let sh_meta = meta("humanizar", "skills-sh", "skills-sh/humanizar", "community");
+
+    // Index miss for a non-empty query consults displaced registries but never GitHub.
+    let router = HubRouter::new(vec![empty_index(), sh_with(vec![sh_meta.clone()]), gh()]);
+    let (results, counts, timed_out) =
+        router.search_with_progress_timed("humanizar", "all", 10, None);
+    assert_eq!(
+        results
+            .iter()
+            .map(|m| m.identifier.as_str())
+            .collect::<Vec<_>>(),
+        ["skills-sh/humanizar"]
+    );
+    assert_eq!(counts.get("hermes-index"), Some(&0));
+    assert_eq!(counts.get("skills-sh"), Some(&1));
+    assert!(timed_out.is_empty());
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+
+    // A browse (empty query) with an empty index is not a miss: no fan-out.
+    sh_calls.store(0, Ordering::SeqCst);
+    gh_calls.store(0, Ordering::SeqCst);
+    let router = HubRouter::new(vec![empty_index(), sh_with(vec![sh_meta.clone()]), gh()]);
+    let (results, _, _) = router.search_with_progress_timed("", "all", 10, None);
+    assert!(results.is_empty());
+    assert_eq!(sh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+
+    // A provider-filter miss skips fallback registries (they carry no provider metadata).
+    sh_calls.store(0, Ordering::SeqCst);
+    gh_calls.store(0, Ordering::SeqCst);
+    let router = HubRouter::new(vec![empty_index(), sh_with(vec![sh_meta.clone()]), gh()]);
+    let (results, counts, timed_out) = router.search_with_progress_timed("foo", "nvidia", 10, None);
+    assert!(results.is_empty());
+    assert!(timed_out.is_empty());
+    assert_eq!(counts.get("hermes-index"), Some(&0));
+    assert_eq!(sh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+
+    // Index hit leaves displaced registries untouched.
+    sh_calls.store(0, Ordering::SeqCst);
+    gh_calls.store(0, Ordering::SeqCst);
+    let index_hit = Box::new(TrackedSource {
+        id: "hermes-index",
+        available: true,
+        results: vec![meta("hit", "hermes-index", "index/hit", "trusted")],
+        calls: Arc::clone(&index_calls),
+    });
+    let router = HubRouter::new(vec![index_hit, sh_with(vec![sh_meta]), gh()]);
+    let results = router.search("hit", "all", 10);
+    assert_eq!(
+        results
+            .iter()
+            .map(|m| m.identifier.as_str())
+            .collect::<Vec<_>>(),
+        ["index/hit"]
+    );
+    assert_eq!(sh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn router_timeout_and_fallback_budget_are_bounded_and_report_timed_out_sources() {
+    // Zero overall timeout returns immediately even with a blocked adapter; the blocked worker is
+    // detached (released after the call so the test leaks no waiting thread).
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let router = HubRouter::new(vec![
+        Box::new(BlockingSource {
+            id: "slow",
+            release: Arc::clone(&release),
+        }),
+        Box::new(FakeSource {
+            id: "fast",
+            results: Vec::new(),
+            barrier: None,
+        }),
+    ])
+    .with_overall_timeout(Duration::ZERO);
+    let (_results, _counts, timed_out) = router.search_with_progress_timed("q", "all", 10, None);
+    assert!(timed_out.contains(&"slow".to_owned()), "{timed_out:?}");
+    {
+        let (lock, condvar) = &*release;
+        *lock.lock().unwrap() = true;
+        condvar.notify_all();
+    }
+
+    // A zero index-miss fallback budget caps the fallback pass even with fast registries.
+    let sh_calls = Arc::new(AtomicUsize::new(0));
+    let claw_calls = Arc::new(AtomicUsize::new(0));
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+    let router = HubRouter::new(vec![
+        Box::new(TrackedSource {
+            id: "hermes-index",
+            available: true,
+            results: Vec::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Box::new(TrackedSource {
+            id: "skills-sh",
+            available: true,
+            results: vec![meta(
+                "humanizar",
+                "skills-sh",
+                "skills-sh/humanizar",
+                "community",
+            )],
+            calls: Arc::clone(&sh_calls),
+        }),
+        Box::new(TrackedSource {
+            id: "clawhub",
+            available: true,
+            results: vec![meta(
+                "humanizar",
+                "clawhub",
+                "clawhub/humanizar",
+                "community",
+            )],
+            calls: Arc::clone(&claw_calls),
+        }),
+        Box::new(TrackedSource {
+            id: "github",
+            available: true,
+            results: vec![meta("humanizar", "github", "github/humanizar", "community")],
+            calls: Arc::clone(&gh_calls),
+        }),
+    ])
+    .with_overall_timeout(Duration::from_secs(5))
+    .with_index_miss_fallback_budget(Duration::ZERO);
+    let (results, counts, timed_out) =
+        router.search_with_progress_timed("humanizar", "all", 10, None);
+    assert!(results.is_empty());
+    assert_eq!(counts.len(), 1);
+    assert_eq!(counts.get("hermes-index"), Some(&0));
+    assert_eq!(
+        timed_out,
+        vec!["clawhub".to_owned(), "skills-sh".to_owned()]
+    );
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+    assert!(sh_calls.load(Ordering::SeqCst) >= 1);
+    assert!(claw_calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn router_aggregates_availability_rate_limit_and_rejected_credentials() {
+    struct SignalsSource {
+        id: &'static str,
+        available: bool,
+        limited: bool,
+        rejected: Vec<String>,
+    }
+    impl SkillSource for SignalsSource {
+        fn source_id(&self) -> &str {
+            self.id
+        }
+        fn is_available(&self) -> bool {
+            self.available
+        }
+        fn is_rate_limited(&self) -> bool {
+            self.limited
+        }
+        fn rejected_credentials(&self) -> Vec<String> {
+            self.rejected.clone()
+        }
+        fn search(&self, _query: &str, _limit: usize) -> Vec<SkillMeta> {
+            Vec::new()
+        }
+        fn inspect(&self, _identifier: &str) -> Option<SkillMeta> {
+            None
+        }
+        fn fetch(&self, _identifier: &str) -> Option<hermes_tools::skills_hub::SkillBundle> {
+            None
+        }
+    }
+    let router = HubRouter::new(vec![
+        Box::new(SignalsSource {
+            id: "hermes-index",
+            available: false,
+            limited: false,
+            rejected: vec!["GITHUB_TOKEN/GH_TOKEN".into()],
+        }),
+        Box::new(SignalsSource {
+            id: "github",
+            available: true,
+            limited: true,
+            rejected: vec!["GITHUB_TOKEN/GH_TOKEN".into(), "`gh auth token`".into()],
+        }),
+    ]);
+    assert!(!router.source_is_available("hermes-index"));
+    assert!(router.source_is_available("github"));
+    assert!(!router.source_is_rate_limited("hermes-index"));
+    assert!(router.source_is_rate_limited("github"));
+    assert!(router.is_rate_limited());
+    assert_eq!(
+        router.rejected_credentials(),
+        vec![
+            "GITHUB_TOKEN/GH_TOKEN".to_owned(),
+            "`gh auth token`".to_owned()
+        ]
+    );
+}
+
+type RecordedRoute = (String, u16, BTreeMap<String, String>, Vec<u8>);
+type RouteSpec<'a> = (&'a str, u16, Vec<(&'a str, &'a str)>, Vec<u8>);
+
+struct RecordingHttp {
+    routes: Mutex<Vec<RecordedRoute>>,
+    requests: Arc<Mutex<Vec<HttpRequest>>>,
+}
+
+impl RecordingHttp {
+    fn new(routes: Vec<RouteSpec<'_>>, requests: Arc<Mutex<Vec<HttpRequest>>>) -> Self {
+        Self {
+            routes: Mutex::new(
+                routes
+                    .into_iter()
+                    .map(|(needle, status, headers, body)| {
+                        (
+                            needle.to_owned(),
+                            status,
+                            headers
+                                .into_iter()
+                                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                                .collect(),
+                            body,
+                        )
+                    })
+                    .collect(),
+            ),
+            requests,
+        }
+    }
+}
+
+impl HttpClient for RecordingHttp {
+    fn get(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+        self.requests.lock().unwrap().push(request.clone());
+        let mut routes = self.routes.lock().unwrap();
+        let index = routes
+            .iter()
+            .position(|(needle, _, _, _)| request.url.contains(needle))
+            .ok_or_else(|| format!("no fixture for {}", request.url))?;
+        let (_, status, headers, body) = routes.remove(index);
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+#[test]
+fn skills_sh_sitemap_retries_failed_shards_and_pins_gzip_headers_without_caching_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_dir = temp.path().join("skills/.hub/index-cache");
+    let cache = Some(IndexCache::with_default_ttl(&cache_dir));
+    let requests = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
+    let index = "<sitemapindex><sitemap><loc>http://127.0.0.1:9/sitemap-skills-0.xml</loc></sitemap><sitemap><loc>http://127.0.0.1:9/sitemap-skills-1.xml</loc></sitemap></sitemapindex>";
+    let shard0 = "<urlset><url><loc>https://www.skills.sh/acme/repo/skill-a</loc></url></urlset>";
+    let mut routes: Vec<RouteSpec<'_>> = vec![
+        ("/sitemap.xml", 200, vec![], index.as_bytes().to_vec()),
+        (
+            "sitemap-skills-0.xml",
+            200,
+            vec![],
+            shard0.as_bytes().to_vec(),
+        ),
+    ];
+    for _ in 0..5 {
+        routes.push(("sitemap-skills-1.xml", 503, vec![], Vec::new()));
+    }
+    let http = Arc::new(RecordingHttp::new(routes, Arc::clone(&requests)));
+    let client = HubClient::new(http).with_allow_private(true);
+    let github = GitHubSource::new(client.clone())
+        .with_bases("http://127.0.0.1:9/github", "http://127.0.0.1:9/raw")
+        .with_auth(GitHubAuth::anonymous(client.clone()));
+    let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+    let recorder = Arc::clone(&sleeps);
+    let source = SkillsShSource::new(client, "http://127.0.0.1:9/skills-sh", github)
+        .with_cache(cache)
+        .with_sleep(move |delay| recorder.lock().unwrap().push(delay));
+    let results = source.search("", 0);
+    assert_eq!(
+        results
+            .iter()
+            .map(|m| m.identifier.as_str())
+            .collect::<Vec<_>>(),
+        ["skills-sh/acme/repo/skill-a"]
+    );
+    let requests = requests.lock().unwrap();
+    let failed_shard_hits = requests
+        .iter()
+        .filter(|request| request.url.contains("sitemap-skills-1.xml"))
+        .count();
+    assert_eq!(failed_shard_hits, 5);
+    assert!(requests.iter().all(|request| {
+        request
+            .headers
+            .get("Accept-Encoding")
+            .is_some_and(|value| value == "gzip")
+    }));
+    assert_eq!(
+        *sleeps.lock().unwrap(),
+        vec![
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(8),
+        ]
+    );
+    // Partial shard holes are never published to the shared cache.
+    let cached_json = std::fs::read_dir(&cache_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(cached_json, 0);
+}
+
+#[test]
+fn skills_sh_serves_stale_search_and_detail_cache_when_fetch_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_dir = temp.path().join("skills/.hub/index-cache");
+    let cache = IndexCache::with_default_ttl(&cache_dir);
+    let requests = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
+    let http = Arc::new(RecordingHttp::new(
+        vec![
+            (
+                "/api/search",
+                200,
+                vec![],
+                json!({"skills": [{
+                    "id": "acme/tools/weather",
+                    "source": "acme/tools",
+                    "skillId": "weather",
+                    "name": "weather",
+                    "installs": 12
+                }]})
+                .to_string()
+                .into_bytes(),
+            ),
+            (
+                "/skills-sh/acme/tools/weather",
+                200,
+                vec![],
+                b"<html><h1>Weather</h1></html>".to_vec(),
+            ),
+        ],
+        Arc::clone(&requests),
+    ));
+    let client = HubClient::new(http).with_allow_private(true);
+    let github = GitHubSource::new(client.clone())
+        .with_bases("http://127.0.0.1:9/github", "http://127.0.0.1:9/raw")
+        .with_auth(GitHubAuth::anonymous(client.clone()));
+    let source = SkillsShSource::new(client.clone(), "http://127.0.0.1:9/skills-sh", github)
+        .with_cache(Some(cache.clone()));
+    assert_eq!(source.search("weather", 5).len(), 1);
+    // Seed the detail cache as if a previous fetch had parsed it.
+    cache.write_json(
+        "skills_sh_detail_acme/tools/weather",
+        &json!({
+            "repo": "acme/tools",
+            "body_summary": "Cached summary",
+            "install_command": "npx skills add acme/tools --skill weather"
+        }),
+    );
+    for entry in std::fs::read_dir(&cache_dir).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|ext| ext == "json") {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path())
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+    }
+    let requests = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
+    let http = Arc::new(RecordingHttp::new(
+        vec![(
+            "/contents/",
+            200,
+            vec![],
+            b"---\nname: weather\ndescription: Fresh desc\n---\nBody\n".to_vec(),
+        )],
+        Arc::clone(&requests),
+    ));
+    let client = HubClient::new(http).with_allow_private(true);
+    let github = GitHubSource::new(client.clone())
+        .with_bases("http://127.0.0.1:9/github", "http://127.0.0.1:9/raw")
+        .with_auth(GitHubAuth::anonymous(client.clone()));
+    let expired =
+        SkillsShSource::new(client, "http://127.0.0.1:9/skills-sh", github).with_cache(Some(cache));
+    let stale_search = expired.search("weather", 5);
+    assert_eq!(stale_search.len(), 1);
+    assert_eq!(stale_search[0].name, "weather");
+    let meta = expired
+        .inspect("skills-sh/acme/tools/weather")
+        .expect("stale detail cache should keep inspect metadata");
+    assert_eq!(meta.description, "Cached summary");
+    assert!(
+        meta.extra["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("npx skills add")
+    );
+    // The failed search/detail fetches fell back to cache; only the GitHub inspect call answered.
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.contains("/contents/"))
+            .count(),
+        1,
+        "{:?}",
+        requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn github_grouping_sidecar_parser_flattens_first_grouping_wins() {
+    let content = json!({
+        "$schema": "https://skills.sh/schemas/skills.sh.schema.json",
+        "groupings": [
+            {"title": "Inference AI", "skills": ["dynamo-router", "dynamo-recipe"]},
+            {"title": "Decision Optimization", "skills": ["cuopt-developer", "dynamo-router"]},
+        ]
+    })
+    .to_string();
+    let mapping = GitHubSource::parse_skillsh_groupings(&content).unwrap();
+    assert_eq!(
+        mapping.get("dynamo-router").map(String::as_str),
+        Some("Inference AI")
+    );
+    assert_eq!(
+        mapping.get("dynamo-recipe").map(String::as_str),
+        Some("Inference AI")
+    );
+    assert_eq!(
+        mapping.get("cuopt-developer").map(String::as_str),
+        Some("Decision Optimization")
+    );
+    assert!(GitHubSource::parse_skillsh_groupings("not json").is_none());
+}

@@ -49,9 +49,15 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
   fail-closed single-entry rollback with pre-rollback safety entry.
 - **CLI** (`crates/cli/src/curator_cmd.rs`, `crates/cli/src/skills_hub_cmd.rs`):
   `hermes curator status|usage|pin|unpin|lock|unlock|list-unmanaged|adopt|archive|restore|
-  list-archived|prune|pause|resume|ledger|rollback|backup|run`; `hermes skills search|install|
-  uninstall|check|update|audit [--deep]|list-modified|diff|reset|list|inspect|trust|untrust|tap`;
-  `skills list`/`inspect` and `SkillsTool` read external/create_dir roots; `skill_view` bumps usage.
+  list-archived|prune|purge|pause|resume|ledger|rollback|backup|run`; `hermes skills
+  search|install|uninstall|check|update|audit [--deep]|list-modified|diff|reset|list|inspect|
+  trust|untrust|tap`; `skills list`/`inspect` and `SkillsTool` read external/create_dir roots;
+  `skill_view` bumps usage. Curator purge (`--days`, `--dry-run`, `--yes`) deletes archived skills
+  older than `curator.archive_ttl_days` using the newer of `archived_at` and directory mtime,
+  refuses symlink/non-directory archive entries, captures complete-package before-blobs and
+  appends a user-actored `purge` ledger row that `curator rollback` restores; ledger rollback
+  previews print the touched file count. `skills trust` skill-counting skips symlinked skills/roots
+  with bounded recursion.
 - **Curator review pass + whole-tree backups** (`crates/tools/src/curator.rs`,
   `crates/tools/src/curator_runner.rs`, `crates/tools/src/curator_backup.rs`,
   `crates/cli/src/plugin_lifecycle.rs`): deterministic stale/archive/reactivate transitions
@@ -137,4 +143,6 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
 - Added depth tests: `skills_usage.rs` archive collision/recursive restore/pin-by-dir-name,
   `skill_ledger.rs` complete-package fill from curator backup, `skills_sync.rs` category
   descriptions/orphan backup/manifest provenance and `skills_sync/ops.rs` external deferral plus
-  leftover-link refusal, `crates/cli/tests/skills_depth.rs` config/browse/snapshot/publish.
+  leftover-link refusal, `crates/cli/tests/skills_depth.rs` config/browse/snapshot/publish,
+  `crates/cli/tests/skills_curator.rs` purge TTL/dry-run/ledger rollback and
+  `crates/cli/tests/skills_trust.rs` symlink containment.

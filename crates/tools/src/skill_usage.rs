@@ -282,6 +282,11 @@ pub fn locked_skill_names(profile: &Path, strict: bool) -> Result<Vec<String>, S
 
 // ── Skill discovery / provenance ────────────────────────────────────────────────────────────
 
+/// Skill name from a SKILL.md frontmatter, falling back to *fallback* (upstream `read_skill_name`).
+pub fn read_skill_name(skill_md: &Path, fallback: &str) -> String {
+    read_frontmatter_name(skill_md).unwrap_or_else(|| fallback.to_owned())
+}
+
 fn read_frontmatter_name(skill_md: &Path) -> Option<String> {
     let bytes = fs::read(skill_md).ok()?;
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);

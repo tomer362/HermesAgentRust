@@ -2,7 +2,8 @@
 //!
 //! Ports `hermes_cli/main_agent_cmds.py::_cmd_skills_trust`: trust a project root so its
 //! repo-local skills load, or revoke it. With no path, the nearest ancestor holding `.git` is
-//! used. Project-skill loading itself remains a gap in the runtime.
+//! used. Project-skill loading is wired through `skills.project_discovery` and
+//! `skills.trusted_project_dirs` in the catalog/scanner.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,24 +59,38 @@ fn count_project_skills(root: &Path) -> usize {
     let mut count = 0;
     for base in [".hermes/skills", ".agents/skills"] {
         let dir = root.join(base);
-        if dir.is_dir() {
-            count += walk_skill_md(&dir);
+        if let Ok(metadata) = fs::symlink_metadata(&dir)
+            && metadata.is_dir()
+            && !metadata.is_symlink()
+        {
+            count += walk_skill_md_depth(&dir, 0);
         }
     }
     count
 }
 
-fn walk_skill_md(dir: &Path) -> usize {
+/// Count SKILL.md files without following symlinked directories/files or recursing past depth 8
+/// (confinement/cycle safety for a repo-controlled tree).
+fn walk_skill_md_depth(dir: &Path, depth: usize) -> usize {
+    const MAX_DEPTH: usize = 8;
+    if depth > MAX_DEPTH {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
     entries
         .filter_map(|entry| entry.ok())
         .map(|entry| {
-            let path = entry.path();
-            if path.is_dir() {
-                walk_skill_md(&path)
-            } else if path.file_name().is_some_and(|name| name == "SKILL.md") {
+            let Ok(kind) = entry.file_type() else {
+                return 0;
+            };
+            if kind.is_symlink() {
+                return 0;
+            }
+            if kind.is_dir() {
+                walk_skill_md_depth(&entry.path(), depth + 1)
+            } else if kind.is_file() && entry.file_name() == std::ffi::OsStr::new("SKILL.md") {
                 1
             } else {
                 0
