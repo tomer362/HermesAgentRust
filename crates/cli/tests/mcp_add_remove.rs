@@ -138,9 +138,21 @@ fn mock_mcp_server() -> String {
 }
 
 fn closed_mcp_url() -> String {
+    use std::io::{Read, Write};
+
+    // Keep the listener bound so another parallel test cannot reuse the port; answer every
+    // request with an HTTP error so the probe deterministically fails.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buffer = [0_u8; 1024];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
     format!("http://127.0.0.1:{port}/mcp")
 }
 

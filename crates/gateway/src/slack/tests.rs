@@ -1675,6 +1675,7 @@ async fn shared_approval_blocks_authorize_resolve_and_retire_card() {
             requester_name: "Owner".to_owned(),
             chat_type: "group".to_owned(),
             approvers: vec!["U_OWNER".to_owned()],
+            ..Default::default()
         },
         source: None,
     });

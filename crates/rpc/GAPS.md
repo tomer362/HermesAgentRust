@@ -68,11 +68,13 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   manager runtime), and hosted-room
   `groups.capabilities`, `groups.list`, `groups.create`, `groups.state`, `groups.send`,
   `groups.rename`, `groups.context`, `groups.log`, `groups.disband`, `groups.stop`,
-  `groups.continue`, `groups.retry`, `groups.approve` (exact-coordinate/fail-closed without a
-  live waiter), `groups.discard`, `groups.peer.invite`, `groups.peer.revoke`,
+  `groups.continue`, `groups.retry`, `groups.approve` (live exact-coordinate waiter),
+  `groups.discard`, `groups.peer.invite`, `groups.peer.revoke`,
   `groups.peer.register`, `groups.attachment.upload`, `groups.attachment.download`,
-  `groups.authority.claim` and `groups.driver` (lease/task state machine over SQLite; see
-  `crates/rpc/src/groups.rs` and `crates/rpc/src/groups_discussion.rs`).
+  `groups.authority.claim`, `groups.replicate`, `groups.replica_state`, `groups.promote`,
+  `groups.demote` and `groups.driver` (lease/task state machine over SQLite; see
+  `crates/rpc/src/groups.rs`, `groups_discussion.rs`, `groups_approval.rs` and
+  `groups_service.rs`).
 - Slice 2 bounded local/seam surfaces (see `docs/parity/RPC_REMAINING_SLICE2_PARITY.md`):
   `clipboard.paste`, `image.attach`, `image.attach_bytes`, `image.detach`,
   `input.detect_drop`, `file.attach`, `pdf.attach` (injectable clipboard/PDF seams, profile
@@ -131,11 +133,11 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
 
 - **Parity audit**: the pinned upstream `tui_gateway` handlers/contracts expose
   294 contract-declared method names (the generated `rpc_methods.tsv` only
-  captures 148 static `@method(...)` decorators). This crate implements 192 of
-  those upstream names (104 from the core/extended slices plus 88 from slice 2)
-  plus port extensions (`gateway.ping`, `session.fork`, `session.mutate`,
-  `session.stats`, `subagent.continue`, `mcp.interactive.*`,
-  `groups.authority.claim`, `groups.driver`). The remaining 102 contract-listed
+  captures 148 static `@method(...)` decorators). This crate implements 196 of
+  those upstream names (104 from the core/extended slices plus 4 hosted-room replication
+  operations plus 88 from slice 2) plus port extensions (`gateway.ping`, `session.fork`,
+  `session.mutate`, `session.stats`, `subagent.continue`, `mcp.interactive.*`,
+  `groups.authority.claim`, `groups.driver`). The remaining 98 contract-listed
   names are listed below; inventory row statuses are tracked in
   `PORT_SPEC/inventory/rpc_methods.tsv` (PORT_SPEC edits were intentionally
   deferred for slice 2).
@@ -338,14 +340,22 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   available, RPC/HTTP grants share `hermes_rpc::roomlink`, peer routes are
   probed over loopback/HTTPS and persisted, attachments upload/commit/download,
   room context, Stop/Continue/Retry/Discard, `groups.changed` push events and a
-  pure Discussion planner module (`groups_discussion`) are present. Still
-  open: the hosted-room service worker/lease keeper and publication plans,
-  live approval-waiter resolution for `groups.approve` (currently fail-closed),
-  peer run HTTP dispatch/stop/approve and network route revocation, target
-  member-id storage in driver tasks (member matching uses target_profile),
-  `groups.send` driver start, replication (`groups.replicate`, `replica_state`,
-  `promote`, `demote`), and driver wall-clock usage without a route clock seam
-  (`groups.driver` remains an extension beyond upstream's wire methods).
+  pure Discussion planner module (`groups_discussion`) with `plan_publication` /
+  `EventPlan` / `PublicationPlan`. Follow-up depth adds: hosted-room replica
+  pages (`hermes_sqlite::hosted_room_replicas`) and wire methods
+  `groups.replicate`, `groups.replica_state`, `groups.promote` and `groups.demote`;
+  a transport-free service worker cycle + `LeaseKeeper` + idempotent publication
+  writer (`crates/rpc/src/groups_service.rs`); live exact-coordinate approval
+  waiters (`crates/rpc/src/groups_approval.rs`, projected in `groups.state`,
+  resolved by `groups.approve`, withdrawn on Stop/Retry/Discard/Disband); and a
+  scoped peer HTTP runs client (`crates/gateway/src/hosted_room/peer_http.rs`)
+  for dispatch retry/stop/exact approve/close-admission. Still open: wiring the
+  service worker loop into gateway startup for automatic task execution, peer
+  run HTTP calls from the router/authority worker (client exists as a seam),
+  network route revocation, target member-id storage in driver tasks (member
+  matching uses target_profile), `groups.send` driver start, and driver
+  wall-clock usage without a route clock seam (`groups.driver` remains an
+  extension beyond upstream's wire methods).
 
 ## Slice 2 bounded implementation notes
 
@@ -444,8 +454,6 @@ Inventory rows not registered by this crate (102 remaining contract-listed names
   `insights.get`, `learning.delete`, `learning.detail`, `learning.edit`,
   `learning.frames`, `message.react`, `agents.list`, `kanban.run`,
   `inbox.list`, `inbox.read`, `a2a.forward`.
-- **Profiles / groups replication / workers**: `profiles.configure`,
-  `profiles.create`, `profiles.describe`, `profiles.get_asset`,
-  `profiles.set_asset`, `groups.demote`, `groups.promote`,
-  `groups.replica_state`, `groups.replicate`, `worker.adopt`, `worker.persist`,
-  `worker.register`.
+- **Profiles / workers**: `profiles.configure`, `profiles.create`,
+  `profiles.describe`, `profiles.get_asset`, `profiles.set_asset`, `worker.adopt`,
+  `worker.persist`, `worker.register`.

@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 pub mod author;
+pub mod chain;
 pub mod dm;
 pub mod failure;
 pub mod peer;
@@ -23,6 +24,7 @@ pub mod reactions;
 pub mod relay;
 pub mod roster;
 
+pub use chain::{BotChain, BotChainSettings, ChainAdmission};
 pub use dm::{
     BotModeRuntime, CompletionNotice, CompletionRegistry, DeliveryOutcome, DeliveryPoll,
     DeliveryStatusRow, DispatchAck, DispatchError, LocalDeliveryTransport, LocalDmOutcome,
@@ -157,6 +159,8 @@ pub struct MessagingContext {
     pub session_title: Option<String>,
     /// Inbound turn author (bot-to-bot attribution/chain rules).
     pub turn_author: Option<author::TurnAuthor>,
+    /// Inbound user message text for this turn (detects `[no reply needed]` chain markers).
+    pub inbound_text: Option<String>,
     /// Whether a reply can wake this session later (default true for gateway turns).
     pub completion_notifications: bool,
 }
@@ -216,6 +220,7 @@ impl MessagingContext {
             session_key,
             session_title,
             turn_author,
+            inbound_text: lookup("HERMES_INBOUND_TEXT").filter(|text| !text.is_empty()),
             completion_notifications: lookup("HERMES_COMPLETION_NOTIFICATIONS")
                 .map(|value| {
                     !matches!(
@@ -372,6 +377,8 @@ pub struct MessageAgentTool {
     pub messenger: Option<Arc<dyn PlatformMessenger>>,
     /// Bot Mode roster/peer/relay/local DM runtime (roster source, peer transport, fake clock).
     pub bot_mode: Option<Arc<BotModeRuntime>>,
+    /// Session key whose chain turn was already entered by this tool instance.
+    chain_turn: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl MessageAgentTool {
@@ -380,6 +387,7 @@ impl MessageAgentTool {
             context,
             messenger: None,
             bot_mode: None,
+            chain_turn: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -400,7 +408,7 @@ impl MessageAgentTool {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
-        let sender = SenderContext::from_roster(&roster, profile_home)
+        let mut sender = SenderContext::from_roster(&roster, profile_home)
             .with_turn_author(self.context.turn_author.clone());
         let cancel = args
             .get("cancel")
@@ -448,23 +456,72 @@ impl MessageAgentTool {
                 targets.len()
             ));
         }
+        // Bot-to-bot chain gate (#137027): hop cap, duplicate asks and the reply rule run before
+        // any transport. A definite no-send releases its ask/hop so a retry is not a duplicate.
+        let session_key = self
+            .context
+            .durable_session_id()
+            .unwrap_or("default")
+            .to_owned();
+        {
+            let mut entered = self
+                .chain_turn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entered.is_none() {
+                runtime.begin_bot_turn(
+                    profile_home,
+                    &session_key,
+                    self.context.turn_author.as_ref(),
+                    self.context.inbound_text.as_deref(),
+                );
+                *entered = Some(session_key.clone());
+            }
+        }
+        let keys: Vec<String> = targets
+            .iter()
+            .map(|target| chain::recipient_key(target, &roster, &sender))
+            .collect();
+        let mut admission = runtime.admit_bot_send(
+            profile_home,
+            &session_key,
+            self.context.turn_author.as_ref(),
+            &keys,
+            &body,
+        );
+        if let Some(refusal) = admission.refusal.clone() {
+            return error(refusal);
+        }
+        sender = sender.with_chain_hops(admission.envelope_hops());
+        if targets.len() == 1
+            && let Some(reason) = admission.refused.get(&keys[0])
+        {
+            return error(reason.clone());
+        }
         let expects_reply = wants_reply(args.get("expects_reply"));
         let signature = sender.signature();
-        let content = dm::attributed_content(&signature, &body, expects_reply);
         let fan_out_group = (targets.len() > 1 && expects_reply)
             .then(|| format!("fanout-{}", uuid::Uuid::new_v4().simple()));
         let mut acks: Vec<Value> = Vec::new();
         let mut successful = 0usize;
         let mut member_ids: Vec<String> = Vec::new();
-        let mut single_error: Option<DispatchError> = None;
-        for target in &targets {
+        for (target, key) in targets.iter().zip(keys.iter()) {
+            if let Some(reason) = admission.refused.get(key) {
+                let mut entry = Map::new();
+                entry.insert("to".to_owned(), json!(format!("@{target}")));
+                entry.insert("error".to_owned(), json!(reason));
+                acks.push(Value::Object(entry));
+                continue;
+            }
+            let target_expects_reply = expects_reply && !admission.notify_only.contains(key);
+            let content = dm::attributed_content(&signature, &body, target_expects_reply);
             let result = runtime
                 .dispatch_target(
                     &roster,
                     &sender,
                     target,
                     &content,
-                    expects_reply,
+                    target_expects_reply,
                     fan_out_group.as_deref(),
                 )
                 .await;
@@ -473,7 +530,10 @@ impl MessageAgentTool {
                     Ok(ack) => serde_json::to_value(ack)
                         .unwrap_or_else(|_| json!({"error": "message_agent: invalid ack"}))
                         .to_string(),
-                    Err(err) => err.to_json_string(),
+                    Err(err) => {
+                        runtime.release_bot_send(profile_home, &mut admission, key);
+                        err.to_json_string()
+                    }
                 };
             }
             match result {
@@ -487,6 +547,7 @@ impl MessageAgentTool {
                     acks.push(serde_json::to_value(ack).unwrap_or(Value::Null));
                 }
                 Err(err) => {
+                    runtime.release_bot_send(profile_home, &mut admission, key);
                     let mut entry = Map::new();
                     entry.insert("to".to_owned(), json!(format!("@{target}")));
                     if let Some(object) = err.to_value().as_object() {
@@ -531,7 +592,6 @@ impl MessageAgentTool {
             payload.insert("reply_delivery".to_owned(), json!(reply_delivery));
         }
         payload.insert("detail".to_owned(), json!(detail));
-        let _ = single_error.take();
         Value::Object(payload).to_string()
     }
 

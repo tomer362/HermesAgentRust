@@ -17,6 +17,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_contracts::SessionId;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, PromptChoice};
+use hermes_sqlite::{
+    ApprovalQueueStatus, NewPendingApproval, PendingApprovalRecord, SqliteApprovalQueue,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -49,6 +52,16 @@ pub struct ApprovalAuthority {
     /// `["*"]` (the upstream default) lets any admitted chat member answer; an explicit list
     /// narrows it to the requester, listed ids and admins.
     pub approvers: Vec<String>,
+    /// `approvals.approvers_only`: a requester (including a peer bot) is not implicitly an
+    /// approver; only listed approvers/admins answer approvals, while any admitted sender may deny.
+    pub approvers_only: bool,
+    /// Slash-access admins for the approval's chat scope (`allow_admin_from` /
+    /// `group_allow_admin_from`), resolved from the platform config.
+    pub admin_ids: Vec<String>,
+    /// Non-admin commands allowed by `user_allowed_commands` / `group_user_allowed_commands`.
+    pub allowed_commands: Vec<String>,
+    /// Whether the chat scope has a configured admin list (slash gating active).
+    pub slash_gated: bool,
 }
 
 impl Default for ApprovalAuthority {
@@ -58,6 +71,10 @@ impl Default for ApprovalAuthority {
             requester_name: String::new(),
             chat_type: String::new(),
             approvers: vec!["*".to_owned()],
+            approvers_only: false,
+            admin_ids: Vec::new(),
+            allowed_commands: Vec::new(),
+            slash_gated: false,
         }
     }
 }
@@ -70,15 +87,52 @@ impl ApprovalAuthority {
             requester_name: source.user_name.clone().unwrap_or_default(),
             chat_type: source.chat_type.as_str().to_owned(),
             approvers: vec!["*".to_owned()],
+            ..Self::default()
         }
     }
 
-    /// Whether `actor_id` may answer this approval; `Err` names who may answer instead.
-    pub fn check(
+    fn all_admins<'a>(&'a self, admin_ids: &'a [String]) -> Vec<&'a str> {
+        self.admin_ids
+            .iter()
+            .chain(admin_ids.iter())
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn actor_can_run(&self, actor: &str, admin_ids: &[String], command: &str) -> bool {
+        if self.slash_gated {
+            if self
+                .all_admins(admin_ids)
+                .iter()
+                .any(|admin| !admin.is_empty() && *admin == actor)
+            {
+                return true;
+            }
+            return self.allowed_commands.iter().any(|allowed| {
+                let allowed = allowed.trim();
+                allowed == command
+                    || (command == "deny" && allowed == "approve")
+                    || matches!(command, "help" | "whoami")
+            });
+        }
+        true
+    }
+
+    /// Upstream `approval_commands(choice)`: the slash commands an answer represents.
+    fn commands_for_choice(choice: Option<PromptChoice>) -> &'static [&'static str] {
+        match choice {
+            Some(PromptChoice::Deny) => &["deny"],
+            Some(_) => &["approve"],
+            None => &["approve", "deny"],
+        }
+    }
+
+    fn check_commands(
         &self,
         actor_id: &str,
         admin_ids: &[String],
         admitted: bool,
+        commands: &[&str],
     ) -> Result<(), ApprovalRefusal> {
         let actor = actor_id.trim();
         let wildcard = self.approvers.iter().any(|approver| approver == "*");
@@ -87,36 +141,86 @@ impl ApprovalAuthority {
                 .iter()
                 .any(|approver| approver != "*" && approver == id)
         };
-        let admin = |id: &str| admin_ids.iter().any(|admin| admin == id);
+        let admin = |id: &str| !id.is_empty() && self.all_admins(admin_ids).contains(&id);
         let requester = self.requester_id.trim();
+        if self.approvers_only && !commands.is_empty() {
+            // A requester (including a peer bot) is not implicitly an approver. A wildcard is
+            // not an explicit approver list. Any admitted sender may deny; an unadmitted sender
+            // needs a listed approver or admin even to deny.
+            if commands == ["deny"] && admitted {
+                return if actor.is_empty() {
+                    Err(ApprovalRefusal::admins_only_refusal())
+                } else {
+                    Ok(())
+                };
+            }
+            if !actor.is_empty() && !wildcard && (listed(actor) || admin(actor)) {
+                return Ok(());
+            }
+            return Err(ApprovalRefusal::admins_only_refusal());
+        }
         if wildcard {
+            if !commands.is_empty() {
+                let allowed = commands
+                    .iter()
+                    .any(|command| self.actor_can_run(actor, admin_ids, command));
+                if !allowed {
+                    return Err(ApprovalRefusal::admin_only(commands[0]));
+                }
+            }
             if admitted {
                 return Ok(());
             }
-            if !actor.is_empty() && (actor == requester || listed(actor) || admin(actor)) {
-                return Ok(());
-            }
-        } else if !actor.is_empty() && (actor == requester || listed(actor) || admin(actor)) {
+        }
+        if !actor.is_empty() && (actor == requester || listed(actor) || admin(actor)) {
             return Ok(());
         }
-        let name = if !self.requester_name.trim().is_empty() {
-            self.requester_name.trim().to_owned()
+        if !self.requester_name.trim().is_empty() {
+            Err(ApprovalRefusal::requester_refusal(
+                self.requester_name.trim().to_owned(),
+            ))
         } else if !requester.is_empty() {
-            requester.to_owned()
+            Err(ApprovalRefusal::requester_refusal(requester.to_owned()))
         } else {
-            return Err(ApprovalRefusal {
-                requester: None,
-                admins_only: true,
-            });
-        };
-        Err(ApprovalRefusal {
-            requester: Some(name),
-            admins_only: false,
-        })
+            Err(ApprovalRefusal::admins_only_refusal())
+        }
+    }
+
+    /// Whether `actor_id` may answer this approval for an unknown choice (`/approve` or `/deny`);
+    /// `Err` names who may answer instead.
+    pub fn check(
+        &self,
+        actor_id: &str,
+        admin_ids: &[String],
+        admitted: bool,
+    ) -> Result<(), ApprovalRefusal> {
+        self.check_commands(actor_id, admin_ids, admitted, &["approve", "deny"])
+    }
+
+    /// Whether `actor_id` may answer the exact choice a button/command resolves.
+    pub fn check_for_choice(
+        &self,
+        actor_id: &str,
+        admin_ids: &[String],
+        admitted: bool,
+        choice: PromptChoice,
+    ) -> Result<(), ApprovalRefusal> {
+        self.check_commands(
+            actor_id,
+            admin_ids,
+            admitted,
+            Self::commands_for_choice(Some(choice)),
+        )
     }
 
     pub fn may_answer(&self, actor_id: &str, admin_ids: &[String], admitted: bool) -> bool {
         self.check(actor_id, admin_ids, admitted).is_ok()
+    }
+
+    /// Whether this approval was raised under `approvals.approvers_only` (adapters use it to
+    /// refuse silently in peer-bot rooms).
+    pub fn is_list_only(&self) -> bool {
+        self.approvers_only
     }
 }
 
@@ -125,9 +229,34 @@ impl ApprovalAuthority {
 pub struct ApprovalRefusal {
     requester: Option<String>,
     admins_only: bool,
+    admin_only_command: Option<String>,
 }
 
 impl ApprovalRefusal {
+    fn requester_refusal(name: String) -> Self {
+        Self {
+            requester: Some(name),
+            admins_only: false,
+            admin_only_command: None,
+        }
+    }
+
+    fn admins_only_refusal() -> Self {
+        Self {
+            requester: None,
+            admins_only: true,
+            admin_only_command: None,
+        }
+    }
+
+    fn admin_only(command: &str) -> Self {
+        Self {
+            requester: None,
+            admins_only: false,
+            admin_only_command: Some(command.to_owned()),
+        }
+    }
+
     pub fn requester(&self) -> Option<&str> {
         self.requester.as_deref()
     }
@@ -136,7 +265,15 @@ impl ApprovalRefusal {
         self.admins_only
     }
 
+    pub fn admin_only_command(&self) -> Option<&str> {
+        self.admin_only_command.as_deref()
+    }
+
     pub fn text(&self) -> String {
+        if let Some(command) = &self.admin_only_command {
+            // Upstream `gateway.unauthorized.admin_only` with an empty suffix.
+            return format!("⛔ /{command} is admin-only here.");
+        }
         match &self.requester {
             Some(name) => format!("{NOT_REQUESTER_PREFIX}{name}{NOT_REQUESTER_SUFFIX}"),
             None => ADMINS_ONLY_REFUSAL.to_owned(),
@@ -144,15 +281,116 @@ impl ApprovalRefusal {
     }
 }
 
-/// Authority for a messaging turn from the profile's `approvals.approvers` setting.
+/// Authority for a messaging turn from the profile's `approvals.approvers`,
+/// `approvals.approvers_only` and the platform's slash-access admin policy.
 pub fn authority_for_source(profile_root: &Path, source: &SessionSource) -> ApprovalAuthority {
     let authority = crate::clarify::authority_for_source(profile_root, source);
-    ApprovalAuthority {
+    let mut resolved = ApprovalAuthority {
         requester_id: authority.requester_id,
         requester_name: authority.requester_name,
         chat_type: authority.chat_type,
         approvers: authority.approvers,
+        ..ApprovalAuthority::default()
+    };
+    if let Some(config) = hermes_config::profile_config::read_config(profile_root)
+        .ok()
+        .and_then(|raw| hermes_config::document::merged_config(&raw).ok())
+        && let Ok(Some(value)) =
+            hermes_config::document::get_path(&config, "approvals.approvers_only")
+    {
+        resolved.approvers_only = match value {
+            Value::Bool(flag) => *flag,
+            Value::String(text) => matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            ),
+            Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+            _ => false,
+        };
     }
+    if let Ok(settings) = crate::settings::GatewaySettings::load(profile_root, &|_| None)
+        && let Some(platform) = settings.platform(source.platform.as_str())
+    {
+        let dm = source.chat_type == crate::platform::ChatType::Dm;
+        let id_key = if dm {
+            "allow_admin_from"
+        } else {
+            "group_allow_admin_from"
+        };
+        let cmd_key = if dm {
+            "user_allowed_commands"
+        } else {
+            "group_user_allowed_commands"
+        };
+        resolved.admin_ids = parse_id_list(platform.extra.get(id_key));
+        let mut commands = parse_command_list(platform.extra.get(cmd_key));
+        if dm && commands.is_empty() {
+            commands = parse_command_list(platform.extra.get("group_user_allowed_commands"));
+        }
+        resolved.slash_gated = !resolved.admin_ids.is_empty();
+        if commands.iter().any(|command| command == "approve")
+            && !commands.iter().any(|command| command == "deny")
+        {
+            commands.push("deny".to_owned());
+        }
+        resolved.allowed_commands = commands;
+    }
+    resolved
+}
+
+fn parse_id_list(value: Option<&Value>) -> Vec<String> {
+    match value {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.trim().to_owned()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            })
+            .filter(|item| !item.is_empty())
+            .collect(),
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::Number(number)) => vec![number.to_string()],
+        Some(_) => Vec::new(),
+    }
+}
+
+fn parse_command_list(value: Option<&Value>) -> Vec<String> {
+    let normalize = |raw: &str| {
+        let command = raw.trim().trim_start_matches('/').to_ascii_lowercase();
+        let command = command.replace('_', "-");
+        match command.as_str() {
+            "subgoal" => "goal-add".to_owned(),
+            "codex-runtime" => "model-runtime".to_owned(),
+            "egress" => "status-egress".to_owned(),
+            "commands" => "help-pages".to_owned(),
+            "topup" => "billing".to_owned(),
+            _ => command,
+        }
+    };
+    let list: Vec<String> = match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(normalize)
+            .collect(),
+        Some(Value::String(text)) => text.split(',').map(normalize).collect(),
+        _ => Vec::new(),
+    };
+    list.into_iter()
+        .filter(|item| !item.is_empty())
+        .fold(Vec::new(), |mut acc, item| {
+            if !acc.contains(&item) {
+                acc.push(item);
+            }
+            acc
+        })
 }
 
 /// The `approvals.timeout` of the profile, with upstream's 300s default when unreadable.
@@ -315,6 +553,19 @@ impl PendingApproval {
             .check(actor_id, admin_ids, admitted)
     }
 
+    pub fn check_actor_for_choice(
+        &self,
+        actor_id: &str,
+        admin_ids: &[String],
+        admitted: bool,
+        choice: PromptChoice,
+    ) -> Result<(), ApprovalRefusal> {
+        self.authority
+            .clone()
+            .unwrap_or_default()
+            .check_for_choice(actor_id, admin_ids, admitted, choice)
+    }
+
     pub fn refusal(
         &self,
         actor_id: &str,
@@ -322,6 +573,23 @@ impl PendingApproval {
         admitted: bool,
     ) -> Option<ApprovalRefusal> {
         self.check_actor(actor_id, admin_ids, admitted).err()
+    }
+
+    pub fn refusal_for_choice(
+        &self,
+        actor_id: &str,
+        admin_ids: &[String],
+        admitted: bool,
+        choice: PromptChoice,
+    ) -> Option<ApprovalRefusal> {
+        self.check_actor_for_choice(actor_id, admin_ids, admitted, choice)
+            .err()
+    }
+
+    pub fn is_approvers_only(&self) -> bool {
+        self.authority
+            .as_ref()
+            .is_some_and(ApprovalAuthority::is_list_only)
     }
 }
 
@@ -340,6 +608,13 @@ pub enum ApprovalWait {
     Resolved(PromptChoice),
     TimedOut,
     Cancelled,
+}
+
+/// Result of registering a messaging approval with identical-request coalescing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingRegistration {
+    Leader(String),
+    Follower { leader_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,11 +710,133 @@ impl RegistryState {
 pub struct ApprovalRegistry {
     state: Mutex<RegistryState>,
     counter: AtomicU64,
+    /// Optional durable projection (`sessions.sqlite3`); live waits remain process-local.
+    queue: Option<Arc<SqliteApprovalQueue>>,
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+fn choice_name(choice: PromptChoice) -> &'static str {
+    match choice {
+        PromptChoice::Once => "once",
+        PromptChoice::Session => "session",
+        PromptChoice::Always => "always",
+        PromptChoice::Deny => "deny",
+        PromptChoice::TimedOut => "timeout",
+        PromptChoice::Unavailable => "unavailable",
+    }
+}
+
+fn authority_json(authority: Option<&ApprovalAuthority>) -> String {
+    let authority = authority.cloned().unwrap_or_default();
+    serde_json::json!({
+        "requester_id": authority.requester_id,
+        "requester_name": authority.requester_name,
+        "chat_type": authority.chat_type,
+        "approvers": authority.approvers,
+        "approvers_only": authority.approvers_only,
+        "admin_ids": authority.admin_ids,
+        "allowed_commands": authority.allowed_commands,
+        "slash_gated": authority.slash_gated,
+    })
+    .to_string()
+}
+
+fn pending_identity_matches(a: &PendingApproval, b: &PendingApproval) -> bool {
+    a.session_key == b.session_key
+        && a.run_id.is_none()
+        && b.run_id.is_none()
+        && a.tool_name == b.tool_name
+        && a.command == b.command
+        && a.description == b.description
+        && a.allow_once == b.allow_once
+        && a.allow_session == b.allow_session
+        && a.allow_permanent == b.allow_permanent
+        && a.smart_denied == b.smart_denied
+        && a.authority == b.authority
 }
 
 impl ApprovalRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach the durable pending-approval projection in `sessions.sqlite3`.
+    pub fn with_queue(queue: Arc<SqliteApprovalQueue>) -> Self {
+        Self {
+            queue: Some(queue),
+            ..Self::default()
+        }
+    }
+
+    pub fn queue(&self) -> Option<&Arc<SqliteApprovalQueue>> {
+        self.queue.as_ref()
+    }
+
+    /// Read projected pending rows for a session (diagnostics/restart surfaces).
+    pub fn projected_pending_for_session(&self, session_key: &str) -> Vec<PendingApprovalRecord> {
+        self.queue
+            .as_ref()
+            .and_then(|queue| queue.pending_for_session(session_key).ok())
+            .unwrap_or_default()
+    }
+
+    fn persist_pending(&self, snapshot: &PendingApproval) {
+        let Some(queue) = self.queue.as_ref() else {
+            return;
+        };
+        let approval = NewPendingApproval {
+            request_id: snapshot.request_id.clone(),
+            session_key: snapshot.session_key.clone(),
+            run_id: snapshot.run_id.clone(),
+            tool_name: snapshot.tool_name.clone(),
+            command: snapshot.command.clone(),
+            description: snapshot.description.clone(),
+            allow_once: snapshot.allow_once,
+            allow_session: snapshot.allow_session,
+            allow_permanent: snapshot.allow_permanent,
+            smart_denied: snapshot.smart_denied,
+            authority_json: authority_json(snapshot.authority.as_ref()),
+            platform: snapshot.platform.as_ref().map(ToString::to_string),
+            chat_id: snapshot.chat_id.clone(),
+            thread_id: snapshot.thread_id.clone(),
+            sequence: i64::try_from(snapshot.sequence).unwrap_or(i64::MAX),
+        };
+        if let Err(error) = queue.record_pending(&approval, now_secs()) {
+            eprintln!("[approval] durable projection failed: {error}");
+        }
+    }
+
+    fn persist_settled(
+        &self,
+        snapshot: &PendingApproval,
+        status: ApprovalQueueStatus,
+        resolution: Option<&str>,
+    ) {
+        let Some(queue) = self.queue.as_ref() else {
+            return;
+        };
+        if let Err(error) = queue.settle(&snapshot.request_id, status, resolution, now_secs()) {
+            eprintln!("[approval] durable settlement failed: {error}");
+        }
+    }
+
+    fn persist_scope(
+        &self,
+        session_key: Option<&str>,
+        run_id: Option<&str>,
+        status: ApprovalQueueStatus,
+    ) {
+        let Some(queue) = self.queue.as_ref() else {
+            return;
+        };
+        if let Err(error) = queue.settle_scope(session_key, run_id, status, now_secs()) {
+            eprintln!("[approval] durable scope settlement failed: {error}");
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, RegistryState> {
@@ -523,6 +920,8 @@ impl ApprovalRegistry {
                 }
             }
         }
+        drop(state);
+        self.persist_scope(None, Some(run_id), ApprovalQueueStatus::Cancelled);
         retired
     }
 
@@ -566,7 +965,7 @@ impl ApprovalRegistry {
             sequence,
         };
         let entry = Arc::new(Entry {
-            snapshot,
+            snapshot: snapshot.clone(),
             state: Mutex::new(EntryState { settlement: None }),
             notify: Notify::new(),
         });
@@ -577,17 +976,21 @@ impl ApprovalRegistry {
             .or_default()
             .push(request_id.clone());
         self.trim_entries(&mut state);
+        drop(state);
+        self.persist_pending(&snapshot);
         Some(request_id)
     }
 
-    /// Register one pending messaging approval and return its request id.
-    pub fn register_pending(&self, approval: NewApproval<'_>) -> String {
-        let mut state = self.lock();
+    fn build_snapshot(
+        &self,
+        state: &mut RegistryState,
+        approval: &NewApproval<'_>,
+    ) -> PendingApproval {
         let sequence = state.next_sequence;
         state.next_sequence = state.next_sequence.saturating_add(1);
         let request_id = self.generate_id(approval.session_key, sequence);
-        let snapshot = PendingApproval {
-            request_id: request_id.clone(),
+        PendingApproval {
+            request_id,
             session_key: approval.session_key.to_owned(),
             run_id: None,
             tool_name: approval.tool_name.to_owned(),
@@ -597,25 +1000,131 @@ impl ApprovalRegistry {
             allow_session: approval.allow_session,
             allow_permanent: approval.allow_permanent,
             smart_denied: approval.smart_denied,
-            authority: Some(approval.authority),
+            authority: Some(approval.authority.clone()),
             platform: approval.source.map(|source| source.platform.clone()),
             chat_id: approval.source.map(|source| source.chat_id.clone()),
             thread_id: approval.source.and_then(|source| source.thread_id.clone()),
             sequence,
-        };
+        }
+    }
+
+    fn insert_snapshot(&self, state: &mut RegistryState, snapshot: PendingApproval) -> String {
+        let request_id = snapshot.request_id.clone();
         let entry = Arc::new(Entry {
             snapshot,
             state: Mutex::new(EntryState { settlement: None }),
             notify: Notify::new(),
         });
         state.entries.insert(request_id.clone(), entry);
-        state
-            .session_index
-            .entry(approval.session_key.to_owned())
-            .or_default()
-            .push(request_id.clone());
-        self.trim_entries(&mut state);
+        if let Some(session_key) = state
+            .entries
+            .get(&request_id)
+            .map(|entry| entry.snapshot.session_key.clone())
+        {
+            state
+                .session_index
+                .entry(session_key)
+                .or_default()
+                .push(request_id.clone());
+        }
+        self.trim_entries(state);
         request_id
+    }
+
+    /// Register one pending messaging approval and return its request id.
+    pub fn register_pending(&self, approval: NewApproval<'_>) -> String {
+        let mut state = self.lock();
+        let snapshot = self.build_snapshot(&mut state, &approval);
+        let request_id = self.insert_snapshot(&mut state, snapshot.clone());
+        drop(state);
+        self.persist_pending(&snapshot);
+        request_id
+    }
+
+    /// Register a messaging approval or, when an identical request with the same answerers is
+    /// already pending, return the existing leader to coalesce behind (upstream
+    /// `approval/gateway_wait.py` `_await_gateway_waiter` identity rules).
+    pub fn register_pending_coalesced(&self, approval: NewApproval<'_>) -> PendingRegistration {
+        let mut state = self.lock();
+        let prospective = PendingApproval {
+            request_id: String::new(),
+            session_key: approval.session_key.to_owned(),
+            run_id: None,
+            tool_name: approval.tool_name.to_owned(),
+            command: approval.description.to_owned(),
+            description: approval.description.to_owned(),
+            allow_once: approval.allow_once,
+            allow_session: approval.allow_session,
+            allow_permanent: approval.allow_permanent,
+            smart_denied: approval.smart_denied,
+            authority: Some(approval.authority.clone()),
+            platform: approval.source.map(|source| source.platform.clone()),
+            chat_id: approval.source.map(|source| source.chat_id.clone()),
+            thread_id: approval.source.and_then(|source| source.thread_id.clone()),
+            sequence: 0,
+        };
+        let leader = state
+            .session_index
+            .get(approval.session_key)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| state.entries.get(id).cloned())
+            .filter(|entry| !entry.is_settled())
+            .find(|entry| pending_identity_matches(&entry.snapshot, &prospective))
+            .map(|entry| entry.snapshot.request_id.clone());
+        if let Some(leader_id) = leader {
+            return PendingRegistration::Follower { leader_id };
+        }
+        let snapshot = self.build_snapshot(&mut state, &approval);
+        let request_id = self.insert_snapshot(&mut state, snapshot.clone());
+        drop(state);
+        self.persist_pending(&snapshot);
+        PendingRegistration::Leader(request_id)
+    }
+
+    /// Wait on a coalesced leader without withdrawing or consuming its prompt when this
+    /// follower's own deadline/stop fires; a `once` leader result is reported so the caller
+    /// can issue its own fresh prompt.
+    pub async fn wait_for_coalesced_leader(
+        &self,
+        leader_id: &str,
+        timeout: Option<Duration>,
+        cancel: Option<&CancellationToken>,
+    ) -> ApprovalWait {
+        let Some(entry) = self.lock().entries.get(leader_id).cloned() else {
+            return ApprovalWait::Cancelled;
+        };
+        let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
+        loop {
+            if let Some(result) = entry.wait_result() {
+                return result;
+            }
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return ApprovalWait::Cancelled;
+            }
+            let notified = entry.notify.notified();
+            tokio::pin!(notified);
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    () = &mut notified => {}
+                    () = tokio::time::sleep_until(deadline) => {
+                        return entry.wait_result().unwrap_or(ApprovalWait::TimedOut);
+                    }
+                    () = wait_cancelled(cancel) => {
+                        return entry.wait_result().unwrap_or(ApprovalWait::Cancelled);
+                    }
+                }
+            } else if let Some(cancel) = cancel {
+                tokio::select! {
+                    () = &mut notified => {}
+                    () = cancel.cancelled() => {
+                        return entry.wait_result().unwrap_or(ApprovalWait::Cancelled);
+                    }
+                }
+            } else {
+                notified.await;
+            }
+        }
     }
 
     /// Resolve pending approvals of an API run, gated by the run's owning auth scope.
@@ -665,6 +1174,7 @@ impl ApprovalRegistry {
             return Resolution::NotPending;
         }
         let mut resolved = 0;
+        let mut settled = Vec::new();
         for id in targets {
             let Some(entry) = state.entries.get(&id).cloned() else {
                 continue;
@@ -672,8 +1182,17 @@ impl ApprovalRegistry {
             state.remove_from_run_index(run_id, &id);
             if entry.settle(ApprovalSettlement::Resolved(choice)) {
                 wake(&entry);
+                settled.push(entry.snapshot.clone());
                 resolved += 1;
             }
+        }
+        drop(state);
+        for snapshot in &settled {
+            self.persist_settled(
+                snapshot,
+                ApprovalQueueStatus::Resolved,
+                Some(choice_name(choice)),
+            );
         }
         if resolved == 0 {
             Resolution::NotPending
@@ -724,7 +1243,9 @@ impl ApprovalRegistry {
             let Some(entry) = state.entries.get(id).cloned() else {
                 continue;
             };
-            entry.snapshot.check_actor(actor_id, admin_ids, admitted)?;
+            entry
+                .snapshot
+                .check_actor_for_choice(actor_id, admin_ids, admitted, choice)?;
         }
         let mut resolved = Vec::new();
         for id in selected {
@@ -737,6 +1258,14 @@ impl ApprovalRegistry {
                 wake(&entry);
                 resolved.push(snapshot);
             }
+        }
+        drop(state);
+        for snapshot in &resolved {
+            self.persist_settled(
+                snapshot,
+                ApprovalQueueStatus::Resolved,
+                Some(choice_name(choice)),
+            );
         }
         Ok(resolved)
     }
@@ -760,11 +1289,19 @@ impl ApprovalRegistry {
         if entry.is_settled() {
             return Ok(None);
         }
-        entry.snapshot.check_actor(actor_id, admin_ids, admitted)?;
+        entry
+            .snapshot
+            .check_actor_for_choice(actor_id, admin_ids, admitted, choice)?;
         let snapshot = entry.snapshot.clone();
         state.remove_from_indexes(&snapshot);
         if entry.settle(ApprovalSettlement::Resolved(choice)) {
             wake(&entry);
+            drop(state);
+            self.persist_settled(
+                &snapshot,
+                ApprovalQueueStatus::Resolved,
+                Some(choice_name(choice)),
+            );
             Ok(Some(snapshot))
         } else {
             Ok(None)
@@ -831,12 +1368,17 @@ impl ApprovalRegistry {
         }
         let snapshot = entry.snapshot.clone();
         state.remove_from_indexes(&snapshot);
-        if entry.settle(ApprovalSettlement::TimedOut) {
+        let settled = if entry.settle(ApprovalSettlement::TimedOut) {
             wake(&entry);
             true
         } else {
             false
+        };
+        drop(state);
+        if settled {
+            self.persist_settled(&snapshot, ApprovalQueueStatus::TimedOut, None);
         }
+        settled
     }
 
     /// Withdraw one pending approval (send failure, dropped waiter, interrupt).
@@ -850,6 +1392,8 @@ impl ApprovalRegistry {
         state.remove_from_indexes(&snapshot);
         if entry.settle(ApprovalSettlement::Cancelled(reason.to_owned())) {
             wake(&entry);
+            drop(state);
+            self.persist_settled(&snapshot, ApprovalQueueStatus::Cancelled, None);
             Some(snapshot)
         } else {
             None
@@ -870,6 +1414,8 @@ impl ApprovalRegistry {
                 }
             }
         }
+        drop(state);
+        self.persist_scope(Some(session_key), None, ApprovalQueueStatus::Cancelled);
         retired
     }
 
@@ -887,6 +1433,8 @@ impl ApprovalRegistry {
                 retired.push(entry.snapshot.clone());
             }
         }
+        drop(state);
+        self.persist_scope(None, None, ApprovalQueueStatus::Cancelled);
         retired
     }
 
@@ -963,8 +1511,15 @@ impl ApprovalRegistry {
         };
         let snapshot = &entry.snapshot;
         state.remove_from_indexes(snapshot);
-        if !entry.is_settled() {
-            entry.settle(ApprovalSettlement::Cancelled("withdrawn".to_owned()));
+        let withdrawn = if !entry.is_settled() {
+            entry.settle(ApprovalSettlement::Cancelled("withdrawn".to_owned()))
+        } else {
+            false
+        };
+        let snapshot = snapshot.clone();
+        drop(state);
+        if withdrawn {
+            self.persist_settled(&snapshot, ApprovalQueueStatus::Cancelled, None);
         }
     }
 }
@@ -1085,17 +1640,46 @@ impl ApprovalPrompt for MessagingApprovalPrompt {
             return PromptChoice::Deny;
         }
         let (allow_once, allow_session, allow_permanent) = scope_flags(request.scope);
-        let request_id = self.registry.register_pending(NewApproval {
-            session_key: &self.session_key,
-            tool_name: request.tool_name,
-            description: request.description,
-            allow_once,
-            allow_session,
-            allow_permanent,
-            smart_denied: false,
-            authority: self.authority.clone(),
-            source: Some(&self.source),
-        });
+        let request_id = loop {
+            let slot = self.registry.register_pending_coalesced(NewApproval {
+                session_key: &self.session_key,
+                tool_name: request.tool_name,
+                description: request.description,
+                allow_once,
+                allow_session,
+                allow_permanent,
+                smart_denied: false,
+                authority: self.authority.clone(),
+                source: Some(&self.source),
+            });
+            match slot {
+                PendingRegistration::Leader(request_id) => break request_id,
+                PendingRegistration::Follower { leader_id } => {
+                    let outcome = self
+                        .registry
+                        .wait_for_coalesced_leader(
+                            &leader_id,
+                            Some(self.timeout),
+                            Some(&self.cancel),
+                        )
+                        .await;
+                    match outcome {
+                        // Single-use consent covers only the leader, so the follower issues ONE
+                        // fresh prompt (which coalesces with any later identical followers).
+                        ApprovalWait::Resolved(PromptChoice::Once) => continue,
+                        ApprovalWait::Resolved(choice) => return choice,
+                        ApprovalWait::TimedOut => return PromptChoice::TimedOut,
+                        ApprovalWait::Cancelled => {
+                            return if self.cancel.is_cancelled() {
+                                PromptChoice::Deny
+                            } else {
+                                PromptChoice::Unavailable
+                            };
+                        }
+                    }
+                }
+            }
+        };
         let card = ApprovalCard {
             request_id: request_id.clone(),
             session_key: self.session_key.clone(),
@@ -1192,6 +1776,7 @@ mod tests {
             requester_name: format!("user-{requester}"),
             chat_type: "group".to_owned(),
             approvers: approvers.iter().map(|value| (*value).to_owned()).collect(),
+            ..ApprovalAuthority::default()
         }
     }
 
@@ -1329,6 +1914,7 @@ mod tests {
             requester_name: String::new(),
             chat_type: "group".to_owned(),
             approvers: vec![],
+            ..ApprovalAuthority::default()
         };
         assert!(!empty.may_answer("2", &[], true));
         let refusal = empty.check("2", &[], true).unwrap_err();
@@ -1878,5 +2464,258 @@ mod tests {
             task.await.unwrap(),
             hermes_runtime::ApprovalDecision::Approved
         );
+    }
+
+    #[test]
+    fn approvers_only_and_slash_admin_policy_authorize_like_upstream() {
+        let mut list_only = authority("1", &["*"]);
+        list_only.approvers_only = true;
+        // Requester is not implicitly an approver in approvers-only rooms.
+        assert!(!list_only.may_answer("1", &[], true));
+        // Wildcard does not act as an explicit approver list.
+        assert!(!list_only.may_answer("9", &[], true));
+        // Any admitted sender may deny; an unadmitted sender may not.
+        assert!(
+            list_only
+                .check_for_choice("9", &[], true, PromptChoice::Deny)
+                .is_ok()
+        );
+        assert!(
+            list_only
+                .check_for_choice("9", &[], false, PromptChoice::Deny)
+                .is_err()
+        );
+        list_only.approvers = vec!["2".to_owned()];
+        assert!(
+            list_only
+                .check_for_choice("2", &[], false, PromptChoice::Once)
+                .is_ok()
+        );
+        assert!(
+            list_only
+                .check_for_choice("3", &["3".to_owned()], true, PromptChoice::Once)
+                .is_ok()
+        );
+        assert!(list_only.is_list_only());
+
+        let mut gated = authority("1", &["*"]);
+        gated.slash_gated = true;
+        gated.admin_ids = vec!["admin".to_owned()];
+        gated.allowed_commands = vec!["approve".to_owned()];
+        // Gated scope: allowed user may approve (and deny via approve), others are refused.
+        assert!(
+            gated
+                .check_for_choice("admin", &[], false, PromptChoice::Once)
+                .is_ok()
+        );
+        assert!(
+            gated
+                .check_for_choice("user", &[], true, PromptChoice::Deny)
+                .is_ok()
+        );
+        // Narrowing the command allowlist to something else refuses approve for non-admins.
+        gated.allowed_commands = vec!["status".to_owned()];
+        let refusal = gated
+            .check_for_choice("9", &[], true, PromptChoice::Once)
+            .unwrap_err();
+        assert_eq!(refusal.admin_only_command(), Some("approve"));
+        assert_eq!(refusal.text(), "⛔ /approve is admin-only here.");
+        // Requester can still answer under narrowed approvers once the slash floor allows.
+        gated.approvers = vec!["2".to_owned()];
+        gated.allowed_commands.clear();
+        assert!(
+            gated
+                .check_for_choice("1", &[], false, PromptChoice::Once)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn authority_for_source_reads_approvers_only_and_platform_admin_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "approvals:\n  approvers: [\"2\"]\n  approvers_only: true\nplatforms:\n  telegram:\n    group_allow_admin_from: [\"admin\"]\n    group_user_allowed_commands: [\"/approve\", \"help\"]\n",
+        )
+        .unwrap();
+        let mut group = source();
+        group.chat_type = crate::platform::ChatType::Group;
+        let resolved = authority_for_source(dir.path(), &group);
+        assert!(resolved.approvers_only);
+        assert_eq!(resolved.admin_ids, vec!["admin".to_owned()]);
+        assert!(resolved.slash_gated);
+        assert_eq!(
+            resolved.allowed_commands,
+            vec!["approve".to_owned(), "help".to_owned(), "deny".to_owned()]
+        );
+        assert!(
+            resolved
+                .check_for_choice("admin", &[], false, PromptChoice::Once)
+                .is_ok()
+        );
+        assert!(
+            resolved
+                .check_for_choice("2", &[], false, PromptChoice::Once)
+                .is_ok()
+        );
+        assert!(
+            resolved
+                .check_for_choice("1", &[], true, PromptChoice::Once)
+                .is_err()
+        );
+        assert!(
+            resolved
+                .check_for_choice("1", &[], true, PromptChoice::Deny)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_projection_records_pending_and_settles_with_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(SqliteApprovalQueue::open(dir.path()));
+        let registry = ApprovalRegistry::with_queue(Arc::clone(&queue));
+        let mut list_only = authority("1", &["2"]);
+        list_only.approvers_only = true;
+        let request_id = registry.register_pending(NewApproval {
+            session_key: "sk",
+            tool_name: "terminal",
+            description: "Run a flagged command",
+            allow_once: true,
+            allow_session: true,
+            allow_permanent: true,
+            smart_denied: false,
+            authority: list_only,
+            source: Some(&source()),
+        });
+        let projected = registry.projected_pending_for_session("sk");
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].request_id, request_id);
+        assert_eq!(
+            projected[0].status,
+            hermes_sqlite::ApprovalQueueStatus::Pending
+        );
+        assert!(
+            projected[0]
+                .authority_json
+                .contains("\"approvers_only\":true")
+        );
+        let resolved = registry
+            .resolve_request_for_actor(&request_id, PromptChoice::Session, "2", &[], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.request_id, request_id);
+        let stored = queue.get(&request_id).unwrap().unwrap();
+        assert_eq!(stored.status, hermes_sqlite::ApprovalQueueStatus::Resolved);
+        assert_eq!(stored.resolution.as_deref(), Some("session"));
+        assert!(registry.projected_pending_for_session("sk").is_empty());
+
+        let second = registry.register_pending(NewApproval {
+            session_key: "sk",
+            tool_name: "terminal",
+            description: "Second",
+            allow_once: true,
+            allow_session: false,
+            allow_permanent: false,
+            smart_denied: false,
+            authority: authority("1", &["*"]),
+            source: None,
+        });
+        registry.clear_session("sk", "turn ended");
+        let stored = queue.get(&second).unwrap().unwrap();
+        assert_eq!(stored.status, hermes_sqlite::ApprovalQueueStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn identical_concurrent_prompts_coalesce_and_once_re_prompts() {
+        let registry = Arc::new(ApprovalRegistry::default());
+        let platform = Arc::new(FakePlatform::new(true));
+        let platform_dyn: Arc<dyn Platform> = platform.clone();
+        let prompt = Arc::new(MessagingApprovalPrompt {
+            registry: Arc::clone(&registry),
+            platform: platform_dyn,
+            session_key: "sk".into(),
+            source: source(),
+            authority: authority("1", &["*"]),
+            timeout: Duration::from_secs(90),
+            cancel: CancellationToken::new(),
+        });
+        let session = SessionId::new_interactive();
+        let first = {
+            let prompt = Arc::clone(&prompt);
+            let session = session.clone();
+            tokio::spawn(async move {
+                prompt
+                    .ask(&session, &request(ApprovalScope::Session("rule")))
+                    .await
+            })
+        };
+        platform.card_sent.notified().await;
+        let second = {
+            let prompt = Arc::clone(&prompt);
+            let session = session.clone();
+            tokio::spawn(async move {
+                prompt
+                    .ask(&session, &request(ApprovalScope::Session("rule")))
+                    .await
+            })
+        };
+        let pending = loop {
+            if let Some(pending) = registry.pending_for_session("sk").pop() {
+                break pending;
+            }
+            tokio::task::yield_now().await;
+        };
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(platform.cards.lock().unwrap().len(), 1);
+        registry
+            .resolve_request_for_actor(&pending.request_id, PromptChoice::Session, "1", &[], true)
+            .unwrap();
+        assert_eq!(first.await.unwrap(), PromptChoice::Session);
+        assert_eq!(second.await.unwrap(), PromptChoice::Session);
+        assert_eq!(platform.cards.lock().unwrap().len(), 1);
+
+        // A `once` leader covers only itself; the follower issues one fresh prompt.
+        let third = {
+            let prompt = Arc::clone(&prompt);
+            let session = session.clone();
+            tokio::spawn(async move { prompt.ask(&session, &request(ApprovalScope::Once)).await })
+        };
+        platform.card_sent.notified().await;
+        let fourth = {
+            let prompt = Arc::clone(&prompt);
+            let session = session.clone();
+            tokio::spawn(async move { prompt.ask(&session, &request(ApprovalScope::Once)).await })
+        };
+        let leader = loop {
+            if let Some(pending) = registry.pending_for_session("sk").pop() {
+                break pending;
+            }
+            tokio::task::yield_now().await;
+        };
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(platform.cards.lock().unwrap().len(), 2);
+        registry
+            .resolve_request_for_actor(&leader.request_id, PromptChoice::Once, "1", &[], true)
+            .unwrap();
+        assert_eq!(third.await.unwrap(), PromptChoice::Once);
+        // The follower now has its own leader card pending.
+        platform.card_sent.notified().await;
+        let follower = loop {
+            if let Some(pending) = registry.pending_for_session("sk").pop() {
+                break pending;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_ne!(follower.request_id, leader.request_id);
+        assert_eq!(platform.cards.lock().unwrap().len(), 3);
+        registry
+            .resolve_request_for_actor(&follower.request_id, PromptChoice::Deny, "1", &[], true)
+            .unwrap();
+        assert_eq!(fourth.await.unwrap(), PromptChoice::Deny);
     }
 }

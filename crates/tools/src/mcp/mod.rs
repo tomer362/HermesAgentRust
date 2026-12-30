@@ -19,6 +19,7 @@ pub mod client;
 pub mod config;
 pub mod content;
 pub mod elicitation_form;
+pub mod elicitation_retry;
 pub mod events;
 pub mod host;
 pub mod inbound;
@@ -27,6 +28,7 @@ pub mod interactive_session;
 pub mod lazy;
 pub mod manage;
 pub mod oauth;
+pub mod oauth_flow_store;
 pub mod oauth_session;
 pub mod protocol;
 pub mod registry;
@@ -71,6 +73,11 @@ pub use elicitation_form::{
     ElicitationConfig, FieldKind, FormField, FormOutcome, MAX_CHOICES, MAX_QUESTIONS, MAX_REASKS,
     ask_form, coerce_answer, parse_form,
 };
+pub use elicitation_retry::{
+    MAX_REQUIRED_URL_ELICITATIONS, MAX_URL_ELICITATION_RETRIES, URL_ELICITATION_COMPLETION_TIMEOUT,
+    URL_ELICITATION_REQUIRED, UrlElicitationRequirement, fulfill_required_url_elicitations,
+    is_url_elicitation_required, parse_url_elicitation_required, sanitized_url_elicitation_error,
+};
 pub use events::{
     EventConsentRequest, EventsConsentHandler, FnEventsConsent, callback_base, new_webhook_secret,
     refresh_due_at, refresh_server_subscriptions, refresh_sleep_seconds, route_name,
@@ -107,6 +114,10 @@ pub use oauth::{
     apply_oauth_provider_defaults, cimd_eligible, discover_metadata, is_valid_cimd_url,
     login_authorization_code, login_authorization_code_with_paste, login_device,
     metadata_issuer_allowed, parse_pasted_redirect, pkce_s256, redact_url, safe_filename,
+};
+pub use oauth_flow_store::{
+    FileOAuthFlowStore, MAX_FLOW_RECORDS, MemoryOAuthFlowStore, OAUTH_FLOW_DIR, OAuthFlowRecord,
+    OAuthFlowStore,
 };
 pub use oauth_session::{
     CallbackDeliveryError, FLOW_TTL_SECS, FlowStart, FlowStatus, MAX_PENDING_FLOWS,

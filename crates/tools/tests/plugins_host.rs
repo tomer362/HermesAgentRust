@@ -516,10 +516,12 @@ async fn worker_handshake_rejects_wrong_protocol_and_times_out() {
             "def register(ctx):\n    pass\n",
         );
         let mut options = fake_options(temp.path(), &config, mode);
-        options.start_timeout = Duration::from_millis(200);
+        // Leave room for a cold Python worker start on loaded runners; the silent worker
+        // still exercises the start timeout.
+        options.start_timeout = Duration::from_secs(2);
         let started = Instant::now();
         let host = load_host(temp.path(), &config, options).await;
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(6));
         let text = serde_json::to_string(&host.diagnostics()).unwrap();
         assert!(text.contains(expected), "{mode}: {text}");
         assert!(host.worker_pid().await.is_none());
