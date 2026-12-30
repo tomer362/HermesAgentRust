@@ -84,6 +84,41 @@ impl ProxyStatus {
     }
 }
 
+/// Injectable status probes (binary resolution/version, pid liveness, port listening,
+/// secret lookup). Production uses [`SystemEgressProbe`]; tests use a deterministic fake.
+pub trait EgressProbe: Send + Sync {
+    fn find_binary(&self, name: &str) -> Option<PathBuf>;
+    fn binary_version(&self, binary: &Path) -> Option<String>;
+    fn pid_alive(&self, pid: u32) -> bool;
+    fn port_listening(&self, host: &str, port: u16) -> bool;
+    fn configured_secret(&self, env: &ProfileEnv, name: &str) -> Option<String>;
+}
+
+#[derive(Default)]
+pub struct SystemEgressProbe;
+
+impl EgressProbe for SystemEgressProbe {
+    fn find_binary(&self, name: &str) -> Option<PathBuf> {
+        find_on_path(name)
+    }
+
+    fn binary_version(&self, binary: &Path) -> Option<String> {
+        binary_version(binary)
+    }
+
+    fn pid_alive(&self, pid: u32) -> bool {
+        pid_alive(pid)
+    }
+
+    fn port_listening(&self, host: &str, port: u16) -> bool {
+        port_listening(host, port)
+    }
+
+    fn configured_secret(&self, env: &ProfileEnv, name: &str) -> Option<String> {
+        configured_secret(env, name)
+    }
+}
+
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for directory in std::env::split_paths(&path) {
@@ -208,14 +243,16 @@ fn port_listening(host: &str, port: u16) -> bool {
     false
 }
 
-fn status(state: &Path, proxy: &ProxyConfig) -> ProxyStatus {
+fn status(state: &Path, proxy: &ProxyConfig, probe: &dyn EgressProbe) -> ProxyStatus {
     let proxy_yaml = state.join("proxy.yaml");
     let ca = state.join("ca.crt");
     let (host, tunnel_port) = probe_target(&proxy_yaml, proxy.tunnel_port);
-    let binary_path = find_on_path("iron-proxy");
-    let binary_version = binary_path.as_deref().and_then(binary_version);
-    let pid = read_pid(state).filter(|pid| pid_alive(*pid));
-    let listening = pid.is_some() && port_listening(&host, tunnel_port);
+    let binary_path = probe.find_binary("iron-proxy");
+    let binary_version = binary_path
+        .as_deref()
+        .and_then(|path| probe.binary_version(path));
+    let pid = read_pid(state).filter(|pid| probe.pid_alive(*pid));
+    let listening = pid.is_some() && probe.port_listening(&host, tunnel_port);
     ProxyStatus {
         binary_path,
         binary_version,
@@ -276,12 +313,16 @@ fn load_mappings(state: &Path) -> Vec<Mapping> {
         .unwrap_or_default()
 }
 
-fn uncovered_providers(root: &Path) -> Vec<String> {
+fn uncovered_providers(root: &Path, probe: &dyn EgressProbe) -> Vec<String> {
     let env = ProfileEnv::load(root);
     UNCOVERED_ENV
         .iter()
         .copied()
-        .filter(|name| configured_secret(&env, name).is_some_and(|value| !value.is_empty()))
+        .filter(|name| {
+            probe
+                .configured_secret(&env, name)
+                .is_some_and(|value| !value.is_empty())
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -373,21 +414,29 @@ fn format_text(
 
 /// `format_status_text(show_tokens=False)`.
 pub fn format_status_text(root: &Path) -> String {
+    format_status_text_with(root, &SystemEgressProbe)
+}
+
+pub fn format_status_text_with(root: &Path, probe: &dyn EgressProbe) -> String {
     let state = root.join("proxy");
     let proxy = load_proxy_config(root);
-    let status = status(&state, &proxy);
+    let status = status(&state, &proxy, probe);
     let mappings = load_mappings(&state);
-    let uncovered = uncovered_providers(root);
+    let uncovered = uncovered_providers(root, probe);
     format_text(&proxy, &status, &mappings, &uncovered)
 }
 
 /// Structured, redacted egress status for the dashboard (`GET /api/egress/status`).
 pub fn status_payload(root: &Path) -> Value {
+    status_payload_with(root, &SystemEgressProbe)
+}
+
+pub fn status_payload_with(root: &Path, probe: &dyn EgressProbe) -> Value {
     let state = root.join("proxy");
     let proxy = load_proxy_config(root);
-    let status = status(&state, &proxy);
+    let status = status(&state, &proxy, probe);
     let mappings = load_mappings(&state);
-    let uncovered = uncovered_providers(root);
+    let uncovered = uncovered_providers(root, probe);
     let text = format_text(&proxy, &status, &mappings, &uncovered);
     let mapping_rows: Vec<Value> = mappings
         .iter()
@@ -430,13 +479,17 @@ pub fn status_payload(root: &Path) -> Value {
 
 /// `egress_status_lines`: blank line first, empty unless the proxy is enabled or set up.
 pub fn status_lines(root: &Path) -> Vec<String> {
+    status_lines_with(root, &SystemEgressProbe)
+}
+
+pub fn status_lines_with(root: &Path, probe: &dyn EgressProbe) -> Vec<String> {
     let state = root.join("proxy");
     let proxy = load_proxy_config(root);
     let set_up = state.join("proxy.yaml").is_file() && state.join("ca.crt").is_file();
     if !(set_up || proxy.enabled) {
         return Vec::new();
     }
-    let text = format_status_text(root);
+    let text = format_status_text_with(root, probe);
     let mut lines = vec![String::new()];
     lines.extend(text.split('\n').map(str::to_owned));
     lines
@@ -483,5 +536,68 @@ mod tests {
             payload["mappings"][0]["token_preview"],
             json!("sk-p...cdef")
         );
+    }
+
+    struct FakeProbe {
+        binary: Option<PathBuf>,
+        version: Option<String>,
+        alive: bool,
+        listening: bool,
+        secret: Option<String>,
+    }
+
+    impl EgressProbe for FakeProbe {
+        fn find_binary(&self, _name: &str) -> Option<PathBuf> {
+            self.binary.clone()
+        }
+        fn binary_version(&self, _binary: &Path) -> Option<String> {
+            self.version.clone()
+        }
+        fn pid_alive(&self, _pid: u32) -> bool {
+            self.alive
+        }
+        fn port_listening(&self, _host: &str, _port: u16) -> bool {
+            self.listening
+        }
+        fn configured_secret(&self, _env: &ProfileEnv, _name: &str) -> Option<String> {
+            self.secret.clone()
+        }
+    }
+
+    #[test]
+    fn injectable_probe_reports_running_proxy_and_uncovered_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), "proxy:\n  enabled: true\n").unwrap();
+        let proxy = dir.path().join("proxy");
+        std::fs::create_dir_all(&proxy).unwrap();
+        std::fs::write(proxy.join("proxy.yaml"), "proxy: {}\n").unwrap();
+        std::fs::write(proxy.join("ca.crt"), "ca").unwrap();
+        std::fs::write(proxy.join("iron-proxy.pid"), "4242\n").unwrap();
+        let probe = FakeProbe {
+            binary: Some(PathBuf::from("/opt/iron-proxy")),
+            version: Some("iron-proxy 0.39.0".into()),
+            alive: true,
+            listening: true,
+            secret: Some("aws-secret".into()),
+        };
+        let payload = status_payload_with(dir.path(), &probe);
+        assert_eq!(payload["process_running"], json!(true));
+        assert_eq!(payload["listening"], json!(true));
+        assert_eq!(payload["pid"], json!(4242));
+        assert_eq!(payload["binary_available"], json!(true));
+        assert_eq!(payload["binary_version"], json!("iron-proxy 0.39.0"));
+        assert_eq!(
+            payload["uncovered_providers"],
+            json!([
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "GOOGLE_APPLICATION_CREDENTIALS"
+            ])
+        );
+        assert_eq!(payload["next_step"], Value::Null);
+        let text = format_status_text_with(dir.path(), &probe);
+        assert!(text.contains("Process: pid 4242"), "{text}");
+        assert!(text.contains("Listening: yes"), "{text}");
+        assert!(!text.contains("aws-secret"), "{text}");
     }
 }

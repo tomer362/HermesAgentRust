@@ -269,6 +269,13 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
 async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
     let env: SharedEnv = Arc::new(hermes_config::credentials::get);
     let settings = GatewaySettings::load(&profile_root, &*env)?;
+    if let Ok(config_source) = hermes_config::profile_config::read_config(&profile_root) {
+        let _ = hermes_tools::checkpoints::auto_prune_from_config(
+            &profile_root,
+            &config_source,
+            &hermes_runtime::clock::SystemClock,
+        );
+    }
     let roster = served_profile_roster(&profile_root, profile_name);
     let _ = crate::continuity::publish_served_profiles(&profile_root, &roster);
     // Monitoring is opt-in config and fail-open: when configured with an OTLP endpoint the host

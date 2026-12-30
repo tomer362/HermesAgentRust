@@ -2001,7 +2001,7 @@ async fn prepare_gateway_turn_with_surfaces(
             parent_provider: provider_name.clone(),
             parent_base_url: base_url.clone(),
             parent_mode: mode,
-            parent_api_key: host_api_key,
+            parent_api_key: host_api_key.clone(),
             fixture: None,
             compaction: Some(compaction.clone()),
             approval_context: hermes_tools::write_file::ApprovalContext::UnattendedPlatform,
@@ -2116,11 +2116,28 @@ async fn prepare_gateway_turn_with_surfaces(
     );
     warm_config.use_prompt_caching = config.cache_ttl != CacheTtl::Disabled;
     warm_config.cache_disabled = config.cache_ttl == CacheTtl::Disabled;
+    let replay = host_api_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+        .map(|key| {
+            Arc::new(
+                hermes_providers::prompt_cache_lifecycle::HttpWarmReplay::new(
+                    hermes_providers::prompt_cache_lifecycle::ReplayTarget::new(
+                        mode.wire_name(),
+                        &base_url,
+                        provider_name.as_deref().unwrap_or(""),
+                        &main_model_name,
+                    )
+                    .with_api_key(key),
+                    Arc::new(hermes_providers::prompt_cache_lifecycle::ReqwestReplayHttp),
+                ),
+            ) as Arc<dyn hermes_providers::prompt_cache_lifecycle::host::WarmReplay>
+        });
     let prompt_cache_host = hermes_providers::prompt_cache_lifecycle::PromptCacheHost::new(
         warm_config,
         clock_store,
         Arc::new(hermes_providers::prompt_cache_lifecycle::ThreadScheduler),
-        None,
+        replay,
     );
     let prompt_cache_trace = prompt_cache_host.request_trace();
     let model = providers::build(providers::Build {

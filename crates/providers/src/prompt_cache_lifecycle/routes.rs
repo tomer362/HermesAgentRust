@@ -23,7 +23,7 @@ const SAME_PREFIX_SHARE: f64 = 0.05;
 const REWRITE_SHARE: f64 = 0.5;
 const GAPS_KEPT: usize = 8;
 
-fn now_seconds() -> f64 {
+pub(crate) fn now_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())

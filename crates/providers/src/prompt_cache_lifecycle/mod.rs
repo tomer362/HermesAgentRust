@@ -11,12 +11,14 @@ pub mod host;
 pub mod replay;
 pub mod routes;
 pub mod tier;
+pub mod transport;
 pub mod warmer;
 
 pub use clock::{
     AttemptFacts, CacheClock, CacheEvent, CacheWindow, ContextWitness, RecordInput,
     Route as CacheRoute, cache_certainly_cold, cache_certainly_warm, cache_window,
-    record_cache_response, requested_cache_tier, response_upstream, upstream_switched,
+    cache_window_payload, record_cache_response, render_prompt_cache_line, requested_cache_tier,
+    response_upstream, stored_cache_window_payload, upstream_switched,
 };
 pub use economics::{
     CacheWarmingDecision, MIN_CACHEABLE_PREFIX_TOKENS, PricingRates, evaluate_economics,
@@ -40,6 +42,9 @@ pub use routes::{
 pub use tier::{
     START_TIER, UPGRADE_AFTER_SECONDS, UPGRADED_TIER, adaptive_start_tier, carry_cache_tier,
     maybe_upgrade_cache_tier, remember_upgraded, reset_cache_tier, tier_pending,
+};
+pub use transport::{
+    HttpWarmReplay, ReplayHttp, ReplayHttpResponse, ReplayTarget, ReqwestReplayHttp,
 };
 pub use warmer::{
     PromptCacheWarmer, WARM_BUDGET, WARM_REQUEST_TIMEOUT_S, WARMING_DISABLED, WarmConfig,
