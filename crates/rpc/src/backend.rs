@@ -28,7 +28,7 @@ use hermes_runtime::{
     AdapterError, ApprovalDecision, Model as _, Session, SteerQueue, SummaryRoute, ToolDispatcher,
     ToolPreparation, TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
 };
-use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
+use hermes_sqlite::{SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
 use hermes_tools::dispatcher::platform_default_toolsets;
 use hermes_tools::terminal::background::Registry as ProcessRegistry;
@@ -394,6 +394,7 @@ impl TurnRunner for ProfileBackend {
         let Prepared {
             mut session,
             mut model,
+            tools,
             compaction: policy,
             _plugin_host,
             ..
@@ -412,8 +413,19 @@ impl TurnRunner for ProfileBackend {
         } else {
             stored_transcript
         };
+        let system_prompt = hermes_sqlite::stored_system_prompt(
+            self.profile_root.clone(),
+            request.session_id.clone(),
+        )
+        .await
+        .map_err(|error| format!("load stored system prompt: {error}"))?
+        .unwrap_or_default();
+        let tool_definitions = tools.definitions().unwrap_or_default();
+        let request_tokens = |messages: &[Message]| {
+            compaction::estimate_request_tokens(messages, &system_prompt, &tool_definitions)
+        };
         let before_count = transcript.len();
-        let before_tokens = compaction::estimate_messages_tokens(&transcript);
+        let before_tokens = request_tokens(&transcript);
         let focus = request.focus_topic.clone().unwrap_or_default();
         let compress_request = manual_compress::parse_compress_args(&focus);
         if compress_request.aggressive {
@@ -532,7 +544,7 @@ impl TurnRunner for ProfileBackend {
             access_carried,
             &mut guard,
             now,
-            |messages: &[Message]| compaction::estimate_messages_tokens(messages),
+            |messages: &[Message]| request_tokens(messages),
             &redact_force,
         );
         session
@@ -570,7 +582,7 @@ impl TurnRunner for ProfileBackend {
                 replacement,
                 feedback,
             } => {
-                let after_tokens = compaction::estimate_messages_tokens(&replacement);
+                let after_tokens = request_tokens(&replacement);
                 if !rows.is_empty() {
                     session
                         .save_compaction(&compaction::Compaction {
@@ -838,19 +850,10 @@ impl ProfileBackend {
         mcp_context: &Arc<hermes_tools::mcp::SessionInteractiveContext>,
     ) -> Result<Prepared> {
         let root = self.profile_root.clone();
-        let session =
-            match SqliteSession::open(root.clone(), request.session_id.clone(), true).await {
-                Ok(session) => session,
-                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
-                    SqliteSession::open(root.clone(), request.session_id.clone(), false)
-                        .await
-                        .map_err(anyhow::Error::from_boxed)
-                        .context("open session")?
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::from_boxed(error).context("resume session"));
-                }
-            };
+        let (session, _) = SqliteSession::open_or_create(root.clone(), request.session_id.clone())
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("open session")?;
 
         let raw_config = read_config(&root).context("read selected profile config")?;
         let mut config = ModelConfig::parse_for_profile(&root, &raw_config)
@@ -1102,6 +1105,7 @@ impl ProfileBackend {
                 }
             };
         let definitions = tools.definitions().context("build tool definitions")?;
+        let local_trigger_tokens = Some(compaction_policy_from_config(&config).threshold_tokens());
         let model = if let Some(fixture) = &self.fixture {
             ChatModel::Fixture(FixtureModel::open(fixture)?)
         } else {
@@ -1152,7 +1156,7 @@ impl ProfileBackend {
                 hermes_providers::pool::route_pool_key(config.provider.as_deref(), route.as_ref());
             let built =
                 built.with_pool(hermes_providers::pool::lease(&root, pool_key.as_deref()))?;
-            auxiliary::apply_for_native_with_headers(
+            auxiliary::apply_for_native_with_headers_and_trigger(
                 &root,
                 Some(request.session_id.as_str()),
                 built,
@@ -1161,47 +1165,11 @@ impl ProfileBackend {
                 &config.custom_providers,
                 &config.native,
                 &config.default_headers,
+                local_trigger_tokens,
             )
         };
         let max_model_calls = config.max_turns.unwrap_or(DEFAULT_MAX_MODEL_CALLS);
-        let compression = &config.compression;
-        let defaults = CompactionPolicy::default();
-        let mut compaction = CompactionPolicy {
-            enabled: compression.enabled.unwrap_or(true),
-            threshold_percent: compression.threshold.unwrap_or(defaults.threshold_percent),
-            threshold_tokens_cap: compression.threshold_tokens,
-            protect_first_n: compression
-                .protect_first_n
-                .unwrap_or(defaults.protect_first_n),
-            protect_last_n: compression
-                .protect_last_n
-                .unwrap_or(defaults.protect_last_n),
-            abort_on_summary_failure: compression.abort_on_summary_failure.unwrap_or(false),
-            context_length: config.context_length.unwrap_or(defaults.context_length),
-            max_tokens: config.max_tokens,
-            tail_mode: hermes_runtime::compaction::TailMode::parse(
-                compression.tail_mode.as_deref().unwrap_or("lean"),
-            ),
-            summary_target_ratio: compression
-                .target_ratio
-                .unwrap_or(defaults.summary_target_ratio),
-            min_tail_user_messages: compression
-                .min_tail_user_messages
-                .unwrap_or(defaults.min_tail_user_messages),
-            model_thresholds: compression.model_thresholds.clone(),
-            model: config.model.clone(),
-            provider: config.provider.clone(),
-            micro_compact: compression.micro_compact.unwrap_or(false),
-            micro_compact_every_n_turns: compression.micro_compact_every_n_turns.unwrap_or(1),
-            micro_compact_defrag_threshold_tokens: compression
-                .micro_compact_defrag_threshold_tokens
-                .unwrap_or(defaults.micro_compact_defrag_threshold_tokens),
-            codex_responses_native: compression.codex_responses_native.unwrap_or(false),
-            codex_responses_compact_threshold: compression.codex_responses_compact_threshold,
-            checkpoint_required: compression.checkpoint_required.unwrap_or(false),
-            today: chrono::Local::now().format("%Y-%m-%d").to_string(),
-            ..defaults
-        };
+        let mut compaction = compaction_policy_from_config(&config);
         compaction.archive_root = Some(self.profile_root.clone());
         let approval_timeout = Duration::from_secs(
             ApprovalPolicy::parse(&raw_config)
@@ -1267,6 +1235,70 @@ impl ProfileBackend {
             _plugin_host: plugin_runtime.plugin_host().cloned(),
             _plugin_runtime: plugin_runtime,
         })
+    }
+}
+
+/// Build the runtime compaction policy from the profile model/compression config. Shared by
+/// `prepare` (native compaction local trigger) and the turn limits.
+fn compaction_policy_from_config(config: &hermes_config::model::ModelConfig) -> CompactionPolicy {
+    let compression = &config.compression;
+    let defaults = CompactionPolicy::default();
+    CompactionPolicy {
+        enabled: compression.enabled.unwrap_or(true),
+        threshold_percent: compression.threshold.unwrap_or(defaults.threshold_percent),
+        threshold_tokens_cap: compression.threshold_tokens,
+        protect_first_n: compression
+            .protect_first_n
+            .unwrap_or(defaults.protect_first_n),
+        protect_last_n: compression
+            .protect_last_n
+            .unwrap_or(defaults.protect_last_n),
+        abort_on_summary_failure: compression.abort_on_summary_failure.unwrap_or(false),
+        context_length: config.context_length.unwrap_or(defaults.context_length),
+        max_tokens: config.max_tokens,
+        tail_mode: hermes_runtime::compaction::TailMode::parse(
+            compression.tail_mode.as_deref().unwrap_or("lean"),
+        ),
+        summary_target_ratio: compression
+            .target_ratio
+            .unwrap_or(defaults.summary_target_ratio),
+        min_tail_user_messages: compression
+            .min_tail_user_messages
+            .unwrap_or(defaults.min_tail_user_messages),
+        model_thresholds: compression.model_thresholds.clone(),
+        model: config.model.clone(),
+        provider: config.provider.clone(),
+        micro_compact: compression.micro_compact.unwrap_or(false),
+        micro_compact_every_n_turns: compression.micro_compact_every_n_turns.unwrap_or(1),
+        micro_compact_defrag_threshold_tokens: compression
+            .micro_compact_defrag_threshold_tokens
+            .unwrap_or(defaults.micro_compact_defrag_threshold_tokens),
+        codex_responses_native: compression.codex_responses_native.unwrap_or(false),
+        codex_responses_compact_threshold: compression.codex_responses_compact_threshold,
+        checkpoint_required: compression.checkpoint_required.unwrap_or(false),
+        hygiene_hard_message_limit: compression
+            .hygiene_hard_message_limit
+            .unwrap_or(defaults.hygiene_hard_message_limit),
+        hygiene_timeout_seconds: compression
+            .hygiene_timeout_seconds
+            .unwrap_or(defaults.hygiene_timeout_seconds),
+        hygiene_total_ceiling_seconds: compression
+            .hygiene_total_ceiling_seconds
+            .unwrap_or(defaults.hygiene_total_ceiling_seconds),
+        hygiene_failure_cooldown_seconds: compression
+            .hygiene_failure_cooldown_seconds
+            .unwrap_or(defaults.hygiene_failure_cooldown_seconds),
+        hygiene_max_turn_hold_seconds: compression
+            .hygiene_max_turn_hold_seconds
+            .unwrap_or(defaults.hygiene_max_turn_hold_seconds),
+        context_timeout_seconds: compression
+            .context_timeout_seconds
+            .unwrap_or(defaults.context_timeout_seconds),
+        context_total_ceiling_seconds: compression
+            .context_total_ceiling_seconds
+            .unwrap_or(defaults.context_total_ceiling_seconds),
+        today: chrono::Local::now().format("%Y-%m-%d").to_string(),
+        ..defaults
     }
 }
 

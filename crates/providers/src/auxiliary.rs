@@ -50,6 +50,7 @@ pub fn apply(
         providers,
         &NativeConfig::default(),
         &[],
+        None,
     )
 }
 
@@ -98,6 +99,33 @@ pub fn apply_for_native(
     )
 }
 
+/// [`apply_for_native`] with the live local compaction trigger, so automatic/threshold-clamped
+/// native Responses compaction follows this turn's compressor threshold (upstream
+/// `native_compaction_context_management`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_for_native_with_trigger(
+    profile_root: &Path,
+    session_id: Option<&str>,
+    model: ChatModel,
+    main_model: &str,
+    config: &CompressionConfig,
+    providers: &CustomProviders,
+    native: &NativeConfig,
+    local_trigger_tokens: Option<u64>,
+) -> ChatModel {
+    apply_for_native_with_headers_and_trigger(
+        profile_root,
+        session_id,
+        model,
+        main_model,
+        config,
+        providers,
+        native,
+        &[],
+        local_trigger_tokens,
+    )
+}
+
 /// [`apply_for_native`] plus the user's `model.default_headers`, merged over every resolved
 /// auxiliary candidate's provider defaults.
 #[allow(clippy::too_many_arguments)]
@@ -111,6 +139,32 @@ pub fn apply_for_native_with_headers(
     native: &NativeConfig,
     default_headers: &[(String, String)],
 ) -> ChatModel {
+    apply_for_native_with_headers_and_trigger(
+        profile_root,
+        session_id,
+        model,
+        main_model,
+        config,
+        providers,
+        native,
+        default_headers,
+        None,
+    )
+}
+
+/// [`apply_for_native_with_headers`] with the live local compaction trigger.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_for_native_with_headers_and_trigger(
+    profile_root: &Path,
+    session_id: Option<&str>,
+    model: ChatModel,
+    main_model: &str,
+    config: &CompressionConfig,
+    providers: &CustomProviders,
+    native: &NativeConfig,
+    default_headers: &[(String, String)],
+    local_trigger_tokens: Option<u64>,
+) -> ChatModel {
     apply_at(
         Some(profile_root),
         session_id,
@@ -120,6 +174,7 @@ pub fn apply_for_native_with_headers(
         providers,
         native,
         default_headers,
+        local_trigger_tokens,
     )
 }
 
@@ -133,6 +188,7 @@ fn apply_at(
     providers: &CustomProviders,
     native: &NativeConfig,
     default_headers: &[(String, String)],
+    local_trigger_tokens: Option<u64>,
 ) -> ChatModel {
     let settings = profile_root.and_then(|root| {
         read_config(root)
@@ -164,8 +220,10 @@ fn apply_at(
             default_headers,
         )
     {
+        let configured =
+            configure_summary_model(model, Some(&label), settings.as_ref(), max_tokens);
         candidates.push(AuxiliaryCandidate {
-            model: configure_summary_model(model, Some(&label), settings.as_ref(), max_tokens),
+            model: enable_codex_streamed_summary(configured, &route),
             provider: label,
             timeout: primary_timeout,
         });
@@ -189,8 +247,10 @@ fn apply_at(
                 .timeout_seconds
                 .map(|seconds| Duration::from_secs_f64(seconds.max(0.001)))
                 .or(primary_timeout);
+            let configured =
+                configure_summary_model(model, Some(&label), Some(settings), max_tokens);
             candidates.push(AuxiliaryCandidate {
-                model: configure_summary_model(model, Some(&label), Some(settings), max_tokens),
+                model: enable_codex_streamed_summary(configured, &entry.route),
                 provider: label,
                 timeout,
             });
@@ -201,10 +261,30 @@ fn apply_at(
         .with_native_compaction(
             config.codex_responses_native.unwrap_or(false),
             config.codex_responses_compact_threshold,
-            None,
+            local_trigger_tokens,
             config.checkpoint_required.unwrap_or(false),
         )
         .with_auxiliary_candidates(candidates)
+}
+
+/// Upstream's Codex auxiliary adapter always consumes a Responses event stream; generic
+/// loopback/relay endpoints keep the non-streaming request unless a host opts in.
+fn enable_codex_streamed_summary(model: ChatModel, route: &AuxiliaryRoute) -> ChatModel {
+    let codex = route.provider.as_deref().is_some_and(|provider| {
+        matches!(
+            provider.trim().to_ascii_lowercase().as_str(),
+            "openai-codex" | "codex"
+        )
+    });
+    let codex_url = route.base_url.as_deref().is_some_and(|url| {
+        url.to_ascii_lowercase()
+            .contains("chatgpt.com/backend-api/codex")
+    });
+    if codex || codex_url {
+        model.with_streamed_summary(true)
+    } else {
+        model
+    }
 }
 
 fn configure_summary_model(
@@ -341,6 +421,32 @@ pub fn resolve_for_native_with_headers(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_context(
+    profile_root: Option<&Path>,
+    session_id: Option<&str>,
+    route: &AuxiliaryRoute,
+    main_model: &str,
+    providers: &CustomProviders,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
+    native: &NativeConfig,
+    default_headers: &[(String, String)],
+) -> Option<(ChatModel, String)> {
+    let (model, label) = resolve_context_raw(
+        profile_root,
+        session_id,
+        route,
+        main_model,
+        providers,
+        definitions,
+        system_prompt,
+        native,
+        default_headers,
+    )?;
+    Some((model.with_session_scope(session_id), label))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_context_raw(
     profile_root: Option<&Path>,
     session_id: Option<&str>,
     route: &AuxiliaryRoute,

@@ -1730,6 +1730,7 @@ async fn prepare_gateway_turn_with_surfaces(
         .context("read selected profile model settings")?;
     let mut compaction = crate::compaction::policy(&config);
     compaction.archive_root = Some(profile_root.to_path_buf());
+    let native_local_trigger = Some(compaction.threshold_tokens());
     let mut custom = providers::main_route_for_profile(Some(profile_root), &config, None, None);
     let mut selected_model = config
         .model
@@ -1916,46 +1917,28 @@ async fn prepare_gateway_turn_with_surfaces(
             }
         }
         RequestedSession::Named(id) => {
-            match SqliteSession::open(profile_root.to_path_buf(), id.clone(), true).await {
-                Ok(session) => (session, true, 0),
-                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
-                    let session = SqliteSession::open(profile_root.to_path_buf(), id, false)
-                        .await
-                        .map_err(|error| {
-                            anyhow::Error::from_boxed(error).context("open gateway session")
-                        })?;
-                    (session, false, 0)
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
-                }
-            }
+            let (session, existed) = SqliteSession::open_or_create(profile_root.to_path_buf(), id)
+                .await
+                .map_err(|error| {
+                    anyhow::Error::from_boxed(error).context("open gateway session")
+                })?;
+            (session, existed, 0)
         }
         RequestedSession::Implicit(id) => {
             // A derived ID resumes its stored session. Upstream feeds the model client
             // history only, so rows already stored are skipped when loading.
-            match SqliteSession::open(profile_root.to_path_buf(), id.clone(), true).await {
-                Ok(session) => {
-                    let stored = session
-                        .load()
-                        .await
-                        .map_err(anyhow::Error::from_boxed)
-                        .context("read gateway session")?
-                        .len();
-                    (session, false, stored)
-                }
-                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
-                    let session = SqliteSession::open(profile_root.to_path_buf(), id, false)
-                        .await
-                        .map_err(|error| {
-                            anyhow::Error::from_boxed(error).context("open gateway session")
-                        })?;
-                    (session, false, 0)
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
-                }
-            }
+            let (session, _) = SqliteSession::open_or_create(profile_root.to_path_buf(), id)
+                .await
+                .map_err(|error| {
+                    anyhow::Error::from_boxed(error).context("open gateway session")
+                })?;
+            let stored = session
+                .load()
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("read gateway session")?
+                .len();
+            (session, false, stored)
         }
     };
     let session_id = session.id().to_string();
@@ -2181,7 +2164,7 @@ async fn prepare_gateway_turn_with_surfaces(
         session_scope: Some(session_id.clone()),
         native: config.native.clone(),
     };
-    let mut model = auxiliary::apply_for_native_with_headers(
+    let mut model = auxiliary::apply_for_native_with_headers_and_trigger(
         profile_root,
         Some(&session_id),
         model,
@@ -2190,6 +2173,7 @@ async fn prepare_gateway_turn_with_surfaces(
         &config.custom_providers,
         &config.native,
         &config.default_headers,
+        native_local_trigger,
     );
     if let Some(service_tier) = turn_route.and_then(|route| route.service_tier.clone()) {
         model.set_service_tier(Some(service_tier));
