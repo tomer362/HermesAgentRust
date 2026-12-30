@@ -189,14 +189,37 @@ fn load_for_create(root: &Path) -> Result<Value> {
 }
 
 fn save_store(root: &Path, store: &Value) -> Result<()> {
+    use hermes_runtime::cron_store_health;
+    let cron_dir = root.join("cron");
     with_jobs_lock(root, || {
-        let path = jobs_path(root);
-        let mut temporary = tempfile::NamedTempFile::new_in(path.parent().context("cron dir")?)?;
-        serde_json::to_writer_pretty(&mut temporary, store)?;
-        temporary.as_file_mut().write_all(b"\n")?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&path).map_err(|error| error.error)?;
-        Ok(())
+        let write = (|| -> std::io::Result<()> {
+            let path = jobs_path(root);
+            let mut temporary = tempfile::NamedTempFile::new_in(&cron_dir)?;
+            serde_json::to_writer_pretty(&mut temporary, store).map_err(std::io::Error::other)?;
+            temporary.as_file_mut().write_all(b"\n")?;
+            temporary.as_file().sync_all()?;
+            temporary.persist(&path).map_err(|error| error.error)?;
+            Ok(())
+        })();
+        match write {
+            Ok(()) => {
+                let _ = cron_store_health::note_writable(&cron_dir, cron_store_health::epoch_now());
+                Ok(())
+            }
+            Err(error) => {
+                if cron_store_health::is_unwritable_error(&error) {
+                    cron_store_health::note_write_error(
+                        &cron_dir,
+                        &error,
+                        "write",
+                        &[],
+                        cron_store_health::epoch_now(),
+                        cron_store_health::monotonic_now(),
+                    );
+                }
+                Err(error).context("write cron jobs file")
+            }
+        }
     })
 }
 

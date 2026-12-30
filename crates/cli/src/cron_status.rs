@@ -2,8 +2,8 @@
 //!
 //! Ports the store/overdue slice of upstream `hermes_cli/cron.py::cron_status`: due-run count,
 //! the active-job summary with the earliest next run (or an overdue warning), and late/catch-up
-//! dispatches. Gateway pid liveness and the emergency-stop sentinel are reported; heartbeat
-//! markers and external providers remain gaps.
+//! dispatches. Gateway pid liveness, the emergency-stop sentinel, store write-probe warnings and
+//! ticker heartbeat/success/error markers are reported; external providers remain gaps.
 
 use std::path::Path;
 
@@ -34,6 +34,16 @@ fn active_jobs(root: &Path) -> Result<Vec<Value>> {
 /// Print the local cron status. Returns an error only when the store cannot be read.
 pub fn status(root: &Path) -> Result<()> {
     println!();
+    if let Some(report) = hermes_runtime::cron_store_health::probe_report(&root.join("cron")) {
+        let error = report["error"]
+            .as_str()
+            .unwrap_or("store write probe failed");
+        println!("  ⚠ Cron store is unwritable: {error}");
+        if let Some(fix) = report["fix"].as_str() {
+            println!("    Fix: {fix}");
+        }
+        println!();
+    }
     let jobs = match active_jobs(root) {
         Ok(jobs) => jobs,
         Err(error) => {

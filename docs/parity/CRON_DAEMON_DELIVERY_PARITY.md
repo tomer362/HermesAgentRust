@@ -233,9 +233,10 @@ Follow-up depth over the opt-in cron scheduler daemon / gateway cron ticker
 
 ## Remaining gaps / parity notes
 
-- `logs_cmd::append` writes `agent.log` only; the separate upstream `errors.log`
-  WARNING+ sink for cron records is not wired in this port, and log timestamps use
-  wall-clock time rather than the fake `--now` clock (message content is deterministic).
+- `logs_cmd::append` writes `agent.log`; the WARNING+ `errors.log` sink (fixed 2 MiB, 2 backups)
+  is now written alongside it, but log timestamps use wall-clock time rather than the fake `--now`
+  clock (message content is deterministic). The separate gateway `errors.log` writer remains the
+  same CLI helper; gateway.log writers do not feed errors.log.
 - Warning-suppression policy is applied to cron failure/diagnostic delivery only; the
   broader gateway runtime diagnostics gates (`warning_notifications.py` across chat,
   CLI and API surfaces) are not ported.
@@ -253,3 +254,50 @@ Follow-up depth over the opt-in cron scheduler daemon / gateway cron ticker
   overlay is not added (the existing Windows uv-venv bootstrap and user interpreter handling
   remain). Full secret-scope hydration beyond profile dotenv + config key-name overlay remains a
   gap.
+
+## Follow-up extension: cron store health, monitoring snapshot metrics and execution events
+
+Upstream sources re-read for this extension: `cron/store_health.py`, `cron/occurrences.py`,
+`agent/monitoring/{cron_health,memory_health}.py`, `gateway/memory_status.py`, and
+`tests/monitoring/{test_cron_health_export,test_memory_health_export}.py`.
+
+- **Cron store health/degraded tracking** (`crates/runtime/src/cron_store_health.rs`):
+  `CronStoreHealth` mirrors upstream `_degraded`/`_recovered` records (entry/recovery
+  transitions, preserved outage start, call sites, distinct `(job_id, next_run_at)` skipped keys,
+  outage windows, forget-stores, probe interval throttle), `probe_store` stages a same-sized
+  temporary payload beside `jobs.json`/its symlink target and checks `jobs.json`/`.tick.lock`
+  writability across platforms with std-only I/O, and `probe_report`/`report_fields` expose the
+  cross-process status/doctor contract. `cron_list::write_jobs` and the `cronjob` tool
+  `save_store` record write failures/recovery into the process registry.
+  `hermes cron doctor` reports an unwritable store (via injectable `doctor_with_store_probe`)
+  and `hermes cron status` prints the probe warning + fix hint. Remaining gap: the CLI due scan
+  does not yet consult `dispatch_blocked` before dispatch or record due-job skip keys on failed
+  dispatch writes, and `recheck_idle`/transition listener wiring in the tick loop remains open.
+- **Cron health metrics + execution telemetry** (`crates/runtime/src/monitoring/cron_health.rs`,
+  `crates/gateway/src/monitoring.rs`): full upstream gauge vocabulary
+  (`hermes.cron.scheduler.{heartbeat_age_seconds,last_success_age_seconds,catch_up_occurrences}`,
+  `hermes.cron.jobs.{enabled,running,overdue}`, `hermes.cron.store.{writable,skipped_runs}`)
+  with injectable readers and per-group fail-open; gateway `ProfileCronHealthReader` sources
+  ticker markers, `cron/catch_up_occurrences`, `jobs.json`, the executions ledger and degraded
+  stores. `emit_execution_state` flushes terminal lifecycle events synchronously and the CLI
+  scheduler emits claimed/running/terminal/missed durable execution events onto the monitoring
+  plane. `hermes.cron.store.writable` reports 0 while any process-local tracked store is
+  degraded and `skipped_runs` sums recorded skip keys.
+- **Logging** (`crates/cli/src/logs_cmd.rs`, `crates/runtime/src/monitoring/health.rs`,
+  `crates/gateway/src/logging.rs`): `logs_cmd::append` now also appends WARNING/ERROR/CRITICAL
+  records to the upstream-style `errors.log` sink (2 MiB, 2 backups, same format/redaction,
+  best-effort). Gateway-owned warning+ log records are bridged into content-free
+  `gateway_diagnostic` monitoring events (`gateway_log_event` / `emit_gateway_log_event`
+  allowlist/classification/canonical logger name) and diagnostic OTLP log records carry the
+  source logger scope/timestamp/severity number.
+- **Memory health gauges and periodic OTLP export**:
+  `crates/runtime/src/monitoring/memory_health.rs` ports previous-exit classification, pressure
+  thresholds, heartbeat/sentinel file reads and the 1 s sampler memo; gateway snapshots append
+  memory + background gauges and `/api/status` + `/health/detailed` expose the advisory `memory`
+  block. `PeriodicExportState`/`PeriodicExporter` + gateway `PeriodicWorker` drive metric
+  (`export_interval_seconds`, min 5 s) and diagnostics snapshot
+  (`logs_export_interval_seconds`, min 5 s) ticks with bounded shutdown. OTLP/HTTP JSON adds
+  per-signal resources/scopes, event timestamps, severity numbers, log scope grouping, bounded
+  batch splitting (512) and defense-in-depth per-string redaction. See
+  `docs/parity/AGENT_OBSERVABILITY_PARITY.md` for details/tests/gaps (install-id persistence,
+  live background counts and SDK protobuf/gzip/retry details remain open).
