@@ -2672,6 +2672,11 @@ pub struct DashboardPruneQuery {
     pub source: Option<String>,
     pub started_before: Option<f64>,
     pub started_after: Option<f64>,
+    pub last_active_before: Option<f64>,
+    pub last_active_after: Option<f64>,
+    pub archived: Option<bool>,
+    pub include_pinned: bool,
+    pub lineage_tips_only: bool,
     pub title_like: Option<String>,
     pub end_reason: Option<String>,
     pub cwd_prefix: Option<String>,
@@ -2721,7 +2726,22 @@ fn prune_filter_match(
     if !query.include_archived && session.archived {
         return false;
     }
-    if session.pinned {
+    if session.pinned && !query.include_pinned {
+        return false;
+    }
+    if let Some(archived) = query.archived
+        && session.archived != archived
+    {
+        return false;
+    }
+    if let Some(bound) = query.last_active_before
+        && session.last_active >= bound
+    {
+        return false;
+    }
+    if let Some(bound) = query.last_active_after
+        && session.last_active < bound
+    {
         return false;
     }
     if let Some(days) = query.older_than_days

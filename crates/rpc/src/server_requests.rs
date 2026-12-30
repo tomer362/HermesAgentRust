@@ -326,6 +326,40 @@ impl ServerRequestRegistry {
         true
     }
 
+    /// Resolve one pending clarify request with the canonical `clarify.respond` answer
+    /// (an empty answer marks the question skipped). Returns false when the request is not open
+    /// for this session.
+    pub fn resolve_clarify(&self, session_id: &str, prompt_id: &str, answer: &str) -> bool {
+        let mut state = self.lock();
+        let qids = {
+            let Some(request) = state.open.get(prompt_id) else {
+                return false;
+            };
+            if request.method != "clarify" || request.session_id != session_id {
+                return false;
+            }
+            request.qids.clone().unwrap_or_default()
+        };
+        let value = if answer.trim().is_empty() {
+            Value::Null
+        } else {
+            Value::String(answer.to_owned())
+        };
+        let mut answers = Map::new();
+        for qid in qids {
+            answers.insert(qid, value.clone());
+        }
+        let normalized = json!({
+            "answers": Value::Object(answers),
+            "outcome": "submitted",
+        });
+        let Some(mut request) = state.open.remove(prompt_id) else {
+            return false;
+        };
+        request.settle(PromptResolution::Answered(normalized));
+        true
+    }
+
     /// Settle one open request by id without a connection identity (the
     /// `request.answer` proxy).
     pub fn answer_by_id(&self, id: &str, result: Value) -> bool {

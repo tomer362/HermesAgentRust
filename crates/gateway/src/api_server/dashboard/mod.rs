@@ -4,8 +4,9 @@
 //!
 //! This is a bounded port of upstream `hermes_cli/dashboard_auth/*`,
 //! `hermes_cli/web_routers/{status,sessions,models,config_env,tools,skills,dashboard_ui}.py`,
-//! and the gateway session routes in `gateway/platforms/api_server.py`. Remaining gaps are
-//! recorded in `crates/gateway/DASHBOARD_PARITY.md`.
+//! and the gateway session routes in `gateway/platforms/api_server.py`, plus the remaining
+//! routers slice (`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md`). Remaining gaps
+//! are recorded in `crates/gateway/DASHBOARD_PARITY.md`.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -40,6 +41,7 @@ use super::{GatewayState, validate_session_id};
 
 mod acp;
 mod actions;
+mod audio_admin;
 mod audit;
 mod browser_admin;
 mod config_admin;
@@ -54,6 +56,7 @@ mod env;
 pub(crate) mod event_relay;
 mod files_admin;
 mod fs_safety;
+mod gateway_connections_admin;
 mod git;
 mod hooks_admin;
 mod insights;
@@ -62,11 +65,16 @@ mod mcp_admin;
 mod mcp_oauth;
 mod memory;
 mod memory_runtime;
+mod messaging_admin;
+mod messaging_relay_admin;
 mod models_admin;
 mod oidc;
 mod ops;
+mod pairing_admin;
 mod plugins_admin;
+mod portal_admin;
 mod profiles_admin;
+mod profiles_extras;
 mod profiles_fanout;
 mod providers_admin;
 mod pty;
@@ -74,8 +82,12 @@ mod redact;
 mod scope;
 mod session_depth;
 mod shared_metrics;
+mod skills_hub_admin;
 mod status_admin;
+mod transfer_admin;
 mod ui_preferences;
+mod uploads_admin;
+mod webapp_access_admin;
 pub(super) use session_depth::{
     compat_bulk_delete, compat_empty_count, compat_empty_delete, compat_import,
     compat_latest_descendant, compat_mutation_snapshot, compat_owner_backfill, compat_prune,
@@ -258,6 +270,22 @@ pub(super) struct DashboardState {
     vault_runtime: Mutex<Arc<hermes_config::vault::VaultRuntime>>,
     /// Injectable preview-page transport for `vault.preview.fill`.
     vault_preview: Mutex<Arc<dyn hermes_config::vault::PreviewPageBackend>>,
+    /// Injectable Skills Hub source router factory (tests inject fake sources).
+    skills_hub_override: Mutex<Option<skills_hub_admin::SkillsHubFactory>>,
+    /// Injectable Nous Portal cloud-agents discovery client.
+    cloud_agents: Mutex<Arc<dyn portal_admin::CloudAgentsClient>>,
+    /// Pending gateway-connection OAuth PKCE flights keyed by state token.
+    gateway_oauth_flights: Arc<Mutex<HashMap<String, gateway_connections_admin::OAuthFlight>>>,
+    /// Injectable Team Gateway relay-link control seam.
+    relay_control: Mutex<Arc<dyn messaging_relay_admin::RelayControl>>,
+    /// Injectable audio/voice runtime seam.
+    audio_runtime: Mutex<Arc<dyn audio_admin::AudioRuntime>>,
+    /// In-memory TTS lease registry for `/api/audio/tts-lease`.
+    audio_leases: Mutex<audio_admin::LeaseState>,
+    /// Injectable transfer restore seam.
+    transfer_restore: Mutex<Arc<dyn transfer_admin::TransferRestore>>,
+    /// Messaging onboarding records + injectable driver.
+    messaging_admin: messaging_admin::MessagingAdminState,
 }
 
 impl DashboardState {
@@ -338,6 +366,14 @@ impl DashboardState {
             gateway_restart: Mutex::new(webhooks::default_gateway_restart_launcher()),
             vault_runtime: Mutex::new(Arc::new(hermes_config::vault::VaultRuntime::new())),
             vault_preview: Mutex::new(Arc::new(hermes_config::vault::UnavailablePreviewBackend)),
+            skills_hub_override: Mutex::default(),
+            cloud_agents: Mutex::new(Arc::new(portal_admin::HttpCloudAgentsClient)),
+            gateway_oauth_flights: Arc::new(Mutex::default()),
+            relay_control: Mutex::new(Arc::new(messaging_relay_admin::UnavailableRelayControl)),
+            audio_runtime: Mutex::new(Arc::new(audio_admin::DefaultAudioRuntime)),
+            audio_leases: Mutex::default(),
+            transfer_restore: Mutex::new(Arc::new(transfer_admin::UnavailableTransferRestore)),
+            messaging_admin: messaging_admin::MessagingAdminState::default(),
         }
     }
 
@@ -1209,6 +1245,7 @@ fn is_public_path(path: &str) -> bool {
         || path.starts_with("/assets/")
         || path.starts_with("/dashboard-plugins/")
         || path.starts_with("/api/mcp/oauth/callback/")
+        || path == "/webapp/gateway-connections/oauth/callback"
 }
 
 fn is_unsafe(method: &Method) -> bool {
@@ -2310,6 +2347,17 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(credentials_pool::router())
         .merge(hooks_admin::router())
         .merge(status_admin::router())
+        .merge(pairing_admin::router())
+        .merge(skills_hub_admin::router())
+        .merge(profiles_extras::router())
+        .merge(portal_admin::router())
+        .merge(gateway_connections_admin::router())
+        .merge(messaging_relay_admin::router())
+        .merge(messaging_admin::router())
+        .merge(uploads_admin::router())
+        .merge(audio_admin::router())
+        .merge(transfer_admin::router())
+        .merge(webapp_access_admin::router())
         .with_state(state)
 }
 
@@ -3343,6 +3391,8 @@ mod ops_tests;
 mod routes_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod slice2_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

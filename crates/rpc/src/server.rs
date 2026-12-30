@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -70,11 +70,11 @@ const DESKTOP_BACKEND_CONTRACT: u32 = 8;
 /// Concurrent in-memory live sessions kept by one gateway before idle ones are evicted.
 pub const MAX_LIVE_SESSIONS: usize = 64;
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn now_secs() -> f64 {
+pub(crate) fn now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
@@ -89,7 +89,7 @@ fn format_timestamp(seconds: f64) -> String {
         .unwrap_or_else(|| format!("{seconds:.0}"))
 }
 
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Bool(value) => *value,
         Value::Number(number) => number.as_i64().is_some_and(|value| value != 0),
@@ -103,11 +103,11 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-fn param_flag(params: &Map<String, Value>, key: &str) -> bool {
+pub(crate) fn param_flag(params: &Map<String, Value>, key: &str) -> bool {
     params.get(key).is_some_and(truthy)
 }
 
-fn param_string(params: &Map<String, Value>, key: &str) -> String {
+pub(crate) fn param_string(params: &Map<String, Value>, key: &str) -> String {
     params
         .get(key)
         .and_then(Value::as_str)
@@ -115,6 +115,10 @@ fn param_string(params: &Map<String, Value>, key: &str) -> String {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .unwrap_or_default()
+}
+
+pub(crate) fn live_running(session: &Arc<LiveSession>) -> bool {
+    lock(&session.state).running
 }
 
 fn groups_changed_rooms(
@@ -183,7 +187,7 @@ fn groups_changed_rooms(
     }
 }
 
-fn default_cwd() -> String {
+pub(crate) fn default_cwd() -> String {
     std::env::var("TERMINAL_CWD")
         .ok()
         .map(|cwd| cwd.trim().to_owned())
@@ -208,7 +212,7 @@ fn resolve_cwd(raw: &str) -> Result<String, RpcError> {
 }
 
 #[derive(Clone)]
-struct QueuedPrompt {
+pub(crate) struct QueuedPrompt {
     text: String,
     peer_id: Option<u64>,
 }
@@ -220,72 +224,87 @@ enum TurnEnd {
 }
 
 #[derive(Clone)]
-struct LiveState {
-    cwd: String,
-    source: String,
-    title: Option<String>,
-    created_at: f64,
-    last_active: f64,
-    running: bool,
-    turn_started_at: Option<f64>,
-    cancel: Option<CancellationToken>,
-    steer: Option<SteerQueue>,
-    model: Option<String>,
-    provider: Option<String>,
-    reasoning_effort: String,
-    show_reasoning: bool,
-    parent_session_id: Option<String>,
-    close_on_disconnect: bool,
-    messages: Vec<Message>,
-    queued: VecDeque<QueuedPrompt>,
-    subscribers: HashSet<u64>,
-    inflight_user: Option<String>,
-    inflight_assistant: String,
-    attached_images: Vec<String>,
+pub(crate) struct LiveState {
+    pub(crate) cwd: String,
+    pub(crate) source: String,
+    pub(crate) title: Option<String>,
+    pub(crate) created_at: f64,
+    pub(crate) last_active: f64,
+    pub(crate) running: bool,
+    pub(crate) turn_started_at: Option<f64>,
+    pub(crate) cancel: Option<CancellationToken>,
+    pub(crate) steer: Option<SteerQueue>,
+    pub(crate) model: Option<String>,
+    pub(crate) provider: Option<String>,
+    pub(crate) reasoning_effort: String,
+    pub(crate) show_reasoning: bool,
+    pub(crate) parent_session_id: Option<String>,
+    pub(crate) close_on_disconnect: bool,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) queued: VecDeque<QueuedPrompt>,
+    pub(crate) subscribers: HashSet<u64>,
+    pub(crate) inflight_user: Option<String>,
+    pub(crate) inflight_assistant: String,
+    pub(crate) attached_images: Vec<String>,
+    pub(crate) cols: u32,
+    pub(crate) subscriptions: HashMap<u64, String>,
+    pub(crate) next_subscription: u64,
 }
 
-struct LiveSession {
-    id: String,
-    state: Mutex<LiveState>,
+pub(crate) struct LiveSession {
+    pub(crate) id: String,
+    pub(crate) state: Mutex<LiveState>,
 }
 
-struct Inner {
-    profile_root: PathBuf,
-    runner: Arc<dyn TurnRunner>,
-    replay: ReplayBuffer,
-    sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
-    idempotency: Mutex<HashMap<String, (String, f64)>>,
-    peers: Mutex<HashMap<u64, Peer>>,
-    next_peer_id: AtomicU64,
-    requests: ServerRequestRegistry,
-    mcp_flows: hermes_tools::mcp::OAuthFlowRegistry,
-    mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
-    subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
-    plugin_tasks: Mutex<Vec<PluginAuxiliaryTask>>,
-    groups_broadcast_counter: AtomicU64,
-    foreign_roots: Mutex<hermes_sqlite::foreign_sessions::ForeignRoots>,
-    paste_counter: AtomicU64,
-    side_agent: Mutex<Option<Arc<dyn crate::side_agent::SideAgentRunner>>>,
-    vault_runtime: Mutex<Arc<hermes_config::vault::VaultRuntime>>,
-    vault_preview: Mutex<Arc<dyn hermes_config::vault::PreviewPageBackend>>,
-    instance_id: String,
-    authority_epoch: u64,
-    clipboard_source: Mutex<Option<Arc<dyn crate::attachments::ClipboardImageSource>>>,
-    pdf_renderer: Mutex<Option<Arc<dyn crate::attachments::PdfRenderer>>>,
-    shell_executor: Mutex<Option<Arc<dyn crate::shell::ShellExecutor>>>,
-    voice_state: Mutex<crate::voice::VoiceRuntimeState>,
-    voice_backend: Mutex<Option<Arc<dyn crate::voice::VoiceBackend>>>,
-    display_state: Mutex<crate::display::DisplayRuntimeState>,
-    display_backend: Mutex<Option<Arc<dyn crate::display::DisplayBackend>>>,
-    connector_registry: Mutex<Arc<dyn crate::connectors::ConnectorRegistry>>,
-    billing_backend: Mutex<Arc<dyn crate::billing::BillingBackend>>,
-    browser_state: Mutex<crate::browser::BrowserRuntimeState>,
-    browser_controller: Mutex<Option<Arc<dyn crate::browser::BrowserController>>>,
+pub(crate) struct Inner {
+    pub(crate) profile_root: PathBuf,
+    pub(crate) runner: Arc<dyn TurnRunner>,
+    pub(crate) replay: ReplayBuffer,
+    pub(crate) sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
+    pub(crate) idempotency: Mutex<HashMap<String, (String, f64)>>,
+    pub(crate) peers: Mutex<HashMap<u64, Peer>>,
+    pub(crate) next_peer_id: AtomicU64,
+    pub(crate) requests: ServerRequestRegistry,
+    pub(crate) mcp_flows: hermes_tools::mcp::OAuthFlowRegistry,
+    pub(crate) mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
+    pub(crate) subagents:
+        Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
+    pub(crate) plugin_tasks: Mutex<Vec<PluginAuxiliaryTask>>,
+    pub(crate) groups_broadcast_counter: AtomicU64,
+    pub(crate) foreign_roots: Mutex<hermes_sqlite::foreign_sessions::ForeignRoots>,
+    pub(crate) paste_counter: AtomicU64,
+    pub(crate) side_agent: Mutex<Option<Arc<dyn crate::side_agent::SideAgentRunner>>>,
+    pub(crate) vault_runtime: Mutex<Arc<hermes_config::vault::VaultRuntime>>,
+    pub(crate) vault_preview: Mutex<Arc<dyn hermes_config::vault::PreviewPageBackend>>,
+    pub(crate) instance_id: String,
+    pub(crate) authority_epoch: u64,
+    pub(crate) clipboard_source: Mutex<Option<Arc<dyn crate::attachments::ClipboardImageSource>>>,
+    pub(crate) pdf_renderer: Mutex<Option<Arc<dyn crate::attachments::PdfRenderer>>>,
+    pub(crate) shell_executor: Mutex<Option<Arc<dyn crate::shell::ShellExecutor>>>,
+    pub(crate) voice_state: Mutex<crate::voice::VoiceRuntimeState>,
+    pub(crate) voice_backend: Mutex<Option<Arc<dyn crate::voice::VoiceBackend>>>,
+    pub(crate) display_state: Mutex<crate::display::DisplayRuntimeState>,
+    pub(crate) display_backend: Mutex<Option<Arc<dyn crate::display::DisplayBackend>>>,
+    pub(crate) connector_registry: Mutex<Arc<dyn crate::connectors::ConnectorRegistry>>,
+    pub(crate) billing_backend: Mutex<Arc<dyn crate::billing::BillingBackend>>,
+    pub(crate) browser_state: Mutex<crate::browser::BrowserRuntimeState>,
+    pub(crate) browser_controller: Mutex<Option<Arc<dyn crate::browser::BrowserController>>>,
+    pub(crate) profile_write_lock: Mutex<()>,
+    pub(crate) delegation_paused: AtomicBool,
+    pub(crate) free_tier_state: Mutex<crate::free_tier::FreeTierState>,
+    pub(crate) free_tier_backend: Mutex<Arc<dyn crate::free_tier::FreeTierBackend>>,
+    pub(crate) shared_metrics_state: Mutex<crate::shared_metrics::SharedMetricsState>,
+    pub(crate) shared_metrics_backend: Mutex<Arc<dyn crate::shared_metrics::SharedMetricsBackend>>,
+    pub(crate) diagnostics_backend: Mutex<Arc<dyn crate::diagnostics::DiagnosticsBackend>>,
+    pub(crate) image_backend: Mutex<Arc<dyn crate::image::ImageBackend>>,
+    pub(crate) cli_executor: Mutex<Option<Arc<dyn crate::cli_ops::CliExecutor>>>,
+    pub(crate) battery_backend: Mutex<Arc<dyn crate::host::BatteryBackend>>,
+    pub(crate) env_cache: Mutex<HashMap<PathBuf, BTreeMap<String, String>>>,
 }
 
 #[derive(Clone)]
 pub struct RpcServer {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 pub(crate) struct DispatchOutcome {
@@ -359,6 +378,21 @@ impl RpcServer {
             billing_backend: Mutex::new(Arc::new(crate::billing::UnavailableBillingBackend)),
             browser_state: Mutex::new(crate::browser::BrowserRuntimeState::default()),
             browser_controller: Mutex::new(None),
+            profile_write_lock: Mutex::new(()),
+            delegation_paused: AtomicBool::new(false),
+            free_tier_state: Mutex::new(crate::free_tier::FreeTierState::default()),
+            free_tier_backend: Mutex::new(Arc::new(crate::free_tier::UnavailableFreeTierBackend)),
+            shared_metrics_state: Mutex::new(crate::shared_metrics::SharedMetricsState::default()),
+            shared_metrics_backend: Mutex::new(Arc::new(
+                crate::shared_metrics::NoopSharedMetricsBackend,
+            )),
+            diagnostics_backend: Mutex::new(Arc::new(
+                crate::diagnostics::UnavailableDiagnosticsBackend,
+            )),
+            image_backend: Mutex::new(Arc::new(crate::image::ProfileImageBackend)),
+            cli_executor: Mutex::new(None),
+            battery_backend: Mutex::new(Arc::new(crate::host::LocalBatteryBackend)),
+            env_cache: Mutex::new(HashMap::new()),
         });
         // One idle poller per server instance; a Weak keeps it from pinning the server after
         // tests/hosts drop every handle.
@@ -509,7 +543,163 @@ impl RpcServer {
         self
     }
 
-    fn auxiliary_task_client(&self, session_id: &str, task: &str) -> AuxiliaryTaskClient {
+    /// Inject the Nous free-tier provider seam used by `free_tier.*` / `billing.state`.
+    pub fn with_free_tier_backend(
+        self,
+        backend: Arc<dyn crate::free_tier::FreeTierBackend>,
+    ) -> Self {
+        *lock(&self.inner.free_tier_backend) = backend;
+        self
+    }
+
+    /// Inject the shared-metrics event sink used by `shared_metrics.*`.
+    pub fn with_shared_metrics_backend(
+        self,
+        backend: Arc<dyn crate::shared_metrics::SharedMetricsBackend>,
+    ) -> Self {
+        *lock(&self.inner.shared_metrics_backend) = backend;
+        self
+    }
+
+    /// Inject the diagnostics upload seam used by `diagnostics.share_nous`.
+    pub fn with_diagnostics_backend(
+        self,
+        backend: Arc<dyn crate::diagnostics::DiagnosticsBackend>,
+    ) -> Self {
+        *lock(&self.inner.diagnostics_backend) = backend;
+        self
+    }
+
+    /// Inject the image-generation seam used by `image.generate`.
+    pub fn with_image_backend(self, backend: Arc<dyn crate::image::ImageBackend>) -> Self {
+        *lock(&self.inner.image_backend) = backend;
+        self
+    }
+
+    /// Inject the CLI runner seam used by `cli.exec`.
+    pub fn with_cli_executor(self, executor: Arc<dyn crate::cli_ops::CliExecutor>) -> Self {
+        *lock(&self.inner.cli_executor) = Some(executor);
+        self
+    }
+
+    /// Inject the host battery source used by `system.battery`.
+    pub fn with_battery_backend(self, backend: Arc<dyn crate::host::BatteryBackend>) -> Self {
+        *lock(&self.inner.battery_backend) = backend;
+        self
+    }
+
+    pub(crate) fn profile_root_for_params(
+        &self,
+        params: &Map<String, Value>,
+    ) -> Result<PathBuf, RpcError> {
+        let profile = param_string(params, "profile");
+        crate::host::resolve_profile_root(&self.inner.profile_root, &profile).ok_or_else(|| {
+            crate::protocol::refusal_detail(
+                "profile_mismatch",
+                "profile_mismatch",
+                Some("profile"),
+                None,
+            )
+        })
+    }
+
+    pub(crate) fn profile_write_lock(&self) -> MutexGuard<'_, ()> {
+        lock(&self.inner.profile_write_lock)
+    }
+
+    pub(crate) fn inner_runner_route(&self) -> crate::backend::RouteInfo {
+        self.inner.runner.route_info()
+    }
+
+    pub(crate) fn inner_requests(&self) -> &ServerRequestRegistry {
+        &self.inner.requests
+    }
+
+    pub(crate) async fn stored_transcript_public(&self, id: &str) -> Option<Vec<Message>> {
+        self.stored_transcript(id).await
+    }
+
+    pub(crate) fn checkpoint_manager_public(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<hermes_tools::checkpoints::CheckpointManager>> {
+        self.checkpoint_manager_for(session_id)
+    }
+
+    pub(crate) fn live_sessions_snapshot(&self) -> Vec<String> {
+        lock(&self.inner.sessions).keys().cloned().collect()
+    }
+
+    pub(crate) async fn load_goal_state_public(&self, session_key: &str) -> Option<Value> {
+        self.load_goal_state(session_key).await
+    }
+
+    pub(crate) async fn load_loop_state_public(&self, session_id: &str) -> Option<LoopState> {
+        self.load_loop_state(session_id).await
+    }
+
+    pub(crate) async fn load_heartbeat_state_public(
+        &self,
+        session_id: &str,
+    ) -> Option<HeartbeatState> {
+        self.load_heartbeat_state(session_id).await
+    }
+
+    pub(crate) fn goal_manager_public(&self, session_id: &str) -> GoalManager {
+        self.goal_manager_for(session_id)
+    }
+
+    pub(crate) fn loop_manager_public(&self, session_id: &str) -> LoopManager {
+        self.loop_manager_for(session_id)
+    }
+
+    pub(crate) fn heartbeat_manager_public(&self, session_id: &str) -> HeartbeatManager {
+        self.heartbeat_manager_for(session_id)
+    }
+
+    pub(crate) async fn publish_control_update_public(&self, session_id: &str) {
+        self.publish_control_update(session_id).await;
+    }
+
+    pub(crate) fn delegation_paused_public(&self) -> bool {
+        self.inner.delegation_paused.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_delegation_paused_public(&self, paused: bool) {
+        self.inner
+            .delegation_paused
+            .store(paused, Ordering::Relaxed);
+    }
+
+    pub(crate) fn update_env_snapshot(
+        &self,
+        root: &Path,
+        values: &BTreeMap<String, String>,
+    ) -> usize {
+        let mut cache = lock(&self.inner.env_cache);
+        let previous = cache.get(root).cloned().unwrap_or_default();
+        let mut updated = 0usize;
+        let mut keys: HashSet<&String> = previous.keys().collect();
+        keys.extend(values.keys());
+        for key in keys {
+            let before = previous
+                .get(key)
+                .cloned()
+                .or_else(|| std::env::var(key).ok());
+            let after = values.get(key).cloned().or_else(|| std::env::var(key).ok());
+            if before != after {
+                updated += 1;
+            }
+        }
+        cache.insert(root.to_path_buf(), values.clone());
+        updated
+    }
+
+    pub(crate) fn auxiliary_task_client(
+        &self,
+        session_id: &str,
+        task: &str,
+    ) -> AuxiliaryTaskClient {
         AuxiliaryTaskClient::new(
             self.inner.profile_root.clone(),
             Some(session_id.to_owned()),
@@ -528,11 +718,11 @@ impl RpcServer {
         &self.inner.profile_root
     }
 
-    async fn invoke_plugin_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+    pub(crate) async fn invoke_plugin_hook(&self, name: &str, payload: Value) -> Vec<Value> {
         self.inner.runner.invoke_hook(name, payload).await
     }
 
-    async fn emit_session_open(&self, session_id: &str, platform: &str, reason: &str) {
+    pub(crate) async fn emit_session_open(&self, session_id: &str, platform: &str, reason: &str) {
         let _ = self
             .invoke_plugin_hook(
                 "on_session_open",
@@ -800,6 +990,97 @@ impl RpcServer {
             "session.branch_stored" => self.session_branch_stored(params, peer).await?,
             "session.mutate" => self.session_mutate(params, peer).await?,
             "session.compress" => self.session_compress(params).await?,
+            "session.info" => crate::session_ops::info(self, params).await?,
+            "session.transcript" => crate::session_ops::transcript(self, params).await?,
+            "session.context_breakdown" => {
+                crate::session_ops::context_breakdown(self, params).await?
+            }
+            "session.account_usage" => crate::session_ops::account_usage(self, params).await?,
+            "session.export" | "session.save" => {
+                crate::session_export::handle(self, &request.method, params).await?
+            }
+            "session.prune" => crate::session_ops::prune(self, params).await?,
+            "session.detach" => crate::session_ops::detach(self, params).await?,
+            "session.automation" => crate::session_ops::automation(self, params).await?,
+            "terminal.resize" => crate::session_ops::terminal_resize(self, params).await?,
+            "rollback.session_diff" => {
+                crate::session_ops::rollback_session_diff(self, params).await?
+            }
+            "clarify.respond" => crate::session_ops::clarify_respond(self, params).await?,
+            "command.observe" => crate::cli_ops::command_observe(self, params).await?,
+            "message.react" => {
+                let root = self.profile_root_for_params(params)?;
+                let session_id = param_string(params, "session_id");
+                crate::reactions::react(&root, &session_id, params).await?
+            }
+            "insights.get" => {
+                let root = self.profile_root_for_params(params)?;
+                crate::insights::get(&root, params).await?
+            }
+            "profiles.create" => {
+                let _guard = self.profile_write_lock();
+                crate::profiles_admin::create(&self.inner.profile_root, params)?
+            }
+            "profiles.describe" => {
+                crate::profiles_admin::describe(&self.inner.profile_root, params)?
+            }
+            "profiles.configure" => {
+                let _guard = self.profile_write_lock();
+                crate::profiles_admin::configure(&self.inner.profile_root, params)?
+            }
+            "profiles.get_asset" => {
+                crate::profiles_admin::get_asset(&self.inner.profile_root, params)?
+            }
+            "profiles.set_asset" => {
+                let _guard = self.profile_write_lock();
+                crate::profiles_admin::set_asset(&self.inner.profile_root, params)?
+            }
+            "tools.show" => crate::tools_ops::show(self, params).await?,
+            "tools.configure" => crate::tools_ops::configure(self, params).await?,
+            "reload.env" => crate::tools_ops::reload_env(self, params).await?,
+            "reload.mcp" => crate::tools_ops::reload_mcp(self, params).await?,
+            "cli.exec" => {
+                let executor = lock(&self.inner.cli_executor).clone();
+                crate::cli_ops::cli_exec(&self.inner.profile_root, params, executor).await?
+            }
+            "llm.oneshot" => {
+                let injected = lock(&self.inner.side_agent).clone();
+                crate::side_agent::llm_oneshot(self.inner.profile_root.clone(), injected, params)
+                    .await?
+            }
+            "agents.list" => crate::shell::agents_list(self.inner.runner.as_ref(), params)?,
+            "system.battery" => {
+                let backend = lock(&self.inner.battery_backend).clone();
+                crate::host::system_battery(backend.as_ref())
+            }
+            "diagnostics.share_nous" => {
+                let backend = lock(&self.inner.diagnostics_backend).clone();
+                crate::diagnostics::share_nous(&self.inner.profile_root, params, backend.as_ref())
+            }
+            "delegation.status" => {
+                crate::delegation_handoff::delegation_status(self, params).await?
+            }
+            "delegation.pause" => crate::delegation_handoff::delegation_pause(self, params).await?,
+            "handoff.request" => crate::delegation_handoff::handoff_request(self, params).await?,
+            "handoff.state" => crate::delegation_handoff::handoff_state(self, params).await?,
+            "handoff.fail" => crate::delegation_handoff::handoff_fail(self, params).await?,
+            "image.generate" => {
+                let backend = lock(&self.inner.image_backend).clone();
+                crate::image::generate(&self.inner.profile_root, params, backend.as_ref()).await?
+            }
+            "image.render" => crate::image::render(&self.inner.profile_root, params)?,
+            method if method.starts_with("free_tier.") => {
+                let root = self.profile_root_for_params(params)?;
+                let mut state = lock(&self.inner.free_tier_state);
+                let backend = lock(&self.inner.free_tier_backend).clone();
+                crate::free_tier::handle(&root, method, params, &mut state, backend.as_ref())?
+            }
+            method if method.starts_with("shared_metrics.") => {
+                let root = self.profile_root_for_params(params)?;
+                let mut state = lock(&self.inner.shared_metrics_state);
+                let backend = lock(&self.inner.shared_metrics_backend).clone();
+                crate::shared_metrics::handle(&root, method, params, &mut state, backend.as_ref())?
+            }
             "session.foreign.list" => {
                 let roots = lock(&self.inner.foreign_roots).clone();
                 crate::foreign::list(&roots, params)?
@@ -926,8 +1207,15 @@ impl RpcServer {
                     || method.starts_with("subscription.")
                     || method == "usage.bars" =>
             {
-                let backend = lock(&self.inner.billing_backend).clone();
-                crate::billing::handle(&self.inner.profile_root, method, params, backend.as_ref())?
+                let root = self.profile_root_for_params(params)?;
+                if method == "billing.state"
+                    && let Some(overridden) = crate::free_tier::billing_state_override(&root)
+                {
+                    overridden
+                } else {
+                    let backend = lock(&self.inner.billing_backend).clone();
+                    crate::billing::handle(&root, method, params, backend.as_ref())?
+                }
             }
             "rollback.list" => self.rollback_list(params).await?,
             "rollback.diff" => self.rollback_diff(params).await?,
@@ -1259,11 +1547,21 @@ impl RpcServer {
             .or_insert_with(|| peer.clone());
         let session = lock(&self.inner.sessions).get(session_id).cloned();
         if let Some(session) = session {
-            lock(&session.state).subscribers.insert(peer.id);
+            let mut state = lock(&session.state);
+            state.subscribers.insert(peer.id);
+            if !state.subscriptions.contains_key(&peer.id) {
+                state.next_subscription = state.next_subscription.saturating_add(1);
+                let token = if state.next_subscription <= 1 {
+                    format!("{}:{}", session.id, peer.id)
+                } else {
+                    format!("{}:{}:{}", session.id, peer.id, state.next_subscription)
+                };
+                state.subscriptions.insert(peer.id, token);
+            }
         }
     }
 
-    fn live_session(&self, session_id: &str) -> Option<Arc<LiveSession>> {
+    pub(crate) fn live_session(&self, session_id: &str) -> Option<Arc<LiveSession>> {
         lock(&self.inner.sessions).get(session_id).cloned()
     }
 
@@ -1294,7 +1592,10 @@ impl RpcServer {
         Ok(())
     }
 
-    fn resolve_live(&self, params: &Map<String, Value>) -> Result<Arc<LiveSession>, RpcError> {
+    pub(crate) fn resolve_live(
+        &self,
+        params: &Map<String, Value>,
+    ) -> Result<Arc<LiveSession>, RpcError> {
         let session_id = param_string(params, "session_id");
         if session_id.is_empty() {
             return Err(RpcError::new(SESSION_NOT_LIVE, "session not found"));
@@ -1305,7 +1606,7 @@ impl RpcServer {
 
     /// Resolve a live runtime id (or exact live title), else a stored id/title/prefix.
     /// Returns the resolved session key and the live record when the target is live.
-    async fn resolve_target(
+    pub(crate) async fn resolve_target(
         &self,
         target: &str,
     ) -> Result<(String, Option<Arc<LiveSession>>), RpcError> {
@@ -1374,7 +1675,7 @@ impl RpcServer {
         .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))
     }
 
-    async fn stored_transcript(&self, id: &str) -> Option<Vec<Message>> {
+    pub(crate) async fn stored_transcript(&self, id: &str) -> Option<Vec<Message>> {
         let parsed: SessionId = id.parse().ok()?;
         let rows = hermes_sqlite::session_export_messages(self.inner.profile_root.clone(), parsed)
             .await
@@ -1391,7 +1692,7 @@ impl RpcServer {
         (!messages.is_empty()).then_some(messages)
     }
 
-    fn session_info(&self, session_id: &str, state: &LiveState) -> Value {
+    pub(crate) fn session_info(&self, session_id: &str, state: &LiveState) -> Value {
         let default_route = self.inner.runner.route_info();
         let model = state
             .model
@@ -1442,6 +1743,7 @@ impl RpcServer {
         session: &LiveSession,
         resumed: Option<&str>,
         omit_messages: bool,
+        peer: Option<&Peer>,
     ) -> Value {
         let state = lock(&session.state).clone();
         let projected = project_messages(&state.messages);
@@ -1482,8 +1784,17 @@ impl RpcServer {
             .front()
             .map(|queued| json!({"user": queued.text}))
             .unwrap_or(Value::Null);
+        let subscription_id =
+            if let Some(id) = peer.and_then(|peer| state.subscriptions.get(&peer.id).cloned()) {
+                json!(id)
+            } else {
+                peer.map_or(Value::Null, |peer| {
+                    json!(format!("{}:{}", session.id, peer.id))
+                })
+            };
         json!({
             "session_id": session.id,
+            "subscription_id": subscription_id,
             "resumed": resumed,
             "message_count": message_count,
             "messages": messages,
@@ -1504,12 +1815,21 @@ impl RpcServer {
         })
     }
 
-    fn session_create_result(&self, session: &LiveSession) -> Value {
+    fn session_create_result(&self, session: &LiveSession, peer: Option<&Peer>) -> Value {
         let state = lock(&session.state).clone();
         let projected = project_messages(&state.messages);
         let todo_state = hermes_tools::todo::snapshot_from_history(&state.messages);
+        let subscription_id =
+            if let Some(id) = peer.and_then(|peer| state.subscriptions.get(&peer.id).cloned()) {
+                json!(id)
+            } else {
+                peer.map_or(Value::Null, |peer| {
+                    json!(format!("{}:{}", session.id, peer.id))
+                })
+            };
         json!({
             "session_id": session.id,
+            "subscription_id": subscription_id,
             "stored_session_id": session.id,
             "message_count": projected.len(),
             "messages": projected,
@@ -1569,7 +1889,7 @@ impl RpcServer {
                     drop(keys);
                     lock(&session.state).last_active = now;
                     self.subscribe(peer, &session_id);
-                    return Ok(self.session_create_result(&session));
+                    return Ok(self.session_create_result(&session, peer));
                 }
                 keys.remove(&idempotency_key);
             }
@@ -1670,6 +1990,13 @@ impl RpcServer {
                 inflight_user: None,
                 inflight_assistant: String::new(),
                 attached_images: Vec::new(),
+                cols: params
+                    .get("cols")
+                    .and_then(Value::as_i64)
+                    .map(|value| value.clamp(1, 10_000) as u32)
+                    .unwrap_or(80),
+                subscriptions: HashMap::new(),
+                next_subscription: 0,
             }),
         });
         self.insert_live_session(id.clone(), Arc::clone(&session))?;
@@ -1678,7 +2005,7 @@ impl RpcServer {
         }
         self.subscribe(peer, &id);
         self.emit_session_open(&id, &hook_platform, "create").await;
-        Ok(self.session_create_result(&session))
+        Ok(self.session_create_result(&session, peer))
     }
 
     async fn session_list(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -1748,7 +2075,7 @@ impl RpcServer {
             let platform = lock(&session.state).source.clone();
             self.emit_session_open(&session.id, &platform, "resume")
                 .await;
-            return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
+            return Ok(self.session_snapshot(&session, Some(&target), omit_messages, peer));
         }
         let live_by_title = {
             let sessions = lock(&self.inner.sessions);
@@ -1769,7 +2096,7 @@ impl RpcServer {
             let platform = lock(&session.state).source.clone();
             self.emit_session_open(&session.id, &platform, "resume")
                 .await;
-            return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
+            return Ok(self.session_snapshot(&session, Some(&target), omit_messages, peer));
         }
         let root = self.inner.profile_root.clone();
         let lookup_target = target.clone();
@@ -1798,7 +2125,7 @@ impl RpcServer {
             let platform = lock(&session.state).source.clone();
             self.emit_session_open(&session.id, &platform, "resume")
                 .await;
-            return Ok(self.session_snapshot(&session, Some(&target), omit_messages));
+            return Ok(self.session_snapshot(&session, Some(&target), omit_messages, peer));
         }
         let session_id: SessionId = stored_id
             .parse()
@@ -1879,13 +2206,16 @@ impl RpcServer {
                 inflight_user: None,
                 inflight_assistant: String::new(),
                 attached_images: Vec::new(),
+                cols: 80,
+                subscriptions: HashMap::new(),
+                next_subscription: 0,
             }),
         });
         self.insert_live_session(stored_id.clone(), Arc::clone(&session))?;
         self.subscribe(peer, &stored_id);
         self.emit_session_open(&stored_id, &session_platform, "resume")
             .await;
-        Ok(self.session_snapshot(&session, Some(&target), omit_messages))
+        Ok(self.session_snapshot(&session, Some(&target), omit_messages, peer))
     }
 
     async fn session_status(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -2026,7 +2356,7 @@ impl RpcServer {
         let omit_messages = param_flag(params, "omit_messages");
         lock(&session.state).last_active = now_secs();
         self.subscribe(peer, &session.id);
-        Ok(self.session_snapshot(&session, Some(&target), omit_messages))
+        Ok(self.session_snapshot(&session, Some(&target), omit_messages, peer))
     }
 
     async fn session_title(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -2424,7 +2754,7 @@ impl RpcServer {
         }))
     }
 
-    fn checkpoint_manager_for(
+    pub(crate) fn checkpoint_manager_for(
         &self,
         session_id: &str,
     ) -> Option<Arc<hermes_tools::checkpoints::CheckpointManager>> {
@@ -2984,9 +3314,13 @@ impl RpcServer {
                 row.insert("worker_session".to_owned(), Value::Null);
                 row.insert("canonical_session".to_owned(), Value::Null);
             }
-            row.insert("ui_meta_revisions".to_owned(), json!({}));
-            row.insert("ui_meta".to_owned(), Value::Null);
-            row.insert("has_avatar".to_owned(), json!(false));
+            {
+                let (ui_meta, ui_meta_revisions, has_avatar) =
+                    crate::profiles_admin::roster_ui_fields(&details.path);
+                row.insert("ui_meta_revisions".to_owned(), ui_meta_revisions);
+                row.insert("ui_meta".to_owned(), ui_meta);
+                row.insert("has_avatar".to_owned(), json!(has_avatar));
+            }
             rows.push(Value::Object(row));
         }
         Ok(json!({
@@ -4078,7 +4412,7 @@ impl RpcServer {
         })))
     }
 
-    async fn load_goal_state(&self, session_key: &str) -> Option<Value> {
+    pub(crate) async fn load_goal_state(&self, session_key: &str) -> Option<Value> {
         let root = self.inner.profile_root.clone();
         let key = format!("goal:{session_key}");
         tokio::task::spawn_blocking(move || hermes_sqlite::state_meta_get(&root, &key))
@@ -4088,7 +4422,11 @@ impl RpcServer {
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
     }
 
-    async fn save_goal_state(&self, session_key: &str, state: &Value) -> Result<(), RpcError> {
+    pub(crate) async fn save_goal_state(
+        &self,
+        session_key: &str,
+        state: &Value,
+    ) -> Result<(), RpcError> {
         let value = serde_json::to_string(state)
             .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
         hermes_sqlite::state_meta_set(
@@ -4100,7 +4438,7 @@ impl RpcServer {
         .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))
     }
 
-    fn state_store(&self) -> Arc<dyn StateMetaStore> {
+    pub(crate) fn state_store(&self) -> Arc<dyn StateMetaStore> {
         Arc::new(hermes_sqlite::SqliteStateMeta::new(
             self.inner.profile_root.clone(),
         ))
@@ -4124,7 +4462,7 @@ impl RpcServer {
         hermes_config::automation::parse_goals_max_turns(&raw)
     }
 
-    fn goal_manager_for(&self, session_id: &str) -> GoalManager {
+    pub(crate) fn goal_manager_for(&self, session_id: &str) -> GoalManager {
         GoalManager::new(
             session_id.to_owned(),
             self.state_store(),
@@ -4134,7 +4472,7 @@ impl RpcServer {
         .with_default_max_turns(self.goals_max_turns())
     }
 
-    fn loop_manager_for(&self, session_id: &str) -> LoopManager {
+    pub(crate) fn loop_manager_for(&self, session_id: &str) -> LoopManager {
         LoopManager::with_config(
             session_id.to_owned(),
             self.state_store(),
@@ -4143,7 +4481,7 @@ impl RpcServer {
         )
     }
 
-    fn heartbeat_manager_for(&self, session_id: &str) -> HeartbeatManager {
+    pub(crate) fn heartbeat_manager_for(&self, session_id: &str) -> HeartbeatManager {
         HeartbeatManager::new(
             session_id.to_owned(),
             self.state_store(),
@@ -4151,7 +4489,7 @@ impl RpcServer {
         )
     }
 
-    async fn load_loop_state(&self, session_id: &str) -> Option<LoopState> {
+    pub(crate) async fn load_loop_state(&self, session_id: &str) -> Option<LoopState> {
         let store = self.state_store();
         let session_id = session_id.to_owned();
         tokio::task::spawn_blocking(move || load_loop(&*store, &session_id))
@@ -4160,7 +4498,7 @@ impl RpcServer {
             .flatten()
     }
 
-    async fn load_heartbeat_state(&self, session_id: &str) -> Option<HeartbeatState> {
+    pub(crate) async fn load_heartbeat_state(&self, session_id: &str) -> Option<HeartbeatState> {
         let store = self.state_store();
         let session_id = session_id.to_owned();
         tokio::task::spawn_blocking(move || load_heartbeat(&*store, &session_id))
@@ -4176,7 +4514,7 @@ impl RpcServer {
         Self::goal_control_snapshot(goal.as_ref(), loops.as_ref(), heartbeat.as_ref())
     }
 
-    async fn publish_control_update(&self, session_id: &str) {
+    pub(crate) async fn publish_control_update(&self, session_id: &str) {
         let control = self.control_snapshot_for(session_id).await;
         if control
             .get("revision")
@@ -6127,6 +6465,9 @@ impl RpcServer {
                 inflight_user: None,
                 inflight_assistant: String::new(),
                 attached_images: Vec::new(),
+                cols: 80,
+                subscriptions: HashMap::new(),
+                next_subscription: 0,
             }),
         });
         self.insert_live_session(session.id.clone(), Arc::clone(&session))?;
@@ -7111,7 +7452,7 @@ impl RpcServer {
             .show_for_platform(Some("tui"))
     }
 
-    async fn busy_input_mode(&self) -> String {
+    pub(crate) async fn busy_input_mode(&self) -> String {
         let root = self.inner.profile_root.clone();
         tokio::task::spawn_blocking(move || {
             let raw = hermes_config::profile_config::read_config(&root).unwrap_or_default();
@@ -7605,7 +7946,7 @@ impl RpcServer {
         texts
     }
 
-    fn emit(&self, session_id: &str, event: &str, payload: Option<Value>) {
+    pub(crate) fn emit(&self, session_id: &str, event: &str, payload: Option<Value>) {
         let mut frame = event_frame(event, Some(session_id), payload);
         self.inner.replay.stamp_event(&mut frame);
         let subscriber_ids: Vec<u64> = {
@@ -8661,7 +9002,7 @@ fn coerce_seed_messages(params: &Map<String, Value>) -> Result<Vec<Message>, Rpc
     Ok(messages)
 }
 
-fn project_messages(messages: &[Message]) -> Vec<Value> {
+pub(crate) fn project_messages(messages: &[Message]) -> Vec<Value> {
     let mut projected = Vec::new();
     let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
     for message in messages {
@@ -8709,7 +9050,7 @@ fn project_messages(messages: &[Message]) -> Vec<Value> {
     projected
 }
 
-fn toolset_label(name: &str) -> &'static str {
+pub(crate) fn toolset_label(name: &str) -> &'static str {
     match name {
         "todo" => "Task list",
         "clarify" => "Clarifying questions",
@@ -8735,7 +9076,7 @@ fn toolset_label(name: &str) -> &'static str {
     }
 }
 
-fn enabled_toolset_names(raw: &str, platform: &str) -> Vec<String> {
+pub(crate) fn enabled_toolset_names(raw: &str, platform: &str) -> Vec<String> {
     let defaults: Vec<String> = hermes_tools::dispatcher::platform_default_toolsets("", platform)
         .unwrap_or_default()
         .into_iter()
@@ -9476,6 +9817,122 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "vault.add" => Some(&["profile", "kind", "label", "origin", "secret"]),
         "vault.remove" => Some(&["profile", "id"]),
         "vault.preview.fill" => Some(&["profile", "handle", "target"]),
+        "session.info" => Some(&["session_id"]),
+        "session.transcript" => Some(&[
+            "session_id",
+            "profile",
+            "subagent_id",
+            "cursor",
+            "limit",
+            "order",
+            "inline_images",
+        ]),
+        "session.context_breakdown" => Some(&["session_id", "profile"]),
+        "session.account_usage" => Some(&["session_id"]),
+        "session.export" => Some(&["session_id", "profile", "format", "redact"]),
+        "session.save" => Some(&["session_id", "profile"]),
+        "session.prune" => Some(&["filters", "never_active_days"]),
+        "session.detach" => Some(&["session_id", "subscription_id", "end_reason"]),
+        "session.automation" => Some(&["session_id", "profile", "kind", "call", "args", "kwargs"]),
+        "terminal.resize" => Some(&["session_id", "cols"]),
+        "rollback.session_diff" => Some(&["session_id", "profile"]),
+        "clarify.respond" => Some(&["session_id", "execution_generation", "prompt_id", "answer"]),
+        "command.observe" => Some(&["session_id", "name", "arg", "profile"]),
+        "message.react" => Some(&[
+            "session_id",
+            "profile",
+            "row_id",
+            "newest_role",
+            "emoji",
+            "author",
+        ]),
+        "insights.get" => Some(&["days", "profile"]),
+        "profiles.create" => Some(&[
+            "profile",
+            "name",
+            "description",
+            "clone_from",
+            "clone_all",
+            "clone_channels",
+            "no_skills",
+            "no_alias",
+            "soul",
+            "model",
+            "provider",
+            "share_auth",
+            "mirror_credentials",
+            "clone_config",
+            "sync_imports",
+            "report",
+        ]),
+        "profiles.describe" => Some(&["profile", "name"]),
+        "profiles.configure" => Some(&[
+            "profile",
+            "name",
+            "ui_meta",
+            "ui_meta_expected_revisions",
+            "soul",
+            "description",
+            "model",
+            "provider",
+            "confirm_expensive_model",
+            "disabled_skills",
+            "enabled_toolsets",
+            "enabled_mcp_servers",
+        ]),
+        "profiles.set_asset" => Some(&["profile", "name", "asset", "data", "clear"]),
+        "profiles.get_asset" => Some(&["profile", "name", "asset"]),
+        "tools.show" => Some(&["session_id"]),
+        "tools.configure" => Some(&["action", "names", "session_id", "profile"]),
+        "reload.env" => Some(&["session_id", "profile"]),
+        "reload.mcp" => Some(&["session_id", "confirm", "always", "rev"]),
+        "llm.oneshot" => Some(&[
+            "template",
+            "instructions",
+            "input",
+            "variables",
+            "task",
+            "temperature",
+            "max_tokens",
+            "session_id",
+            "profile",
+        ]),
+        "cli.exec" => Some(&["argv", "timeout", "profile"]),
+        "agents.list" => Some(&["profile"]),
+        "system.battery" => Some(&["profile"]),
+        "diagnostics.share_nous" => Some(&["error_context", "extra_files", "log_lines"]),
+        "delegation.status" => Some(&["profile"]),
+        "delegation.pause" => Some(&["profile", "paused"]),
+        "handoff.request" => Some(&["session_id", "profile", "platform"]),
+        "handoff.state" => Some(&["session_id", "profile"]),
+        "handoff.fail" => Some(&["session_id", "profile", "error"]),
+        "image.generate" => Some(&["prompt", "aspect_ratio", "probe", "max_bytes"]),
+        "image.render" => Some(&["path", "cols", "rows", "graphics", "terminal"]),
+        "free_tier.status" | "free_tier.provision" | "free_tier.ack_notice" => Some(&["profile"]),
+        "free_tier.claim_nudge" => Some(&["profile", "kind"]),
+        "free_tier.challenge_result" => Some(&["profile", "url", "attempt", "outcome"]),
+        "shared_metrics.status" => Some(&["profile"]),
+        "shared_metrics.set" => Some(&["profile", "enabled", "send", "first_run"]),
+        "shared_metrics.slash_command" => Some(&["profile", "command", "session_id"]),
+        "shared_metrics.startup_latency" => {
+            Some(&["profile", "elapsed_ms", "surface", "launch_id"])
+        }
+        "shared_metrics.update_run" => Some(&[
+            "profile",
+            "outcome",
+            "failed_stage",
+            "mechanism",
+            "duration_ms",
+            "from_commit_date",
+        ]),
+        "shared_metrics.desktop_feature_use" => Some(&["profile", "area"]),
+        "shared_metrics.desktop_friction" => Some(&["profile", "kind", "detail"]),
+        "shared_metrics.desktop_onboarding" => Some(&["profile", "step", "event"]),
+        "shared_metrics.desktop_dislike" => Some(&["profile", "signal", "target", "setting"]),
+        "shared_metrics.desktop_daily" => {
+            Some(&["profile", "day", "bot_count", "modes", "actions"])
+        }
+        "shared_metrics.desktop_long_frames" => Some(&["profile", "day", "frames", "visible_ms"]),
         method if method.starts_with("groups.") => crate::groups::allowed_keys(method),
         "prompt.submit" => Some(&[
             "session_id",

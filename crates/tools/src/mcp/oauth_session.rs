@@ -7,7 +7,7 @@
 //! Sessions are owned by `(profile, server)` so one profile cannot poll or cancel another's
 //! flow; tokens are persisted by the shared `TokenStorage` only on a successful grant.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -24,10 +24,13 @@ use super::content::sanitize_error;
 use super::oauth::{
     self, AuthorizationPrompt, AuthorizationPromptFn, PasteCallbackFn, TokenStorage, now_unix,
 };
+use super::oauth_flow_store::{FileOAuthFlowStore, OAuthFlowRecord, OAuthFlowStore};
 
 pub const FLOW_TTL_SECS: f64 = 900.0;
 pub const MAX_PENDING_FLOWS: usize = 12;
 const AUTH_URL_TIMEOUT: Duration = Duration::from_secs(30);
+const INTERRUPTED_FLOW_ERROR: &str =
+    "OAuth flow was interrupted before completion; start a new login";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowStatus {
@@ -51,7 +54,9 @@ impl FlowStatus {
 }
 
 struct FlowEntry {
+    flow_id: String,
     server_name: String,
+    profile_home: PathBuf,
     profile_key: PathBuf,
     auth_url: Mutex<Option<String>>,
     status: Mutex<FlowStatus>,
@@ -60,6 +65,7 @@ struct FlowEntry {
     task: Mutex<Option<JoinHandle<()>>>,
     snapshot: BTreeMap<String, Vec<u8>>,
     storage: TokenStorage,
+    store: Arc<dyn OAuthFlowStore>,
 }
 
 impl FlowEntry {
@@ -108,6 +114,31 @@ impl FlowEntry {
                 .is_some_and(|task| !task.is_finished())
     }
 
+    fn record(&self) -> OAuthFlowRecord {
+        let status = self.status();
+        let error_message = match &status {
+            FlowStatus::Error(message) => Some(message.clone()),
+            _ => None,
+        };
+        OAuthFlowRecord {
+            flow_id: self.flow_id.clone(),
+            server_name: self.server_name.clone(),
+            status: status.as_str().to_owned(),
+            authorization_url: self
+                .auth_url
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            error_message,
+            created_at: self.created_at,
+            updated_at: now_unix(),
+        }
+    }
+
+    fn persist(&self) {
+        let _ = self.store.save(&self.profile_home, &self.record());
+    }
+
     fn expected_state(&self) -> Option<String> {
         let authorization_url = self
             .auth_url
@@ -123,6 +154,7 @@ impl FlowEntry {
 
 struct FlowTable {
     flows: Mutex<HashMap<String, Arc<FlowEntry>>>,
+    hydrated: Mutex<HashSet<PathBuf>>,
 }
 
 impl Drop for FlowTable {
@@ -135,30 +167,33 @@ impl Drop for FlowTable {
         );
         for entry in flows.into_values() {
             if entry.status().is_pending() {
+                entry.set_error_if_pending(INTERRUPTED_FLOW_ERROR);
                 entry.abort_and_restore();
+                entry.persist();
             }
         }
     }
 }
 
-/// Process-local registry of session-backed OAuth flows. Shared by gateway RPC handlers;
-/// each profile/server pair has at most one active flow.
+/// Session-backed registry of OAuth flows with durable record snapshots. Shared by gateway RPC
+/// handlers; each profile/server pair has at most one active flow. Terminal snapshots survive a
+/// restart through the injected [`OAuthFlowStore`], while pre-restart pending flows hydrate as
+/// interrupted errors and can never accept a callback.
 #[derive(Clone)]
 pub struct OAuthFlowRegistry {
     table: Arc<FlowTable>,
     ttl_secs: f64,
     max_pending: usize,
+    store: Arc<dyn OAuthFlowStore>,
 }
 
 impl Default for OAuthFlowRegistry {
     fn default() -> Self {
-        Self {
-            table: Arc::new(FlowTable {
-                flows: Mutex::new(HashMap::new()),
-            }),
-            ttl_secs: FLOW_TTL_SECS,
-            max_pending: MAX_PENDING_FLOWS,
-        }
+        Self::with_limits_and_store(
+            FLOW_TTL_SECS,
+            MAX_PENDING_FLOWS,
+            Arc::new(FileOAuthFlowStore::new()),
+        )
     }
 }
 
@@ -167,14 +202,30 @@ impl OAuthFlowRegistry {
         Self::default()
     }
 
+    /// Use an injectable flow-record store with the default TTL/cap.
+    pub fn with_store(store: Arc<dyn OAuthFlowStore>) -> Self {
+        Self::with_limits_and_store(FLOW_TTL_SECS, MAX_PENDING_FLOWS, store)
+    }
+
     /// Test/tightened construction with explicit TTL and pending cap.
     pub fn with_limits(ttl_secs: f64, max_pending: usize) -> Self {
+        Self::with_limits_and_store(ttl_secs, max_pending, Arc::new(FileOAuthFlowStore::new()))
+    }
+
+    /// Test/tightened construction with explicit TTL, pending cap and injectable storage.
+    pub fn with_limits_and_store(
+        ttl_secs: f64,
+        max_pending: usize,
+        store: Arc<dyn OAuthFlowStore>,
+    ) -> Self {
         Self {
             table: Arc::new(FlowTable {
                 flows: Mutex::new(HashMap::new()),
+                hydrated: Mutex::new(HashSet::new()),
             }),
             ttl_secs,
             max_pending,
+            store,
         }
     }
 
@@ -187,7 +238,7 @@ impl OAuthFlowRegistry {
 
     fn gc(&self) {
         let cutoff = now_unix() - self.ttl_secs;
-        let expired: Vec<Arc<FlowEntry>> = {
+        let expired: Vec<(String, Arc<FlowEntry>)> = {
             let mut flows = self.flows();
             let keys: Vec<String> = flows
                 .iter()
@@ -195,12 +246,93 @@ impl OAuthFlowRegistry {
                 .map(|(key, _)| key.clone())
                 .collect();
             keys.into_iter()
-                .filter_map(|key| flows.remove(&key))
+                .filter_map(|key| flows.remove(&key).map(|entry| (key, entry)))
                 .collect()
         };
-        for entry in expired {
+        for (key, entry) in expired {
             if entry.status().is_pending() {
                 entry.abort_and_restore();
+            }
+            let _ = self.store.remove(&entry.profile_home, &key);
+        }
+    }
+
+    /// Load persisted flow snapshots for a profile once per registry instance. Terminal records
+    /// (approved/error) are restored so status polling keeps working across restarts; a record
+    /// still marked pending was interrupted by the restart and is converted to a fail-closed
+    /// error with its old authorization URL dropped (its in-memory PKCE/callback state is gone).
+    fn hydrate_profile(&self, profile_home: &Path) {
+        let key = profile_key(profile_home);
+        {
+            let mut hydrated = self
+                .table
+                .hydrated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !hydrated.insert(key.clone()) {
+                return;
+            }
+        }
+        let records = match self.store.load(profile_home) {
+            Ok(records) => records,
+            Err(_) => {
+                self.table
+                    .hydrated
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                return;
+            }
+        };
+        let cutoff = now_unix() - self.ttl_secs;
+        for record in records {
+            if record.validate().is_err() {
+                let _ = self.store.remove(profile_home, &record.flow_id);
+                continue;
+            }
+            if record.created_at < cutoff {
+                let _ = self.store.remove(profile_home, &record.flow_id);
+                continue;
+            }
+            let mut flows = self.flows();
+            if flows.contains_key(&record.flow_id) {
+                continue;
+            }
+            let interrupted = record.status == "pending";
+            let status = match record.status.as_str() {
+                "approved" => FlowStatus::Approved,
+                "error" => FlowStatus::Error(
+                    record
+                        .error_message
+                        .clone()
+                        .filter(|message| !message.trim().is_empty())
+                        .unwrap_or_else(|| "MCP OAuth flow failed".to_owned()),
+                ),
+                _ => FlowStatus::Error(INTERRUPTED_FLOW_ERROR.to_owned()),
+            };
+            let auth_url = if interrupted {
+                None
+            } else {
+                record.authorization_url.clone()
+            };
+            let entry = Arc::new(FlowEntry {
+                flow_id: record.flow_id.clone(),
+                server_name: record.server_name.clone(),
+                profile_home: profile_home.to_path_buf(),
+                profile_key: key.clone(),
+                auth_url: Mutex::new(auth_url),
+                status: Mutex::new(status),
+                created_at: record.created_at,
+                callback_tx: Mutex::new(None),
+                task: Mutex::new(None),
+                snapshot: BTreeMap::new(),
+                storage: TokenStorage::new(record.server_name.clone(), Some(profile_home)),
+                store: Arc::clone(&self.store),
+            });
+            flows.insert(record.flow_id.clone(), Arc::clone(&entry));
+            drop(flows);
+            if interrupted {
+                entry.persist();
             }
         }
     }
@@ -317,7 +449,9 @@ impl OAuthFlowRegistry {
         });
 
         let entry = Arc::new(FlowEntry {
+            flow_id: session_id.clone(),
             server_name: server_name.to_owned(),
+            profile_home: profile_home.to_path_buf(),
             profile_key,
             auth_url: Mutex::new(None),
             status: Mutex::new(FlowStatus::Pending),
@@ -326,8 +460,10 @@ impl OAuthFlowRegistry {
             task: Mutex::new(None),
             snapshot: snapshot.clone(),
             storage: storage.clone(),
+            store: Arc::clone(&self.store),
         });
         self.flows().insert(session_id.clone(), Arc::clone(&entry));
+        entry.persist();
 
         let task_entry = Arc::clone(&entry);
         let task_storage = storage.clone();
@@ -347,22 +483,27 @@ impl OAuthFlowRegistry {
             .await;
             match outcome {
                 Ok(_) => {
-                    let mut status = task_entry
-                        .status
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if status.is_pending() {
-                        *status = if task_storage.has_cached_tokens() {
-                            FlowStatus::Approved
-                        } else {
-                            FlowStatus::Error(
-                                "OAuth flow finished without obtaining a token".to_owned(),
-                            )
-                        };
+                    {
+                        let mut status = task_entry
+                            .status
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if status.is_pending() {
+                            *status = if task_storage.has_cached_tokens() {
+                                FlowStatus::Approved
+                            } else {
+                                FlowStatus::Error(
+                                    "OAuth flow finished without obtaining a token".to_owned(),
+                                )
+                            };
+                        }
                     }
+                    task_entry.persist();
                 }
                 Err(error) => {
-                    task_entry.set_error_if_pending(sanitize_error(&error));
+                    if task_entry.set_error_if_pending(sanitize_error(&error)) {
+                        task_entry.persist();
+                    }
                 }
             }
         });
@@ -378,13 +519,17 @@ impl OAuthFlowRegistry {
                     FlowStatus::Error(message) => message,
                     _ => "MCP OAuth flow failed before authorization".to_owned(),
                 };
+                entry.set_error_if_pending(message.clone());
                 entry.abort_and_restore();
                 self.flows().remove(&session_id);
+                let _ = self.store.remove(profile_home, &session_id);
                 return Err(message);
             }
             Err(_) => {
+                entry.set_error_if_pending("Timed out waiting for MCP authorization URL");
                 entry.abort_and_restore();
                 self.flows().remove(&session_id);
+                let _ = self.store.remove(profile_home, &session_id);
                 return Err("Timed out waiting for MCP authorization URL".to_owned());
             }
         };
@@ -393,6 +538,7 @@ impl OAuthFlowRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(prompt.authorization_url.clone());
+        entry.persist();
         Ok(FlowStart {
             session_id,
             auth_url: prompt.authorization_url,
@@ -407,6 +553,7 @@ impl OAuthFlowRegistry {
         session_id: &str,
     ) -> Result<Arc<FlowEntry>, String> {
         self.gc();
+        self.hydrate_profile(profile_home);
         let entry = self
             .flows()
             .get(session_id)
@@ -474,6 +621,7 @@ impl OAuthFlowRegistry {
     /// the flow is unknown, expired, or owned by another profile.
     pub fn cancel_flow_by_id(&self, profile_home: &Path, session_id: &str) -> Option<Value> {
         self.gc();
+        self.hydrate_profile(profile_home);
         let entry = self.flows().get(session_id).cloned()?;
         if entry.profile_key != profile_key(profile_home) {
             return None;
@@ -489,6 +637,7 @@ impl OAuthFlowRegistry {
         session_id: &str,
     ) -> Result<Value, String> {
         self.gc();
+        self.hydrate_profile(profile_home);
         let entry = self
             .flows()
             .get(session_id)
@@ -513,6 +662,7 @@ impl OAuthFlowRegistry {
         iss: Option<&str>,
     ) -> Result<Value, CallbackDeliveryError> {
         self.gc();
+        self.hydrate_profile(profile_home);
         let profile_key = profile_key(profile_home);
         let entry = {
             let flows = self.flows();
@@ -654,6 +804,7 @@ fn cancel_entry(entry: &Arc<FlowEntry>) -> Value {
             *status = FlowStatus::Error("OAuth cancelled by user".to_owned());
             drop(status);
             entry.abort_and_restore();
+            entry.persist();
             json!({
                 "ok": true,
                 "status": "error",
