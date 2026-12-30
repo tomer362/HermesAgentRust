@@ -1046,6 +1046,80 @@ async fn mcp_event_control_and_dynamic_routes() {
     assert!(routes.get(route_name).is_none());
 }
 
+#[tokio::test]
+async fn mcp_event_terminated_delivers_bounded_notice_and_drops_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let route_name = "mcp-feed";
+    std::fs::write(
+        dir.path().join(DYNAMIC_ROUTES_FILENAME),
+        json!({
+            route_name: {
+                "secret": INSECURE_NO_AUTH,
+                "deliver": "telegram",
+                "deliver_extra": {"chat_id": "42"},
+                "prompt": "Event {eventId}: {data.feed_id}",
+                "mcp_event": {"server": "ambush", "name": "feed.created"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(MCP_STATE_FILENAME),
+        json!({route_name: {"cursor": "c-1"}}).to_string(),
+    )
+    .unwrap();
+    let platform = WebhookPlatform::new(webhook_config(
+        json!({}),
+        json!({"profile_root": dir.path()}),
+    ))
+    .unwrap();
+    let messenger = Arc::new(GatewayMessenger::new());
+    let telegram = Arc::new(RecordingPlatform {
+        id: PlatformId::new("telegram"),
+        sent: Mutex::default(),
+    });
+    messenger.register(telegram.clone());
+    platform.attach_messenger(messenger);
+    let inner = Arc::clone(&platform.inner);
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Request-ID", "term-1".parse().unwrap());
+    let body = json!({
+        "type": "terminated",
+        "error": {"code": -32024, "message": "revoked token=secret-value"}
+    })
+    .to_string();
+    let response = handle_webhook(
+        inner,
+        None,
+        route_name.to_owned(),
+        headers,
+        Bytes::from(body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_body(response).await,
+        json!({"status": "terminated"})
+    );
+    let sent = telegram.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "42");
+    assert!(
+        sent[0].1.starts_with(
+            "MCP server 'ambush' ended the subscription to 'feed.created': revoked [REDACTED] (code -32024)."
+        ),
+        "{}",
+        sent[0].1
+    );
+    assert!(sent[0].1.contains("Subscribe again"));
+    drop(sent);
+    let routes = std::fs::read_to_string(dir.path().join(DYNAMIC_ROUTES_FILENAME)).unwrap();
+    assert!(!routes.contains(route_name), "{routes}");
+    let state = std::fs::read_to_string(dir.path().join(MCP_STATE_FILENAME)).unwrap_or_default();
+    assert!(!state.contains(route_name), "{state}");
+}
+
 async fn response_body(response: Response) -> Value {
     let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
