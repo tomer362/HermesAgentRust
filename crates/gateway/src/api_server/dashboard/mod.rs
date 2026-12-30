@@ -5,8 +5,9 @@
 //! This is a bounded port of upstream `hermes_cli/dashboard_auth/*`,
 //! `hermes_cli/web_routers/{status,sessions,models,config_env,tools,skills,dashboard_ui}.py`,
 //! and the gateway session routes in `gateway/platforms/api_server.py`, plus the remaining
-//! routers slices (`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md` and
-//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`). Remaining gaps
+//! routers slices (`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md`,
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md` and
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`). Remaining gaps
 //! are recorded in `crates/gateway/DASHBOARD_PARITY.md`.
 
 use std::collections::{HashMap, VecDeque};
@@ -65,6 +66,7 @@ mod hooks_admin;
 mod import_admin;
 mod insights;
 mod logs;
+mod managed_files_admin;
 mod mcp_admin;
 mod mcp_oauth;
 mod memory;
@@ -300,6 +302,18 @@ pub(super) struct DashboardState {
     transfer_restore: Mutex<Arc<dyn transfer_admin::TransferRestore>>,
     /// Messaging onboarding records + injectable driver.
     messaging_admin: messaging_admin::MessagingAdminState,
+    /// Injectable `gh` CLI seam for git auth/ship-info/PR routes.
+    gh_runner: Mutex<Arc<dyn git::GhRunner>>,
+    /// Cached `/api/git/gh-auth` probe payload + timestamp.
+    gh_auth_cache: Mutex<Option<(Instant, Value)>>,
+    /// Injectable agent-plugin install/update/activate seam.
+    agent_plugin_driver: Mutex<Arc<dyn plugins_admin::AgentPluginDriver>>,
+    /// File-browser download/stream tickets (in-memory, path/query-bound).
+    file_tickets: Mutex<HashMap<String, managed_files_admin::FileTicket>>,
+    /// Optional test/embedder override for the managed files root.
+    managed_files_root: Mutex<Option<std::path::PathBuf>>,
+    /// Injectable media proxy fetch seam (`/api/media/proxy`).
+    media_fetcher: Mutex<Arc<dyn managed_files_admin::MediaProxyFetcher>>,
 }
 
 impl DashboardState {
@@ -393,7 +407,100 @@ impl DashboardState {
             audio_leases: Mutex::default(),
             transfer_restore: Mutex::new(Arc::new(transfer_admin::UnavailableTransferRestore)),
             messaging_admin: messaging_admin::MessagingAdminState::default(),
+            gh_runner: Mutex::new(git::default_gh_runner()),
+            gh_auth_cache: Mutex::default(),
+            agent_plugin_driver: Mutex::new(plugins_admin::default_agent_plugin_driver()),
+            file_tickets: Mutex::default(),
+            managed_files_root: Mutex::default(),
+            media_fetcher: Mutex::new(managed_files_admin::default_media_proxy_fetcher()),
         }
+    }
+
+    pub(in crate::api_server::dashboard) fn gh_runner(&self) -> Arc<dyn git::GhRunner> {
+        self.gh_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_gh_runner(&self, runner: Arc<dyn git::GhRunner>) {
+        *self
+            .gh_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runner;
+    }
+
+    pub(in crate::api_server::dashboard) fn gh_auth_cache(
+        &self,
+    ) -> &Mutex<Option<(Instant, Value)>> {
+        &self.gh_auth_cache
+    }
+
+    pub(in crate::api_server::dashboard) fn agent_plugin_driver(
+        &self,
+    ) -> Arc<dyn plugins_admin::AgentPluginDriver> {
+        self.agent_plugin_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_agent_plugin_driver(
+        &self,
+        driver: Arc<dyn plugins_admin::AgentPluginDriver>,
+    ) {
+        *self
+            .agent_plugin_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = driver;
+    }
+
+    pub(in crate::api_server::dashboard) fn file_tickets(
+        &self,
+    ) -> &Mutex<HashMap<String, managed_files_admin::FileTicket>> {
+        &self.file_tickets
+    }
+
+    pub(in crate::api_server::dashboard) fn managed_files_root_override(
+        &self,
+    ) -> Option<std::path::PathBuf> {
+        self.managed_files_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_managed_files_root(
+        &self,
+        root: Option<std::path::PathBuf>,
+    ) {
+        *self
+            .managed_files_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = root;
+    }
+
+    pub(in crate::api_server::dashboard) fn media_fetcher(
+        &self,
+    ) -> Arc<dyn managed_files_admin::MediaProxyFetcher> {
+        self.media_fetcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_media_fetcher(
+        &self,
+        fetcher: Arc<dyn managed_files_admin::MediaProxyFetcher>,
+    ) {
+        *self
+            .media_fetcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fetcher;
     }
 
     pub(super) fn vault_runtime(&self) -> Arc<hermes_config::vault::VaultRuntime> {
@@ -1741,6 +1848,15 @@ pub(super) async fn gate(
     if is_public_path(&path) {
         return security_headers(next.run(request).await, &path);
     }
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        && managed_files_admin::redeem_file_ticket(
+            &state.dashboard,
+            request.method(),
+            request.uri(),
+        )
+    {
+        return security_headers(next.run(request).await, &path);
+    }
     match authenticate(&state.dashboard, request.headers()) {
         AuthOutcome::Authenticated(principal) => {
             if principal.via_cookie
@@ -2467,6 +2583,7 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(delegation_admin::router())
         .merge(desktop_plugins::router())
         .merge(files_admin::router())
+        .merge(managed_files_admin::router())
         .merge(credentials_pool::router())
         .merge(hooks_admin::router())
         .merge(status_admin::router())
@@ -3525,6 +3642,8 @@ mod session_tests;
 mod slice2_tests;
 #[cfg(test)]
 mod slice3_tests;
+#[cfg(test)]
+mod slice4_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

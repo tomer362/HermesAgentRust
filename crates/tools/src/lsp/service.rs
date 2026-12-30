@@ -12,11 +12,12 @@ use serde_json::{Value, json};
 use similar::{DiffOp, TextDiff};
 
 use super::client::{DIAGNOSTICS_DOCUMENT_WAIT, LspClient, as_disk_read, diagnostic_key};
+use super::install::{InstallEnv, LspInstaller};
 use super::protocol::RpcError;
 use super::reporter::{format_lsp_block, report_for_file};
 use super::servers::{
     LspConfig, ServerConfig, ServerDef, builtin_servers, custom_servers, find_server_for_file,
-    hermes_home, language_id_for, load_lsp_config, spawn_command,
+    hermes_home, language_id_for, load_lsp_config, spawn_command_with_installer,
 };
 use super::workspace::{
     expand_tilde, is_trusted_workspace, normalize_path_buf, operator_workspace_roots,
@@ -312,7 +313,14 @@ impl LspService {
     }
 
     fn spawn_client(&self, target: &Target) -> Result<LspClient, RpcError> {
-        let Some(command) = spawn_command(&target.server, &target.config) else {
+        let installer = LspInstaller::new(InstallEnv::from_lsp_config(
+            hermes_home(),
+            &self.config.install_strategy,
+            &self.config.package_manager,
+        ));
+        let Some(command) =
+            spawn_command_with_installer(&target.server, &target.config, &installer)
+        else {
             return Err(RpcError::Protocol(format!(
                 "LSP server {} binary not found",
                 target.server.server_id

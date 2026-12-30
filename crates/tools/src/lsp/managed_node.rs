@@ -62,7 +62,11 @@ fn fact_dirs(store: &Path, fact: &Value) -> Vec<PathBuf> {
 
 /// Managed Node/npm PATH directories from PM's installed facts.
 pub fn managed_node_dirs() -> Vec<PathBuf> {
-    let store = store_root();
+    managed_node_dirs_in(&store_root())
+}
+
+/// Managed Node/npm PATH directories from an explicit PM store root.
+pub fn managed_node_dirs_in(store: &Path) -> Vec<PathBuf> {
     let Ok(source) = fs::read_to_string(store.join("facts.json")) else {
         return Vec::new();
     };
@@ -81,7 +85,7 @@ pub fn managed_node_dirs() -> Vec<PathBuf> {
         if fact.get("entry").is_none() && fact.get("env").is_none() {
             continue;
         }
-        for dir in fact_dirs(&store, fact) {
+        for dir in fact_dirs(store, fact) {
             if !dirs.contains(&dir) {
                 dirs.push(dir);
             }

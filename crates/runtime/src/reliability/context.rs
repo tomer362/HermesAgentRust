@@ -133,6 +133,233 @@ impl ContextBreakdown {
     }
 }
 
+/// One context/instruction file considered for the system prompt, mirroring upstream
+/// `context_file_sources.py`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextFileSource {
+    pub label: String,
+    pub path: String,
+    pub chars: u64,
+    pub est_tokens: u64,
+    pub loaded: bool,
+    pub status: &'static str,
+}
+
+impl ContextFileSource {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "label": self.label,
+            "path": self.path,
+            "chars": self.chars,
+            "est_tokens": self.est_tokens,
+            "loaded": self.loaded,
+            "status": self.status,
+        })
+    }
+}
+
+/// Approximate upstream `_get_context_file_max_chars` (config override is applied by callers).
+pub fn context_file_max_chars(context_length: Option<u64>) -> u64 {
+    match context_length.filter(|length| *length > 0) {
+        Some(length) => {
+            let budget = length.saturating_mul(4).saturating_mul(6) / 100;
+            budget.clamp(20_000, 500_000)
+        }
+        None => 20_000,
+    }
+}
+
+fn read_context_file(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+fn context_file_entry(
+    label: &str,
+    path: &std::path::Path,
+    status: &'static str,
+    max_chars: u64,
+    content: Option<&str>,
+) -> ContextFileSource {
+    let content = content.unwrap_or("");
+    let est_tokens = compaction::estimate_tokens_rough(content);
+    ContextFileSource {
+        label: label.to_owned(),
+        path: path.display().to_string(),
+        chars: content.chars().count() as u64,
+        est_tokens,
+        loaded: matches!(status, "loaded" | "truncated" | "flagged"),
+        status: if status == "loaded"
+            && (format!("## {label}\n\n{content}").chars().count() as u64) > max_chars
+        {
+            "truncated"
+        } else {
+            status
+        },
+    }
+}
+
+/// List the context/instruction files a session considers in priority order: nearest
+/// `.hermes.md`/`HERMES.md` walking to the git root, the `AGENTS.md` directory chain, `CLAUDE.md`,
+/// `.cursorrules` and the profile's `SOUL.md`. Read-only; only one project kind wins (later
+/// found kinds are `shadowed`).
+pub fn list_context_file_sources(
+    cwd: Option<&std::path::Path>,
+    home_override: Option<&std::path::Path>,
+    context_length: Option<u64>,
+    allow_install_tree_fallback: bool,
+    skip_soul: bool,
+) -> Vec<ContextFileSource> {
+    let _ = allow_install_tree_fallback;
+    let max_chars = context_file_max_chars(context_length);
+    let mut out = Vec::new();
+    if let Some(cwd) = cwd {
+        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let git_root = crate::coding_context::workspace_roots(&cwd).0;
+        let mut winner: Option<&'static str> = None;
+        let mut push_project = |kind: &'static str,
+                                label: &str,
+                                path: &std::path::Path,
+                                out: &mut Vec<ContextFileSource>| {
+            if !path.exists() {
+                return;
+            }
+            let content = read_context_file(path);
+            let (status, content_ref) = match &content {
+                None => ("unreadable", None),
+                Some(text) if text.trim().is_empty() => ("empty", Some(text.as_str())),
+                Some(text) if winner.is_none() || winner == Some(kind) => {
+                    winner = Some(kind);
+                    ("loaded", Some(text.as_str()))
+                }
+                Some(text) => ("shadowed", Some(text.as_str())),
+            };
+            out.push(context_file_entry(
+                label,
+                path,
+                status,
+                max_chars,
+                content_ref,
+            ));
+        };
+        // .hermes.md / HERMES.md: nearest match walking up to the git root.
+        let ceiling = git_root.clone().unwrap_or_else(|| cwd.clone());
+        for name in [".hermes.md", "HERMES.md"] {
+            let mut cursor = Some(cwd.as_path());
+            while let Some(dir) = cursor {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    push_project("hermes_md", name, &candidate, &mut out);
+                    break;
+                }
+                if dir == ceiling {
+                    break;
+                }
+                cursor = dir.parent();
+            }
+        }
+        // AGENTS.md directory chain from git root down to cwd.
+        let mut chain = vec![cwd.clone()];
+        if let Some(root) = &git_root
+            && !cwd.starts_with(root)
+        {
+            chain = vec![cwd.clone()];
+        } else if let Some(root) = &git_root {
+            chain.clear();
+            let mut cursor = Some(cwd.as_path());
+            while let Some(dir) = cursor {
+                chain.push(dir.to_path_buf());
+                if dir == root.as_path() {
+                    break;
+                }
+                cursor = dir.parent();
+            }
+            chain.reverse();
+        }
+        for dir in &chain {
+            if let Some(name) = ["AGENTS.override.md", "AGENTS.md", "agents.md"]
+                .into_iter()
+                .find(|name| dir.join(name).is_file())
+            {
+                push_project("agents_md", name, &dir.join(name), &mut out);
+            }
+        }
+        for name in ["CLAUDE.md", "claude.md"] {
+            let candidate = cwd.join(name);
+            if candidate.is_file() {
+                push_project("claude_md", name, &candidate, &mut out);
+                break;
+            }
+        }
+        let cursorrules = cwd.join(".cursorrules");
+        if cursorrules.is_file() {
+            push_project("cursorrules", ".cursorrules", &cursorrules, &mut out);
+        }
+    }
+    if !skip_soul && let Some(home) = home_override {
+        let soul = home.join("SOUL.md");
+        if soul.exists() {
+            let content = read_context_file(&soul);
+            let status = match &content {
+                None => "unreadable",
+                Some(text) if text.trim().is_empty() => "empty",
+                Some(_) => "loaded",
+            };
+            out.push(context_file_entry(
+                "SOUL.md",
+                &soul,
+                status,
+                max_chars,
+                content.as_deref(),
+            ));
+        }
+    }
+    out
+}
+
+/// Plain-text `Context files` block for `/context`; empty when nothing was found.
+pub fn render_context_file_lines(sources: &[ContextFileSource]) -> Vec<String> {
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let width = sources
+        .iter()
+        .map(|source| source.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = vec!["Context files".to_owned()];
+    for source in sources {
+        let (glyph, note) = match source.status {
+            "loaded" => ("✓", ""),
+            "truncated" => ("◐", "truncated — over context_file_max_chars"),
+            "shadowed" => ("○", "not loaded — higher-priority context type wins"),
+            "blocked" => ("✗", "not loaded — blocked by the prompt-injection scan"),
+            "flagged" => (
+                "⚠",
+                "loaded — matched prompt-injection pattern(s); review the file",
+            ),
+            "empty" => ("○", "not loaded — empty file"),
+            "unreadable" => ("✗", "not loaded — could not be read"),
+            "skipped" => (
+                "✗",
+                "not loaded — resolves outside the project or to a protected file",
+            ),
+            "suppressed" => ("○", "not loaded — cwd fell back to the Hermes install tree"),
+            _ => ("•", ""),
+        };
+        let suffix = if note.is_empty() {
+            String::new()
+        } else {
+            format!("  ({note})")
+        };
+        lines.push(format!(
+            "{glyph} {:<width$} ~{:>9} tokens{suffix}",
+            source.label,
+            commas(source.est_tokens),
+        ));
+    }
+    lines
+}
+
 fn json_tokens(value: &Value) -> u64 {
     compaction::estimate_tokens_rough(&serde_json::to_string(value).unwrap_or_default())
 }
@@ -599,5 +826,53 @@ mod tests {
         let real = context_budget_with_request(&policy, &messages, Some(60_000), "rules", &tools);
         assert_eq!(real.used, 60_000);
         assert!(real.should_compact);
+    }
+    #[test]
+    fn context_file_manifest_priority_and_soul_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let sub = root.join("src");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "root rules").unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "sub rules").unwrap();
+        std::fs::write(sub.join("CLAUDE.md"), "claude rules").unwrap();
+        std::fs::write(sub.join(".cursorrules"), "cursor rules").unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("SOUL.md"), "identity").unwrap();
+        let sources =
+            list_context_file_sources(Some(&sub), Some(&home), Some(200_000), true, false);
+        let labels: Vec<&str> = sources.iter().map(|source| source.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "AGENTS.md",
+                "AGENTS.md",
+                "CLAUDE.md",
+                ".cursorrules",
+                "SOUL.md"
+            ]
+        );
+        assert_eq!(sources[0].status, "loaded");
+        assert_eq!(sources[1].status, "loaded");
+        assert_eq!(sources[2].status, "shadowed");
+        assert!(!sources[2].loaded);
+        assert_eq!(sources[3].status, "shadowed");
+        assert_eq!(sources[4].status, "loaded");
+        let lines = render_context_file_lines(&sources);
+        assert!(lines[0] == "Context files");
+        assert!(lines[1].starts_with("✓ AGENTS.md"), "{lines:?}");
+        assert!(lines[3].contains("higher-priority context type wins"));
+
+        std::fs::write(home.join("SOUL.md"), "").unwrap();
+        let empty = list_context_file_sources(Some(&root), Some(&home), None, false, false);
+        let soul = empty
+            .iter()
+            .find(|source| source.label == "SOUL.md")
+            .unwrap();
+        assert_eq!(soul.status, "empty");
+        assert!(!soul.loaded);
+        assert!(list_context_file_sources(None, Some(&home), None, true, true).is_empty());
     }
 }

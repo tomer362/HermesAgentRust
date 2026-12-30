@@ -24,6 +24,11 @@ use hermes_config::secret_refs::aux_api_key_env;
 use hermes_contracts::{Message, ModelReply, SessionId, TokenUsage, ToolCall};
 use hermes_runtime::AdapterError;
 use hermes_runtime::Model as _;
+use hermes_runtime::auxiliary_hooks::{
+    AuxCallBase, AuxCallOutcome, AuxCallRequest, AuxiliaryCallObserver, POST_AUXILIARY_CALL,
+    PRE_AUXILIARY_CALL, build_post_auxiliary_payload, build_pre_auxiliary_payload,
+    invoke_observer_fail_open,
+};
 use hermes_runtime::goal::{AsyncGoalJudge, JudgeError};
 use serde_json::{Value, json};
 
@@ -70,7 +75,7 @@ pub struct AuxiliaryChatReply {
 
 /// A profile-scoped auxiliary task caller. Reading config per call keeps a `/model` or config edit
 /// effective without rebuilding callers.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuxiliaryTaskClient {
     profile_root: PathBuf,
     session_id: Option<String>,
@@ -79,6 +84,24 @@ pub struct AuxiliaryTaskClient {
     plugin_tasks: BTreeMap<String, PluginAuxiliaryTask>,
     /// Optional test/host override for the transient retry ladder.
     retry_policy: Option<RetryPolicy>,
+    /// Optional observer for `pre_auxiliary_call` / `post_auxiliary_call` (fail-open).
+    aux_hooks: Option<std::sync::Arc<dyn AuxiliaryCallObserver>>,
+}
+
+impl std::fmt::Debug for AuxiliaryTaskClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuxiliaryTaskClient")
+            .field("profile_root", &self.profile_root)
+            .field("session_id", &self.session_id)
+            .field("task", &self.task)
+            .field(
+                "plugin_tasks",
+                &self.plugin_tasks.keys().collect::<Vec<_>>(),
+            )
+            .field("retry_policy", &self.retry_policy.is_some())
+            .field("aux_hooks", &self.aux_hooks.is_some())
+            .finish()
+    }
 }
 
 impl AuxiliaryTaskClient {
@@ -89,7 +112,16 @@ impl AuxiliaryTaskClient {
             task: task.to_owned(),
             plugin_tasks: BTreeMap::new(),
             retry_policy: None,
+            aux_hooks: None,
         }
+    }
+
+    /// Attach an observer for `pre_auxiliary_call` / `post_auxiliary_call`; events fire once
+    /// per physical provider attempt (retries and fallback candidates included) and fail open.
+    #[must_use]
+    pub fn with_aux_hooks(mut self, observer: std::sync::Arc<dyn AuxiliaryCallObserver>) -> Self {
+        self.aux_hooks = Some(observer);
+        self
     }
 
     /// Supply plugin-registered auxiliary tasks (`PluginHost::auxiliary_task_registrations`) so
@@ -338,7 +370,17 @@ impl AuxiliaryTaskClient {
                 &self.task,
             );
             match self
-                .run_candidate(model, label, timeout, &mode, &policy, &default_name)
+                .run_candidate(
+                    model,
+                    label,
+                    timeout,
+                    &mode,
+                    &policy,
+                    &default_name,
+                    system_prompt.as_deref(),
+                    &definitions,
+                    max_tokens,
+                )
                 .await
             {
                 Ok(completed) => return Ok(completed),
@@ -360,6 +402,7 @@ impl AuxiliaryTaskClient {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_candidate(
         &self,
         mut model: ChatModel,
@@ -368,11 +411,16 @@ impl AuxiliaryTaskClient {
         mode: &CallMode<'_>,
         policy: &RetryPolicy,
         default_name: &str,
+        system_prompt: Option<&str>,
+        definitions: &[Value],
+        max_tokens: Option<u64>,
     ) -> Result<CallResult, AttemptFailure> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut transient_attempts = 0_u8;
         let mut rate_limit_attempts = 0_u8;
         let mut stripped_structured_output = false;
+        let mut attempt_index: u32 = 0;
+        let hook_route = model.billing_route();
         loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(AttemptFailure {
@@ -380,16 +428,76 @@ impl AuxiliaryTaskClient {
                     class: FailureClass::Transient,
                 });
             }
+            let model_label = model
+                .name()
+                .map(str::to_owned)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| default_name.to_owned());
+            let started_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+            let messages = wire_messages(match mode {
+                CallMode::Text { messages } | CallMode::Chat { messages } => messages,
+            });
+            let base = AuxCallBase::new(&self.task, &model_label, &label, "chat_completions")
+                .with_request_id(format!("aux-{}-{}", self.task, uuid::Uuid::new_v4()))
+                .with_retry_count(attempt_index)
+                .with_base_url(
+                    hook_route
+                        .as_ref()
+                        .map_or(String::new(), |route| route.base_url.clone()),
+                )
+                .with_started_at(started_at)
+                .with_message_count(messages.len());
+            let request = AuxCallRequest {
+                messages: messages.clone(),
+                system_prompt: system_prompt.unwrap_or("").to_owned(),
+                tool_count: definitions.len(),
+                max_tokens,
+                body: Some(json!({
+                    "model": model_label,
+                    "messages": messages,
+                    "tools": definitions,
+                })),
+            };
+            let observer = self.aux_hooks.clone();
+            if let Some(observer) = &observer {
+                invoke_observer_fail_open(
+                    observer,
+                    PRE_AUXILIARY_CALL,
+                    build_pre_auxiliary_payload(&base, &request),
+                );
+            }
+            let finish_hooks =
+                |outcome: AuxCallOutcome,
+                 observer: &Option<std::sync::Arc<dyn AuxiliaryCallObserver>>| {
+                    if let Some(observer) = observer {
+                        let ended_at = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(started_at, |elapsed| elapsed.as_secs_f64());
+                        invoke_observer_fail_open(
+                            observer,
+                            POST_AUXILIARY_CALL,
+                            build_post_auxiliary_payload(&base, ended_at, &outcome),
+                        );
+                    }
+                };
             let outcome =
                 tokio::time::timeout_at(deadline, perform_attempt(&mut model, mode)).await;
             match outcome {
                 Err(_) => {
+                    finish_hooks(
+                        AuxCallOutcome::error("TimeoutError", &self.timeout_message(timeout)),
+                        &observer,
+                    );
                     return Err(AttemptFailure {
                         message: self.timeout_message(timeout),
                         class: FailureClass::Transient,
                     });
                 }
                 Ok(Ok(raw)) => {
+                    let outcome = raw_hook_outcome(&raw);
+                    finish_hooks(outcome, &observer);
                     let model_name = model
                         .name()
                         .map(str::to_owned)
@@ -405,6 +513,11 @@ impl AuxiliaryTaskClient {
                     });
                 }
                 Ok(Err(error)) => {
+                    finish_hooks(
+                        AuxCallOutcome::error("AdapterError", &error.to_string()),
+                        &observer,
+                    );
+                    attempt_index = attempt_index.saturating_add(1);
                     // Parameter repair: a provider 400/422 rejecting the structured-output
                     // format retries once without `response_format`; a capability rejection is
                     // remembered per route/model so later calls omit it up front.
@@ -736,6 +849,62 @@ struct CallResult {
 struct AttemptFailure {
     message: String,
     class: FailureClass,
+}
+
+fn wire_messages(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| serde_json::to_value(message).unwrap_or_else(|_| json!({})))
+        .collect()
+}
+
+fn raw_hook_outcome(raw: &RawResult) -> AuxCallOutcome {
+    let usage = raw.usage();
+    match raw {
+        RawResult::Text { text, .. } => AuxCallOutcome {
+            finish_reason: Some("stop".into()),
+            response_model: None,
+            usage,
+            response: Some(json!({"content": text})),
+            assistant_content_chars: text.chars().count(),
+            ..AuxCallOutcome::default()
+        },
+        RawResult::Chat {
+            reply, streamed, ..
+        } => match reply {
+            ModelReply::Text { chunks, .. } => {
+                let text = join_streamed(streamed.clone(), chunks.concat());
+                AuxCallOutcome {
+                    finish_reason: Some("stop".into()),
+                    usage,
+                    response: Some(json!({"content": text})),
+                    assistant_content_chars: text.chars().count(),
+                    ..AuxCallOutcome::default()
+                }
+            }
+            ModelReply::ToolCalls { calls, content, .. } => {
+                let content = content.clone().unwrap_or_default();
+                AuxCallOutcome {
+                    finish_reason: Some("tool_calls".into()),
+                    usage,
+                    response: Some(json!({"content": content, "tool_calls": calls})),
+                    assistant_content_chars: content.chars().count(),
+                    assistant_tool_call_count: calls.len(),
+                    ..AuxCallOutcome::default()
+                }
+            }
+            ModelReply::Truncated { text, .. } => {
+                let text = join_streamed(streamed.clone(), text.clone());
+                AuxCallOutcome {
+                    finish_reason: Some("length".into()),
+                    usage,
+                    response: Some(json!({"content": text})),
+                    assistant_content_chars: text.chars().count(),
+                    ..AuxCallOutcome::default()
+                }
+            }
+        },
+    }
 }
 
 async fn perform_attempt(
@@ -1722,5 +1891,78 @@ mod tests {
             auth["providers"]["xai-oauth"]["tokens"]["refresh_token"],
             "xai-new-refresh"
         );
+    }
+    struct HookRecorder {
+        events: std::sync::Mutex<Vec<(String, Value)>>,
+    }
+
+    impl hermes_runtime::auxiliary_hooks::AuxiliaryCallObserver for HookRecorder {
+        fn invoke(&self, event: &str, payload: Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_owned(), payload));
+        }
+    }
+
+    #[tokio::test]
+    async fn auxiliary_hooks_fire_per_attempt_and_fallback_with_aux_task() {
+        let (primary_url, _primary) =
+            serve_sequence(vec![(500, json!({"error": {"message": "primary down"}}))]).await;
+        let (backup_url, _backup) = serve().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "auxiliary:\n  transient_retries: 0\n  goal_judge:\n    provider: custom\n    model: primary-model\n    base_url: {primary_url}\n    timeout: 5\n    fallback_chain:\n      - provider: custom\n        model: backup-model\n        base_url: {backup_url}\n        timeout: 5\n"
+            ),
+        )
+        .unwrap();
+        let recorder = std::sync::Arc::new(HookRecorder {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let client = AuxiliaryTaskClient::new(dir.path(), None, "goal_judge")
+            .with_aux_hooks(recorder.clone());
+        assert_eq!(
+            client
+                .complete(Some("judge system"), "judge")
+                .await
+                .unwrap(),
+            "done"
+        );
+        let events = recorder.events.lock().unwrap();
+        let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "pre_auxiliary_call",
+                "post_auxiliary_call",
+                "pre_auxiliary_call",
+                "post_auxiliary_call"
+            ]
+        );
+        for (index, (_, payload)) in events.iter().enumerate() {
+            assert_eq!(payload["aux_task"], "goal_judge");
+            let expected = if index < 2 {
+                "primary-model"
+            } else {
+                "backup-model"
+            };
+            assert_eq!(payload["model"], expected);
+        }
+        let pre0 = &events[0].1;
+        let post0 = &events[1].1;
+        assert_eq!(pre0["api_request_id"], post0["api_request_id"]);
+        assert_eq!(pre0["api_call_count"], 1);
+        assert!(post0["error_type"].is_string());
+        assert_eq!(post0["finish_reason"], Value::Null);
+        let pre1 = &events[2].1;
+        let post1 = &events[3].1;
+        assert_eq!(pre1["api_request_id"], post1["api_request_id"]);
+        assert_ne!(pre0["api_request_id"], pre1["api_request_id"]);
+        assert!(post1["error"].is_null());
+        assert_eq!(post1["finish_reason"], "stop");
+        assert_eq!(post1["assistant_content_chars"], 4);
+        assert!(post1["usage"]["total_tokens"].as_u64().is_some());
     }
 }

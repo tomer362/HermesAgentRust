@@ -11,6 +11,26 @@ pub const HEARTBEAT_OUTPUT_CHARS: usize = 2000;
 const DONE: [&str; 2] = ["completed", "success"];
 const STOPPED: [&str; 2] = ["interrupted", "cancelled"];
 const TRUNCATED_SUMMARY_NOTE: &str = "[TRUNCATED — subagent hit its iteration cap; the summary below may be incomplete. Verify before relying on it, or re-dispatch the unfinished part.]";
+const MODEL_NOT_FOUND_PATTERNS: [&str; 3] =
+    ["is not a valid model", "model not found", "model_not_found"];
+const NON_RETRYABLE_REASONS: [&str; 15] = [
+    "auth",
+    "auth_permanent",
+    "billing",
+    "billing_unverified",
+    "content_policy_blocked",
+    "provider_policy_blocked",
+    "data_policy_denied",
+    "model_not_found",
+    "format_error",
+    "ssl_cert_verification",
+    "context_overflow",
+    "interpreter_shutdown",
+    "upstream_blocked",
+    "region_blocked",
+    "guardrail_blocked",
+];
+const CONTENT_POLICY_RECOVERY: &str = "This model's provider refused the task (content_policy_blocked). The refusal is deterministic for that model, so do not re-dispatch it unchanged: re-dispatch it with delegate_task on a different model (another option/model), or tell the user it was refused.";
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
@@ -430,6 +450,135 @@ fn recovery_lines(event: &Value) -> Vec<String> {
     lines
 }
 
+fn has_fallback_chain(config: &Value) -> bool {
+    ["fallback_providers", "fallback_models", "fallback_chain"]
+        .iter()
+        .any(|key| {
+            config
+                .get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+        })
+}
+
+/// Config-level `model_not_found` notice lines, or `None` (fail-open) — once per batch.
+/// Needs a model-not-found phrase AND the currently-configured model name in the same text,
+/// so a stale task failing on a removed model is not mis-attributed to the config.
+pub fn delegation_model_not_found_notice(
+    results: &[Value],
+    config: Option<&Value>,
+) -> Option<Vec<String>> {
+    let config = config?;
+    let model = config.get("model").and_then(Value::as_str)?.to_lowercase();
+    if model.is_empty() {
+        return None;
+    }
+    let matched = results.iter().any(|result| {
+        let combined = format!(
+            "{} {}",
+            result.get("error").and_then(Value::as_str).unwrap_or(""),
+            result.get("summary").and_then(Value::as_str).unwrap_or(""),
+        )
+        .to_lowercase();
+        combined.contains(&model)
+            && MODEL_NOT_FOUND_PATTERNS
+                .iter()
+                .any(|pattern| combined.contains(pattern))
+    });
+    if !matched {
+        return None;
+    }
+    let model = config.get("model").and_then(Value::as_str).unwrap_or("?");
+    let provider = config
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|provider| !provider.is_empty())
+        .unwrap_or("configured provider");
+    let mut lines = vec![
+        format!(
+            "⚠ SUBAGENT MODEL REJECTED: the configured Subagent Model \"{model}\" was rejected by provider \"{provider}\" (HTTP 400: not a valid model ID)."
+        ),
+        "Every task in this batch failed for this reason before doing any work.".to_owned(),
+        "Check Settings → Advanced → Subagent Model (or: hermes config get delegation.model)."
+            .to_owned(),
+    ];
+    if !has_fallback_chain(config) {
+        lines.push("No fallback chain is configured, so no failover was attempted.".to_owned());
+    }
+    Some(lines)
+}
+
+/// Blank + model-not-found notice block, or empty when the notice does not apply.
+pub fn notice_lines(results: &[Value], config: Option<&Value>) -> Vec<String> {
+    match delegation_model_not_found_notice(results, config) {
+        Some(notice) => {
+            let mut lines = vec![String::new()];
+            lines.extend(notice);
+            lines
+        }
+        None => Vec::new(),
+    }
+}
+
+fn hhmm(timestamp: f64) -> String {
+    chrono::DateTime::from_timestamp(timestamp as i64, 0)
+        .map(|stamp| {
+            stamp
+                .with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// A mixed unit's line for a child `delegation.auto_resume` will continue; a give-up's
+/// terminal failure carries its own reason in `error`.
+pub fn auto_resume_lines(result: &Value) -> Vec<String> {
+    let Some(subagent_id) = optional_text(result, "subagent_id") else {
+        return Vec::new();
+    };
+    if bool_field(result, "auto_gave_up") {
+        return match optional_text(result, "transcript_tail") {
+            Some(tail) => vec![format!("Last transcript tail:\n{tail}")],
+            None => vec![
+                "Not resumed automatically any more; continue it by hand or re-dispatch it."
+                    .to_owned(),
+            ],
+        };
+    }
+    let Some(auto) = result.get("auto_resume").filter(|value| value.is_object()) else {
+        return Vec::new();
+    };
+    let when = match auto.get("at").and_then(Value::as_f64) {
+        Some(at) => format!("at {}", hhmm(at)),
+        None => "once the gateway is back up".to_owned(),
+    };
+    let attempt = auto.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+    let mut waiting = format!("waiting to resume {when} (attempt {attempt} of 2)");
+    if let Some(gives_up_at) = auto.get("gives_up_at").and_then(Value::as_f64) {
+        waiting.push_str(&format!("; gives up at {}", hhmm(gives_up_at)));
+    }
+    vec![format!(
+        "Subagent {subagent_id} is {waiting}, on its own conversation and worktree. Do not re-dispatch it: its result, or one failure if it gives up, will arrive here. To cancel it, call delegate_task(action='stop', subagent_id='{subagent_id}')."
+    )]
+}
+
+/// What the parent should do about a failed child, when its classified reason names a remedy.
+pub fn failure_recovery_lines(result: &Value) -> Vec<String> {
+    let Some(reason) = result.get("failure_reason").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    if reason == "content_policy_blocked" {
+        return vec![CONTENT_POLICY_RECOVERY.to_owned()];
+    }
+    if NON_RETRYABLE_REASONS.contains(&reason) && reason != "interpreter_shutdown" {
+        return vec![format!(
+            "This failure ({reason}) repeats for the same task on the same model and provider, so do not re-dispatch it unchanged: re-dispatch it with delegate_task on a different model or provider only if that avoids the cause, otherwise tell the user what failed."
+        )];
+    }
+    Vec::new()
+}
+
 fn preamble(
     event: &Value,
     title: &str,
@@ -516,7 +665,12 @@ fn accounting_lines(result: &Value) -> Vec<String> {
     lines
 }
 
-fn format_batch_delegation(event: &Value, delegation_id: &str, completed_at: f64) -> String {
+fn format_batch_delegation(
+    event: &Value,
+    delegation_id: &str,
+    completed_at: f64,
+    config: Option<&Value>,
+) -> String {
     let results: Vec<&Value> = event
         .get("results")
         .and_then(Value::as_array)
@@ -578,6 +732,13 @@ fn format_batch_delegation(event: &Value, delegation_id: &str, completed_at: f64
         lines.push(format!("The batch did not complete successfully: {error}"));
         return lines.join("\n");
     }
+    lines.extend(notice_lines(
+        &results
+            .iter()
+            .map(|result| (*result).clone())
+            .collect::<Vec<_>>(),
+        config,
+    ));
     let mut sorted = results.clone();
     sorted.sort_by_key(|result| {
         result
@@ -646,85 +807,20 @@ fn format_batch_delegation(event: &Value, delegation_id: &str, completed_at: f64
             let error = error.map(|error| format!(": {error}")).unwrap_or_default();
             lines.push(format!("(no summary — status={status}{error})"));
         }
+        if !is_done(status) {
+            let auto = auto_resume_lines(result);
+            if !auto.is_empty() {
+                lines.extend(auto);
+            } else {
+                lines.extend(failure_recovery_lines(result));
+            }
+        }
         if let Some(transcript) = optional_text(result, "live_transcript") {
             lines.push(format!(
                 "Full live transcript (complete tool/assistant trace): {transcript}"
             ));
         }
         lines.extend(accounting_lines(result));
-    }
-    lines.join("\n")
-}
-
-fn format_async_delegation(event: &Value) -> String {
-    let delegation_id = optional_text(event, "delegation_id").unwrap_or("unknown");
-    let completed_at = number(event, "completed_at").unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |elapsed| elapsed.as_secs_f64())
-    });
-    if bool_field(event, "task_failure_notice") {
-        return format_task_failure_notice(event, delegation_id);
-    }
-    if bool_field(event, "is_batch") || event.get("results").is_some_and(Value::is_array) {
-        return format_batch_delegation(event, delegation_id, completed_at);
-    }
-    let status = status_of(event);
-    let summary = optional_text(event, "summary");
-    let error = optional_text(event, "error");
-    let truncated = is_truncated(event);
-    let intro = "A background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.";
-    let mut lines = preamble(
-        event,
-        &format!("[ASYNC DELEGATION COMPLETE — {delegation_id}]"),
-        intro,
-        completed_at,
-        true,
-    );
-    let mut status_line = format!(
-        "Status: {status}   Duration: {}s",
-        int_text(event, "duration_seconds", "?")
-    );
-    if let Some(api_calls) = event.get("api_calls").filter(|value| !value.is_null()) {
-        status_line = format!(
-            "Status: {status}   API calls: {api_calls}   Duration: {}s",
-            int_text(event, "duration_seconds", "?")
-        );
-    }
-    if truncated {
-        status_line.push_str(" [TRUNCATED: hit max_iterations — work may be incomplete]");
-    }
-    lines.push(status_line);
-    lines.push("--- RESULT ---".into());
-    if is_done(&status) && summary.is_some() {
-        if truncated {
-            lines.push(TRUNCATED_SUMMARY_NOTE.into());
-        }
-        if let Some(summary) = summary {
-            lines.push(summary.to_owned());
-        }
-    } else {
-        if status == "interrupted" {
-            lines.push(match error {
-                Some(error) if !error.is_empty() => {
-                    format!("The subagent was interrupted before completing: {error}")
-                }
-                _ => "The subagent was interrupted before completing.".into(),
-            });
-        } else {
-            let detail = error
-                .filter(|error| !error.is_empty())
-                .map(|error| format!("\n{error}"))
-                .unwrap_or_default();
-            lines.push(format!(
-                "The subagent did not complete successfully (status={status}).{detail}"
-            ));
-            lines.extend(recovery_lines(event));
-        }
-        if let Some(summary) = summary {
-            lines.push("Partial output:".into());
-            lines.push(summary.to_owned());
-        }
     }
     lines.join("\n")
 }
@@ -784,6 +880,101 @@ pub fn heartbeat_display_text(event: &Value) -> String {
 }
 
 /// Format a completion-queue event into an `[IMPORTANT: ...]` message.
+pub fn format_async_delegation(event: &Value) -> String {
+    format_async_delegation_with_config(event, None)
+}
+
+/// Render an async-delegation event with an explicit `delegation:` config block (model,
+/// provider, fallback chain) for the config-level `model_not_found` notice.
+pub fn format_async_delegation_with_config(event: &Value, config: Option<&Value>) -> String {
+    let delegation_id = optional_text(event, "delegation_id").unwrap_or("unknown");
+    let completed_at = number(event, "completed_at").unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+    });
+    if bool_field(event, "task_failure_notice") {
+        return format_task_failure_notice(event, delegation_id);
+    }
+    if bool_field(event, "is_batch") || event.get("results").is_some_and(Value::is_array) {
+        return format_batch_delegation(event, delegation_id, completed_at, config);
+    }
+    let status = status_of(event);
+    let summary = optional_text(event, "summary");
+    let error = optional_text(event, "error");
+    let truncated = is_truncated(event);
+    let intro = "A background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.";
+    let mut lines = preamble(
+        event,
+        &format!("[ASYNC DELEGATION COMPLETE — {delegation_id}]"),
+        intro,
+        completed_at,
+        true,
+    );
+    let mut status_line = format!(
+        "Status: {status}   Duration: {}s",
+        int_text(event, "duration_seconds", "?")
+    );
+    if let Some(api_calls) = event.get("api_calls").filter(|value| !value.is_null()) {
+        status_line = format!(
+            "Status: {status}   API calls: {api_calls}   Duration: {}s",
+            int_text(event, "duration_seconds", "?")
+        );
+    }
+    if truncated {
+        status_line.push_str(" [TRUNCATED: hit max_iterations — work may be incomplete]");
+    }
+    lines.extend(notice_lines(std::slice::from_ref(event), config));
+    lines.push(status_line);
+    lines.push("--- RESULT ---".into());
+    if is_done(&status) && summary.is_some() {
+        if truncated {
+            lines.push(TRUNCATED_SUMMARY_NOTE.into());
+        }
+        if let Some(summary) = summary {
+            lines.push(summary.to_owned());
+        }
+    } else {
+        if status == "interrupted" {
+            lines.push(match error {
+                Some(error) if !error.is_empty() => {
+                    format!("The subagent was interrupted before completing: {error}")
+                }
+                _ => "The subagent was interrupted before completing.".into(),
+            });
+        } else {
+            let detail = error
+                .filter(|error| !error.is_empty())
+                .map(|error| format!("\n{error}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "The subagent did not complete successfully (status={status}).{detail}"
+            ));
+            lines.extend(recovery_lines(event));
+        }
+        if let Some(summary) = summary {
+            lines.push("Partial output:".into());
+            lines.push(summary.to_owned());
+        }
+    }
+    lines.join("\n")
+}
+
+/// Render a process/notification event with an explicit `delegation:` config block.
+pub fn format_process_notification_with_config(
+    event: &Value,
+    config: Option<&Value>,
+) -> Option<String> {
+    let event_type = match event.get("type").and_then(Value::as_str) {
+        Some(kind) if !kind.is_empty() => kind,
+        _ => "completion",
+    };
+    if event_type == "async_delegation" {
+        return Some(format_async_delegation_with_config(event, config));
+    }
+    format_process_notification(event)
+}
+
 pub fn format_process_notification(event: &Value) -> Option<String> {
     let event_type = match event.get("type").and_then(Value::as_str) {
         Some(kind) if !kind.is_empty() => kind,
@@ -1292,5 +1483,102 @@ mod tests {
         assert_eq!(format_age(2.0 * 3600.0 + 3.0 * 60.0), "2h3m");
         assert_eq!(format_age(125.0), "2m5s");
         assert_eq!(format_age(f64::NAN), "?");
+    }
+    #[test]
+    fn model_not_found_notice_emits_once_for_configured_model_and_fallback_chain() {
+        let model = "upstage/solar-pro-4";
+        let results = vec![
+            json!({
+                "task_index": 0, "status": "failed", "exit_reason": "error",
+                "goal": "Create bridge module",
+                "error": "HTTP 400: upstage/solar-pro-4 is not a valid model ID",
+                "summary": "HTTP 400: upstage/solar-pro-4 is not a valid model ID",
+            }),
+            json!({"task_index": 1, "status": "completed", "goal": "B", "summary": "ok"}),
+        ];
+        let event = json!({
+            "type": "async_delegation", "delegation_id": "deleg_97654", "is_batch": true,
+            "results": results, "goals": ["Create bridge module", "B"], "status": "completed",
+        });
+        let config = json!({"model": model, "provider": "openrouter"});
+        let text = format_async_delegation_with_config(&event, Some(&config));
+        assert_eq!(text.matches("SUBAGENT MODEL REJECTED").count(), 1, "{text}");
+        assert!(text.contains("upstage/solar-pro-4") && text.contains("openrouter"));
+        assert!(text.contains("No fallback chain is configured"), "{text}");
+        assert!(text.find("SUBAGENT MODEL REJECTED") < text.find("TASK 1/2"));
+
+        let with_fallback = json!({
+            "model": model, "provider": "openrouter",
+            "fallback_providers": [{"provider": "openrouter", "model": "upstage/solar-pro4"}],
+        });
+        let text = format_async_delegation_with_config(&event, Some(&with_fallback));
+        assert_eq!(text.matches("SUBAGENT MODEL REJECTED").count(), 1);
+        assert!(!text.contains("No fallback chain is configured"), "{text}");
+
+        let rate_limit = vec![json!({
+            "task_index": 0, "status": "failed", "goal": "A", "error": "HTTP 429: rate limit exceeded"
+        })];
+        assert!(delegation_model_not_found_notice(&rate_limit, Some(&config)).is_none());
+        let different = vec![json!({
+            "task_index": 0, "status": "failed", "error": "HTTP 400: gpt-99 is not a valid model ID"
+        })];
+        assert!(delegation_model_not_found_notice(&different, Some(&config)).is_none());
+
+        let single = json!({
+            "type": "async_delegation", "delegation_id": "deleg_single", "goal": "task A",
+            "model": model, "status": "failed",
+            "error": "HTTP 400: upstage/solar-pro-4 is not a valid model ID",
+            "summary": "HTTP 400: upstage/solar-pro-4 is not a valid model ID",
+        });
+        let text = format_process_notification_with_config(&single, Some(&config)).unwrap();
+        assert_eq!(text.matches("SUBAGENT MODEL REJECTED").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn auto_resume_and_failure_recovery_rungs_render_on_failed_tasks() {
+        let auto = json!({
+            "subagent_id": "sa-1", "status": "failed",
+            "auto_resume": {"at": 1_700_000_000.0, "attempt": 1, "gives_up_at": 1_700_003_600.0}
+        });
+        let lines = auto_resume_lines(&auto);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("Subagent sa-1 is waiting to resume at "));
+        assert!(lines[0].contains("attempt 1 of 2") && lines[0].contains("gives up at"));
+        assert!(auto_resume_lines(&json!({"status": "failed"})).is_empty());
+        let gave_up = json!({
+            "subagent_id": "sa-1", "auto_gave_up": true, "transcript_tail": "tail lines"
+        });
+        assert_eq!(
+            auto_resume_lines(&gave_up),
+            ["Last transcript tail:\ntail lines"]
+        );
+        assert_eq!(
+            auto_resume_lines(&json!({"subagent_id": "sa-1", "auto_gave_up": true})),
+            ["Not resumed automatically any more; continue it by hand or re-dispatch it."]
+        );
+        let policy = failure_recovery_lines(&json!({"failure_reason": "content_policy_blocked"}));
+        assert!(policy[0].contains("do not re-dispatch it unchanged"));
+        let auth = failure_recovery_lines(&json!({"failure_reason": "auth"}));
+        assert!(auth[0].contains("This failure (auth) repeats"));
+        assert!(
+            failure_recovery_lines(&json!({"failure_reason": "interpreter_shutdown"})).is_empty()
+        );
+        assert!(failure_recovery_lines(&json!({})).is_empty());
+
+        let event = json!({
+            "type": "async_delegation", "delegation_id": "d2", "is_batch": true,
+            "results": [
+                {"task_index": 0, "status": "failed", "summary": "partial",
+                 "failure_reason": "content_policy_blocked"},
+                {"task_index": 1, "status": "failed", "subagent_id": "sa-2",
+                 "auto_resume": {"attempt": 1}}
+            ]
+        });
+        let text = format_async_delegation(&event);
+        assert!(text.contains("content_policy_blocked"), "{text}");
+        assert!(
+            text.contains("Subagent sa-2 is waiting to resume once the gateway is back up"),
+            "{text}"
+        );
     }
 }

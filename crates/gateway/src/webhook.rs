@@ -1551,9 +1551,9 @@ async fn handle_webhook(
         return error_response(StatusCode::BAD_REQUEST, "Cannot parse body");
     };
     if mcp_event_block(&route_config).is_some() && payload.is_object() {
-        if let Some(kind) = payload.get("type").and_then(Value::as_str) {
-            match kind {
-                "verification" => {
+        if let Some(kind_value) = payload.get("type") {
+            match kind_value.as_str() {
+                Some("verification") => {
                     let challenge = payload
                         .get("challenge")
                         .and_then(Value::as_str)
@@ -1566,7 +1566,7 @@ async fn handle_webhook(
                     }
                     return json_response(StatusCode::OK, json!({"challenge": challenge}));
                 }
-                "terminated" => {
+                Some("terminated") => {
                     if let Some(root) = inner.profile_root_for(profile.as_deref()) {
                         remove_mcp_route(&root, &route_name);
                         inner
@@ -1628,7 +1628,7 @@ async fn handle_webhook(
                     }
                     return json_response(StatusCode::OK, json!({"status": "terminated"}));
                 }
-                "gap" => {
+                Some("gap") => {
                     if let (Some(root), Some(cursor)) = (
                         inner.profile_root_for(profile.as_deref()),
                         payload
@@ -1640,6 +1640,9 @@ async fn handle_webhook(
                     }
                     return json_response(StatusCode::OK, json!({"status": "gap"}));
                 }
+                // The sketch: a body with a top-level `type` is a control envelope. Acknowledge
+                // one this client does not know (a later revision's) without starting a run; a
+                // non-string `type` is still a control envelope and reports `type: null`.
                 other => {
                     return json_response(
                         StatusCode::OK,

@@ -10,8 +10,11 @@ pub use lifecycle::{NoticeLifecycle, drain_notifications, retained_for_delivery}
 pub use rendering::{
     HEARTBEAT_DISPLAY_KIND, HEARTBEAT_OUTPUT_CHARS, PROCESS_COMPLETE_DISPLAY_KIND,
     ProcessNotificationBatch, TimelineNotification, async_delegation_display_text,
-    completion_resumes_parent, delegation_wakes_parent, diagnostic_process_event, format_age,
-    format_process_notification, group_process_notifications, heartbeat_display_text,
+    auto_resume_lines, completion_resumes_parent, delegation_model_not_found_notice,
+    delegation_wakes_parent, diagnostic_process_event, failure_recovery_lines, format_age,
+    format_async_delegation_with_config, format_process_notification,
+    format_process_notification_with_config, group_process_notifications, heartbeat_display_text,
     heartbeat_output_tail, heartbeat_output_text, is_child_process_notification,
-    join_heartbeat_outputs, process_completion_display_text, should_surface_notification,
+    join_heartbeat_outputs, notice_lines, process_completion_display_text,
+    should_surface_notification,
 };

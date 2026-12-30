@@ -152,3 +152,7 @@ Modified: `crates/contracts/src/lib.rs`, `crates/runtime/src/lib.rs`,
 
 Moved/deleted: none at repository level (the provider repetition implementation moved into the
 runtime module; the provider file remains as a referenced re-export shim).
+
+## Depth 2 extension
+
+See `AGENT_CORE_REMAINDER_DEPTH2_PARITY.md` for coding-context, context-file manifest and RPC context-breakdown/tool-pin/prompt-cache projections.

@@ -1,6 +1,7 @@
 //! LSP semantic diagnostics, ported from upstream `agent/lsp/*`.
 
 pub mod client;
+pub mod install;
 pub mod managed_node;
 pub mod protocol;
 pub mod reporter;

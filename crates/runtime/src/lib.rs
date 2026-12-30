@@ -2,8 +2,10 @@
 
 pub mod approval;
 pub mod automation;
+pub mod auxiliary_hooks;
 pub mod batch_runner;
 pub mod clock;
+pub mod coding_context;
 pub mod compaction;
 pub mod completion_notices;
 pub mod cron_expression;
