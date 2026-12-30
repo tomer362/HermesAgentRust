@@ -1600,3 +1600,198 @@ fn install_and_update_persist_source_url_and_audit_provenance() {
     let claw_entry = skills_hub::get_installed(profile, "caldav-calendar").unwrap();
     assert_eq!(claw_entry["source_url"], claw_outcome.source_url);
 }
+
+// ── Depth slice 3: GitHub retry/backoff, clock seam, tree and tap caches ─────────────────────
+
+#[test]
+fn github_api_retries_rate_limits_with_injected_sleep_and_clock() {
+    use std::time::Duration;
+
+    let skill_md = b"---\nname: demo\ndescription: d\n---\n".to_vec();
+    let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+    let recorder = Arc::clone(&sleeps);
+    let http = ScriptedHttp::new(vec![
+        scripted(429, &[("Retry-After", "3")], Vec::new()),
+        scripted(200, &[], skill_md.clone()),
+    ]);
+    let client = HubClient::new(http.clone()).with_allow_private(true);
+    let source = GitHubSource::new(client.clone())
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(GitHubAuth::anonymous(client))
+        .with_sleep(move |delay| recorder.lock().unwrap().push(delay))
+        .with_now(|| 0.0);
+    assert!(source.read_skill_md("owner/repo/skill").is_some());
+    assert_eq!(*sleeps.lock().unwrap(), vec![Duration::from_secs(3)]);
+    assert_eq!(http.requests.lock().unwrap().len(), 2);
+    assert!(!source.is_rate_limited());
+
+    // X-RateLimit-Reset uses the injectable clock and waits the delta (capped at 60s).
+    let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+    let recorder = Arc::clone(&sleeps);
+    let http = ScriptedHttp::new(vec![
+        scripted(
+            403,
+            &[
+                ("X-RateLimit-Remaining", "0"),
+                ("X-RateLimit-Reset", "1995"),
+            ],
+            Vec::new(),
+        ),
+        scripted(200, &[], skill_md.clone()),
+    ]);
+    let client = HubClient::new(http.clone()).with_allow_private(true);
+    let source = GitHubSource::new(client.clone())
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(GitHubAuth::anonymous(client))
+        .with_sleep(move |delay| recorder.lock().unwrap().push(delay))
+        .with_now(|| 1990.0);
+    assert!(source.read_skill_md("owner/repo/skill").is_some());
+    assert_eq!(*sleeps.lock().unwrap(), vec![Duration::from_secs(5)]);
+
+    // A 403 that is not rate-limit exhaustion returns immediately without sleeping/retrying.
+    let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+    let recorder = Arc::clone(&sleeps);
+    let http = ScriptedHttp::new(vec![scripted(
+        403,
+        &[("X-RateLimit-Remaining", "5")],
+        Vec::new(),
+    )]);
+    let client = HubClient::new(http.clone()).with_allow_private(true);
+    let source = GitHubSource::new(client.clone())
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(GitHubAuth::anonymous(client))
+        .with_sleep(move |delay| recorder.lock().unwrap().push(delay));
+    assert!(source.read_skill_md("owner/repo/skill").is_none());
+    assert!(sleeps.lock().unwrap().is_empty());
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+    assert!(!source.is_rate_limited());
+
+    // Terminal limited retries exhaust and flag the adapter for caller hints.
+    let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+    let recorder = Arc::clone(&sleeps);
+    let http = ScriptedHttp::new(vec![
+        scripted(
+            403,
+            &[("X-RateLimit-Remaining", "0"), ("Retry-After", "0")],
+            Vec::new(),
+        ),
+        scripted(
+            403,
+            &[("X-RateLimit-Remaining", "0"), ("Retry-After", "0")],
+            Vec::new(),
+        ),
+        scripted(
+            403,
+            &[("X-RateLimit-Remaining", "0"), ("Retry-After", "0")],
+            Vec::new(),
+        ),
+    ]);
+    let client = HubClient::new(http.clone()).with_allow_private(true);
+    let source = GitHubSource::new(client.clone())
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(GitHubAuth::anonymous(client))
+        .with_sleep(move |delay| recorder.lock().unwrap().push(delay));
+    assert!(source.read_skill_md("owner/repo/skill").is_none());
+    assert_eq!(
+        *sleeps.lock().unwrap(),
+        vec![Duration::from_secs(0), Duration::from_secs(0)]
+    );
+    assert_eq!(http.requests.lock().unwrap().len(), 3);
+    assert!(source.is_rate_limited());
+    assert!(SkillSource::is_rate_limited(&source));
+
+    // 5xx retries with exponential backoff (1s then success).
+    let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+    let recorder = Arc::clone(&sleeps);
+    let http = ScriptedHttp::new(vec![
+        scripted(500, &[], Vec::new()),
+        scripted(200, &[], skill_md),
+    ]);
+    let client = HubClient::new(http).with_allow_private(true);
+    let source = GitHubSource::new(client.clone())
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(GitHubAuth::anonymous(client))
+        .with_sleep(move |delay| recorder.lock().unwrap().push(delay));
+    assert!(source.read_skill_md("owner/repo/skill").is_some());
+    assert_eq!(*sleeps.lock().unwrap(), vec![Duration::from_secs(1)]);
+}
+
+#[test]
+fn github_caches_tap_listing_across_instances_and_uses_grouping_sidecar() {
+    // Tap listing is disk-cached across GitHubSource instances and prefers skills.sh.json
+    // groupings (falling back to the tap bucket when no sidecar exists).
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Some(IndexCache::with_default_ttl(
+        temp.path().join("skills/.hub/index-cache"),
+    ));
+    let http = ScriptedHttp::new(vec![
+        scripted(
+            200,
+            &[],
+            json!([{"type": "dir", "name": "demo"}])
+                .to_string()
+                .into_bytes(),
+        ),
+        scripted(
+            200,
+            &[],
+            json!({"groupings": [{"title": "Inference AI", "skills": ["demo"]}]})
+                .to_string()
+                .into_bytes(),
+        ),
+        scripted(200, &[], b"---\nname: demo\ndescription: d\n---\n".to_vec()),
+    ]);
+    let client = HubClient::new(http.clone()).with_allow_private(true);
+    let first = GitHubSource::new(client.clone())
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(GitHubAuth::anonymous(client))
+        .with_cache(cache.clone());
+    let listed = first.list_skills_in_repo("acme/skills", "skills/", Some("bucket"));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].extra["category"], "Inference AI");
+    {
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].url.ends_with("/contents/skills.sh.json"));
+    }
+    let empty = ScriptedHttp::new(vec![]);
+    let client = HubClient::new(empty.clone()).with_allow_private(true);
+    let second = GitHubSource::new(client.clone())
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(GitHubAuth::anonymous(client))
+        .with_cache(cache);
+    let cached = second.list_skills_in_repo("acme/skills", "skills/", Some("bucket"));
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].extra["category"], "Inference AI");
+    assert!(empty.requests.lock().unwrap().is_empty());
+
+    // Without a sidecar, the tap-level bucket supplies extra.category; the empty
+    // skills.sh.json 404 response is not cached as a hit, and the listing itself is cached.
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Some(IndexCache::with_default_ttl(
+        temp.path().join("skills/.hub/index-cache"),
+    ));
+    let http = ScriptedHttp::new(vec![
+        scripted(
+            200,
+            &[],
+            json!([{"type": "dir", "name": "science-skill"}])
+                .to_string()
+                .into_bytes(),
+        ),
+        scripted(404, &[], Vec::new()),
+        scripted(
+            200,
+            &[],
+            b"---\nname: science-skill\ndescription: d\n---\n".to_vec(),
+        ),
+    ]);
+    let client = HubClient::new(http).with_allow_private(true);
+    let source = GitHubSource::new(client.clone())
+        .with_bases("https://93.184.216.34/github", "https://93.184.216.34/raw")
+        .with_auth(GitHubAuth::anonymous(client))
+        .with_cache(cache);
+    let listed = source.list_skills_in_repo("acme/science", "skills/", Some("science"));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].extra["category"], "science");
+}

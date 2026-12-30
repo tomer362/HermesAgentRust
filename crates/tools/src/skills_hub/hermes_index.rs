@@ -264,6 +264,18 @@ impl SkillSource for HermesIndexSource {
         "hermes-index"
     }
 
+    fn is_available(&self) -> bool {
+        !self.skills().is_empty()
+    }
+
+    fn is_rate_limited(&self) -> bool {
+        SkillSource::is_rate_limited(&self.github)
+    }
+
+    fn rejected_credentials(&self) -> Vec<String> {
+        SkillSource::rejected_credentials(&self.github)
+    }
+
     fn search(&self, query: &str, limit: usize) -> Vec<SkillMeta> {
         self.search_with_provider(query, limit, "")
     }

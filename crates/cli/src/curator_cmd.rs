@@ -1,13 +1,12 @@
 //! `hermes curator <subcommand>` — local curator state, provenance, locks, archive/restore,
 //! prune, audit ledger and ledger rollback.
 //!
-//! Mirrors the deterministic half of upstream `hermes_cli/curator.py`: status, usage,
-//! pin/unpin, lock/unlock, list-unmanaged, adopt, archive/restore, list-archived, prune, pause,
-//! resume, ledger list/compact and single-entry ledger rollback. The auxiliary-model review
-//! pass (`run`) and whole-tree backup snapshots are not ported and report that explicitly.
+//! Mirrors upstream `hermes_cli/curator.py`: status, usage, pin/unpin, lock/unlock,
+//! list-unmanaged, adopt, archive/restore, list-archived, prune, purge, pause/resume, ledger
+//! list/compact/rollback, whole-tree backup snapshots/rollback and the review pass (`run`).
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -78,15 +77,17 @@ fn curator_config(profile: &Path) -> Value {
 }
 
 fn cfg_i64(value: &Value, key: &str, default: i64) -> i64 {
-    value
-        .get(key)
-        .and_then(|item| match item {
-            Value::Number(number) => number.as_i64(),
-            Value::String(text) => text.trim().parse::<i64>().ok(),
-            _ => None,
-        })
+    cfg_i64_unclamped(value, key)
         .filter(|number| *number >= 1)
         .unwrap_or(default)
+}
+
+fn cfg_i64_unclamped(value: &Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(|item| match item {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    })
 }
 
 fn cfg_bool(value: &Value, key: &str, default: bool) -> bool {
@@ -754,6 +755,118 @@ pub fn prune(profile: &Path, days: Option<i64>, dry_run: bool, yes: bool) -> i32
     0
 }
 
+/// `hermes curator purge`: explicitly delete archived skills older than `curator.archive_ttl_days`
+/// (or `--days N`). Each purged skill is captured in the audit ledger as a `purge` row with
+/// before-blobs so even a purge is rollback-able; never runs automatically.
+pub fn purge(profile: &Path, days: Option<i64>, dry_run: bool, yes: bool) -> i32 {
+    let ttl_days = days.unwrap_or_else(|| {
+        cfg_i64_unclamped(&curator_config(profile), "archive_ttl_days").unwrap_or(0)
+    });
+    if ttl_days <= 0 {
+        println!(
+            "curator: purge disabled (curator.archive_ttl_days is 0). Set the config key or pass --days N to purge archives older than N days."
+        );
+        return 1;
+    }
+    let archive_root = skill_usage::archive_dir(profile);
+    if !archive_root.exists() {
+        println!("curator: no archive directory \u{2014} nothing to purge.");
+        return 0;
+    }
+    let cutoff = Utc::now() - chrono::Duration::days(ttl_days);
+    let usage = skill_usage::load_usage(profile);
+    let Ok(entries) = std::fs::read_dir(&archive_root) else {
+        println!("curator: no archive directory \u{2014} nothing to purge.");
+        return 0;
+    };
+    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        let dir_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_owned();
+        if dir_name.is_empty() {
+            continue;
+        }
+        // Usage records are keyed by the SKILL.md frontmatter name; older archives were
+        // flattened under the directory name, so look up by the parsed name.
+        let skill_name = skill_usage::read_skill_name(&path.join("SKILL.md"), &dir_name);
+        let record = usage
+            .get(&skill_name)
+            .and_then(Value::as_object)
+            .filter(|record| {
+                record.get("state").and_then(Value::as_str) == Some(skill_usage::STATE_ARCHIVED)
+            });
+        let archived_at = record
+            .and_then(|record| record.get("archived_at"))
+            .and_then(|value| parse_ts(Some(value)));
+        let dir_mtime = metadata.modified().ok().map(chrono::DateTime::<Utc>::from);
+        // Never purge before either the usage record or the directory mtime says it is old.
+        let timestamp = match (archived_at, dir_mtime) {
+            (Some(archived), Some(modified)) => Some(archived.max(modified)),
+            (Some(archived), None) => Some(archived),
+            (None, Some(modified)) => Some(modified),
+            (None, None) => None,
+        };
+        if timestamp.is_some_and(|timestamp| timestamp < cutoff) {
+            candidates.push((path, dir_name));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    if candidates.is_empty() {
+        println!("curator: no archived skills older than {ttl_days}d.");
+        return 0;
+    }
+    println!("Archived skills older than {ttl_days}d:");
+    for (_, name) in &candidates {
+        println!("  {name}");
+    }
+    if dry_run {
+        println!("(dry run \u{2014} nothing deleted)");
+        return 0;
+    }
+    if !yes
+        && !confirm(
+            &format!(
+                "Permanently delete {} archived skill(s)? [y/N] ",
+                candidates.len()
+            ),
+            "curator: cancelled",
+            "",
+        )
+    {
+        return 1;
+    }
+    let mut purged = 0usize;
+    for (path, name) in &candidates {
+        let before = skill_ledger::capture_before(profile, Some(path), true, Some(name));
+        if let Err(error) = std::fs::remove_dir_all(path) {
+            println!("curator: failed to purge {name}: {error}");
+            continue;
+        }
+        skill_ledger::append_entry_with_actor(
+            profile,
+            "purge",
+            name,
+            before.unwrap_or_default(),
+            Vec::new(),
+            Some(serde_json::json!({"ttl_days": ttl_days})),
+            Some("user"),
+        );
+        purged += 1;
+    }
+    println!("curator: purged {purged} archived skill(s). Ledger entries recorded.");
+    0
+}
+
 pub fn ledger(profile: &Path, skill: Option<&str>, limit: usize, compact: bool) -> i32 {
     if compact {
         let (entries, before, after) = skill_ledger::compact_ledger(profile);
@@ -796,14 +909,16 @@ pub fn ledger(profile: &Path, skill: Option<&str>, limit: usize, compact: bool) 
             extra
         );
     }
-    println!("\nRoll back a single mutation with `hermes curator rollback <id>`.");
+    println!(
+        "\nRoll back a single mutation with `hermes curator rollback <id>`; whole-tree snapshots remain available via `hermes curator rollback --list`."
+    );
     0
 }
 
 pub fn rollback_entry(profile: &Path, entry_id: &str, yes: bool) -> i32 {
     let Some(entry) = skill_ledger::get_entry(profile, entry_id) else {
         println!(
-            "curator: no ledger entry '{entry_id}'. See `hermes curator ledger` for entry ids."
+            "curator: no ledger entry '{entry_id}'. See `hermes curator ledger` for entry ids, or use `--id <snapshot>` for whole-tree snapshot rollback."
         );
         return 1;
     };
@@ -824,6 +939,20 @@ pub fn rollback_entry(profile: &Path, entry_id: &str, yes: bool) -> i32 {
         "  when:   {}",
         entry.get("ts").and_then(Value::as_str).unwrap_or("?")
     );
+    let touched: std::collections::BTreeSet<String> = ["before", "after"]
+        .into_iter()
+        .flat_map(|section| {
+            entry
+                .get(section)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.get("path").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    println!("  files:  {}", touched.len());
     if !yes
         && !confirm(
             "Restore this mutation's before-state? [y/N] ",

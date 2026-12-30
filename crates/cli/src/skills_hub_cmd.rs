@@ -34,8 +34,8 @@ fn bundled_dir() -> Option<PathBuf> {
     hermes_config::skills::bundled_skills_dir()
 }
 
-/// Search locally known skills: installed catalog (local/create/external) plus hub lock rows.
-/// Remote registries are not ported, so this is an installed-skill search.
+/// Search locally known skills (installed catalog plus hub lock rows) and, when configured,
+/// merged remote registry rows from the source router.
 pub fn search(
     profile: &Path,
     query: &str,
@@ -341,6 +341,41 @@ pub fn install(
     }
 }
 
+/// Classify a failed bundle fetch like upstream `_print_fetch_failure`: a stale index entry when
+/// metadata exists and no auth/rate-limit issue explains the miss, otherwise a generic failure
+/// with the rejected-credential / GitHub rate-limit hints.
+fn fetch_failure_message(
+    profile: &Path,
+    router: &skills_hub::HubRouter,
+    identifier: &str,
+    source_id: Option<&str>,
+) -> String {
+    let rejected = router.rejected_credentials();
+    let rate_limited = router.is_rate_limited();
+    if rejected.is_empty()
+        && !rate_limited
+        && let Some((_, source)) = router.inspect_with_source(identifier, source_id)
+    {
+        return format!(
+            "'{identifier}' is listed in the {source} index, but its files no longer exist upstream.\nStale index entry: the skill was likely renamed or removed by its author. Try `hermes skills search` for an alternative."
+        );
+    }
+    let mut message = format!("Could not download '{identifier}'.");
+    if !rejected.is_empty() {
+        message.push_str(&format!(
+            "\nHint: GitHub rejected {} (401 Bad credentials). Replace or remove the token in {}/.env, or re-run `gh auth login`.",
+            rejected.join(" and "),
+            profile.display()
+        ));
+    }
+    if rate_limited {
+        message.push_str(
+            "\nHint: GitHub API rate limit exhausted (unauthenticated: 60 requests/hour).\nSet GITHUB_TOKEN in your .env or install the gh CLI and run `gh auth login` to raise the limit to 5,000/hr.",
+        );
+    }
+    message
+}
+
 fn install_inner(
     profile: &Path,
     identifier: &str,
@@ -441,7 +476,12 @@ fn install_inner(
     let Some((meta, mut bundle, source_id)) =
         skills_hub::resolve_bundle(&router, &resolved_identifier, None)
     else {
-        return Err(format!("Could not download '{resolved_identifier}'."));
+        return Err(fetch_failure_message(
+            profile,
+            &router,
+            &resolved_identifier,
+            None,
+        ));
     };
     let url_unnamed = bundle.source == "url"
         && (bundle.name.trim().is_empty()
@@ -703,7 +743,10 @@ pub fn update(profile: &Path, name: Option<&str>, force: bool) -> Result<()> {
         println!("Updating: {skill_name}");
         let source_id = Some(source.as_str()).filter(|value| !value.is_empty());
         let Some(bundle) = router.fetch(&identifier, source_id) else {
-            println!("Error: could not download '{identifier}' from {source}.");
+            println!(
+                "Error: {}",
+                fetch_failure_message(profile, &router, &identifier, source_id)
+            );
             failed.push(skill_name);
             continue;
         };
@@ -909,9 +952,18 @@ pub fn browse(profile: &Path, page: usize, size: usize, source: &str) -> Result<
     } else {
         source
     };
+    let loaded_label = if result.timed_out.is_empty() {
+        format!("{} skills loaded", result.total)
+    } else {
+        format!(
+            "{} skills loaded, {} source(s) still loading",
+            result.total,
+            result.timed_out.len()
+        )
+    };
     println!(
-        "\nSkills Hub — Browse — {source_label}  ({} skills loaded, page {}/{})\n",
-        result.total, result.page, result.total_pages
+        "\nSkills Hub — Browse — {source_label}  ({loaded_label}, page {}/{})\n",
+        result.page, result.total_pages
     );
     let official_count = result.source_counts.get("official").copied().unwrap_or(0);
     if official_count > 0 && result.page == 1 {
@@ -964,6 +1016,12 @@ pub fn browse(profile: &Path, page: usize, size: usize, source: &str) -> Result<
             .map(|(id, count)| format!("{id}: {count}"))
             .collect();
         println!("  Sources: {}", counts.join(", "));
+    }
+    if !result.timed_out.is_empty() {
+        println!(
+            "  ⚡ Slow sources skipped: {} — run again for cached results",
+            result.timed_out.join(", ")
+        );
     }
     println!(
         "Tip: 'hermes skills inspect <identifier>' to preview, 'hermes skills install <identifier>' to install, 'hermes skills search <query>' to search deeper\n"

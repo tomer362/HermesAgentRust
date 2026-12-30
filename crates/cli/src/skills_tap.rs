@@ -2,8 +2,8 @@
 //!
 //! Ports `tools/skills_hub.py::TapsManager`: `skills/.hub/taps.json` holds
 //! `{"taps": [{"repo": ..., "path": ...}]}`. The store operations live in
-//! `hermes_tools::skills_admin` and are shared with the dashboard routes; hub browsing/installing
-//! remain gaps.
+//! `hermes_tools::skills_admin` and are shared with the dashboard routes and remote router
+//! (`HubSettings`/`router_from_env`).
 
 use std::path::Path;
 

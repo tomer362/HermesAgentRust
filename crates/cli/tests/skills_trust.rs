@@ -175,3 +175,36 @@ fn string_form_trusted_dirs_is_kept_as_one_entry() {
         1
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn trust_skill_count_ignores_symlinked_project_skills_and_escape_roots() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(&state);
+    let project = project(&temporary);
+    let outside = temporary.path().join("outside");
+    std::fs::create_dir_all(outside.join("escaped")).unwrap();
+    std::fs::write(outside.join("escaped/SKILL.md"), "# Escaped\n").unwrap();
+    symlink(&outside, project.join(".hermes/skills/escaped-link")).unwrap();
+    // A symlinked root itself is not counted either.
+    let other = temporary.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(project.join(".agents")).unwrap();
+    symlink(&other, project.join(".agents/skills")).unwrap();
+
+    let output = cli(&state, &["skills", "trust", project.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("1 project skill(s) will load"),
+        "symlinked skills must not be counted: {text}"
+    );
+    let listed = cli_in(&state, &project, &["skills", "list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let rows: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(rows.iter().any(|row| row["name"] == "demo"), "{rows:?}");
+    assert!(rows.iter().all(|row| row["name"] != "escaped"), "{rows:?}");
+}
