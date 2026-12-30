@@ -2252,7 +2252,7 @@ mod tests {
         assert!(
             content.contains(&format!(
                 "Dir={} Session=session-42",
-                root.join("skills/ops/sample").display()
+                root.join("skills").join("ops").join("sample").display()
             )),
             "{content}"
         );

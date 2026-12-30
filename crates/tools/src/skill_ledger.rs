@@ -1188,7 +1188,7 @@ mod tests {
         assert!(
             paths
                 .iter()
-                .any(|path| path.ends_with("references/notes.md")),
+                .any(|path| path.replace('\\', "/").ends_with("references/notes.md")),
             "{paths:?}"
         );
 
