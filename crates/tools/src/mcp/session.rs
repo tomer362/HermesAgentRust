@@ -3,6 +3,13 @@
 //!
 //! Selection mirrors upstream `tools/toolsets.py` `_merge_mcp_servers`; the bounded wait and
 //! failure isolation mirror `hermes_cli/mcp_startup.py` and `tools/mcp/discovery.py`.
+//!
+//! Shared connections are keyed by owning profile: two profiles configuring the same
+//! non-OAuth HTTP server with the same resolved connection identity adopt one live connection
+//! (upstream `register_connected_into_current_scope` / `_same_server_route`), while differing
+//! credentials/headers/certs or OAuth/stdio get separate connections. An adopted call is refused
+//! once the owner's identity changes (reconnect/disable), and every profile applies its own
+//! tool filter, utility flags and trust gate to the shared connection's discovered tools.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -13,8 +20,9 @@ use hermes_config::schema::Config;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
-use super::client::{ClientOptions, McpClient};
+use super::client::{ClientOptions, InitializeResult, ListedTool, McpClient};
 use super::config::{ServerConfig, try_load_servers};
+use super::identity::adoption_identity;
 use super::interactive_session::{
     CallContextSlot, ContextProgressHandler, SessionElicitationHandler, SessionInteractiveContext,
     SessionSamplingHandler,
@@ -22,8 +30,8 @@ use super::interactive_session::{
 use super::lazy::{LazyMcpServer, lazy_tools_from_cache};
 use super::oauth::TokenStorage;
 use super::registry::{
-    McpServerConnection, McpTool, builtin_tool_names, connection_tools, mcp_tools_for,
-    write_connection_cache,
+    AdoptionGuard, McpServerConnection, McpTool, builtin_tool_names, connection_tools,
+    mcp_tools_for, write_connection_cache,
 };
 use super::url_elicitation::SystemBrowserOpener;
 use crate::profile_config::read_config;
@@ -33,6 +41,8 @@ use crate::profile_config::read_config;
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 const DEFAULT_FIRST_WAIT: f64 = 15.0;
 const DEFAULT_LATER_WAIT: f64 = 1.5;
+
+type IdentityCell = Arc<Mutex<Option<String>>>;
 
 /// Which configured servers a session asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,43 +117,33 @@ pub struct SessionServerStatus {
     pub needs_auth: Option<bool>,
 }
 
+fn lock_cell(cell: &IdentityCell) -> MutexGuard<'_, Option<String>> {
+    cell.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Per-server status from the process-local shared connection cache; never connects.
 pub fn cached_session_statuses(profile: &Path) -> BTreeMap<String, SessionServerStatus> {
     let mut statuses: BTreeMap<String, SessionServerStatus> = BTreeMap::new();
     {
         let slots = slots();
+        // A profile's own connection wins over a connection it adopted from another profile.
         for ((home, name), slot) in slots.iter() {
             if home != profile {
                 continue;
             }
-            let status = match &*slot.state.borrow() {
-                State::Connecting => SessionServerStatus {
-                    status: "connecting".to_owned(),
-                    ..Default::default()
-                },
-                State::Ready(_, tools) => SessionServerStatus {
-                    status: "connected".to_owned(),
-                    tools: tools.len(),
-                    connected: true,
-                    ..Default::default()
-                },
-                State::Failed(error, _) => {
-                    let lower = error.to_ascii_lowercase();
-                    let needs_auth = lower.contains("401")
-                        || lower.contains("403")
-                        || lower.contains("authentication")
-                        || lower.contains("credentials rejected")
-                        || lower.contains("oauth")
-                        || TokenStorage::new(name, Some(profile)).is_quarantined();
-                    SessionServerStatus {
-                        status: "failed".to_owned(),
-                        error: Some(error.clone()),
-                        needs_auth: needs_auth.then_some(true),
-                        ..Default::default()
-                    }
+            statuses.insert(name.clone(), slot.status_for(profile));
+        }
+        for ((home, name), slot) in slots.iter() {
+            if home == profile || statuses.contains_key(name) {
+                continue;
+            }
+            if let Some(tools) = slot.adopted_by.get(profile) {
+                let mut status = slot.status_for(home);
+                if status.connected {
+                    status.tools = *tools;
+                    statuses.insert(name.clone(), status);
                 }
-            };
-            statuses.insert(name.clone(), status);
+            }
         }
     }
     let lazy = lazy_slots();
@@ -165,27 +165,54 @@ pub fn cached_session_statuses(profile: &Path) -> BTreeMap<String, SessionServer
     statuses
 }
 
+/// Snapshot of one live MCP connection shared across profiles of the same process.
+#[derive(Clone)]
+struct ConnectionSnapshot {
+    client: Arc<McpClient>,
+    initialize: InitializeResult,
+    listed: Vec<ListedTool>,
+}
+
 #[derive(Clone)]
 enum State {
     Connecting,
-    Ready(Arc<McpClient>, Vec<McpTool>),
+    Ready(Arc<ConnectionSnapshot>),
     Failed(String, Instant),
 }
 
 struct Slot {
+    name: String,
     config: ServerConfig,
+    /// Digest of this connection's resolved inputs; `None` for non-adoptable transports.
+    adoption_identity: Option<String>,
+    identity_cell: IdentityCell,
     state: watch::Receiver<State>,
     connecting: AbortHandle,
+    watcher: Arc<Mutex<Option<AbortHandle>>>,
+    /// Profiles currently serving their tools from this connection -> their tool count.
+    adopted_by: BTreeMap<PathBuf, usize>,
     /// A turn already waited for this attempt; later turns only wait briefly.
     waited: bool,
     reported: bool,
 }
 
 impl Slot {
-    fn connect(profile: &Path, name: &str, config: &ServerConfig) -> Self {
+    fn connect(
+        profile: &Path,
+        name: &str,
+        config: &ServerConfig,
+        identity_cell: IdentityCell,
+    ) -> Self {
+        *lock_cell(&identity_cell) = None;
+        let adoption = adoption_identity(name, config);
         let (sender, state) = watch::channel(State::Connecting);
+        let slot_name = name.to_owned();
         let (name, server) = (name.to_owned(), config.clone());
         let profile = profile.to_path_buf();
+        let watcher_handle: Arc<Mutex<Option<AbortHandle>>> = Arc::new(Mutex::new(None));
+        let watcher_slot = Arc::clone(&watcher_handle);
+        let task_cell = Arc::clone(&identity_cell);
+        let task_adoption = adoption.clone();
         let task = tokio::spawn(async move {
             let call_context = CallContextSlot::new();
             let options = connection_options(&profile, &name, &server, call_context);
@@ -193,76 +220,84 @@ impl Slot {
                 match McpServerConnection::connect_with_options(&name, &server, options).await {
                     Ok(connection) => connection,
                     Err(error) => {
+                        *lock_cell(&task_cell) = None;
                         let _ = sender.send(State::Failed(error.model_message(), Instant::now()));
                         return;
                     }
                 };
             let client = connection.client();
             let initialize = connection.initialize_result().clone();
-            let tools = connection.into_tools();
-            if sender
-                .send(State::Ready(Arc::clone(&client), tools))
-                .is_err()
-            {
+            let listed = connection.listed_tools().to_vec();
+            let snapshot = Arc::new(ConnectionSnapshot {
+                client: Arc::clone(&client),
+                initialize: initialize.clone(),
+                listed,
+            });
+            if sender.send(State::Ready(Arc::clone(&snapshot))).is_err() {
                 return;
             }
-            // Live `notifications/tools/list_changed` refresh on the shared connection: re-fetch
-            // tools/list and atomically swap the ready-state snapshot. Registry names stay
-            // stable because adaptation is deterministic on `(server, raw tool name)`.
-            let mut notifications = client.subscribe_notifications();
-            let reserved = builtin_tool_names();
-            loop {
-                match notifications.recv().await {
-                    Ok(notification)
-                        if notification.method == "notifications/tools/list_changed" =>
-                    {
-                        let advertises_tools = client
-                            .initialize_result()
-                            .is_none_or(|result| result.advertises_tools());
-                        if !advertises_tools {
-                            continue;
-                        }
-                        match client.list_tools().await {
-                            Ok(listed) => {
-                                let (adapted, utility_kinds) = connection_tools(
-                                    &name,
-                                    &server,
-                                    &initialize,
-                                    &listed,
-                                    &reserved,
-                                );
-                                write_connection_cache(
-                                    &name,
-                                    &server,
-                                    &initialize,
-                                    &listed,
-                                    &client,
-                                );
-                                let tools =
-                                    mcp_tools_for(&client, &server, adapted, &utility_kinds);
-                                if sender
-                                    .send(State::Ready(Arc::clone(&client), tools))
-                                    .is_err()
-                                {
-                                    break;
+            // Publish the digest only once the connection is live so adopters fail closed while
+            // the owner is still connecting or after a failed replacement.
+            *lock_cell(&task_cell) = task_adoption;
+            let watcher = tokio::spawn(async move {
+                // Live `notifications/tools/list_changed` refresh on the shared connection:
+                // re-fetch tools/list and atomically swap the ready-state snapshot. Adopters
+                // rebuild their tools from the new snapshot on their next turn.
+                let mut notifications = client.subscribe_notifications();
+                loop {
+                    match notifications.recv().await {
+                        Ok(notification)
+                            if notification.method == "notifications/tools/list_changed" =>
+                        {
+                            let advertises_tools = client
+                                .initialize_result()
+                                .is_none_or(|result| result.advertises_tools());
+                            if !advertises_tools {
+                                continue;
+                            }
+                            match client.list_tools().await {
+                                Ok(listed) => {
+                                    write_connection_cache(
+                                        &name,
+                                        &server,
+                                        &initialize,
+                                        &listed,
+                                        &client,
+                                    );
+                                    let snapshot = Arc::new(ConnectionSnapshot {
+                                        client: Arc::clone(&client),
+                                        initialize: initialize.clone(),
+                                        listed,
+                                    });
+                                    if sender.send(State::Ready(snapshot)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    // Keep the last known-good definitions; a later list_changed or
+                                    // reconnect can recover without surfacing a partial tool set.
                                 }
                             }
-                            Err(_) => {
-                                // Keep the last known-good definitions; a later list_changed or
-                                // reconnect can recover without surfacing a partial tool set.
-                            }
                         }
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    Ok(_) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
+            });
+            if let Ok(mut guard) = watcher_slot.lock() {
+                *guard = Some(watcher.abort_handle());
             }
         });
         Self {
+            name: slot_name,
             config: config.clone(),
+            adoption_identity: adoption,
+            identity_cell,
             state,
             connecting: task.abort_handle(),
+            watcher: watcher_handle,
+            adopted_by: BTreeMap::new(),
             waited: false,
             reported: false,
         }
@@ -274,15 +309,67 @@ impl Slot {
             && match &*self.state.borrow() {
                 // A finished task that never published a result was cancelled.
                 State::Connecting => !self.connecting.is_finished(),
-                State::Ready(client, _) => !client.is_closed(),
+                State::Ready(snapshot) => !snapshot.client.is_closed(),
                 State::Failed(_, at) => at.elapsed() < FAILURE_COOLDOWN,
             }
+    }
+
+    /// Ready snapshot plus the owner identity digest, only while the shared identity cell still
+    /// matches it (so a replaced/reconnecting owner is never adopted).
+    fn live_shared(&self) -> Option<(Arc<ConnectionSnapshot>, String)> {
+        let identity = self.adoption_identity.as_ref()?;
+        if lock_cell(&self.identity_cell).as_deref() != Some(identity.as_str()) {
+            return None;
+        }
+        match &*self.state.borrow() {
+            State::Ready(snapshot) if !snapshot.client.is_closed() => {
+                Some((Arc::clone(snapshot), identity.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn status_for(&self, profile: &Path) -> SessionServerStatus {
+        match &*self.state.borrow() {
+            State::Connecting => SessionServerStatus {
+                status: "connecting".to_owned(),
+                ..Default::default()
+            },
+            State::Ready(snapshot) => SessionServerStatus {
+                status: "connected".to_owned(),
+                tools: owner_tool_count(&self.name, &self.config, snapshot),
+                connected: true,
+                ..Default::default()
+            },
+            State::Failed(error, _) => {
+                let lower = error.to_ascii_lowercase();
+                let needs_auth = lower.contains("401")
+                    || lower.contains("403")
+                    || lower.contains("authentication")
+                    || lower.contains("credentials rejected")
+                    || lower.contains("oauth")
+                    || TokenStorage::new(&self.name, Some(profile)).is_quarantined();
+                SessionServerStatus {
+                    status: "failed".to_owned(),
+                    error: Some(error.clone()),
+                    needs_auth: needs_auth.then_some(true),
+                    ..Default::default()
+                }
+            }
+        }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.connecting.abort();
+        if let Ok(mut watcher) = self.watcher.lock()
+            && let Some(watcher) = watcher.take()
+        {
+            watcher.abort();
+        }
+        // Clear the published identity so any adopted guard/tool fails closed immediately.
+        *lock_cell(&self.identity_cell) = None;
     }
 }
 
@@ -321,6 +408,44 @@ fn connection_options(
         options.elicitation = Some(Arc::new(handler));
     }
     options
+}
+
+fn owner_tool_count(name: &str, config: &ServerConfig, snapshot: &ConnectionSnapshot) -> usize {
+    let reserved = builtin_tool_names();
+    connection_tools(
+        name,
+        config,
+        &snapshot.initialize,
+        &snapshot.listed,
+        &reserved,
+    )
+    .0
+    .len()
+}
+
+/// Build one profile's callable tools from a shared connection snapshot using that profile's
+/// tool filter, utility flags and trust policy.
+fn tools_from_snapshot(
+    name: &str,
+    config: &ServerConfig,
+    snapshot: &ConnectionSnapshot,
+    guard: Option<AdoptionGuard>,
+) -> Vec<McpTool> {
+    let reserved = builtin_tool_names();
+    let (adapted, utility_kinds) = connection_tools(
+        name,
+        config,
+        &snapshot.initialize,
+        &snapshot.listed,
+        &reserved,
+    );
+    mcp_tools_for(&snapshot.client, config, adapted, &utility_kinds)
+        .into_iter()
+        .map(|tool| match &guard {
+            Some(guard) => tool.with_adoption_guard(guard.clone()),
+            None => tool,
+        })
+        .collect()
 }
 
 struct LazyEntry {
@@ -389,7 +514,12 @@ fn slots() -> MutexGuard<'static, Slots> {
 
 /// Drop every shared connection, stopping stdio servers no session is still using.
 pub fn shutdown_sessions() {
-    slots().clear();
+    let mut guard = slots();
+    for slot in guard.values() {
+        *lock_cell(&slot.identity_cell) = None;
+    }
+    guard.clear();
+    drop(guard);
     let lazy: Vec<LazyEntry> = {
         let mut guard = lazy_slots();
         let taken = std::mem::take(&mut *guard);
@@ -445,9 +575,9 @@ pub async fn session_tools_with_context_and_servers(
         .ok()
         .and_then(|source| Config::parse(&source).ok());
     let mut names = selection.servers(&configured);
-    for name in local_names {
-        if configured.get(&name).is_some_and(|server| server.enabled) && !names.contains(&name) {
-            names.push(name);
+    for name in &local_names {
+        if configured.get(name).is_some_and(|server| server.enabled) && !names.contains(name) {
+            names.push(name.clone());
         }
     }
     if let Some(config) = &config {
@@ -465,6 +595,11 @@ pub async fn session_tools_with_context_and_servers(
         Waiting {
             state: watch::Receiver<State>,
             waited: bool,
+        },
+        Adopted {
+            snapshot: Arc<ConnectionSnapshot>,
+            admitted_identity: String,
+            identity_cell: IdentityCell,
         },
     }
     {
@@ -488,10 +623,18 @@ pub async fn session_tools_with_context_and_servers(
     let mut entries: Vec<(String, PendingEntry)> = Vec::new();
     {
         let mut slots = slots();
-        // Servers removed from the profile or switched off must not keep running.
+        // Servers removed from the profile or switched off must not keep running. Only this
+        // profile's own connections are pruned; other profiles' same-named connections and their
+        // adopters stay untouched (upstream scoped teardown rule).
         slots.retain(|(home, name), _| {
             home != profile || configured.get(name).is_some_and(|config| config.enabled)
         });
+        // Recompute this profile's adoptions from scratch for names it selected now.
+        for ((home, _), slot) in slots.iter_mut() {
+            if home != profile {
+                slot.adopted_by.remove(profile);
+            }
+        }
         for name in &names {
             let config = &configured[name];
             if config.lazy
@@ -501,9 +644,62 @@ pub async fn session_tools_with_context_and_servers(
                 continue;
             }
             let key = (profile.to_owned(), name.clone());
-            if !slots.get(&key).is_some_and(|slot| slot.usable(config)) {
-                slots.insert(key.clone(), Slot::connect(profile, name, config));
+            if slots.get(&key).is_some_and(|slot| slot.usable(config)) {
+                let slot = slots.get_mut(&key).expect("slot was just checked");
+                entries.push((
+                    name.clone(),
+                    PendingEntry::Waiting {
+                        state: slot.state.clone(),
+                        waited: slot.waited,
+                    },
+                ));
+                slot.waited = true;
+                continue;
             }
+            // Cross-profile adoption: a live non-OAuth HTTP connection owned by another profile
+            // with the same resolved connection identity. Session-local servers and stdio/OAuth
+            // entries never cross profiles (the helper returns None).
+            let expected_identity = if local_names.contains(name) {
+                None
+            } else {
+                adoption_identity(name, config)
+            };
+            let adopted = if let Some(expected_identity) = expected_identity {
+                let mut found = None;
+                for ((owner_home, slot_name), slot) in slots.iter_mut() {
+                    if owner_home == profile || slot_name != name {
+                        continue;
+                    }
+                    if let Some((snapshot, admitted_identity)) = slot.live_shared()
+                        && admitted_identity == expected_identity
+                    {
+                        slot.adopted_by.insert(profile.to_path_buf(), 0);
+                        found = Some((slot.identity_cell.clone(), snapshot, admitted_identity));
+                        break;
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            if let Some((identity_cell, snapshot, admitted_identity)) = adopted {
+                // Drop any unusable own slot for this name before serving from the shared one.
+                slots.remove(&key);
+                entries.push((
+                    name.clone(),
+                    PendingEntry::Adopted {
+                        snapshot,
+                        admitted_identity,
+                        identity_cell,
+                    },
+                ));
+                continue;
+            }
+            let cell = slots
+                .get(&key)
+                .map(|slot| Arc::clone(&slot.identity_cell))
+                .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+            slots.insert(key.clone(), Slot::connect(profile, name, config, cell));
             let slot = slots.get_mut(&key).expect("slot was just ensured");
             entries.push((
                 name.clone(),
@@ -535,6 +731,7 @@ pub async fn session_tools_with_context_and_servers(
     let mut session = SessionTools::default();
     let mut slots = slots();
     for (name, entry) in &entries {
+        let configured = &configured[name];
         match entry {
             PendingEntry::Lazy(tools) => {
                 for tool in tools {
@@ -545,15 +742,45 @@ pub async fn session_tools_with_context_and_servers(
                     session.tools.push(tool);
                 }
             }
+            PendingEntry::Adopted {
+                snapshot,
+                admitted_identity,
+                identity_cell,
+            } => {
+                let guard = AdoptionGuard::new(
+                    name.clone(),
+                    admitted_identity.clone(),
+                    Arc::clone(identity_cell),
+                );
+                let tools = tools_from_snapshot(name, configured, snapshot, Some(guard));
+                let count = tools.len();
+                if let Some(slot) = slots
+                    .iter_mut()
+                    .find(|((home, slot_name), slot)| {
+                        home != profile
+                            && slot_name == name
+                            && Arc::ptr_eq(&slot.identity_cell, identity_cell)
+                    })
+                    .map(|(_, slot)| slot)
+                {
+                    slot.adopted_by.insert(profile.to_path_buf(), count);
+                }
+                for tool in tools {
+                    let tool = match &context {
+                        Some(context) => tool.with_call_context(Arc::clone(context)),
+                        None => tool,
+                    };
+                    session.tools.push(tool);
+                }
+            }
             PendingEntry::Waiting { state, .. } => {
                 let problem = match &*state.borrow() {
-                    State::Ready(_, tools) => {
+                    State::Ready(snapshot) => {
+                        let tools = tools_from_snapshot(name, configured, snapshot, None);
                         for tool in tools {
                             let tool = match &context {
-                                Some(context) => {
-                                    tool.clone().with_call_context(Arc::clone(context))
-                                }
-                                None => tool.clone(),
+                                Some(context) => tool.with_call_context(Arc::clone(context)),
+                                None => tool,
                             };
                             session.tools.push(tool);
                         }
