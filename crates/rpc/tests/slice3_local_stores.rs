@@ -333,7 +333,7 @@ async fn canonical_session_reads_export_detach_and_prune() {
 async fn automation_goal_loop_heartbeat_and_command_observe() {
     let dir = tempfile::tempdir().unwrap();
     let root = profile_dir(&dir);
-    let server = RpcServer::with_profile_backend(root.clone());
+    let server = RpcServer::with_profile_backend_without_idle_poller(root.clone());
     let mut wire = Wire::connect(server).await;
     let sid = wire
         .result("session.create", json!({"source": "tui"}))
