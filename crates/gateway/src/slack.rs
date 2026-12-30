@@ -3604,6 +3604,83 @@ impl SlackPlatform {
         None
     }
 
+    /// Upload a media attachment with outbound metadata (thread root/reply target). Remote URLs
+    /// are fetched and cached under the profile before upload, matching [`Self::upload_file`].
+    pub async fn send_media_with(
+        &self,
+        chat_id: &str,
+        media_attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let location = media_attachment.location.trim();
+        if location.is_empty() {
+            return SendResult::failed("media location is empty", SendErrorKind::BadFormat);
+        }
+        let mut merged = metadata
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(reply_to) = reply_to.map(str::trim).filter(|value| !value.is_empty()) {
+            merged
+                .entry("thread_id".to_owned())
+                .or_insert_with(|| Value::String(reply_to.to_owned()));
+        }
+        let metadata_value = (!merged.is_empty()).then_some(Value::Object(merged));
+        if location.starts_with("http://") || location.starts_with("https://") {
+            let policy = self.fetch_policy(false);
+            match media::fetch_media(&self.client, location, None, &policy).await {
+                Ok(fetched) => {
+                    let mime = fetched
+                        .content_type
+                        .as_deref()
+                        .or(media_attachment.mime_type.as_deref())
+                        .unwrap_or("application/octet-stream");
+                    let kind = MediaKind::from_mime(mime);
+                    let file_name = media_attachment.file_name.clone().unwrap_or_else(|| {
+                        format!("attachment{}", media::extension_for_mime(mime, ".bin"))
+                    });
+                    let directory = self.profile.clone().unwrap_or_else(std::env::temp_dir);
+                    let ext = Path::new(&file_name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| format!(".{ext}"))
+                        .unwrap_or_else(|| media::extension_for_mime(mime, ".bin"));
+                    let path =
+                        match media::cache_media_bytes(&directory, kind, &ext, &fetched.bytes) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                return SendResult::failed(
+                                    format!("cache write failed: {error}"),
+                                    SendErrorKind::Unknown,
+                                );
+                            }
+                        };
+                    return self
+                        .upload_file(
+                            chat_id,
+                            &path.to_string_lossy(),
+                            caption,
+                            Some(&file_name),
+                            metadata_value.as_ref(),
+                        )
+                        .await;
+                }
+                Err(error) => return SendResult::failed(error, SendErrorKind::BadFormat),
+            }
+        }
+        let path = location.strip_prefix("file://").unwrap_or(location);
+        self.upload_file(
+            chat_id,
+            path,
+            caption,
+            media_attachment.file_name.as_deref(),
+            metadata_value.as_ref(),
+        )
+        .await
+    }
+
     /// Upload a local file through Slack's external upload flow (`files_upload_v2` wire protocol),
     /// with a legacy multipart `files.upload` fallback for stand-ins that expose only that method.
     pub async fn upload_file(
@@ -6058,61 +6135,20 @@ impl Platform for SlackPlatform {
         media_attachment: &MediaAttachment,
         caption: Option<&str>,
     ) -> SendResult {
-        let location = media_attachment.location.trim();
-        if location.is_empty() {
-            return SendResult::failed("media location is empty", SendErrorKind::BadFormat);
-        }
-        if location.starts_with("http://") || location.starts_with("https://") {
-            let policy = self.fetch_policy(false);
-            match media::fetch_media(&self.client, location, None, &policy).await {
-                Ok(fetched) => {
-                    let mime = fetched
-                        .content_type
-                        .as_deref()
-                        .or(media_attachment.mime_type.as_deref())
-                        .unwrap_or("application/octet-stream");
-                    let kind = MediaKind::from_mime(mime);
-                    let file_name = media_attachment.file_name.clone().unwrap_or_else(|| {
-                        format!("attachment{}", media::extension_for_mime(mime, ".bin"))
-                    });
-                    let directory = self.profile.clone().unwrap_or_else(std::env::temp_dir);
-                    let ext = Path::new(&file_name)
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .map(|ext| format!(".{ext}"))
-                        .unwrap_or_else(|| media::extension_for_mime(mime, ".bin"));
-                    let path =
-                        match media::cache_media_bytes(&directory, kind, &ext, &fetched.bytes) {
-                            Ok(path) => path,
-                            Err(error) => {
-                                return SendResult::failed(
-                                    format!("cache write failed: {error}"),
-                                    SendErrorKind::Unknown,
-                                );
-                            }
-                        };
-                    return self
-                        .upload_file(
-                            chat_id,
-                            &path.to_string_lossy(),
-                            caption,
-                            Some(&file_name),
-                            None,
-                        )
-                        .await;
-                }
-                Err(error) => return SendResult::failed(error, SendErrorKind::BadFormat),
-            }
-        }
-        let path = location.strip_prefix("file://").unwrap_or(location);
-        self.upload_file(
-            chat_id,
-            path,
-            caption,
-            media_attachment.file_name.as_deref(),
-            None,
-        )
-        .await
+        self.send_media_with(chat_id, media_attachment, caption, None, None)
+            .await
+    }
+
+    async fn send_media_in(
+        &self,
+        chat_id: &str,
+        media_attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_media_with(chat_id, media_attachment, caption, reply_to, metadata)
+            .await
     }
 
     async fn send_typing(&self, chat_id: &str) -> anyhow::Result<()> {

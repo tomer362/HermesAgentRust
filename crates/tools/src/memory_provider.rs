@@ -92,6 +92,9 @@ impl MemoryProviderInit {
 #[derive(Clone, Debug, Default)]
 pub struct TurnStartContext {
     pub model: String,
+    pub platform: String,
+    pub message_count: usize,
+    pub tool_count: usize,
     pub author_id: Option<String>,
     pub author_name: Option<String>,
     pub author_is_bot: bool,
@@ -191,6 +194,18 @@ pub trait MemoryProvider: Send {
         String::new()
     }
 
+    /// Checkpoint-aware entry point used by [`MemoryManager::on_pre_compress`]. The default
+    /// delegates to the legacy `on_pre_compress` shape (a bare provider never sees the
+    /// checkpoint signal, matching upstream's signature introspection); checkpoint-capable
+    /// providers can override this to honor `require_checkpoint` and report failures.
+    fn on_pre_compress_checked(
+        &mut self,
+        messages: &[Value],
+        _require_checkpoint: bool,
+    ) -> Result<String, String> {
+        Ok(self.on_pre_compress(messages))
+    }
+
     fn pre_compress_checkpoint_api_version(&self) -> u32 {
         1
     }
@@ -257,6 +272,23 @@ where
 
 const MAX_REWRITE_INPUT_CHARS: usize = 4_000;
 const MAX_REWRITE_QUERY_CHARS: usize = 320;
+pub const MEMORY_CONTEXT_MAX_CHARS: usize = 6_000;
+pub const MEMORY_CONTEXT_HEAD_CHARS: usize = 4_000;
+pub const MEMORY_CONTEXT_TAIL_CHARS: usize = 1_500;
+
+/// Prepare provider-supplied pre-compress context for the summary prompt: strict egress
+/// redaction (including URL credentials), bounded with the compression elision marker.
+pub fn sanitize_memory_context(memory_context: &str) -> String {
+    let sanitized = crate::redact::redact_for_egress(memory_context.trim(), true, false);
+    if sanitized.chars().count() <= MEMORY_CONTEXT_MAX_CHARS {
+        return sanitized;
+    }
+    hermes_runtime::compaction::marker::elide_middle(
+        &sanitized,
+        MEMORY_CONTEXT_HEAD_CHARS,
+        MEMORY_CONTEXT_TAIL_CHARS,
+    )
+}
 
 /// Upstream `_bounded_user_message`: keep the head and tail of an over-long prompt.
 pub fn bounded_rewrite_input(message: &str) -> String {
@@ -478,6 +510,8 @@ pub struct MemoryManager {
     bound_home: Option<PathBuf>,
     agent_context: String,
     query_rewriter: Option<Arc<dyn QueryRewriter>>,
+    teardown_claim: Option<&'static str>,
+    shutting_down: bool,
 }
 
 impl Default for MemoryManager {
@@ -496,6 +530,8 @@ impl MemoryManager {
             bound_home: None,
             agent_context: "primary".to_owned(),
             query_rewriter: None,
+            teardown_claim: None,
+            shutting_down: false,
         }
     }
 
@@ -717,12 +753,27 @@ impl MemoryManager {
                 .query_rewrite(&clean_query)
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| clean_query.clone());
+            let provider_name = self.providers[index].name().to_owned();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.providers[index].prefetch(&provider_query, session_id)
             }));
             if let Ok(text) = result
                 && !text.trim().is_empty()
             {
+                let text = if provider_name == BUILTIN_PROVIDER_NAME {
+                    text
+                } else if let Some(home) = self.bound_home.clone() {
+                    let config = crate::memory_spill::external_prefetch_spill_config(&home);
+                    crate::memory_spill::spill_if_oversized(
+                        &text,
+                        &home,
+                        session_id,
+                        &format!("{provider_name} memory prefetch"),
+                        &config,
+                    )
+                } else {
+                    text
+                };
                 parts.push(text);
             }
         }
@@ -875,6 +926,43 @@ impl MemoryManager {
         });
     }
 
+    /// Serialized session boundary (`/new`, reset, compression rotation): old-session extraction
+    /// must run strictly before providers rebind to `new_session_id`. A failing/panicking
+    /// extraction still lets every provider switch so none stays stranded on the old id.
+    pub fn commit_session_boundary(
+        &mut self,
+        messages: &[Value],
+        new_session_id: &str,
+        parent_session_id: &str,
+        _reason: &str,
+    ) {
+        if self.providers.is_empty() {
+            return;
+        }
+        let snapshot = messages.to_vec();
+        self.on_session_end(&snapshot);
+        self.on_session_switch(new_session_id, parent_session_id, true, false);
+    }
+
+    /// Claim end-of-session extraction + shutdown (or a once-only soft release). The first
+    /// claimer wins and the loser skips; repeated session-end claims are allowed (gateway
+    /// cleanup and close may both ask), a soft release loses to an active session-end drain.
+    pub fn claim_teardown(&mut self, session_end: bool) -> bool {
+        match self.teardown_claim {
+            None if session_end || !self.shutting_down => {
+                self.teardown_claim = Some(if session_end {
+                    "session_end"
+                } else {
+                    "soft_release"
+                });
+                true
+            }
+            None => false,
+            Some("session_end") => session_end,
+            Some(_) => false,
+        }
+    }
+
     pub fn supports_pre_compress_checkpoint(&self, api_version: u32) -> bool {
         self.providers
             .iter()
@@ -904,11 +992,12 @@ impl MemoryManager {
             } else {
                 &messages
             };
+            let provider_name = provider.name().to_owned();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                provider.on_pre_compress(input)
+                provider.on_pre_compress_checked(input, require_checkpoint && is_checkpoint)
             }));
             match result {
-                Ok(text) => {
+                Ok(Ok(text)) => {
                     if !text.trim().is_empty() {
                         parts.push(text);
                     }
@@ -916,11 +1005,16 @@ impl MemoryManager {
                         checkpoint_succeeded = true;
                     }
                 }
+                Ok(Err(error)) => {
+                    if is_checkpoint && require_checkpoint {
+                        checkpoint_error = Some(error);
+                    }
+                }
                 Err(_) => {
                     if is_checkpoint {
                         checkpoint_error = Some(format!(
                             "Memory provider '{}' pre-compress checkpoint failed",
-                            provider.name()
+                            provider_name
                         ));
                     }
                 }
@@ -1058,6 +1152,7 @@ impl MemoryManager {
 
     /// Drain the (synchronous) work and shut providers down in reverse order.
     pub fn shutdown_all(&mut self) {
+        self.shutting_down = true;
         for provider in self.providers.iter_mut().rev() {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 provider.shutdown();
@@ -1066,6 +1161,9 @@ impl MemoryManager {
     }
 
     pub fn release_soft(&mut self) {
+        if !self.claim_teardown(false) {
+            return;
+        }
         self.flush_pending();
         self.shutdown_all();
     }

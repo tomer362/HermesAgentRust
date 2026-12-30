@@ -50,6 +50,19 @@ existing cadence/routing behavior. Memory-provider surfaces are covered in
   stderr as before.
 - **Config metadata**: `AuxiliaryTaskSettings` now exposes `max_input_tokens`,
   `reasoning_effort_raw` and `extra_tools` for callers that share the task parser.
+- **Idle deferral scheduling** (`crates/gateway/src/review_idle_queue.rs`,
+  `crates/config/src/review.rs`, `Reviewer`): `auxiliary.background_review.defer`
+  (`auto` default / `never`, garbage falls back auto) and `defer_max_age_s` (default 30 min,
+  non-positive/malformed falls back) are parsed. `ReviewIdleQueue<T>` coalesces one pending
+  snapshot per session (newest payload wins, original enqueue age kept), tracks nested live
+  turns/quiet-since, pops the oldest aged-out item regardless of idleness, else dispatches
+  only after `IDLE_SETTLE_S` quiet + injected server-idle probe; discard is ownership-token
+  scoped and preemption requeue has a bounded attempt cap. `Reviewer::with_idle_deferral`
+  queues auto reviews when the injected managed-local predicate says true, emits a
+  `deferred` lifecycle event, exposes `note_turn_started/finished`, `pending_deferred_reviews`
+  and `poll_deferred` (re-checks the enabled gate at dispatch). The clock, idle probe and
+  managed-local predicate are injectable; default hosts remain immediate-spawn because no
+  managed local endpoint exists in this port.
 
 ## Tests
 
@@ -61,10 +74,18 @@ existing cadence/routing behavior. Memory-provider surfaces are covered in
 - `crates/cli/tests/background_review.rs`: `display.memory_notifications` off/verbose end-to-end
   against a loopback provider.
 - `crates/config/src/{auxiliary_config,review}.rs`: new task fields and notification mode parsing.
+- `crates/gateway/src/review_idle_queue.rs`: deterministic queue tests (coalescing/age,
+  quiet settle, idle probe, aged-out dispatch while busy/live, nested turns, explicit
+  `/refine` never defers, preemption requeue cap).
+- `crates/gateway/src/background_review.rs`: Reviewer deferral until idle/age-out,
+  `deferred` lifecycle events, dispatch re-checking the enabled gate.
 
 ## Gaps
 
-- Managed local idle deferral/preempted-review requeue and `/refine` remain unported.
+- Managed-local endpoint detection (`review_targets_managed_local` supervisor netloc/slots
+  probe), the production background dispatcher thread and preempted-review requeue wiring are
+  host seams (`with_idle_deferral`/`poll_deferred`) rather than a managed local runtime
+  integration; `/refine` remains unported.
 - `extra_tools` admits and prompts names but does not forward the parent's live tool dispatcher
   into the fork; hosts must supply a handler seam in a follow-up.
 - Curator ownership/pin/lock delete guards remain bounded to the existing background delete

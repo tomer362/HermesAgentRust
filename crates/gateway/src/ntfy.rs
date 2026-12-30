@@ -792,6 +792,7 @@ impl Platform for NtfyPlatform {
                     let mut failed = SendResult::failed(error, kind);
                     failed.retry_after_secs = retry_after;
                     failed.continuation_message_ids = continuation;
+                    failed.mark_partial_delivery(index, chunks.len());
                     return failed;
                 }
             }

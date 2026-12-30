@@ -1602,6 +1602,8 @@ impl TeamsPlatform {
         chat_id: &str,
         attachment: &MediaAttachment,
         caption: Option<&str>,
+        reply_to: Option<&str>,
+        _metadata: Option<&Value>,
     ) -> SendResult {
         let inner = &*self.inner;
         let location = attachment.location.trim();
@@ -1718,7 +1720,7 @@ impl TeamsPlatform {
             .post_activity(
                 chat_id,
                 reqwest::Method::POST,
-                None,
+                reply_to,
                 &Value::Object(activity),
                 false,
             )
@@ -2340,6 +2342,7 @@ impl Platform for TeamsPlatform {
                 Err(error) => {
                     let mut failed = SendResult::failed(error.to_string(), error.kind());
                     failed.retry_after_secs = error.retry_after;
+                    failed.mark_partial_delivery(index, chunks.len());
                     return failed;
                 }
             }
@@ -2508,7 +2511,20 @@ impl Platform for TeamsPlatform {
         attachment: &MediaAttachment,
         caption: Option<&str>,
     ) -> SendResult {
-        self.media_with(chat_id, attachment, caption).await
+        self.media_with(chat_id, attachment, caption, None, None)
+            .await
+    }
+
+    async fn send_media_in(
+        &self,
+        chat_id: &str,
+        attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.media_with(chat_id, attachment, caption, reply_to, metadata)
+            .await
     }
 
     async fn chat_info(&self, chat_id: &str) -> Value {

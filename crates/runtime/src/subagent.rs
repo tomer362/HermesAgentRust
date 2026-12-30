@@ -13,7 +13,8 @@ mod live_log;
 pub use background::{
     BackgroundChildActivity, BackgroundDispatchOptions, BackgroundResumeSpec, BackgroundRunRequest,
     BackgroundSubagentRegistry, BackgroundSubagentRunner, CompletionDelivery, HostBackgroundRunner,
-    NoticeLifecycleDelivery, RecordingDelivery, SubagentJournal, SubagentStatusRecord,
+    NoticeLifecycleDelivery, RecordingDelivery, SPAWN_PAUSED_ERROR, SubagentJournal,
+    SubagentStatusRecord,
 };
 pub use live_log::{LiveTranscriptWriter, live_transcript_root, read_tail_path};
 

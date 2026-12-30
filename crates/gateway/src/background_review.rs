@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::review_idle_queue::{IdleProbe, QueueClock, ReviewIdleQueue, defer_review};
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use hermes_config::auxiliary_config::{AuxiliaryTaskSettings, task_settings_for_profile};
@@ -1153,6 +1154,12 @@ pub enum ReviewLifecycleEvent {
         memory: bool,
         skills: bool,
     },
+    /// A due review was queued for machine-idle dispatch (`auxiliary.background_review.defer`).
+    Deferred {
+        session_id: String,
+        memory: bool,
+        skills: bool,
+    },
     /// The review produced human-facing action lines.
     Summary { session_id: String, text: String },
     /// The review task finished, with or without writes.
@@ -1170,6 +1177,7 @@ impl ReviewLifecycleEvent {
             Self::Scheduled { .. } => "scheduled",
             Self::Skipped { .. } => "skipped",
             Self::Started { .. } => "started",
+            Self::Deferred { .. } => "deferred",
             Self::Summary { .. } => "summary",
             Self::Completed { .. } => "completed",
             Self::Failed { .. } => "failed",
@@ -1200,6 +1208,16 @@ impl ReviewLifecycleEvent {
                 skills,
             } => json!({
                 "event": "started",
+                "session_id": session_id,
+                "memory": memory,
+                "skills": skills,
+            }),
+            Self::Deferred {
+                session_id,
+                memory,
+                skills,
+            } => json!({
+                "event": "deferred",
                 "session_id": session_id,
                 "memory": memory,
                 "skills": skills,
@@ -1269,6 +1287,12 @@ impl Drop for SlotGuard {
     }
 }
 
+/// Idle deferral seam installed on a [`Reviewer`] (`auxiliary.background_review.defer`).
+struct IdleDeferral {
+    queue: ReviewIdleQueue<Pending>,
+    managed_local: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
 /// Spawns the post-turn review of a session (interactive chat or one gateway session).
 pub struct Reviewer {
     setup: Arc<ReviewSetup>,
@@ -1283,6 +1307,7 @@ pub struct Reviewer {
     platform: Option<String>,
     notifier: Option<ReviewNotifier>,
     warnings: Arc<ReviewWarnings>,
+    idle_deferral: Option<IdleDeferral>,
 }
 
 impl Reviewer {
@@ -1298,7 +1323,67 @@ impl Reviewer {
             platform: None,
             notifier: None,
             warnings: Arc::default(),
+            idle_deferral: None,
         }
+    }
+
+    /// Install the idle deferral seam: when `managed_local()` is true and the profile leaves
+    /// `auxiliary.background_review.defer` at `auto`, due automatic reviews queue instead of
+    /// spawning until [`Self::poll_deferred`] sees a sustained quiet period + server idle (or
+    /// the review ages out).
+    #[must_use]
+    pub fn with_idle_deferral(
+        mut self,
+        managed_local: Arc<dyn Fn() -> bool + Send + Sync>,
+        clock: QueueClock,
+        server_idle: IdleProbe,
+    ) -> Self {
+        self.idle_deferral = Some(IdleDeferral {
+            queue: ReviewIdleQueue::new(clock, server_idle),
+            managed_local,
+        });
+        self
+    }
+
+    /// Forward a live turn start to the idle-quiet clock.
+    pub fn note_turn_started(&self) {
+        if let Some(deferral) = &self.idle_deferral {
+            deferral.queue.note_turn_started();
+        }
+    }
+
+    /// Forward a live turn end to the idle-quiet clock.
+    pub fn note_turn_finished(&self) {
+        if let Some(deferral) = &self.idle_deferral {
+            deferral.queue.note_turn_finished();
+        }
+    }
+
+    /// Number of automatic reviews waiting on the idle gate.
+    pub fn pending_deferred_reviews(&self) -> usize {
+        self.idle_deferral
+            .as_ref()
+            .map_or(0, |deferral| deferral.queue.pending_count())
+    }
+
+    /// Dispatch at most one deferred review if the idle gate (or its age-out) allows. Returns
+    /// whether a review was spawned. Disabling reviews while queued drops the item.
+    pub fn poll_deferred(&mut self) -> bool {
+        if *locked(&self.running) {
+            return false;
+        }
+        let Some(item) = self
+            .idle_deferral
+            .as_ref()
+            .and_then(|deferral| deferral.queue.pop_dispatchable())
+        else {
+            return false;
+        };
+        if !self.config().enabled {
+            return false;
+        }
+        self.start_review(item.payload);
+        true
     }
 
     /// Attach a lifecycle hook sink; hook panics are isolated.
@@ -1395,6 +1480,8 @@ impl Reviewer {
         }
         let (due_memory, due_skills) = (due.memory, due.skills);
         let notification_mode = config.notification_mode_for(self.platform.as_deref());
+        let defer_mode = config.defer;
+        let defer_max_age = config.defer_max_age_s;
         let job = Pending {
             history: messages.to_vec(),
             system_prompt,
@@ -1403,6 +1490,31 @@ impl Reviewer {
             notification_mode,
             parent: parent.clone(),
         };
+        let session_id = parent.to_string();
+        if let Some(deferral) = &self.idle_deferral {
+            let managed_local = (deferral.managed_local)();
+            if defer_review(defer_mode, managed_local, false) {
+                deferral
+                    .queue
+                    .enqueue(session_id.clone(), job, defer_max_age);
+                emit_review_hook(
+                    &self.hooks,
+                    &ReviewLifecycleEvent::Deferred {
+                        session_id,
+                        memory: due_memory,
+                        skills: due_skills,
+                    },
+                );
+                return;
+            }
+        }
+        self.start_review(job);
+    }
+
+    fn start_review(&mut self, job: Pending) {
+        let due_memory = job.due.memory;
+        let due_skills = job.due.skills;
+        let session_id = job.parent.to_string();
         {
             let mut running = locked(&self.running);
             if *running {
@@ -1411,7 +1523,7 @@ impl Reviewer {
                 emit_review_hook(
                     &self.hooks,
                     &ReviewLifecycleEvent::Skipped {
-                        session_id: parent.to_string(),
+                        session_id,
                         reason: "review already running".to_owned(),
                     },
                 );
@@ -1419,7 +1531,6 @@ impl Reviewer {
             }
             *running = true;
         }
-        let session_id = parent.to_string();
         emit_review_hook(
             &self.hooks,
             &ReviewLifecycleEvent::Scheduled {
@@ -1709,6 +1820,8 @@ fn review_compaction_policy(
     let config = hermes_config::model::ModelConfig::parse_for_profile(root, &raw).ok()?;
     let mut policy = crate::compaction::policy(&config);
     policy.archive_root = None;
+    // Detached review fork: no persistable transcript boundary (`_persist_disabled` fork exemption).
+    policy.checkpoint_required = false;
     Some(policy)
 }
 
@@ -2623,5 +2736,97 @@ mod tests {
                 .unwrap_or_default()
                 .contains("Delivered fact")
         );
+    }
+
+    #[tokio::test]
+    async fn reviewer_defers_managed_local_review_until_idle_gate_or_age_out() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let hooks: Arc<dyn ReviewHooks> = Arc::new(move |event: &ReviewLifecycleEvent| {
+            seen_clone.lock().unwrap().push(event.clone());
+        });
+        let (reviewer, root) = test_reviewer(hooks);
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "memory:\n  nudge_interval: 1\nskills:\n  creation_nudge_interval: 0\nauxiliary:\n  background_review:\n    defer: auto\n    defer_max_age_s: 600\n",
+        )
+        .unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let idle = Arc::new(AtomicBool::new(true));
+        let now_view = Arc::clone(&now);
+        let idle_view = Arc::clone(&idle);
+        let mut reviewer = reviewer.with_idle_deferral(
+            Arc::new(|| true),
+            Arc::new(move || now_view.load(Ordering::Relaxed) as f64),
+            Arc::new(move || idle_view.load(Ordering::Relaxed)),
+        );
+        let parent: SessionId = "deferred-s1".parse().unwrap();
+        reviewer.note_turn_started();
+        reviewer.note_turn_finished();
+        reviewer.after_turn(&[user("remember this")], None, &parent);
+        assert_eq!(reviewer.pending_deferred_reviews(), 1);
+        assert!(
+            !*locked(&reviewer.running),
+            "no fork spawned while deferred"
+        );
+        {
+            let events = seen.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind(), "deferred");
+            assert_eq!(events[0].to_value()["memory"], true);
+            assert_eq!(events[0].to_value()["skills"], false);
+        }
+        // Still inside the settle window: nothing dispatches.
+        now.store(5, Ordering::Relaxed);
+        assert!(!reviewer.poll_deferred());
+        assert_eq!(reviewer.pending_deferred_reviews(), 1);
+        // Sustained quiet + idle server dispatches the queued snapshot.
+        now.store(16, Ordering::Relaxed);
+        assert!(reviewer.poll_deferred());
+        reviewer.finish().await;
+        assert_eq!(reviewer.pending_deferred_reviews(), 0);
+        let kinds: Vec<&str> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(ReviewLifecycleEvent::kind)
+            .collect();
+        assert_eq!(kinds.first(), Some(&"deferred"), "{kinds:?}");
+        assert!(kinds.contains(&"scheduled"), "{kinds:?}");
+        assert!(kinds.contains(&"started"), "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn deferred_review_dispatches_when_aged_out_even_busy() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let hooks: Arc<dyn ReviewHooks> = Arc::new(move |event: &ReviewLifecycleEvent| {
+            seen_clone.lock().unwrap().push(event.clone());
+        });
+        let (reviewer, root) = test_reviewer(hooks);
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "memory:\n  nudge_interval: 1\nskills:\n  creation_nudge_interval: 0\nauxiliary:\n  background_review:\n    defer_max_age_s: 60\n",
+        )
+        .unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let now_view = Arc::clone(&now);
+        let mut reviewer = reviewer.with_idle_deferral(
+            Arc::new(|| true),
+            Arc::new(move || now_view.load(Ordering::Relaxed) as f64),
+            Arc::new(|| false),
+        );
+        let parent: SessionId = "aged-s1".parse().unwrap();
+        reviewer.note_turn_started();
+        reviewer.after_turn(&[user("remember this")], None, &parent);
+        assert_eq!(reviewer.pending_deferred_reviews(), 1);
+        now.store(61, Ordering::Relaxed);
+        assert!(reviewer.poll_deferred());
+        reviewer.finish().await;
+        assert_eq!(seen.lock().unwrap()[0].kind(), "deferred");
     }
 }

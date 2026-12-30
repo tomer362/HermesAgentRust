@@ -2837,6 +2837,7 @@ impl Platform for EmailPlatform {
             if !result.success {
                 let mut failed = result;
                 failed.continuation_message_ids = continuation;
+                failed.mark_partial_delivery(index, chunks.len());
                 return failed;
             }
             if let Some(id) = result.message_id {
@@ -2860,6 +2861,18 @@ impl Platform for EmailPlatform {
         media: &MediaAttachment,
         caption: Option<&str>,
     ) -> SendResult {
+        self.send_media_in(chat_id, media, caption, None, None)
+            .await
+    }
+
+    async fn send_media_in(
+        &self,
+        chat_id: &str,
+        media: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        _metadata: Option<&Value>,
+    ) -> SendResult {
         if let Some(blocked) = self.validate_outbound_media(&media.location) {
             return blocked;
         }
@@ -2882,8 +2895,13 @@ impl Platform for EmailPlatform {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "attachment".to_owned());
-        self.send_email(chat_id, caption.unwrap_or(""), None, &[(filename, bytes)])
-            .await
+        self.send_email(
+            chat_id,
+            caption.unwrap_or(""),
+            reply_to,
+            &[(filename, bytes)],
+        )
+        .await
     }
 
     async fn chat_info(&self, chat_id: &str) -> Value {

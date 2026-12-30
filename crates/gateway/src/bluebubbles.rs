@@ -1194,13 +1194,14 @@ impl Platform for BlueBubblesPlatform {
             }
         }
         let mut last = SendResult::ok(None);
-        for chunk in chunks {
+        let total_chunks = chunks.len();
+        for (index, chunk) in chunks.into_iter().enumerate() {
             let guid = self.resolve_chat_guid(chat_id).await;
             let Some(guid) = guid else {
                 if self.inner.private_api.load(Ordering::SeqCst)
                     && (chat_id.contains('@') || chat_id.starts_with('+'))
                 {
-                    return self
+                    let result = self
                         .post_message_result(
                             "/api/v1/chat/new",
                             json!({
@@ -1210,11 +1211,20 @@ impl Platform for BlueBubblesPlatform {
                             }),
                         )
                         .await;
+                    if !result.success {
+                        let mut failed = result;
+                        failed.mark_partial_delivery(index, total_chunks);
+                        return failed;
+                    }
+                    last = result;
+                    continue;
                 }
-                return SendResult::failed(
+                let mut failed = SendResult::failed(
                     format!("BlueBubbles chat not found for target: {chat_id}"),
                     SendErrorKind::NotFound,
                 );
+                failed.mark_partial_delivery(index, total_chunks);
+                return failed;
             };
             let mut payload = json!({
                 "chatGuid": guid,
@@ -1232,6 +1242,7 @@ impl Platform for BlueBubblesPlatform {
                 .post_message_result("/api/v1/message/text", payload)
                 .await;
             if !last.success {
+                last.mark_partial_delivery(index, total_chunks);
                 return last;
             }
         }

@@ -2918,10 +2918,12 @@ impl Platform for TelegramPlatform {
             }
         }
         let mut continuation = Vec::new();
-        for chunk in rest {
+        for (index, chunk) in rest.iter().enumerate() {
             let result = self.send(chat_id, chunk, None, None).await;
             if !result.success {
-                return result;
+                let mut failed = result;
+                failed.mark_partial_delivery(1 + index, chunks.len());
+                return failed;
             }
             if let Some(id) = &result.message_id {
                 last_id = id.clone();
@@ -3053,6 +3055,18 @@ impl Platform for TelegramPlatform {
         caption: Option<&str>,
     ) -> SendResult {
         self.send_media_with(chat_id, attachment, caption, None, None)
+            .await
+    }
+
+    async fn send_media_in(
+        &self,
+        chat_id: &str,
+        attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_media_with(chat_id, attachment, caption, reply_to, metadata)
             .await
     }
 
