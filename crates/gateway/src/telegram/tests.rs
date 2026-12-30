@@ -9,7 +9,6 @@ use tokio::sync::mpsc;
 
 use super::*;
 
-#[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<(String, Value)>>,
     raw: Mutex<Vec<(String, Vec<u8>)>>,
@@ -18,9 +17,31 @@ struct Fake {
     failures: Mutex<Vec<(String, Value)>>,
     /// `getWebhookInfo.pending_update_count` returned by the fake API.
     pending_updates: Mutex<u64>,
+    /// Incrementing message id handed to sent messages (starting at 900).
+    next_message_id: Mutex<i64>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::default(),
+            raw: Mutex::default(),
+            updates: Mutex::default(),
+            failures: Mutex::default(),
+            pending_updates: Mutex::default(),
+            next_message_id: Mutex::new(900),
+        }
+    }
 }
 
 impl Fake {
+    fn take_message_id(&self) -> i64 {
+        let mut id = self.next_message_id.lock().unwrap();
+        let value = *id;
+        *id += 1;
+        value
+    }
+
     fn calls(&self, method: &str) -> Vec<Value> {
         self.calls
             .lock()
@@ -103,8 +124,14 @@ async fn api(
             }
         }
         "sendMediaGroup" => json!([{"message_id": 901}, {"message_id": 902}]),
-        "sendMessage" | "sendPhoto" | "sendDocument" | "sendAudio" | "sendVoice" | "sendVideo"
-        | "sendSticker" => json!({"message_id": 900}),
+        "sendMessage" => {
+            let id = fake.take_message_id();
+            json!({"message_id": id})
+        }
+        "sendPhoto" | "sendDocument" | "sendAudio" | "sendVoice" | "sendVideo" | "sendSticker" => {
+            let id = fake.take_message_id();
+            json!({"message_id": id})
+        }
         "editMessageText" => json!({"message_id": 900}),
         _ => json!(true),
     };
@@ -1376,4 +1403,991 @@ async fn direct_message_topic_routing_overrides_thread_and_general_topic_is_omit
     let draft = fake.calls("sendMessageDraft").pop().unwrap();
     assert_eq!(draft["direct_messages_topic_id"], json!(20197));
     assert!(draft.get("message_thread_id").is_none());
+}
+
+// ----- Telegram pickers, inline picker, vault code and command menu -----
+
+fn picker_click(
+    query_id: &str,
+    chat_id: &str,
+    user_id: &str,
+    message_id: i64,
+    data: &str,
+) -> Value {
+    json!({
+        "update_id": 1,
+        "callback_query": {
+            "id": query_id,
+            "from": {"id": user_id.parse::<i64>().unwrap(), "is_bot": false, "username": format!("user{user_id}")},
+            "data": data,
+            "message": {
+                "message_id": message_id,
+                "text": "picker",
+                "chat": {"id": chat_id.parse::<i64>().unwrap(), "type": "private"},
+            },
+        }
+    })
+}
+
+fn model_callback(
+    calls: Arc<Mutex<Vec<(String, String, String)>>>,
+    result: Result<String, String>,
+) -> ModelSelectedCallback {
+    Arc::new(move |chat, model, provider| {
+        let calls = calls.clone();
+        let result = result.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push((chat, model, provider));
+            result
+        })
+    })
+}
+
+fn choice_callback(
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+    result: Result<String, String>,
+) -> ChoiceSelectedCallback {
+    Arc::new(move |chat, value| {
+        let calls = calls.clone();
+        let result = result.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push((chat, value));
+            result
+        })
+    })
+}
+
+fn keyboard_buttons(value: &Value) -> Vec<Value> {
+    value["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|row| row.as_array().into_iter().flatten())
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn model_picker_drills_down_paginates_switches_and_binds_message() {
+    let (fake, base) = server().await;
+    let telegram = Arc::new(platform(&base).with_allowed_users(["42".to_owned(), "7".to_owned()]));
+    let mut provider_one_models: Vec<String> = (0..10)
+        .map(|index| format!("provider_one/model-{index}"))
+        .collect();
+    provider_one_models.push("provider_one/tail".to_owned());
+    let providers = vec![
+        json!({
+            "slug": "provider_one", "name": "Provider One",
+            "models": provider_one_models, "total_models": 11, "is_current": true,
+        }),
+        json!({
+            "slug": "bedrock", "name": "AWS Bedrock", "total_models": 50,
+            "models": [
+                "global.anthropic.claude-opus-4-5-20251101-v1:0",
+                "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "global.anthropic.claude-opus-4-1-20250805-v1:0",
+            ],
+        }),
+    ];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let callback = model_callback(
+        calls.clone(),
+        Ok("Switched to `provider_one/tail`".to_owned()),
+    );
+    let sent = telegram
+        .send_model_picker(
+            "42",
+            &providers,
+            "model_1",
+            "provider_one",
+            "sess-1",
+            Some(callback),
+            Some(&json!({"user_id": "42"})),
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    assert_eq!(sent.message_id.as_deref(), Some("900"));
+    let posted = fake.calls("sendMessage").pop().unwrap();
+    assert_eq!(posted["parse_mode"], json!("MarkdownV2"));
+    let posted_text = posted["text"].as_str().unwrap();
+    assert!(posted_text.contains("provider\\_one"), "{posted_text}");
+    assert!(posted_text.contains("`model_1`"), "{posted_text}");
+    let callbacks: Vec<String> = keyboard_buttons(&posted)
+        .iter()
+        .filter_map(|button| button["callback_data"].as_str().map(str::to_owned))
+        .collect();
+    assert!(callbacks.iter().any(|data| data == "mp:provider_one"));
+    assert!(callbacks.iter().any(|data| data == "mp:bedrock"));
+    assert!(callbacks.iter().any(|data| data == "mx"));
+
+    // Requester binding: another allowed user cannot answer the opener's picker.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q0", "42", "7", 900, "mp:bedrock"))
+            .await
+    );
+    let refusal = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert_eq!(refusal["show_alert"], json!(true));
+    assert!(
+        refusal["text"]
+            .as_str()
+            .unwrap()
+            .contains("Only the person who opened this picker")
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    // Provider drill-down shows distinguishable labels and the overflow note.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q1", "42", "42", 900, "mp:bedrock"))
+            .await
+    );
+    let answer = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert_eq!(answer["callback_query_id"], json!("q1"));
+    let edit = fake.calls("editMessageText").pop().unwrap();
+    assert_eq!(edit["parse_mode"], json!("MarkdownV2"));
+    assert!(edit["text"].as_str().unwrap().contains("AWS Bedrock"));
+    assert!(
+        edit["text"]
+            .as_str()
+            .unwrap()
+            .contains("\n_46 more available — type `/model"),
+        "{}",
+        edit["text"]
+    );
+    let rows = edit["reply_markup"]["inline_keyboard"].as_array().unwrap();
+    let model_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|row| {
+            row[0]["callback_data"]
+                .as_str()
+                .is_some_and(|data| data.starts_with("mm:"))
+        })
+        .collect();
+    let labels: Vec<String> = model_rows
+        .iter()
+        .map(|row| row[0]["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "claude-opus-4-5-20251101-v1:0",
+            "claude-sonnet-4-5-20250929-v1:0",
+            "claude-haiku-4-5-20251001-v1:0",
+            "claude-opus-4-1-20250805-v1:0",
+        ]
+    );
+    assert!(
+        model_rows
+            .iter()
+            .all(|row| row.as_array().unwrap().len() == 1)
+    );
+    let all_buttons = keyboard_buttons(&edit);
+    assert!(
+        all_buttons
+            .iter()
+            .any(|b| b["callback_data"] == json!("mb"))
+    );
+    assert!(
+        all_buttons
+            .iter()
+            .any(|b| b["callback_data"] == json!("mx"))
+    );
+
+    // Back returns to the provider list; provider model page navigation works.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q2", "42", "42", 900, "mb"))
+            .await
+    );
+    let back = fake.calls("editMessageText").pop().unwrap();
+    assert!(back["text"].as_str().unwrap().contains("provider\\_one"));
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q3", "42", "42", 900, "mp:provider_one"))
+            .await
+    );
+    let page0 = fake.calls("editMessageText").pop().unwrap();
+    let page0_buttons = keyboard_buttons(&page0);
+    assert!(page0_buttons.iter().any(
+        |b| b["callback_data"] == json!("mg:1") && b["text"].as_str().unwrap().contains("Next")
+    ));
+    assert_eq!(
+        page0_buttons
+            .iter()
+            .filter(|b| b["callback_data"]
+                .as_str()
+                .is_some_and(|data| data.starts_with("mm:")))
+            .count(),
+        8
+    );
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q4", "42", "42", 900, "mg:1"))
+            .await
+    );
+    let page1 = fake.calls("editMessageText").pop().unwrap();
+    let page1_buttons = keyboard_buttons(&page1);
+    let page1_models: Vec<&str> = page1_buttons
+        .iter()
+        .filter_map(|b| b["callback_data"].as_str())
+        .filter(|data| data.starts_with("mm:"))
+        .collect();
+    assert_eq!(page1_models, vec!["mm:8", "mm:9", "mm:10"]);
+
+    // Invalid page / provider errors answer without consuming the picker state.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q5", "42", "42", 900, "mg:bad"))
+            .await
+    );
+    assert!(
+        fake.calls("answerCallbackQuery").pop().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid page")
+    );
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q6", "42", "42", 900, "mp:missing"))
+            .await
+    );
+    assert!(
+        fake.calls("answerCallbackQuery").pop().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("Provider not found")
+    );
+
+    // Tap the tail model: callback receives full ids, result edits buttonless, decision recorded.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q7", "42", "42", 900, "mm:10"))
+            .await
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[(
+            "42".to_owned(),
+            "provider_one/tail".to_owned(),
+            "provider_one".to_owned()
+        )]
+    );
+    let answer = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert!(answer["text"].as_str().unwrap().contains("Model switched"));
+    let result_edit = fake.calls("editMessageText").pop().unwrap();
+    assert!(result_edit["text"].as_str().unwrap().contains("Switched"));
+    assert_eq!(result_edit["reply_markup"], json!({"inline_keyboard": []}));
+    let decisions = telegram.interaction_decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["kind"], json!("model_picker"));
+    assert_eq!(decisions[0]["model_id"], json!("provider_one/tail"));
+    assert_eq!(decisions[0]["provider"], json!("provider_one"));
+    assert_eq!(decisions[0]["success"], json!(true));
+    // Picker state was consumed: another tap is expired.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q8", "42", "42", 900, "mm:0"))
+            .await
+    );
+    assert!(
+        fake.calls("answerCallbackQuery").pop().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("expired")
+    );
+
+    // Cancel and old-card binding: an older card cannot answer a newer picker.
+    let first = telegram
+        .send_model_picker(
+            "42",
+            &providers,
+            "model_1",
+            "provider_one",
+            "sess-2",
+            Some(model_callback(calls.clone(), Ok("ok".to_owned()))),
+            Some(&json!({"user_id": "42"})),
+        )
+        .await;
+    let second = telegram
+        .send_model_picker(
+            "42",
+            &providers,
+            "model_1",
+            "provider_one",
+            "sess-3",
+            Some(model_callback(calls.clone(), Ok("ok".to_owned()))),
+            Some(&json!({"user_id": "42"})),
+        )
+        .await;
+    assert!(first.success && second.success);
+    assert_ne!(first.message_id, second.message_id);
+    let first_id = first.message_id.unwrap().parse::<i64>().unwrap();
+    let second_id = second.message_id.unwrap().parse::<i64>().unwrap();
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("old", "42", "42", first_id, "mx"))
+            .await
+    );
+    assert!(
+        fake.calls("answerCallbackQuery").pop().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("expired")
+    );
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("new", "42", "42", second_id, "mx"))
+            .await
+    );
+    let cancelled = fake.calls("editMessageText").pop().unwrap();
+    assert!(
+        cancelled["text"]
+            .as_str()
+            .unwrap()
+            .contains("Model selection cancelled")
+    );
+    // Failure result is reported as an error toast + decision.
+    let failed = telegram
+        .send_model_picker(
+            "42",
+            &providers,
+            "model_1",
+            "provider_one",
+            "sess-4",
+            Some(model_callback(calls, Err("boom".to_owned()))),
+            Some(&json!({"user_id": "42"})),
+        )
+        .await;
+    let failed_id = failed.message_id.unwrap().parse::<i64>().unwrap();
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("fail", "42", "42", failed_id, "mp:bedrock"))
+            .await
+    );
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("fail2", "42", "42", failed_id, "mm:0"))
+            .await
+    );
+    assert!(
+        fake.calls("answerCallbackQuery").pop().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("Switch failed")
+    );
+    assert_eq!(
+        telegram.interaction_decisions().pop().unwrap()["success"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn model_picker_folds_provider_groups_and_preserves_cased_slugs() {
+    let (fake, base) = server().await;
+    let telegram = Arc::new(platform(&base).with_allowed_users(["42".to_owned()]));
+    let providers = vec![
+        json!({"slug": "Kimi-Coding", "name": "Kimi Coding", "models": ["k2"], "total_models": 1}),
+        json!({"slug": "kimi-coding-cn", "name": "Kimi CN", "models": ["k2-cn"], "total_models": 1}),
+        json!({"slug": "Axonhub", "name": "Axon", "models": ["a"], "total_models": 1}),
+    ];
+    let sent = telegram
+        .send_model_picker(
+            "42",
+            &providers,
+            "m",
+            "Kimi-Coding",
+            "s",
+            Some(model_callback(
+                Arc::new(Mutex::new(Vec::new())),
+                Ok("ok".into()),
+            )),
+            None,
+        )
+        .await;
+    assert!(sent.success);
+    let posted = fake.calls("sendMessage").pop().unwrap();
+    let buttons = keyboard_buttons(&posted);
+    let group = buttons
+        .iter()
+        .find(|button| button["callback_data"] == json!("mpg:kimi"))
+        .expect("kimi group button");
+    assert!(group["text"].as_str().unwrap().contains("(2)"));
+    assert!(
+        buttons
+            .iter()
+            .any(|button| button["callback_data"] == json!("mp:Axonhub"))
+    );
+    let msg_id = sent.message_id.unwrap().parse::<i64>().unwrap();
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("g1", "42", "42", msg_id, "mpg:kimi"))
+            .await
+    );
+    let edit = fake.calls("editMessageText").pop().unwrap();
+    let callbacks: Vec<String> = keyboard_buttons(&edit)
+        .iter()
+        .filter_map(|button| button["callback_data"].as_str().map(str::to_owned))
+        .collect();
+    assert!(callbacks.iter().any(|data| data == "mp:Kimi-Coding"));
+    assert!(callbacks.iter().any(|data| data == "mp:kimi-coding-cn"));
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("g2", "42", "42", msg_id, "mpg:missing"))
+            .await
+    );
+    assert!(
+        fake.calls("answerCallbackQuery").pop().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("Group not found")
+    );
+}
+
+#[tokio::test]
+async fn choice_picker_applies_selection_and_binds_message() {
+    let (fake, base) = server().await;
+    let telegram = Arc::new(platform(&base).with_allowed_users(["42".to_owned()]));
+    let choices = vec![
+        json!({"value": "high", "label": "High", "is_current": true}),
+        json!({"value": "low", "label": "Low"}),
+    ];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sent = telegram
+        .send_choice_picker(
+            "42",
+            "Reasoning effort",
+            &choices,
+            "sess-1",
+            Some(choice_callback(calls.clone(), Ok("Applied high".into()))),
+            Some(&json!({"user_id": "42"})),
+        )
+        .await;
+    assert!(sent.success);
+    let posted = fake.calls("sendMessage").pop().unwrap();
+    let buttons = keyboard_buttons(&posted);
+    assert_eq!(buttons[0]["text"], json!("✓ High"));
+    assert_eq!(buttons[0]["callback_data"], json!("cp:0"));
+    assert_eq!(buttons[1]["text"], json!("Low"));
+    let first_id = sent.message_id.unwrap().parse::<i64>().unwrap();
+    let second = telegram
+        .send_choice_picker(
+            "42",
+            "Reasoning effort",
+            &choices,
+            "sess-2",
+            Some(choice_callback(calls.clone(), Ok("Applied low".into()))),
+            Some(&json!({"user_id": "42"})),
+        )
+        .await;
+    let second_id = second.message_id.unwrap().parse::<i64>().unwrap();
+    // Old card cannot consume the newer picker.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("old", "42", "42", first_id, "cp:0"))
+            .await
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    // Invalid index keeps state.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("bad", "42", "42", second_id, "cp:9"))
+            .await
+    );
+    assert!(
+        fake.calls("answerCallbackQuery").pop().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid selection")
+    );
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("ok", "42", "42", second_id, "cp:1"))
+            .await
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[("42".to_owned(), "low".to_owned())]
+    );
+    let edit = fake.calls("editMessageText").pop().unwrap();
+    assert!(edit["text"].as_str().unwrap().contains("Applied low"));
+    assert_eq!(edit["reply_markup"], json!({"inline_keyboard": []}));
+    let decision = telegram.interaction_decisions().pop().unwrap();
+    assert_eq!(decision["kind"], json!("choice_picker"));
+    assert_eq!(decision["choice"], json!("low"));
+    // Expired state + empty choices failure.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("gone", "42", "42", second_id, "cp:0"))
+            .await
+    );
+    assert!(
+        fake.calls("answerCallbackQuery").pop().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("expired")
+    );
+    let empty = telegram
+        .send_choice_picker("42", "Title", &[], "sess", None, None)
+        .await;
+    assert!(!empty.success);
+    assert_eq!(empty.error.as_deref(), Some("No choices"));
+}
+
+#[tokio::test]
+async fn vault_code_author_reply_is_deleted_submitted_and_never_logged() {
+    let (fake, base) = server().await;
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let clock_fn = clock.clone();
+    let telegram = Arc::new(
+        platform(&base)
+            .with_allowed_users(["111".to_owned(), "222".to_owned()])
+            .with_vault_clock_ms(Arc::new(move || {
+                clock_fn.load(std::sync::atomic::Ordering::SeqCst)
+            })),
+    );
+    let submitted = Arc::new(Mutex::new(Vec::new()));
+    let submit_calls = submitted.clone();
+    let submit: VaultCodeSubmit = Arc::new(move |code: String| {
+        submit_calls.lock().unwrap().push(code);
+        true
+    });
+    let sent = telegram
+        .send_vault_code_prompt(
+            "111",
+            "login.example.com",
+            "Use the SMS code",
+            "111",
+            submit.clone(),
+            30.0,
+            None,
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let posted = fake.calls("sendMessage").pop().unwrap();
+    assert_eq!(posted["parse_mode"], json!("HTML"));
+    let text = posted["text"].as_str().unwrap();
+    assert!(text.contains("login.example.com"));
+    assert!(text.contains("Use the SMS code"));
+    assert_eq!(posted["reply_markup"]["force_reply"], json!(true));
+    assert_eq!(posted["reply_markup"]["selective"], json!(true));
+    assert_eq!(
+        posted["reply_markup"]["input_field_placeholder"],
+        json!("One-time code")
+    );
+    let prompt_id = sent.message_id.unwrap().parse::<i64>().unwrap();
+
+    let reply = json!({
+        "message_id": 950, "text": " 954145 ",
+        "chat": {"id": 111, "type": "private"},
+        "from": {"id": 111, "is_bot": false, "first_name": "Ana"},
+        "reply_to_message": {"message_id": prompt_id},
+    });
+    assert!(telegram.consume_vault_code_reply(&reply).await);
+    assert_eq!(submitted.lock().unwrap().as_slice(), &["954145".to_owned()]);
+    let delete = fake.calls("deleteMessage").pop().unwrap();
+    assert_eq!(delete["message_id"], json!(950));
+    let card_edit = fake.calls("editMessageText").pop().unwrap();
+    assert!(
+        card_edit["text"]
+            .as_str()
+            .unwrap()
+            .contains("Code submitted")
+    );
+    assert_eq!(card_edit["reply_markup"], json!({"inline_keyboard": []}));
+    // The code never appears in any API payload or decision log.
+    for (_, body) in fake.calls.lock().unwrap().iter() {
+        assert!(!body.to_string().contains("954145"));
+    }
+    assert!(telegram.interaction_decisions().is_empty());
+    assert_eq!(telegram.live_vault_code_count(), 0);
+
+    // A late reply to the ended card is still swallowed and deleted, never submitted.
+    let late = json!({
+        "message_id": 951, "text": "123456",
+        "chat": {"id": 111, "type": "private"},
+        "from": {"id": 111, "is_bot": false},
+        "reply_to_message": {"message_id": prompt_id},
+    });
+    assert!(telegram.consume_vault_code_reply(&late).await);
+    assert_eq!(submitted.lock().unwrap().len(), 1);
+    assert_eq!(
+        fake.calls("deleteMessage").pop().unwrap()["message_id"],
+        json!(951)
+    );
+    let notice = fake.calls("sendMessage").pop().unwrap();
+    assert!(
+        notice["text"]
+            .as_str()
+            .unwrap()
+            .contains("This code request has ended")
+    );
+    assert!(!notice.to_string().contains("123456"));
+
+    // Other members / unauthorized senders / unrelated group chatter are not captured.
+    let group_card = telegram
+        .send_vault_code_prompt(
+            "-100555",
+            "login.example.com",
+            "",
+            "111",
+            submit.clone(),
+            30.0,
+            None,
+        )
+        .await;
+    assert!(group_card.success);
+    let group_prompt_id = group_card.message_id.unwrap().parse::<i64>().unwrap();
+    let group_posted = fake.calls("sendMessage").pop().unwrap();
+    assert!(
+        group_posted["text"]
+            .as_str()
+            .unwrap()
+            .contains("tg://user?id=111")
+    );
+    let deletes_before = fake.calls("deleteMessage").len();
+    let other = json!({
+        "message_id": 960, "text": "111111",
+        "chat": {"id": -100555, "type": "supergroup"},
+        "from": {"id": 222, "is_bot": false},
+        "reply_to_message": {"message_id": group_prompt_id},
+    });
+    assert!(!telegram.consume_vault_code_reply(&other).await);
+    let unrelated = json!({
+        "message_id": 961, "text": "hello",
+        "chat": {"id": -100555, "type": "supergroup"},
+        "from": {"id": 111, "is_bot": false},
+    });
+    assert!(!telegram.consume_vault_code_reply(&unrelated).await);
+    let stranger = json!({
+        "message_id": 962, "text": "222222",
+        "chat": {"id": -100555, "type": "supergroup"},
+        "from": {"id": 999, "is_bot": false},
+        "reply_to_message": {"message_id": group_prompt_id},
+    });
+    assert!(!telegram.consume_vault_code_reply(&stranger).await);
+    assert_eq!(fake.calls("deleteMessage").len(), deletes_before);
+    let author_reply = json!({
+        "message_id": 963, "text": "333333",
+        "chat": {"id": -100555, "type": "supergroup"},
+        "from": {"id": 111, "is_bot": false},
+        "reply_to_message": {"message_id": group_prompt_id},
+    });
+    assert!(telegram.consume_vault_code_reply(&author_reply).await);
+    assert_eq!(
+        submitted.lock().unwrap().last().map(String::as_str),
+        Some("333333")
+    );
+}
+
+#[tokio::test]
+async fn vault_code_cards_expire_independently_with_fake_clock_and_delete_failure_notice() {
+    let (fake, base) = server().await;
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(2_000_000));
+    let clock_fn = clock.clone();
+    let telegram = Arc::new(
+        platform(&base)
+            .with_allowed_users(["111".to_owned()])
+            .with_vault_clock_ms(Arc::new(move || {
+                clock_fn.load(std::sync::atomic::Ordering::SeqCst)
+            })),
+    );
+    let submitted = Arc::new(Mutex::new(Vec::new()));
+    let submit_calls = submitted.clone();
+    let submit: VaultCodeSubmit = Arc::new(move |code: String| {
+        submit_calls.lock().unwrap().push(code);
+        true
+    });
+    let first = telegram
+        .send_vault_code_prompt("111", "a.example", "", "111", submit.clone(), 0.2, None)
+        .await;
+    let second = telegram
+        .send_vault_code_prompt("111", "b.example", "", "111", submit.clone(), 30.0, None)
+        .await;
+    let first_id = first.message_id.unwrap().parse::<i64>().unwrap();
+    let second_id = second.message_id.unwrap().parse::<i64>().unwrap();
+    assert_eq!(telegram.live_vault_code_count(), 2);
+    clock.store(2_000_500, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(telegram.retire_expired_vault_cards().await, 1);
+    assert_eq!(telegram.live_vault_code_count(), 1);
+    let expired_edit = fake.calls("editMessageText").pop().unwrap();
+    assert!(expired_edit["text"].as_str().unwrap().contains("ended"));
+    // The newer card survived; private-chat text not replying to a card answers the newest live card.
+    let code_reply = json!({
+        "message_id": 970, "text": "777777",
+        "chat": {"id": 111, "type": "private"},
+        "from": {"id": 111, "is_bot": false},
+        "reply_to_message": {"message_id": 555},
+    });
+    assert!(telegram.consume_vault_code_reply(&code_reply).await);
+    assert_eq!(submitted.lock().unwrap().as_slice(), &["777777".to_owned()]);
+    // A late reply to the expired first card is still deleted and not submitted again.
+    let late_first = json!({
+        "message_id": 971, "text": "888888",
+        "chat": {"id": 111, "type": "private"},
+        "from": {"id": 111, "is_bot": false},
+        "reply_to_message": {"message_id": first_id},
+    });
+    assert!(telegram.consume_vault_code_reply(&late_first).await);
+    assert_eq!(submitted.lock().unwrap().len(), 1);
+
+    // Delete failure sends the explicit delete-failed notice without echoing the code.
+    fake.failures.lock().unwrap().push((
+        "deleteMessage".to_owned(),
+        json!({"ok": false, "error_code": 403, "description": "Forbidden"}),
+    ));
+    let third = telegram
+        .send_vault_code_prompt("111", "c.example", "", "111", submit, 30.0, None)
+        .await;
+    let third_id = third.message_id.unwrap().parse::<i64>().unwrap();
+    let third_reply = json!({
+        "message_id": 972, "text": "999999",
+        "chat": {"id": 111, "type": "private"},
+        "from": {"id": 111, "is_bot": false},
+        "reply_to_message": {"message_id": third_id},
+    });
+    assert!(telegram.consume_vault_code_reply(&third_reply).await);
+    let mut notices = fake.calls("sendMessage");
+    let notice = notices.pop().unwrap();
+    assert!(
+        notice["text"]
+            .as_str()
+            .unwrap()
+            .contains("Couldn't delete your reply")
+    );
+    assert!(!notice.to_string().contains("999999"));
+    let _ = second_id;
+}
+
+#[tokio::test]
+async fn inline_queries_answer_articles_paginate_and_deny_unauthorized_senders() {
+    let (fake, base) = server().await;
+    let catalog: Vec<InlineCommand> = std::iter::once(InlineCommand {
+        name: "plan".into(),
+        description: "Plan mode".into(),
+    })
+    .chain((0..60).map(|index| InlineCommand {
+        name: format!("cmd{index:03}"),
+        description: format!("command {index}"),
+    }))
+    .collect();
+    let telegram = Arc::new(
+        platform(&base)
+            .with_allowed_users(["42".to_owned()])
+            .with_inline_catalog(catalog),
+    );
+    let (sender, _receiver) = mpsc::channel(1);
+    let dispatch = |update: Value| {
+        let telegram = telegram.clone();
+        let sender = sender.clone();
+        async move {
+            let mut albums = AlbumBuffer::new();
+            telegram
+                .dispatch_update(&update, &mut albums, 0, &sender)
+                .await
+        }
+    };
+    assert!(
+        dispatch(json!({
+            "update_id": 1,
+            "inline_query": {
+                "id": "iq1", "query": "plan migrate auth to OIDC", "offset": "",
+                "from": {"id": 42, "username": "tester"},
+            }
+        }))
+        .await
+    );
+    let first = fake.calls("answerInlineQuery").pop().unwrap();
+    assert_eq!(first["inline_query_id"], json!("iq1"));
+    assert_eq!(first["is_personal"], json!(true));
+    assert_eq!(first["cache_time"], json!(10));
+    let results = first["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["title"], json!("/plan"));
+    assert_eq!(
+        results[0]["input_message_content"]["message_text"],
+        json!("/plan migrate auth to OIDC")
+    );
+    assert_eq!(first["next_offset"], json!(""));
+
+    // Negative offset serves the first page; valid offset paginates.
+    assert!(
+        dispatch(json!({
+            "update_id": 2,
+            "inline_query": {
+                "id": "iq2", "query": "cmd", "offset": "-3",
+                "from": {"id": 42},
+            }
+        }))
+        .await
+    );
+    let negative = fake.calls("answerInlineQuery").pop().unwrap();
+    let results = negative["results"].as_array().unwrap();
+    assert_eq!(results.len(), 50);
+    assert_eq!(results[0]["title"], json!("/cmd000"));
+    assert_eq!(negative["next_offset"], json!("50"));
+    assert!(
+        dispatch(json!({
+            "update_id": 3,
+            "inline_query": {
+                "id": "iq3", "query": "cmd", "offset": "50",
+                "from": {"id": 42},
+            }
+        }))
+        .await
+    );
+    let second_page = fake.calls("answerInlineQuery").pop().unwrap();
+    assert_eq!(second_page["results"].as_array().unwrap().len(), 10);
+    assert_eq!(second_page["next_offset"], json!(""));
+
+    // Unauthorized and missing-user queries get an empty answer without leaking results.
+    assert!(
+        dispatch(json!({
+            "update_id": 4,
+            "inline_query": {
+                "id": "iq4", "query": "plan", "offset": "",
+                "from": {"id": 99},
+            }
+        }))
+        .await
+    );
+    let denied = fake.calls("answerInlineQuery").pop().unwrap();
+    assert_eq!(denied["results"], json!([]));
+    assert!(denied.get("next_offset").is_none());
+    assert!(
+        dispatch(json!({
+            "update_id": 5,
+            "inline_query": {"id": "iq5", "query": "plan", "offset": ""}
+        }))
+        .await
+    );
+    assert_eq!(
+        fake.calls("answerInlineQuery").pop().unwrap()["results"],
+        json!([])
+    );
+
+    // Answer failures are swallowed (best-effort inline handling never breaks dispatch).
+    fake.failures.lock().unwrap().push((
+        "answerInlineQuery".to_owned(),
+        json!({"ok": false, "error_code": 400, "description": "Bad Request"}),
+    ));
+    assert!(
+        dispatch(json!({
+            "update_id": 6,
+            "inline_query": {
+                "id": "iq6", "query": "plan", "offset": "",
+                "from": {"id": 42},
+            }
+        }))
+        .await
+    );
+}
+
+#[tokio::test]
+async fn command_menu_registers_scopes_prioritizes_forums_and_reports_failures() {
+    let (fake, base) = server().await;
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config.extra.insert(
+        "command_menu".into(),
+        json!({
+            "max_commands": 3,
+            "priority_mode": "prepend",
+            "priority": ["dynamic_skill"],
+            "commands": [
+                {"command": "help", "description": "Show help \u{2014} all commands"},
+                {"command": "new", "description": "Start a new session"},
+                {"command": "dynamic_skill", "description": "Dynamic skill command", "source": "dynamic"},
+                {"command": "extra", "description": "Extra"}
+            ]
+        }),
+    );
+    let telegram = Arc::new(platform(&base).with_config(config));
+    assert!(telegram.connect().await.unwrap());
+    let registrations = fake.calls("setMyCommands");
+    assert_eq!(registrations.len(), 3);
+    let scopes: Vec<&str> = registrations
+        .iter()
+        .map(|body| body["scope"]["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        scopes,
+        vec!["default", "all_private_chats", "all_group_chats"]
+    );
+    let commands = registrations[0]["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 3);
+    assert_eq!(commands[0]["command"], json!("dynamic_skill"));
+    assert_eq!(commands[1]["command"], json!("help"));
+    assert_eq!(
+        commands[1]["description"],
+        json!("Show help - all commands")
+    );
+
+    // Lazy forum registration is race-safe and chat-scoped; a second call is a no-op.
+    let (left, right) = tokio::join!(
+        telegram.ensure_forum_commands("-100777"),
+        telegram.ensure_forum_commands("-100777")
+    );
+    assert!(left ^ right, "exactly one caller registers the forum");
+    let chat_calls: Vec<Value> = fake
+        .calls("setMyCommands")
+        .into_iter()
+        .filter(|body| body["scope"]["type"] == json!("chat"))
+        .collect();
+    assert_eq!(chat_calls.len(), 1);
+    assert_eq!(chat_calls[0]["scope"]["chat_id"], json!(-100777));
+    assert!(!telegram.ensure_forum_commands("-100777").await);
+
+    // Forum inbound dispatch triggers lazy chat-scoped registration for a new chat.
+    let (sender, _receiver) = mpsc::channel(1);
+    let mut albums = AlbumBuffer::new();
+    assert!(
+        telegram
+            .dispatch_update(
+                &json!({
+                    "update_id": 10,
+                    "message": {
+                        "message_id": 20, "text": "hello forum",
+                        "chat": {"id": -100888, "type": "supergroup", "is_forum": true, "title": "Forum"},
+                        "from": {"id": 5, "is_bot": false, "first_name": "Ann"},
+                    }
+                }),
+                &mut albums,
+                0,
+                &sender,
+            )
+            .await
+    );
+    assert!(
+        fake.calls("setMyCommands")
+            .iter()
+            .any(|body| body["scope"] == json!({"type": "chat", "chat_id": -100888}))
+    );
+
+    // Scope failures are counted and non-fatal; a direct set_command_menu returns a summary.
+    fake.failures.lock().unwrap().push((
+        "setMyCommands".to_owned(),
+        json!({"ok": false, "error_code": 400, "description": "Bad Request"}),
+    ));
+    let summary = telegram
+        .set_command_menu(&[
+            ("help".to_owned(), "Show help".to_owned()),
+            ("My-Command".to_owned(), "Do a thing".to_owned()),
+        ])
+        .await;
+    assert_eq!(summary.total, 2);
+    assert_eq!(summary.registered, 2);
+    assert_eq!(summary.failed, 1);
+    assert!(!summary.fingerprint.is_empty());
+    assert!(
+        telegram
+            .set_command_menu(&[("help".to_owned(), "Show help".to_owned())])
+            .await
+            .registered
+            >= 1
+    );
+    assert!(!telegram.ensure_forum_commands("not-a-chat").await);
 }
