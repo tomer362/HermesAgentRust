@@ -16,6 +16,7 @@ chrono.workspace = true
 futures-util = "0.3"
 hermes-config.workspace = true
 hermes-contracts.workspace = true
+hermes-exec.workspace = true
 hermes-providers.workspace = true
 hermes-runtime.workspace = true
 hermes-sqlite.workspace = true

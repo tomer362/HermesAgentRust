@@ -215,7 +215,9 @@ pub use webhook_ledger::{
     MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, MAX_RATE_ROWS as MAX_WEBHOOK_RATE_ROWS,
     SqliteWebhookLedger, WebhookReceipt,
 };
-pub use workspace_roots::{SessionCwdUsage, distinct_session_cwds};
+pub use workspace_roots::{
+    ProjectTreeSession, SessionCwdUsage, distinct_session_cwds, project_tree_sessions,
+};
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
