@@ -799,10 +799,8 @@ pub(super) async fn append_transfer_chunk(
     let data_len = data.len();
     let result = tokio::task::spawn_blocking(move || {
         let received = append_chunk(&path_for_write, offset, &data, create)?;
-        if create {
-            if let Some(dir) = path_for_write.parent() {
-                prune_stale_uploads(dir, &path_for_write);
-            }
+        if create && let Some(dir) = path_for_write.parent() {
+            prune_stale_uploads(dir, &path_for_write);
         }
         Ok::<Value, Response>(json!({
             "upload_id": upload_id,

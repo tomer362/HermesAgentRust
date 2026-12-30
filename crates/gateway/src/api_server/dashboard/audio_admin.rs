@@ -514,7 +514,7 @@ fn stt_client_config(
             "repeat_regex": HALLUCINATION_REPEAT_REGEX,
         },
     });
-    let resolved = match provider.as_str() {
+    match provider.as_str() {
         "groq" => {
             let key = env_value(env, "GROQ_API_KEY");
             if key.is_empty() {
@@ -660,8 +660,7 @@ fn stt_client_config(
             }
         }
         _ => relay("provider has no client wire"),
-    };
-    resolved
+    }
 }
 
 fn tts_client_config(profile: &Path, media: &MediaConfig, env: &BTreeMap<String, String>) -> Value {
@@ -1107,11 +1106,11 @@ pub(super) async fn speak_text(
 }
 
 fn redact_result_error(value: &mut Value) {
-    if let Some(error) = value.get_mut("error") {
-        if let Some(text) = error.as_str() {
-            let redacted = redact_text(text);
-            *error = json!(redacted);
-        }
+    if let Some(error) = value.get_mut("error")
+        && let Some(text) = error.as_str()
+    {
+        let redacted = redact_text(text);
+        *error = json!(redacted);
     }
 }
 

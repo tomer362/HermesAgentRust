@@ -2131,7 +2131,7 @@ async fn dashboard_chat_file_upload_stages_safely_and_bounds_size() {
         .await
         .unwrap();
     assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
-    let before = std::fs::read_dir(&root.join("uploads")).unwrap().count();
+    let before = std::fs::read_dir(root.join("uploads")).unwrap().count();
     let form = reqwest::multipart::Form::new().part(
         "file",
         reqwest::multipart::Part::bytes(vec![b'x'; 16 * 1024 * 1024 + 1]).file_name("large.bin"),
@@ -2143,7 +2143,7 @@ async fn dashboard_chat_file_upload_stages_safely_and_bounds_size() {
         .await
         .unwrap();
     assert_eq!(oversize.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let after = std::fs::read_dir(&root.join("uploads")).unwrap().count();
+    let after = std::fs::read_dir(root.join("uploads")).unwrap().count();
     assert_eq!(before, after);
 }
 
@@ -2627,9 +2627,11 @@ async fn dashboard_audio_routes_config_speak_transcribe_voices_live_and_leases()
 
 // ---- Backup / transfer / checkpoint prune -------------------------------
 
+type RestoreCapture = Arc<Mutex<Option<(PathBuf, PathBuf, bool, bool)>>>;
+
 #[derive(Clone)]
 struct FakeRestore {
-    captured: Arc<Mutex<Option<(PathBuf, PathBuf, bool, bool)>>>,
+    captured: RestoreCapture,
 }
 
 impl super::transfer_admin::TransferRestore for FakeRestore {
@@ -2913,8 +2915,8 @@ async fn dashboard_backup_transfer_restore_and_checkpoint_prune_routes() {
     assert_eq!(restored["pid"], json!(4242));
     let captured = captured.lock().unwrap().clone().unwrap();
     assert_eq!(captured.0, root);
-    assert_eq!(captured.2, true);
-    assert_eq!(captured.3, true);
+    assert!(captured.2);
+    assert!(captured.3);
 
     let not_zip = b"this is not a zip archive at all";
     let bad = client

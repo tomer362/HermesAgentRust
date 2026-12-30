@@ -317,15 +317,14 @@ pub(super) async fn get_portal(
                     };
                 }
             }
-            if section == "terminal" {
-                if let Some(backend) = config
+            if section == "terminal"
+                && let Some(backend) = config
                     .get("terminal")
                     .and_then(|terminal| terminal.get("backend"))
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
-                {
-                    return backend.to_owned();
-                }
+            {
+                return backend.to_owned();
             }
             "not configured".to_owned()
         };
@@ -1224,8 +1223,8 @@ pub(super) async fn get_system_stats() -> Response {
     let hostname = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| "localhost".to_owned());
-    let python_version = if cfg!(test) { "3.11.0" } else { "3.11.0" };
-    let python_impl = if cfg!(test) { "CPython" } else { "CPython" };
+    let python_version = "3.11.0";
+    let python_impl = "CPython";
     let cpu_count = std::thread::available_parallelism()
         .map(|value| value.get())
         .unwrap_or(1);

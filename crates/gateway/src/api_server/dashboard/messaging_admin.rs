@@ -141,7 +141,7 @@ fn build_catalog(optional_env: &Value) -> Vec<PlatformDef> {
     let mut rest: Vec<String> = PLATFORM_IDS
         .iter()
         .copied()
-        .filter(|id| *id != "local" && !PLATFORM_ORDER.contains(&id))
+        .filter(|id| *id != "local" && !PLATFORM_ORDER.contains(id))
         .map(str::to_owned)
         .collect();
     rest.sort();
@@ -1698,7 +1698,7 @@ pub(super) async fn apply_telegram_onboarding(
     };
     let effective_profile = body_profile(&object)
         .or_else(|| query_profile(&query))
-        .or_else(|| record_profile);
+        .or(record_profile);
     let resolved = match resolve_profile_scope(&state, effective_profile.as_deref()) {
         Ok(resolved) => resolved,
         Err(response) => return response,

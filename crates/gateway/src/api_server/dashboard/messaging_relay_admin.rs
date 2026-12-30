@@ -66,13 +66,12 @@ fn relay_control(state: &GatewayState) -> Arc<dyn RelayControl> {
 }
 
 fn error_response(error: RelayControlError) -> Response {
-    let status = if error.code == "gateway_not_answering" {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else if NOT_READY.contains(&error.code.as_str()) {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::CONFLICT
-    };
+    let status =
+        if error.code == "gateway_not_answering" || NOT_READY.contains(&error.code.as_str()) {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::CONFLICT
+        };
     (
         status,
         Json(json!({"detail": {"code": error.code, "message": error.message}})),

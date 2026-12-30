@@ -375,9 +375,7 @@ fn token_preview(token: &str) -> Option<String> {
 
 fn stored_auth_mode(kind: &str, auth_mode: Option<&str>, token: Option<&Value>) -> String {
     let has_token = token.is_some_and(|value| !plain_secret(Some(value)).is_empty());
-    if kind == "cloud" && !has_token {
-        "oauth".to_owned()
-    } else if auth_mode == Some("oauth") {
+    if (kind == "cloud" && !has_token) || auth_mode == Some("oauth") {
         "oauth".to_owned()
     } else {
         "token".to_owned()
@@ -640,7 +638,7 @@ fn normalize_registry(doc: Option<&Map<String, Value>>) -> Value {
             quarantine(reason, item, &mut quarantined);
             continue;
         }
-        labels.push(label_key(&clean["label"].as_str().unwrap_or("")));
+        labels.push(label_key(clean["label"].as_str().unwrap_or("")));
         ids.push(cid);
         connections.push(Value::Object(clean));
     }
@@ -1766,13 +1764,13 @@ fn host_and_port(headers: &HeaderMap) -> (String, Option<u16>) {
         return (String::new(), None);
     };
     let host = host.trim();
-    if let Some(rest) = host.strip_prefix('[') {
-        if let Some((addr, trailing)) = rest.split_once(']') {
-            let port = trailing
-                .strip_prefix(':')
-                .and_then(|value| value.parse::<u16>().ok());
-            return (addr.to_owned(), port);
-        }
+    if let Some(rest) = host.strip_prefix('[')
+        && let Some((addr, trailing)) = rest.split_once(']')
+    {
+        let port = trailing
+            .strip_prefix(':')
+            .and_then(|value| value.parse::<u16>().ok());
+        return (addr.to_owned(), port);
     }
     match host.rsplit_once(':') {
         Some((name, raw_port)) if raw_port.chars().all(|ch| ch.is_ascii_digit()) => {
@@ -2244,9 +2242,9 @@ pub(super) async fn oauth_callback(
         .map(|query| {
             query
                 .split('&')
-                .filter_map(|pair| {
+                .map(|pair| {
                     let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                    Some((percent_decode(key), percent_decode(value)))
+                    (percent_decode(key), percent_decode(value))
                 })
                 .collect()
         })

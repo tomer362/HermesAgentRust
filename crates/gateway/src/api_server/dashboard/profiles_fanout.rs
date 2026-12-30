@@ -9,7 +9,7 @@
 //! project with `previewSessions`, no disk repo discovery or declared projects.db metadata).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -529,7 +529,7 @@ fn sidebar_profile_query(
 }
 
 fn sidebar_read_profile(
-    root: &PathBuf,
+    root: &Path,
     name: &str,
     now: f64,
     caps: (usize, usize, usize),
@@ -621,7 +621,7 @@ fn sidebar_sort_and_window(rows: &mut Vec<Value>, cap: usize) {
     }
 }
 
-fn sidebar_failed_slice<'a>(errors: &[Value], mut extra: Vec<(&'a str, Value)>) -> Value {
+fn sidebar_failed_slice(errors: &[Value], mut extra: Vec<(&str, Value)>) -> Value {
     let mut payload = json!({
         "failed": true,
         "retry": true,
