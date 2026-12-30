@@ -873,6 +873,7 @@ async fn shared_approval_card_buttons_authorize_and_retire_live_waiters() {
             requester_name: "Owner".to_owned(),
             chat_type: "dm".to_owned(),
             approvers: vec!["42".to_owned()],
+            ..Default::default()
         },
         source: None,
     });

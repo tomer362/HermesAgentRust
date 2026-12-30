@@ -16,6 +16,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+
 use hermes_config::browser::BrowserSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -585,6 +587,126 @@ pub fn close_session(
     }
 }
 
+/// Provider-authoritative expiry as epoch seconds; `None` when absent or malformed.
+pub fn session_expiry_timestamp(raw: Option<&str>) -> Option<f64> {
+    let normalized = raw?.trim();
+    if normalized.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(normalized) {
+        return Some(parsed.timestamp() as f64 + f64::from(parsed.timestamp_subsec_nanos()) / 1e9);
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(normalized, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(Utc.from_utc_datetime(&naive).timestamp() as f64);
+    }
+    None
+}
+
+/// Whether a cached session crossed its provider deadline (`session_has_expired`).
+pub fn session_has_expired(session: &CloudSession, now: f64) -> bool {
+    session_expiry_timestamp(session.expires_at.as_deref()).is_some_and(|expires| now >= expires)
+}
+
+/// Per-task cloud browser lifecycle seam (`browser/session_lifecycle.py`): reuses a cached cloud
+/// session while live, releases/replaces it once its provider deadline passes, and tears it
+/// down on session cleanup. All provider I/O goes through the injectable [`CloudApi`].
+#[derive(Default)]
+pub struct CloudSessionLifecycle {
+    session: Mutex<Option<CloudSession>>,
+}
+
+impl CloudSessionLifecycle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current cached session, or `None` when absent/expired (expiry does not release here).
+    pub fn current(&self, now: f64) -> Option<CloudSession> {
+        let guard = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .filter(|session| !session_has_expired(session, now))
+            .cloned()
+    }
+
+    /// Ensure a live cloud session for `task_id`. Returns `Ok(None)` for local browsing.
+    /// An expired cached session is released best-effort before a fresh one is created; a
+    /// cached live session is reused without any API call.
+    pub fn ensure(
+        &self,
+        profile: &Path,
+        task_id: &str,
+        api: &dyn CloudApi,
+        now: f64,
+    ) -> Result<Option<CloudSession>, String> {
+        let mut guard = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            if !session_has_expired(existing, now) {
+                return Ok(Some(existing.clone()));
+            }
+            let expired = guard.take();
+            if let Some(expired) = expired {
+                let _ = close_session(profile, &expired, api);
+            }
+        }
+        let created = create_session(profile, task_id, api)?;
+        *guard = created.clone();
+        Ok(created)
+    }
+
+    /// Release any cached session for `profile` and clear it. Returns `true` when a session was
+    /// released successfully (`close_session` verdict); `Ok(false)` when none was cached.
+    pub fn release(&self, profile: &Path, api: &dyn CloudApi) -> Result<bool, String> {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        match session {
+            Some(session) => close_session(profile, &session, api),
+            None => Ok(false),
+        }
+    }
+
+    /// Release only when the cached session has crossed `now`. Returns `Ok(None)` when no
+    /// session was cached, `Ok(Some(verdict))` when an expired session was released.
+    pub fn expire(
+        &self,
+        profile: &Path,
+        api: &dyn CloudApi,
+        now: f64,
+    ) -> Result<Option<bool>, String> {
+        let expired = {
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_ref() {
+                Some(session) if session_has_expired(session, now) => guard.take(),
+                _ => None,
+            }
+        };
+        match expired {
+            Some(session) => close_session(profile, &session, api).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Drop the cached handle without calling the provider (best-effort recovery path).
+    pub fn forget(&self) {
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
 /// Default local endpoint for status reporting.
 pub fn local_default_endpoint() -> &'static str {
     DEFAULT_BROWSER_CDP_URL
@@ -753,5 +875,169 @@ mod tests {
             crate::browser::configured_cdp_url(&profile).as_deref(),
             Some("ws://127.0.0.1:9222/devtools/browser/cfg")
         );
+    }
+
+    #[test]
+    fn expiry_timestamps_parse_iso8601_and_reject_malformed() {
+        assert_eq!(
+            session_expiry_timestamp(Some("2026-01-01T00:00:00Z")),
+            Some(1_767_225_600.0)
+        );
+        assert_eq!(
+            session_expiry_timestamp(Some("2026-01-01T00:00:00+00:00")),
+            Some(1_767_225_600.0)
+        );
+        assert_eq!(
+            session_expiry_timestamp(Some("2026-01-01T00:00:00")),
+            Some(1_767_225_600.0)
+        );
+        assert_eq!(session_expiry_timestamp(Some("not-a-date")), None);
+        assert_eq!(session_expiry_timestamp(None), None);
+        let session = CloudSession {
+            provider: "browser-use".to_owned(),
+            display_name: "Browser Use".to_owned(),
+            session_name: "n".to_owned(),
+            session_id: "id".to_owned(),
+            cdp_url: "wss://x".to_owned(),
+            expires_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            features: Value::Null,
+            external_call_id: None,
+        };
+        assert!(!session_has_expired(&session, 1_767_225_599.0));
+        assert!(session_has_expired(&session, 1_767_225_600.0));
+        let malformed = CloudSession {
+            expires_at: Some("garbage".to_owned()),
+            ..session
+        };
+        assert!(!session_has_expired(&malformed, 1_767_225_600.0));
+    }
+
+    #[test]
+    fn cloud_lifecycle_reuses_releases_and_rotates_expired_sessions() {
+        let (_temp, profile) = profile(
+            "browser:\n  cloud_provider: browser-use\n",
+            "BROWSER_USE_API_KEY=bu-key\n",
+        );
+        let api = FakeCloudApi::new(vec![
+            ApiResponse::ok_json(json!({
+                "id": "bu-1",
+                "cdpUrl": "wss://cloud.example/one",
+                "timeoutAt": "2026-01-01T00:00:00Z"
+            })),
+            ApiResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: "{}".to_owned(),
+            },
+        ]);
+        let lifecycle = CloudSessionLifecycle::new();
+        let first = lifecycle
+            .ensure(&profile, "task", &api, 1_767_200_000.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.session_id, "bu-1");
+        assert_eq!(api.requests().len(), 1);
+        // Reuse while live: no additional provider request.
+        let again = lifecycle
+            .ensure(&profile, "task", &api, 1_767_225_500.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.cdp_url, first.cdp_url);
+        assert_eq!(api.requests().len(), 1);
+        assert_eq!(
+            lifecycle.current(1_767_225_599.0).unwrap().session_id,
+            "bu-1"
+        );
+        assert!(lifecycle.current(1_767_225_600.0).is_none());
+        // Not yet expired: expire is a no-op.
+        assert_eq!(
+            lifecycle.expire(&profile, &api, 1_767_225_599.0).unwrap(),
+            None
+        );
+        assert_eq!(
+            lifecycle.expire(&profile, &api, 1_767_225_600.0).unwrap(),
+            Some(true)
+        );
+        let requests = api.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "PATCH");
+        assert_eq!(
+            requests[1].url,
+            "https://api.browser-use.com/api/v3/browsers/bu-1"
+        );
+        assert!(lifecycle.current(1_767_200_000.0).is_none());
+
+        // A fresh ensure after expiry creates a new session (the queued 200 body is now reused
+        // for the create response and makes the fake provider fail cleanly; a dedicated queue is
+        // used here to assert the rotation path).
+        let api = FakeCloudApi::new(vec![
+            ApiResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: "{}".to_owned(),
+            },
+            ApiResponse::ok_json(json!({"id": "bu-2", "cdpUrl": "wss://cloud.example/two"})),
+        ]);
+        let lifecycle = CloudSessionLifecycle::new();
+        let session = CloudSession {
+            provider: "browser-use".to_owned(),
+            display_name: "Browser Use".to_owned(),
+            session_name: "n".to_owned(),
+            session_id: "old".to_owned(),
+            cdp_url: "wss://cloud.example/old".to_owned(),
+            expires_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            features: json!({}),
+            external_call_id: None,
+        };
+        *lifecycle.session.lock().unwrap() = Some(session);
+        let rotated = lifecycle
+            .ensure(&profile, "task", &api, 1_767_225_600.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rotated.session_id, "bu-2");
+        assert_eq!(api.requests().len(), 2);
+        assert_eq!(api.requests()[0].method, "PATCH");
+        assert_eq!(api.requests()[1].method, "POST");
+
+        // Manual release calls close_session; a second release reports none cached.
+        let release_api = FakeCloudApi::new(vec![ApiResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: "{}".to_owned(),
+        }]);
+        assert!(lifecycle.release(&profile, &release_api).unwrap());
+        assert!(!lifecycle.release(&profile, &release_api).unwrap());
+        drop(_temp);
+    }
+
+    #[test]
+    fn cloud_lifecycle_local_provider_returns_none_and_forget_drops_handle() {
+        let (_temp, local_profile) = profile(
+            "browser:\n  cloud_provider: local\n",
+            "BROWSER_USE_API_KEY=bu\n",
+        );
+        let api = FakeCloudApi::new(vec![ApiResponse::ok_json(json!({}))]);
+        let lifecycle = CloudSessionLifecycle::new();
+        assert!(
+            lifecycle
+                .ensure(&local_profile, "t", &api, 100.0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(api.requests().is_empty());
+        assert!(!lifecycle.release(&local_profile, &api).unwrap());
+        let session = CloudSession {
+            provider: "browser-use".to_owned(),
+            display_name: "Browser Use".to_owned(),
+            session_name: "n".to_owned(),
+            session_id: "id".to_owned(),
+            cdp_url: "wss://x".to_owned(),
+            expires_at: None,
+            features: json!({}),
+            external_call_id: None,
+        };
+        *lifecycle.session.lock().unwrap() = Some(session);
+        lifecycle.forget();
+        assert!(lifecycle.current(100.0).is_none());
     }
 }

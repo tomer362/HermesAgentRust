@@ -1205,14 +1205,21 @@ pub fn archive_skill(profile: &Path, skill_name: &str) -> (bool, String) {
             ),
         );
     }
-    if truthy(get_record(profile, skill_name).get("pinned")) {
+    if truthy(get_record(profile, skill_name).get("pinned"))
+        || skill_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|dir_name| truthy(get_record(profile, dir_name).get("pinned")))
+    {
         return (
             false,
             format!("skill '{skill_name}' is pinned — unpin it first"),
         );
     }
     let root = skills_root_for(profile, &skill_dir);
-    if !skill_dir.starts_with(&root) {
+    let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let canonical_skill = fs::canonicalize(&skill_dir).unwrap_or_else(|_| skill_dir.clone());
+    if !canonical_skill.starts_with(&canonical_root) || canonical_skill == canonical_root {
         return (
             false,
             format!("skill '{skill_name}' is outside the profile skills root"),
@@ -1221,7 +1228,11 @@ pub fn archive_skill(profile: &Path, skill_name: &str) -> (bool, String) {
     let mut dest = archive_dir(profile).join(skill_name);
     if dest.exists() {
         let stamp = Utc::now().format("%Y%m%d%H%M%S");
-        dest = archive_dir(profile).join(format!("{skill_name}-{stamp}"));
+        let collision_base = skill_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(skill_name);
+        dest = archive_dir(profile).join(format!("{collision_base}-{stamp}"));
     }
     relocate(profile, &skill_dir, &dest, skill_name, "archive")
 }
@@ -1257,12 +1268,26 @@ pub fn restore_skill(profile: &Path, skill_name: &str) -> (bool, String) {
         return (false, "no archive directory".to_owned());
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let Ok(entries) = fs::read_dir(&archive_root) else {
-        return (false, "no archive directory".to_owned());
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-            dirs.push(entry.path());
+    let mut stack: Vec<(PathBuf, usize)> = vec![(archive_root.clone(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 4 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                dirs.push(path.clone());
+                stack.push((path, depth + 1));
+            }
         }
     }
     dirs.sort();
@@ -1726,5 +1751,64 @@ mod tests {
         assert_eq!(record["state"], STATE_ACTIVE);
         assert_eq!(record["created_at"], record["first_seen_at"]);
         assert_ne!(record["created_at"], "2020-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn archive_collision_and_restore_find_nested_legacy_archive_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        // Old nested archive layout under the directory name; restore matches the frontmatter
+        // skill name recursively.
+        let nested = archive_dir(profile).join("mlops/training/accelerate");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join("SKILL.md"),
+            "---\nname: huggingface-accelerate\ndescription: Demo.\n---\nBody.\n",
+        )
+        .unwrap();
+        let (ok, message) = restore_skill(profile, "huggingface-accelerate");
+        assert!(ok, "{message}");
+        assert!(
+            skills_dir(profile)
+                .join("huggingface-accelerate/SKILL.md")
+                .is_file()
+        );
+
+        // A second archive collision uses the skill directory name for its timestamped folder.
+        seed_skill(profile, "cat-demo");
+        mark_agent_created(profile, "cat-demo");
+        let first = "cat-demo";
+        let (ok, message) = archive_skill(profile, first);
+        assert!(ok, "{message}");
+        seed_skill(profile, "cat-demo");
+        mark_agent_created(profile, "cat-demo");
+        let (ok, message) = archive_skill(profile, first);
+        assert!(ok, "{message}");
+        let archived: Vec<String> = fs::read_dir(archive_dir(profile))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .filter(|name| name.starts_with("cat-demo"))
+            .collect();
+        assert_eq!(archived.len(), 2, "{archived:?}");
+        assert!(
+            archived
+                .iter()
+                .any(|name| name.starts_with("cat-demo-") && name.len() == "cat-demo-".len() + 14),
+            "{archived:?}"
+        );
+
+        // A pin recorded under the skill's directory name still blocks archiving.
+        seed_skill(profile, "pinned-dir");
+        mark_agent_created(profile, "pinned-dir");
+        let mut data = load_usage(profile);
+        data.insert(
+            "pinned-dir".to_owned(),
+            json!({"pinned": true, "created_by": "agent"}),
+        );
+        save_usage(profile, &data);
+        let (ok, message) = archive_skill(profile, "pinned-dir");
+        assert!(!ok);
+        assert!(message.contains("pinned"), "{message}");
     }
 }

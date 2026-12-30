@@ -15,8 +15,8 @@ Upstream reference: pinned `tui_gateway/` at `403e2102` (`methods_session.py`,
 `agent/oneshot.py`, `agent/terminal_image.py`, `gateway/session_local_inventory.py` and
 `agent/battery.py`.
 
-This slice adds 52 contract-listed RPC methods (258 of 294 total contract names now
-implemented; 36 remain) while preserving existing wire envelopes, error codes, replay and
+This slice adds 52 contract-listed RPC methods (262 of 294 total contract names now
+implemented; 32 remain) while preserving existing wire envelopes, error codes, replay and
 server-request behavior. External services (free-tier portal, diagnostics upload, shared
 metrics sink, image generation, CLI runner, side agent, battery, delegation registry) are
 injectable seams with fail-closed/no-network defaults.

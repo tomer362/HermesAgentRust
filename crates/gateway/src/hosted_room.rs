@@ -9,6 +9,9 @@ pub use hermes_rpc::roomlink::{
     validate_room_link_url,
 };
 
+pub mod peer_http;
+pub use peer_http::{PeerRunsHttpClient, PeerRunsHttpError};
+
 #[cfg(test)]
 mod tests {
     use super::*;

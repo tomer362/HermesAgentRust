@@ -89,6 +89,7 @@ const SAFE_ENV_KEYS: &[&str] = &[
     "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR",
 ];
 const SAFE_ENV_KEYS_CASE_INSENSITIVE: &[&str] = &[
+    "PATH",
     "ALLUSERSPROFILE",
     "APPDATA",
     "COMMONPROGRAMFILES",
@@ -304,8 +305,18 @@ impl WorkerConfig {
             Some(_) => return Err(WorkerError::Config("worker command is empty".to_owned())),
             None => {
                 let script = self.worker_script_path()?;
+                // Prefer the profile-local PM environment when the bounded package manager has
+                // created one, so admitted plugin dependencies are importable.
+                let pm_python = super::pm::pm_venv_python(&self.profile);
+                let python = if pm_python.is_file() {
+                    pm_python
+                } else if cfg!(windows) {
+                    PathBuf::from("python")
+                } else {
+                    PathBuf::from("python3")
+                };
                 vec![
-                    if cfg!(windows) { "python" } else { "python3" }.to_owned(),
+                    python.to_string_lossy().into_owned(),
                     "-I".to_owned(),
                     "-u".to_owned(),
                     script.to_string_lossy().into_owned(),
@@ -519,6 +530,10 @@ impl WorkerConnection {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Each worker leads its own process group so timeout/shutdown cleanup also terminates
+        // descendants a plugin spawned.
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command.spawn().map_err(|error| {
             WorkerError::Spawn(format!(
                 "failed to start plugin worker '{}': {error}",
@@ -794,8 +809,22 @@ impl WorkerConnection {
             WorkerError::Closed("plugin worker was terminated".to_owned()),
         );
         let mut child = self.child.lock().await;
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        if let Some(pid) = self.pid {
+            super::process::signal_process_group(pid, false);
+        }
+        if tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .is_err()
+        {
+            if let Some(pid) = self.pid {
+                super::process::signal_process_group(pid, true);
+            }
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        } else if let Some(pid) = self.pid {
+            // Direct child exited; reap any descendants left in its process group.
+            super::process::signal_process_group(pid, true);
+        }
     }
 
     async fn shutdown(&self) {
@@ -814,6 +843,12 @@ impl WorkerConnection {
 
 impl Drop for WorkerConnection {
     fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            super::process::signal_process_group(pid, true);
+        }
+        if let Ok(mut child) = self.child.try_lock() {
+            let _ = child.start_kill();
+        }
         self.reader_task.abort();
         self.stderr_task.abort();
     }
@@ -1007,10 +1042,21 @@ pub(crate) async fn worker_request(
     timeout: Duration,
     cancel: Option<&CancellationToken>,
 ) -> Result<Value, WorkerError> {
+    worker_request_optional(client, method, params, Some(timeout), cancel).await
+}
+
+/// Like [`worker_request`] with an optional deadline. `None` disables the request timeout
+/// (`plugins.load_timeout_seconds: 0` / `plugins.hook_callback_timeout: 0` semantics) while still
+/// honoring cancellation and worker death; the worker start/handshake deadline stays bounded.
+pub(crate) async fn worker_request_optional(
+    client: &WorkerClient,
+    method: &str,
+    params: Value,
+    timeout: Option<Duration>,
+    cancel: Option<&CancellationToken>,
+) -> Result<Value, WorkerError> {
     let connection = client.ensure_started().await?;
-    let outcome = connection
-        .request(method, params, Some(timeout), cancel)
-        .await;
+    let outcome = connection.request(method, params, timeout, cancel).await;
     match &outcome {
         Ok(_) => Ok(outcome.unwrap_or(Value::Null)),
         Err(error) if error.is_timeout() => {

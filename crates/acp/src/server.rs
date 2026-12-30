@@ -31,7 +31,13 @@ use uuid::Uuid;
 
 use crate::commands as slash_commands;
 use crate::content::{NormalizedPrompt, normalize_prompt_blocks, prompt_display_text};
-use crate::editor_mcp::{EditorMcpSelection, validate_editor_mcp};
+use crate::editor_mcp::{
+    EditorMcpSelection, EditorMcpServer, ValidatedEditorMcp, validate_editor_mcp_config,
+};
+use crate::elicitation::{
+    ELICITATION_METHOD, build_clarify_elicitation, capabilities_support_form_elicitation,
+    parse_elicitation_response,
+};
 use crate::fs::{FsCapability, LocalFsCapability};
 use crate::logging::{AcpLogger, redact_log_line};
 use crate::permissions::{
@@ -40,9 +46,9 @@ use crate::permissions::{
     next_permission_tool_call_id, parse_permission_response,
 };
 use crate::protocol::{
-    AUTH_REQUIRED, PROTOCOL_VERSION, RpcError, RpcRequest, acp_error, acp_invalid_params,
-    acp_method_not_found, acp_parse_error, acp_success, error_frame, normalize_acp_request,
-    optional_string, required_string,
+    AUTH_REQUIRED, ERROR_KIND_SESSION_BUSY, PROTOCOL_VERSION, RpcError, RpcRequest, acp_error,
+    acp_invalid_params, acp_method_not_found, acp_parse_error, acp_session_busy, acp_success,
+    acp_typed_error, error_frame, normalize_acp_request, optional_string, required_string,
 };
 use crate::runner::{AcpRunner, AcpTurnRequest, ProfileTurnRunner};
 use crate::session_config::{
@@ -51,8 +57,8 @@ use crate::session_config::{
     reasoning_value, service_tier_supported, service_tier_value,
 };
 use crate::updates::{
-    AssistantMessageIdAllocator, agent_message_update, history_updates, tool_complete_update,
-    tool_start_update, user_message_update,
+    AssistantMessageIdAllocator, agent_message_update, history_updates, session_info_update,
+    thought_update, tool_complete_update, tool_start_update, user_message_update,
 };
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -173,6 +179,14 @@ impl ClientCapabilities {
         self.fs_write
     }
 
+    fn terminal(&self) -> bool {
+        self.terminal
+    }
+
+    fn elicitation_form(&self) -> bool {
+        self.elicitation_form
+    }
+
     fn client_name(&self) -> Option<&str> {
         self.client_name.as_deref()
     }
@@ -270,6 +284,8 @@ impl AcpServerConfig {
 struct ClientCapabilities {
     fs_read: bool,
     fs_write: bool,
+    terminal: bool,
+    elicitation_form: bool,
     client_name: Option<String>,
 }
 
@@ -297,6 +313,7 @@ struct SessionInner {
     message_ids: AssistantMessageIdAllocator,
     last_active: f64,
     editor_mcp: Option<EditorMcpSelection>,
+    editor_mcp_servers: Vec<EditorMcpServer>,
 }
 
 impl SessionInner {
@@ -320,6 +337,7 @@ impl SessionInner {
             message_ids: AssistantMessageIdAllocator::new(),
             last_active: now_secs(),
             editor_mcp: None,
+            editor_mcp_servers: Vec::new(),
         }
     }
 }
@@ -620,7 +638,15 @@ impl AcpServer {
                     "session_id": session_id,
                     "viewers": viewer_ids,
                     "running": inner.running,
+                    "mode": inner.mode,
+                    "model": inner.model,
+                    "provider": inner.provider,
                     "editor_mcp": inner.editor_mcp.as_ref().map(EditorMcpSelection::meta),
+                    "editor_mcp_servers": inner
+                        .editor_mcp_servers
+                        .iter()
+                        .map(EditorMcpServer::meta)
+                        .collect::<Vec<_>>(),
                     "pending_permissions": permission_rows,
                     "replay": {
                         "latest_seq": replay_row.map_or(0, |ring| ring.next_seq),
@@ -644,10 +670,32 @@ impl AcpServer {
         })
     }
 
+    /// Credential-free relay snapshot row for one session (dashboard detail routes).
+    pub fn relay_session(&self, session_id: &str) -> Option<Value> {
+        self.relay_snapshot()
+            .get("sessions")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.get("session_id").and_then(Value::as_str) == Some(session_id))
+                    .cloned()
+            })
+    }
+
     /// Advertised client capabilities captured from `initialize` (`fs.readTextFile`/`writeTextFile`).
     pub fn client_fs_capabilities(&self) -> (bool, bool) {
         let capabilities = lock(&self.inner.client_capabilities);
         (capabilities.fs_read(), capabilities.fs_write())
+    }
+
+    /// Whether the client advertised `terminal: true` in `initialize`.
+    pub fn client_terminal_capability(&self) -> bool {
+        lock(&self.inner.client_capabilities).terminal()
+    }
+
+    /// Whether the client advertised `elicitation.form` in `initialize`.
+    pub fn client_supports_elicitation(&self) -> bool {
+        lock(&self.inner.client_capabilities).elicitation_form()
     }
 
     /// Client implementation name captured from `initialize`, if advertised.
@@ -655,6 +703,24 @@ impl AcpServer {
         lock(&self.inner.client_capabilities)
             .client_name()
             .map(str::to_owned)
+    }
+
+    async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        self.inner.runner.invoke_hook(name, payload).await
+    }
+
+    async fn emit_session_open(&self, session_id: &str, reason: &str, cwd: &Path) {
+        let _ = self
+            .invoke_hook(
+                "on_session_open",
+                json!({
+                    "session_id": session_id,
+                    "platform": "acp",
+                    "reason": reason,
+                    "cwd": cwd.to_string_lossy(),
+                }),
+            )
+            .await;
     }
 
     fn logger(&self) -> &AcpLogger {
@@ -873,7 +939,7 @@ impl AcpServer {
     fn session_editor_mcp(
         &self,
         params: &Map<String, Value>,
-    ) -> Result<Option<EditorMcpSelection>, RpcError> {
+    ) -> Result<Option<ValidatedEditorMcp>, RpcError> {
         let Some(servers) = params.get("mcpServers").filter(|value| !value.is_null()) else {
             return Ok(None);
         };
@@ -883,7 +949,7 @@ impl AcpServer {
                 "invalid params: editor MCP servers are disabled on this gateway",
             ));
         }
-        let selection = validate_editor_mcp(servers)?;
+        let selection = validate_editor_mcp_config(servers)?;
         Ok(Some(selection))
     }
 
@@ -1256,6 +1322,20 @@ impl AcpServer {
             .and_then(|fs| fs.get("writeTextFile"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let terminal = capabilities
+            .and_then(|caps| caps.get("terminal"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let elicitation_form = capabilities_support_form_elicitation(capabilities)
+            || params
+                .get("capabilities")
+                .and_then(Value::as_object)
+                .is_some_and(|caps| {
+                    caps.get("elicitation")
+                        .and_then(Value::as_object)
+                        .and_then(|elicitation| elicitation.get("form"))
+                        .is_some_and(|form| !form.is_null())
+                });
         let client_name = params
             .get("clientInfo")
             .and_then(Value::as_object)
@@ -1265,6 +1345,8 @@ impl AcpServer {
         *lock(&self.inner.client_capabilities) = ClientCapabilities {
             fs_read,
             fs_write,
+            terminal,
+            elicitation_form,
             client_name: client_name.clone(),
         };
         let provider = self.configured_provider().await;
@@ -1336,15 +1418,18 @@ impl AcpServer {
         let cwd_raw = required_string(params, "cwd")?;
         let editor_mcp = self.session_editor_mcp(params)?;
         let cwd = self.resolve_cwd(cwd_raw)?;
-        let session = self.new_session_state(cwd);
-        if let Some(selection) = editor_mcp {
-            lock(&session.inner).editor_mcp = Some(selection);
+        let session = self.new_session_state(cwd.clone());
+        if let Some(validated) = editor_mcp {
+            let mut inner = lock(&session.inner);
+            inner.editor_mcp = Some(validated.selection);
+            inner.editor_mcp_servers = validated.servers;
         }
         if let Some(connection) = connection {
             self.attach_viewer(&session.id, connection.id);
         }
         self.logger()
             .info(&format!("Created ACP session {}", session.id));
+        self.emit_session_open(&session.id, "create", &cwd).await;
         Ok(self.session_response(&session))
     }
 
@@ -1366,12 +1451,13 @@ impl AcpServer {
             return Ok(Value::Null);
         };
         self.apply_editor_mcp_on_attach(&session_id, editor_mcp)?;
-        lock(&session.inner).cwd = cwd;
+        lock(&session.inner).cwd = cwd.clone();
         self.retire_unacked(&session_id);
         if let Some(connection) = connection {
             self.attach_viewer(&session_id, connection.id);
             self.replay_after_attach(connection, &session, Self::parse_last_seen(params));
         }
+        self.emit_session_open(&session_id, "load", &cwd).await;
         Ok(self.session_response(&session))
     }
 
@@ -1391,15 +1477,16 @@ impl AcpServer {
             .await
         {
             Some(session) => {
-                lock(&session.inner).cwd = cwd;
+                lock(&session.inner).cwd = cwd.clone();
                 session
             }
-            None => self.new_session_state(cwd),
+            None => self.new_session_state(cwd.clone()),
         };
-        if let Some(selection) = editor_mcp {
+        if let Some(validated) = editor_mcp {
             let mut inner = lock(&session.inner);
-            if inner.editor_mcp.is_none() && !selection.names.is_empty() {
-                inner.editor_mcp = Some(selection);
+            if inner.editor_mcp.is_none() && !validated.selection.names.is_empty() {
+                inner.editor_mcp = Some(validated.selection);
+                inner.editor_mcp_servers = validated.servers;
             }
         }
         self.retire_unacked(&session.id);
@@ -1407,6 +1494,7 @@ impl AcpServer {
             self.attach_viewer(&session.id, connection.id);
             self.replay_after_attach(connection, &session, Self::parse_last_seen(params));
         }
+        self.emit_session_open(&session.id, "resume", &cwd).await;
         Ok(self.session_response(&session))
     }
 
@@ -1437,9 +1525,10 @@ impl AcpServer {
                 inner.config.clone(),
                 inner.history.clone(),
                 inner.editor_mcp.clone(),
+                inner.editor_mcp_servers.clone(),
             )
         };
-        let mut inner = SessionInner::new(cwd, &route);
+        let mut inner = SessionInner::new(cwd.clone(), &route);
         inner.mode = source_snapshot.0;
         if !source_snapshot.1.trim().is_empty() {
             inner.model = source_snapshot.1;
@@ -1449,7 +1538,16 @@ impl AcpServer {
         }
         inner.config = source_snapshot.3;
         inner.history = source_snapshot.4;
-        inner.editor_mcp = requested_mcp.or(source_snapshot.5);
+        match requested_mcp {
+            Some(validated) => {
+                inner.editor_mcp = Some(validated.selection);
+                inner.editor_mcp_servers = validated.servers;
+            }
+            None => {
+                inner.editor_mcp = source_snapshot.5;
+                inner.editor_mcp_servers = source_snapshot.6;
+            }
+        }
         let forked = Arc::new(SessionState {
             id: new_id.clone(),
             inner: Mutex::new(inner),
@@ -1460,18 +1558,19 @@ impl AcpServer {
         }
         self.logger()
             .info(&format!("Forked session {source_id} -> {}", forked.id));
+        self.emit_session_open(&new_id, "fork", &cwd).await;
         Ok(self.session_response(&forked))
     }
 
     fn apply_editor_mcp_on_attach(
         &self,
         session_id: &str,
-        selection: Option<EditorMcpSelection>,
+        validated: Option<ValidatedEditorMcp>,
     ) -> Result<(), RpcError> {
-        let Some(selection) = selection else {
+        let Some(validated) = validated else {
             return Ok(());
         };
-        if selection.names.is_empty() {
+        if validated.selection.names.is_empty() {
             return Ok(());
         }
         let Some(session) = self.get_session(session_id) else {
@@ -1480,10 +1579,11 @@ impl AcpServer {
         let mut inner = lock(&session.inner);
         match &inner.editor_mcp {
             None => {
-                inner.editor_mcp = Some(selection);
+                inner.editor_mcp = Some(validated.selection);
+                inner.editor_mcp_servers = validated.servers;
                 Ok(())
             }
-            Some(existing) if existing.fingerprint == selection.fingerprint => Ok(()),
+            Some(existing) if existing.fingerprint == validated.selection.fingerprint => Ok(()),
             Some(_) => Err(RpcError::new(
                 -32602,
                 "invalid params: acp_mcp_policy_conflict",
@@ -1518,16 +1618,20 @@ impl AcpServer {
             .session_editor_mcp(params)?
             .ok_or_else(|| acp_invalid_params("invalid params: mcpServers is required"))?;
         if lock(&session.inner).running {
-            return Err(RpcError::new(
-                -32000,
+            return Err(acp_session_busy(
                 "session_busy: editor MCP changes apply when the session is idle",
             ));
         }
-        lock(&session.inner).editor_mcp = if selection.names.is_empty() {
-            None
-        } else {
-            Some(selection)
-        };
+        {
+            let mut inner = lock(&session.inner);
+            if selection.selection.names.is_empty() {
+                inner.editor_mcp = None;
+                inner.editor_mcp_servers.clear();
+            } else {
+                inner.editor_mcp = Some(selection.selection);
+                inner.editor_mcp_servers = selection.servers;
+            }
+        }
         self.retire_unacked(&session_id);
         Ok(self.session_response(&session))
     }
@@ -1777,6 +1881,13 @@ impl AcpServer {
     async fn session_set_model(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session_id = required_string(params, "sessionId")?;
         if let Some(session) = self.get_session(session_id) {
+            if lock(&session.inner).running {
+                return Err(acp_typed_error(
+                    -32603,
+                    ERROR_KIND_SESSION_BUSY,
+                    "Session is busy; switch models while the session is idle",
+                ));
+            }
             let model_id = required_string(params, "modelId")?;
             self.apply_model_choice(&session, model_id);
             self.broadcast_config_update(session_id);
@@ -2038,6 +2149,49 @@ impl AcpServer {
                 notice: Some("no ACP client connection is available".to_owned()),
             };
         };
+        let request_session = (!session_id.is_empty()).then_some(session_id.as_str());
+        if self.client_supports_elicitation() {
+            let mut answers = HashMap::new();
+            for question in questions {
+                let params = build_clarify_elicitation(&session_id, question);
+                match connection
+                    .request(ELICITATION_METHOD, params, request_session, timeout)
+                    .await
+                {
+                    Ok(result) => match parse_elicitation_response(&result) {
+                        Some(Some(answer)) => {
+                            answers.insert(question.qid.clone(), Some(answer));
+                        }
+                        Some(None) | None => {
+                            answers.entry(question.qid.clone()).or_insert(None);
+                            return ClarifyReply {
+                                answers,
+                                outcome: "undelivered".to_owned(),
+                                notice: Some(
+                                    "clarify elicitation response was not valid".to_owned(),
+                                ),
+                            };
+                        }
+                    },
+                    Err(_) => {
+                        answers.entry(question.qid.clone()).or_insert(None);
+                        return ClarifyReply {
+                            answers,
+                            outcome: "undelivered".to_owned(),
+                            notice: Some(
+                                "clarify elicitation request was not answered by the ACP client"
+                                    .to_owned(),
+                            ),
+                        };
+                    }
+                }
+            }
+            return ClarifyReply {
+                answers,
+                outcome: "submitted".to_owned(),
+                notice: None,
+            };
+        }
         let mut answers = HashMap::new();
         for question in questions {
             let tool_call_id = format!("clarify-{}", Uuid::new_v4().simple());
@@ -2369,9 +2523,13 @@ impl AcpServer {
             inner.message_ids.close();
             inner.steer.clone()
         };
-        let (model, provider) = {
+        let (model, provider, editor_mcp_servers) = {
             let inner = lock(&session.inner);
-            (inner.model.clone(), inner.provider.clone())
+            (
+                inner.model.clone(),
+                inner.provider.clone(),
+                inner.editor_mcp_servers.clone(),
+            )
         };
         lock(&self.inner.prompt_connections).insert(session_id.clone(), Arc::clone(connection));
         self.logger().info(&format!(
@@ -2398,6 +2556,7 @@ impl AcpServer {
             provider: (!provider.trim().is_empty()).then_some(provider),
             steer,
             prompts: Some(prompts),
+            mcp_servers: editor_mcp_servers,
         };
         let (events_tx, mut events_rx) = mpsc::channel::<TurnEvent>(256);
         let runner = Arc::clone(&self.inner.runner);
@@ -2418,7 +2577,12 @@ impl AcpServer {
                         agent_message_update(&delta, id)
                     });
                 }
-                TurnEvent::Reasoning { .. } => {}
+                TurnEvent::Reasoning { delta } => {
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    self.send_chunk_with_id(connection, &session, |id| thought_update(&delta, id));
+                }
                 TurnEvent::Usage { counts } => {
                     usage_event = Some(match usage_event {
                         Some(total) => total.merge(counts),
@@ -2588,6 +2752,19 @@ impl AcpServer {
         command: &str,
         arg: &str,
     ) -> SlashOutcome {
+        let _ = self
+            .invoke_hook(
+                "pre_command",
+                json!({
+                    "surface": "acp",
+                    "command": command,
+                    "alias_used": command,
+                    "args_raw": arg,
+                    "session_key": session.id,
+                    "platform": "acp",
+                }),
+            )
+            .await;
         let snapshot = {
             let inner = lock(&session.inner);
             (
@@ -2817,7 +2994,11 @@ impl AcpServer {
                 lock(&session.inner).title = Some(new_title.clone());
                 self.broadcast_session_update(
                     &session.id,
-                    json!({"sessionUpdate": "session_info_update", "title": new_title}),
+                    session_info_update(
+                        Some(&new_title),
+                        Some(&chrono::Utc::now().to_rfc3339()),
+                        None,
+                    ),
                 );
                 SlashOutcome::Answer(format!("Session title set: {new_title}"))
             }
@@ -3066,22 +3247,34 @@ impl AcpServer {
     }
 
     async fn mark_sessions_ended(&self, session_ids: Vec<String>) {
-        let Some(root) = self.inner.config.profile_root.clone() else {
-            return;
-        };
-        let _ = tokio::task::spawn_blocking(move || {
-            for session_id in session_ids {
-                let _ = patch_session_api(
-                    &root,
-                    &session_id,
-                    SessionPatch {
-                        end_reason: Some("acp_disconnect".to_owned()),
-                        ..SessionPatch::default()
-                    },
-                );
-            }
-        })
-        .await;
+        if let Some(root) = self.inner.config.profile_root.clone() {
+            let ids = session_ids.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for session_id in ids {
+                    let _ = patch_session_api(
+                        &root,
+                        &session_id,
+                        SessionPatch {
+                            end_reason: Some("acp_disconnect".to_owned()),
+                            ..SessionPatch::default()
+                        },
+                    );
+                }
+            })
+            .await;
+        }
+        for session_id in session_ids {
+            let _ = self
+                .invoke_hook(
+                    "on_session_finalize",
+                    json!({
+                        "session_id": session_id,
+                        "platform": "acp",
+                        "reason": "acp_disconnect",
+                    }),
+                )
+                .await;
+        }
     }
 }
 

@@ -20,9 +20,10 @@ use crate::api_server;
 use crate::authz::AuthzNames;
 use crate::kanban_dispatch::{
     DispatchSettings, KanbanWorkerRunner, LocalCommandWorkerRunner, UnavailableWorkerRunner,
-    dispatch_tick,
+    dispatch_tick_with_probe,
 };
 use crate::kanban_notify::{NotifySettings, NotifyState, notifier_tick};
+use crate::kanban_supervision::SystemProcessProbe;
 use crate::pairing::PairingStore;
 use crate::platform::{Platform, PlatformConfig, PlatformId};
 use crate::registry::PlatformRegistry;
@@ -61,12 +62,32 @@ pub fn platform_enabled(
                 && (has("service_account_json")
                     || env("GOOGLE_CHAT_SERVICE_ACCOUNT_JSON")
                         .is_some_and(|value| !value.trim().is_empty())))
+            || (has("server_url") && has("password"))
+            || has("ws_url")
+            || (has("relay_url") && has("private_key"))
+            || (has("channel_access_token") && has("channel_secret"))
+            || has("client_state")
+            || (has("project_id") && has("project_secret"))
+            || has("bridge_url")
+            || has("runtime_session")
+            || has("bridge_token")
+            || has("peer_tokens")
+            || has("bearer_token")
     });
-    configured_token
-        || (!required_env.is_empty()
+    let required_present = if required_env.iter().any(|name| name == "WHATSAPP_ENABLED") {
+        env("WHATSAPP_ENABLED").is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    } else {
+        !required_env.is_empty()
             && required_env
                 .iter()
-                .all(|name| env(name).is_some_and(|value| !value.trim().is_empty())))
+                .all(|name| env(name).is_some_and(|value| !value.trim().is_empty()))
+    };
+    configured_token || required_present
 }
 
 /// The messaging platforms to serve, with their authorization names. `profile_root` is handed to
@@ -94,7 +115,7 @@ fn messaging_platforms_for_profile(
             continue;
         };
         let config = settings.platform(&name);
-        let enabled = if PlatformId::new(&name) == PlatformId::new("webhook")
+        let enabled = if matches!(name.as_str(), "webhook" | "whatsapp")
             && config.is_none_or(|block| !block.enabled_explicit)
         {
             env("WEBHOOK_ENABLED").is_some_and(|value| {
@@ -422,6 +443,11 @@ fn spawn_kanban_watchers(
             default_assignee: settings.default_assignee.clone(),
             review_dispatch: settings.review_dispatch,
             dry_run: false,
+            reap_dead_workers: true,
+            enforce_max_runtime: true,
+            extend_live_worker_claims: true,
+            respawn_guard: true,
+            ..DispatchSettings::default()
         };
         let interval = Duration::from_secs(settings.dispatch_interval_seconds.max(1));
         let runner = worker_runner(settings, &profile_root);
@@ -438,7 +464,7 @@ fn spawn_kanban_watchers(
                             continue;
                         };
                         let now = chrono::Utc::now().timestamp();
-                        match dispatch_tick(&store, runner.as_ref(), &dispatch, now).await {
+                        match dispatch_tick_with_probe(&store, runner.as_ref(), &dispatch, now, &SystemProcessProbe).await {
                             Ok(report) if !report.summary_line().is_empty() => {
                                 eprintln!("[gateway] kanban dispatch: {}", report.summary_line());
                             }
@@ -596,5 +622,105 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn remaining_platform_entries_and_config_enablement() {
+        let registry = PlatformRegistry::with_builtin();
+        for name in [
+            "line",
+            "simplex",
+            "bluebubbles",
+            "buzz",
+            "photon",
+            "raft",
+            "a2a",
+            "msgraph_webhook",
+            "whatsapp",
+        ] {
+            assert!(
+                registry.is_registered(name),
+                "missing registry entry {name}"
+            );
+        }
+        let none = |_: &str| None;
+        let case = |extra: serde_json::Value| {
+            let mut block = PlatformConfig::default();
+            if let Some(object) = extra.as_object() {
+                for (key, value) in object {
+                    block.extra.insert(key.clone(), value.clone());
+                }
+            }
+            block
+        };
+        assert!(platform_enabled(
+            Some(&case(
+                json!({"channel_access_token": "t", "channel_secret": "s"})
+            )),
+            &[],
+            &none
+        ));
+        assert!(platform_enabled(
+            Some(&case(
+                json!({"server_url": "http://127.0.0.1:1", "password": "p"})
+            )),
+            &[],
+            &none
+        ));
+        assert!(platform_enabled(
+            Some(&case(json!({"ws_url": "ws://127.0.0.1:5225"}))),
+            &[],
+            &none
+        ));
+        assert!(platform_enabled(
+            Some(&case(
+                json!({"relay_url": "https://relay", "private_key": "k"})
+            )),
+            &[],
+            &none
+        ));
+        assert!(platform_enabled(
+            Some(&case(json!({"project_id": "p", "project_secret": "s"}))),
+            &[],
+            &none
+        ));
+        assert!(platform_enabled(
+            Some(&case(json!({"bridge_token": "tok"}))),
+            &[],
+            &none
+        ));
+        assert!(platform_enabled(
+            Some(&case(json!({"peer_tokens": "alice:tok"}))),
+            &[],
+            &none
+        ));
+        assert!(platform_enabled(
+            Some(&case(json!({"client_state": "state"}))),
+            &[],
+            &none
+        ));
+        assert!(platform_enabled(
+            Some(&case(json!({"bridge_url": "http://127.0.0.1:3000"}))),
+            &[],
+            &none
+        ));
+        let whatsapp_env = |name: &str| (name == "WHATSAPP_ENABLED").then(|| "true".to_owned());
+        assert!(platform_enabled(
+            None,
+            &["WHATSAPP_ENABLED".to_owned()],
+            &whatsapp_env
+        ));
+        let whatsapp_off = |name: &str| (name == "WHATSAPP_ENABLED").then(|| "false".to_owned());
+        assert!(!platform_enabled(
+            None,
+            &["WHATSAPP_ENABLED".to_owned()],
+            &whatsapp_off
+        ));
+        let raft_env = |name: &str| (name == "RAFT_PROFILE").then(|| "agent".to_owned());
+        assert!(platform_enabled(
+            None,
+            &["RAFT_PROFILE".to_owned()],
+            &raft_env
+        ));
     }
 }

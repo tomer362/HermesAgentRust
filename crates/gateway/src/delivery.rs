@@ -120,7 +120,11 @@ impl DeliveryTarget {
         }
         // Signal group targets (`signal:group:<id>`) and Teams conversation IDs
         // (`19:...@thread.tacv2`) contain `:`; keep the whole remainder as the chat id.
-        for (prefix, platform) in [("signal:", "signal"), ("teams:", "teams")] {
+        for (prefix, platform) in [
+            ("signal:", "signal"),
+            ("teams:", "teams"),
+            ("simplex:", "simplex"),
+        ] {
             let rest = target.strip_prefix(prefix).or_else(|| {
                 target
                     .get(..prefix.len())
@@ -940,6 +944,19 @@ mod tests {
         let home = DeliveryTarget::parse("matrix", None, known);
         assert!(home.chat_id.is_none());
         assert_eq!(home.to_target_string(), "matrix");
+    }
+
+    #[test]
+    fn simplex_group_targets_preserve_colon_ids() {
+        let known = |name: &str| matches!(name, "simplex" | "line");
+        let group = DeliveryTarget::parse("simplex:group:7", None, known);
+        assert_eq!(group.platform.as_str(), "simplex");
+        assert_eq!(group.chat_id.as_deref(), Some("group:7"));
+        assert_eq!(group.thread_id, None);
+        assert_eq!(group.to_target_string(), "simplex:group:7");
+        let line = DeliveryTarget::parse("line:U123", None, known);
+        assert_eq!(line.platform.as_str(), "line");
+        assert_eq!(line.chat_id.as_deref(), Some("U123"));
     }
 
     #[test]

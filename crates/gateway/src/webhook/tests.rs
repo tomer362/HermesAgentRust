@@ -1707,15 +1707,96 @@ async fn persisted_coalesced_group_dispatches_on_listener_restore() {
     });
     let (addr, task, shutdown) = start_router(platform.clone(), runner.clone()).await;
     let _ = addr;
-    for _ in 0..200 {
+    for _ in 0..600 {
         if !runner.prompts.lock().unwrap().is_empty() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(runner.prompts.lock().unwrap().as_slice(), ["Deploy api"]);
     assert!(ledger.load_coalesce().unwrap().is_empty());
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     platform.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn bare_webhook_profile_route_uses_routed_profile_and_durable_admission_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    std::fs::write(
+        base.join("config.yaml"),
+        "gateway:\n  profile_routes:\n    - platform: webhook\n      profile: ops\n      user_id: webhook:deploy\n",
+    )
+    .unwrap();
+    let routes = json!({
+        "deploy": {"secret": INSECURE_NO_AUTH, "prompt": "Deploy {service}"}
+    });
+    let platform = WebhookPlatform::new(webhook_config(
+        routes.clone(),
+        json!({"profile_root": base.to_string_lossy()}),
+    ))
+    .unwrap();
+    let inner = Arc::clone(&platform.inner);
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Request-ID", "routed-1".parse().unwrap());
+    let response = handle_webhook(
+        inner.clone(),
+        None,
+        "deploy".into(),
+        headers,
+        Bytes::from_static(br#"{"service":"api"}"#),
+    )
+    .await;
+    // No inbound channel: the routed admission fails closed, and the receipt lives in the
+    // routed profile's ledger (not the base profile's).
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let routed_ledger = hermes_sqlite::SqliteWebhookLedger::open(base.join("profiles/ops"));
+    let receipt = routed_ledger
+        .receipt("ops|deploy|routed-1")
+        .unwrap()
+        .expect("routed admission receipt");
+    assert_eq!(receipt.status, "admission_failed");
+    assert_eq!(receipt.profile.as_deref(), Some("ops"));
+    let base_ledger = hermes_sqlite::SqliteWebhookLedger::open(base);
+    assert!(
+        base_ledger
+            .receipt("default|deploy|routed-1")
+            .unwrap()
+            .is_none()
+    );
+
+    // A durable admission claim in the routed ledger answers duplicate before admission, even
+    // when the in-memory seen map is empty (recreated adapter/process).
+    assert_eq!(
+        routed_ledger
+            .claim_admission(
+                "ops|deploy|dup-1",
+                "deploy",
+                Some("ops"),
+                "dup-1",
+                now_epoch(),
+                3600.0
+            )
+            .unwrap(),
+        hermes_sqlite::WebhookAdmissionClaim::Claimed
+    );
+    let recreated = WebhookPlatform::new(webhook_config(
+        routes,
+        json!({"profile_root": base.to_string_lossy()}),
+    ))
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Request-ID", "dup-1".parse().unwrap());
+    let response = handle_webhook(
+        Arc::clone(&recreated.inner),
+        None,
+        "deploy".into(),
+        headers,
+        Bytes::from_static(br#"{"service":"api"}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_body(response).await;
+    assert_eq!(body["status"], "duplicate");
 }

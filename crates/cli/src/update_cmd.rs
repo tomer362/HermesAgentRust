@@ -588,6 +588,32 @@ fn target_matches(target: &Path, artifact: &UpdateArtifact) -> Result<bool> {
 }
 
 pub async fn run(args: UpdateArgs) -> Result<i32> {
+    let install_dir_for_admission = resolve_install_dir(args.install_dir.clone())?;
+    let managed_system = if args.state_root.as_os_str().is_empty() {
+        None
+    } else {
+        hermes_config::managed::managed_system_for(&args.state_root)
+    };
+    if let Some(refusal) = crate::update_git::evaluate_update_admission(
+        &install_dir_for_admission,
+        (!args.state_root.as_os_str().is_empty()).then_some(args.state_root.as_path()),
+        managed_system.as_deref(),
+    ) {
+        if args.json {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "code": refusal.code,
+                    "message": refusal.message,
+                    "update_command": refusal.update_command,
+                })
+            );
+        } else {
+            println!("{}", refusal.message);
+        }
+        return Ok(2);
+    }
     let source = args
         .metadata
         .clone()

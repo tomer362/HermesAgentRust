@@ -370,7 +370,9 @@ impl GatewayState {
             profile_root: profile_root.clone(),
             idempotency_scope: Arc::from(idempotency_scope),
             profile_name: served_profile,
-            approvals: Arc::new(ApprovalRegistry::default()),
+            approvals: Arc::new(ApprovalRegistry::with_queue(Arc::new(
+                hermes_sqlite::SqliteApprovalQueue::open(&profile_root),
+            ))),
             clarify: Arc::new(crate::clarify::ClarifyRegistry::new()),
             runs: Arc::new(
                 runs::RunRegistry::durable(max_concurrent_runs, profile_root.clone())
@@ -1917,46 +1919,28 @@ async fn prepare_gateway_turn_with_surfaces(
             }
         }
         RequestedSession::Named(id) => {
-            match SqliteSession::open(profile_root.to_path_buf(), id.clone(), true).await {
-                Ok(session) => (session, true, 0),
-                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
-                    let session = SqliteSession::open(profile_root.to_path_buf(), id, false)
-                        .await
-                        .map_err(|error| {
-                            anyhow::Error::from_boxed(error).context("open gateway session")
-                        })?;
-                    (session, false, 0)
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
-                }
-            }
+            let (session, existed) = SqliteSession::open_or_create(profile_root.to_path_buf(), id)
+                .await
+                .map_err(|error| {
+                    anyhow::Error::from_boxed(error).context("open gateway session")
+                })?;
+            (session, existed, 0)
         }
         RequestedSession::Implicit(id) => {
             // A derived ID resumes its stored session. Upstream feeds the model client
             // history only, so rows already stored are skipped when loading.
-            match SqliteSession::open(profile_root.to_path_buf(), id.clone(), true).await {
-                Ok(session) => {
-                    let stored = session
-                        .load()
-                        .await
-                        .map_err(anyhow::Error::from_boxed)
-                        .context("read gateway session")?
-                        .len();
-                    (session, false, stored)
-                }
-                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
-                    let session = SqliteSession::open(profile_root.to_path_buf(), id, false)
-                        .await
-                        .map_err(|error| {
-                            anyhow::Error::from_boxed(error).context("open gateway session")
-                        })?;
-                    (session, false, 0)
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
-                }
-            }
+            let (session, _) = SqliteSession::open_or_create(profile_root.to_path_buf(), id)
+                .await
+                .map_err(|error| {
+                    anyhow::Error::from_boxed(error).context("open gateway session")
+                })?;
+            let stored = session
+                .load()
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("read gateway session")?
+                .len();
+            (session, false, stored)
         }
     };
     let session_id = session.id().to_string();
@@ -2523,6 +2507,7 @@ impl AgentTurnRunner {
         let mut messaging =
             hermes_tools::messaging::MessagingContext::from_lookup(&self.profile_root, &lookup);
         messaging.profile_home = Some(self.profile_root.clone());
+        messaging.inbound_text = Some(turn.user_message.clone());
         messaging.session_id = Some(request.session_id.to_string());
         messaging.session_title =
             hermes_sqlite::get_session_api(&self.profile_root, request.session_id.as_str())

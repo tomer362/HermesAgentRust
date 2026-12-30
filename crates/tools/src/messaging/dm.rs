@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::author::{TurnAuthor, bot_author_id, local_origin};
+use super::chain::{BotChain, BotChainSettings, ChainAdmission};
 use super::failure;
 use super::peer::{
     PeerDeliveryOutcome, PeerDeliveryRequest, PeerError, PeerTarget, PeerTransport,
@@ -853,6 +854,8 @@ pub struct SenderContext {
     pub handle: String,
     pub display_name: String,
     pub turn_author: Option<TurnAuthor>,
+    /// Bot-to-bot chain hop carried in the delivery's author envelope.
+    pub chain_hops: Option<u32>,
 }
 
 impl SenderContext {
@@ -869,11 +872,17 @@ impl SenderContext {
             handle: profile.handle,
             display_name,
             turn_author: None,
+            chain_hops: None,
         }
     }
 
     pub fn with_turn_author(mut self, author: Option<TurnAuthor>) -> Self {
         self.turn_author = author;
+        self
+    }
+
+    pub fn with_chain_hops(mut self, hops: Option<u32>) -> Self {
+        self.chain_hops = hops;
         self
     }
 
@@ -891,7 +900,7 @@ impl SenderContext {
             id: bot_author_id(&self.profile_name, None),
             name: self.handle.clone(),
             is_bot: true,
-            hops: None,
+            hops: self.chain_hops,
             origin: None,
         }
     }
@@ -1087,6 +1096,7 @@ pub struct BotModeRuntime {
     pub clock: Arc<dyn Clock>,
     pub notifications: Arc<CompletionRegistry>,
     pub origin: Option<String>,
+    pub chain: Arc<BotChain>,
     ledger: Arc<Mutex<BTreeMap<String, TrackedDelivery>>>,
 }
 
@@ -1108,6 +1118,7 @@ impl BotModeRuntime {
             clock,
             notifications: Arc::new(CompletionRegistry::new()),
             origin: None,
+            chain: Arc::new(BotChain::new()),
             ledger: Arc::default(),
         }
     }
@@ -1139,6 +1150,55 @@ impl BotModeRuntime {
     pub fn with_origin(mut self, origin: Option<String>) -> Self {
         self.origin = origin;
         self
+    }
+
+    pub fn with_chain(mut self, chain: Arc<BotChain>) -> Self {
+        self.chain = chain;
+        self
+    }
+
+    /// Enter the Bot Mode chain turn once per dispatch-owned tool call; settings re-read live.
+    pub fn begin_bot_turn(
+        &self,
+        profile_home: &Path,
+        session_key: &str,
+        author: Option<&TurnAuthor>,
+        inbound_text: Option<&str>,
+    ) {
+        let settings = BotChainSettings::load(profile_home);
+        self.chain
+            .on_turn_start(session_key, author, inbound_text, &settings, self.now());
+    }
+
+    /// Admit one `message_agent` call through the bot-chain gate before any transport starts.
+    pub fn admit_bot_send(
+        &self,
+        profile_home: &Path,
+        session_key: &str,
+        author: Option<&TurnAuthor>,
+        recipients: &[String],
+        body: &str,
+    ) -> ChainAdmission {
+        let settings = BotChainSettings::load(profile_home);
+        self.chain
+            .admit_send(session_key, author, recipients, body, &settings, self.now())
+    }
+
+    /// Refund a definitely-unsent recipient's ask and hop.
+    pub fn release_bot_send(
+        &self,
+        profile_home: &Path,
+        admission: &mut ChainAdmission,
+        recipient: &str,
+    ) {
+        let settings = BotChainSettings::load(profile_home);
+        self.chain
+            .release(admission, recipient, &settings, self.now());
+    }
+
+    /// Carry chain state when a compression rotation changes the conversation's session id.
+    pub fn carry_bot_chain(&self, old_session_id: &str, new_session_id: &str) {
+        self.chain.carry_chain(old_session_id, new_session_id);
     }
 
     pub fn now(&self) -> f64 {
@@ -1293,7 +1353,7 @@ impl BotModeRuntime {
                 ),
                 name: sender.handle.clone(),
                 is_bot: true,
-                hops: None,
+                hops: sender.chain_hops,
                 origin: None,
             };
             let request = PeerDeliveryRequest {

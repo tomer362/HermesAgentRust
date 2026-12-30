@@ -28,7 +28,7 @@ use hermes_runtime::{
     AdapterError, ApprovalDecision, Model as _, Session, SteerQueue, SummaryRoute, ToolDispatcher,
     ToolPreparation, TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
 };
-use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
+use hermes_sqlite::{SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
 use hermes_tools::dispatcher::platform_default_toolsets;
 use hermes_tools::terminal::background::Registry as ProcessRegistry;
@@ -94,6 +94,9 @@ pub struct TurnRunRequest {
     pub reasoning_effort: Option<String>,
     pub steer: SteerQueue,
     pub prompts: Option<Arc<dyn PromptClient>>,
+    /// Session-local MCP server specs (for example ACP editor `mcpServers`) merged into this
+    /// turn's MCP selection without persisting them to profile config.
+    pub mcp_servers: Vec<(String, hermes_tools::mcp::ServerConfig)>,
 }
 
 /// Manual `session.compress` request passed to [`TurnRunner::compress`]. The transcript is the
@@ -459,6 +462,7 @@ impl TurnRunner for ProfileBackend {
             reasoning_effort: None,
             steer: SteerQueue::default(),
             prompts: None,
+            mcp_servers: Vec::new(),
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = self
@@ -924,19 +928,10 @@ impl ProfileBackend {
         mcp_context: &Arc<hermes_tools::mcp::SessionInteractiveContext>,
     ) -> Result<Prepared> {
         let root = self.profile_root.clone();
-        let session =
-            match SqliteSession::open(root.clone(), request.session_id.clone(), true).await {
-                Ok(session) => session,
-                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
-                    SqliteSession::open(root.clone(), request.session_id.clone(), false)
-                        .await
-                        .map_err(anyhow::Error::from_boxed)
-                        .context("open session")?
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::from_boxed(error).context("resume session"));
-                }
-            };
+        let (session, _) = SqliteSession::open_or_create(root.clone(), request.session_id.clone())
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("open session")?;
 
         let raw_config = read_config(&root).context("read selected profile config")?;
         let mut config = ModelConfig::parse_for_profile(&root, &raw_config)
@@ -1031,9 +1026,12 @@ impl ProfileBackend {
                 toolsets.push(Toolset::CODE_EXECUTION);
             }
         }
-        let mcp = hermes_tools::mcp::session_tools_with_context(
+        let local_mcp: std::collections::BTreeMap<_, _> =
+            request.mcp_servers.iter().cloned().collect();
+        let mcp = hermes_tools::mcp::session_tools_with_context_and_servers(
             &root,
             &hermes_tools::mcp::McpSelection::Configured(selected.clone()),
+            local_mcp,
             Some(Arc::clone(mcp_context)),
         )
         .await;
@@ -1464,6 +1462,7 @@ def register(ctx):
             reasoning_effort: None,
             steer: SteerQueue::default(),
             prompts: None,
+            mcp_servers: Vec::new(),
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = backend.prepare(&request, &mcp_context).await.unwrap();

@@ -20,6 +20,7 @@ pub mod curator_runner;
 pub mod deferral;
 pub mod delegate_task;
 pub mod delegation;
+pub mod desktop_host;
 pub mod desktop_project;
 pub mod desktop_ui;
 pub mod directory;
@@ -28,6 +29,7 @@ pub mod documents;
 pub mod execute_code;
 pub mod image_codec;
 pub mod image_generate;
+pub mod image_krea;
 pub mod kanban;
 pub mod kanban_goal;
 pub mod lint;
@@ -66,10 +68,14 @@ pub mod skills_ast_audit;
 pub mod skills_guard;
 pub mod skills_hub;
 pub mod skills_list;
+pub mod skills_preprocessing;
+pub mod skills_readiness;
 pub mod skills_sync;
 pub mod skills_tool;
 pub mod speech;
 pub mod speech_command;
+pub mod speech_local;
+pub mod speech_tags;
 pub mod terminal;
 pub mod threat_scan;
 pub mod todo;
@@ -77,6 +83,7 @@ pub mod tool_names;
 pub mod toolset_scope;
 pub mod video_generate;
 pub mod video_probe;
+pub mod video_xai;
 pub mod vision_analyze;
 pub mod web;
 pub mod workspace;
@@ -84,7 +91,8 @@ pub mod write_file;
 pub mod x_search;
 
 pub use dispatcher::{
-    ExternalRequest, OPT_IN_TOOLSETS, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools,
+    ExternalRequest, HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS,
+    OPT_IN_TOOLSETS, PromptIdentity, SKILLS_GUIDANCE, TOOL_PIN_VERSION, ToolPinOutcome, Tools,
     cli_default_toolsets, join_prompt,
 };
 pub use media_providers::{

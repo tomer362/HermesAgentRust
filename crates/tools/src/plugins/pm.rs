@@ -1,0 +1,2029 @@
+//! Bounded Python package manager and dependency admission for plugins.
+//!
+//! Upstream PM (`pm/*`) owns uv workspaces, generation environments and the core checkout's
+//! dependency lock. This port keeps a deliberately bounded, deterministic subset that fits the
+//! native plugin CLI:
+//!
+//! * **declaration reading** (`python_dependencies` / `pip_dependencies` or an authored
+//!   `pyproject.toml` `[project].dependencies`, `requires-python`, `python_runtime: external`);
+//! * **admission** rejects direct URLs, local paths, editable/option-shaped requirements and
+//!   malformed specs, normalizes names, ignores `hermes-agent` self references, warns about
+//!   unbounded requirements and validates `requires-python` against the interpreter;
+//! * **plan/install/remove/admit/verify** over a profile-local environment
+//!   (`<profile>/pm/venv`) with an injectable [`PmRunner`], fail-closed confirmation for
+//!   mutating actions and a network gate (`--offline` / explicit `allow_network`);
+//! * **safe environment**: the child gets only safe OS variables plus package-manager constants
+//!   (`PYTHONDONTWRITEBYTECODE`, `PYTHONNOUSERSITE`, `PIP_NO_INPUT`, isolated pip config/cache).
+//!   Ambient credentials never cross. A runner timeout terminates the child's process group.
+//!
+//! `HERMES_PM_INTERPRETER` (or [`PmOptions::interpreter`]) injects an interpreter for install,
+//! verification and uninstall commands, skipping venv creation. Tests use a fake script that logs
+//! argv and prints the `HERMES_PM_VERIFY_JSON:` sentinel.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use hermes_config::document as doc;
+
+use super::manifest::manifest_file;
+use super::process::terminate_child_tree;
+
+/// Default bounded PM command timeout (also configurable with `HERMES_PM_TIMEOUT_SECONDS`).
+pub const DEFAULT_PM_TIMEOUT_SECONDS: u64 = 300;
+/// Longest accepted PM command timeout.
+pub const MAX_PM_TIMEOUT_SECONDS: u64 = 3600;
+/// Verification sentinel printed by the Python dependency probe.
+pub const PM_VERIFY_SENTINEL: &str = "HERMES_PM_VERIFY_JSON:";
+const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_REQUIREMENT_CHARS: usize = 512;
+
+const SAFE_ENV_KEYS: &[&str] = &[
+    "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR",
+];
+const SAFE_ENV_KEYS_CASE_INSENSITIVE: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "COMPUTERNAME",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PUBLIC",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
+
+const VERIFY_SCRIPT: &str = r##"
+import importlib.metadata
+import json
+import re
+import sys
+
+requirements = json.loads(sys.argv[1])
+try:
+    from packaging.requirements import Requirement
+except Exception:
+    Requirement = None
+
+
+def normalize(name):
+    return re.sub(r"[-_.]+", "-", str(name or "")).lower()
+
+
+def fallback_name(raw):
+    head = str(raw).split(";", 1)[0].strip()
+    match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", head)
+    return match.group(1) if match else ""
+
+
+missing = []
+present = []
+for raw in requirements:
+    if Requirement is not None:
+        try:
+            req = Requirement(raw)
+            if req.marker is not None and not req.marker.evaluate():
+                continue
+            try:
+                version = importlib.metadata.version(req.name)
+            except importlib.metadata.PackageNotFoundError:
+                missing.append(raw)
+                continue
+            if req.specifier and not req.specifier.contains(version, prereleases=True):
+                missing.append(raw)
+            else:
+                present.append(raw)
+            continue
+        except Exception:
+            pass
+    name = fallback_name(raw)
+    found = False
+    if name:
+        for dist in importlib.metadata.distributions():
+            try:
+                dist_name = dist.metadata.get("Name")
+            except Exception:
+                dist_name = None
+            if dist_name and normalize(dist_name) == normalize(name):
+                found = True
+                break
+    if found:
+        present.append(raw)
+    else:
+        missing.append(raw)
+
+print("HERMES_PM_VERIFY_JSON:" + json.dumps({"missing": missing, "present": present}), flush=True)
+"##;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PmError {
+    Declaration(String),
+    Requirement(String),
+    ConfirmationRequired(String),
+    NetworkDisabled(String),
+    Runner(String),
+    Timeout { program: String, timeout: Duration },
+    State(String),
+}
+
+impl std::fmt::Display for PmError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Declaration(message)
+            | Self::Requirement(message)
+            | Self::ConfirmationRequired(message)
+            | Self::NetworkDisabled(message)
+            | Self::Runner(message)
+            | Self::State(message) => formatter.write_str(message),
+            Self::Timeout { program, timeout } => write!(
+                formatter,
+                "PM command '{program}' timed out after {:.1}s; process group terminated",
+                timeout.as_secs_f64()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PmError {}
+
+/// Effective Python dependency declaration for one plugin directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PythonDeclaration {
+    pub requirements: Vec<String>,
+    pub requires_python: Option<String>,
+    pub pyproject: Option<PathBuf>,
+    pub pyproject_installs: bool,
+    pub external: bool,
+}
+
+impl PythonDeclaration {
+    /// Requirements this declaration asks PM to install (external plugins install nothing).
+    /// Direct URLs remain in the list so admission can refuse them explicitly.
+    pub fn install_requirements(&self) -> Vec<String> {
+        if self.external {
+            return Vec::new();
+        }
+        self.requirements
+            .iter()
+            .filter(|spec| normalized_requirement_name(spec).as_deref() != Some("hermes-agent"))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the declaration asks for packages to enter the plugin environment.
+    pub fn installs_packages(&self) -> bool {
+        !self.external && (!self.install_requirements().is_empty() || self.pyproject_installs)
+    }
+}
+
+fn read_manifest_value(dir: &Path) -> Result<Value, PmError> {
+    let Some(path) = manifest_file(dir) else {
+        return Ok(Value::Null);
+    };
+    let text = fs::read_to_string(&path).map_err(|error| {
+        PmError::Declaration(format!(
+            "Could not read plugin manifest {}: {error}",
+            path.display()
+        ))
+    })?;
+    let value = if path
+        .extension()
+        .is_some_and(|extension| extension == "json")
+    {
+        serde_json::from_str::<Value>(&text).map_err(|error| {
+            PmError::Declaration(format!(
+                "Could not parse plugin manifest {}: {error}",
+                path.display()
+            ))
+        })?
+    } else {
+        doc::parse_document(&text).map_err(|error| {
+            PmError::Declaration(format!(
+                "Could not parse plugin manifest {}: {error}",
+                path.display()
+            ))
+        })?
+    };
+    if value.is_null() {
+        return Ok(Value::Object(Default::default()));
+    }
+    if !value.is_object() {
+        return Err(PmError::Declaration(format!(
+            "Plugin manifest must be a mapping: {}",
+            path.display()
+        )));
+    }
+    Ok(value)
+}
+
+/// Read the effective Python dependency declaration for `plugin_dir`.
+///
+/// A `pyproject.toml` containing a `[project]` table owns packaging; tooling-only pyprojects fall
+/// back to manifest `pip_dependencies` / `python_dependencies`. A `GENERATED by pm` pyproject is
+/// ignored because PM owns that file. `python_runtime: external` installs nothing.
+pub fn read_python_declaration(plugin_dir: &Path) -> Result<PythonDeclaration, PmError> {
+    let manifest = read_manifest_value(plugin_dir)?;
+    let external = manifest
+        .get("python_runtime")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("external"));
+
+    let pyproject_path = plugin_dir.join("pyproject.toml");
+    let mut requirements: Vec<String> = Vec::new();
+    let mut requires_python: Option<String> = None;
+    let mut pyproject_installs = false;
+    let mut project_owned = false;
+
+    match fs::read_to_string(&pyproject_path) {
+        Ok(text) => {
+            let text = text.trim_start_matches('\u{feff}');
+            if !text.contains("GENERATED by pm") {
+                let document = text.parse::<toml::Table>().map_err(|error| {
+                    PmError::Declaration(format!("Invalid pyproject.toml: {error}"))
+                })?;
+                if let Some(project) = document.get("project").and_then(toml::Value::as_table) {
+                    project_owned = true;
+                    if let Some(deps) = project.get("dependencies") {
+                        let Some(items) = deps.as_array() else {
+                            return Err(PmError::Declaration(format!(
+                                "invalid project.dependencies: {}",
+                                pyproject_path.display()
+                            )));
+                        };
+                        for item in items {
+                            let Some(spec) = item.as_str() else {
+                                return Err(PmError::Declaration(format!(
+                                    "invalid project.dependencies: {}",
+                                    pyproject_path.display()
+                                )));
+                            };
+                            requirements.push(spec.to_owned());
+                        }
+                    }
+                    if let Some(value) = project.get("requires-python") {
+                        let Some(value) = value.as_str() else {
+                            return Err(PmError::Declaration(format!(
+                                "invalid project.requires-python: {}",
+                                pyproject_path.display()
+                            )));
+                        };
+                        requires_python = Some(value.trim().to_owned());
+                    }
+                    let uv = document
+                        .get("tool")
+                        .and_then(toml::Value::as_table)
+                        .and_then(|tool| tool.get("uv"))
+                        .and_then(toml::Value::as_table);
+                    let optional_installs = project
+                        .get("optional-dependencies")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|map| {
+                            map.values().any(|value| {
+                                value.as_array().is_some_and(|items| !items.is_empty())
+                            })
+                        });
+                    let groups_install = document
+                        .get("dependency-groups")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|map| {
+                            map.values().any(|value| {
+                                value.as_array().is_some_and(|items| !items.is_empty())
+                            })
+                        });
+                    let dev_installs = uv
+                        .and_then(|uv| uv.get("dev-dependencies"))
+                        .and_then(toml::Value::as_array)
+                        .is_some_and(|items| !items.is_empty());
+                    pyproject_installs = document.contains_key("build-system")
+                        || uv
+                            .and_then(|uv| uv.get("package"))
+                            .and_then(toml::Value::as_bool)
+                            == Some(true)
+                        || optional_installs
+                        || groups_install
+                        || dev_installs;
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(PmError::Declaration(
+                "Cannot read plugin Python requirements: pyproject.toml".to_owned(),
+            ));
+        }
+    }
+
+    if !project_owned {
+        for key in ["pip_dependencies", "python_dependencies"] {
+            let Some(value) = manifest.get(key) else {
+                continue;
+            };
+            if value.is_null() {
+                continue;
+            }
+            let Some(items) = value.as_array() else {
+                return Err(PmError::Declaration(format!("invalid {key} in manifest")));
+            };
+            for item in items {
+                let Some(spec) = item.as_str() else {
+                    return Err(PmError::Declaration(format!("invalid {key} in manifest")));
+                };
+                requirements.push(spec.to_owned());
+            }
+        }
+    }
+
+    let mut deduped = Vec::new();
+    for spec in requirements {
+        let spec = spec.trim().to_owned();
+        if !deduped.contains(&spec) {
+            deduped.push(spec);
+        }
+    }
+    if external {
+        deduped.clear();
+        pyproject_installs = false;
+    }
+    Ok(PythonDeclaration {
+        requirements: deduped,
+        requires_python,
+        pyproject: if pyproject_installs || project_owned {
+            Some(pyproject_path)
+        } else {
+            None
+        },
+        pyproject_installs,
+        external,
+    })
+}
+
+/// Normalized canonical distribution name of a requirement spec, when discoverable.
+pub fn normalized_requirement_name(spec: &str) -> Option<String> {
+    let head = spec
+        .split(['[', '<', '>', '=', '!', '~', ';', ' ', '\t'])
+        .next()?;
+    let head = head.trim();
+    if head.is_empty()
+        || head.starts_with('-')
+        || !head
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        || !head
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    let normalized = head.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in normalized.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        } else {
+            out.push(ch);
+            last_dash = false;
+        }
+    }
+    Some(out.trim_matches('-').to_owned())
+}
+
+/// One validated index requirement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RequirementPolicy {
+    pub raw: String,
+    pub name: String,
+    pub has_upper_bound: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Conservatively validate a requirement spec. Direct URLs, paths, editable/option-shaped specs,
+/// control characters and ambiguous characters are refused; PEP 508 index requirements with
+/// extras, version specifiers and simple environment markers are accepted.
+pub fn validate_requirement_spec(spec: &str) -> Result<RequirementPolicy, PmError> {
+    let raw = spec.trim();
+    if raw.is_empty() {
+        return Err(PmError::Requirement(
+            "Python requirement is empty".to_owned(),
+        ));
+    }
+    if raw.len() > MAX_REQUIREMENT_CHARS {
+        return Err(PmError::Requirement(format!(
+            "Python requirement is too long ({} chars > {MAX_REQUIREMENT_CHARS})",
+            raw.len()
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(PmError::Requirement(format!(
+            "Python requirement {raw:?} contains control characters"
+        )));
+    }
+    if raw.starts_with('-') {
+        return Err(PmError::Requirement(format!(
+            "Python requirement {raw:?} looks like an editable/option spec; only index requirements are admitted"
+        )));
+    }
+    if raw.contains("://")
+        || raw.starts_with("git+")
+        || raw.contains("@")
+        || raw.contains('\\')
+        || raw.contains('/')
+        || raw.contains("egg=")
+    {
+        return Err(PmError::Requirement(format!(
+            "Python requirement {raw:?} is a direct URL or path requirement; only index requirements are admitted"
+        )));
+    }
+    if let Some(bad) = raw.chars().find(|ch| {
+        !(ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                '.' | '_'
+                    | '-'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | '='
+                    | '!'
+                    | '~'
+                    | '+'
+                    | ','
+                    | ';'
+                    | '('
+                    | ')'
+                    | '*'
+                    | '\''
+                    | '"'
+                    | ' '
+                    | '\t'
+            ))
+    }) {
+        return Err(PmError::Requirement(format!(
+            "Python requirement {raw:?} contains unsupported character {bad:?}"
+        )));
+    }
+    let Some(name) = normalized_requirement_name(raw) else {
+        return Err(PmError::Requirement(format!(
+            "Python requirement {raw:?} has an invalid package name"
+        )));
+    };
+    if name == "hermes-agent" {
+        return Ok(RequirementPolicy {
+            raw: raw.to_owned(),
+            name,
+            has_upper_bound: true,
+            warnings: vec!["ignoring hermes-agent self reference".to_owned()],
+        });
+    }
+    // Split version specifier from markers, and validate brackets/equality operators enough to fail
+    // closed on malformed specs before any child process sees them.
+    let before_marker = raw.split(';').next().unwrap_or(raw).trim();
+    let mut depth = 0i32;
+    for ch in before_marker.chars() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(PmError::Requirement(format!(
+                        "Python requirement {raw:?} has unbalanced extras brackets"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(PmError::Requirement(format!(
+            "Python requirement {raw:?} has unbalanced extras brackets"
+        )));
+    }
+    if let Some((_, marker)) = raw.split_once(';') {
+        let marker = marker.trim();
+        if marker.is_empty() || !marker_balanced(marker) {
+            return Err(PmError::Requirement(format!(
+                "Python requirement {raw:?} has an unsupported or unbalanced environment marker"
+            )));
+        }
+    }
+    let lower_name = raw.to_ascii_lowercase();
+    let has_upper_bound = before_marker.contains('<')
+        || before_marker.contains("==")
+        || before_marker.contains("~=")
+        || lower_name.trim_end().ends_with(".*");
+    let mut warnings = Vec::new();
+    if !has_upper_bound && before_marker.len() > name.len() {
+        warnings.push(format!(
+            "Python requirement {raw:?} has no upper bound; pin an upper bound (e.g. 'pkg>=1.0,<2')"
+        ));
+    } else if !has_upper_bound {
+        warnings.push(format!(
+            "Python requirement {raw:?} has no version bound; pin an upper bound (e.g. 'pkg>=1.0,<2')"
+        ));
+    }
+    Ok(RequirementPolicy {
+        raw: raw.to_owned(),
+        name,
+        has_upper_bound,
+        warnings,
+    })
+}
+
+fn marker_balanced(marker: &str) -> bool {
+    let mut parens = 0i32;
+    let mut quotes = 0usize;
+    for ch in marker.chars() {
+        match ch {
+            '\'' | '"' => quotes = quotes.saturating_add(1),
+            '(' if quotes.is_multiple_of(2) => parens += 1,
+            ')' if quotes.is_multiple_of(2) => {
+                parens -= 1;
+                if parens < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    parens == 0 && quotes.is_multiple_of(2)
+}
+
+/// Result of dependency admission for one plugin/declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PmAdmission {
+    pub admitted: bool,
+    pub plugin: Option<String>,
+    pub external: bool,
+    pub requirements: Vec<String>,
+    pub ignored_self_references: Vec<String>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub needs_network: bool,
+    pub pyproject_installs: bool,
+    pub requires_python: Option<String>,
+}
+
+/// Validate one requirement list without touching the filesystem or running commands.
+pub fn admit_requirements(
+    plugin: Option<&str>,
+    declaration: &PythonDeclaration,
+    target_python: Option<&str>,
+) -> PmAdmission {
+    let mut admission = PmAdmission {
+        admitted: true,
+        plugin: plugin.map(str::to_owned),
+        external: declaration.external,
+        requirements: Vec::new(),
+        ignored_self_references: Vec::new(),
+        errors: Vec::new(),
+        warnings: Vec::new(),
+        needs_network: false,
+        pyproject_installs: declaration.pyproject_installs,
+        requires_python: declaration.requires_python.clone(),
+    };
+    if declaration.external {
+        return admission;
+    }
+    if declaration.pyproject_installs && declaration.install_requirements().is_empty() {
+        admission.warnings.push(
+            "pyproject.toml triggers package installation but declares no dependencies; the bounded PM installs only declared dependencies"
+                .to_owned(),
+        );
+    }
+    let mut seen_names = BTreeSet::new();
+    for raw in &declaration.requirements {
+        match validate_requirement_spec(raw) {
+            Ok(policy) => {
+                admission.warnings.extend(policy.warnings);
+                if policy.name == "hermes-agent" {
+                    admission
+                        .ignored_self_references
+                        .push(raw.trim().to_owned());
+                    continue;
+                }
+                if !seen_names.insert(policy.name.clone()) {
+                    admission.warnings.push(format!(
+                        "duplicate Python requirement for package '{}'; first kept",
+                        policy.name
+                    ));
+                    continue;
+                }
+                admission.requirements.push(policy.raw);
+            }
+            Err(error) => {
+                admission.admitted = false;
+                admission.errors.push(error.to_string());
+            }
+        }
+    }
+    if let Some(requires_python) = &declaration.requires_python
+        && let Some(actual) = target_python
+        && !python_version_satisfies(requires_python, actual)
+    {
+        admission.admitted = false;
+        admission.errors.push(format!(
+            "requires Python {requires_python}, but the PM interpreter is Python {actual}"
+        ));
+    }
+    admission.needs_network = !admission.requirements.is_empty();
+    admission
+}
+
+/// Admit a plugin directory's effective Python declaration.
+pub fn admit_plugin_dir(
+    plugin: &str,
+    plugin_dir: &Path,
+    target_python: Option<&str>,
+) -> Result<PmAdmission, PmError> {
+    let declaration = read_python_declaration(plugin_dir)?;
+    Ok(admit_requirements(
+        Some(plugin),
+        &declaration,
+        target_python,
+    ))
+}
+
+fn parse_version(value: &str) -> Vec<u64> {
+    value
+        .split('.')
+        .map(|part| {
+            part.chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+fn compare_versions(left: &[u64], right: &[u64]) -> std::cmp::Ordering {
+    let length = left.len().max(right.len());
+    for index in 0..length {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        match a.cmp(&b) {
+            std::cmp::Ordering::Equal => {}
+            ordering => return ordering,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Small bounded PEP 440-ish specifier check for `requires-python` admission.
+pub fn python_version_satisfies(specifier: &str, version: &str) -> bool {
+    let Some(version) = version
+        .split_whitespace()
+        .next()
+        .map(|value| parse_version(value.split('+').next().unwrap_or(value)))
+    else {
+        return false;
+    };
+    for clause in specifier.split(',') {
+        let clause = clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let (operator, target) = if let Some(rest) = clause.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = clause.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = clause.strip_prefix("==") {
+            ("==", rest)
+        } else if let Some(rest) = clause.strip_prefix("!=") {
+            ("!=", rest)
+        } else if let Some(rest) = clause.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = clause.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = clause.strip_prefix("~=") {
+            ("~=", rest)
+        } else if let Some(rest) = clause.strip_prefix('~') {
+            ("~", rest)
+        } else {
+            return false;
+        };
+        let target = target.trim();
+        if target.is_empty()
+            || !target
+                .split('.')
+                .all(|segment| !segment.is_empty() && segment.chars().all(|ch| ch.is_ascii_digit()))
+        {
+            return false;
+        }
+        let target = parse_version(target);
+        let ordering = compare_versions(&version, &target);
+        let ok = match operator {
+            ">=" => ordering != std::cmp::Ordering::Less,
+            "<=" => ordering != std::cmp::Ordering::Greater,
+            "==" => ordering == std::cmp::Ordering::Equal,
+            "!=" => ordering != std::cmp::Ordering::Equal,
+            ">" => ordering == std::cmp::Ordering::Greater,
+            "<" => ordering == std::cmp::Ordering::Less,
+            "~" | "~=" => {
+                let prefix_len = if target.len() <= 2 {
+                    1
+                } else {
+                    target.len() - 1
+                };
+                ordering != std::cmp::Ordering::Less
+                    && version.len() >= prefix_len
+                    && target.len() >= prefix_len
+                    && version[..prefix_len] == target[..prefix_len]
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// One package-manager command step. `env` is the complete fail-closed child environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PmCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PmCommandOutput {
+    pub status: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub success: bool,
+}
+
+/// Injectable command runner used by PM operations and deterministic tests.
+pub trait PmRunner: Send + Sync {
+    fn run(&self, command: &PmCommand) -> Result<PmCommandOutput, PmError>;
+}
+
+/// Production process runner: spawns in its own process group, scrubs the environment to the
+/// command's map, caps output and terminates the process group on timeout.
+#[derive(Clone, Debug, Default)]
+pub struct ProcessPmRunner {
+    pub ambient_env: Option<BTreeMap<String, String>>,
+}
+
+impl ProcessPmRunner {
+    pub fn from_env(ambient: Option<BTreeMap<String, String>>) -> Self {
+        Self {
+            ambient_env: ambient,
+        }
+    }
+}
+
+impl PmRunner for ProcessPmRunner {
+    fn run(&self, command: &PmCommand) -> Result<PmCommandOutput, PmError> {
+        let mut child = Command::new(&command.program);
+        child
+            .args(&command.args)
+            .current_dir(&command.cwd)
+            .env_clear();
+        for (key, value) in &command.env {
+            child.env(key, value);
+        }
+        child
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            child.process_group(0);
+        }
+        let mut spawned = child.spawn().map_err(|error| {
+            PmError::Runner(format!(
+                "failed to start PM command '{}': {error}",
+                command.program
+            ))
+        })?;
+        let stdout_reader = spawned.stdout.take().map(read_bounded);
+        let stderr_reader = spawned.stderr.take().map(read_bounded);
+        let deadline = Instant::now() + command.timeout;
+        let status = loop {
+            match spawned.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    terminate_child_tree(&mut spawned, Duration::from_millis(500));
+                    return Err(PmError::Timeout {
+                        program: command.program.clone(),
+                        timeout: command.timeout,
+                    });
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(error) => {
+                    terminate_child_tree(&mut spawned, Duration::from_millis(200));
+                    return Err(PmError::Runner(format!(
+                        "PM command '{}' wait failed: {error}",
+                        command.program
+                    )));
+                }
+            }
+        };
+        let stdout = stdout_reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        Ok(PmCommandOutput {
+            status: status.code(),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            success: status.success(),
+        })
+    }
+}
+
+fn read_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if output.len() < MAX_COMMAND_OUTPUT_BYTES {
+                        let room = MAX_COMMAND_OUTPUT_BYTES - output.len();
+                        output.extend_from_slice(&buffer[..count.min(room)]);
+                    }
+                }
+            }
+        }
+        output
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PmAction {
+    Plan,
+    Install,
+    Remove,
+    Admit,
+    Verify,
+}
+
+#[derive(Clone, Debug)]
+pub struct PmOptions {
+    pub offline: bool,
+    pub allow_network: bool,
+    pub confirmed: bool,
+    pub timeout: Duration,
+    pub interpreter: Option<PathBuf>,
+    pub ambient_env: Option<BTreeMap<String, String>>,
+}
+
+impl Default for PmOptions {
+    fn default() -> Self {
+        Self {
+            offline: false,
+            allow_network: true,
+            confirmed: false,
+            timeout: Duration::from_secs(DEFAULT_PM_TIMEOUT_SECONDS),
+            interpreter: None,
+            ambient_env: None,
+        }
+    }
+}
+
+impl PmOptions {
+    /// Fail-closed default for mutating operations invoked from non-interactive callers.
+    pub fn gated(confirmed: bool, offline: bool) -> Self {
+        Self {
+            offline,
+            allow_network: !offline,
+            confirmed,
+            ..Self::default()
+        }
+    }
+
+    /// Resolve `HERMES_PM_TIMEOUT_SECONDS` with the same bounded clamping as plugin timeouts.
+    pub fn with_env_timeout(mut self) -> Self {
+        if let Ok(value) = std::env::var("HERMES_PM_TIMEOUT_SECONDS")
+            && let Ok(seconds) = value.trim().parse::<f64>()
+            && seconds.is_finite()
+            && seconds > 0.0
+        {
+            self.timeout = Duration::from_secs_f64(seconds.min(MAX_PM_TIMEOUT_SECONDS as f64));
+        }
+        self
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PmPlanStep {
+    pub id: String,
+    pub description: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env_keys: Vec<String>,
+    pub requires_network: bool,
+    pub mutates: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PmPlan {
+    pub action: PmAction,
+    pub profile: PathBuf,
+    pub plugin: Option<String>,
+    pub environment: PathBuf,
+    pub requirements: Vec<String>,
+    pub warnings: Vec<String>,
+    pub needs_confirmation: bool,
+    pub needs_network: bool,
+    pub offline: bool,
+    pub steps: Vec<PmPlanStep>,
+    pub no_op: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmOutcome {
+    pub action: PmAction,
+    pub plugin: Option<String>,
+    pub requirements: Vec<String>,
+    pub executed_steps: Vec<String>,
+    pub missing: Vec<String>,
+    pub warnings: Vec<String>,
+    pub no_op: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PmState {
+    pub version: u32,
+    #[serde(default)]
+    pub owners: BTreeMap<String, PmOwnerState>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PmOwnerState {
+    pub requirements: Vec<String>,
+    pub verified: bool,
+    pub environment: PathBuf,
+}
+
+pub fn pm_root(profile: &Path) -> PathBuf {
+    profile.join("pm")
+}
+
+pub fn pm_environment_dir(profile: &Path) -> PathBuf {
+    pm_root(profile).join("venv")
+}
+
+pub fn pm_venv_python(profile: &Path) -> PathBuf {
+    let environment = pm_environment_dir(profile);
+    if cfg!(windows) {
+        environment.join("Scripts").join("python.exe")
+    } else {
+        environment.join("bin").join("python")
+    }
+}
+
+pub fn pm_state_path(profile: &Path) -> PathBuf {
+    pm_root(profile).join("state.json")
+}
+
+fn interpreter_override(options: &PmOptions) -> Option<PathBuf> {
+    if let Some(path) = &options.interpreter {
+        return Some(path.clone());
+    }
+    std::env::var("HERMES_PM_INTERPRETER")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn base_python(options: &PmOptions) -> String {
+    if let Some(path) = interpreter_override(options) {
+        return path.to_string_lossy().into_owned();
+    }
+    if let Ok(value) = std::env::var("HERMES_PM_PYTHON")
+        && !value.trim().is_empty()
+    {
+        return value.trim().to_owned();
+    }
+    if cfg!(windows) {
+        "python".to_owned()
+    } else {
+        "python3".to_owned()
+    }
+}
+
+fn active_python(profile: &Path, options: &PmOptions) -> String {
+    if let Some(path) = interpreter_override(options) {
+        return path.to_string_lossy().into_owned();
+    }
+    if pm_venv_python(profile).is_file() {
+        return pm_venv_python(profile).to_string_lossy().into_owned();
+    }
+    base_python(options)
+}
+
+fn is_safe_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    SAFE_ENV_KEYS.contains(&key)
+        || SAFE_ENV_KEYS_CASE_INSENSITIVE
+            .iter()
+            .any(|safe| *safe == upper)
+        || key.starts_with("XDG_")
+}
+
+/// Fail-closed environment for PM subprocesses. Public so unit tests can assert ambient
+/// credentials never cross into package-manager commands.
+pub fn build_pm_env(
+    profile: &Path,
+    options: &PmOptions,
+    ambient: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for (key, value) in ambient {
+        if is_safe_env_key(key) && value.len() <= 64 * 1024 && !value.contains('\0') {
+            env.insert(key.clone(), value.clone());
+        }
+    }
+    env.insert(
+        "HERMES_HOME".to_owned(),
+        profile.to_string_lossy().into_owned(),
+    );
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    env.insert("PYTHONNOUSERSITE".to_owned(), "1".to_owned());
+    env.insert("PIP_NO_INPUT".to_owned(), "1".to_owned());
+    env.insert("PIP_DISABLE_PIP_VERSION_CHECK".to_owned(), "1".to_owned());
+    env.insert(
+        "PIP_CONFIG_FILE".to_owned(),
+        if cfg!(windows) { "NUL" } else { "/dev/null" }.to_owned(),
+    );
+    env.insert(
+        "PIP_CACHE_DIR".to_owned(),
+        profile
+            .join("cache")
+            .join("pm")
+            .join("pip")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env.insert(
+        "HERMES_PM_OFFLINE".to_owned(),
+        if options.offline { "1" } else { "0" }.to_owned(),
+    );
+    if options.offline {
+        env.insert("PIP_NO_INDEX".to_owned(), "1".to_owned());
+    }
+    env
+}
+
+fn env_for_plan(profile: &Path, options: &PmOptions) -> BTreeMap<String, String> {
+    let ambient = options
+        .ambient_env
+        .clone()
+        .unwrap_or_else(|| std::env::vars().collect());
+    build_pm_env(profile, options, &ambient)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step(
+    profile: &Path,
+    options: &PmOptions,
+    id: &str,
+    description: &str,
+    program: &str,
+    args: Vec<String>,
+    requires_network: bool,
+    mutates: bool,
+) -> PmPlanStep {
+    PmPlanStep {
+        id: id.to_owned(),
+        description: description.to_owned(),
+        program: program.to_owned(),
+        args,
+        cwd: profile.to_path_buf(),
+        env_keys: env_for_plan(profile, options).keys().cloned().collect(),
+        requires_network,
+        mutates,
+    }
+}
+
+fn command_for_step(profile: &Path, options: &PmOptions, step: &PmPlanStep) -> PmCommand {
+    PmCommand {
+        program: step.program.clone(),
+        args: step.args.clone(),
+        cwd: step.cwd.clone(),
+        env: env_for_plan(profile, options),
+        timeout: options.timeout,
+    }
+}
+
+fn verify_args(requirements: &[String]) -> Result<Vec<String>, PmError> {
+    let encoded = serde_json::to_string(requirements)
+        .map_err(|error| PmError::Runner(format!("encode requirements: {error}")))?;
+    Ok(vec![
+        "-I".to_owned(),
+        "-c".to_owned(),
+        VERIFY_SCRIPT.to_owned(),
+        encoded,
+    ])
+}
+
+fn build_plan(
+    profile: &Path,
+    action: PmAction,
+    plugin: Option<&str>,
+    requirements: &[String],
+    options: &PmOptions,
+    warnings: Vec<String>,
+) -> Result<PmPlan, PmError> {
+    let environment = pm_environment_dir(profile);
+    let mut steps = Vec::new();
+    let override_interpreter = interpreter_override(options).is_some();
+    let mut needs_confirmation = false;
+    let mut needs_network = false;
+
+    if matches!(action, PmAction::Install | PmAction::Plan) && !requirements.is_empty() {
+        needs_confirmation = true;
+        needs_network = true;
+        if !override_interpreter && !pm_venv_python(profile).is_file() {
+            steps.push(step(
+                profile,
+                options,
+                "create_environment",
+                "create the profile-local PM virtual environment",
+                &base_python(options),
+                vec![
+                    "-m".to_owned(),
+                    "venv".to_owned(),
+                    environment.to_string_lossy().into_owned(),
+                ],
+                false,
+                true,
+            ));
+        }
+        let python = active_python(profile, options);
+        let mut args = vec![
+            "-m".to_owned(),
+            "pip".to_owned(),
+            "install".to_owned(),
+            "--no-input".to_owned(),
+            "--disable-pip-version-check".to_owned(),
+        ];
+        if options.offline {
+            args.push("--no-index".to_owned());
+        }
+        args.extend(requirements.iter().cloned());
+        steps.push(step(
+            profile,
+            options,
+            "install_requirements",
+            "install admitted Python requirements into the profile PM environment",
+            &python,
+            args,
+            true,
+            true,
+        ));
+        let python = active_python(profile, options);
+        let verify = verify_args(requirements)?;
+        steps.push(step(
+            profile,
+            options,
+            "verify_requirements",
+            "verify every declared requirement is satisfied by the PM environment",
+            &python,
+            verify,
+            false,
+            false,
+        ));
+    } else if action == PmAction::Verify {
+        if requirements.is_empty() {
+            return Ok(PmPlan {
+                action,
+                profile: profile.to_path_buf(),
+                plugin: plugin.map(str::to_owned),
+                environment,
+                requirements: Vec::new(),
+                warnings,
+                needs_confirmation: false,
+                needs_network: false,
+                offline: options.offline,
+                steps: Vec::new(),
+                no_op: true,
+            });
+        }
+        let python = active_python(profile, options);
+        steps.push(step(
+            profile,
+            options,
+            "verify_requirements",
+            "verify every declared requirement is satisfied by the PM environment",
+            &python,
+            verify_args(requirements)?,
+            false,
+            false,
+        ));
+    } else if action == PmAction::Remove && !requirements.is_empty() {
+        needs_confirmation = true;
+        let python = active_python(profile, options);
+        let mut args = vec![
+            "-m".to_owned(),
+            "pip".to_owned(),
+            "uninstall".to_owned(),
+            "-y".to_owned(),
+        ];
+        args.extend(requirements.iter().cloned());
+        steps.push(step(
+            profile,
+            options,
+            "uninstall_requirements",
+            "uninstall recorded Python requirements from the profile PM environment",
+            &python,
+            args,
+            false,
+            true,
+        ));
+    }
+    Ok(PmPlan {
+        action,
+        profile: profile.to_path_buf(),
+        plugin: plugin.map(str::to_owned),
+        environment,
+        requirements: requirements.to_vec(),
+        warnings,
+        needs_confirmation,
+        needs_network,
+        offline: options.offline,
+        no_op: steps.is_empty(),
+        steps,
+    })
+}
+
+fn validated_admitted(
+    plugin: Option<&str>,
+    declaration: &PythonDeclaration,
+    target_python: Option<&str>,
+) -> Result<(PmAdmission, Vec<String>), PmError> {
+    let admission = admit_requirements(plugin, declaration, target_python);
+    if !admission.admitted {
+        return Err(PmError::Requirement(format!(
+            "Python dependency admission refused{}: {}",
+            plugin
+                .map(|name| format!(" for '{name}'"))
+                .unwrap_or_default(),
+            admission.errors.join("; ")
+        )));
+    }
+    let requirements = admission.requirements.clone();
+    Ok((admission, requirements))
+}
+
+/// Build a deterministic plan for installing one plugin directory's declared dependencies.
+pub fn plan_plugin_install(
+    profile: &Path,
+    plugin: &str,
+    plugin_dir: &Path,
+    options: &PmOptions,
+) -> Result<(PmPlan, PmAdmission), PmError> {
+    let declaration = read_python_declaration(plugin_dir)?;
+    let (admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
+    let plan = build_plan(
+        profile,
+        PmAction::Install,
+        Some(plugin),
+        &requirements,
+        options,
+        admission.warnings.clone(),
+    )?;
+    Ok((plan, admission))
+}
+
+/// Build a plan for arbitrary requirements supplied on the command line / API.
+pub fn plan_requirements(
+    profile: &Path,
+    action: PmAction,
+    plugin: Option<&str>,
+    requirements: &[String],
+    options: &PmOptions,
+) -> Result<PmPlan, PmError> {
+    let mut validated = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in requirements {
+        let policy = validate_requirement_spec(raw)?;
+        warnings.extend(policy.warnings);
+        if policy.name == "hermes-agent" {
+            warnings.push("ignoring hermes-agent self reference".to_owned());
+            continue;
+        }
+        if seen.insert(policy.name) {
+            validated.push(policy.raw);
+        }
+    }
+    build_plan(profile, action, plugin, &validated, options, warnings)
+}
+
+/// Build a plan for verifying one plugin directory's declared dependencies.
+pub fn plan_plugin_verify(
+    profile: &Path,
+    plugin: &str,
+    plugin_dir: &Path,
+    options: &PmOptions,
+) -> Result<(PmPlan, PmAdmission), PmError> {
+    let declaration = read_python_declaration(plugin_dir)?;
+    let (admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
+    let plan = build_plan(
+        profile,
+        PmAction::Verify,
+        Some(plugin),
+        &requirements,
+        options,
+        admission.warnings.clone(),
+    )?;
+    Ok((plan, admission))
+}
+
+/// Admit a plugin directory without running commands or writing state.
+pub fn admit_plugin(plugin: &str, plugin_dir: &Path) -> Result<PmAdmission, PmError> {
+    admit_plugin_dir(plugin, plugin_dir, None)
+}
+
+fn run_step(
+    profile: &Path,
+    options: &PmOptions,
+    runner: &dyn PmRunner,
+    step: &PmPlanStep,
+) -> Result<PmCommandOutput, PmError> {
+    let command = command_for_step(profile, options, step);
+    let output = runner.run(&command)?;
+    if !output.success {
+        let detail = output
+            .stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .or_else(|| {
+                output
+                    .stdout
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+            })
+            .unwrap_or("no output");
+        let detail: String = detail.trim().chars().take(400).collect();
+        return Err(PmError::Runner(format!(
+            "PM step '{}' failed (exit {:?}): {detail}",
+            step.id, output.status
+        )));
+    }
+    Ok(output)
+}
+
+fn parse_verify_output(output: &PmCommandOutput) -> Result<(Vec<String>, Vec<String>), PmError> {
+    let line = output
+        .stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(PM_VERIFY_SENTINEL))
+        .ok_or_else(|| {
+            PmError::Runner("Python dependency verification produced no result".to_owned())
+        })?;
+    let payload: Value = serde_json::from_str(line).map_err(|error| {
+        PmError::Runner(format!(
+            "Python dependency verification returned invalid JSON: {error}"
+        ))
+    })?;
+    let collect = |key: &str| -> Vec<String> {
+        payload
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok((collect("missing"), collect("present")))
+}
+
+fn read_state(profile: &Path) -> Result<PmState, PmError> {
+    let path = pm_state_path(profile);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PmState {
+                version: 1,
+                owners: BTreeMap::new(),
+            });
+        }
+        Err(error) => {
+            return Err(PmError::State(format!(
+                "read PM state {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let mut state: PmState = serde_json::from_str(&text)
+        .map_err(|error| PmError::State(format!("parse PM state {}: {error}", path.display())))?;
+    state.version = 1;
+    Ok(state)
+}
+
+fn write_state(profile: &Path, state: &PmState) -> Result<(), PmError> {
+    let root = pm_root(profile);
+    fs::create_dir_all(&root)
+        .map_err(|error| PmError::State(format!("create PM state dir: {error}")))?;
+    let path = pm_state_path(profile);
+    let temporary = root.join(format!(
+        ".state.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    let encoded = serde_json::to_vec_pretty(state)
+        .map_err(|error| PmError::State(format!("encode PM state: {error}")))?;
+    fs::write(&temporary, encoded)
+        .map_err(|error| PmError::State(format!("write PM state: {error}")))?;
+    if fs::rename(&temporary, &path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(PmError::State(format!(
+            "publish PM state {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn update_owner_state(
+    profile: &Path,
+    owner: &str,
+    requirements: Option<Vec<String>>,
+    verified: bool,
+) -> Result<(), PmError> {
+    let mut state = read_state(profile)?;
+    match requirements {
+        Some(requirements) => {
+            state.owners.insert(
+                owner.to_owned(),
+                PmOwnerState {
+                    requirements,
+                    verified,
+                    environment: pm_environment_dir(profile),
+                },
+            );
+        }
+        None => {
+            state.owners.remove(owner);
+        }
+    }
+    write_state(profile, &state)
+}
+
+fn check_gates(plan: &PmPlan, options: &PmOptions) -> Result<(), PmError> {
+    if plan.no_op {
+        return Ok(());
+    }
+    if plan.steps.iter().any(|step| step.mutates) && !options.confirmed {
+        return Err(PmError::ConfirmationRequired(format!(
+            "Python package changes require explicit confirmation (pass --yes / confirmed=true) before {}",
+            match plan.action {
+                PmAction::Install => "installing requirements",
+                PmAction::Remove => "removing requirements",
+                _ => "running PM",
+            }
+        )));
+    }
+    if plan.steps.iter().any(|step| step.requires_network) && !options.allow_network {
+        return Err(PmError::NetworkDisabled(format!(
+            "Python package resolution requires network access, but network is disabled for this operation (offline/--offline). Refusing to run {}.",
+            plan.requirements.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Execute a plan with the supplied runner.
+pub fn execute_plan(
+    profile: &Path,
+    options: &PmOptions,
+    plan: &PmPlan,
+    runner: &dyn PmRunner,
+) -> Result<PmOutcome, PmError> {
+    check_gates(plan, options)?;
+    let mut executed_steps = Vec::new();
+    let mut missing = Vec::new();
+    for step in &plan.steps {
+        let output = run_step(profile, options, runner, step)?;
+        executed_steps.push(step.id.clone());
+        if step.id == "verify_requirements" {
+            let (step_missing, _present) = parse_verify_output(&output)?;
+            missing = step_missing;
+        }
+    }
+    if !missing.is_empty() {
+        return Err(PmError::Runner(format!(
+            "Python requirements still missing after PM operation: {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(PmOutcome {
+        action: plan.action.clone(),
+        plugin: plan.plugin.clone(),
+        requirements: plan.requirements.clone(),
+        executed_steps,
+        missing,
+        warnings: plan.warnings.clone(),
+        no_op: plan.no_op,
+    })
+}
+
+/// Install one plugin's admitted requirements (or no-op when it declares none).
+pub fn install_plugin_dependencies(
+    profile: &Path,
+    plugin: &str,
+    plugin_dir: &Path,
+    options: &PmOptions,
+    runner: &dyn PmRunner,
+) -> Result<PmOutcome, PmError> {
+    let options = options.clone().with_env_timeout();
+    let declaration = read_python_declaration(plugin_dir)?;
+    let (_admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
+    let plan = build_plan(
+        profile,
+        PmAction::Install,
+        Some(plugin),
+        &requirements,
+        &options,
+        _admission.warnings.clone(),
+    )?;
+    let outcome = execute_plan(profile, &options, &plan, runner)?;
+    if !plan.no_op || declaration.installs_packages() {
+        update_owner_state(profile, plugin, Some(requirements), true)?;
+    }
+    Ok(outcome)
+}
+
+/// Install arbitrary requirements for an owner label (`cli` or a plugin id).
+pub fn install_requirements(
+    profile: &Path,
+    owner: &str,
+    requirements: &[String],
+    options: &PmOptions,
+    runner: &dyn PmRunner,
+) -> Result<PmOutcome, PmError> {
+    let options = options.clone().with_env_timeout();
+    let plan = plan_requirements(
+        profile,
+        PmAction::Install,
+        Some(owner),
+        requirements,
+        &options,
+    )?;
+    let validated = plan.requirements.clone();
+    let outcome = execute_plan(profile, &options, &plan, runner)?;
+    update_owner_state(profile, owner, Some(validated), true)?;
+    Ok(outcome)
+}
+
+/// Remove requirements recorded for an owner, or an explicit package list.
+pub fn remove_requirements(
+    profile: &Path,
+    owner: Option<&str>,
+    packages: &[String],
+    options: &PmOptions,
+    runner: &dyn PmRunner,
+) -> Result<PmOutcome, PmError> {
+    let options = options.clone().with_env_timeout();
+    let mut requirements = Vec::new();
+    if packages.is_empty() {
+        let owner = owner.ok_or_else(|| {
+            PmError::Requirement(
+                "PM remove needs --plugin <name> or one or more --package specs".to_owned(),
+            )
+        })?;
+        let state = read_state(profile)?;
+        let Some(entry) = state.owners.get(owner) else {
+            return Ok(PmOutcome {
+                action: PmAction::Remove,
+                plugin: Some(owner.to_owned()),
+                requirements: Vec::new(),
+                executed_steps: Vec::new(),
+                missing: Vec::new(),
+                warnings: Vec::new(),
+                no_op: true,
+            });
+        };
+        requirements = entry.requirements.clone();
+    } else {
+        for raw in packages {
+            let policy = validate_requirement_spec(raw)?;
+            if !requirements.contains(&policy.raw) {
+                requirements.push(policy.raw);
+            }
+        }
+    }
+    let plan = build_plan(
+        profile,
+        PmAction::Remove,
+        owner,
+        &requirements,
+        &options,
+        Vec::new(),
+    )?;
+    let outcome = execute_plan(profile, &options, &plan, runner)?;
+    if let Some(owner) = owner {
+        update_owner_state(profile, owner, None, false)?;
+    }
+    Ok(outcome)
+}
+
+/// Verify one plugin's declared requirements in the PM environment.
+pub fn verify_plugin_dependencies(
+    profile: &Path,
+    plugin: &str,
+    plugin_dir: &Path,
+    options: &PmOptions,
+    runner: &dyn PmRunner,
+) -> Result<PmOutcome, PmError> {
+    let options = options.clone().with_env_timeout();
+    let (plan, _admission) = plan_plugin_verify(profile, plugin, plugin_dir, &options)?;
+    let outcome = execute_plan(profile, &options, &plan, runner)?;
+    let mut state = read_state(profile)?;
+    if let Some(entry) = state.owners.get_mut(plugin) {
+        entry.verified = outcome.missing.is_empty();
+        write_state(profile, &state)?;
+    }
+    Ok(outcome)
+}
+
+/// Verify arbitrary requirements without mutating state.
+pub fn verify_requirements_only(
+    profile: &Path,
+    requirements: &[String],
+    options: &PmOptions,
+    runner: &dyn PmRunner,
+) -> Result<PmOutcome, PmError> {
+    let options = options.clone().with_env_timeout();
+    let plan = plan_requirements(profile, PmAction::Verify, None, requirements, &options)?;
+    execute_plan(profile, &options, &plan, runner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeRunner {
+        commands: Mutex<Vec<PmCommand>>,
+        verify_missing: Vec<String>,
+        fail_step: Option<String>,
+    }
+
+    impl FakeRunner {
+        fn with_missing(missing: &[&str]) -> Self {
+            Self {
+                verify_missing: missing.iter().map(|item| (*item).to_owned()).collect(),
+                ..Self::default()
+            }
+        }
+
+        fn commands(&self) -> Vec<PmCommand> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    impl PmRunner for FakeRunner {
+        fn run(&self, command: &PmCommand) -> Result<PmCommandOutput, PmError> {
+            self.commands.lock().unwrap().push(command.clone());
+            if command
+                .args
+                .iter()
+                .any(|arg| arg.contains("HERMES_PM_VERIFY_JSON"))
+            {
+                let payload = json!({"missing": self.verify_missing, "present": []});
+                return Ok(PmCommandOutput {
+                    status: Some(0),
+                    stdout: format!("{PM_VERIFY_SENTINEL}{payload}\n"),
+                    stderr: String::new(),
+                    success: true,
+                });
+            }
+            if self
+                .fail_step
+                .as_ref()
+                .is_some_and(|needle| command.args.iter().any(|arg| arg == needle))
+            {
+                return Ok(PmCommandOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "simulated failure\n".to_owned(),
+                    success: false,
+                });
+            }
+            Ok(PmCommandOutput {
+                status: Some(0),
+                stdout: "ok\n".to_owned(),
+                stderr: String::new(),
+                success: true,
+            })
+        }
+    }
+
+    fn plugin_dir(temp: &tempfile::TempDir, manifest: &str, pyproject: Option<&str>) -> PathBuf {
+        let dir = temp.path().join("plugin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plugin.yaml"), manifest).unwrap();
+        if let Some(pyproject) = pyproject {
+            fs::write(dir.join("pyproject.toml"), pyproject).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn declaration_reads_manifest_and_pyproject_and_ignores_external() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(
+            &temp,
+            "name: p\npython_dependencies:\n  - 'alpha>=1,<2'\n  - 'beta==2'\n",
+            None,
+        );
+        let decl = read_python_declaration(&dir).unwrap();
+        assert_eq!(decl.requirements, ["alpha>=1,<2", "beta==2"]);
+        assert!(!decl.external);
+        assert!(decl.installs_packages());
+
+        let dir = plugin_dir(
+            &temp,
+            "name: p\npython_runtime: external\npython_dependencies: ['alpha>=1,<2']\n",
+            None,
+        );
+        let decl = read_python_declaration(&dir).unwrap();
+        assert!(decl.external);
+        assert!(decl.install_requirements().is_empty());
+
+        let dir = plugin_dir(
+            &temp,
+            "name: p\npython_dependencies: ['ignored>=1,<2']\n",
+            Some(
+                "[project]\nname='p'\nversion='1'\ndependencies=['gamma>=2,<3']\nrequires-python='>=3.10'\n",
+            ),
+        );
+        let decl = read_python_declaration(&dir).unwrap();
+        assert_eq!(decl.requirements, ["gamma>=2,<3"]);
+        assert_eq!(decl.requires_python.as_deref(), Some(">=3.10"));
+        assert!(!decl.pyproject_installs);
+    }
+
+    #[test]
+    fn requirement_policy_rejects_urls_paths_options_and_accepts_markers() {
+        for bad in [
+            "",
+            "-e .",
+            "pkg @ https://example.invalid/pkg.whl",
+            "git+https://example.invalid/repo.git",
+            "pkg/with/slash",
+            "pkg>=1;",
+            "pkg>=1; extra == 'x",
+            "bad\nspec",
+        ] {
+            assert!(
+                validate_requirement_spec(bad).is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+        let ok =
+            validate_requirement_spec("demo_pkg[extra]>=1.2,<2; python_version >= '3.10'").unwrap();
+        assert_eq!(ok.name, "demo-pkg");
+        assert!(ok.has_upper_bound);
+        assert!(ok.warnings.is_empty());
+        let self_ref = validate_requirement_spec("hermes-agent[tools]>=1,<2").unwrap();
+        assert_eq!(self_ref.name, "hermes-agent");
+    }
+
+    #[test]
+    fn admission_reports_policy_errors_and_warnings() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(
+            &temp,
+            "name: p\npython_dependencies:\n  - 'alpha>=1'\n  - 'beta @ https://x.invalid/beta.whl'\n  - 'hermes-agent>=1,<2'\n",
+            None,
+        );
+        let admission = admit_plugin("p", &dir).unwrap();
+        assert!(!admission.admitted);
+        assert!(
+            admission
+                .errors
+                .iter()
+                .any(|error| error.contains("direct URL"))
+        );
+        assert!(
+            admission
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("no upper bound"))
+        );
+        assert_eq!(admission.ignored_self_references, ["hermes-agent>=1,<2"]);
+        assert_eq!(admission.requirements, ["alpha>=1"]);
+    }
+
+    #[test]
+    fn plan_install_is_deterministic_and_install_executes_with_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let dir = plugin_dir(
+            &temp,
+            "name: p\npython_dependencies: ['alpha>=1,<2']\n",
+            None,
+        );
+        let fake_python = temp.path().join("fake-python");
+        let options = PmOptions {
+            interpreter: Some(fake_python.clone()),
+            ..PmOptions::default()
+        };
+        let (plan, admission) = plan_plugin_install(&profile, "p", &dir, &options).unwrap();
+        assert!(admission.admitted);
+        assert_eq!(plan.action, PmAction::Install);
+        assert!(plan.needs_confirmation);
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps[0].id, "install_requirements");
+        assert!(plan.steps[0].args.contains(&"alpha>=1,<2".to_owned()));
+        assert_eq!(plan.steps[1].id, "verify_requirements");
+
+        let denied = PmOptions {
+            interpreter: Some(fake_python.clone()),
+            confirmed: false,
+            ..PmOptions::default()
+        };
+        let runner = FakeRunner::default();
+        let error = install_plugin_dependencies(&profile, "p", &dir, &denied, &runner).unwrap_err();
+        assert!(matches!(error, PmError::ConfirmationRequired(_)), "{error}");
+        assert!(runner.commands().is_empty());
+
+        let offline = PmOptions {
+            interpreter: Some(fake_python.clone()),
+            confirmed: true,
+            offline: true,
+            allow_network: false,
+            ..PmOptions::default()
+        };
+        let error =
+            install_plugin_dependencies(&profile, "p", &dir, &offline, &runner).unwrap_err();
+        assert!(matches!(error, PmError::NetworkDisabled(_)), "{error}");
+        assert!(runner.commands().is_empty());
+
+        let allowed = PmOptions {
+            interpreter: Some(fake_python),
+            confirmed: true,
+            ..PmOptions::default()
+        };
+        let outcome = install_plugin_dependencies(&profile, "p", &dir, &allowed, &runner).unwrap();
+        assert_eq!(
+            outcome.executed_steps,
+            ["install_requirements", "verify_requirements"]
+        );
+        let commands = runner.commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].args[0..3], ["-m", "pip", "install"]);
+        assert!(commands[0].env.contains_key("PIP_NO_INPUT"));
+        assert_eq!(
+            commands[0].env.get("HERMES_PM_OFFLINE").map(String::as_str),
+            Some("0")
+        );
+        let state = read_state(&profile).unwrap();
+        assert_eq!(state.owners["p"].requirements, ["alpha>=1,<2"]);
+    }
+
+    #[test]
+    fn offline_plan_marks_install_step_and_env_and_verify_reports_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let options = PmOptions {
+            interpreter: Some(PathBuf::from("fake-python")),
+            offline: true,
+            allow_network: false,
+            ..PmOptions::default()
+        };
+        let plan = plan_requirements(
+            &profile,
+            PmAction::Install,
+            Some("p"),
+            &["alpha>=1,<2".to_owned()],
+            &options,
+        )
+        .unwrap();
+        assert!(plan.needs_network);
+        assert!(plan.steps[0].args.contains(&"--no-index".to_owned()));
+        let env = env_for_plan(&profile, &options);
+        assert_eq!(env.get("PIP_NO_INDEX").map(String::as_str), Some("1"));
+
+        let runner = FakeRunner::with_missing(&["alpha>=1,<2"]);
+        let error = verify_requirements_only(
+            &profile,
+            &["alpha>=1,<2".to_owned()],
+            &PmOptions {
+                interpreter: Some(PathBuf::from("fake-python")),
+                ..PmOptions::default()
+            },
+            &runner,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("still missing"), "{error}");
+    }
+
+    #[test]
+    fn remove_requires_confirmation_and_updates_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let dir = plugin_dir(
+            &temp,
+            "name: p\npython_dependencies: ['alpha>=1,<2']\n",
+            None,
+        );
+        let runner = FakeRunner::default();
+        let base = PmOptions {
+            interpreter: Some(PathBuf::from("fake-python")),
+            confirmed: true,
+            ..PmOptions::default()
+        };
+        install_plugin_dependencies(&profile, "p", &dir, &base, &runner).unwrap();
+        let denied = PmOptions {
+            confirmed: false,
+            ..base.clone()
+        };
+        let error = remove_requirements(&profile, Some("p"), &[], &denied, &runner).unwrap_err();
+        assert!(matches!(error, PmError::ConfirmationRequired(_)), "{error}");
+        let outcome = remove_requirements(&profile, Some("p"), &[], &base, &runner).unwrap();
+        assert_eq!(outcome.executed_steps, ["uninstall_requirements"]);
+        assert!(read_state(&profile).unwrap().owners.is_empty());
+    }
+
+    #[test]
+    fn safe_env_scrubs_ambient_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let ambient = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("XDG_CACHE_HOME".to_owned(), "/tmp/cache".to_owned()),
+        ]);
+        let env = build_pm_env(temp.path(), &PmOptions::default(), &ambient);
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(
+            env.get("XDG_CACHE_HOME").map(String::as_str),
+            Some("/tmp/cache")
+        );
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+        assert_eq!(
+            env.get("HERMES_HOME").map(String::as_str),
+            Some(temp.path().to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn python_specifier_check_handles_bounds() {
+        assert!(python_version_satisfies(">=3.10,<3.13", "3.11.4"));
+        assert!(!python_version_satisfies(">=3.10,<3.11", "3.11.4"));
+        assert!(python_version_satisfies("~=3.11", "3.12.0"));
+        assert!(python_version_satisfies("~=3.11.0", "3.11.9"));
+        assert!(!python_version_satisfies("~=3.11.0", "3.12.0"));
+        assert!(!python_version_satisfies("bogus", "3.11.0"));
+    }
+}

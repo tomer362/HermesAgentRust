@@ -20,8 +20,8 @@ use hermes_config::terminal_scope::{self, TerminalScope};
 use hermes_exec::{
     CommandSpec, DockerBackend, DockerConfig, ExecBackend, ExecError, RawOutcome,
     RequirementReport, SandboxRunner, SessionCwdStore, ShellState, SpawnOptions,
-    build_configured_backend, check_requirement_report_configured, prune_spills,
-    resolve_shell_init_files, resolve_terminal_temp_dir, strip_ansi,
+    append_dropped_path_entries, build_configured_backend, check_requirement_report_configured,
+    prune_spills, resolve_shell_init_files, resolve_terminal_temp_dir, strip_ansi,
 };
 use hermes_runtime::ApprovalDecision;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
@@ -1096,8 +1096,14 @@ impl Terminal {
         let cwd_string = cwd.display().to_string();
         let mut shell_ready = shell.is_ready();
         if !shell_ready {
+            let bootstrap_script = shell.bootstrap_script(&cwd_string);
+            let bootstrap_command = append_dropped_path_entries(
+                &bootstrap_script,
+                &std::env::var("PATH").unwrap_or_default(),
+                cfg!(windows),
+            );
             let bootstrap = CommandSpec {
-                command: shell.bootstrap_script(&cwd_string),
+                command: bootstrap_command,
                 cwd: cwd.clone(),
                 env: Vec::new(),
                 timeout: request.timeout.min(30),
@@ -1118,11 +1124,40 @@ impl Terminal {
             }
         }
         let allow_fallback = !explicit_workdir;
-        let (command, secret_stdin) = if shell_ready {
+        let (mut command, mut secret_stdin) = if shell_ready {
             shell.prepare_wrapped_command(&request.command, &cwd_string, allow_fallback)
         } else {
             (request.command.clone(), None)
         };
+        // Configured SUDO_PASSWORD: rewrite literal sudo words to the askpass prologue or the
+        // stdin form and carry the password lines only over command stdin. Skipped when the
+        // persistent shell already owns stdin for its secret-declaration restore, and for
+        // background spawns (which use their own stdin channel).
+        if !cfg!(windows) && secret_stdin.is_none() {
+            let sudo_password = hermes_config::credentials::ProfileEnv::load(&self.profile)
+                .resolve("SUDO_PASSWORD", |name| std::env::var(name).ok())
+                .filter(|value| !value.is_empty());
+            if let Some(password) = sudo_password {
+                let (transformed, sudo_stdin) =
+                    hermes_exec::transform_sudo_command(&request.command, &password, true);
+                if let Some(sudo_stdin) = sudo_stdin {
+                    if shell_ready {
+                        let (wrapped, restore) = shell.prepare_wrapped_command(
+                            &transformed,
+                            &cwd_string,
+                            allow_fallback,
+                        );
+                        if restore.is_none() {
+                            command = wrapped;
+                            secret_stdin = Some(sudo_stdin);
+                        }
+                    } else {
+                        command = transformed;
+                        secret_stdin = Some(sudo_stdin);
+                    }
+                }
+            }
+        }
         let spill_path = self.new_spill_path();
         let spec = CommandSpec {
             command,
@@ -1848,6 +1883,17 @@ fn finalize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sudo_password_rewrite_keeps_password_only_on_stdin() {
+        let (command, stdin) = hermes_exec::transform_sudo_command("sudo id", "pw-secret", true);
+        assert!(command.contains("SUDO_ASKPASS"));
+        assert!(!command.contains("pw-secret"));
+        assert_eq!(stdin.as_deref(), Some("pw-secret\n"));
+        let (command, stdin) = hermes_exec::transform_sudo_command("echo hi", "pw-secret", true);
+        assert_eq!(command, "echo hi");
+        assert!(stdin.is_none());
+    }
 
     #[test]
     fn pty_pipe_stdin_detection_matches_upstream() {

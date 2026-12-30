@@ -27,7 +27,7 @@ hermes-runtime.workspace = true
 hermes-sqlite.workspace = true
 hermes-tools.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "ico"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "blocking"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "blocking", "stream"] }
 regex = "1"
 ring = "0.17"
 serde.workspace = true
@@ -40,6 +40,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = "0.26"
 webpki-roots = "1"
 subtle = "2.6"
+num-bigint = "0.4"
+num-traits = "0.2"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util.workspace = true

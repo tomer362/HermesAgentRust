@@ -315,6 +315,90 @@ Upstream references: `hermes_cli/gateway.py` (`_cmd_install`, `_cmd_uninstall`,
     files, and synthesizes the host-owned `.env`/`auth.json` when the archive omits them;
     symlinked root config/env/auth are refused before writing.
 
+### Release metadata, version stamps, channels and installer helpers
+
+Upstream references: `hermes_cli/update_channel.py`, `hermes_cli/release_channels.py`,
+`hermes_cli/version_info.py`, `scripts/write_install_stamp.py`,
+`scripts/verify-bootstrap-version-stamp.py`, `scripts/releases/{semver,versioning,stamping}.py`,
+`scripts/bundles/release_artifacts.py`, `scripts/releases/darwin.py`.
+
+- `crates/cli/src/release_metadata.rs` ports release tag/version grammar (`vX.Y.Z`,
+  `canary.<UTC>-vX.Y.Z`, `commit.<UTC>-vX.Y.Z`, retired canary shape, `tag_kind`, `tag_core`,
+  `release_version`, `published_release_version`), SemVer compare/build-metadata handling,
+  `rc.<N>-vX.Y.Z` / `abandoned-` attempt refs and `next_attempt`/`outstanding_attempts`,
+  `derive_next_version` (seed `0.21.5`), annotated tag JSON `tag_record` signature stripping,
+  channel-protocol validation primitives (`validate_channel_name`, repository/sha256/commit,
+  build prefix/artifact key/channel key/`public_base`, `package_versions`, canonical JSON), install
+  identity `install_key` (sha16 of canonical root), official-origin git-config detection,
+  package/commit-build channel defaults, `update.installs.<sha16>` channel-record persistence via
+  `config.yaml` (comment-preserving, malformed `update`/`update.installs` refused), and
+  `cargo`/`scripts/releases/stamping.py` external-builder version rewrites
+  (`nix/hermes-agent.nix`, `tauri.conf.json`, `Cargo.toml` validation) preserving CRLF/BOM.
+- `crates/cli/src/release_metadata.rs` also ports `install-stamp.json` schema-v2 generation and
+  reading (payload variants, commit-build/tag pairing, update mechanisms, CI/commit/branch/dirty
+  resolution, channel build display identity), version identity resolution (stamp → live git →
+  unknown, CalVer release fallback via `describe`/`pyproject.toml`), and bootstrap-stamp
+  verification (`schemaVersion`, 40-hex commit, branch, UTC `completedAt`, HEAD/branch/expected
+  checks, canonical `install-stamp.json` cross-check) through an injectable `GitRunner`.
+- `hermes update --install-id` and `hermes update --set-channel <channel>` are handled before any
+  metadata/network access (channel validation failures exit 2; canary/stable switch warnings).
+- `hermes release` exposes the script-parity surfaces:
+  `version`, `stamp`, `verify-bootstrap`, `stamp-builders`, `next-version`, `git-status`,
+  `admission`, and `fleet-status`.
+- `crates/cli/src/release_verify.rs` ports bounded release-artifact checks:
+  `stamp_matches` provenance (normal/canary/commit/channel-request receiver modes), gzip-JSON DMG
+  `.blockmap` chunk-size verification, Squirrel.Mac 1 GiB download limit and ZIP owner-write mode
+  check (symlinks skipped), `codesign` verification with TeamIdentifier parsing through an
+  injectable command runner, macOS update feed parsing/path references/on-disk SHA-512+size checks,
+  and local candidate-manifest receipt verification (safe paths, URL/digest/size, package rows vs
+  file receipts, local file digest check).
+- `hermes release verify-blockmap|verify-signed|verify-update-zip|verify-stamp|verify-mac-feed|verify-candidate`
+  wire those checks; no network or signing keys are required.
+
+### Git/fleet update seams and gateway service parity edges
+
+- `crates/cli/src/update_git.rs` adds an injectable `GitRunner`/`SystemGitRunner` (prompts/lazy
+  fetches disabled) and bounded ports of `update_cmd_git.py`/`update_contract.py`: tracking
+  refspec, official/fork origin classification and GitHub repo parsing, upstream remote check/add,
+  commit-between counts, branch head label, fetch-failure classification, damaged-checkout and
+  enclosing-repo probes, orphan rescue ref pruning, detached-HEAD rescue ref creation, parked-branch
+  switch assessment (clean/dirty/disabled/unmerged/partial-clone degradation), npm lockfile-churn
+  discard, managed `core.autocrlf=true` normalization, and the update admission gate (commit-build,
+  sealed steward, managed/legacy install method, `/nix/store`). `hermes update` now evaluates the
+  admission gate before reading metadata and exits 2 with the upstream refusal text; JSON output
+  includes code/message/remediation.
+- `crates/cli/src/update_fleet.rs` ports the host-scoped update-restart obligation record
+  (sha16-keyed `host-update-restart-<key>.json` in the gateway lock state dir, legacy unkeyed and
+  per-home `fleet_restart_pending` fallback/compatibility, same-SHA re-arm preserving restart
+  proof, owner merge, `restarted` stamp, `obligation_fields` `key=value` shape), runtime
+  `UpdatePlan`/`RuntimeRecord` JSON round-trip and supervisor/restart-mechanism vocabulary,
+  `match_runtime_outcomes` reconciliation (gateway/serve name rules, successor incarnation evidence
+  with ambiguity guard, killed/stopped/failed/deferred/restart_pending/external/unaccounted
+  outcomes), and a read-only `gateway_state.json` fleet matrix
+  (`current`/`stale`/`down`/`unknown`/`restart_pending`, served profiles, pre-restart PID down
+  rule). `hermes release fleet-status` exposes the matrix as JSON/human output.
+- `crates/cli/src/gateway_service/legacy.rs` ports legacy pre-rename `hermes.service` discovery
+  (explicit name allowlist + ExecStart marker guard), installed-scope conflict detection, and
+  stop/disable/remove plan/apply with fake-runner tests; `hermes gateway migrate-legacy
+  [--dry-run] [--yes] [--json]` removes user-scope units and requires uid 0 for system units
+  (non-root leaves them with sudo guidance). `hermes gateway install` warns about detected legacy
+  units; `gateway setup` reports user+system scope conflicts.
+- `hermes gateway install --force-unit-path` repoints a service definition whose pinned
+  `HERMES_HOME` belongs to another install (default remains refuse; uninstall still refuses foreign
+  definitions). `--system` operations preflight root for non-dry-run install/uninstall/start/setup
+  with upstream-style guidance.
+
+### Backup keep-host messaging-off edge
+
+- `crates/cli/src/backup_messaging_off.rs` ports the bounded `backup_keep_host.messaging_off`
+  policy over the port's `PLATFORM_IDS` inventory (excluding inbound `api_server`/`webhook`/
+  `msgraph_webhook`/`local`): a bot is considered active when any gateway-read config block enables
+  it or no block sets `enabled` and its credential env variables are present; switched-off bots get
+  `platforms.<id>.enabled: false` with other `enabled` flags removed and tokens/settings preserved.
+  `hermes import --keep-host --messaging-off` rewrites root and archive-carried profile configs,
+  synthesizes profile configs for env-only profiles, prints `Messaging switched off: ...` and
+  per-home lines, and refuses `--messaging-off` without `--keep-host`.
+
 ### Supporting change
 
 - `crates/cli/src/completion.rs` builds clap's command tree on an 8 MiB
@@ -399,6 +483,22 @@ CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/target \
     paths + artifact preservation), `update_state_db.rs` (WAL-safe emergency snapshot/pruning,
     corrupt guard restore/replaced copy, deferred non-file DB), and
     `gateway_service/runtime.rs` (dashboard plist sweep, system-scope unit euid matching).
+  - `crates/cli/tests/release_packaging_cli.rs`: `release version/next-version/verify-candidate`,
+    `update --install-id`/`--set-channel` record + invalid-name exit 2, `release stamp` and
+    `verify-bootstrap` failure lines, read-only `release git-status`/`admission`, import
+    `--messaging-off` root+profile switching and `--keep-host` requirement, gateway
+    `--force-unit-path` refusal/repoint dry-run and `gateway migrate-legacy --dry-run --json`.
+  - New unit tests in `release_metadata.rs` (tag/version grammar, attempts/outstanding,
+    channel validation, install identity/channel config round-trip, stamp build shapes, version
+    info stamp/git/CalVer/unknown, bootstrap verification mismatches, external-builder stamping),
+    `release_verify.rs` (blockmap, ZIP owner-write, stamp provenance modes, codesign runner,
+    feed digest/references, candidate manifest receipts), `update_git.rs` (origin/fork parsing,
+    fetch failure classification, parked-branch assessment, detached rescue ref/prune, lockfile/EOL
+    cleanup, admission), `update_fleet.rs` (obligation path/arm/fallback/fields, unit/profile
+    matching, plan round-trip/reconciliation outcomes, fleet row classification),
+    `gateway_service/legacy.rs` (marker-guarded discovery, removal plan/apply, root guard,
+    conflict scopes), `backup_messaging_off.rs` (explicit/env activation, comment-preserving
+    switching, gateway-holder flags), `gateway_service/mod.rs` (`--force-unit-path` repoint).
   - Unit tests in `backup_archive.rs` (ZIP64 counts, mode/symlink metadata,
     member bounds), `backup_cmd.rs` (lock, oversized snapshot pruning),
     `backup_restore.rs` (quick restore OAuth merge/auth refusal), `gateway_service.rs`,
@@ -410,16 +510,15 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
 ## Known gaps / not ported yet
 
 - **Gateway service management**: `gateway setup` is non-interactive (no platform
-  setup wizard generation, no TTY consent prompt); `--system` does not enforce
-  root/euid or writable `/etc` preflight (the command fails at apply); systemd
-  linger auto-enable, unit refresh/repair on every start, `--force-unit-path`
-  repointing, legacy unit migration, launchd osascript Local Network wrapper and
-  deferred reload helpers, Windows UAC/elevated handoff, startup-fallback install
-  when `schtasks` is denied, and legacy launcher pruning are not ported; s6
-  registration uses a direct plan/apply instead of root-owned staging/skeleton
-  seeding and does not dispatch existing `gateway start|stop|restart` through s6
-  (pid-file lifecycle behavior is preserved). `gateway status` still reports the
-  manual pid-file gateway; installed-service status is shown by `gateway setup`.
+  setup wizard generation, no TTY consent prompt); systemd linger auto-enable, unit refresh/repair
+  on every start, legacy unit auto-removal during install (install now only warns; `migrate-legacy`
+  removes them), launchd osascript Local Network wrapper and deferred reload helpers, Windows
+  UAC/elevated handoff, startup-fallback install when `schtasks` is denied, and legacy launcher
+  pruning are not ported; s6 registration uses a direct plan/apply instead of root-owned
+  staging/skeleton seeding and does not dispatch existing `gateway start|stop|restart` through s6
+  (pid-file lifecycle behavior is preserved). `gateway status` still reports the manual pid-file
+  gateway; installed-service status is shown by `gateway setup`. `--system` preflight checks uid
+  only (no `/etc` writability probe), and dry-run still plans without root.
 - **Backup/restore**: memory-provider `_external/` paths are discovered from
   declarative plugin manifests, `memory.<provider>` config values and the
   `~/.<provider>` convention rather than executing Python `backup_paths()`;
@@ -428,8 +527,9 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
   restored files when a later file is refused; archives are still built/decoded
   in memory (bounded to 250k members, 8 GiB/member, 16 GiB expanded); restore
   does not implement full `--keep-host` replace semantics (destination-only
-  files/profiles/extra auth rows or comments are not deleted/rewritten, no undo
-  point/messaging-off/gateway-pause/revive), does not implement `--keep-host`
+  files/profiles/extra auth rows or comments are not deleted/rewritten, no undo point/messaging-off
+  gateway-pause/revive; `--messaging-off` now switches archive-carried/root-host and env-only
+  profile bots off but does not tombstone/remove profiles or fully implement undo/revive), does not implement `--keep-host`
   for whole-tree deletion, does not scan foreign DB holders or runtime-epoch
   floors (SQLite restore uses backup-API page copy + sidecar-cleaning atomic
   fallback and relies on the profile gateway.lock reservation), does not
@@ -450,7 +550,11 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
   `-m hermes_cli.uninstall` interpreter), shell rc cleanup remains textual, and
   default root `--full --yes` preserves `profiles/` unless `--remove-profiles`
   is explicit.
-- **Update/repair**: not a git source checkout/fleet updater; pre-update hook is
+- **Update/repair**: not a full git source checkout/fleet updater; bounded git
+  plumbing (`update_git.rs`) and fleet obligation/reconciliation/matrix
+  (`update_fleet.rs`) seams exist with injectable runners, admission refusals and read-only
+  `release git-status/fleet-status`, but no automatic git pull/checkout/stash/fork sync/fleet
+  restart drain loop; pre-update hook is
   quick snapshots + `VACUUM INTO` state.db emergency snapshots only (no full
   pre-update ZIP mode), sibling snapshots are best-effort; config migration hook
   runs the non-interactive migration without interactive required-key/new-option
@@ -464,8 +568,15 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
   re-staging or historical updater takeover; no git stash/branch/fleet
   verification; metadata schema is this port's injectable contract
   (version/channel/artifacts with sha256/size), not upstream's
-  release-channel/git protocol; SHA-256 only (no signature verification); default
-  install directory is the current executable's parent.
+  release-channel/git protocol; release tag/channel validation helpers and
+  `update.installs` channel records exist, but source-channel resolution/R2
+  channel reader/git release pinning are not ported; SHA-256 only (no
+  cryptographic signature verification beyond mac `codesign` verification
+  helper); default install directory is the current executable's parent.
+  Release artifact verification helpers cover blockmap/ZIP owner-write/codesign/
+  mac feed/stamp provenance/local candidate manifest receipts, but not full
+  candidate assembly/publishing, Windows MSIX bundle/AppInstaller parsing,
+  Termux deb extraction, R2 uploads or channel alias state.
 - **Verify**: no `detect_project_facts` command merge; no verification-evidence
   ledger; readiness poll is a minimal IPv4 HTTP probe; no streaming phase output;
   start teardown relies on Unix process-group kill (direct child fallback on

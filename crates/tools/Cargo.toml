@@ -8,6 +8,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Seam for a future embedded-Python backend; the host fails closed until a backend is linked.
+in-process-python = []
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
@@ -49,6 +54,7 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 
 [dev-dependencies]
 axum = "0.8"

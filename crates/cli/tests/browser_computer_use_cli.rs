@@ -169,6 +169,10 @@ fn computer_use_status_and_permissions_report_missing_driver() {
     let install = run(&["computer-use", "install"]);
     assert!(!install.status.success());
     assert!(String::from_utf8_lossy(&install.stderr).contains("not supported by this port yet"));
+
+    let doctor = run(&["computer-use", "doctor", "--json"]);
+    assert_eq!(doctor.status.code(), Some(2));
+    assert!(stdout(&doctor).contains("cua-driver: not installed"));
 }
 
 #[cfg(unix)]
@@ -213,4 +217,59 @@ esac
     assert_eq!(body["version"], "cua-driver 0.21.0");
     assert_eq!(body["ready"], true);
     assert_eq!(body["checks"][0]["label"], "display");
+}
+
+#[cfg(unix)]
+#[test]
+fn computer_use_doctor_drives_fake_driver_mcp_health_report() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    let script = temp.path().join("fake-cua-driver");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo "cua-driver 0.22.0" ;;
+  manifest) printf '%s' '{"binary_version":"0.22.0","mcp_invocation":{"command":"cua-driver","args":["mcp"]},"subcommands":[{"name":"mcp","args":[{"name":"--socket"},{"name":"--grant"}]},{"name":"serve","args":[{"name":"--socket"},{"name":"--permission-mode"},{"name":"--capability-manifest"},{"name":"--approve-capability-manifest"},{"name":"--embedded"}]},{"name":"stop","args":[{"name":"--socket"}]}]}' ;;
+  mcp)
+    IFS= read -r _line
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"cua-driver","version":"0.22.0"}}}'
+    IFS= read -r _line
+    IFS= read -r _line
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":[],"structuredContent":{"schema_version":"1","platform":"linux","driver_version":"0.22.0","overall":"ok","checks":[{"name":"platform_supported","status":"pass","message":"ok"}]}}}'
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_home = temp.path().join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .args(["computer-use", "doctor", "--json"])
+        .env("HERMES_CUA_DRIVER_CMD", &script)
+        .env("HOME", &fake_home)
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(body["overall"], "ok");
+    assert_eq!(body["platform"], "linux");
+    assert!(body.get("fallback").is_none());
+    assert_eq!(body["hermes_identity"]["cli_version"], "cua-driver 0.22.0");
+    assert_eq!(body["hermes_identity"]["version_mismatch"], false);
+    assert_eq!(body["checks"][0]["name"], "platform_supported");
 }

@@ -7,6 +7,7 @@ mod auth_cmd;
 mod backup_archive;
 mod backup_cmd;
 mod backup_external;
+mod backup_messaging_off;
 mod backup_restore;
 mod browser_cmd;
 mod bundles_cmd;
@@ -70,12 +71,14 @@ mod plugin_git;
 mod plugin_install;
 mod plugin_lifecycle;
 mod plugin_packs;
+mod plugin_pm;
 mod plugin_probe;
 mod plugin_scan;
 mod plugin_store;
 mod plugin_updates;
 mod plugin_validate;
 mod plugins_cmd;
+mod pm_cmd;
 mod profile_alias;
 mod profile_cmd;
 mod profile_info;
@@ -84,6 +87,9 @@ mod prompt;
 mod prompt_size;
 mod qmd_export;
 mod refresh_prompts;
+mod release_cmd;
+mod release_metadata;
+mod release_verify;
 mod save_transcript;
 mod secrets_cmd;
 mod security_cmd;
@@ -96,6 +102,7 @@ mod sessions_repair_prompts;
 mod sessions_retitle;
 mod setup_cmd;
 mod setup_terminal;
+mod skills_config_cmd;
 mod skills_hub_cmd;
 mod skills_opt;
 mod skills_tap;
@@ -113,6 +120,8 @@ mod uninstall_cmd;
 mod uninstall_gui;
 mod uninstall_windows;
 mod update_cmd;
+mod update_fleet;
+mod update_git;
 mod update_state_db;
 mod usage_cmd;
 mod vault_cmd;
@@ -123,7 +132,7 @@ mod worktree_cmd;
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -573,6 +582,9 @@ enum Action {
         /// Keep the host's root config sections, host-owned .env names and Nous sign-in rows.
         #[arg(long)]
         keep_host: bool,
+        /// With --keep-host: arrive with every messaging bot switched off (tokens kept).
+        #[arg(long)]
+        messaging_off: bool,
     },
     /// Remove Hermes profile data with safety guards and confirmation.
     Uninstall {
@@ -645,9 +657,20 @@ enum Action {
         /// Do not keep a pre-update backup of the replaced artifact.
         #[arg(long)]
         no_backup: bool,
+        /// Print this install's sha16 id and path and exit.
+        #[arg(long)]
+        install_id: bool,
+        /// Persist the update channel for this install in config.yaml and exit.
+        #[arg(long, value_name = "CHANNEL")]
+        set_channel: Option<String>,
         /// Emit machine-readable JSON where supported.
         #[arg(long)]
         json: bool,
+    },
+    /// Release metadata, stamps, versioning, artifact verification and update seams.
+    Release {
+        #[command(subcommand)]
+        action: ReleaseAction,
     },
     /// Detect a project's run recipe and smoke-test it.
     Verify {
@@ -715,6 +738,11 @@ enum Action {
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
+    },
+    /// Plan, install, remove, admit or verify Python dependencies through bounded PM.
+    Pm {
+        #[command(subcommand)]
+        action: pm_cmd::PmAction,
     },
     /// List, inspect, enable or disable installed plugins.
     Plugins {
@@ -994,12 +1022,27 @@ enum GatewayAction {
         /// Setup/installer step: install only with recorded consent or explicit options.
         #[arg(long)]
         if_missing: bool,
+        /// Repoint a service definition that pins another HERMES_HOME at this one.
+        #[arg(long)]
+        force_unit_path: bool,
         /// Override the detected service backend (used by dry-run/plan tests).
         #[arg(long, value_parser = ["systemd", "launchd", "windows", "s6"])]
         backend: Option<String>,
         /// User for a system-scope systemd unit.
         #[arg(long)]
         run_as_user: Option<String>,
+        /// Emit the plan/outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove legacy hermes.service units from pre-rename installs.
+    MigrateLegacy {
+        /// List what would be removed without doing it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
         /// Emit the plan/outcome as JSON.
         #[arg(long)]
         json: bool,
@@ -1046,6 +1089,194 @@ enum GatewayAction {
         #[arg(long)]
         run_as_user: Option<String>,
         /// Emit status/plan/outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum ReleaseAction {
+    /// Show resolved version identity (install stamp first, live git second).
+    Version {
+        /// Checkout/root to inspect (default: current directory).
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Include untracked files in the dirty probe.
+        #[arg(long)]
+        include_untracked: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate an install-stamp.json file for packaged builds.
+    Stamp {
+        /// Repository root used for provenance auto-detection.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Output path for install-stamp.json.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Who applies the next update (self/app-installer/electron-updater/external/microsoft-store).
+        #[arg(long)]
+        update_mechanism: String,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        dirty: bool,
+        #[arg(long)]
+        base_version: Option<String>,
+        #[arg(long)]
+        display_version: Option<String>,
+        #[arg(long)]
+        distance: Option<u64>,
+        #[arg(long)]
+        commit_date: Option<i64>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        distribution: Option<String>,
+        #[arg(long)]
+        runtime_dir: Option<String>,
+        /// Payload variant: bootstrap/bundled/light/store/runtime.
+        #[arg(long)]
+        payload: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        /// Override builtAt timestamp (default: current UTC time).
+        #[arg(long, hide = true)]
+        built_at: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify .hermes-bootstrap-complete against the installed checkout.
+    VerifyBootstrap {
+        #[arg(long)]
+        stamp: PathBuf,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        expect_commit: Option<String>,
+        #[arg(long)]
+        expect_branch: Option<String>,
+        #[arg(long)]
+        no_source_stamp: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rewrite external builder version files (nix/tauri/Cargo) under a tree.
+    StampBuilders {
+        #[arg(long)]
+        tree: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compute the next stable version from the published head.
+    NextVersion {
+        #[arg(long)]
+        published: Option<String>,
+        #[arg(long, default_value = "patch")]
+        bump: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a DMG blockmap covers the artifact size.
+    VerifyBlockmap {
+        #[arg(long)]
+        artifact: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a macOS app/DMG signature and print its Team ID.
+    VerifySigned {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        expected_team: Option<String>,
+        /// Use `codesign --verify --strict` (app bundle) instead of `--verbose=2` (DMG).
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a Squirrel.Mac update ZIP size and owner-write metadata.
+    VerifyUpdateZip {
+        #[arg(long)]
+        package: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a built package's install-stamp provenance.
+    VerifyStamp {
+        #[arg(long)]
+        stamp: PathBuf,
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        channel_request: Option<PathBuf>,
+        #[arg(long)]
+        legacy_commit_build: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a macOS update feed and its optional artifact entry.
+    VerifyMacFeed {
+        #[arg(long)]
+        feed: PathBuf,
+        #[arg(long)]
+        artifact: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a candidate release manifest and local file receipts.
+    VerifyCandidate {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        public_base: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only git/update preflight summary for a checkout.
+    GitStatus {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long, default_value = "main")]
+        target_branch: String,
+        #[arg(long)]
+        no_auto_switch: bool,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate the in-place update admission gate for an install tree.
+    Admission {
+        #[arg(long)]
+        project_root: PathBuf,
+        #[arg(long)]
+        home_root: Option<PathBuf>,
+        #[arg(long)]
+        managed_system: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only fleet version matrix from profile gateway_state.json files.
+    FleetStatus {
+        #[arg(long)]
+        state_root: PathBuf,
+        #[arg(long)]
+        expected_sha: Option<String>,
+        /// Comma-separated PIDs that were alive before the update.
+        #[arg(long)]
+        pre_restart_pids: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1774,6 +2005,53 @@ enum SkillsAction {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Browse all available Skills Hub skills, paginated (official first).
+    Browse {
+        #[arg(long, default_value_t = 1, allow_negative_numbers = true)]
+        page: i64,
+        #[arg(long = "size", default_value_t = 20, allow_negative_numbers = true)]
+        size: i64,
+        #[arg(long, default_value = "all")]
+        source: String,
+    },
+    /// List or toggle per-skill enablement, globally or for one platform.
+    Config {
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long = "enable")]
+        enable: Vec<String>,
+        #[arg(long = "disable")]
+        disable: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Publish a local skill to a registry (GitHub PR or ClawHub submission).
+    Publish {
+        skill_path: String,
+        #[arg(long = "to", default_value = "github")]
+        target: String,
+        #[arg(long, default_value = "")]
+        repo: String,
+    },
+    /// Export/import hub skill configuration and taps.
+    Snapshot {
+        #[command(subcommand)]
+        action: SkillsSnapshotAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillsSnapshotAction {
+    /// Export installed skills and taps to a file (use `-` for stdout).
+    Export { output: String },
+    /// Import taps and install skills from a snapshot file.
+    Import {
+        input: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1946,6 +2224,12 @@ enum PluginsAction {
         /// Exit non-zero when any error finding is reported.
         #[arg(long)]
         ci: bool,
+        /// Prepare declared Python dependencies through the bounded PM before probing.
+        #[arg(long)]
+        install_deps: bool,
+        /// Answer the Python dependency consent question non-interactively for doctor.
+        #[arg(long)]
+        yes_deps: bool,
     },
     /// Remove an installed plugin.
     #[command(visible_aliases = ["rm", "uninstall"])]
@@ -1993,7 +2277,7 @@ enum PluginsAction {
         /// Skip dependency consent (installs disabled).
         #[arg(long, conflicts_with = "yes_deps")]
         no_deps: bool,
-        /// Answer Python dependency consent yourself (Python dependency installation is not ported).
+        /// Answer Python dependency consent yourself (prepares declared Python deps through the bounded PM).
         #[arg(long, conflicts_with = "no_deps")]
         yes_deps: bool,
         /// Enable the plugin after install.
@@ -2013,6 +2297,9 @@ enum PluginsAction {
         /// Apply even when a security scan returns a caution verdict (one named plugin).
         #[arg(long, short = 'f')]
         force: bool,
+        /// Answer Python dependency consent for new/changed requirements on this update.
+        #[arg(long)]
+        yes_deps: bool,
     },
     /// Search the curated plugin catalog (local YAML directory or live JSON catalog).
     Search {
@@ -3420,6 +3707,7 @@ async fn run() -> Result<()> {
                     no_start_now,
                     no_start_on_login,
                     if_missing,
+                    force_unit_path,
                     backend,
                     run_as_user,
                     json,
@@ -3439,10 +3727,24 @@ async fn run() -> Result<()> {
                             no_start_now,
                             no_start_on_login,
                             if_missing,
+                            force_unit_path,
                             backend,
                             run_as_user,
                             json,
                         },
+                        &gateway_service::cli::real_runner(),
+                    )?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::MigrateLegacy { dry_run, yes, json }) => {
+                    let profile_name = gateway::selected_profile_name(&root);
+                    let code = gateway_service::cli::run_migrate_legacy(
+                        &root,
+                        profiles.state_root(),
+                        profile_name.as_deref(),
+                        &gateway_service::cli::MigrateLegacyCommand { dry_run, yes, json },
                         &gateway_service::cli::real_runner(),
                     )?;
                     if code != 0 {
@@ -4449,6 +4751,43 @@ async fn run() -> Result<()> {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_hub_cmd::repair_official(&root, &name, restore, yes)?;
             }
+            SkillsAction::Browse { page, size, source } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::browse(
+                    &root,
+                    usize::try_from(page.max(1)).unwrap_or(1),
+                    usize::try_from(size.max(1)).unwrap_or(20),
+                    &source,
+                )?;
+            }
+            SkillsAction::Config {
+                platform,
+                enable,
+                disable,
+                json,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_config_cmd::run(&root, platform.as_deref(), &enable, &disable, json)?;
+            }
+            SkillsAction::Publish {
+                skill_path,
+                target,
+                repo,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::publish(&root, &skill_path, &target, &repo)?;
+            }
+            SkillsAction::Snapshot { action } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                match action {
+                    SkillsSnapshotAction::Export { output } => {
+                        skills_hub_cmd::snapshot_export(&root, &output)?;
+                    }
+                    SkillsSnapshotAction::Import { input, force, yes } => {
+                        skills_hub_cmd::snapshot_import(&root, &input, force, yes)?;
+                    }
+                }
+            }
         },
         Action::Curator { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
@@ -4514,6 +4853,10 @@ async fn run() -> Result<()> {
                 std::process::exit(code);
             }
         }
+        Action::Pm { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            pm_cmd::run(&root, action)?;
+        }
         Action::Plugins { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             match action {
@@ -4539,8 +4882,19 @@ async fn run() -> Result<()> {
                 PluginsAction::TrustUpdateUrl { name } => {
                     plugins_cmd::trust_update_url(&root, &name)?
                 }
-                PluginsAction::Doctor { target, ci } => {
-                    if !plugins_cmd::doctor(&root, &target, ci)? {
+                PluginsAction::Doctor {
+                    target,
+                    ci,
+                    install_deps,
+                    yes_deps,
+                } => {
+                    if !plugins_cmd::doctor_with_options(
+                        &root,
+                        &target,
+                        ci,
+                        install_deps,
+                        yes_deps,
+                    )? {
                         std::process::exit(1);
                     }
                 }
@@ -4596,8 +4950,13 @@ async fn run() -> Result<()> {
                     no_deps,
                     yes_deps,
                 )?,
-                PluginsAction::Update { name, yes, force } => {
-                    if !plugins_cmd::update(&root, name.as_deref(), yes, force)? {
+                PluginsAction::Update {
+                    name,
+                    yes,
+                    force,
+                    yes_deps,
+                } => {
+                    if !plugins_cmd::update(&root, name.as_deref(), yes, force, yes_deps)? {
                         std::process::exit(1);
                     }
                 }
@@ -4970,6 +5329,7 @@ async fn run() -> Result<()> {
             force,
             dry_run,
             keep_host,
+            messaging_off,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
             backup_cmd::restore_with_options(
@@ -4979,6 +5339,7 @@ async fn run() -> Result<()> {
                     force,
                     dry_run,
                     keep_host,
+                    messaging_off,
                 },
             )?;
         }
@@ -5025,8 +5386,48 @@ async fn run() -> Result<()> {
             repair,
             force,
             no_backup,
+            install_id,
+            set_channel,
             json,
         } => {
+            let state_root = profiles.state_root().to_path_buf();
+            let install_root = install_dir
+                .clone()
+                .or_else(|| std::env::var_os("HERMES_INSTALL_ROOT").map(PathBuf::from))
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                })
+                .unwrap_or_else(|| state_root.clone());
+            if install_id {
+                println!("{}", release_metadata::install_key(&install_root));
+                return Ok(());
+            }
+            if let Some(channel) = set_channel {
+                match release_metadata::set_install_channel(&state_root, &install_root, &channel) {
+                    Ok(key) => {
+                        println!(
+                            "Update channel for {key}: {channel} ({})",
+                            install_root.display()
+                        );
+                        if channel == release_metadata::CHANNEL_CANARY {
+                            println!(
+                                "Canary builds can write forward-incompatible state. Back up your data before switching."
+                            );
+                        } else if channel == release_metadata::CHANNEL_STABLE {
+                            println!(
+                                "Switching to an older stable release may not read state written by canary. Back up your data first."
+                            );
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             let code = update_cmd::run(update_cmd::UpdateArgs {
                 state_root: cli.state_dir.clone().unwrap_or_default(),
                 check,
@@ -5045,6 +5446,159 @@ async fn run() -> Result<()> {
                 json,
             })
             .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Action::Release { action } => {
+            let code = match action {
+                ReleaseAction::Version {
+                    root,
+                    include_untracked,
+                    json,
+                } => release_cmd::version(&root, include_untracked, json)?,
+                ReleaseAction::Stamp {
+                    root,
+                    output,
+                    update_mechanism,
+                    commit,
+                    branch,
+                    dirty,
+                    base_version,
+                    display_version,
+                    distance,
+                    commit_date,
+                    source,
+                    distribution,
+                    runtime_dir,
+                    payload,
+                    tag,
+                    built_at,
+                    json,
+                } => {
+                    let input =
+                        release_metadata::cli_stamp_input(release_metadata::StampCliOptions {
+                            update_mechanism,
+                            commit,
+                            branch,
+                            dirty: dirty.then_some(true),
+                            base_version,
+                            display_version,
+                            distance,
+                            commit_date,
+                            source,
+                            distribution,
+                            runtime_dir,
+                            payload_variant: payload,
+                            payload_tag: tag,
+                            built_at,
+                        });
+                    release_cmd::stamp(&root, &output, &input, json)?
+                }
+                ReleaseAction::VerifyBootstrap {
+                    stamp,
+                    repo,
+                    expect_commit,
+                    expect_branch,
+                    no_source_stamp,
+                    json,
+                } => release_cmd::verify_bootstrap(
+                    &stamp,
+                    &repo,
+                    expect_commit.as_deref(),
+                    expect_branch.as_deref(),
+                    no_source_stamp,
+                    json,
+                )?,
+                ReleaseAction::StampBuilders {
+                    tree,
+                    version,
+                    json,
+                } => release_cmd::stamp_builders(&tree, &version, json)?,
+                ReleaseAction::NextVersion {
+                    published,
+                    bump,
+                    json,
+                } => release_cmd::next_version(published.as_deref(), &bump, json)?,
+                ReleaseAction::VerifyBlockmap { artifact, json } => {
+                    release_cmd::verify_blockmap(&artifact, json)?
+                }
+                ReleaseAction::VerifySigned {
+                    path,
+                    expected_team,
+                    strict,
+                    json,
+                } => release_cmd::verify_signed(&path, expected_team.as_deref(), strict, json)?,
+                ReleaseAction::VerifyUpdateZip { package, json } => {
+                    release_cmd::verify_update_zip(&package, json)?
+                }
+                ReleaseAction::VerifyStamp {
+                    stamp,
+                    tag,
+                    commit,
+                    channel_request,
+                    legacy_commit_build,
+                    json,
+                } => release_cmd::verify_stamp_provenance(
+                    &stamp,
+                    &tag,
+                    &commit,
+                    channel_request.as_deref(),
+                    legacy_commit_build,
+                    json,
+                )?,
+                ReleaseAction::VerifyMacFeed {
+                    feed,
+                    artifact,
+                    json,
+                } => release_cmd::verify_mac_feed(&feed, artifact.as_deref(), json)?,
+                ReleaseAction::VerifyCandidate {
+                    manifest,
+                    root,
+                    public_base,
+                    json,
+                } => release_cmd::verify_candidate(&manifest, &root, &public_base, json)?,
+                ReleaseAction::GitStatus {
+                    repo,
+                    target_branch,
+                    no_auto_switch,
+                    home,
+                    json,
+                } => release_cmd::git_status(
+                    &repo,
+                    &target_branch,
+                    !no_auto_switch,
+                    home.as_deref(),
+                    json,
+                )?,
+                ReleaseAction::Admission {
+                    project_root,
+                    home_root,
+                    managed_system,
+                    json,
+                } => release_cmd::admission(
+                    &project_root,
+                    home_root.as_deref(),
+                    managed_system.as_deref(),
+                    json,
+                )?,
+                ReleaseAction::FleetStatus {
+                    state_root,
+                    expected_sha,
+                    pre_restart_pids,
+                    json,
+                } => {
+                    let pids: Vec<u32> = pre_restart_pids
+                        .as_deref()
+                        .map(|raw| {
+                            raw.split(',')
+                                .filter_map(|part| part.trim().parse::<u32>().ok())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    release_cmd::fleet_status(&state_root, expected_sha.as_deref(), &pids, json)?
+                }
+            };
             if code != 0 {
                 std::process::exit(code);
             }

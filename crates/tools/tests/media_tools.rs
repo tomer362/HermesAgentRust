@@ -25,7 +25,9 @@ use hermes_tools::media_providers::{
 };
 use hermes_tools::registry::{self, Toolset};
 use hermes_tools::speech::{TextToSpeech, TranscribeAudio};
+use hermes_tools::speech_tags::SpeechTagRewriter;
 use hermes_tools::video_generate::VideoGenerate;
+use hermes_tools::video_xai::{XaiVideoAction, XaiVideoTool};
 use hermes_tools::vision_analyze::VisionAnalyze;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -2144,4 +2146,446 @@ async fn vision_task_max_tokens_is_forwarded_on_every_wire_shape() {
         body_json(&calls.lock().unwrap()[2])["generationConfig"]["maxOutputTokens"],
         88
     );
+}
+
+#[tokio::test]
+async fn managed_krea_gateway_payload_and_fal_fallback_with_fake_api() {
+    let (base, calls) = serve_dynamic(|call, _base| {
+        if call.path == "/generate/image/krea/krea-3" {
+            let body = body_json(call);
+            assert_eq!(header(call, "authorization"), "Bearer nous-token");
+            assert!(!header(call, "x-idempotency-key").is_empty());
+            if body["prompt"] == "fallback" {
+                return (
+                    429,
+                    json!({"error": {"message": "shared key concurrency cap"}}).to_string(),
+                    "application/json",
+                );
+            }
+            assert_eq!(body["prompt"], "a cat");
+            assert_eq!(body["aspect_ratio"], "16:9");
+            assert_eq!(body["resolution"], "1K");
+            assert_eq!(body["thinking_mode"], "fast");
+            return (
+                200,
+                json!({"job_id": "kjob-1"}).to_string(),
+                "application/json",
+            );
+        }
+        if call.path == "/jobs/kjob-1" {
+            assert_eq!(header(call, "authorization"), "Bearer nous-token");
+            return (
+                200,
+                json!({
+                    "status": "completed",
+                    "result": {"urls": ["https://cdn.test/krea.png"]},
+                    "completed_at": "2026-01-01T00:00:00Z"
+                })
+                .to_string(),
+                "application/json",
+            );
+        }
+        if call.path == "/fal-ai/flux-2/klein/9b" {
+            let body = body_json(call);
+            assert_eq!(header(call, "authorization"), "Key nous-token");
+            assert_eq!(body["prompt"], "fallback");
+            return (
+                200,
+                json!({"images": [{"url": "https://cdn.test/fal-fallback.png"}]}).to_string(),
+                "application/json",
+            );
+        }
+        (404, "not found".to_owned(), "text/plain")
+    })
+    .await;
+    let fixture = Fixture::new(
+        "image_gen:\n  provider: nous\n  model: krea-3\n  krea:\n    fallback_to_fal: true\n",
+    );
+    fixture.env("TOOL_GATEWAY_USER_TOKEN", "nous-token");
+    fixture.env("KREA_GATEWAY_URL", &base);
+    fixture.env("FAL_QUEUE_GATEWAY_URL", &base);
+    let tool = ImageGenerate::new(&fixture.profile);
+    let value = parse(
+        &tool
+            .invoke(&json!({"prompt": "a cat", "aspect_ratio": "landscape"}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "krea");
+    assert_eq!(value["image"], "https://cdn.test/krea.png");
+    assert_eq!(value["job_id"], "kjob-1");
+    assert_eq!(value["model"], "krea-3");
+    assert_eq!(value["managed"], true);
+
+    let fallback = parse(&tool.invoke(&json!({"prompt": "fallback"})).await);
+    assert_eq!(fallback["success"], true, "{fallback}");
+    assert_eq!(fallback["provider"], "fal");
+    assert_eq!(fallback["model"], "fal-ai/flux-2/klein/9b");
+    assert_eq!(fallback["image"], "https://cdn.test/fal-fallback.png");
+    assert_eq!(fallback["fallback_from"], "krea");
+    assert!(
+        fallback["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("Krea gateway rejected"),
+        "{fallback}"
+    );
+    assert!(
+        fallback["note"]
+            .as_str()
+            .unwrap()
+            .contains("Krea was unavailable"),
+        "{fallback}"
+    );
+
+    let disabled = Fixture::new(
+        "image_gen:\n  provider: nous\n  model: krea-3\n  krea:\n    fallback_to_fal: false\n",
+    );
+    disabled.env("TOOL_GATEWAY_USER_TOKEN", "nous-token");
+    disabled.env("KREA_GATEWAY_URL", &base);
+    disabled.env("FAL_QUEUE_GATEWAY_URL", &base);
+    let tool = ImageGenerate::new(&disabled.profile);
+    let before_fal = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.path.starts_with("/fal-ai/"))
+        .count();
+    let value = parse(&tool.invoke(&json!({"prompt": "fallback"})).await);
+    assert_eq!(value["success"], false, "{value}");
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("Nous Subscription Krea gateway rejected 'krea-3'"),
+        "{value}"
+    );
+    let after_fal = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.path.starts_with("/fal-ai/"))
+        .count();
+    assert_eq!(before_fal, after_fal, "fallback disabled must not call FAL");
+}
+
+#[tokio::test]
+async fn local_tts_stt_runtime_seams_and_xai_tag_rewrite_fallbacks() {
+    let runner = FakeRunner::new(|command| {
+        if let Some(out_dir) = arg_value(command, "--outdir=") {
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&out_dir).join("transcript.txt"),
+                "local whisper transcript",
+            )
+            .unwrap();
+            return Ok(CommandOutput::default());
+        }
+        if let Some(output) = arg_value(command, "--out=") {
+            std::fs::write(output, b"local-runtime-audio").unwrap();
+            return Ok(CommandOutput::default());
+        }
+        Ok(CommandOutput::default())
+    });
+    let fixture = Fixture::new(
+        "tts:\n  provider: piper\n  piper:\n    command: \"fake-piper --out={output_path} --text={text} --voice={voice}\"\n    voice: en_US-lessac-medium\n",
+    );
+    let output = fixture.profile.join("piper.mp3");
+    let tts = TextToSpeech::new(&fixture.profile).with_command_runner(Arc::new(runner.clone()));
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello local", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "piper");
+    assert_eq!(std::fs::read(&output).unwrap(), b"local-runtime-audio");
+    let command = runner.commands().last().unwrap().clone();
+    assert!(command.contains("--voice=en_US-lessac-medium"), "{command}");
+    assert!(command.contains("--text="), "{command}");
+    assert!(command.contains("hello local"), "{command}");
+    assert!(
+        !command.contains(&output.display().to_string()),
+        "{command}"
+    );
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        "tts:\n  provider: neutts\n  neutts:\n    command: \"fake-neutts --out={output_path} --text-file={text_path} --ref-audio={ref_audio} --model={model}\"\n    model: local-neutts-model\n",
+    )
+    .unwrap();
+    let output = fixture.profile.join("neutts.wav");
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello neutts", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "neutts");
+    let command = runner.commands().last().unwrap().clone();
+    assert!(command.contains("--model=local-neutts-model"), "{command}");
+    assert!(command.contains("input.txt"), "{command}");
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        "tts:\n  provider: kittentts\n  kittentts:\n    command: \"fake-kitten --out={output_path} --voice={voice} --speed={speed}\"\n    voice: Jasper\n",
+    )
+    .unwrap();
+    let output = fixture.profile.join("kitten.mp3");
+    let value = parse(
+        &tts.invoke(&json!({"text": "hi kitten", "speed": 1.25, "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "kittentts");
+    assert!(runner.commands().last().unwrap().contains("--voice=Jasper"));
+
+    // A missing local runtime command is an honest actionable error, not a network fallback.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        "tts:\n  provider: piper\n",
+    )
+    .unwrap();
+    let value = parse(
+        &tts.invoke(&json!({"text": "hi", "output_path": fixture.profile.join("missing.mp3").display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], false, "{value}");
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("tts.piper.command"),
+        "{value}"
+    );
+
+    // Local STT runtime configured through stt.local.command (no HERMES_LOCAL_STT_COMMAND env).
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        "stt:\n  provider: local\n  local:\n    command: \"fake-whisper --in={input_path} --outdir={output_dir} --lang={language} --model={model}\"\n    model: base\n",
+    )
+    .unwrap();
+    let audio = fixture.write_file("local.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    let stt = TranscribeAudio::new(&fixture.profile).with_command_runner(Arc::new(runner.clone()));
+    let value = parse(
+        &stt.invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "local whisper transcript");
+    assert_eq!(value["provider"], "local_command");
+    let command = runner.commands().last().unwrap().clone();
+    assert!(command.contains("--lang=en"), "{command}");
+    assert!(command.contains("--model=base"), "{command}");
+
+    // xAI auto speech tags go through the injectable rewriter, with local fallback on empty reply.
+    let (base, calls) = serve(|call| {
+        assert_eq!(call.path, "/tts");
+        assert_eq!(header(call, "authorization"), "Bearer xai-tts-key");
+        (200, "xai-audio".to_owned(), "audio/mpeg")
+    })
+    .await;
+    let tag_fixture = Fixture::new(&format!(
+        "tts:\n  provider: xai\n  xai:\n    base_url: {base}\n    auto_speech_tags: true\n"
+    ));
+    tag_fixture.env("XAI_API_KEY", "xai-tts-key");
+    struct RecordingRewriter {
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+        reply: &'static str,
+    }
+    #[async_trait]
+    impl SpeechTagRewriter for RecordingRewriter {
+        async fn rewrite(&self, system_prompt: &str, user_prompt: &str, _fallback: &str) -> String {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((system_prompt.to_owned(), user_prompt.to_owned()));
+            self.reply.to_owned()
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tts =
+        TextToSpeech::new(&tag_fixture.profile).with_tag_rewriter(Arc::new(RecordingRewriter {
+            seen: Arc::clone(&seen),
+            reply: "rewritten [laugh] script",
+        }));
+    let output = tag_fixture.profile.join("tagged.mp3");
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello tags", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"xai-audio");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.contains("xAI /v1/tts"), "{}", seen[0].0);
+        assert!(seen[0].1.contains("hello tags"), "{}", seen[0].1);
+    }
+    assert_eq!(
+        body_json(&calls.lock().unwrap()[0])["text"],
+        "rewritten [laugh] script"
+    );
+    let fallback_tts =
+        TextToSpeech::new(&tag_fixture.profile).with_tag_rewriter(Arc::new(RecordingRewriter {
+            seen: Arc::new(Mutex::new(Vec::new())),
+            reply: "",
+        }));
+    let output = tag_fixture.profile.join("tagged-fallback.mp3");
+    let value = parse(
+        &fallback_tts
+            .invoke(&json!({"text": "First sentence here. More words.", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    let text = body_json(&calls.lock().unwrap()[1])["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(text.contains("[pause]"), "{text}");
+    assert!(text.contains("First sentence here."), "{text}");
+}
+
+#[tokio::test]
+async fn xai_video_edit_and_extend_tools_loopback_shapes_and_validation() {
+    let (base, calls) = serve(|call| {
+        assert_eq!(header(call, "authorization"), "Bearer xai-video-key");
+        if call.method == "POST" {
+            assert!(!header(call, "x-idempotency-key").is_empty());
+        }
+        if call.path == "/videos/edits" {
+            let body = body_json(call);
+            assert_eq!(body["prompt"], "make it brighter");
+            assert_eq!(body["model"], "grok-imagine-video");
+            assert_eq!(body["video"]["url"], "https://cdn.test/source.mp4");
+            assert!(body.get("duration").is_none(), "{body}");
+            return (
+                200,
+                json!({"request_id": "edit-1"}).to_string(),
+                "application/json",
+            );
+        }
+        if call.path == "/videos/extensions" {
+            let body = body_json(call);
+            assert_eq!(body["prompt"], "continue the scene");
+            assert_eq!(body["video"]["url"], "https://cdn.test/source.mp4");
+            assert_eq!(body["duration"], 10);
+            return (
+                200,
+                json!({"request_id": "extend-1"}).to_string(),
+                "application/json",
+            );
+        }
+        if call.path == "/videos/edit-1" {
+            return (
+                200,
+                json!({
+                    "status": "done",
+                    "model": "grok-imagine-video",
+                    "video": {"url": "https://cdn.test/edit.mp4", "duration": 8}
+                })
+                .to_string(),
+                "application/json",
+            );
+        }
+        if call.path == "/videos/extend-1" {
+            return (
+                200,
+                json!({
+                    "status": "done",
+                    "video": {"url": "https://cdn.test/extend.mp4", "duration": 10}
+                })
+                .to_string(),
+                "application/json",
+            );
+        }
+        if call.path == "/videos/edits-bool" {
+            return (404, "not found".to_owned(), "text/plain");
+        }
+        (404, "not found".to_owned(), "text/plain")
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "video_gen:\n  provider: xai\n  model: grok-imagine-video\n  xai:\n    base_url: {base}\n"
+    ));
+    fixture.env("XAI_API_KEY", "xai-video-key");
+    let edit = XaiVideoTool::new(&fixture.profile, XaiVideoAction::Edit);
+    let value = parse(
+        &edit
+            .invoke(
+                &json!({"prompt": "make it brighter", "video_url": "https://cdn.test/source.mp4"}),
+            )
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["operation"], "edit");
+    assert_eq!(value["modality"], "edit");
+    assert_eq!(value["video"], "https://cdn.test/edit.mp4");
+    assert_eq!(value["request_id"], "edit-1");
+    assert_eq!(value["provider"], "xai");
+
+    let extend = XaiVideoTool::new(&fixture.profile, XaiVideoAction::Extend);
+    let value = parse(
+        &extend
+            .invoke(&json!({
+                "prompt": "continue the scene",
+                "video_url": "https://cdn.test/source.mp4",
+                "duration": 99
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["operation"], "extend");
+    assert_eq!(value["video"], "https://cdn.test/extend.mp4");
+    assert_eq!(value["duration"], 10);
+    // The raw response duration and reported fields are preserved; poll used the edit id once.
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.method == "POST")
+            .count(),
+        2
+    );
+
+    for (arguments, needle) in [
+        (
+            json!({"video_url": "https://cdn.test/source.mp4"}),
+            "prompt is required",
+        ),
+        (
+            json!({"prompt": "x", "video_url": "ftp://cdn.test/source.mp4"}),
+            "video_url must be a public HTTPS MP4 URL",
+        ),
+    ] {
+        let raw = edit.invoke(&arguments).await;
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        assert!(value["error"].as_str().unwrap().contains(needle), "{value}");
+    }
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "video_gen:\n  provider: fal\n  model: pixverse-v6\n  xai:\n    base_url: {base}\n"
+        ),
+    )
+    .unwrap();
+    let value = parse(
+        &edit
+            .invoke(&json!({"prompt": "x", "video_url": "https://cdn.test/source.mp4"}))
+            .await,
+    );
+    assert_eq!(value["success"], false, "{value}");
+    assert_eq!(value["error_type"], "provider_not_configured");
+    let tools = Tools::new(false, &[Toolset::VIDEO_GEN], None, &fixture.profile);
+    assert!(!tools.has_tool("xai_video_edit"));
+    assert!(!tools.has_tool("xai_video_extend"));
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!("video_gen:\n  provider: xai\n  model: grok-imagine-video\n  xai:\n    base_url: {base}\n"),
+    )
+    .unwrap();
+    let tools = Tools::new(false, &[Toolset::VIDEO_GEN], None, &fixture.profile);
+    assert!(tools.has_tool("xai_video_edit"));
+    assert!(tools.has_tool("xai_video_extend"));
+    assert_eq!(registry::toolset_of("xai_video_edit"), Some("video_gen"));
 }

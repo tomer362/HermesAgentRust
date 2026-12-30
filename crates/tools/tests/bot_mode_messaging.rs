@@ -868,3 +868,65 @@ async fn react_to_message_defaults_to_profile_sqlite_store() {
     assert_eq!(retracted["success"], true, "{retracted}");
     assert_eq!(retracted["reactions"], json!([]));
 }
+
+#[tokio::test]
+async fn bot_chain_hop_cap_and_human_exemption_through_message_agent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = managed_install(
+        &temp.path().join(".hermes"),
+        &["researcher", "scribe", "qa"],
+    );
+    fs::write(
+        root.join("config.yaml"),
+        "gateway:\n  bot_loop_guard:\n    max_hops: 2\n",
+    )
+    .unwrap();
+    let roster = roster_for(&root, &["researcher", "scribe", "qa"], &[]);
+    let local = Arc::new(RecordingLocal::settled("done"));
+    let runtime = Arc::new(
+        BotModeRuntime::new(Arc::new(FakeClock::new(8000.0)))
+            .with_roster_source(Arc::new(StaticRoster(roster.clone())))
+            .with_local_transport(local.clone()),
+    );
+    let mut ctx = context(&root);
+    ctx.turn_author = Some(hermes_tools::messaging::author::TurnAuthor {
+        id: "bot:researcher".to_owned(),
+        name: "researcher".to_owned(),
+        is_bot: true,
+        hops: Some(1),
+        origin: None,
+    });
+    let tool = tool_with_runtime(ctx, Arc::clone(&runtime));
+    let first = invoke(&tool, json!({"target": "scribe", "message": "one"})).await;
+    assert_eq!(first["status"], "queued", "{first}");
+    let second = invoke(&tool, json!({"target": "qa", "message": "two"})).await;
+    assert!(
+        second["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("max_hops"),
+        "{second}"
+    );
+    let requests = local.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].author.hops, Some(2));
+
+    // A human turn is not subject to the bot hop cap and may send twice.
+    fs::write(
+        root.join("config.yaml"),
+        "gateway:\n  bot_loop_guard:\n    max_hops: 1\n",
+    )
+    .unwrap();
+    let local2 = Arc::new(RecordingLocal::settled("done"));
+    let runtime2 = Arc::new(
+        BotModeRuntime::new(Arc::new(FakeClock::new(9000.0)))
+            .with_roster_source(Arc::new(StaticRoster(roster)))
+            .with_local_transport(local2.clone()),
+    );
+    let tool = tool_with_runtime(context(&root), runtime2);
+    let a = invoke(&tool, json!({"target": "scribe", "message": "status?"})).await;
+    assert_eq!(a["status"], "queued", "{a}");
+    let b = invoke(&tool, json!({"target": "qa", "message": "status?"})).await;
+    assert_eq!(b["status"], "queued", "{b}");
+    assert_eq!(local2.requests.lock().unwrap().len(), 2);
+}

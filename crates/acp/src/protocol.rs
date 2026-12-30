@@ -16,6 +16,18 @@ pub const CONTENT_INVALID: i32 = -32602;
 /// ACP authentication required error code (some clients special-case it).
 pub const AUTH_REQUIRED: i32 = -32000;
 
+/// Stable error `data.kind` discriminators. Clients can branch on these without parsing prose.
+pub const ERROR_KIND_UNSUPPORTED_METHOD: &str = "unsupported_method";
+pub const ERROR_KIND_SESSION_BUSY: &str = "session_busy";
+pub const ERROR_KIND_SESSION_NOT_FOUND: &str = "session_not_found";
+pub const ERROR_KIND_TERMINAL_UNAVAILABLE: &str = "terminal_unavailable";
+pub const ERROR_KIND_TERMINAL_TIMEOUT: &str = "terminal_timeout";
+
+/// Build an ACP JSON-RPC error carrying a stable typed `data.kind` discriminator.
+pub fn acp_typed_error(code: i32, kind: &str, message: impl Into<String>) -> RpcError {
+    RpcError::new(code, message).with_data(json!({ "kind": kind }))
+}
+
 pub fn acp_success(id: Value, result: Value) -> Value {
     success_response(id, result)
 }
@@ -41,6 +53,28 @@ pub fn acp_method_not_found(method: &str) -> RpcError {
         METHOD_NOT_FOUND,
         format!("method not found: {method} (ACP method is not supported by this server)"),
     )
+    .with_data(json!({
+        "kind": ERROR_KIND_UNSUPPORTED_METHOD,
+        "method": method,
+        "surface": "agent",
+    }))
+}
+
+/// Typed client-side unsupported server request error (`-32601` + `data.kind`).
+pub fn acp_client_method_not_found(method: &str) -> RpcError {
+    RpcError::new(
+        METHOD_NOT_FOUND,
+        format!("method not found: {method} (ACP client method is not supported by Hermes yet)"),
+    )
+    .with_data(json!({
+        "kind": ERROR_KIND_UNSUPPORTED_METHOD,
+        "method": method,
+        "surface": "client",
+    }))
+}
+
+pub fn acp_session_busy(message: impl Into<String>) -> RpcError {
+    acp_typed_error(-32000, ERROR_KIND_SESSION_BUSY, message)
 }
 
 pub fn normalize_acp_request(value: &Value) -> Result<RpcRequest, Value> {

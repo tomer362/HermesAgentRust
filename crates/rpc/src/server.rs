@@ -155,7 +155,11 @@ fn groups_changed_rooms(
         | "groups.retry"
         | "groups.discard"
         | "groups.approve"
-        | "groups.peer.register" => Some(from_params()),
+        | "groups.peer.register"
+        | "groups.replicate" => Some(from_params()),
+        "groups.promote" | "groups.demote" => {
+            Some(from_pointer("/room/room_id").or_else(from_params))
+        }
         "groups.driver" => {
             let action = param_string(params, "action");
             if !matches!(
@@ -7531,6 +7535,7 @@ impl RpcServer {
                 reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
                 steer,
                 prompts,
+                mcp_servers: Vec::new(),
             },
             cancel,
         ))
@@ -7909,6 +7914,7 @@ impl RpcServer {
             reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
             steer,
             prompts,
+            mcp_servers: Vec::new(),
         };
         let server = self.clone();
         let session_for_task = Arc::clone(&session);
@@ -8167,6 +8173,7 @@ impl RpcServer {
                     .then_some(state.reasoning_effort.clone()),
                 steer,
                 prompts,
+                mcp_servers: Vec::new(),
             },
             cancel,
         ))
@@ -8332,6 +8339,7 @@ impl RpcServer {
                     .then_some(state.reasoning_effort.clone()),
                 steer,
                 prompts,
+                mcp_servers: Vec::new(),
             },
             cancel,
         ))

@@ -81,7 +81,7 @@ fn served_profile(state: &GatewayState) -> String {
         .unwrap_or_else(|| "default".to_owned())
 }
 
-fn room_grant_token(headers: &HeaderMap) -> String {
+pub(super) fn room_grant_token(headers: &HeaderMap) -> String {
     let Some(value) = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())

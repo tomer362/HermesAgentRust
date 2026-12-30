@@ -401,12 +401,19 @@ impl OutboundWebhookDispatcher {
         let worker_queue_root = queue_root.clone();
         tokio::spawn(async move {
             while let Some(queued) = receiver.recv().await {
-                let _ =
+                let outcome =
                     deliver_with_client(&worker_client, &queued.delivery, queued.secret.as_deref())
                         .await;
                 if let (Some(id), Some(root)) = (queued.queue_id, worker_queue_root.as_deref()) {
                     let queue = hermes_sqlite::SqliteOutboundWebhookQueue::open(root);
-                    let _ = queue.delete(id);
+                    if outcome_is_terminal(&outcome) {
+                        let _ = queue.delete(id);
+                    } else if let Some(error) = outcome.error.as_deref() {
+                        eprintln!(
+                            "[outbound_webhook] delivery failed after {} attempts for {} — retained for restart drain: {error}",
+                            outcome.attempts, outcome.url
+                        );
+                    }
                 }
                 worker_pending.fetch_sub(1, Ordering::SeqCst);
                 worker_notify.notify_waiters();
@@ -605,6 +612,17 @@ impl OutboundWebhookDispatcher {
     }
 }
 
+/// Whether a failed outbound delivery is final for the durable queue (terminal 3xx/4xx except
+/// retryable 408/425/429). Transport failures and 5xx stay queued so the next process redrains
+/// them; successful deliveries delete the row. 3xx redirects are final because redirects are
+/// deliberately refused.
+pub fn outcome_is_terminal(outcome: &DeliveryOutcome) -> bool {
+    outcome.success
+        || outcome.status.is_some_and(|status| {
+            (300..500).contains(&status) && !matches!(status, 408 | 425 | 429)
+        })
+}
+
 /// Drain every registered dispatcher (process-exit hook; bounded by the caller's timeout).
 pub async fn flush_registered() {
     let dispatchers: Vec<Arc<OutboundWebhookDispatcher>> = {
@@ -680,5 +698,34 @@ pub async fn deliver_with_client(
         status: last_status,
         attempts: MAX_DELIVERY_ATTEMPTS,
         error: Some(last_error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(success: bool, status: Option<u16>) -> DeliveryOutcome {
+        DeliveryOutcome {
+            url: "http://127.0.0.1/hook".to_owned(),
+            label: "audit".to_owned(),
+            event: "post_tool_call".to_owned(),
+            success,
+            status,
+            attempts: 2,
+            error: (!success).then(|| "failed".to_owned()),
+        }
+    }
+
+    #[test]
+    fn failed_transport_and_5xx_stay_queued_while_4xx_is_terminal() {
+        assert!(outcome_is_terminal(&outcome(true, Some(200))));
+        assert!(outcome_is_terminal(&outcome(false, Some(302))));
+        assert!(outcome_is_terminal(&outcome(false, Some(400))));
+        assert!(outcome_is_terminal(&outcome(false, Some(404))));
+        assert!(!outcome_is_terminal(&outcome(false, Some(408))));
+        assert!(!outcome_is_terminal(&outcome(false, Some(429))));
+        assert!(!outcome_is_terminal(&outcome(false, Some(503))));
+        assert!(!outcome_is_terminal(&outcome(false, None)));
     }
 }

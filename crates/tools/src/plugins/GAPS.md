@@ -100,6 +100,44 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
     Hermes imports/monkeypatching/direct registry calls, unsupported/skipped ctx methods,
     degraded hooks, model-provider `create_client`, ctx methods). `hermes plugins validate`
     reports it as informational `isolation` JSON/text output like upstream.
+- **Bounded Python dependency admission and PM** (`plugins::pm`): reads effective plugin
+  Python declarations (manifest `python_dependencies`/`pip_dependencies` or authored
+  `pyproject.toml` `[project].dependencies`, `requires-python`, `python_runtime: external`),
+  refuses direct URLs/paths/editable specs/control characters, ignores `hermes-agent` self
+  references, warns on missing upper bounds and checks `requires-python`; exposes deterministic
+  `plan/install/remove/admit/verify` over a profile-local environment (`<profile>/pm/venv`) with
+  an injectable `PmRunner`, fail-closed confirmation (`--yes`/`confirmed`), offline/network gate
+  (`--offline`/`HERMES_PM_OFFLINE`/`plugins.pm.offline`, `PIP_NO_INDEX=1`), a scrubbed
+  environment (safe OS vars, isolated pip config/cache, no ambient credentials), bounded
+  process-group timeouts and durable state (`<profile>/pm/state.json`). The external plugin worker
+  prefers the profile PM interpreter when the environment exists. `plugins install --yes-deps`,
+  `plugins update --yes-deps`, `plugins doctor --install-deps/--yes-deps` and `hermes pm
+  plan|install|remove|admit|verify` wire admission/consent gates; non-interactive refusal keeps
+  the plugin installed but disabled.
+- **Object-taking provider registrars and ctx state/event surfaces** (`worker_entry.py` +
+  `host.rs`): `register_image_gen_provider`, `video_gen`, `web_search`, `browser`,
+  `terminal_environment`, `secret_source`, `tts`, `transcription`, `delegation`,
+  `context_engine`, `context_reference` and `memory_provider` accept live provider objects in
+  the worker, return host-validated `PluginObjectProviderRegistration` descriptors (kind, name,
+  type, bounded method table, simple attributes) with built-in/cross-plugin collision checks, and
+  can be invoked through the bidirectional `provider_call` protocol
+  (`PluginHost::call_object_provider`). `ctx.state` provides host-backed durable JSON
+  (`state_get`/`state_set`/`state_delete`/`state_keys`, `<profile>/plugin-data/<plugin>/state.json`,
+  256 KiB cap, atomic writes); `ctx.subscribe`/`ctx.emit` plus `PluginHost::emit_event` provide a
+  bounded in-worker event bus; unsupported ctx methods fail with explicit reasons and
+  `register_cli_command` is a warned no-op like upstream's host boundary.
+- **Process-group cleanup and timeout-disable semantics**: the external plugin worker and shell
+  hooks run in their own Unix process group (`process_group(0)`) and timeout/shutdown cleanup
+  signals SIGTERM then SIGKILL to the group (Windows hard kill uses `taskkill /T /F`), reaping
+  descendants; `plugins.load_timeout_seconds: 0` and `plugins.hook_callback_timeout: 0` disable
+  their deadlines (negative values keep defaults, positive values clamp to 600s), while worker
+  start/handshake and tool call deadlines remain bounded.
+- **Explicit in-process Python refusal seam** (`plugins::in_process`): `plugins.in_process.enabled:
+  true` explicitly requests in-process Python. With no embedded interpreter backend this fails
+  closed with an error diagnostic and executes no plugin code (never silently downgrading to the
+  external worker); the `in-process-python` crate feature and safe-env/protocol constants define
+  the seam for a future embedding backend. The default discovery-only `in_process` behavior is
+  unchanged.
 - **Tool registration policy and dispatcher bridge**: provider-safe names, built-in name/alias
   reservation with `override=True` + `tools.override` capability grant (or legacy
   `allow_tool_override: true`), optional per-plugin allowlist, duplicate/cross-plugin collision
@@ -195,50 +233,60 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
 
 ## Gaps (not ported / intentionally bounded)
 
-- **In-process Python plugins**: no Python embedding in the Rust process. `plugins.isolation:
-  in_process` records discovered manifests but does not execute Python plugins; only `host` does.
-  Bundled Python plugins and their Rust equivalents are not loaded through this runtime. Project
-  and entry-point discovery seams exist in the host; `hermes plugins list` includes entry-point
-  metadata but not project plugins.
-- **Full bidirectional host protocol**: provider object proxies, class/ABC adaptation, callable
-  references, `ctx.state`, `ctx.llm`, session RPC, `spawn_task`, `call_mcp`, message injection,
-  cards and approval transports are not implemented; the worker rejects their `ctx` attributes
-  with a clear error. `ctx.dispatch_tool` supports hosted plugin tools or an injected
-  `HostToolDispatch` native seam; no production host currently installs a native
-  dispatcher (the seam is tested), and `tool_execution`/`llm_execution` middleware plus
-  `llm_request` middleware application to provider request bodies remain host APIs without a
-  native provider call site (`tool_request` middleware is applied by the native turn loop).
+- **In-process Python plugins**: no Python embedding in the Rust process. Default
+  `plugins.isolation: in_process` records discovered manifests but does not execute Python
+  plugins; an explicit `plugins.in_process.enabled: true` request is refused with an error
+  diagnostic (see `plugins::in_process`), and only `host` executes plugins. A future embedding
+  backend would have to implement the documented safe-env/protocol seam. Bundled Python plugins
+  and their Rust equivalents are not loaded through this runtime. Project and entry-point
+  discovery seams exist in the host; `hermes plugins list` includes entry-point metadata but not
+  project plugins.
+- **Full bidirectional host protocol**: object providers are registered as validated descriptors
+  and can be invoked through `PluginHost::call_object_provider`, and `ctx.state`/events work, but
+  class/ABC adaptation and direct wiring of plugin provider objects into the native media/web/
+  browser/secret/memory/delegation registries are not implemented; callable references, `ctx.llm`,
+  `ctx.set_config`, session RPC, `spawn_task`, `call_mcp`, message injection, cards and approval
+  transports are not implemented; the worker rejects unsupported `ctx` attributes with a clear
+  error. `ctx.dispatch_tool` supports hosted plugin tools or an injected `HostToolDispatch` native
+  seam; no production host currently installs a native dispatcher (the seam is tested), and
+  `tool_execution`/`llm_execution` middleware plus `llm_request` middleware application to
+  provider request bodies remain host APIs without a native provider call site (`tool_request`
+  middleware is applied by the native turn loop).
 - **Other PluginContext registration surfaces**: system prompt callable session-info evaluation
   (callables are evaluated at load with an empty mapping), session env resolvers, locales,
-  event bus `emit`/`subscribe`, object-taking provider registrars (image/video/web/browser/TTS/
-  STT/memory/context engine/delegation/secret source/terminal env), dashboard APIs, CLI commands
-  (`register_cli_command`), portable package skills/MCP adaptation and
-  `register_automation_blueprint` remain unported. Ported registration surfaces include
-  `register_redaction_patterns`/`redact_text`, `register_auxiliary_task`, `register_system_prompt_section`,
-  middleware, commands, skills, providers and `ctx.get_config`/`ctx.dispatch_tool`. Plugin static
-  isolation audit is line-based (no Python AST) and cannot report unparseable Python files like
-  upstream's SyntaxError note; unload cleanup of redaction patterns runs at host shutdown
-  (per-plugin unload is not exposed by this bounded host API).
+  dashboard APIs, CLI commands (`register_cli_command` is a warned no-op in the host), portable
+  package skills/MCP adaptation and `register_automation_blueprint` remain unported. Ported
+  registration surfaces include redaction patterns, `register_auxiliary_task`,
+  `register_system_prompt_section`, middleware, commands, skills, data providers, object provider
+  descriptors, `ctx.state`/events and `ctx.get_config`/`ctx.dispatch_tool`. Plugin static isolation
+  audit is line-based (no Python AST) and cannot report unparseable Python files like upstream's
+  SyntaxError note; unload cleanup of redaction patterns runs at host shutdown (per-plugin unload
+  is not exposed by this bounded host API).
 - **Hook integration coverage**: the native `run_turn` loop fires the documented pre/post tool,
   pre/post LLM-turn and session hooks through `TurnHooks`, and CLI/gateway/RPC/ACP turns load
   `ProfileHookRuntime` (plugin host + shell hooks) into their model routes. Gateway messaging
   lifecycle hooks (`pre_gateway_dispatch`, `post_gateway_admission`, `pre_command`,
-  `on_session_reset`/`on_session_finalize`, `agent_loop_stopped`) and RPC lifecycle hooks
+  `on_session_reset`/`on_session_finalize`, `agent_loop_stopped`), RPC lifecycle hooks
   (`on_session_open`, `pre_command`, `on_session_finalize`, `on_session_delete`,
-  `agent_loop_stopped`) are wired; remaining hooks such as API-request, streaming,
+  `agent_loop_stopped`) and ACP lifecycle hooks (`on_session_open` on
+  new/load/resume/fork, `pre_command` for local slash commands, `on_session_finalize` on
+  disconnect) are wired; remaining hooks such as API-request, streaming,
   gateway platform-event, approval, kanban, cron, auxiliary-call, `pre_verify` transforms and
   `transform_terminal_output`/`transform_llm_output` are not wired (host dispatch can be called
   directly). Gateway API server turns load the runtime per turn while the messaging runner
   shares one lazily; shell hooks have no 30-second live config/allowlist sync and
   `--accept-hooks` auto-consent is process-local (not persisted to the allowlist). Desktop is
   covered through the RPC `ProfileBackend` seam; there is no standalone desktop shell host.
-- **Python dependency installation/admission and package manager** (`pm/*`), full upstream
-  security scanner patterns, capability consent UI, auto-update gateway cadence/auto-apply
-  ticks beyond the boot pass, full upstream scanner context heuristics, a default remote catalog
-  URL, in-process Python plugins and acquisition/installation of Python dependencies remain gaps
-  (details in `docs/parity/PLUGINS_CLI_PARITY.md`; `plugins doctor` now reports unsatisfied
-  requirements, but installation is still not ported). `plugins install --yes-deps` is still
-  refused. The catalog live cache/TTL/backoff, gzip response cap and newer-pin merge are implemented via
+- **Python dependency installation/admission and package manager** (`pm/*`): the bounded native
+  subset (declaration admission, plan/install/remove/admit/verify over `<profile>/pm/venv`,
+  profile-local state, offline/confirmation/safe-env gates, pip-based commands) is implemented;
+  upstream uv workspace members/generation environments, core lock closure/`uv.lock` sync,
+  plugin package installs from `pyproject.toml`, Node sidecar `npm ci`, PyPI mirror/release-age
+  policy, eviction/rollback generations and PM receipts/doctor/gc/update/bundle remain gaps.
+  Full upstream security scanner patterns, capability consent UI, auto-update gateway
+  cadence/auto-apply ticks beyond the boot pass, full upstream scanner context heuristics, a
+  default remote catalog URL remain gaps (details in `docs/parity/PLUGINS_CLI_PARITY.md`). The
+  catalog live cache/TTL/backoff, gzip response cap and newer-pin merge are implemented via
   `HERMES_PLUGIN_CATALOG_URL`; the core-override/private-import audits are bounded static
   analyzers rather than a Python AST. Project plugins (`HERMES_ENABLE_PROJECT_PLUGINS=1`) are
   now listed and override user plugins by key.
@@ -250,11 +298,13 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   host at load time (port policy; upstream's manifest parser only recognizes the field and gates
   catalogs on it).
 - **OS isolation/sandboxing**: the worker receives a filtered env and can run under a configured
-  launcher prefix, but this crate does not create a container/seccomp/namespace sandbox, and
-  process-group termination is not forced (child kill + kill_on_drop only).
-- **Timeouts**: `plugins.load_timeout_seconds <= 0` and `plugins.hook_callback_timeout <= 0`
-  (upstream disable/thread-bypass semantics) fall back to bounded defaults instead of becoming
-  unbounded.
+  launcher prefix; worker/shell-hook/PM cleanup now terminates Unix process groups (SIGTERM then
+  SIGKILL) and Windows hard kills use `taskkill /T /F`, but this crate still does not create a
+  container/seccomp/namespace sandbox.
+- **Timeouts**: `plugins.load_timeout_seconds: 0` and `plugins.hook_callback_timeout: 0` disable
+  the request/callback deadline (negative values keep defaults, positive values clamp to 600s);
+  tool calls, worker start/handshake and PM commands remain bounded by their own deadlines.
+  Invalid/negative timeout values silently fall back to defaults in this bounded port.
 - **CLI presentation**: existing `hermes plugins` list/show/enable/disable/config/capabilities/
   validate/idle-tasks behavior is preserved; host status reporting and `Runs in:` lines are not
   added to `plugins show`.

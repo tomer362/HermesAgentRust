@@ -59,7 +59,7 @@ use crate::desktop_ui::{DesktopBackend, DesktopTool, NoDesktop};
 use crate::execute_code::ExecuteCode;
 use crate::image_generate::ImageGenerate;
 use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
-use crate::kanban_goal::GoalJudge;
+use crate::kanban_goal::{GoalJudge, ProductionGoalJudge};
 use crate::lsp::LspService;
 use crate::media_providers::{EnvManagedGateway, ManagedGateway, MediaProviderRegistry};
 use crate::memory_provider::{
@@ -79,6 +79,7 @@ use crate::speech::{TextToSpeech, TranscribeAudio};
 use crate::terminal::{self, Terminal, background::Registry, process};
 use crate::tool_names::invalid_tool_name_error;
 use crate::video_generate::VideoGenerate;
+use crate::video_xai::XaiVideoTool;
 use crate::vision_analyze::VisionAnalyze;
 use crate::web::{self, Web};
 use crate::write_file::ApprovalContext;
@@ -262,6 +263,7 @@ pub enum Tool {
     VideoAnalyze(Arc<VisionAnalyze>),
     ImageGenerate(Arc<ImageGenerate>),
     VideoGenerate(Arc<VideoGenerate>),
+    VideoXai(Arc<XaiVideoTool>),
     TextToSpeech(Arc<TextToSpeech>),
     TranscribeAudio(Arc<TranscribeAudio>),
     SkillsList(Arc<SkillsTool>),
@@ -310,6 +312,7 @@ impl Tool {
             Self::VideoAnalyze(_) => crate::vision_analyze::VIDEO_TOOL,
             Self::ImageGenerate(_) => crate::image_generate::TOOL,
             Self::VideoGenerate(_) => crate::video_generate::TOOL,
+            Self::VideoXai(tool) => tool.action.name(),
             Self::TextToSpeech(_) => crate::speech::TTS_TOOL,
             Self::TranscribeAudio(_) => crate::speech::TRANSCRIBE_TOOL,
             Self::SkillsList(_) => skills_tool::LIST_TOOL,
@@ -346,6 +349,7 @@ impl Tool {
             Self::VideoAnalyze(_) => VisionAnalyze::video_definition(),
             Self::ImageGenerate(image) => image.definition(),
             Self::VideoGenerate(video) => video.definition(),
+            Self::VideoXai(tool) => tool.definition(),
             Self::TextToSpeech(tts) => tts.definition(),
             Self::TranscribeAudio(_) => TranscribeAudio::definition(),
             Self::SkillsList(_) => skills_tool::list_definition(),
@@ -397,6 +401,14 @@ impl Tool {
 /// Upstream `SKILLS_GUIDANCE`, offered with `skill_manage`.
 pub const SKILLS_GUIDANCE: &str =
     "When you work out a non-trivial workflow, record it with skill_manage for future reuse.";
+
+/// Upstream `HERMES_AGENT_HELP_GUIDANCE`: injected only when `skill_view` exists and the
+/// `hermes-agent` skill is present in the rendered index.
+pub const HERMES_AGENT_HELP_GUIDANCE: &str = "For help with Hermes Agent itself — configuring, setting up, using, extending, or troubleshooting it — or to understand your own features, tools, or capabilities, the documentation at https://hermes-agent.nousresearch.com/docs is your authoritative reference and always holds the latest, most up-to-date information. The `hermes-agent` skill has the actual commands and proven workflows — load it with skill_view(name='hermes-agent') before configuring, modifying, or troubleshooting Hermes so you don't guess or invent workarounds.";
+
+/// Upstream `HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS`: no dangling `skill_view()` pointer when
+/// skills are unavailable or `hermes-agent` is not installed.
+pub const HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS: &str = "For help with Hermes Agent itself — configuring, setting up, using, extending, or troubleshooting it — or to understand your own features, tools, or capabilities, the documentation at https://hermes-agent.nousresearch.com/docs is the authoritative reference and always holds the latest, most up-to-date information. Point the user there (or read it yourself if you have a way to fetch web content).";
 
 /// Code identity stored with a `tools[]` pin, like upstream `tool_snapshot.tool_pin_version`.
 /// A pin written by the same code keeps its per-tool definition bytes; another code identity
@@ -895,9 +907,12 @@ impl Tools {
                 {
                     let mut tool =
                         KanbanTool::new(kind, self.profile.clone(), self.kanban_context.clone());
-                    if let Some(judge) = self.kanban_goal_judge.clone() {
-                        tool.goal_judge = judge;
-                    }
+                    tool.goal_judge = self.kanban_goal_judge.clone().unwrap_or_else(|| {
+                        Arc::new(ProductionGoalJudge::new(
+                            &self.profile,
+                            self.session_id.clone(),
+                        ))
+                    });
                     self.tools.push(Tool::Kanban(Arc::new(tool)));
                 }
             }
@@ -1787,26 +1802,48 @@ impl Tools {
         self.assemble_system_prompt(soul, self.memory_blocks())
     }
 
+    fn hermes_help_guidance(&self, skills_prompt: Option<&str>) -> &'static str {
+        let has_skill_view = self.selected(skills_tool::VIEW_TOOL).is_some();
+        let has_hermes_agent =
+            skills_prompt.is_some_and(|prompt| prompt.contains("- hermes-agent:"));
+        if has_skill_view && has_hermes_agent {
+            HERMES_AGENT_HELP_GUIDANCE
+        } else {
+            HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
+        }
+    }
+
     fn assemble_system_prompt(
         &self,
         soul: Option<String>,
         memory_blocks: Option<String>,
     ) -> Option<String> {
+        let skills_prompt = self.skills_index();
+        let help_guidance = self.hermes_help_guidance(skills_prompt.as_deref());
         let memory_blocks = join_prompt(memory_blocks, self.memory_provider_prompt_block());
         let base = join_prompt(
             join_prompt(
-                join_prompt(soul, self.memory_guidance()),
-                self.skills_index(),
+                join_prompt(
+                    join_prompt(soul, Some(help_guidance.to_owned())),
+                    self.memory_guidance(),
+                ),
+                skills_prompt,
             ),
             memory_blocks,
         );
         join_prompt(base, self.identity.trailer()).filter(|prompt| !prompt.is_empty())
     }
 
-    /// The stable prefix of [`Self::system_prompt`] (persona and guidance, ahead of the volatile
-    /// skills index and memory blocks) used for an early prompt-cache breakpoint.
+    /// The stable prefix of [`Self::system_prompt`] (persona, help guidance and tool guidance,
+    /// ahead of the volatile skills index and memory blocks) used for an early prompt-cache
+    /// breakpoint.
     pub fn static_system_prefix(&self, soul: Option<&str>) -> Option<String> {
-        join_prompt(soul.map(str::to_owned), self.memory_guidance())
+        let skills_prompt = self.skills_index();
+        let help_guidance = self.hermes_help_guidance(skills_prompt.as_deref());
+        join_prompt(
+            join_prompt(soul.map(str::to_owned), Some(help_guidance.to_owned())),
+            self.memory_guidance(),
+        )
     }
 
     /// The `## Skills` index, offered only with a skills tool. Upstream places it before
@@ -2233,7 +2270,10 @@ impl ToolDispatcher for Tools {
             // Paid generation calls and local audio writes own their side-effect policy;
             // checkpoint them as external so a crash mid-call is reported as unknown, not
             // replayed into a duplicate paid job.
-            Tool::ImageGenerate(_) | Tool::VideoGenerate(_) | Tool::TextToSpeech(_) => {
+            Tool::ImageGenerate(_)
+            | Tool::VideoGenerate(_)
+            | Tool::VideoXai(_)
+            | Tool::TextToSpeech(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
             }
             // Local reads of profile files: a replay only repeats the read.
@@ -2360,6 +2400,7 @@ impl ToolDispatcher for Tools {
                 | Tool::DelegateTask(_)
                 | Tool::ImageGenerate(_)
                 | Tool::VideoGenerate(_)
+                | Tool::VideoXai(_)
                 | Tool::TextToSpeech(_),
             ) => ApprovalDecision::Approved,
             Some(Tool::Clarify(_) | Tool::SessionSearch(_)) => ApprovalDecision::Unavailable,
@@ -2603,6 +2644,7 @@ impl Tools {
             Some(Tool::VideoAnalyze(vision)) => Ok(vision.invoke_video(&call.arguments).await),
             Some(Tool::ImageGenerate(image)) => Ok(image.invoke(&call.arguments).await),
             Some(Tool::VideoGenerate(video)) => Ok(video.invoke(&call.arguments).await),
+            Some(Tool::VideoXai(tool)) => Ok(tool.invoke(&call.arguments).await),
             Some(Tool::TextToSpeech(tts)) => Ok(tts.invoke(&call.arguments).await),
             Some(Tool::TranscribeAudio(transcribe)) => Ok(transcribe.invoke(&call.arguments).await),
             Some(Tool::SkillsList(skills)) => Ok(skills.list(&call.arguments)),
@@ -2858,6 +2900,53 @@ mod tests {
         let persisted = outcome.persist.expect("legacy pin upgrades");
         assert_eq!(persisted["version"], TOOL_PIN_VERSION);
         assert_eq!(persisted["tools"][0], fresh[1]);
+    }
+
+    #[test]
+    fn hermes_agent_help_guidance_selects_skill_pointer_only_when_installed_and_offered() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path();
+        std::fs::create_dir_all(profile.join("skills/hermes-agent")).unwrap();
+        std::fs::write(
+            profile.join("skills/hermes-agent/SKILL.md"),
+            "---\nname: hermes-agent\ndescription: Hermes operating manual.\n---\nGuide.\n",
+        )
+        .unwrap();
+        let tools = Tools::new(false, &[Toolset::SKILLS], None, profile);
+        let prompt = tools.system_prompt(None).unwrap();
+        assert!(prompt.contains(HERMES_AGENT_HELP_GUIDANCE), "{prompt}");
+        assert!(
+            prompt.contains("skill_view(name='hermes-agent')"),
+            "{prompt}"
+        );
+        let prefix = tools.static_system_prefix(None).unwrap();
+        assert!(prefix.contains(HERMES_AGENT_HELP_GUIDANCE), "{prefix}");
+
+        // Missing hermes-agent skill -> no dangling skill_view pointer.
+        let empty = tempfile::tempdir().unwrap();
+        let without_skill = Tools::new(false, &[Toolset::SKILLS], None, empty.path())
+            .system_prompt(None)
+            .unwrap();
+        assert!(
+            without_skill.contains(HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS),
+            "{without_skill}"
+        );
+        assert!(
+            !without_skill.contains("skill_view(name='hermes-agent')"),
+            "{without_skill}"
+        );
+        // No skills toolset -> no-skills variant even in a profile that has the manual.
+        let without_tools = Tools::new(false, &[Toolset::TODO], None, profile)
+            .system_prompt(None)
+            .unwrap();
+        assert!(
+            without_tools.contains(HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS),
+            "{without_tools}"
+        );
+        assert!(
+            !without_tools.contains("load it with skill_view(name='hermes-agent')"),
+            "{without_tools}"
+        );
     }
 
     #[test]

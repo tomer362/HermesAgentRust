@@ -29,6 +29,16 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
   install policy, `content_hash`; skill-only credential rules (Hermes `.env` load and
   model-provider key reads upgraded to high); opt-in Python AST-style audit for dynamic
   import/attribute access with lexer-validated syntax.
+- **Curator delete/lock/ownership and audit edges**: pins resolve by bare name, directory name
+  and exact relative path; lock preflight checks every mutating action/batch op with strict
+  sidecar fail-closed only for autonomous passes; background delete guard treats nested external/
+  project paths as externally owned and refuses pinned/unmanaged/hub/bundled/external records;
+  archive uses the skill directory name for timestamp collisions and refuses pins keyed by either
+  name; restore searches nested legacy archive layouts and falls back to frontmatter names;
+  audit ledger complete-package capture/rollback fills missing support files from the newest
+  curator backup for delete/archive/purge (including historical hollow entries), and background
+  write scan baselines key findings on full source lines + severity/file/pattern instead of
+  truncated match text.
 - **Usage and audit ledger** (`crates/tools/src/skill_usage.rs`,
   `crates/tools/src/skill_ledger.rs`): `.usage.json` sidecar with atomic writes,
   cross-process/thread locking, strict reads for lock guards, counters, `created_by`
@@ -98,6 +108,9 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
   upstream variants are simplified by hand (root-rm temp exemptions, SQL exec exemption,
   sudo event names, provider-key read list is static). Secrets metadata is the static
   credential/exfiltration finding subset rather than the external NVIDIA SkillEvaluator binary.
+  Python source decoding uses a bounded lexical cookie decoder (utf-7/latin-1/cp1252/utf-16)
+  instead of the full `tokenize` module; scan-baseline aliases/hardlinks are approximated by
+  whole-skill path scope rather than inode-level alias discovery.
 - External skill roots are read through the same no-follow scanning and foreground
   mutations work in place; background review may improve but never delete them.
 
@@ -121,3 +134,7 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
   post_curator_run plugin hook; hub install/search/audit/uninstall/check/bundled sync/reset/
   external listing; follow-up remote/project/opt tests are listed in
   `SKILLS_REMOTE_PROJECT_PARITY.md`.
+- Added depth tests: `skills_usage.rs` archive collision/recursive restore/pin-by-dir-name,
+  `skill_ledger.rs` complete-package fill from curator backup, `skills_sync.rs` category
+  descriptions/orphan backup/manifest provenance and `skills_sync/ops.rs` external deferral plus
+  leftover-link refusal, `crates/cli/tests/skills_depth.rs` config/browse/snapshot/publish.

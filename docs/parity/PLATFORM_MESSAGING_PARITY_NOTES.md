@@ -871,6 +871,9 @@ are tracked in `docs/parity/PLATFORM_EXTENSIONS_GAPS.md` and `docs/parity/GATEWA
 ### Shared approval (`crates/gateway/src/approval.rs`)
 - `format_approval_deadline` and `ApprovalCard::deadline_line` share the timeout wording between
   native Discord/Slack cards and the typed text fallback.
+- Durable pending-approval projections, identical-request coalescing and `approval_actor`
+  admin/slash-policy + `approvers_only` checks are implemented across messaging, Discord, Slack
+  and Telegram resolution (`docs/parity/GATEWAY_APPROVAL_PARITY.md`).
 
 ## Tests
 - Deterministic loopback/fake-API/fake-clock tests for Discord model picker drill-down/partition/
@@ -882,5 +885,179 @@ are tracked in `docs/parity/PLATFORM_EXTENSIONS_GAPS.md` and `docs/parity/GATEWA
 - Discord model-picker expensive-model confirmation, plan/usage labels beyond `model_labels`, and
   `approvals.discord_prompt_timeout` UI timers remain open (shared approval registry timeout still
   retires cards).
-- Slash-confirm decisions remain local-only; durable approval projections/coalescing/denial
-  breakers and voice-channel playback remain open as listed in the platform docs.
+- Slash-confirm decisions remain local-only; denial breakers, durable live-waiter reattachment
+  and voice-channel playback remain open as listed in the platform docs.
+
+---
+
+# Remaining gateway platform adapters depth slice (WhatsApp bridge, LINE, SimpleX, BlueBubbles, Buzz, Photon, Raft, A2A, MS Graph)
+
+Bounded port of the remaining platform adapter cores from the documented platform gaps at
+upstream `403e2102`. Existing Telegram/Matrix/Signal/WhatsApp Cloud/Google Chat/Teams/IRC/ntfy/
+Discord/Slack adapters and tests are preserved. New modules are registered in
+`PlatformRegistry::with_builtin`, accepted through `GatewaySettings` `gateway.<name>` shorthand,
+selected by `serve::platform_enabled` from config-only credential blocks, included in delivery
+target parsing/ledger target lists, CLI dump/status env detection and cron/dashboard delivery
+platform lists.
+
+## WhatsApp bridge (`crates/gateway/src/whatsapp_bridge.rs`, platform id `whatsapp`)
+- Config parsing from `platforms.whatsapp` / `whatsapp` with `WHATSAPP_*` env fallbacks: bridge
+  host/port/url, persisted per-session `.bridge-token` (atomic 0600 file, minimum length, rotation
+  helper), session/profile root, DM/group policy (`pairing`/`allowlist`/`disabled`/`open`),
+  allowlists (config presence wins over env), group policy/allowlist, mention/free-response settings,
+  read receipts, reply prefix/mode, poll interval and health timeout.
+- Authenticated loopback bridge IPC: fresh-challenge `/auth-proof` HMAC-SHA256 proof check before
+  any bearer is sent, then bearer `/health`; a wrong-proof/foreign listener fails closed. Polling
+  `GET /messages` with a deterministic `poll_once` seam; bridge HTTP sends/edit/media/poll/typing/
+  read/chat-info with error-kind classification and token redaction.
+- WhatsApp behavior: JID/device/LID normalization and mention-JID validation, broadcast/newsletter
+  drops, WhatsApp markdown conversion (code/fence protected, bold/italic/strike/headers/links),
+  reply-prefix-aware chunking/continuation ids, reply-to first chunk, owner-reply prefix, quoted
+  media cache-root allowlisting, media policy validation on outbound files, native clarify polls
+  with text fallback and read receipts for admitted messages.
+
+## LINE (`crates/gateway/src/line.rs`)
+- Config/env parsing (`LINE_CHANNEL_ACCESS_TOKEN`, `LINE_CHANNEL_SECRET`, host/port/path,
+  `LINE_PUBLIC_URL` and tunable API/data bases for loopback tests, three allowlists, slow-response
+  copy/threshold, body cap).
+- HMAC-SHA256 base64 `X-Line-Signature` verification (constant-time, refuses empty secret),
+  1 MiB body cap, health endpoint, authenticated short-lived `/line/media/<token>/<name>` server
+  restricted to profile/temp roots, webhook event dedup, self-userId filtering, users/groups/rooms
+  allowlist gate.
+- Inbound text/image/video/audio/file/sticker/location normalization with media download through
+  the data API and profile cache; reply-token stash (50 s TTL) preferred over Push, five-bubble
+  batching, markdown stripping preserving URLs and 4500-char chunking; RequestCache
+  PENDING→READY→DELIVERED/ERROR state machine, Template Buttons postback builder and chat-bound
+  postback delivery with Push fallback; loading indicator (DM only) and prefix-derived chat info.
+- Gaps: automatic slow-response timer/typing heartbeat, reply-token platform lock/multiplex profile
+  prefixes, dual-stack default bind, outbound video preview image generation, live gateway approval
+  waiters from postback buttons.
+
+## SimpleX (`crates/gateway/src/simplex.rs`)
+- Config/env parsing (`SIMPLEX_WS_URL`, auto-accept, group allowlist, message/chunk and command
+  timeout, extra allowlist fields).
+- WebSocket client to the `simplex-chat` daemon with JSON command writes, correlation replies,
+  bounded echo corr-id tracking, contact-request auto-accept (`/accept`), direct/group
+  `/freceive` authorization, deferred voice/file transfer tracking (`rcvFileComplete`), structured
+  `/_send @id|#group json ...` text/media/voice/image commands, file existence checks and
+  `MEDIA:` tag extraction.
+- Gaps: reconnect loop/health monitor, text debounce batching, image PNG/thumbnail conversion,
+  Text/JSON echo correlation replies for fire-and-forget text, attachment rate-limit pacing and
+  contact/group directory formatting parity.
+
+## BlueBubbles (`crates/gateway/src/bluebubbles.rs`)
+- Config/env parsing and URL normalization, password-exact semantics (whitespace-only unset),
+  webhook listener with query/header password constant-time auth, JSON + form-encoded payload
+  parsing, health endpoint, ping/server-info connect probe, webhook register/reuse/unregister.
+- Inbound normalization: nested/list/message payload records, self/tapback filtering, mention
+  patterns and leading-mention cleaning, group gate before attachment download, authorized-only
+  attachment download into the profile media cache (closed image/audio extension maps), quoted
+  reply metadata, read receipts for authorized senders, private-API typing/read actions.
+- Outbound: paragraph splitting + 4000-char chunking, strict chatIdentifier/identifier → GUID
+  resolution (never participant-only matches, bounded LRU, no negative caching), private-API reply
+  fields, multipart attachment upload (voice `isAudioMessage`), media policy validation, error
+  redaction.
+- Gaps: Webhook restart/replay sweeps, voice-memo spoken-wake-word transcription gate, outbound
+  tapbacks, server contact cache expiry, auto-read timing.
+
+## Buzz (`crates/gateway/src/buzz.rs`, `buzz/nostr.rs`)
+- Nostr identity primitives: bech32 npub/nsec encode/decode with checksum validation, BIP-340
+  Schnorr signing (matched to the official vector 0), NIP-42 AUTH event builder with optional
+  owner-attestation tag, user-ref normalization; central authz now matches npub allowlist entries
+  to hex senders.
+- Config/env resolution (env precedence, credentials-file fallback, auth-tag validation, CLI path
+  discovery with bounded subprocess env), CLI JSON plumbing, connect identity/channel discovery and
+  history seeding, poll sweep seam + poll loop, NIP-42 WebSocket transport with AUTH/OK handling,
+  REQ subscriptions for chat + forum kinds (9/45001/45003) and membership events, CLOSED restricted
+  channel handling, reconnect backoff.
+- Inbound NIP-10 parent/thread-root anchoring, p-tag/name/npub/hex mention addressing, reply-to-own
+  wakeups, DM latch, allowlist/reaction-only filtering, imeta parsing (https/size/digest/filename
+  bounds), origin+integrity checked attachment caching, mixed-kind document semantics, CLI send
+  retry ladder (mention drift, unresolved presentation mention, self mention), reply-mode off/thread
+  routing, edit/delete/reaction commands, local media uploads with policy checks.
+- Gaps: durable per-channel cursor persistence, relay-media localization through the CLI `media
+  get`, display-name/member TTL caches, WebSocket discovery loop, standalone cron sender, orphan
+  process ownership locks.
+
+## Photon (`crates/gateway/src/photon.rs`)
+- Config/env parsing (project creds, sidecar bind/port/url/token, allowlists, mention patterns,
+  markdown/reactions switches, profile root, max inline attachment/message sizes), E.164 helper.
+- Sidecar NDJSON inbound stream with auth header, reconnect backoff, message-id dedup window,
+  reply unwrapping/sent-text quote fallback, own-message reaction routing, read/receipt drop,
+  poll votes, rich-link preview suppression, group mention gating and mixed group normalization,
+  inline base64 attachment/voice decoding into the profile cache with size caps.
+- Outbound sidecar calls `/send` (markdown vs plain/URL stripping, truncation),
+  `/send-richlink` with failure fallback, `/send-attachment` with policy validation, `/send-poll`
+  clarify with text fallback, `/typing` cooldown/stop, `/react`/`/unreact`, processing lifecycle
+  👀→👍/👎 when enabled, structured retryable/permanent error classification, sent-text/ID caches.
+- Gaps: Node sidecar spawning/supervision/dependency install, device-code dashboard login CLI and
+  auth.json persistence, U+FFFC attachment wait window, relay-media/message effects.
+
+## Raft (`crates/gateway/src/raft.rs`)
+- Config/env parsing, auto-generated bridge token when unset (blank token never authorizes),
+  loopback HTTP endpoints: public `/health`, token-authenticated `/wake` (content-free recursive
+  validation, size cap, invalid JSON/payload errors, not-ready 503, delivery-id extraction, fixed
+  wake prompt event), `/activity` (strict allowed-field/schema/scalar/duration/boolean/content
+  validation, truncation) and `/activity/drain` (`max` clamp, dropped counter, drain schema),
+  bounded at-most-once queue.
+- Gaps: spawning/terminating the `raft agent bridge` child process, host session/tool telemetry
+  hooks, scope-aware `RAFT_PROFILE` resolution and orphan-process supervision.
+
+## A2A (`crates/gateway/src/a2a.rs`, `a2a/protocol.rs`, `a2a/security.rs`)
+- Config/env parsing (bearer/per-peer tokens, trusted peers, allow-all, requested/bind host
+  safety, port, agent name/description/toolsets, public URL, push secret, reply timeout, ping-pong
+  cap, rate limit, private callback opt-in).
+- A2A v1.0 protocol helpers: Agent Card (supportedInterfaces, capabilities, bearer security),
+  toolsets→skills, JSON-RPC result/error framing, SendMessage response wrapping, Task/Message/SSE
+  builders, v1/v0.3 part text extraction, scoped in-memory TaskStore with push-config CRUD, orphan
+  sweep, TurnTracker, sliding-window RateLimiter, Metrics.
+- Security: no-token loopback bind, token + explicit host remote bind, constant-time peer/shared
+  auth, trusted-peer fail-closed gate, browser-origin POST refusal in localhost mode, inbound
+  injection defanging + privacy framing, outbound credential/email redaction, HMAC push signature
+  (Python-sorted JSON), loopback/public Host header validation, literal-address callback guard.
+- HTTP JSON-RPC surface with Host/auth/version/params/rate/trust gates: `SendMessage`/`message/send`,
+  `SendStreamingMessage`/`message/stream` (SSE submitted→working→artifact/status→done),
+  tasks get/list/cancel/subscribe, push-config create/get/list/delete; FIFO per-context task
+  replies wired to `send()` (metadata absent treated as final for the Rust router; explicit
+  `notify:false` ignored), `on_processing_complete` failure resolution, input-required marker
+  mapping, anti-loop rejection, orphan transition metrics.
+- Gaps: multi-agent served/forwarded profile routing and tenant scoping, outbound A2A client
+  tools, conversation JSONL persistence/durable retry dedup, orphan watchdog background thread,
+  card-signature JWS verification, DNS-pinned callback fetches, audit JSONL.
+
+## MS Graph webhook (`crates/gateway/src/msgraph_webhook.rs`)
+- Config/env parsing (host/port/paths, accepted resources, client state, receipt cap, body cap,
+  source CIDR list, prompt template), host-public detection and fail-closed source allowlist.
+- Listener: `/health` counters, GET validationToken echo (bare GET 400), POST validationToken echo,
+  body cap, JSON `value` list validation, source IP/CIDR enforcement through ConnectInfo, resource
+  prefix/`*` normalization, timing-safe clientState check (non-ASCII safe), FIFO id receipt dedup,
+  rendered/default prompt event with sha1 fallback message id and internal `webhook` chat type,
+  accept/duplicate 202, forged-only 403, malformed/other 400, template dotted-key substitution.
+- Gaps: Teams meeting pipeline selection/unbound warning handoff, durable session-authority
+  admission/queue commit, external plugin notification scheduler injection.
+
+## Tests
+- `cargo test -p hermes-gateway --lib` (includes new deterministic module tests): LINE signature/
+  source/allowlist/RequestCache/markdown/chunk/loopback webhook reply+push+postback+media; SimpleX
+  loopback WebSocket send/commands/inbound/group gating/authorized `/freceive`/deferred voice;
+  BlueBubbles config/webhook classification/strict GUID resolution/private reply/multipart/media
+  mention+authz/read receipts; Buzz BIP-340 vector/bech32/config/CLI poll dispatch/thread+dedupe/
+  send retry ladder/edit/delete/reactions + loopback NIP-42 WebSocket auth/subscription/event;
+  Photon config + loopback sidecar NDJSON normalization (dedup, poll, group gate, inline voice,
+  grouped payload, reply quote, reactions) + outbound send/richlink fallback/policy media/poll/
+  reactions/typing/error mapping; Raft content detection/activity validation/queue bounds/loopback
+  wake+activity auth+size; A2A protocol store/metrics/security tests + loopback card/auth/
+  SendMessage/tasks/push/stream/cancel/anti-loop/input-required; MS Graph CIDR/template/config/
+  loopback validation/auth/dedup/resource/health/oversize/public-bind; WhatsApp bridge
+  JID/policy/LID alias/markdown/prefix + auth-proof/health failure + loopback poll normalization/
+  media owner/read receipts + send/edit/media/poll/clarify/typing; plus registry/serve/delivery/
+  authz wiring tests.
+
+## Cross-platform seams and non-upstream test hooks
+- Loopback test overrides: LINE `api_base`/`data_base`, SimpleX `ws_url`, BlueBubbles
+  `server_url`, Photon `sidecar_url`, Buzz `relay_url` + `cli_path`, WhatsApp `bridge_url`
+  (default loopback bridge IPC), Raft/A2A/MS Graph `host=127.0.0.1` + port 0. A2A
+  `allow_private_callback_urls` is an explicit loopback push-callback test/dev opt-in; defaults
+  remain fail-closed.
+- Shared helpers in `crates/gateway/src/platform_support.rs` cover config coercion, list parsing,
+  HTTP error classification, mention-pattern compilation, markdown stripping and secret redaction.

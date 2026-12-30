@@ -601,6 +601,50 @@ fn restorable_snapshots(profile: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Read regular files under any of `prefixes` from the newest restorable curator snapshot.
+/// Used by the audit ledger's complete-package fill so rollback of a hollow delete/archive entry
+/// can still restore support files captured by the pre-curator snapshot. Best-effort: missing or
+/// unreadable archives yield an empty map.
+pub(crate) fn latest_backup_package_files(
+    profile: &Path,
+    prefixes: &[String],
+) -> BTreeMap<String, Vec<u8>> {
+    if prefixes.is_empty() {
+        return BTreeMap::new();
+    }
+    let Some(snapshot) = restorable_snapshots(profile).into_iter().next() else {
+        return BTreeMap::new();
+    };
+    let Ok(archive) = fs::read(snapshot.join(ARCHIVE_NAME)) else {
+        return BTreeMap::new();
+    };
+    let Ok(entries) = extract_tar_gz(&archive) else {
+        return BTreeMap::new();
+    };
+    let normalized: Vec<String> = prefixes
+        .iter()
+        .map(|prefix| prefix.trim().trim_matches('/').to_owned())
+        .filter(|prefix| !prefix.is_empty())
+        .collect();
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        if entry.dir {
+            continue;
+        }
+        let matches = normalized.iter().any(|prefix| {
+            entry.path == *prefix
+                || entry
+                    .path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if matches {
+            out.insert(entry.path, entry.bytes);
+        }
+    }
+    out
+}
+
 pub fn list_backups(profile: &Path) -> Vec<Value> {
     restorable_snapshots(profile)
         .into_iter()
