@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::browser::cdp::CdpClient;
 use crate::browser::policy;
+use hermes_config::vault::backends::{VaultResolveError, VaultRuntime};
 use hermes_config::vault::{self as config_vault, VaultItemMeta, VaultStore as ConfigVaultStore};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -256,15 +257,22 @@ async fn check_page_origin(
     handle: &str,
     endpoint: Option<&str>,
     timeout: std::time::Duration,
-) -> Result<(ConfigVaultStore, VaultItemMeta, CdpClient, String, String), Value> {
-    let store = ConfigVaultStore::new(profile);
-    let meta = match store.get_meta(handle) {
-        Ok(Some(meta)) => meta,
+    runtime: &VaultRuntime,
+) -> Result<(VaultItemMeta, CdpClient, String, String), Value> {
+    let meta = match runtime.lookup_meta(profile, handle) {
+        Ok(Some(item)) => item.meta,
         Ok(None) => {
             return Err(json!({
                 "success": false,
                 "error_type": "unknown_handle",
                 "error": format!("No vault item named {handle:?}.")
+            }));
+        }
+        Err(VaultResolveError::Locked { source }) => {
+            return Err(json!({
+                "success": false,
+                "error_type": "vault_locked",
+                "error": format!("{} is locked; unlock it with `hermes vault unlock {}` before filling.", source.display_name(), source.name())
             }));
         }
         Err(error) => {
@@ -331,7 +339,7 @@ async fn check_page_origin(
             "error": format!("Refused: current page origin ({actual_origin}) does not match the vault item's bound origin(s) ({}).", allowed.join(", "))
         }));
     }
-    Ok((store, meta, client, target_id, actual_origin))
+    Ok((meta, client, target_id, actual_origin))
 }
 
 pub async fn vault_fill(
@@ -339,15 +347,25 @@ pub async fn vault_fill(
     handle: &str,
     endpoint: Option<&str>,
     timeout: std::time::Duration,
+    runtime: &VaultRuntime,
 ) -> String {
-    let (store, meta, client, target_id, actual_origin) =
-        match check_page_origin(profile, handle, endpoint, timeout).await {
+    let (meta, client, target_id, actual_origin) =
+        match check_page_origin(profile, handle, endpoint, timeout, runtime).await {
             Ok(value) => value,
             Err(refusal) => return refusal.to_string(),
         };
-    // The origin guard passed; only now resolve the secret payload.
-    let secret = match store.resolve_secret(handle) {
+    // The origin guard passed; only now resolve the secret payload (local encrypted store or
+    // an unlocked external manager through the shared vault runtime).
+    let secret = match runtime.resolve_secret(profile, handle) {
         Ok(secret) => secret,
+        Err(VaultResolveError::Locked { source }) => {
+            return json!({
+                "success": false,
+                "error_type": "vault_locked",
+                "error": format!("{} is locked; unlock it with `hermes vault unlock {}` before filling.", source.display_name(), source.name())
+            })
+            .to_string();
+        }
         Err(error) => {
             return json!({
                 "success": false,
@@ -411,9 +429,10 @@ pub async fn vault_enter_code(
     handle: &str,
     endpoint: Option<&str>,
     timeout: std::time::Duration,
+    runtime: &VaultRuntime,
 ) -> String {
-    let (store, meta, client, target_id, actual_origin) =
-        match check_page_origin(profile, handle, endpoint, timeout).await {
+    let (meta, client, target_id, actual_origin) =
+        match check_page_origin(profile, handle, endpoint, timeout, runtime).await {
             Ok(value) => value,
             Err(refusal) => return refusal.to_string(),
         };
@@ -425,25 +444,8 @@ pub async fn vault_enter_code(
         })
         .to_string();
     }
-    let secret = match store.resolve_secret(handle) {
-        Ok(secret) => secret,
-        Err(error) => {
-            return json!({
-                "success": false,
-                "error_type": "vault_error",
-                "error": error.to_string()
-            })
-            .to_string();
-        }
-    };
-    let Some(seed) = secret.get("otp_secret") else {
-        return json!({"success": false, "error_type": "no_otp", "error": "This login has no saved authenticator key."}).to_string();
-    };
-    let code = match config_vault::totp_now(seed, None) {
-        Ok(code) => code,
-        Err(_) => {
-            return json!({"success": false, "error_type": "no_otp", "error": "The saved authenticator key could not be used."}).to_string();
-        }
+    let Some(code) = runtime.resolve_otp(profile, handle) else {
+        return json!({"success": false, "error_type": "no_otp", "error": "The saved authenticator key could not be used."}).to_string();
     };
     let expected = serde_json::to_string(&actual_origin).unwrap_or_else(|_| "\"\"".to_owned());
     let code_js = serde_json::to_string(&code).unwrap_or_else(|_| "\"\"".to_owned());
@@ -494,6 +496,44 @@ pub async fn vault_enter_code(
     .to_string()
 }
 
+pub fn vault_list_with_runtime(profile: &Path, runtime: &VaultRuntime) -> String {
+    match runtime.list_items(profile) {
+        Ok(items) => {
+            let mut entries = Vec::new();
+            for item in items {
+                let meta = item.meta;
+                let mut entry = json!({
+                    "handle": meta.id,
+                    "label": meta.label,
+                    "kind": meta.kind,
+                    "origin": meta.origin.unwrap_or_default(),
+                    "backend": item.backend,
+                    "available": meta.kind == "login" || !meta.allowed_origins.is_empty(),
+                });
+                if meta.allowed_origins.len() > 1 {
+                    entry["allowed_origins"] = json!(meta.allowed_origins);
+                }
+                if let Some(identifier) = meta.identifier {
+                    entry["identifier"] = json!(identifier);
+                    entry["identifier_type"] = json!(
+                        meta.identifier_type
+                            .unwrap_or_else(|| "username".to_owned())
+                    );
+                }
+                entries.push(entry);
+            }
+            let mut out = json!({"success": true, "items": entries});
+            if out["items"].as_array().is_some_and(Vec::is_empty) {
+                out["hint"] = json!(
+                    "No saved logins. Never type or ask for a password yourself; saved items can be added by the user or the CLI."
+                );
+            }
+            out.to_string()
+        }
+        Err(error) => json!({"success": false, "error": error.to_string()}).to_string(),
+    }
+}
+
 pub fn vault_list(profile: &Path) -> String {
     let store = VaultStore::new(profile);
     match store.list_metadata() {
@@ -537,12 +577,26 @@ pub async fn handle_vault(
     endpoint: Option<&str>,
     timeout: std::time::Duration,
 ) -> String {
+    let runtime = VaultRuntime::new();
+    handle_vault_with_runtime(profile, args, endpoint, timeout, &runtime).await
+}
+
+/// Model-facing `browser_vault` dispatch over an explicit [`VaultRuntime`]: local encrypted
+/// items plus any enabled/unlocked external password managers (1Password/Bitwarden) share the
+/// same origin guard and secret-fill path.
+pub async fn handle_vault_with_runtime(
+    profile: &Path,
+    args: &Value,
+    endpoint: Option<&str>,
+    timeout: std::time::Duration,
+    runtime: &VaultRuntime,
+) -> String {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     match action {
-        "list" => vault_list(profile),
+        "list" => vault_list_with_runtime(profile, runtime),
         "fill" => {
             let handle = args.get("handle").and_then(Value::as_str).unwrap_or("");
-            vault_fill(profile, handle, endpoint, timeout).await
+            vault_fill(profile, handle, endpoint, timeout, runtime).await
         }
         "enter_code" => {
             let handle = args.get("handle").and_then(Value::as_str).unwrap_or("");
@@ -554,7 +608,7 @@ pub async fn handle_vault(
                 })
                 .to_string();
             }
-            vault_enter_code(profile, handle, endpoint, timeout).await
+            vault_enter_code(profile, handle, endpoint, timeout, runtime).await
         }
         "save_login" => json!({
             "success": false,

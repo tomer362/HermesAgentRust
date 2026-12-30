@@ -20,6 +20,7 @@ pub mod requirements;
 pub mod session_cwd;
 pub mod shell_secrets;
 pub mod shell_state;
+pub mod sudo_askpass;
 
 pub use backend::{
     BACKEND_NAMES, BackendRegistry, CommandSpec, ExecBackend, ExecError, PtyControl, RawOutcome,
@@ -86,6 +87,12 @@ pub use requirements::{
 pub use session_cwd::{SESSION_CWD_MAX_AGE_SECONDS, SessionCwdStore};
 pub use shell_secrets::{SecretHandoff, secret_shaped_name};
 pub use shell_state::{
-    ParsedOutput, ShellState, prepend_shell_init, resolve_shell_init_files,
-    resolve_terminal_temp_dir, shell_quote,
+    ParsedOutput, ShellState, append_dropped_path_entries, prepend_shell_init,
+    resolve_shell_init_files, resolve_terminal_temp_dir, shell_quote,
+};
+pub use sudo_askpass::{
+    CAPABILITY_PROBE, SUDO_ASKPASS_PREFIX, SUDO_ASKPASS_SUFFIX, SUDO_ASKPASS_TIMEOUT_TOKEN,
+    build_prologue, count_real_sudo_invocations, fill_timeout_token, has_background_sudo,
+    has_own_stdin_or_askpass, rewrite_real_sudo_invocations, sudo_command_words,
+    transform_sudo_command,
 };
