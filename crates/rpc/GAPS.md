@@ -75,6 +75,25 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   `groups.demote` and `groups.driver` (lease/task state machine over SQLite; see
   `crates/rpc/src/groups.rs`, `groups_discussion.rs`, `groups_approval.rs` and
   `groups_service.rs`).
+- Slice 2 bounded local/seam surfaces (see `docs/parity/RPC_REMAINING_SLICE2_PARITY.md`):
+  `clipboard.paste`, `image.attach`, `image.attach_bytes`, `image.detach`,
+  `input.detect_drop`, `file.attach`, `pdf.attach` (injectable clipboard/PDF seams, profile
+  images/attachments staging, workspace refs), `projects.*` (list/get/create/update/delete/
+  archive/add_folder/remove_folder/set_active/set_primary/for_cwd/discover_repos/record_repos/
+  tree/project_sessions over the shared `projects.db` store), `i18n.languages`/`i18n.catalog`
+  (bundled table + profile overlays + enabled plugin locale packs), `onboarding.state`/
+  `set_run`/`start`/`skip`, `shell.exec` (guard/hardline blocking, scrubbed env, 30 s timeout,
+  force redaction, injectable executor), `process.list`/`kill`/`stop` (runner process-registry
+  seam), `runtime.describe`, `voice.toggle`/`record`/`tts` and `wake.*` (injectable audio
+  backend, ownership/lease state), `display.*` (injectable runtime, takeover lease, minted
+  viewer ids, `display.lease` events), `connectors.*`/`connection.respond` (injectable hosted
+  connector registry with typed fail-closed refusals), `billing.*`/`subscription.*`/`usage.bars`
+  (fail-open envelopes with injectable portal backend), `cron.manage` plus canonical
+  `cron.submit`/`status`/`cancel`/`recover` over the durable admission ledger, `plugins.list`/
+  `manage`/`catalog.lookup` (local plugin discovery/toggle/settings/remove + local catalog),
+  `model.save_key`/`model.disconnect` (profile `.env` + auth store clearing), `browser.manage`
+  (CDP URL status/connect/disconnect seam), and `client.activity` (validated report accepted
+  without presence storage; `client.capabilities.client_activity` stays false).
 - Background subagent methods (`subagent.list`/`roster`/`tail`/`steer`/
   `interrupt`/`continue`): live registry snapshots plus persisted SQLite status
   records, bounded transcript tails, steering queues and hard interrupts,
@@ -114,12 +133,14 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
 
 - **Parity audit**: the pinned upstream `tui_gateway` handlers/contracts expose
   294 contract-declared method names (the generated `rpc_methods.tsv` only
-  captures 148 static `@method(...)` decorators). This crate implements 108 of
-  those upstream names plus port extensions (`gateway.ping`, `session.fork`,
+  captures 148 static `@method(...)` decorators). This crate implements 196 of
+  those upstream names (104 from the core/extended slices plus 4 hosted-room replication
+  operations plus 88 from slice 2) plus port extensions (`gateway.ping`, `session.fork`,
   `session.mutate`, `session.stats`, `subagent.continue`, `mcp.interactive.*`,
-  `groups.authority.claim`, `groups.driver`). The remaining 186 contract-listed
+  `groups.authority.claim`, `groups.driver`). The remaining 98 contract-listed
   names are listed below; inventory row statuses are tracked in
-  `PORT_SPEC/inventory/rpc_methods.tsv`.
+  `PORT_SPEC/inventory/rpc_methods.tsv` (PORT_SPEC edits were intentionally
+  deferred for slice 2).
 
 ## Behavioral gaps within implemented methods
 
@@ -336,70 +357,103 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   wall-clock usage without a route clock seam (`groups.driver` remains an
   extension beyond upstream's wire methods).
 
+## Slice 2 bounded implementation notes
+
+- `clipboard.paste`, `image.attach`, `image.attach_bytes`, `image.detach`,
+  `input.detect_drop`, `file.attach`, `pdf.attach`: staging uses `<profile>/images`
+  and `<profile>/attachments` (or `<workspace>/.hermes/attachments` when
+  `attachments.storage: workspace`), strict base64 + size caps, magic-byte image
+  sniffing, exclusive collision-safe writes, workspace-relative `@file:` refs and
+  injected clipboard/PDF seams. Attached images are tracked on the live session but
+  are not yet injected into the model turn payload; `staged_upload` browser
+  receipts fail closed as unavailable; PDF page rendering uses `pdftoppm` when on
+  PATH or an injected renderer; no `image.generate`/`image.render`.
+- `projects.*`: uses the shared `projects.db` store in
+  `hermes_tools::desktop_project` plus read-only session tree queries in
+  `hermes_sqlite::workspace_roots`; git probes read `.git` metadata (no git
+  subprocess); repo scan walks policy roots to a bounded depth (8) and cap 500;
+  profile switching is not multiplexed (one profile root per server).
+- `i18n.languages`/`catalog`: bundled language table is a static copy of upstream
+  `agent/i18n_languages.py`; overlays are `<profile>/locales/*.yaml`; plugin packs
+  come from enabled local plugins with `provides_locales`/`locales/`; no live
+  remote plugin discovery or bundled locale YAML files are loaded.
+- `onboarding.*`: config flags (`onboarding.run`/`step`/`seen.profile_build_offered`)
+  live in the launch profile's `config.yaml`; run records reuse
+  `hermes_tools::setup_beat` JSON files under `<profile>/onboarding/`. Opening-turn
+  submission, first-chat welcome-trial claims, fresh-install probe markers,
+  sessionless run retirement and setup-card cancellation are not ported; creating
+  the onboarding chat does not persist a stored row until its first turn.
+- `shell.exec`: runs through the shared terminal guard (hardline/dangerous refusal),
+  scrubbed child env, 30 s timeout, force redaction and output tails; default cwd
+  is the profile root (not a per-session workspace) and only `ShellExecutor` hosts
+  can override execution. `process.*` projects the `TurnRunner` process-registry
+  seam (implemented by `ProfileBackend`); `runtime.describe` reports static
+  canonical capabilities/create descriptor/skin.
+- Voice/wake: runtime flags/state are per server process (not `HERMES_VOICE` env),
+  the default `VoiceBackend` fails record/TTS closed with upstream module errors
+  and reports wake unavailable; injected backends exercise record/TTS/wake/feed.
+  Wake detection (`wake.detected`), transcript/TTS streaming and sessions' own
+  `/voice` mode writers are not ported.
+- `display.*`: runtime/install/thumbnail/sandbox-image/observe readiness are an
+  injectable `DisplayBackend` seam (default reports unsupported host); lease,
+  per-connection minted viewer ids, 12-hex viewer hash, single-use ticket strings
+  and `display.lease` broadcasts are in-process (tickets are not redeemable by a
+  WebSocket display bridge; no Xvnc/Xfce process management).
+- Connectors: hosted portal/gateway is an injectable `ConnectorRegistry`; the
+  default fails closed with upstream `4000/4001/4002/4004/4031/4032/5034` refusal
+  envelopes and `{available:false, connectors:[]}` list. No credential/guest
+  identity minting or live operation watcher is built in.
+- Billing/subscription/usage: fail-open envelopes and request validation match
+  upstream; the default `BillingBackend` answers logged-out/portal-unavailable
+  envelopes with no network I/O; all portal calls are delegated to the injected
+  backend.
+- `cron.manage` delegates to the shared `cronjob_manage` tool store; canonical
+  `cron.submit/status/cancel/recover` admit/observe records in the durable
+  `gateway_admissions` ledger and `state_meta` request mapping. The in-process
+  scheduler/turn executor is not attached, so submitted admissions stay `queued`
+  until an owner turns/reaps them and `cancel` just settles the row.
+- `plugins.list`/`manage` discover local profile plugins, toggle enable/disable,
+  persist non-secret `config_schema` settings, remove user installs with metadata,
+  and support offline `auto_update`/`check`. Network/git install, update, inspect
+  and desktop-plugin install/remove fail closed with `5026`; `plugins.catalog.lookup`
+  reads local `plugin-catalog/*.yaml` + `removed.yaml` only (no live catalog fetch).
+- `model.save_key` writes the provider's env key to the profile `.env` and returns
+  a refreshed inventory row; `model.disconnect` removes provider env vars and
+  `auth.json` provider/pool entries. Stale config.yaml mirrors and process-wide
+  env export are not updated (single-profile launch semantics).
+- `browser.manage` validates/normalizes CDP URLs and tracks a per-server override
+  with `BrowserController` status/connect/disconnect seam; default does no network
+  probe or browser launch. `client.activity` validates the report shape and returns
+  `{}` without storing presence (capability remains `client_activity: false`).
+
 ## Unported upstream methods (answer `-32601`)
 
-Inventory rows not registered by this crate (the generated TSV has 148
-static-decorator rows; the list below also includes methods declared through
-dynamic handlers/contracts in pinned upstream: 190 contract-listed names in
-total):
+Inventory rows not registered by this crate (102 remaining contract-listed names):
 
-- **Billing / subscription / free tier**: `billing.auto_reload`,
-  `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`,
-  `billing.state`, `billing.step_up`, `free_tier.ack_notice`,
-  `free_tier.challenge_result`, `free_tier.claim_nudge`, `free_tier.provision`,
-  `free_tier.status`, `subscription.change`, `subscription.preview`,
-  `subscription.resume`, `subscription.state`, `subscription.upgrade`,
-  `usage.bars`.
-- **Connectors / hosted tools**: `connectors.accounts`,
-  `connectors.accounts.remove`, `connectors.accounts.rename`,
-  `connectors.catalog`, `connectors.connect`, `connectors.list`,
-  `connectors.operation.status`, `connectors.operation.wake`,
-  `connectors.policy.get`, `connectors.policy.set`, `connectors.tools`,
-  `connection.respond`.
-- **Display / desktop / pets / system**: `display.install`,
-  `display.lease.acquire`, `display.lease.release`, `display.observe`,
-  `display.start`, `display.status`, `display.stop`,
-  `display.switchSandboxImage`, `display.thumbnail`, `pet.cancel`, `pet.cells`,
-  `pet.disable`, `pet.export`, `pet.gallery`, `pet.generate`,
-  `pet.generate.status`, `pet.hatch`, `pet.info`, `pet.info.meta`,
-  `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb`,
-  `preview.restart`, `system.battery`, `diagnostics.share_nous`,
+- **Billing / free tier**: `free_tier.ack_notice`, `free_tier.challenge_result`,
+  `free_tier.claim_nudge`, `free_tier.provision`, `free_tier.status`.
+- **Display / desktop / pets / system**: `pet.cancel`, `pet.cells`, `pet.disable`,
+  `pet.export`, `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`,
+  `pet.info`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`,
+  `pet.thumb`, `preview.restart`, `system.battery`, `diagnostics.share_nous`,
   `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`,
   `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`,
   `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`,
   `shared_metrics.set`, `shared_metrics.slash_command`,
-  `shared_metrics.startup_latency`, `shared_metrics.status`,
-  `shared_metrics.update_run`, `i18n.catalog`, `i18n.languages`.
-- **Attachments / media / input**: `file.attach`, `image.attach`,
-  `image.attach_bytes`, `image.detach`, `image.generate`, `image.render`,
-  `clipboard.paste`, `input.detect_drop`, `pdf.attach`,
-  `terminal.resize`, `voice.record`, `voice.toggle`, `voice.tts`,
-  `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`,
-  `wake.stop`.
-- **Voice / browser / shell / CLI**: `browser.manage`, `cli.exec`, `shell.exec`,
-  `client.activity`, `llm.oneshot`, `reload.env`, `reload.mcp`,
-  `tools.configure`, `tools.show`, `command.observe`, `process.kill`, `process.list`,
-  `process.stop`, `runtime.describe`.
+  `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run`.
+- **Attachments / media / input**: `image.generate`, `image.render`, `terminal.resize`.
+- **Voice / browser / shell / CLI**: `cli.exec`, `llm.oneshot`, `reload.env`,
+  `reload.mcp`, `tools.configure`, `tools.show`, `command.observe`.
 - **Sessions / prompts / handoff / projects / onboarding**:
-  `session.account_usage`, `session.automation`,
-  `session.context_breakdown`, `session.detach`, `session.export`,
-  `session.info`, `session.prune`, `session.save`,
-  `session.transcript`, `prompt.cancel`,
-  `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`,
-  `prompt.steer_queued`, `clarify.respond`, `rollback.session_diff`, `delegation.pause`,
+  `session.account_usage`, `session.automation`, `session.context_breakdown`,
+  `session.detach`, `session.export`, `session.info`, `session.prune`,
+  `session.save`, `session.transcript`, `prompt.cancel`, `prompt.receipt`,
+  `prompt.replace_queued`, `prompt.resolve_unknown`, `prompt.steer_queued`,
+  `clarify.respond`, `rollback.session_diff`, `delegation.pause`,
   `delegation.status`, `handoff.fail`, `handoff.request`, `handoff.state`,
-  `projects.add_folder`, `projects.archive`, `projects.create`,
-  `projects.delete`, `projects.discover_repos`, `projects.for_cwd`,
-  `projects.get`, `projects.list`, `projects.project_sessions`,
-  `projects.record_repos`, `projects.remove_folder`, `projects.set_active`,
-  `projects.set_primary`, `projects.tree`, `projects.update`,
-  `onboarding.set_run`, `onboarding.skip`, `onboarding.start`,
-  `onboarding.state`, `insights.get`, `learning.delete`, `learning.detail`,
-  `learning.edit`, `learning.frames`, `message.react`, `agents.list`,
-  `cron.cancel`, `cron.manage`, `cron.recover`, `cron.status`, `cron.submit`,
-  `kanban.run`, `inbox.list`, `inbox.read`, `a2a.forward`.
-- **Profiles / plugins / groups workers**: `profiles.configure`,
-  `profiles.create`, `profiles.describe`, `profiles.get_asset`,
-  `profiles.set_asset`, `plugins.catalog.lookup`, `plugins.list`,
-  `plugins.manage`, `model.disconnect`, `model.save_key`, `worker.adopt`,
+  `insights.get`, `learning.delete`, `learning.detail`, `learning.edit`,
+  `learning.frames`, `message.react`, `agents.list`, `kanban.run`,
+  `inbox.list`, `inbox.read`, `a2a.forward`.
+- **Profiles / workers**: `profiles.configure`, `profiles.create`,
+  `profiles.describe`, `profiles.get_asset`, `profiles.set_asset`, `worker.adopt`,
   `worker.persist`, `worker.register`.

@@ -1183,6 +1183,7 @@ dependencies = [
  "futures-util",
  "hermes-config",
  "hermes-contracts",
+ "hermes-exec",
  "hermes-providers",
  "hermes-runtime",
  "hermes-sqlite",

@@ -350,7 +350,7 @@ fn custom_entry_has_credential(
     (false, "")
 }
 
-fn any_provider_configured(root: &Path) -> bool {
+pub(crate) fn any_provider_configured(root: &Path) -> bool {
     let raw = read_config(root).unwrap_or_default();
     let merged = merged_config(&raw).unwrap_or(Value::Null);
     let env = ProfileEnv::load(root);
