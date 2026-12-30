@@ -1940,7 +1940,14 @@ async fn hermes_update_routes_admit_spawn_check_and_receipt() {
     assert_eq!(rollback["commits"][0]["at"], json!(1_700_000_000));
     let check_calls = runtime.check_calls.lock().unwrap().clone();
     assert!(check_calls.last().unwrap().1);
-    assert!(check_calls.last().unwrap().0.ends_with("profiles/worker"));
+    assert!(
+        check_calls
+            .last()
+            .unwrap()
+            .0
+            .replace('\\', "/")
+            .ends_with("profiles/worker")
+    );
 
     runtime.managed_externally.store(true, Ordering::SeqCst);
     let managed: Value = client
