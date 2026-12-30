@@ -26,6 +26,30 @@ pub struct SpawnFailureRecord {
     pub auto_blocked: bool,
 }
 
+/// One running task row read by the dispatcher supervision loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningWorker {
+    pub task_id: String,
+    pub assignee: String,
+    pub worker_pid: Option<i64>,
+    pub worker_started_at: Option<i64>,
+    pub claim_lock: Option<String>,
+    pub claim_expires: Option<i64>,
+    pub active_started_at: Option<i64>,
+    pub max_runtime_seconds: Option<i64>,
+    pub last_heartbeat_at: Option<i64>,
+    pub current_run_id: Option<i64>,
+}
+
+/// Outcome of one supervised reclaim (crash/timeout) with failure accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimRecord {
+    pub task_id: String,
+    pub retry_status: String,
+    pub failures: i64,
+    pub auto_blocked: bool,
+}
+
 impl KanbanStore {
     pub fn count_running_tasks(&self, board: &str) -> KanbanResult<usize> {
         let board = validate_board_slug(board)?;
@@ -269,7 +293,7 @@ impl KanbanStore {
                 .unwrap_or_else(|| "ready".to_owned());
             let changed = transaction.execute(
                 "UPDATE tasks SET status = ?1, claim_lock = NULL, claim_expires = NULL, \
-                 worker_pid = NULL, current_run_id = NULL \
+                 worker_pid = NULL, worker_started_at = NULL, current_run_id = NULL \
                  WHERE board = ?2 AND id = ?3 AND status = 'running' \
                  AND claim_lock IS ?4 AND claim_expires IS ?5",
                 params![retry_status, board, task_id, claim_lock, claim_expires],
@@ -395,7 +419,7 @@ impl KanbanStore {
                 .unwrap_or_else(|| "ready".to_owned());
             let changed = transaction.execute(
                 "UPDATE tasks SET status = ?1, claim_lock = NULL, claim_expires = NULL, \
-                 worker_pid = NULL, current_run_id = NULL \
+                 worker_pid = NULL, worker_started_at = NULL, current_run_id = NULL \
                  WHERE board = ?2 AND id = ?3 AND status = 'running' AND claim_lock IS ?4",
                 params![retry_status, board, task_id, claim_lock],
             )?;
@@ -478,7 +502,7 @@ impl KanbanStore {
         for (task_id, claim_lock, claim_expires, run_id) in rows {
             let changed = transaction.execute(
                 "UPDATE tasks SET status = 'ready', claim_lock = NULL, claim_expires = NULL, \
-                 worker_pid = NULL, current_run_id = NULL \
+                 worker_pid = NULL, worker_started_at = NULL, current_run_id = NULL \
                  WHERE board = ?1 AND id = ?2 AND status = 'running' \
                  AND claim_lock IS ?3 AND claim_expires IS ?4",
                 params![board, task_id, claim_lock, claim_expires],
@@ -594,12 +618,36 @@ impl KanbanStore {
         workspace_path: &str,
         now: i64,
     ) -> KanbanResult<()> {
+        self.record_worker_spawned_with_identity(
+            board,
+            task_id,
+            run_id,
+            pid,
+            None,
+            workspace_path,
+            now,
+        )
+    }
+
+    /// Record an accepted spawn with the PID start-time fingerprint captured by the
+    /// supervision probe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_worker_spawned_with_identity(
+        &self,
+        board: &str,
+        task_id: &str,
+        run_id: Option<i64>,
+        pid: Option<i64>,
+        worker_started_at: Option<i64>,
+        workspace_path: &str,
+        now: i64,
+    ) -> KanbanResult<()> {
         let board = validate_board_slug(board)?;
         let mut connection = self.transaction()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
-            "UPDATE tasks SET worker_pid = ?1 WHERE board = ?2 AND id = ?3",
-            params![pid, board, task_id],
+            "UPDATE tasks SET worker_pid = ?1, worker_started_at = ?2 WHERE board = ?3 AND id = ?4",
+            params![pid, worker_started_at, board, task_id],
         )?;
         append_event(
             &transaction,
@@ -609,12 +657,211 @@ impl KanbanStore {
             "spawned",
             Some(json!({
                 "worker_pid": pid,
+                "worker_started_at": worker_started_at,
                 "workspace_path": workspace_path,
                 "now": now,
             })),
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Running tasks plus the active run metadata read by the dispatcher supervision loop.
+    pub fn running_workers_for_supervision(&self, board: &str) -> KanbanResult<Vec<RunningWorker>> {
+        let board = validate_board_slug(board)?;
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT t.id, t.assignee, t.worker_pid, t.worker_started_at, t.claim_lock, \
+             t.claim_expires, COALESCE(r.started_at, t.started_at), t.max_runtime_seconds, \
+             t.last_heartbeat_at, t.current_run_id \
+             FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id \
+             WHERE t.board = ?1 AND t.status = 'running' ORDER BY t.id",
+        )?;
+        let rows = statement.query_map([&board], |row| {
+            Ok(RunningWorker {
+                task_id: row.get(0)?,
+                assignee: row.get(1)?,
+                worker_pid: row.get(2)?,
+                worker_started_at: row.get(3)?,
+                claim_lock: row.get(4)?,
+                claim_expires: row.get(5)?,
+                active_started_at: row.get(6)?,
+                max_runtime_seconds: row.get(7)?,
+                last_heartbeat_at: row.get(8)?,
+                current_run_id: row.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Extend a live worker's claim expiry (task + active run) and record a
+    /// `claim_extended` event. CAS-guarded on running status, pid and lock id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extend_worker_claim_at(
+        &self,
+        board: &str,
+        task_id: &str,
+        worker_pid: i64,
+        claim_lock: &str,
+        now: i64,
+        ttl_seconds: i64,
+        run_id: Option<i64>,
+    ) -> KanbanResult<bool> {
+        let board = validate_board_slug(board)?;
+        let expires = now.saturating_add(ttl_seconds.max(1));
+        let mut connection = self.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "UPDATE tasks SET claim_expires = MAX(COALESCE(claim_expires, 0), ?1) \
+             WHERE board = ?2 AND id = ?3 AND status = 'running' \
+             AND worker_pid = ?4 AND claim_lock = ?5",
+            params![expires, board, task_id, worker_pid, claim_lock],
+        )?;
+        if changed != 1 {
+            transaction.rollback()?;
+            return Ok(false);
+        }
+        if let Some(run_id) = run_id {
+            transaction.execute(
+                "UPDATE task_runs SET claim_expires = MAX(COALESCE(claim_expires, 0), ?1) WHERE id = ?2",
+                params![expires, run_id],
+            )?;
+        }
+        append_event(
+            &transaction,
+            &board,
+            task_id,
+            run_id,
+            "claim_extended",
+            Some(json!({
+                "worker_pid": worker_pid,
+                "claim_expires": expires,
+                "now": now,
+            })),
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Reclaim one running task whose worker died or exceeded `max_runtime_seconds`.
+    /// Clears the claim/pid, closes the active run with `outcome`, emits `event_kind`,
+    /// and (when `count_failure`) increments the failure breaker, auto-blocking with
+    /// `gave_up` at `failure_limit`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reclaim_running_task_at(
+        &self,
+        board: &str,
+        task_id: &str,
+        expected_pid: Option<i64>,
+        expected_lock: Option<&str>,
+        outcome: &str,
+        event_kind: &str,
+        error: &str,
+        payload: Value,
+        failure_limit: i64,
+        count_failure: bool,
+        now: i64,
+    ) -> KanbanResult<Option<ReclaimRecord>> {
+        let board = validate_board_slug(board)?;
+        let error = error.chars().take(500).collect::<String>();
+        let mut connection = self.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = Self::get_task_in_board(&transaction, &board, task_id)?;
+        if task.status != "running" {
+            transaction.rollback()?;
+            return Ok(None);
+        }
+        let retry_status =
+            Self::claimed_source_status(&transaction, &board, task_id, task.current_run_id)?
+                .filter(|status| matches!(status.as_str(), "ready" | "review"))
+                .unwrap_or_else(|| {
+                    if task.status == "review" {
+                        "review".to_owned()
+                    } else {
+                        "ready".to_owned()
+                    }
+                });
+        let changed = transaction.execute(
+            "UPDATE tasks SET status = ?1, claim_lock = NULL, claim_expires = NULL, \
+             worker_pid = NULL, worker_started_at = NULL, last_heartbeat_at = NULL, \
+             current_run_id = NULL \
+             WHERE board = ?2 AND id = ?3 AND status = 'running' \
+             AND worker_pid IS ?4 AND claim_lock IS ?5",
+            params![retry_status, board, task_id, expected_pid, expected_lock],
+        )?;
+        if changed != 1 {
+            transaction.rollback()?;
+            return Ok(None);
+        }
+        let mut event_payload = payload;
+        if let Some(object) = event_payload.as_object_mut() {
+            object.insert("retry_status".to_owned(), json!(retry_status));
+        }
+        Self::end_run(
+            &transaction,
+            &board,
+            task_id,
+            task.current_run_id,
+            outcome,
+            outcome,
+            Some(&error),
+            Some(&event_payload),
+            Some("dispatcher"),
+            now,
+        )?;
+        append_event(
+            &transaction,
+            &board,
+            task_id,
+            task.current_run_id,
+            event_kind,
+            Some(event_payload),
+        )?;
+        let mut failures: i64 = transaction.query_row(
+            "SELECT consecutive_failures FROM tasks WHERE board = ?1 AND id = ?2",
+            params![board, task_id],
+            |row| row.get(0),
+        )?;
+        let mut auto_blocked = false;
+        if count_failure {
+            failures = failures.saturating_add(1);
+            let limit = failure_limit.max(1);
+            auto_blocked = failures >= limit;
+            if auto_blocked {
+                transaction.execute(
+                    "UPDATE tasks SET status = 'blocked', consecutive_failures = ?1, \
+                     last_failure_error = ?2 WHERE board = ?3 AND id = ?4",
+                    params![failures, error, board, task_id],
+                )?;
+                append_event(
+                    &transaction,
+                    &board,
+                    task_id,
+                    task.current_run_id,
+                    "gave_up",
+                    Some(json!({
+                        "failures": failures,
+                        "effective_limit": limit,
+                        "error": error,
+                        "trigger_outcome": outcome,
+                        "retry_status": retry_status,
+                    })),
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE tasks SET consecutive_failures = ?1, last_failure_error = ?2 \
+                     WHERE board = ?3 AND id = ?4",
+                    params![failures, error, board, task_id],
+                )?;
+            }
+        }
+        transaction.commit()?;
+        Ok(Some(ReclaimRecord {
+            task_id: task_id.to_owned(),
+            retry_status,
+            failures,
+            auto_blocked,
+        }))
     }
 
     /// Record a failed spawn: restore source lane, release claim, close run and book the
@@ -653,7 +900,7 @@ impl KanbanStore {
         if auto_blocked {
             transaction.execute(
                 "UPDATE tasks SET status = 'blocked', claim_lock = NULL, claim_expires = NULL, \
-                 worker_pid = NULL, current_run_id = NULL, consecutive_failures = ?1, \
+                 worker_pid = NULL, worker_started_at = NULL, current_run_id = NULL, consecutive_failures = ?1, \
                  last_failure_error = ?2 WHERE board = ?3 AND id = ?4",
                 params![failures, error, board, task_id],
             )?;
@@ -700,7 +947,7 @@ impl KanbanStore {
         } else {
             transaction.execute(
                 "UPDATE tasks SET status = ?1, claim_lock = NULL, claim_expires = NULL, \
-                 worker_pid = NULL, current_run_id = NULL, consecutive_failures = ?2, \
+                 worker_pid = NULL, worker_started_at = NULL, current_run_id = NULL, consecutive_failures = ?2, \
                  last_failure_error = ?3 WHERE board = ?4 AND id = ?5",
                 params![retry_status, failures, error, board, task_id],
             )?;

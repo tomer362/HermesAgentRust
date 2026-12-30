@@ -237,6 +237,7 @@ struct LiveState {
     subscribers: HashSet<u64>,
     inflight_user: Option<String>,
     inflight_assistant: String,
+    attached_images: Vec<String>,
 }
 
 struct LiveSession {
@@ -263,6 +264,19 @@ struct Inner {
     side_agent: Mutex<Option<Arc<dyn crate::side_agent::SideAgentRunner>>>,
     vault_runtime: Mutex<Arc<hermes_config::vault::VaultRuntime>>,
     vault_preview: Mutex<Arc<dyn hermes_config::vault::PreviewPageBackend>>,
+    instance_id: String,
+    authority_epoch: u64,
+    clipboard_source: Mutex<Option<Arc<dyn crate::attachments::ClipboardImageSource>>>,
+    pdf_renderer: Mutex<Option<Arc<dyn crate::attachments::PdfRenderer>>>,
+    shell_executor: Mutex<Option<Arc<dyn crate::shell::ShellExecutor>>>,
+    voice_state: Mutex<crate::voice::VoiceRuntimeState>,
+    voice_backend: Mutex<Option<Arc<dyn crate::voice::VoiceBackend>>>,
+    display_state: Mutex<crate::display::DisplayRuntimeState>,
+    display_backend: Mutex<Option<Arc<dyn crate::display::DisplayBackend>>>,
+    connector_registry: Mutex<Arc<dyn crate::connectors::ConnectorRegistry>>,
+    billing_backend: Mutex<Arc<dyn crate::billing::BillingBackend>>,
+    browser_state: Mutex<crate::browser::BrowserRuntimeState>,
+    browser_controller: Mutex<Option<Arc<dyn crate::browser::BrowserController>>>,
 }
 
 #[derive(Clone)]
@@ -326,6 +340,21 @@ impl RpcServer {
             side_agent: Mutex::new(None),
             vault_runtime: Mutex::new(Arc::new(hermes_config::vault::VaultRuntime::new())),
             vault_preview: Mutex::new(Arc::new(hermes_config::vault::UnavailablePreviewBackend)),
+            instance_id: uuid::Uuid::new_v4().simple().to_string(),
+            authority_epoch: 1,
+            clipboard_source: Mutex::new(None),
+            pdf_renderer: Mutex::new(None),
+            shell_executor: Mutex::new(None),
+            voice_state: Mutex::new(crate::voice::VoiceRuntimeState::default()),
+            voice_backend: Mutex::new(None),
+            display_state: Mutex::new(crate::display::DisplayRuntimeState::default()),
+            display_backend: Mutex::new(None),
+            connector_registry: Mutex::new(Arc::new(
+                crate::connectors::UnavailableConnectorRegistry,
+            )),
+            billing_backend: Mutex::new(Arc::new(crate::billing::UnavailableBillingBackend)),
+            browser_state: Mutex::new(crate::browser::BrowserRuntimeState::default()),
+            browser_controller: Mutex::new(None),
         });
         // One idle poller per server instance; a Weak keeps it from pinning the server after
         // tests/hosts drop every handle.
@@ -416,6 +445,63 @@ impl RpcServer {
     /// Substitute the side-agent runner used by `prompt.btw` / `prompt.background`.
     pub fn with_side_agent(self, runner: Arc<dyn crate::side_agent::SideAgentRunner>) -> Self {
         *lock(&self.inner.side_agent) = Some(runner);
+        self
+    }
+
+    /// Inject the host clipboard image reader used by `clipboard.paste`.
+    pub fn with_clipboard_image_source(
+        self,
+        source: Arc<dyn crate::attachments::ClipboardImageSource>,
+    ) -> Self {
+        *lock(&self.inner.clipboard_source) = Some(source);
+        self
+    }
+
+    /// Inject the PDF renderer used by `pdf.attach`.
+    pub fn with_pdf_renderer(self, renderer: Arc<dyn crate::attachments::PdfRenderer>) -> Self {
+        *lock(&self.inner.pdf_renderer) = Some(renderer);
+        self
+    }
+
+    /// Inject the shell executor used by `shell.exec`.
+    pub fn with_shell_executor(self, executor: Arc<dyn crate::shell::ShellExecutor>) -> Self {
+        *lock(&self.inner.shell_executor) = Some(executor);
+        self
+    }
+
+    /// Inject the audio backend used by voice/wake RPCs.
+    pub fn with_voice_backend(self, backend: Arc<dyn crate::voice::VoiceBackend>) -> Self {
+        *lock(&self.inner.voice_backend) = Some(backend);
+        self
+    }
+
+    /// Inject the Bot Desktop runtime used by `display.*`.
+    pub fn with_display_backend(self, backend: Arc<dyn crate::display::DisplayBackend>) -> Self {
+        *lock(&self.inner.display_backend) = Some(backend);
+        self
+    }
+
+    /// Inject the hosted connector registry used by `connectors.*` / `connection.respond`.
+    pub fn with_connector_registry(
+        self,
+        registry: Arc<dyn crate::connectors::ConnectorRegistry>,
+    ) -> Self {
+        *lock(&self.inner.connector_registry) = registry;
+        self
+    }
+
+    /// Inject the billing portal backend used by `billing.*` / `subscription.*` / `usage.bars`.
+    pub fn with_billing_backend(self, backend: Arc<dyn crate::billing::BillingBackend>) -> Self {
+        *lock(&self.inner.billing_backend) = backend;
+        self
+    }
+
+    /// Inject the CDP browser controller used by `browser.manage`.
+    pub fn with_browser_controller(
+        self,
+        controller: Arc<dyn crate::browser::BrowserController>,
+    ) -> Self {
+        *lock(&self.inner.browser_controller) = Some(controller);
         self
     }
 
@@ -735,6 +821,110 @@ impl RpcServer {
             "paste.collapse" => {
                 crate::paste::collapse(&self.inner.profile_root, &self.inner.paste_counter, params)?
             }
+            "clipboard.paste" => self.clipboard_paste(params)?,
+            "image.attach" => self.image_attach(params)?,
+            "image.attach_bytes" => self.image_attach_bytes(params)?,
+            "pdf.attach" => self.pdf_attach(params)?,
+            "file.attach" => self.file_attach(params)?,
+            "image.detach" => self.image_detach(params)?,
+            "input.detect_drop" => self.input_detect_drop(params)?,
+            "onboarding.state" => crate::onboarding::state(&self.inner.profile_root, params)?,
+            "onboarding.set_run" => crate::onboarding::set_run(&self.inner.profile_root, params)?,
+            "onboarding.start" => self.onboarding_start(params, peer).await?,
+            "onboarding.skip" => self.onboarding_skip(params).await?,
+            "client.activity" => self.client_activity(params)?,
+            "browser.manage" => {
+                let mut state = lock(&self.inner.browser_state);
+                let controller = lock(&self.inner.browser_controller).clone();
+                crate::browser::handle(
+                    &self.inner.profile_root,
+                    params,
+                    &mut state,
+                    controller.as_deref(),
+                )?
+            }
+            "model.save_key" => {
+                let current = self.inner.runner.route_info().provider;
+                crate::model_keys::save_key(&self.inner.profile_root, params, &current)?
+            }
+            "model.disconnect" => crate::model_keys::disconnect(&self.inner.profile_root, params)?,
+            "shell.exec" => {
+                let executor = lock(&self.inner.shell_executor).clone();
+                crate::shell::shell_exec(&self.inner.profile_root, params, executor.as_ref())
+                    .await?
+            }
+            "process.list" => crate::shell::process_list(self.inner.runner.as_ref(), params)?,
+            "process.kill" => {
+                crate::shell::process_kill(self.inner.runner.as_ref(), params).await?
+            }
+            "process.stop" => crate::shell::process_stop(self.inner.runner.as_ref(), params)?,
+            "runtime.describe" => crate::shell::runtime_describe(
+                &self.inner.profile_root,
+                &self.inner.instance_id,
+                self.inner.authority_epoch,
+            ),
+            "cron.manage" => crate::cron::manage(&self.inner.profile_root, params).await?,
+            "cron.submit" => crate::cron::submit(&self.inner.profile_root, params).await?,
+            "cron.status" => crate::cron::status(&self.inner.profile_root, params)?,
+            "cron.cancel" => crate::cron::cancel(&self.inner.profile_root, params)?,
+            "cron.recover" => crate::cron::recover(&self.inner.profile_root, params)?,
+            method if method.starts_with("projects.") => {
+                crate::projects::handle(&self.inner.profile_root, method, params)?
+            }
+            method if method.starts_with("i18n.") => {
+                crate::i18n::handle(&self.inner.profile_root, method, params)?
+            }
+            method if method.starts_with("plugins.") => {
+                crate::plugins::handle(&self.inner.profile_root, method, params)?
+            }
+            method if method.starts_with("voice.") || method.starts_with("wake.") => {
+                let mut state = lock(&self.inner.voice_state);
+                let backend = lock(&self.inner.voice_backend).clone();
+                crate::voice::handle(
+                    &self.inner.profile_root,
+                    method,
+                    params,
+                    &mut state,
+                    backend.as_deref(),
+                    peer.map(|peer| peer.id),
+                )?
+            }
+            method if method.starts_with("display.") => {
+                let mut state = lock(&self.inner.display_state);
+                let backend = lock(&self.inner.display_backend).clone();
+                let (result, event) = crate::display::handle(
+                    &self.inner.profile_root,
+                    method,
+                    params,
+                    &mut state,
+                    backend.as_deref(),
+                    peer.map(|peer| peer.id),
+                )?;
+                drop(state);
+                if let Some(payload) = event {
+                    let _ = self.broadcast_global_event("display.lease", payload);
+                }
+                result
+            }
+            method if method.starts_with("connectors.") || method == "connection.respond" => {
+                let registry = lock(&self.inner.connector_registry).clone();
+                let live_session = |session_id: &str| self.live_session(session_id).is_some();
+                crate::connectors::handle(
+                    &self.inner.profile_root,
+                    method,
+                    params,
+                    registry.as_ref(),
+                    &live_session,
+                )?
+            }
+            method
+                if method.starts_with("billing.")
+                    || method.starts_with("subscription.")
+                    || method == "usage.bars" =>
+            {
+                let backend = lock(&self.inner.billing_backend).clone();
+                crate::billing::handle(&self.inner.profile_root, method, params, backend.as_ref())?
+            }
             "rollback.list" => self.rollback_list(params).await?,
             "rollback.diff" => self.rollback_diff(params).await?,
             "rollback.restore" => self.rollback_restore(params).await?,
@@ -843,6 +1033,181 @@ impl RpcServer {
         let runtime = lock(&self.inner.vault_runtime).clone();
         let preview = lock(&self.inner.vault_preview).clone();
         crate::vault::handle(root, method.to_owned(), params.clone(), runtime, preview).await
+    }
+
+    fn clipboard_paste(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let source = lock(&self.inner.clipboard_source).clone();
+        let mut state = lock(&session.state);
+        crate::attachments::clipboard_paste(
+            &self.inner.profile_root,
+            &mut state.attached_images,
+            source.as_deref(),
+        )
+    }
+
+    fn image_attach(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let mut state = lock(&session.state);
+        let cwd = PathBuf::from(&state.cwd);
+        crate::attachments::image_attach(
+            &self.inner.profile_root,
+            &cwd,
+            params,
+            &mut state.attached_images,
+        )
+    }
+
+    fn image_attach_bytes(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let mut state = lock(&session.state);
+        crate::attachments::image_attach_bytes(
+            &self.inner.profile_root,
+            params,
+            &mut state.attached_images,
+        )
+    }
+
+    fn pdf_attach(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let renderer = lock(&self.inner.pdf_renderer).clone();
+        let mut state = lock(&session.state);
+        let cwd = PathBuf::from(&state.cwd);
+        crate::attachments::pdf_attach(
+            &self.inner.profile_root,
+            &cwd,
+            params,
+            &mut state.attached_images,
+            renderer.as_deref(),
+        )
+    }
+
+    fn file_attach(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let cwd = lock(&session.state).cwd.clone();
+        crate::attachments::file_attach(&self.inner.profile_root, &cwd, params)
+    }
+
+    fn image_detach(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let mut state = lock(&session.state);
+        crate::attachments::image_detach(params, &mut state.attached_images)
+    }
+
+    fn input_detect_drop(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let mut state = lock(&session.state);
+        let cwd = PathBuf::from(&state.cwd);
+        crate::attachments::input_detect_drop(
+            &self.inner.profile_root,
+            &cwd,
+            params,
+            &mut state.attached_images,
+        )
+    }
+
+    async fn onboarding_start(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+    ) -> Result<Value, RpcError> {
+        let (plan, locale) = crate::onboarding::plan_start(&self.inner.profile_root, params);
+        for stale in &plan.stale_sessions {
+            crate::onboarding::retire_session(&self.inner.profile_root, stale);
+        }
+        if plan.resumed
+            && let Some(stored) = plan.stored_session_id.as_deref()
+            && let Some(session) = self.live_session(stored)
+        {
+            self.subscribe(peer, &session.id);
+            let platform = lock(&session.state).source.clone();
+            self.emit_session_open(&session.id, &platform, "resume")
+                .await;
+            return Ok(json!({
+                "session_id": session.id,
+                "stored_session_id": stored,
+                "resumed": true,
+                "run_id": plan.run_id,
+            }));
+        }
+        if let Some(stored) = plan.stored_session_id.as_deref() {
+            crate::onboarding::retire_session(&self.inner.profile_root, stored);
+        }
+        let mut create_params = Map::new();
+        create_params.insert("source".to_owned(), json!("desktop"));
+        let created = self.session_create(&create_params, peer).await?;
+        let stored = created
+            .get("stored_session_id")
+            .or_else(|| created.get("session_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let run_id = crate::onboarding::record_started(
+            &self.inner.profile_root,
+            &stored,
+            locale.as_deref(),
+        )?;
+        Ok(json!({
+            "session_id": stored,
+            "stored_session_id": stored,
+            "resumed": false,
+            "run_id": run_id,
+        }))
+    }
+
+    async fn onboarding_skip(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        crate::onboarding::skip(&self.inner.profile_root, &session.id)
+    }
+
+    fn client_activity(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let Some(sessions) = params.get("sessions") else {
+            return Err(RpcError::new(
+                4001,
+                "sessions must be a list of at most 16 session ids of at most 256 characters",
+            ));
+        };
+        let Some(sessions) = sessions.as_array() else {
+            return Err(RpcError::new(
+                4001,
+                "sessions must be a list of at most 16 session ids of at most 256 characters",
+            ));
+        };
+        if sessions.len() > 16
+            || !sessions.iter().all(|session| {
+                session
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty() && id.chars().count() <= 256)
+            })
+        {
+            return Err(RpcError::new(
+                4001,
+                "sessions must be a list of at most 16 session ids of at most 256 characters",
+            ));
+        }
+        let idle_ok = match params.get("idle_seconds") {
+            Some(Value::Number(number)) => number
+                .as_f64()
+                .is_some_and(|value| value.is_finite() && value >= 0.0),
+            _ => false,
+        };
+        if !idle_ok {
+            return Err(RpcError::new(4001, "idle_seconds must be a number >= 0"));
+        }
+        if !matches!(
+            params.get("basis").and_then(Value::as_str),
+            Some("system" | "page")
+        ) {
+            return Err(RpcError::new(4001, "basis must be \"system\" or \"page\""));
+        }
+        for key in ["can_alert", "away"] {
+            if let Some(value) = params.get(key)
+                && !value.is_boolean()
+            {
+                return Err(RpcError::new(4001, "can_alert and away must be booleans"));
+            }
+        }
+        Ok(json!({}))
     }
 
     fn client_capabilities(
@@ -1300,6 +1665,7 @@ impl RpcServer {
                 subscribers: HashSet::new(),
                 inflight_user: None,
                 inflight_assistant: String::new(),
+                attached_images: Vec::new(),
             }),
         });
         self.insert_live_session(id.clone(), Arc::clone(&session))?;
@@ -1508,6 +1874,7 @@ impl RpcServer {
                 subscribers: HashSet::new(),
                 inflight_user: None,
                 inflight_assistant: String::new(),
+                attached_images: Vec::new(),
             }),
         });
         self.insert_live_session(stored_id.clone(), Arc::clone(&session))?;
@@ -5755,6 +6122,7 @@ impl RpcServer {
                 subscribers: HashSet::new(),
                 inflight_user: None,
                 inflight_assistant: String::new(),
+                attached_images: Vec::new(),
             }),
         });
         self.insert_live_session(session.id.clone(), Arc::clone(&session))?;
@@ -6822,6 +7190,7 @@ impl RpcServer {
                 reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
                 steer,
                 prompts,
+                mcp_servers: Vec::new(),
             },
             cancel,
         ))
@@ -7200,6 +7569,7 @@ impl RpcServer {
             reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
             steer,
             prompts,
+            mcp_servers: Vec::new(),
         };
         let server = self.clone();
         let session_for_task = Arc::clone(&session);
@@ -7458,6 +7828,7 @@ impl RpcServer {
                     .then_some(state.reasoning_effort.clone()),
                 steer,
                 prompts,
+                mcp_servers: Vec::new(),
             },
             cancel,
         ))
@@ -7623,6 +7994,7 @@ impl RpcServer {
                     .then_some(state.reasoning_effort.clone()),
                 steer,
                 prompts,
+                mcp_servers: Vec::new(),
             },
             cancel,
         ))
@@ -8914,6 +9286,179 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "setup.status" => Some(&["profile"]),
         "setup.runtime_check" => Some(&["profile", "provider"]),
         "paste.collapse" => Some(&["text"]),
+        "clipboard.paste" => Some(&["session_id", "profile"]),
+        "image.attach" => Some(&["session_id", "profile", "path"]),
+        "image.attach_bytes" => Some(&[
+            "session_id",
+            "profile",
+            "content_base64",
+            "data",
+            "filename",
+            "ext",
+        ]),
+        "pdf.attach" => Some(&[
+            "session_id",
+            "profile",
+            "path",
+            "content_base64",
+            "data",
+            "filename",
+            "first_page",
+            "last_page",
+        ]),
+        "file.attach" => Some(&[
+            "session_id",
+            "profile",
+            "path",
+            "data_url",
+            "name",
+            "staged_upload",
+        ]),
+        "image.detach" => Some(&["session_id", "profile", "path"]),
+        "input.detect_drop" => Some(&["session_id", "profile", "text"]),
+        "voice.toggle" => Some(&["action", "profile"]),
+        "voice.record" => Some(&["action", "session_id", "profile"]),
+        "voice.tts" => Some(&["text", "profile"]),
+        "wake.start" => Some(&[
+            "surface",
+            "persist",
+            "client_capture",
+            "session_id",
+            "profile",
+        ]),
+        "wake.stop" => Some(&["persist", "profile"]),
+        "wake.pause" | "wake.resume" => Some(&["profile"]),
+        "wake.status" => Some(&["surface", "client_capture", "profile"]),
+        "wake.feed" => Some(&["pcm", "pcm_b64", "sample_rate", "profile"]),
+        "i18n.languages" => Some(&["profile"]),
+        "i18n.catalog" => Some(&["lang", "profile", "surface"]),
+        "onboarding.state" => Some(&["profile", "assume_fresh", "sessionless"]),
+        "onboarding.set_run" => Some(&[
+            "profile",
+            "run",
+            "mark_profile_offered",
+            "sessionless",
+            "step",
+            "restart",
+        ]),
+        "onboarding.start" => Some(&[
+            "rerun",
+            "fresh_launch",
+            "assume_fresh",
+            "facts_source",
+            "locale",
+        ]),
+        "onboarding.skip" => Some(&["session_id", "profile"]),
+        "client.activity" => Some(&["sessions", "idle_seconds", "basis", "can_alert", "away"]),
+        "browser.manage" => Some(&["action", "url", "session_id", "profile"]),
+        "model.save_key" => Some(&["slug", "api_key", "session_id"]),
+        "model.disconnect" => Some(&["slug", "session_id"]),
+        "projects.list" => Some(&["profile"]),
+        "projects.discover_repos" => Some(&["profile", "scan"]),
+        "projects.get" | "projects.delete" => Some(&["profile", "id"]),
+        "projects.create" => Some(&[
+            "profile",
+            "name",
+            "folders",
+            "slug",
+            "primary_path",
+            "description",
+            "icon",
+            "color",
+            "board_slug",
+            "use",
+        ]),
+        "projects.update" => Some(&[
+            "profile",
+            "id",
+            "name",
+            "description",
+            "icon",
+            "color",
+            "board_slug",
+        ]),
+        "projects.add_folder" => Some(&["profile", "id", "path", "label", "is_primary"]),
+        "projects.remove_folder" | "projects.set_primary" => Some(&["profile", "id", "path"]),
+        "projects.archive" => Some(&["profile", "id", "restore"]),
+        "projects.set_active" => Some(&["profile", "id"]),
+        "projects.for_cwd" => Some(&["profile", "cwd"]),
+        "projects.record_repos" => Some(&["profile", "repos", "discovery_policy"]),
+        "projects.tree" => Some(&["profile", "preview_limit", "session_limit"]),
+        "projects.project_sessions" => Some(&["profile", "project_id", "session_limit"]),
+        "shell.exec" => Some(&["command", "profile"]),
+        "process.list" => Some(&["session_id", "profile"]),
+        "process.kill" => Some(&["session_id", "profile", "process_id"]),
+        "process.stop" => Some(&["session_id", "profile"]),
+        "runtime.describe" => Some(&[]),
+        "display.status" | "display.thumbnail" | "display.start" | "display.install" => {
+            Some(&["profile"])
+        }
+        "display.stop" => Some(&["profile", "force"]),
+        "display.observe" => Some(&["profile", "viewer_id"]),
+        "display.switchSandboxImage" => Some(&["profile", "approve"]),
+        "display.lease.acquire" => Some(&["profile", "viewer_id", "reason"]),
+        "display.lease.release" => Some(&["profile", "viewer_id", "force"]),
+        "connectors.list" => Some(&["profile", "owner"]),
+        "connectors.connect" => Some(&[
+            "profile",
+            "owner",
+            "connectors",
+            "reconnect",
+            "alias",
+            "connection_id",
+        ]),
+        "connectors.catalog" | "connectors.policy.get" => Some(&["profile"]),
+        "connectors.accounts" => Some(&["profile", "connector"]),
+        "connectors.accounts.remove" => Some(&["profile", "connection_id"]),
+        "connectors.accounts.rename" => Some(&["profile", "connection_id", "alias"]),
+        "connectors.tools" => Some(&["profile", "slug", "refresh"]),
+        "connectors.policy.set" => Some(&["profile", "change", "expected_revision"]),
+        "connectors.operation.status" | "connectors.operation.wake" => {
+            Some(&["profile", "owner", "op_id"])
+        }
+        "connection.respond" => Some(&["profile", "owner", "op_id", "result"]),
+        "billing.state" | "usage.bars" | "subscription.state" | "subscription.resume" => {
+            Some(&["profile"])
+        }
+        "subscription.preview" => Some(&["profile", "subscription_type_id"]),
+        "subscription.change" => Some(&["profile", "subscription_type_id", "cancel"]),
+        "subscription.upgrade" => Some(&["profile", "subscription_type_id", "idempotency_key"]),
+        "billing.charge" => Some(&["profile", "amount_usd", "idempotency_key"]),
+        "billing.charge_status" => Some(&["profile", "charge_id"]),
+        "billing.auto_reload" => Some(&["profile", "enabled", "threshold", "top_up_amount"]),
+        "billing.keep_going_on_credits" => Some(&["profile", "enabled"]),
+        "billing.step_up" => Some(&["profile", "session_id"]),
+        "cron.manage" => Some(&[
+            "action",
+            "name",
+            "include_disabled",
+            "schedule",
+            "prompt",
+            "repeat",
+            "continuity",
+            "deliver",
+            "profile",
+        ]),
+        "cron.submit" | "cron.recover" => Some(&["job_id", "request_id", "extra_prompt"]),
+        "cron.status" | "cron.cancel" => Some(&["session_id", "admission_id"]),
+        "plugins.list" => Some(&[]),
+        "plugins.manage" => Some(&[
+            "profile",
+            "action",
+            "key",
+            "name",
+            "enable",
+            "identifier",
+            "repo",
+            "catalog_name",
+            "force",
+            "ref",
+            "inspected_sha",
+            "accept_capabilities",
+            "values",
+            "names",
+        ]),
+        "plugins.catalog.lookup" => Some(&["profile", "name"]),
         "prompt.btw" | "prompt.background" => Some(&["session_id", "text", "profile"]),
         "session.active_list" => Some(&["profile", "current_session_id"]),
         "session.events.since" => Some(&["session_id", "profile", "last_seen", "replay_epoch"]),

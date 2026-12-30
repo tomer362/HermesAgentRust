@@ -57,7 +57,8 @@ and adds loopback/in-process tempdir coverage in `crates/rpc/tests/extended_meth
 ## Remaining gaps
 
 - `clipboard.paste`, image/file attachments, `plugins.catalog.lookup`, and the
-  other methods listed in `crates/rpc/GAPS.md` remain unported.
+  other methods listed in `crates/rpc/GAPS.md` were ported in the follow-up slice;
+  see `docs/parity/RPC_REMAINING_SLICE2_PARITY.md` and the updated `crates/rpc/GAPS.md`.
 - Vault RPC methods are not duplicated here: the merged `dev/port` slice already
   provides `crates/rpc/src/vault.rs` and `crates/rpc/tests/vault_rpc.rs` (see
   `crates/rpc/GAPS.md` and `docs/parity/SECRETS_VAULT_PARITY.md`).

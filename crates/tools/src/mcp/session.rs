@@ -416,7 +416,19 @@ pub async fn session_tools_with_context(
     selection: &McpSelection,
     context: Option<Arc<SessionInteractiveContext>>,
 ) -> SessionTools {
-    let configured = match try_load_servers(profile) {
+    session_tools_with_context_and_servers(profile, selection, BTreeMap::new(), context).await
+}
+
+/// Like [`session_tools_with_context`], plus session-local server specs (for example ACP
+/// editor-supplied `mcpServers`) that are merged for this session only and always enabled unless
+/// the profile's global `disabled_toolsets` suppresses them.
+pub async fn session_tools_with_context_and_servers(
+    profile: &Path,
+    selection: &McpSelection,
+    local_servers: BTreeMap<String, ServerConfig>,
+    context: Option<Arc<SessionInteractiveContext>>,
+) -> SessionTools {
+    let mut configured = match try_load_servers(profile) {
         Ok(configured) => configured,
         Err(error) => {
             return SessionTools {
@@ -425,10 +437,19 @@ pub async fn session_tools_with_context(
             };
         }
     };
+    let local_names: Vec<String> = local_servers.keys().cloned().collect();
+    for (name, config) in local_servers {
+        configured.insert(name, config);
+    }
     let config = read_config(profile)
         .ok()
         .and_then(|source| Config::parse(&source).ok());
     let mut names = selection.servers(&configured);
+    for name in local_names {
+        if configured.get(&name).is_some_and(|server| server.enabled) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
     if let Some(config) = &config {
         // The global suppression list overrides every selection.
         names.retain(|name| {

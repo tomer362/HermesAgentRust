@@ -127,9 +127,12 @@ pub use kanban::{
     MAX_ATTACHMENT_BYTES, NewTask, RequestChangesOutcome, ReviewInput, Run, Task, TaskQuery,
     VALID_BLOCK_KINDS, VALID_STATUSES, VALID_WORKSPACE_KINDS,
 };
-pub use kanban_dispatch::SpawnFailureRecord;
+pub use kanban_dispatch::{ReclaimRecord, RunningWorker, SpawnFailureRecord};
 pub use kanban_notify::{NOTIFY_DELIVERY_MODES, NewNotifySub, NotifyEventClaim, NotifySub};
-pub use kanban_workspace::{is_managed_scratch_path, managed_workspace_roots};
+pub use kanban_workspace::{
+    GitOutput, GitRunner, SystemGitRunner, is_managed_scratch_path, managed_workspace_roots,
+    remove_worktree_if_clean,
+};
 pub use message_reactions::{
     StoredReaction, latest_row_id as latest_message_row_id, message_role,
     set_reaction as set_message_reaction, store_exists as session_store_exists,
@@ -212,7 +215,9 @@ pub use webhook_ledger::{
     MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, MAX_RATE_ROWS as MAX_WEBHOOK_RATE_ROWS,
     SqliteWebhookLedger, WebhookReceipt,
 };
-pub use workspace_roots::{SessionCwdUsage, distinct_session_cwds};
+pub use workspace_roots::{
+    ProjectTreeSession, SessionCwdUsage, distinct_session_cwds, project_tree_sessions,
+};
 
 use std::fs::{self, File, OpenOptions};
 use std::io;

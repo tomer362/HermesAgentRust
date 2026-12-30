@@ -1329,6 +1329,10 @@ async fn durable_run_events_replay_after_a_restart() {
         persisted,
         "run events/status did not persist before restart"
     );
+    let gateway_state_db = gateway
+        ._state
+        .path()
+        .join("profiles/coder/sessions.sqlite3");
     let Gateway {
         workspace,
         _state,
@@ -1341,7 +1345,39 @@ async fn durable_run_events_replay_after_a_restart() {
 
     let (_second, base) = restart(_state.path(), workspace.path()).await;
     let mut response = events(&base, &run_id).await;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    if response.status() != reqwest::StatusCode::OK {
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            response = events(&base, &run_id).await;
+            if response.status() != reqwest::StatusCode::NOT_FOUND {
+                break;
+            }
+        }
+    }
+    let body = if response.status() == reqwest::StatusCode::OK {
+        String::new()
+    } else {
+        let database = gateway_state_db;
+        let rows: String = rusqlite::Connection::open(&database)
+            .ok()
+            .and_then(|connection| {
+                connection
+                    .prepare(
+                        "SELECT scope || '|' || status_json FROM run_idempotency WHERE run_id = ?1",
+                    )
+                    .ok()
+                    .and_then(|mut statement| {
+                        statement
+                            .query_map([&run_id], |row| row.get::<_, String>(0))
+                            .ok()
+                            .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>().join(";;"))
+                    })
+            })
+            .unwrap_or_default();
+        let (status_code, record) = status(&base, &run_id).await;
+        format!("rows={rows} status={status_code} record={record}")
+    };
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{body}");
     let mut seen = String::new();
     read_to_end(&mut response, &mut seen).await;
     assert_eq!(names(&payloads(&seen)), ["message.delta", "run.completed"]);

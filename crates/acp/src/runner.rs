@@ -14,8 +14,11 @@ use hermes_rpc::backend::{
     ProfileBackend, PromptClient, RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner,
 };
 use hermes_runtime::SteerQueue;
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::editor_mcp::EditorMcpServer;
 
 /// One ACP prompt handed to a runner.
 pub struct AcpTurnRequest {
@@ -29,6 +32,8 @@ pub struct AcpTurnRequest {
     pub steer: SteerQueue,
     /// Host prompt bridge (ACP permissions/clarify) for the native tool loop.
     pub prompts: Option<Arc<dyn PromptClient>>,
+    /// Validated editor MCP server specs attached to this session (credential-redacted Debug).
+    pub mcp_servers: Vec<EditorMcpServer>,
 }
 
 #[async_trait]
@@ -43,6 +48,12 @@ pub trait AcpRunner: Send + Sync {
     /// Default model/provider shown before a turn runs.
     fn route_info(&self) -> RouteInfo {
         RouteInfo::default()
+    }
+
+    /// Invoke one plugin/shell lifecycle hook (`on_session_open`, `pre_command`,
+    /// `on_session_finalize`, ...). Default hosts have no hook runtime.
+    async fn invoke_hook(&self, _name: &str, _payload: Value) -> Vec<Value> {
+        Vec::new()
     }
 }
 
@@ -106,12 +117,30 @@ impl AcpRunner for ProfileTurnRunner {
         self.backend.route_info()
     }
 
+    async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        self.backend.invoke_hook(name, payload).await
+    }
+
     async fn run(
         &self,
         request: AcpTurnRequest,
         events: mpsc::Sender<TurnEvent>,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, TurnFailure> {
+        let mcp_servers = request
+            .mcp_servers
+            .iter()
+            .filter_map(|server| {
+                hermes_tools::mcp::parse_entry_config(
+                    &self.profile_root,
+                    &server.name,
+                    &server.to_config_entry(),
+                    None,
+                )
+                .ok()
+                .map(|config| (server.name.clone(), config))
+            })
+            .collect();
         let rpc_request = TurnRunRequest {
             session_id: request.session_id,
             cwd: request.cwd,
@@ -123,6 +152,7 @@ impl AcpRunner for ProfileTurnRunner {
             reasoning_effort: None,
             steer: request.steer,
             prompts: request.prompts,
+            mcp_servers,
         };
         self.backend.run(rpc_request, events, cancel).await
     }

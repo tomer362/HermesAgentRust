@@ -94,6 +94,9 @@ pub struct TurnRunRequest {
     pub reasoning_effort: Option<String>,
     pub steer: SteerQueue,
     pub prompts: Option<Arc<dyn PromptClient>>,
+    /// Session-local MCP server specs (for example ACP editor `mcpServers`) merged into this
+    /// turn's MCP selection without persisting them to profile config.
+    pub mcp_servers: Vec<(String, hermes_tools::mcp::ServerConfig)>,
 }
 
 /// Manual `session.compress` request passed to [`TurnRunner::compress`]. The transcript is the
@@ -179,6 +182,22 @@ pub trait TurnRunner: Send + Sync {
         _request: CompressRunRequest,
     ) -> std::result::Result<CompressOutcome, String> {
         Err("session compression is not supported by this backend".to_owned())
+    }
+
+    /// Background processes owned by `session_id` (`process.list`), in the registry wire shape.
+    fn process_list(&self, _session_id: &str) -> Option<Value> {
+        None
+    }
+
+    /// Kill one background process owned by `session_id` (`process.kill`), in the registry
+    /// snapshot shape (`status: "killed" | "already_exited" | "not_found" | "error"`).
+    async fn process_kill(&self, _session_id: &str, _process_id: &str) -> Option<Value> {
+        None
+    }
+
+    /// Kill every background process owned by `session_id` (`process.stop`), returning the count.
+    fn process_stop(&self, _session_id: &str) -> Option<usize> {
+        None
     }
 }
 
@@ -370,6 +389,31 @@ impl TurnRunner for ProfileBackend {
         self.hook_runtime().await.invoke_hook(name, payload).await
     }
 
+    fn process_list(&self, session_id: &str) -> Option<Value> {
+        let view = self.processes.scoped_with_session(session_id, session_id);
+        let mut value = view.list();
+        if let Some(rows) = value.get_mut("processes").and_then(Value::as_array_mut) {
+            for row in rows {
+                if let Some(object) = row.as_object_mut()
+                    && !object.contains_key("output_tail")
+                    && let Some(preview) = object.get("output_preview").cloned()
+                {
+                    object.insert("output_tail".to_owned(), preview);
+                }
+            }
+        }
+        Some(value)
+    }
+
+    async fn process_kill(&self, session_id: &str, process_id: &str) -> Option<Value> {
+        let view = self.processes.scoped_with_session(session_id, session_id);
+        Some(view.kill_with_source(process_id, "process.kill").await)
+    }
+
+    fn process_stop(&self, session_id: &str) -> Option<usize> {
+        Some(self.processes.kill_owned_by(session_id, "process.stop"))
+    }
+
     async fn compress(
         &self,
         request: CompressRunRequest,
@@ -385,6 +429,7 @@ impl TurnRunner for ProfileBackend {
             reasoning_effort: None,
             steer: SteerQueue::default(),
             prompts: None,
+            mcp_servers: Vec::new(),
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = self
@@ -948,9 +993,12 @@ impl ProfileBackend {
                 toolsets.push(Toolset::CODE_EXECUTION);
             }
         }
-        let mcp = hermes_tools::mcp::session_tools_with_context(
+        let local_mcp: std::collections::BTreeMap<_, _> =
+            request.mcp_servers.iter().cloned().collect();
+        let mcp = hermes_tools::mcp::session_tools_with_context_and_servers(
             &root,
             &hermes_tools::mcp::McpSelection::Configured(selected.clone()),
+            local_mcp,
             Some(Arc::clone(mcp_context)),
         )
         .await;
@@ -1381,6 +1429,7 @@ def register(ctx):
             reasoning_effort: None,
             steer: SteerQueue::default(),
             prompts: None,
+            mcp_servers: Vec::new(),
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = backend.prepare(&request, &mcp_context).await.unwrap();

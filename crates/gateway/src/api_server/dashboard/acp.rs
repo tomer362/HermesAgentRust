@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
@@ -29,6 +29,29 @@ const MAX_ACP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) async fn acp_sessions(State(state): State<GatewayState>) -> Json<Value> {
     Json(state.acp.relay_snapshot())
+}
+
+/// Credential-free detail row for one live ACP relay session.
+pub(super) async fn acp_session(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match state.acp.relay_session(&session_id) {
+        Some(session) => Json(json!({
+            "object": "hermes.acp.session",
+            "session": session,
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "acp_session_not_found",
+                "detail": "No live ACP relay session with that id",
+                "session_id": session_id,
+            })),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) async fn acp_ws(
@@ -332,6 +355,31 @@ mod tests {
             snapshot["sessions"][0]["viewers"].as_array().unwrap().len(),
             1
         );
+        assert!(snapshot["sessions"][0]["model"].is_string());
+        assert_eq!(snapshot["sessions"][0]["mode"], "default");
+
+        // Session detail route is authenticated and returns the credential-free row, or 404.
+        let detail = client
+            .get(format!("{base}/api/acp/sessions/{session_id}"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), reqwest::StatusCode::OK);
+        let detail: Value = detail.json().await.unwrap();
+        assert_eq!(detail["object"], "hermes.acp.session");
+        assert_eq!(detail["session"]["session_id"], session_id);
+        assert_eq!(detail["session"]["editor_mcp"]["servers"], json!(["fs"]));
+        assert!(!detail.to_string().contains("gateway-secret"));
+        let missing = client
+            .get(format!("{base}/api/acp/sessions/does-not-exist"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let missing: Value = missing.json().await.unwrap();
+        assert_eq!(missing["error"], "acp_session_not_found");
 
         // Second viewer attaches with an empty MCP list and inherits no conflict.
         let ticket2 = mint_ticket(&base, "acp").await;

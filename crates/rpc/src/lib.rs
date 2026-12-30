@@ -31,38 +31,61 @@
 //! (`approval`, `clarify`, `sudo`, `secret`, `vault.*` prompts,
 //! `clarify.lock`, `request.answer`, `approval.pending`/`received`/`respond`).
 //!
-//! Unported upstream methods (attachments/images, clipboard images, billing/
-//! voice/connectors/display/pet/catalog lookup/etc.) are intentionally absent
-//! and answer `-32601` exactly like an undeclared method on the upstream
-//! backend; see `crates/rpc/GAPS.md` and
-//! `docs/parity/RPC_EXTENDED_METHODS_PARITY.md`.
+//! Slice 2 adds bounded local/seam methods across `clipboard.*`/`image.*`/`file.attach`/
+//! `pdf.attach`/`input.detect_drop`, `projects.*`, `i18n.*`, `onboarding.*`,
+//! `shell.exec`, `process.*`, `runtime.describe`, `voice.*`/`wake.*`, `display.*`,
+//! `connectors.*`/`connection.respond`, `billing.*`/`subscription.*`/`usage.bars`,
+//! `cron.*`, `plugins.*`, `model.save_key`/`model.disconnect`, `browser.manage` and
+//! `client.activity`. Unported upstream methods (pets, free tier, prompt
+//! admission controls, session extras, profiles transfer, workers, etc.) remain
+//! absent and answer `-32601`; see `crates/rpc/GAPS.md` and
+//! `docs/parity/RPC_REMAINING_SLICE2_PARITY.md`.
 
 #![forbid(unsafe_code)]
 
+pub mod attachments;
 pub mod backend;
+pub mod billing;
+pub mod browser;
 pub mod commands;
 pub mod completion;
+pub mod connectors;
+pub mod cron;
+pub mod display;
 pub mod foreign;
 pub mod groups;
 pub mod groups_discussion;
 pub mod host;
+pub mod i18n;
 mod mcp;
+mod model_keys;
+pub mod onboarding;
 pub mod paste;
+pub mod plugins;
+pub mod projects;
 pub mod protocol;
 pub mod replay;
 pub mod roomlink;
 pub mod server;
 pub mod server_requests;
+mod settings;
+pub mod shell;
 pub mod side_agent;
 pub mod skin;
 pub mod spawn_tree;
 pub mod transport;
 pub mod vault;
+pub mod voice;
 pub mod workspace;
 
+pub use attachments::{ClipboardImageSource, ClipboardRead, PdfRenderer};
 pub use backend::{
     ProfileBackend, PromptClient, RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner,
 };
+pub use billing::BillingBackend;
+pub use browser::BrowserController;
+pub use connectors::ConnectorRegistry;
+pub use display::DisplayBackend;
 pub use protocol::{
     HANDLER_ERROR, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     RpcError, RpcRequest, error_frame, error_response, event_frame, normalize_request,
@@ -73,4 +96,6 @@ pub use server::RpcServer;
 pub use server_requests::{
     CancelNotice, LockOutcome, PromptResolution, SUPPORTED_SERVER_REQUESTS, ServerRequestRegistry,
 };
+pub use shell::{ShellExecutor, ShellOutput};
 pub use transport::{accept_websocket, run_stdio, serve_stdio, serve_websocket};
+pub use voice::{VoiceBackend, VoiceRequirements, WakeRequirements};

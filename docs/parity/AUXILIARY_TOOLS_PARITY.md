@@ -50,10 +50,18 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   OAuth bearer is never sent off-origin.
 - **Desktop/GUI tools** (`crates/tools/src/desktop_ui.rs`): an injectable
   `DesktopBackend` trait (`available`, `request`, `emit`, `preview_act`, `read_preview`,
-  `read_window_below`, `connection_card`, `move_workspace`) with a fail-closed default
-  `NoDesktop` (`available() == false`, every operation reports the upstream "only available
-  in the Hermes desktop app" copy). Implemented real request parsing/payload shaping and
-  response handling for:
+  `read_terminal`, `close_terminal`, `read_window_below`, `connection_card`, `move_workspace`)
+  with a fail-closed default `NoDesktop` (`available() == false`, every operation reports the
+  upstream "only available in the Hermes desktop app" copy). Implemented real request
+  parsing/payload shaping and response handling for:
+  - `read_terminal` (`terminal.read` start/count integer floor validation, visible-screen
+    default, empty-answer bridge copy, passthrough JSON) and `close_terminal`
+    (`terminal.close` event, blank process_id refusal, upstream ok note without killing the
+    process, off-desktop error envelope);
+  - a production host bridge (`crates/tools/src/desktop_host.rs`, `DesktopHost` +
+    `DesktopHostBackend`) with condvar-synchronized outbound request/event queues, request
+    answers/declines/timeouts, deterministic renderer loop tests and `DesktopHost::backend()`
+    for `Tools::with_desktop_backend`;
   - `desktop_preview` open/close/read, target normalization (bare domains, localhost,
     backtick stripping, file/path passthrough), existing-directory rejection (plain paths and
     `file://` URIs), integer floor coercion for `start`/`count`, passthrough JSON / text
@@ -124,17 +132,21 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   later merged in separate slices (#249/#315) and their gaps are tracked in
   [`BROWSER_COMPUTER_USE_PARITY.md`](BROWSER_COMPUTER_USE_PARITY.md). The desktop/GUI
   affordances here remain independent and depend on an injected `DesktopBackend`.
-- **Desktop renderer/IPC not bundled**: the desktop gateway is not part of this crate; the
-  `DesktopBackend` trait is the seam. The default `NoDesktop` fails closed, and any real
-  renderer bridge must implement card answers (`preview.act`, `preview.read`, `tour`,
-  `set_theme`, `window.read`, `connection.card`, `move_workspace`) for a desktop client.
+- **Desktop renderer/IPC not bundled**: the desktop gateway/RPC renderer transport is not
+  part of this crate; `DesktopHost` is the in-process host seam and `DesktopBackend` is the
+  tool seam. The default `NoDesktop` fails closed, and any real renderer bridge must drive
+  `DesktopHost` (or implement card/read answers `preview.act`, `preview.read`, `terminal.read`,
+  `tour`, `set_theme`, `window.read`, `connection.card`, `move_workspace`) for a desktop
+  client; the RPC server does not yet auto-install a `DesktopHostBackend` for GUI sessions.
 - **x_search**: `auth.json` is read from the selected profile directory only (no shared
   global auth-store fallback); OAuth token refresh is not performed (expired token produces
   the upstream structured HTTP error); `User-Agent` uses the Rust crate version; retry
   backoff is capped at 5 s; `x_search.base_url` is a port extension for loopback/proxy tests
   and non-loopback values must remain HTTPS on `x.ai`.
-- **desktop_ui**: `read_terminal` / `close_terminal` / `react_to_message` are outside this
-  slice (`react_to_message` remains in the `messaging` toolset); localizable onboarding
+- **desktop_ui**: `react_to_message` remains in the `messaging` toolset; `close_terminal`
+  does not yet route through a process-registry `on_close` sink (the `terminal.close` event
+  is emitted through the desktop backend), and process live-output streaming
+  (`agent.terminal.output`) is not wired; localizable onboarding
   questions are English only; preview vault redaction is generic sensitive-text redaction
   rather than the upstream registered-vault-value registry; `gui_tour`/`show_tip` read
   `display.in_app_tours` / `display.in_app_tips` from raw config (defaults true); preview

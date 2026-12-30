@@ -495,9 +495,14 @@ pub async fn transcribe_local_command(
     Ok(strip_bom(&text))
 }
 
-/// Resolve the local command template from profile env (`HERMES_LOCAL_STT_COMMAND`).
+/// Resolve the local command template from profile env (`HERMES_LOCAL_STT_COMMAND`), falling
+/// back to the configured local runtime command (`stt.local.command`).
 pub fn local_stt_command_template(profile: &Path) -> Option<String> {
-    media::profile_env(profile, LOCAL_STT_COMMAND_ENV)
+    media::profile_env(profile, LOCAL_STT_COMMAND_ENV).or_else(|| {
+        let config = media::media_config(profile).stt;
+        let command = config.local.command.trim().to_owned();
+        (!command.is_empty()).then_some(command)
+    })
 }
 
 #[cfg(test)]

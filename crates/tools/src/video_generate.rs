@@ -1220,7 +1220,7 @@ fn coerce_bool(value: Option<&Value>) -> Option<bool> {
 /// Best-effort output download into `<profile>/cache/generated/videos`. On a loopback provider
 /// endpoint only loopback output URLs are fetched (a local fake gateway never causes a public
 /// network fetch); failures fall back to returning the URL untouched.
-async fn download_video_output(
+pub(crate) async fn download_video_output(
     profile: &Path,
     provider: &str,
     provider_base_url: &str,
@@ -1809,7 +1809,7 @@ fn capabilities(config: &VideoGenConfig, profile: &Path, provider: &str) -> Capa
     }
 }
 
-fn is_loopback(url: &str) -> bool {
+pub(crate) fn is_loopback(url: &str) -> bool {
     reqwest::Url::parse(url).ok().is_some_and(|parsed| {
         parsed.host_str().is_some_and(|host| {
             matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") || host.starts_with("127.")
@@ -1817,7 +1817,7 @@ fn is_loopback(url: &str) -> bool {
     })
 }
 
-fn http_client(
+pub(crate) fn http_client(
     connect_secs: u64,
     total: Duration,
 ) -> Result<reqwest::Client, (String, &'static str)> {
@@ -1828,7 +1828,7 @@ fn http_client(
         .map_err(|error| (error.to_string(), "api_error"))
 }
 
-async fn post_json(
+pub(crate) async fn post_json(
     client: &reqwest::Client,
     url: &str,
     api_key: Option<&str>,
@@ -1847,7 +1847,7 @@ async fn post_json(
     Ok((status, bytes))
 }
 
-async fn get_json(
+pub(crate) async fn get_json(
     client: &reqwest::Client,
     url: &str,
     api_key: Option<&str>,

@@ -431,7 +431,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     project_id TEXT,
     max_runtime_seconds INTEGER,
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
-    worker_pid INTEGER
+    worker_pid INTEGER,
+    worker_started_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_kanban_tasks_board_status ON tasks(board, status);
 CREATE INDEX IF NOT EXISTS idx_kanban_tasks_board_assignee ON tasks(board, assignee);
@@ -628,6 +629,7 @@ impl KanbanStore {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         Self::ensure_column(&connection, "tasks", "worker_pid", "INTEGER")?;
+        Self::ensure_column(&connection, "tasks", "worker_started_at", "INTEGER")?;
         connection.execute(
             "INSERT OR IGNORE INTO boards(slug, title, created_at) VALUES (?1, ?2, ?3)",
             params![DEFAULT_BOARD, "Kanban", now_secs()],
