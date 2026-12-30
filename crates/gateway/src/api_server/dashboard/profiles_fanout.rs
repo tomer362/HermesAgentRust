@@ -10,12 +10,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use hermes_sqlite::{DashboardListQuery, dashboard_list_sessions};
+use hermes_sqlite::{DashboardListQuery, dashboard_list_sessions, find_pr_url_hits};
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::super::GatewayState;
@@ -779,14 +782,109 @@ pub(super) async fn profiles_sessions_sidebar(
     }
 }
 
+static PR_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/(\d+)/?$")
+        .expect("pr url regex")
+});
+
+fn pr_url_from_tool_output(content: &str) -> Option<(i64, String)> {
+    let value = serde_json::from_str::<Value>(content).ok()?;
+    let output = value.get("output")?.as_str()?.trim();
+    let captures = PR_URL_RE.captures(output)?;
+    let number = captures.get(1)?.as_str().parse::<i64>().ok()?;
+    Some((number, output.to_owned()))
+}
+
+/// `POST /api/profiles/sessions/pull-requests`.
+pub(super) async fn profiles_sessions_pull_requests(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let object: Map<String, Value> = if body.is_empty() {
+        Map::new()
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(object)) => object,
+            Ok(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Request body must be a JSON object",
+                );
+            }
+            Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
+        }
+    };
+    let raw_ids = match object.get("ids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(id) = item.as_str() else {
+                    return json_error(StatusCode::BAD_REQUEST, "ids must be a list of strings");
+                };
+                out.push(id.trim().to_owned());
+            }
+            out
+        }
+        Some(_) => {
+            return json_error(StatusCode::BAD_REQUEST, "ids must be a list of strings");
+        }
+    };
+    let mut seen = HashSet::new();
+    let wanted: Vec<String> = raw_ids
+        .into_iter()
+        .filter(|id| !id.is_empty())
+        .filter(|id| seen.insert(id.clone()))
+        .take(2000)
+        .collect();
+    if wanted.is_empty() {
+        return Json(json!({"pull_requests": {}, "scanned": []})).into_response();
+    }
+    let targets = match resolve_targets(&state, &query) {
+        Ok(targets) => targets,
+        Err(response) => return response,
+    };
+    let wanted_for_scan = wanted.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut found = Map::new();
+        for (_name, root) in &targets {
+            let Ok(hits) = find_pr_url_hits(root, &wanted_for_scan) else {
+                continue;
+            };
+            for hit in hits {
+                if let Some((number, url)) = pr_url_from_tool_output(&hit.content) {
+                    found.insert(hit.session_id, json!({"number": number, "url": url}));
+                }
+            }
+        }
+        json!({
+            "pull_requests": Value::Object(found),
+            "scanned": wanted,
+        })
+    })
+    .await;
+    match result {
+        Ok(payload) => Json(payload).into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to scan session pull requests",
+        ),
+    }
+}
+
 /// Dashboard router fragment for profile session fan-out and project previews.
 pub(super) fn router() -> axum::Router<GatewayState> {
-    use axum::routing::get;
+    use axum::routing::{get, post};
     axum::Router::new()
         .route("/api/profiles/sessions", get(profiles_sessions))
         .route(
             "/api/profiles/sessions/sidebar",
             get(profiles_sessions_sidebar),
+        )
+        .route(
+            "/api/profiles/sessions/pull-requests",
+            post(profiles_sessions_pull_requests),
         )
         .route("/api/profiles/projects/tree", get(profiles_projects_tree))
 }

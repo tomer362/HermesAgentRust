@@ -5,7 +5,8 @@
 //! This is a bounded port of upstream `hermes_cli/dashboard_auth/*`,
 //! `hermes_cli/web_routers/{status,sessions,models,config_env,tools,skills,dashboard_ui}.py`,
 //! and the gateway session routes in `gateway/platforms/api_server.py`, plus the remaining
-//! routers slice (`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md`). Remaining gaps
+//! routers slices (`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md` and
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`). Remaining gaps
 //! are recorded in `crates/gateway/DASHBOARD_PARITY.md`.
 
 use std::collections::{HashMap, VecDeque};
@@ -57,8 +58,11 @@ pub(crate) mod event_relay;
 mod files_admin;
 mod fs_safety;
 mod gateway_connections_admin;
+mod gateway_control_admin;
 mod git;
+mod health_admin;
 mod hooks_admin;
+mod import_admin;
 mod insights;
 mod logs;
 mod mcp_admin;
@@ -266,6 +270,16 @@ pub(super) struct DashboardState {
     pricing_prewarmer: Mutex<Option<Arc<hermes_providers::live_pricing::PricingPrewarmer>>>,
     usage_warmer: Mutex<Option<Arc<hermes_providers::usage_windows::warm::UsageWarmer>>>,
     gateway_restart: Mutex<Arc<dyn webhooks::GatewayRestartLauncher>>,
+    /// Injectable gateway start/stop lifecycle launcher seam.
+    gateway_actions: Mutex<Arc<dyn gateway_control_admin::GatewayActionLauncher>>,
+    /// Injectable idle-proof/retirement lifecycle controller seam.
+    lifecycle: Mutex<Arc<dyn health_admin::LifecycleController>>,
+    /// Injectable import runner seam (`/api/ops/import*`).
+    import_runner: Mutex<Arc<dyn import_admin::ImportRunner>>,
+    /// Injectable open-terminal launcher seam (`/api/profiles/{name}/open-terminal`).
+    profile_terminal: Mutex<Arc<dyn profiles_extras::ProfileTerminalLauncher>>,
+    /// Injectable computer-use permission grant launcher seam.
+    computer_use_grant: Mutex<Arc<dyn browser_admin::ComputerUseGrantLauncher>>,
     /// Shared vault runtime (external manager sessions + injectable CLI runner seam).
     vault_runtime: Mutex<Arc<hermes_config::vault::VaultRuntime>>,
     /// Injectable preview-page transport for `vault.preview.fill`.
@@ -364,6 +378,11 @@ impl DashboardState {
             pricing_prewarmer: Mutex::new(None),
             usage_warmer: Mutex::new(None),
             gateway_restart: Mutex::new(webhooks::default_gateway_restart_launcher()),
+            gateway_actions: Mutex::new(gateway_control_admin::default_gateway_action_launcher()),
+            lifecycle: Mutex::new(health_admin::default_lifecycle_controller()),
+            import_runner: Mutex::new(import_admin::default_import_runner()),
+            profile_terminal: Mutex::new(profiles_extras::default_profile_terminal_launcher()),
+            computer_use_grant: Mutex::new(browser_admin::default_computer_use_grant_launcher()),
             vault_runtime: Mutex::new(Arc::new(hermes_config::vault::VaultRuntime::new())),
             vault_preview: Mutex::new(Arc::new(hermes_config::vault::UnavailablePreviewBackend)),
             skills_hub_override: Mutex::default(),
@@ -477,6 +496,106 @@ impl DashboardState {
     ) {
         *self
             .gateway_restart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = launcher;
+    }
+
+    pub(in crate::api_server::dashboard) fn gateway_action_launcher(
+        &self,
+    ) -> Arc<dyn gateway_control_admin::GatewayActionLauncher> {
+        self.gateway_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_gateway_action_launcher(
+        &self,
+        launcher: Arc<dyn gateway_control_admin::GatewayActionLauncher>,
+    ) {
+        *self
+            .gateway_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = launcher;
+    }
+
+    pub(in crate::api_server::dashboard) fn lifecycle_controller(
+        &self,
+    ) -> Arc<dyn health_admin::LifecycleController> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_lifecycle_controller(
+        &self,
+        controller: Arc<dyn health_admin::LifecycleController>,
+    ) {
+        *self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = controller;
+    }
+
+    pub(in crate::api_server::dashboard) fn import_runner(
+        &self,
+    ) -> Arc<dyn import_admin::ImportRunner> {
+        self.import_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_import_runner(
+        &self,
+        runner: Arc<dyn import_admin::ImportRunner>,
+    ) {
+        *self
+            .import_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runner;
+    }
+
+    pub(in crate::api_server::dashboard) fn profile_terminal_launcher(
+        &self,
+    ) -> Arc<dyn profiles_extras::ProfileTerminalLauncher> {
+        self.profile_terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_profile_terminal_launcher(
+        &self,
+        launcher: Arc<dyn profiles_extras::ProfileTerminalLauncher>,
+    ) {
+        *self
+            .profile_terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = launcher;
+    }
+
+    pub(in crate::api_server::dashboard) fn computer_use_grant_launcher(
+        &self,
+    ) -> Arc<dyn browser_admin::ComputerUseGrantLauncher> {
+        self.computer_use_grant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_computer_use_grant_launcher(
+        &self,
+        launcher: Arc<dyn browser_admin::ComputerUseGrantLauncher>,
+    ) {
+        *self
+            .computer_use_grant
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = launcher;
     }
@@ -2221,6 +2340,10 @@ pub(super) fn router(state: GatewayState) -> Router {
             "/api/tools/computer-use/status",
             get(browser_admin::computer_use_status_route),
         )
+        .route(
+            "/api/tools/computer-use/permissions/grant",
+            post(browser_admin::grant_computer_use_permissions),
+        )
         .route("/api/tools/terminal/backends", get(terminal_backends))
         .route(
             "/api/tools/terminal/backend",
@@ -2358,6 +2481,9 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(audio_admin::router())
         .merge(transfer_admin::router())
         .merge(webapp_access_admin::router())
+        .merge(gateway_control_admin::router())
+        .merge(health_admin::router())
+        .merge(import_admin::router())
         .with_state(state)
 }
 
@@ -3397,6 +3523,8 @@ mod routes_tests;
 mod session_tests;
 #[cfg(test)]
 mod slice2_tests;
+#[cfg(test)]
+mod slice3_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

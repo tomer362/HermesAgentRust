@@ -28,12 +28,13 @@ const DEFAULT_STATUS_LINES: usize = 200;
 const MAX_STATUS_LINES: usize = 2000;
 
 /// Fixed action names this bounded port can report.
-pub(super) const KNOWN_ACTIONS: [&str; 5] = [
+pub(super) const KNOWN_ACTIONS: [&str; 6] = [
     "doctor",
     "security-audit",
     "prompt-size",
     "dump",
     "config-migrate",
+    "computer-use-grant",
 ];
 
 #[derive(Clone, Debug)]

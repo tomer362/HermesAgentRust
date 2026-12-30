@@ -166,14 +166,14 @@ pub use run_idempotency::{
 pub use session_dashboard::{
     BulkDeleteOutcome, DashboardAroundPage, DashboardListPage, DashboardListQuery, DashboardPatch,
     DashboardPruneQuery, DashboardSearchQuery, DashboardSession, DashboardSessionError,
-    DashboardTimelineEntry, DashboardTimelinePage, ImportOutcome, PruneOutcome, ReceiptIdentity,
-    SessionLease, SessionMutationSnapshot, acquire_session_lease, begin_runtime_epoch,
-    count_empty_sessions, current_runtime_epoch, dashboard_bulk_delete, dashboard_delete_session,
-    dashboard_import_sessions, dashboard_latest_descendant, dashboard_list_sessions,
-    dashboard_mutation_snapshot, dashboard_owner_backfill, dashboard_patch_session,
-    dashboard_prune_sessions, dashboard_search_sessions, dashboard_session_detail,
-    dashboard_session_messages, dashboard_session_messages_around, dashboard_session_timeline,
-    delete_empty_sessions, validate_dashboard_import,
+    DashboardTimelineEntry, DashboardTimelinePage, ImportOutcome, PrUrlHit, PruneOutcome,
+    ReceiptIdentity, SessionLease, SessionMutationSnapshot, acquire_session_lease,
+    begin_runtime_epoch, count_empty_sessions, current_runtime_epoch, dashboard_bulk_delete,
+    dashboard_delete_session, dashboard_import_sessions, dashboard_latest_descendant,
+    dashboard_list_sessions, dashboard_mutation_snapshot, dashboard_owner_backfill,
+    dashboard_patch_session, dashboard_prune_sessions, dashboard_search_sessions,
+    dashboard_session_detail, dashboard_session_messages, dashboard_session_messages_around,
+    dashboard_session_timeline, delete_empty_sessions, find_pr_url_hits, validate_dashboard_import,
 };
 pub use session_import::{
     IMPORTED_REASONING_TYPE, MessageMetadata, import_python_session, import_python_sessions,

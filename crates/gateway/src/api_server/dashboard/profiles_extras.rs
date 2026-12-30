@@ -13,9 +13,41 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use super::super::GatewayState;
-use super::{json_error, scope, state_write_lock};
+use super::{audit, json_error, scope, state_write_lock};
 use hermes_config::profile_provision;
 use hermes_config::profiles::Profiles;
+
+/// Result of an open-terminal launcher attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::api_server::dashboard) enum ProfileTerminalOutcome {
+    #[allow(dead_code)]
+    Started(Option<u32>),
+    Unsupported(String),
+    #[allow(dead_code)]
+    Failed(String),
+}
+
+/// Injectable launcher seam for `POST /api/profiles/{name}/open-terminal`.
+pub(in crate::api_server::dashboard) trait ProfileTerminalLauncher:
+    Send + Sync
+{
+    fn open(&self, profile_name: &str, command: &str) -> ProfileTerminalOutcome;
+}
+
+pub(in crate::api_server::dashboard) struct UnavailableProfileTerminalLauncher;
+
+impl ProfileTerminalLauncher for UnavailableProfileTerminalLauncher {
+    fn open(&self, _profile_name: &str, _command: &str) -> ProfileTerminalOutcome {
+        ProfileTerminalOutcome::Unsupported(
+            "Opening a terminal from the dashboard is not available in this build.".to_owned(),
+        )
+    }
+}
+
+pub(in crate::api_server::dashboard) fn default_profile_terminal_launcher()
+-> std::sync::Arc<dyn ProfileTerminalLauncher> {
+    std::sync::Arc::new(UnavailableProfileTerminalLauncher)
+}
 
 fn state_root(profile_root: &std::path::Path) -> std::path::PathBuf {
     scope::state_root(profile_root)
@@ -219,12 +251,57 @@ pub(super) async fn describe_profile_auto(
     .into_response()
 }
 
+/// `POST /api/profiles/{name}/open-terminal`.
+pub(super) async fn open_profile_terminal(
+    State(state): State<GatewayState>,
+    AxumPath(raw_name): AxumPath<String>,
+) -> Response {
+    let (name, _dir) = match resolve_profile(&state, &raw_name) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    let command = if name == "default" {
+        "hermes setup".to_owned()
+    } else {
+        format!("{name} setup")
+    };
+    let outcome = state
+        .dashboard
+        .profile_terminal_launcher()
+        .open(&name, &command);
+    match outcome {
+        ProfileTerminalOutcome::Started(pid) => {
+            audit::log(
+                &state.profile_root,
+                "profile_open_terminal",
+                &[
+                    ("profile", json!(name)),
+                    ("command", json!(command)),
+                    ("pid", json!(pid)),
+                ],
+            );
+            Json(json!({"ok": true, "command": command})).into_response()
+        }
+        ProfileTerminalOutcome::Unsupported(message) => {
+            json_error(StatusCode::NOT_IMPLEMENTED, message)
+        }
+        ProfileTerminalOutcome::Failed(error) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to open terminal: {error}"),
+        ),
+    }
+}
+
 pub(super) fn router() -> axum::Router<GatewayState> {
     use axum::routing::{get, post, put};
     axum::Router::new()
         .route(
             "/api/profiles/{name}/setup-command",
             get(get_profile_setup_command),
+        )
+        .route(
+            "/api/profiles/{name}/open-terminal",
+            post(open_profile_terminal),
         )
         .route("/api/profiles/{name}/model", put(update_profile_model))
         .route(
