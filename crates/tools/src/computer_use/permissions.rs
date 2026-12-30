@@ -222,6 +222,53 @@ fn expand_profile_path(profile: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// Outcome of invoking `cua-driver permissions grant` through a driver runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantOutcome {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub binary_missing: bool,
+}
+
+/// Run the cua-driver `permissions grant` request (macOS) through the injectable runner.
+/// Non-macOS callers handle the platform refusal (exit 64) before calling; a missing driver
+/// reports `binary_missing` with status 2.
+pub fn request_permissions_grant(
+    profile: &Path,
+    runner: &dyn DriverRunner,
+    override_cmd: Option<&str>,
+) -> GrantOutcome {
+    let Some(binary) = resolve_cua_driver_cmd(profile, override_cmd) else {
+        return GrantOutcome {
+            status: 2,
+            stdout: String::new(),
+            stderr: String::new(),
+            binary_missing: true,
+        };
+    };
+    let binary = binary.to_string_lossy().into_owned();
+    match runner.run(
+        &binary,
+        &["permissions", "grant"],
+        Duration::from_secs(300),
+        &[],
+    ) {
+        Ok(output) => GrantOutcome {
+            status: output.status,
+            stdout: output.stdout,
+            stderr: output.stderr,
+            binary_missing: false,
+        },
+        Err(error) => GrantOutcome {
+            status: 2,
+            stdout: String::new(),
+            stderr: format!("cua-driver permissions grant failed: {error}"),
+            binary_missing: false,
+        },
+    }
+}
+
 /// Validate the configured permission mode + capability manifest path. Bounded mode requires an
 /// existing manifest; other modes accept an absent manifest, and reject a configured-but-missing
 /// file (fail closed before launching a private daemon).
@@ -402,5 +449,22 @@ mod tests {
         assert_eq!(caps["capability_manifest_ok"], true);
         settings.capability_manifest = profile.join("missing.json").display().to_string();
         assert!(capability_manifest_path(&profile, &settings).is_err());
+    }
+
+    #[test]
+    fn grant_invokes_driver_permissions_grant_and_reports_missing_binary() {
+        let (temp, profile) = fixture();
+        let binary = temp.path().join("cua-driver");
+        let runner = FakeRunner::new(vec![("permissions grant", ok(""))]);
+        let outcome = request_permissions_grant(&profile, &runner, Some(&binary.to_string_lossy()));
+        assert_eq!(outcome.status, 0);
+        assert!(!outcome.binary_missing);
+        let missing = request_permissions_grant(
+            &profile,
+            &runner,
+            Some(&temp.path().join("absent-driver").to_string_lossy()),
+        );
+        assert_eq!(missing.status, 2);
+        assert!(missing.binary_missing);
     }
 }

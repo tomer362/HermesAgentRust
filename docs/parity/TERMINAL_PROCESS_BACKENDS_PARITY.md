@@ -304,6 +304,66 @@ vendor SDK is bundled, no `unsafe` is used, and no `PORT_SPEC` was edited.
   persistent-shell flags and sync cap. `ProfileEnv::names` exposes dotenv key names without
   values for the secret filter.
 
+### Extension: vendor SDK input/session adapters, sudo askpass, dropped PATH restore and non-Unix fallback
+
+- **Shared SDK helpers** (`crates/exec/src/remote/sdk.rs`): byte-exact stdin chunking
+  (`stdin_chunks`, Modal 1 MiB chunks that may split a UTF-8 code point but preserve bytes),
+  unique staged stdin paths, shell-quoted stdin-file redirect (`exec 0< file; rm -f file; cmd`),
+  `bash [-l] -c` argv shaping, quoted `bash -c` command strings, env-export prefixes and tolerant
+  result decoding. Unit tests cover chunk byte-exactness, quoting and argv shapes.
+- **Modal SDK adapter** (`crates/exec/src/remote/modal.rs`): pure image resolution
+  (`im-*` snapshot ids; registry images get pip `ensurepip` repair and Ubuntu/Debian
+  `python3`/`python3-venv` setup commands), injectable `ModalSdk`/`ModalProcess` traits
+  (`create_sandbox`, streaming `exec` with `write_stdin`/`finish_stdin`/`wait`,
+  `snapshot_filesystem`, `terminate`) and `ModalSdkRunner` implementing `SandboxRunner`:
+  prepare creates from registry/snapshot restore with app/timeout defaults, execute joins
+  stdout/stderr with `\n`, streams stdin payloads in 1 MiB chunks, uploads files through
+  base64-pipe stdin (`mkdir -p` + `base64 -d`), snapshots and terminates on stop. Deterministic
+  fake SDK/process tests verify image specs, restore ids, chunking, uploads and teardown.
+- **Daytona SDK adapter** (`crates/exec/src/remote/daytona.rs`): injectable `DaytonaSdk` trait
+  and `DaytonaSdkRunner`: persistent resume by `hermes-<task>` name then legacy
+  `hermes_task_id` label list/start, shaped resources (ceil GiB, 10 GiB disk cap), sandbox
+  creation with labels/auto-stop=0, `$HOME` detection folded through
+  `resolve_remote_home_cwd`, stdin staged via `upload_bytes` + mode `600` + shell redirect,
+  quoted `bash [-l] -c` command dispatch, `remote_home` exposure, upload/delete helpers, and
+  persistent stop vs non-persistent delete cleanup. Tests use a fake SDK recording lifecycle,
+  exec, upload and permission calls.
+- **Vercel SDK adapter** (`crates/exec/src/remote/vercel.rs`): injectable `VercelSdk` trait and
+  `VercelSdkRunner`: disk rule validation (`0` or default 51200 only), create request shaping
+  (pinned runtime drops image; snapshot restore drops runtime/image/timeout/disk source),
+  deterministic transient retries through `retry_transient` (no sleeps), wait-for-running with
+  terminal-state failure messages, `$HOME`/workspace-root/cwd resolution
+  (`resolve_vercel_paths`), stdin staged through retrying `write_file` mode `0600` + redirect,
+  `bash -lc/-c` command dispatch with env prefix, snapshot/stop/upload/delete helpers and
+  `remote_home`. Fake SDK tests cover create/restore/runtime rules, terminal status, transient
+  retry, staged stdin, snapshot and stop.
+- **Sudo askpass/transform seam** (`crates/exec/src/sudo_askpass.rs`, re-exported from
+  `hermes-exec`, wired into foreground `terminal` execution): quote-aware shell scanner and
+  real-`sudo` word rewriter (stdin `-S -p ''` form and `SUDO_ASKPASS` prefix/suffix form),
+  `env` option/assignment skipping, own-stdin/askpass option detection (`-S`/`-A` clusters,
+  value-option skipping), distinct sudo command word collection for `-A -V` capability checks,
+  background-sudo detection (compound `&`, groups/subshells, `case` conservatism), bash 3.2
+  askpass prologue builder (FIFO helper, lock file, watchdog/fd 19 lifetime, fallback to stdin
+  form), timeout-token filler (`timeout + 30`, fallback 120) and `CAPABILITY_PROBE`.
+  `transform_sudo_command` emits askpass when supported and no sudo owns stdin, otherwise the
+  stdin form with one password line per counted sudo; passwords never appear in the command.
+  The terminal tool now applies this for foreground commands when `SUDO_PASSWORD` is configured
+  and the persistent shell is not already consuming stdin for secret declaration restore;
+  askpass setup failures fall back to the stdin form inside the prologue.
+- **Login PATH restoration** (`crates/exec/src/shell_state.rs`,
+  `crates/tools/src/terminal.rs`): ported `_append_dropped_path_entries` re-appends existing
+  absolute parent PATH entries after a login profile resets PATH (Debian `/etc/profile`), in
+  parent order without duplicates, skipping missing absolute dirs and no-op on Windows. The
+  local persistent-shell bootstrap now prefixes this restore before sourcing init files and
+  snapshotting, so the snapshot never pins a reset PATH over later spawns; unit tests execute
+  the prelude against a reset `PATH`.
+- **Non-Unix pipe fallback** (`crates/exec/src/local.rs`): the non-Unix local backend no longer
+  fails outright; it runs commands through `cmd.exe /C` on Windows (`/bin/sh -c` on other
+  non-Unix targets) with piped stdio, optional stdin handoff, spill-aware bounded capture,
+  timeout kill, background spawn streams and an explicit `pty_fallback` marker when a PTY was
+  requested (no pseudo-terminal allocation on those targets). The shell-shape helper is pure and
+  unit-tested cross-platform; Unix PTY/query-responder behavior is unchanged.
+
 ## Deterministic tests
 
 All new tests avoid wall-clock sleeps for correctness; fake clocks/probes/backends/runners and
@@ -387,12 +447,13 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
 
 ## Parity notes and documented gaps
 
-- **Cloud SDK adapters**: Modal/Daytona/Vercel ship injectable `SandboxRunner` seams and
-  requirement/config/snapshot/file-sync logic only. No vendor SDK/CLI adapter is bundled and no
-  real remote sandbox was exercised; `resolve` defaults to an explicit unavailable runner until a
-  host injects a runner. Runners that implement `upload_file`/`bulk_upload_files`/`delete_files`/
-  `download_archive`/`remote_home` get automatic profile sync; Modal client caching/flights,
-  Daytona resume/list/start, Vercel retry/wait-for-running and remote sudo askpass are not ported.
+- **Cloud SDK adapters**: Modal/Daytona/Vercel ship both injectable `SandboxRunner` seams and
+  low-level vendor SDK client traits (`ModalSdk`/`DaytonaSdk`/`VercelSdk`) with adapters
+  covering image/restore shaping, stdin streaming/staging, session resume, `$HOME`/cwd
+  resolution, transient retries, snapshots and teardown. No live vendor HTTP/SDK client is
+  bundled or exercised against a real remote sandbox; production hosts still inject a transport
+  implementing those traits. Modal client caching/flights, Daytona session token refresh and
+  remote sudo askpass across sandbox restarts are not ported.
 - **SSH fidelity**: the CLI shape, ControlMaster socket naming/cleanup, cwd coercion, remote-home
   detection, scp upload, tar bulk upload/download sync-back and delete are ported with injectable
   fake-CLI tests; `ssh_agent`/`ssh_options` add agent and extra `-o` options while defaulting to
@@ -404,9 +465,12 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
 - **Terminal policy/managed scope**: `terminal_scope` covers defaults, profile `.env`, launch
   overlay and profile config; administrator-managed terminal overlay, deferred policies and
   gateway per-turn scope installation are not wired (Terminal reads the profile directly unless
-  a scope is explicitly bound). `degraded_mode=fail` is not yet distinguished from the default
-  warn degraded envelope. `auto_source_bashrc`/`shell_init_files` parsing exists but is not
-  consumed by the bootstrap script yet.
+  a scope is explicitly bound). `degraded_mode=fail` now returns the fatal error envelope;
+  `auto_source_bashrc`/`shell_init_files` are consumed by the local bootstrap and login PATH
+  entries dropped by user profiles are restored before the snapshot. Interactive sudo password
+  prompting/caching and the `/dev/tty` hidden reader are not ported: only configured
+  `SUDO_PASSWORD` triggers the askpass/stdin transform, and askpass rewriting is skipped when the
+  persistent shell's secret-declaration restore already owns stdin or for background spawns.
 - **Shell state**: bash-specific snapshot wrapper; secret exports now travel through the
   in-memory generation handoff over command stdin and local snapshots are disk-durable per
   profile/backend/session key. Session cwd writeback is now also disk-durable per profile/session
@@ -505,3 +569,12 @@ Latest follow-up pass added `crates/exec/src/remote/profile_sync.rs` and
 `crates/tools/src/terminal.rs`, `crates/tools/tests/terminal.rs`,
 `crates/cli/src/{main,tools_cmd}.rs`, `crates/cli/tests/terminal.rs`, and this document. No
 `PORT_SPEC` files were edited.
+
+Latest vendor-adapter/sudo/fallback pass added:
+- `crates/exec/src/remote/sdk.rs`
+- `crates/exec/src/sudo_askpass.rs`
+
+Moved/deleted: none. Modified `crates/exec/src/lib.rs`, `crates/exec/src/local.rs`,
+`crates/exec/src/shell_state.rs`, `crates/exec/src/remote/mod.rs`,
+`crates/exec/src/remote/{modal,daytona,vercel}.rs`, `crates/tools/src/terminal.rs`, and this
+document. No `PORT_SPEC` files were edited.
