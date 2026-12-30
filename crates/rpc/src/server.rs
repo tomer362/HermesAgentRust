@@ -290,7 +290,7 @@ pub(crate) struct Inner {
     pub(crate) browser_state: Mutex<crate::browser::BrowserRuntimeState>,
     pub(crate) browser_controller: Mutex<Option<Arc<dyn crate::browser::BrowserController>>>,
     pub(crate) profile_write_lock: Mutex<()>,
-    pub(crate) delegation_paused: AtomicBool,
+    pub(crate) delegation_paused: Arc<AtomicBool>,
     pub(crate) free_tier_state: Mutex<crate::free_tier::FreeTierState>,
     pub(crate) free_tier_backend: Mutex<Arc<dyn crate::free_tier::FreeTierBackend>>,
     pub(crate) shared_metrics_state: Mutex<crate::shared_metrics::SharedMetricsState>,
@@ -344,7 +344,8 @@ impl RpcServer {
         subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
         mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
     ) -> Self {
-        Self::new_with_parts_inner(profile_root, runner, subagents, mcp_host, true)
+        let paused = Arc::new(AtomicBool::new(false));
+        Self::new_with_parts_inner(profile_root, runner, subagents, mcp_host, paused, true)
     }
 
     fn new_with_parts_inner(
@@ -352,6 +353,7 @@ impl RpcServer {
         runner: Arc<dyn TurnRunner>,
         subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
         mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
+        delegation_paused: Arc<AtomicBool>,
         spawn_idle_poller: bool,
     ) -> Self {
         let inner = Arc::new(Inner {
@@ -389,7 +391,7 @@ impl RpcServer {
             browser_state: Mutex::new(crate::browser::BrowserRuntimeState::default()),
             browser_controller: Mutex::new(None),
             profile_write_lock: Mutex::new(()),
-            delegation_paused: AtomicBool::new(false),
+            delegation_paused,
             free_tier_state: Mutex::new(crate::free_tier::FreeTierState::default()),
             free_tier_backend: Mutex::new(Arc::new(crate::free_tier::UnavailableFreeTierBackend)),
             shared_metrics_state: Mutex::new(crate::shared_metrics::SharedMetricsState::default()),
@@ -444,24 +446,35 @@ impl RpcServer {
     fn with_profile_backend_and_poller(profile_root: PathBuf, spawn_idle_poller: bool) -> Self {
         let slot = Arc::new(Mutex::new(None));
         let mcp_host = hermes_tools::mcp::HostInteractiveRegistry::new();
+        let paused = Arc::new(AtomicBool::new(false));
         let runner = Arc::new(
             ProfileBackend::new(profile_root.clone())
                 .with_mcp_host(Arc::clone(&mcp_host))
-                .with_subagent_registry_slot(Arc::clone(&slot)),
+                .with_subagent_registry_slot(Arc::clone(&slot))
+                .with_delegation_pause(Arc::clone(&paused)),
         );
-        Self::new_with_parts_inner(profile_root, runner, slot, mcp_host, spawn_idle_poller)
+        Self::new_with_parts_inner(
+            profile_root,
+            runner,
+            slot,
+            mcp_host,
+            paused,
+            spawn_idle_poller,
+        )
     }
 
     pub fn with_fixture(profile_root: PathBuf, fixture: PathBuf) -> Self {
         let slot = Arc::new(Mutex::new(None));
         let mcp_host = hermes_tools::mcp::HostInteractiveRegistry::new();
+        let paused = Arc::new(AtomicBool::new(false));
         let runner = Arc::new(
             ProfileBackend::new(profile_root.clone())
                 .with_fixture(fixture)
                 .with_mcp_host(Arc::clone(&mcp_host))
-                .with_subagent_registry_slot(Arc::clone(&slot)),
+                .with_subagent_registry_slot(Arc::clone(&slot))
+                .with_delegation_pause(Arc::clone(&paused)),
         );
-        Self::new_with_parts(profile_root, runner, slot, mcp_host)
+        Self::new_with_parts_inner(profile_root, runner, slot, mcp_host, paused, true)
     }
 
     /// Inject a background subagent registry (tests/embeddings). Keeps the built-in
@@ -690,6 +703,9 @@ impl RpcServer {
         self.inner
             .delegation_paused
             .store(paused, Ordering::Relaxed);
+        if let Some(registry) = self.subagent_registry() {
+            registry.set_spawn_paused(paused);
+        }
     }
 
     pub(crate) fn update_env_snapshot(

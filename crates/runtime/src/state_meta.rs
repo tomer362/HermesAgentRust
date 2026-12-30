@@ -11,6 +11,19 @@ pub trait StateMetaStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<String>, String>;
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
 
+    /// Compare-and-set one row: write `value` only while the stored row is still exactly
+    /// `expected` (`None` expects no row). Returns whether this call wrote. Mirrors upstream
+    /// `state_meta.replace`, used by loop tick claims, heartbeat fires and other serialized
+    /// automation so a stop/replace from another manager wins over a stale local snapshot.
+    fn replace(&self, key: &str, expected: Option<&str>, value: &str) -> Result<bool, String> {
+        let current = self.get(key)?;
+        if current.as_deref() != expected {
+            return Ok(false);
+        }
+        self.set(key, value)?;
+        Ok(true)
+    }
+
     /// Every `(key, value)` whose key starts with `prefix`, ordered by key.
     fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
         let all = self.get(prefix)?;
@@ -56,6 +69,18 @@ impl StateMetaStore for MemoryStateMeta {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key.to_owned(), value.to_owned());
         Ok(())
+    }
+
+    fn replace(&self, key: &str, expected: Option<&str>, value: &str) -> Result<bool, String> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries.get(key).map(String::as_str) != expected {
+            return Ok(false);
+        }
+        entries.insert(key.to_owned(), value.to_owned());
+        Ok(true)
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {

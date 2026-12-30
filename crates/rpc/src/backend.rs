@@ -218,6 +218,8 @@ pub struct ProfileBackend {
     /// `delegate_task` tool dispatches into.
     subagent_registry_slot: Option<Arc<std::sync::Mutex<Option<Arc<BackgroundSubagentRegistry>>>>>,
     subagent_runner: std::sync::Mutex<Option<Arc<HostBackgroundRunner>>>,
+    /// Shared with [`crate::RpcServer`] so `delegation.pause` reaches the registry's spawn gate.
+    delegation_pause: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Shared host/UI registry for server-initiated MCP sampling/elicitation requests.
     mcp_host: Option<Arc<hermes_tools::mcp::HostInteractiveRegistry>>,
     /// `--accept-hooks` (ACP) propagated to the runtime shell-hook layer.
@@ -238,6 +240,7 @@ impl ProfileBackend {
             processes,
             subagent_registry_slot: None,
             subagent_runner: std::sync::Mutex::new(None),
+            delegation_pause: None,
             mcp_host: None,
             accept_hooks: false,
             hook_runtime: tokio::sync::OnceCell::new(),
@@ -291,6 +294,12 @@ impl ProfileBackend {
         self
     }
 
+    /// Share the RPC `delegation.pause` flag with registries this backend creates.
+    pub fn with_delegation_pause(mut self, pause: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.delegation_pause = Some(pause);
+        self
+    }
+
     fn subagent_registry(
         &self,
         host: Arc<dyn SubagentHost>,
@@ -298,10 +307,13 @@ impl ProfileBackend {
     ) -> Arc<BackgroundSubagentRegistry> {
         let Some(slot) = &self.subagent_registry_slot else {
             let runner = Arc::new(HostBackgroundRunner::new(host));
-            return Arc::new(
+            let registry =
                 BackgroundSubagentRegistry::new(runner, Arc::new(SystemClock), root.to_path_buf())
-                    .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf()))),
-            );
+                    .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf())));
+            return Arc::new(match &self.delegation_pause {
+                Some(flag) => registry.with_spawn_pause_flag(Arc::clone(flag)),
+                None => registry,
+            });
         };
         let mut slot_guard = slot
             .lock()
@@ -318,14 +330,16 @@ impl ProfileBackend {
             return Arc::clone(existing);
         }
         let runner = Arc::new(HostBackgroundRunner::new(host));
-        let registry = Arc::new(
-            BackgroundSubagentRegistry::new(
-                Arc::clone(&runner) as Arc<dyn hermes_runtime::subagent::BackgroundSubagentRunner>,
-                Arc::new(SystemClock),
-                root.to_path_buf(),
-            )
-            .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf()))),
-        );
+        let registry = BackgroundSubagentRegistry::new(
+            Arc::clone(&runner) as Arc<dyn hermes_runtime::subagent::BackgroundSubagentRunner>,
+            Arc::new(SystemClock),
+            root.to_path_buf(),
+        )
+        .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf())));
+        let registry = Arc::new(match &self.delegation_pause {
+            Some(flag) => registry.with_spawn_pause_flag(Arc::clone(flag)),
+            None => registry,
+        });
         *self
             .subagent_runner
             .lock()

@@ -47,7 +47,43 @@ impl MemoryNotificationMode {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+pub const DEFAULT_DEFER_MAX_AGE_S: f64 = 30.0 * 60.0;
+
+/// `auxiliary.background_review.defer`: `auto` (queue on managed local endpoints) or `never`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReviewDeferMode {
+    #[default]
+    Auto,
+    Never,
+}
+
+impl ReviewDeferMode {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase) {
+            Some(ref value) if value == "never" => Self::Never,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Never => "never",
+        }
+    }
+}
+
+fn defer_max_age(node: &Yaml<'_>) -> Option<f64> {
+    let value = match scalar(node)? {
+        Scalar::Integer(value) => value as f64,
+        Scalar::FloatingPoint(value) => value.into_inner(),
+        Scalar::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReviewConfig {
     /// `auxiliary.background_review.enabled` (upstream default on, fail-open).
     pub enabled: bool,
@@ -68,6 +104,10 @@ pub struct ReviewConfig {
     /// `display.memory_notifications` (default `on`).
     pub memory_notifications: MemoryNotificationMode,
     pub platform_memory_notifications: BTreeMap<String, MemoryNotificationMode>,
+    /// `auxiliary.background_review.defer` (`auto` default / `never`).
+    pub defer: ReviewDeferMode,
+    /// `auxiliary.background_review.defer_max_age_s` (default 30 min, non-positive falls back).
+    pub defer_max_age_s: f64,
 }
 
 impl Default for ReviewConfig {
@@ -81,6 +121,8 @@ impl Default for ReviewConfig {
             extra_tools: Vec::new(),
             memory_notifications: MemoryNotificationMode::On,
             platform_memory_notifications: BTreeMap::new(),
+            defer: ReviewDeferMode::Auto,
+            defer_max_age_s: DEFAULT_DEFER_MAX_AGE_S,
         }
     }
 }
@@ -169,6 +211,18 @@ impl ReviewConfig {
                 }
             }
             config.extra_tools = extra_tools;
+            config.defer = ReviewDeferMode::parse(
+                field(task, "defer")
+                    .and_then(scalar)
+                    .and_then(|value| match value {
+                        Scalar::String(text) => Some(text),
+                        _ => None,
+                    })
+                    .as_deref(),
+            );
+            config.defer_max_age_s = field(task, "defer_max_age_s")
+                .and_then(defer_max_age)
+                .unwrap_or(DEFAULT_DEFER_MAX_AGE_S);
         }
         if let Some(display) = field(&root, "display") {
             if let Some(mode) =
@@ -277,5 +331,24 @@ mod tests {
         assert_eq!(config.max_input_tokens, None);
         assert!(config.extra_tools.is_empty());
         assert_eq!(config.memory_notifications, MemoryNotificationMode::On);
+    }
+
+    #[test]
+    fn reads_defer_mode_and_age_with_upstream_defaults() {
+        let defaults = ReviewConfig::parse("").unwrap();
+        assert_eq!(defaults.defer, ReviewDeferMode::Auto);
+        assert_eq!(defaults.defer_max_age_s, DEFAULT_DEFER_MAX_AGE_S);
+        let config = ReviewConfig::parse(
+            "auxiliary:\n  background_review:\n    defer: NEVER\n    defer_max_age_s: '120'\n",
+        )
+        .unwrap();
+        assert_eq!(config.defer, ReviewDeferMode::Never);
+        assert_eq!(config.defer_max_age_s, 120.0);
+        let garbage = ReviewConfig::parse(
+            "auxiliary:\n  background_review:\n    defer: sometimes\n    defer_max_age_s: -5\n",
+        )
+        .unwrap();
+        assert_eq!(garbage.defer, ReviewDeferMode::Auto);
+        assert_eq!(garbage.defer_max_age_s, DEFAULT_DEFER_MAX_AGE_S);
     }
 }

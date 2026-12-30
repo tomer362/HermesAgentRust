@@ -377,7 +377,15 @@ impl HeartbeatManager {
             return None;
         }
         // Compare-and-set on the stored row: another manager may have stopped/replaced it.
-        let stored = load_heartbeat(&*self.store, &self.session_id)?;
+        let key = heartbeat_key(&self.session_id);
+        let Some(raw) = self.store.get(&key).ok().flatten() else {
+            self.state = load_heartbeat(&*self.store, &self.session_id);
+            return None;
+        };
+        let Some(stored) = HeartbeatState::from_json(&raw).ok() else {
+            self.state = load_heartbeat(&*self.store, &self.session_id);
+            return None;
+        };
         if stored.status != "active"
             || (stored.last_fired_at, stored.fire_count)
                 != (snapshot.last_fired_at, snapshot.fire_count)
@@ -385,12 +393,20 @@ impl HeartbeatManager {
             self.state = Some(stored);
             return None;
         }
-        self.last_claim = Some((snapshot.last_fired_at, snapshot.fire_count));
-        let state = self.state.as_mut()?;
-        state.last_fired_at = now;
-        state.fire_count = state.fire_count.saturating_add(1);
-        save_heartbeat(&*self.store, &self.session_id, state);
-        Some(state.render_prompt())
+        let mut next = snapshot.clone();
+        next.last_fired_at = now;
+        next.fire_count = next.fire_count.saturating_add(1);
+        match self.store.replace(&key, Some(&raw), &next.to_json()) {
+            Ok(true) => {
+                self.last_claim = Some((snapshot.last_fired_at, snapshot.fire_count));
+                self.state = Some(next);
+                Some(self.state.as_ref()?.render_prompt())
+            }
+            Ok(false) | Err(_) => {
+                self.state = load_heartbeat(&*self.store, &self.session_id);
+                None
+            }
+        }
     }
 
     /// Rewind the fire recorded by the last `due_prompt` whose turn never started.
@@ -401,7 +417,11 @@ impl HeartbeatManager {
         let Some(state) = self.state.as_ref() else {
             return false;
         };
-        let Some(current) = load_heartbeat(&*self.store, &self.session_id) else {
+        let key = heartbeat_key(&self.session_id);
+        let Some(raw) = self.store.get(&key).ok().flatten() else {
+            return false;
+        };
+        let Some(current) = HeartbeatState::from_json(&raw).ok() else {
             return false;
         };
         if current.status != "active"
@@ -410,10 +430,16 @@ impl HeartbeatManager {
         {
             return false;
         }
-        let state = self.state.as_mut().expect("checked");
-        state.last_fired_at = claim.0;
-        state.fire_count = claim.1;
-        save_heartbeat(&*self.store, &self.session_id, state)
+        let mut restored = state.clone();
+        restored.last_fired_at = claim.0;
+        restored.fire_count = claim.1;
+        match self.store.replace(&key, Some(&raw), &restored.to_json()) {
+            Ok(true) => {
+                self.state = Some(restored);
+                true
+            }
+            Ok(false) | Err(_) => false,
+        }
     }
 
     pub fn migrate_to(&mut self, new_session_id: &str) -> bool {

@@ -138,4 +138,12 @@ impl SubagentJournal for SqliteSubagentJournal {
             let _ = update_subagent_lineage_status(&self.root, child_session_id, &record.status);
         }
     }
+
+    fn load(&self, subagent_id: &str) -> Option<SubagentStatusRecord> {
+        load_subagent_status(&self.root, subagent_id).ok().flatten()
+    }
+
+    fn list(&self) -> Vec<SubagentStatusRecord> {
+        list_subagent_statuses(&self.root).unwrap_or_default()
+    }
 }
