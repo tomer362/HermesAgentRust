@@ -260,7 +260,7 @@ fn chat_completions_replays_imported_reasoning_on_local_carriers() {
     assert_eq!(
         request["messages"],
         json!([
-            {"role":"system","content":"Model: local-model\nPlatform: cli"},
+            {"role":"system","content": format!("{}\n\nModel: local-model\nPlatform: cli", hermes_tools::HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS)},
             {"role":"user","content":"Hi"},
             {"role":"assistant","content":null,"tool_calls":call(),
              "reasoning_content":"rc one","reasoning":"rc one"},

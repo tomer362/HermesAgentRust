@@ -22,8 +22,10 @@ pub mod cache;
 pub mod github_auth;
 pub mod hermes_index;
 pub mod http;
+pub mod publish;
 pub mod registries;
 pub mod remote;
+pub mod snapshot;
 pub mod sources;
 pub mod zip;
 

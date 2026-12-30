@@ -67,6 +67,8 @@ pub mod skills_ast_audit;
 pub mod skills_guard;
 pub mod skills_hub;
 pub mod skills_list;
+pub mod skills_preprocessing;
+pub mod skills_readiness;
 pub mod skills_sync;
 pub mod skills_tool;
 pub mod speech;
@@ -88,7 +90,8 @@ pub mod write_file;
 pub mod x_search;
 
 pub use dispatcher::{
-    ExternalRequest, OPT_IN_TOOLSETS, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools,
+    ExternalRequest, HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS,
+    OPT_IN_TOOLSETS, PromptIdentity, SKILLS_GUIDANCE, TOOL_PIN_VERSION, ToolPinOutcome, Tools,
     cli_default_toolsets, join_prompt,
 };
 pub use media_providers::{

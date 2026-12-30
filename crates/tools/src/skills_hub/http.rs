@@ -47,7 +47,7 @@ impl HttpResponse {
     }
 }
 
-/// One raw GET/JSON-POST request; implementors do not follow redirects or apply URL policy.
+/// One raw GET/JSON-POST/PUT request; implementors do not follow redirects or apply URL policy.
 pub trait HttpClient: Send + Sync {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, String>;
 
@@ -56,6 +56,13 @@ pub trait HttpClient: Send + Sync {
     fn post(&self, request: &HttpRequest, body: &[u8]) -> Result<HttpResponse, String> {
         let _ = (request, body);
         Err("HTTP POST not supported by this client".to_owned())
+    }
+
+    /// Raw PUT with an explicit body (Skills Hub publish uploads). Default keeps unsupported
+    /// clients explicit rather than silently turning a PUT into a POST.
+    fn put(&self, request: &HttpRequest, body: &[u8]) -> Result<HttpResponse, String> {
+        let _ = (request, body);
+        Err("HTTP PUT not supported by this client".to_owned())
     }
 }
 
@@ -74,7 +81,12 @@ impl Default for ReqwestHttp {
 }
 
 impl ReqwestHttp {
-    fn send(&self, request: HttpRequest, body: Option<Vec<u8>>) -> Result<HttpResponse, String> {
+    fn send(
+        &self,
+        method: reqwest::Method,
+        request: HttpRequest,
+        body: Option<Vec<u8>>,
+    ) -> Result<HttpResponse, String> {
         let timeout = self.timeout;
         std::thread::spawn(move || {
             let client = reqwest::blocking::Client::builder()
@@ -83,8 +95,8 @@ impl ReqwestHttp {
                 .build()
                 .map_err(|error| error.to_string())?;
             let mut builder = match body {
-                Some(body) => client.post(&request.url).body(body),
-                None => client.get(&request.url),
+                Some(body) => client.request(method, &request.url).body(body),
+                None => client.request(method, &request.url),
             };
             for (name, value) in &request.headers {
                 builder = builder.header(name.as_str(), value.as_str());
@@ -114,11 +126,15 @@ impl ReqwestHttp {
 
 impl HttpClient for ReqwestHttp {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
-        self.send(request.clone(), None)
+        self.send(reqwest::Method::GET, request.clone(), None)
     }
 
     fn post(&self, request: &HttpRequest, body: &[u8]) -> Result<HttpResponse, String> {
-        self.send(request.clone(), Some(body.to_vec()))
+        self.send(reqwest::Method::POST, request.clone(), Some(body.to_vec()))
+    }
+
+    fn put(&self, request: &HttpRequest, body: &[u8]) -> Result<HttpResponse, String> {
+        self.send(reqwest::Method::PUT, request.clone(), Some(body.to_vec()))
     }
 }
 
@@ -238,6 +254,24 @@ impl HubClient {
             headers: headers.clone(),
         };
         self.inner.post(&request, body).ok()
+    }
+
+    /// PUT a bounded JSON body with the same URL safety gate as GET (publish contents uploads).
+    pub fn put(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> Option<HttpResponse> {
+        let url = url.trim().to_owned();
+        if !url_allowed(&url, self.allow_private) {
+            return None;
+        }
+        let request = HttpRequest {
+            url,
+            headers: headers.clone(),
+        };
+        self.inner.put(&request, body).ok()
     }
 
     pub fn get_text(&self, url: &str, headers: &BTreeMap<String, String>) -> Option<String> {
