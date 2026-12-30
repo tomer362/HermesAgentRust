@@ -335,6 +335,8 @@ fn client_projection_collects_streamed_tools_commands_modes_config_and_relay_eve
             "configOptions": [{"id": "model", "currentValue": "fake:model"}]
         }),
         json!({"sessionUpdate": "session_info_update", "title": "Chat", "updatedAt": "2026-01-01T00:00:00Z"}),
+        json!({"sessionUpdate": "plan", "entries": [{"content": "step", "status": "in_progress", "priority": "medium"}]}),
+        json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "ask"}}),
         json!({"sessionUpdate": "usage_update", "size": 1000, "used": 250}),
     ] {
         assert!(projection.observe(
@@ -354,6 +356,12 @@ fn client_projection_collects_streamed_tools_commands_modes_config_and_relay_eve
     assert_eq!(projection.current_mode_id.as_deref(), Some("accept_edits"));
     assert_eq!(projection.config_options[0]["id"], "model");
     assert_eq!(projection.title.as_deref(), Some("Chat"));
+    assert_eq!(
+        projection.updated_at.as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    assert_eq!(projection.plan_entries[0]["content"], "step");
+    assert_eq!(projection.user_text, "ask");
     assert_eq!(projection.usage.as_ref().unwrap()["used"], 250);
 
     assert!(projection.observe_notification(

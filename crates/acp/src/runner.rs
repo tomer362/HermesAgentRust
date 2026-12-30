@@ -10,8 +10,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hermes_contracts::{SessionId, TurnEvent};
+pub use hermes_rpc::backend::{
+    CompressOutcome as AcpCompressOutcome, CompressRunRequest as AcpCompressRequest,
+};
 use hermes_rpc::backend::{
-    ProfileBackend, PromptClient, RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner,
+    CompressOutcome, CompressRunRequest, ProfileBackend, PromptClient, RouteInfo, TurnFailure,
+    TurnOutcome, TurnRunRequest, TurnRunner,
 };
 use hermes_runtime::SteerQueue;
 use serde_json::Value;
@@ -29,6 +33,8 @@ pub struct AcpTurnRequest {
     pub input_id: String,
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub title: Option<String>,
     pub steer: SteerQueue,
     /// Host prompt bridge (ACP permissions/clarify) for the native tool loop.
     pub prompts: Option<Arc<dyn PromptClient>>,
@@ -54,6 +60,11 @@ pub trait AcpRunner: Send + Sync {
     /// `on_session_finalize`, ...). Default hosts have no hook runtime.
     async fn invoke_hook(&self, _name: &str, _payload: Value) -> Vec<Value> {
         Vec::new()
+    }
+
+    /// Run one bounded manual context compression (`/compress`). Default runners do not support it.
+    async fn compress(&self, _request: CompressRunRequest) -> Result<CompressOutcome, String> {
+        Err("session compression is not supported by this runner".to_owned())
     }
 }
 
@@ -121,6 +132,10 @@ impl AcpRunner for ProfileTurnRunner {
         self.backend.invoke_hook(name, payload).await
     }
 
+    async fn compress(&self, request: CompressRunRequest) -> Result<CompressOutcome, String> {
+        self.backend.compress(request).await
+    }
+
     async fn run(
         &self,
         request: AcpTurnRequest,
@@ -145,11 +160,11 @@ impl AcpRunner for ProfileTurnRunner {
             session_id: request.session_id,
             cwd: request.cwd,
             source: "acp".to_owned(),
-            title: None,
             text: request.text,
             model: request.model,
             provider: request.provider,
-            reasoning_effort: None,
+            reasoning_effort: request.reasoning_effort,
+            title: request.title,
             steer: request.steer,
             prompts: request.prompts,
             mcp_servers,
