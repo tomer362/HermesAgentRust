@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -1479,6 +1480,426 @@ fn branch_switch(repo: &Path, raw_branch: &str) -> Result<Value, String> {
     Ok(json!({"branch": branch}))
 }
 
+/// Injectable `gh` CLI seam for the GitHub auth/ship-info/PR routes (tests inject a fake).
+pub(super) trait GhRunner: Send + Sync {
+    fn available(&self) -> bool;
+    fn run(&self, cwd: &Path, args: &[&str]) -> (bool, String, String);
+}
+
+pub(super) struct ProcessGhRunner;
+
+fn gh_on_path() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(if cfg!(windows) { "gh.exe" } else { "gh" });
+        fs::metadata(candidate).is_ok_and(|metadata| metadata.is_file())
+    })
+}
+
+impl GhRunner for ProcessGhRunner {
+    fn available(&self) -> bool {
+        gh_on_path()
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str]) -> (bool, String, String) {
+        let output = Command::new("gh")
+            .args(args)
+            .current_dir(cwd)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("LC_ALL", "C")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(Stdio::null())
+            .output();
+        match output {
+            Ok(output) => (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ),
+            Err(_) => (false, String::new(), String::new()),
+        }
+    }
+}
+
+pub(super) fn default_gh_runner() -> std::sync::Arc<dyn GhRunner> {
+    std::sync::Arc::new(ProcessGhRunner)
+}
+
+const GH_AUTH_CACHE_TTL: Duration = Duration::from_secs(300);
+const GH_ERROR_TAIL_CHARS: usize = 400;
+const PR_QUERY_BRANCH_CHUNK: usize = 50;
+const PR_QUERY_BRANCH_CAP: usize = 300;
+const PR_NODE_FIELDS: &str = "number state isDraft isCrossRepository title url headRefName";
+
+fn truthy_query(query: &HashMap<String, String>, name: &str) -> bool {
+    query.get(name).is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// `GET /api/git/gh-auth` — cached `{available, authenticated}` for the `gh` CLI.
+pub(super) async fn git_gh_auth_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let refresh = truthy_query(&query, "refresh");
+    let now = Instant::now();
+    if !refresh
+        && let Some((cached_at, payload)) = state
+            .dashboard
+            .gh_auth_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        && now.duration_since(cached_at) < GH_AUTH_CACHE_TTL
+    {
+        return Json(payload).into_response();
+    }
+    let runner = state.dashboard.gh_runner();
+    let payload = match tokio::task::spawn_blocking(move || {
+        if !runner.available() {
+            json!({"available": false, "authenticated": false})
+        } else {
+            let (ok, _, _) = runner.run(Path::new("."), &["auth", "status"]);
+            json!({"available": true, "authenticated": ok})
+        }
+    })
+    .await
+    {
+        Ok(payload) => payload,
+        Err(_) => json!({"available": false, "authenticated": false}),
+    };
+    *state
+        .dashboard
+        .gh_auth_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((Instant::now(), payload.clone()));
+    Json(payload).into_response()
+}
+
+/// `GET /api/git/review/ship-info` — `gh` readiness + this branch's PR.
+pub(super) async fn git_ship_info_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let repo = match resolve_repo_path(query.get("path").map(String::as_str)) {
+        Ok(repo) => repo,
+        Err((status, detail)) => return json_error(status, detail),
+    };
+    let runner = state.dashboard.gh_runner();
+    let payload = tokio::task::spawn_blocking(move || {
+        if !repo.is_dir() || !runner.available() {
+            return json!({"ghReady": false, "pr": null});
+        }
+        let (ok, _, _) = runner.run(&repo, &["auth", "status"]);
+        if !ok {
+            return json!({"ghReady": false, "pr": null});
+        }
+        let (view_ok, out, _) = runner.run(&repo, &["pr", "view", "--json", "url,state,number"]);
+        if view_ok
+            && let Ok(parsed) = serde_json::from_str::<Value>(out.trim())
+            && let Some(url) = parsed
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty())
+        {
+            return json!({
+                "ghReady": true,
+                "pr": {
+                    "url": url,
+                    "state": parsed.get("state").cloned().unwrap_or(Value::Null),
+                    "number": parsed.get("number").cloned().unwrap_or(Value::Null),
+                }
+            });
+        }
+        json!({"ghReady": true, "pr": null})
+    })
+    .await;
+    match payload {
+        Ok(payload) => Json(payload).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "gh operation failed"),
+    }
+}
+
+fn pr_query(owner: &str, name: &str, branches: &[String], numbers: &[i64]) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    for (index, branch) in branches.iter().enumerate() {
+        let branch_json = serde_json::to_string(branch).unwrap_or_else(|_| String::from("\"\""));
+        fields.push(format!(
+            "b{index}: pullRequests(headRefName: {branch_json}, first: 5,              orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {PR_NODE_FIELDS} }} }}"
+        ));
+    }
+    for (index, number) in numbers.iter().enumerate() {
+        fields.push(format!(
+            "n{index}: pullRequest(number: {number}) {{ {PR_NODE_FIELDS} }}"
+        ));
+    }
+    let owner_json = serde_json::to_string(owner).unwrap_or_else(|_| String::from("\"\""));
+    let name_json = serde_json::to_string(name).unwrap_or_else(|_| String::from("\"\""));
+    format!(
+        "query {{ repository(owner: {owner_json}, name: {name_json}) {{\n{}\n}} }}",
+        fields.join("\n")
+    )
+}
+
+fn pr_payload(pr: &Value) -> Value {
+    let branch = pr
+        .get("headRefName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let draft = pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false);
+    let number = pr.get("number").and_then(Value::as_i64).unwrap_or(0);
+    let state = pr
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let title = pr
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let url = pr
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    json!({
+        "branch": branch,
+        "draft": draft,
+        "number": number,
+        "state": state,
+        "title": title,
+        "url": url,
+    })
+}
+
+fn own_pr(key: &str, field: &Value) -> Option<Value> {
+    if key.starts_with('n') {
+        return field.is_object().then(|| field.clone());
+    }
+    let nodes = field.get("nodes").and_then(Value::as_array)?;
+    nodes
+        .iter()
+        .find(|node| {
+            node.is_object()
+                && !node
+                    .get("isCrossRepository")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        })
+        .cloned()
+}
+
+/// `POST /api/git/review/pr-list` — PRs for branches/numbers via `gh api graphql`.
+pub(super) async fn git_pr_list_route(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    let branches = match body.get("branches") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "branches must be an array of strings",
+                    );
+                };
+                if !text.is_empty() && !out.iter().any(|existing| existing == text) {
+                    out.push(text.to_owned());
+                    if out.len() >= PR_QUERY_BRANCH_CAP {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "branches must be an array of strings",
+            );
+        }
+    };
+    let numbers = match body.get("numbers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out: Vec<i64> = Vec::new();
+            for item in items {
+                let Some(number) = item.as_i64() else {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "numbers must be an array of integers",
+                    );
+                };
+                if !out.contains(&number) {
+                    out.push(number);
+                    if out.len() >= PR_QUERY_BRANCH_CAP {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "numbers must be an array of integers",
+            );
+        }
+    };
+    let runner = state.dashboard.gh_runner();
+    let payload = tokio::task::spawn_blocking(move || {
+        let not_ready = json!({"ghReady": false, "prs": []});
+        if !repo.is_dir() || (branches.is_empty() && numbers.is_empty()) || !runner.available() {
+            return not_ready;
+        }
+        let (repo_ok, repo_out, _) = runner.run(
+            &repo,
+            &[
+                "repo",
+                "view",
+                "--json",
+                "nameWithOwner",
+                "-q",
+                ".nameWithOwner",
+            ],
+        );
+        let repo_name = repo_out.trim();
+        let Some((owner, name)) = repo_name.split_once('/') else {
+            return not_ready;
+        };
+        if !repo_ok || owner.is_empty() || name.is_empty() {
+            return not_ready;
+        }
+        let mut prs = Vec::new();
+        let mut run_chunk = |chunk_branches: &[String], chunk_numbers: &[i64]| {
+            let query = pr_query(owner, name, chunk_branches, chunk_numbers);
+            let query_arg = format!("query={query}");
+            let (ok, out, _) = runner.run(&repo, &["api", "graphql", "-f", query_arg.as_str()]);
+            if !ok {
+                return;
+            }
+            let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) else {
+                return;
+            };
+            let Some(repository) = parsed
+                .get("data")
+                .and_then(|data| data.get("repository"))
+                .and_then(Value::as_object)
+            else {
+                return;
+            };
+            let mut keys: Vec<String> = Vec::new();
+            for index in 0..chunk_branches.len() {
+                keys.push(format!("b{index}"));
+            }
+            for index in 0..chunk_numbers.len() {
+                keys.push(format!("n{index}"));
+            }
+            for key in keys {
+                let Some(field) = repository.get(&key) else {
+                    continue;
+                };
+                let Some(pr) = own_pr(&key, field) else {
+                    continue;
+                };
+                let payload = pr_payload(&pr);
+                if !payload["branch"].as_str().unwrap_or("").is_empty() {
+                    prs.push(payload);
+                }
+            }
+        };
+        for chunk in branches.chunks(PR_QUERY_BRANCH_CHUNK) {
+            run_chunk(chunk, &[]);
+        }
+        for chunk in numbers.chunks(PR_QUERY_BRANCH_CHUNK) {
+            run_chunk(&[], chunk);
+        }
+        json!({"ghReady": true, "prs": prs})
+    })
+    .await;
+    match payload {
+        Ok(payload) => Json(payload).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "gh operation failed"),
+    }
+}
+
+fn gh_error_tail(error: &str) -> String {
+    let trimmed = error.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= GH_ERROR_TAIL_CHARS {
+        return trimmed.to_owned();
+    }
+    chars[chars.len() - GH_ERROR_TAIL_CHARS..].iter().collect()
+}
+
+/// `POST /api/git/review/create-pr` — push (best effort) then `gh pr create --fill`.
+pub(super) async fn git_create_pr_route(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body = match json_body_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let repo = match body_repo_path(&body) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_repo_dir(&repo) {
+        return response;
+    }
+    if let Err(response) = guard_profile_boundary(&state, &query, &repo) {
+        return response;
+    }
+    let runner = state.dashboard.gh_runner();
+    run_mutation(move || {
+        if !runner.available() {
+            return Err("gh pr create failed: is gh installed and authenticated?".to_owned());
+        }
+        let _ = push_repo(&repo);
+        let (ok, out, err) = runner.run(&repo, &["pr", "create", "--fill"]);
+        if !ok {
+            let detail = gh_error_tail(&err);
+            let detail = if detail.is_empty() {
+                "is gh installed and authenticated?".to_owned()
+            } else {
+                detail
+            };
+            return Err(format!("gh pr create failed: {detail}"));
+        }
+        let url = out
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        Ok(json!({"url": url}))
+    })
+    .await
+}
+
 /// `POST /api/git/review/stage`.
 pub(super) async fn git_stage_route(
     State(state): State<GatewayState>,
@@ -1779,6 +2200,10 @@ pub(super) fn router() -> axum::Router<GatewayState> {
         .route("/api/git/review/diff", get(git_review_diff_route))
         .route("/api/git/file-diff", get(git_file_diff_route))
         .route("/api/git/review/rev-parse", get(git_rev_parse_route))
+        .route("/api/git/gh-auth", get(git_gh_auth_route))
+        .route("/api/git/review/ship-info", get(git_ship_info_route))
+        .route("/api/git/review/pr-list", post(git_pr_list_route))
+        .route("/api/git/review/create-pr", post(git_create_pr_route))
         .route(
             "/api/git/review/commit-context",
             get(git_commit_context_route),
