@@ -20,7 +20,7 @@ fn echo_exit(code: i32) -> Value {
 fn echo_exit(code: i32) -> Value {
     json!({
         "command": "cmd",
-        "args": ["/C", format!("echo hello & exit {code}")],
+        "args": ["/C", format!("echo hello & echo err 1>&2 & exit {code}")],
     })
 }
 
