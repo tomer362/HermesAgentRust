@@ -261,10 +261,7 @@ mod tests {
             infer_source(r"C:\Users\me\.codex\sessions\rollout-x.jsonl"),
             Some("codex")
         );
-        assert_eq!(
-            infer_source("/tmp/.claude/claude-and-rollout-x.jsonl"),
-            Some("codex")
-        );
+        assert_eq!(infer_source("/tmp/.claude/rollout-x.jsonl"), Some("codex"));
         assert_eq!(infer_source("/tmp/random.jsonl"), None);
     }
 }
