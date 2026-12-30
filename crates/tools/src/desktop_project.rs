@@ -795,7 +795,7 @@ fn folder_values(connection: &Connection, project_id: &str) -> Result<Vec<Value>
     Ok(folders)
 }
 
-type ProjectRow = (
+type LoadedProjectRow = (
     String,
     String,
     String,
@@ -808,7 +808,7 @@ type ProjectRow = (
     i64,
 );
 
-fn load_project_value(connection: &Connection, row: ProjectRow) -> Result<Value, String> {
+fn load_project_value(connection: &Connection, row: LoadedProjectRow) -> Result<Value, String> {
     let (id, slug, name, description, icon, color, board_slug, primary_path, created_at, archived) =
         row;
     let folders = folder_values(connection, &id)?;

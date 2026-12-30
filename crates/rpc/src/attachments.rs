@@ -195,7 +195,7 @@ fn decode_base64(
     }
     let cleaned: String = cleaned.chars().filter(|ch| !ch.is_whitespace()).collect();
     let padding = cleaned.chars().rev().take_while(|ch| *ch == '=').count();
-    if cleaned.len() > 4 * ((max_bytes + 2) / 3) {
+    if cleaned.len() > 4 * max_bytes.div_ceil(3) {
         return Err(DecodeError::TooLarge(cleaned.len() * 3 / 4 - padding));
     }
     let bytes = BASE64
@@ -282,7 +282,7 @@ fn image_meta(path: &Path, bytes: &[u8]) -> Value {
     let mut meta = Map::new();
     meta.insert("name".to_owned(), json!(name));
     if let Some((width, height)) = image_dimensions(bytes) {
-        let tiles = ((width + 511) / 512).max(1) as u64 * ((height + 511) / 512).max(1) as u64;
+        let tiles = (width.div_ceil(512).max(1) as u64) * (height.div_ceil(512).max(1) as u64);
         meta.insert("width".to_owned(), json!(width));
         meta.insert("height".to_owned(), json!(height));
         meta.insert("token_estimate".to_owned(), json!(tiles * 85));

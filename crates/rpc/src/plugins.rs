@@ -564,17 +564,16 @@ pub(crate) fn handle(
                 "settings" => save_settings(profile_root, params),
                 "onboarding" => Ok(json!({"onboarding": []})),
                 "presence" => {
-                    if let Some(names) = params.get("names").filter(|value| !value.is_null()) {
-                        if !names
+                    if let Some(names) = params.get("names").filter(|value| !value.is_null())
+                        && !names
                             .as_array()
                             .is_some_and(|items| items.iter().all(Value::is_string))
-                        {
-                            return Err(RpcError::new(
-                                4000,
-                                "invalid params for plugins.manage: names must be a list of strings",
-                            )
-                            .with_data(json!({"reason": "invalid_params"})));
-                        }
+                    {
+                        return Err(RpcError::new(
+                            4000,
+                            "invalid params for plugins.manage: names must be a list of strings",
+                        )
+                        .with_data(json!({"reason": "invalid_params"})));
                     }
                     Ok(json!({"presence": []}))
                 }
@@ -640,12 +639,15 @@ fn catalog_dir(profile_root: &Path) -> Option<PathBuf> {
 
 fn normalize_repo(url: &str) -> String {
     let mut text = url.trim().to_ascii_lowercase();
-    if let Some((_, rest)) = text.split_once("://") {
-        text = rest.to_owned();
+    let replaced = if let Some((_, rest)) = text.split_once("://") {
+        Some(rest.to_owned())
     } else if let Some((_, rest)) = text.split_once(':') {
-        if !text.starts_with('/') && !rest.starts_with('/') {
-            text = rest.to_owned();
-        }
+        (!text.starts_with('/') && !rest.starts_with('/')).then(|| rest.to_owned())
+    } else {
+        None
+    };
+    if let Some(replaced) = replaced {
+        text = replaced;
     }
     if let Some(rest) = text.strip_prefix("www.") {
         text = rest.to_owned();

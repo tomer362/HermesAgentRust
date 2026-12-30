@@ -121,10 +121,8 @@ fn flatten_into(value: &Value, prefix: &str, out: &mut BTreeMap<String, String>)
                 flatten_into(child, &path, out);
             }
         }
-        Value::String(text) => {
-            if !prefix.is_empty() {
-                out.insert(prefix.to_owned(), text.clone());
-            }
+        Value::String(text) if !prefix.is_empty() => {
+            out.insert(prefix.to_owned(), text.clone());
         }
         _ => {}
     }
@@ -171,14 +169,12 @@ fn profile_config(profile_root: &Path) -> Value {
     merged_config(&raw).unwrap_or(Value::Null)
 }
 
-fn plugin_packs(
-    profile_root: &Path,
-) -> (
-    BTreeMap<String, PackLanguage>,
-    BTreeMap<(String, String), BTreeMap<String, String>>,
-) {
-    let mut languages: BTreeMap<String, PackLanguage> = BTreeMap::new();
-    let mut messages: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
+type PluginLanguages = BTreeMap<String, PackLanguage>;
+type PluginMessages = BTreeMap<(String, String), BTreeMap<String, String>>;
+
+fn plugin_packs(profile_root: &Path) -> (PluginLanguages, PluginMessages) {
+    let mut languages: PluginLanguages = BTreeMap::new();
+    let mut messages: PluginMessages = BTreeMap::new();
     let config = profile_config(profile_root);
     let (enabled, disabled) = enabled_selection(&config);
     let (manifests, _) = discover_plugins(profile_root);

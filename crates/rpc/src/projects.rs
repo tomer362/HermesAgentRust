@@ -1028,13 +1028,12 @@ fn project_for_path(folders: &[(String, String, usize)], path: &str) -> Option<S
     let mut best: Option<(usize, String)> = None;
     for (id, folder, depth) in folders {
         let folder_path = Path::new(folder);
-        if target == folder_path || target.starts_with(folder_path) {
-            if best
+        if (target == folder_path || target.starts_with(folder_path))
+            && best
                 .as_ref()
                 .is_none_or(|(best_depth, _)| *depth > *best_depth)
-            {
-                best = Some((*depth, id.clone()));
-            }
+        {
+            best = Some((*depth, id.clone()));
         }
     }
     best.map(|(_, id)| id)
@@ -1259,6 +1258,7 @@ fn build_repos(sessions: &[Value], folders: &[String], hydrate: bool) -> Vec<Val
     repos
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_node(
     id: &str,
     label: &str,
