@@ -2,12 +2,14 @@
 
 pub mod approval;
 pub mod automation;
+pub mod batch_runner;
 pub mod clock;
 pub mod compaction;
 pub mod completion_notices;
 pub mod cron_expression;
 pub mod cron_planning;
 pub mod cron_store_health;
+pub mod eval_harness;
 pub mod goal;
 pub mod heartbeat;
 pub mod loops;
@@ -18,6 +20,7 @@ pub mod reasoning_timeout;
 pub mod reliability;
 pub mod state_meta;
 pub mod subagent;
+pub mod trajectory_compressor;
 
 use std::collections::HashSet;
 use std::error::Error;

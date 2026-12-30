@@ -40,11 +40,13 @@ mod doctor_cmd;
 mod doctor_live;
 mod dump_cmd;
 mod egress;
+mod eval_cmd;
 mod fallback_cmd;
 mod gateway_service;
 mod gateway_status;
 mod hooks_cmd;
 mod insights_cmd;
+mod installer_helpers;
 mod interactive;
 mod kanban_cmd;
 mod logs_cmd;
@@ -87,7 +89,10 @@ mod prompt;
 mod prompt_size;
 mod qmd_export;
 mod refresh_prompts;
+mod release_candidate;
+mod release_cli;
 mod release_cmd;
+mod release_docs;
 mod release_metadata;
 mod release_verify;
 mod save_transcript;
@@ -703,6 +708,11 @@ enum Action {
         #[command(subcommand)]
         action: ReleaseAction,
     },
+    /// Deterministic eval, batch-runner and trajectory-compressor tooling.
+    Eval {
+        #[command(subcommand)]
+        action: eval_cmd::EvalAction,
+    },
     /// Detect a project's run recipe and smoke-test it.
     Verify {
         /// Project root to verify (default: current directory).
@@ -1308,6 +1318,142 @@ enum ReleaseAction {
         /// Comma-separated PIDs that were alive before the update.
         #[arg(long)]
         pre_restart_pids: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Strictly validate a candidate release manifest (identity, rows, smoke results).
+    ValidateCandidate {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        public_base: String,
+        #[arg(long)]
+        archive: String,
+        #[arg(long)]
+        release_epoch: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Assemble a candidate manifest from local handoff receipts and metadata rows.
+    AssembleCandidate {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        public_base: String,
+        #[arg(long)]
+        archive: String,
+        #[arg(long)]
+        release_epoch: u64,
+        #[arg(long)]
+        smoke_results: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Plan package transitions between two candidate manifests.
+    TransitionPlan {
+        #[arg(long)]
+        previous: PathBuf,
+        #[arg(long)]
+        candidate: PathBuf,
+        #[arg(long)]
+        public_base: String,
+        #[arg(long)]
+        receipt: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write SHA256SUMS for a candidate manifest's local files.
+    WriteChecksums {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a SHA256SUMS file against local files.
+    VerifyChecksums {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        checksums: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write an App Installer descriptor.
+    AppInstaller {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        identity: String,
+        #[arg(long)]
+        publisher: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        self_uri: String,
+        #[arg(long)]
+        artifact_uri: String,
+        #[arg(long, default_value = "automatic")]
+        update_policy: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate llms.txt and llms-full.txt from a documentation tree.
+    DocsIndex {
+        #[arg(long)]
+        docs_dir: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long, default_value = "https://hermes-agent.nousresearch.com/docs")]
+        site_base: String,
+        #[arg(long, default_value = "website/docs")]
+        source_prefix: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check or fix route-style links in documentation.
+    DocsLinks {
+        #[arg(long)]
+        docs_dir: PathBuf,
+        #[arg(long)]
+        fix: bool,
+        #[arg(long)]
+        include_generated: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render a release downloads page from a candidate manifest.
+    DownloadsPage {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        base_url: String,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value = "NousResearch/hermes-agent")]
+        repo: String,
+        #[arg(long)]
+        proofs: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the installer stage manifest JSON.
+    InstallerManifest {
+        #[arg(long)]
+        include_desktop: bool,
         #[arg(long)]
         json: bool,
     },
@@ -5663,6 +5809,204 @@ async fn run() -> Result<()> {
                         .unwrap_or_default();
                     release_cmd::fleet_status(&state_root, expected_sha.as_deref(), &pids, json)?
                 }
+                ReleaseAction::ValidateCandidate {
+                    manifest,
+                    tag,
+                    commit,
+                    public_base,
+                    archive,
+                    release_epoch,
+                    json,
+                } => release_cli::validate_candidate(
+                    &manifest,
+                    &tag,
+                    &commit,
+                    &public_base,
+                    &archive,
+                    release_epoch,
+                    json,
+                )?,
+                ReleaseAction::AssembleCandidate {
+                    root,
+                    tag,
+                    commit,
+                    public_base,
+                    archive,
+                    release_epoch,
+                    smoke_results,
+                    output,
+                    json,
+                } => release_cli::assemble_candidate(
+                    &root,
+                    &tag,
+                    &commit,
+                    &public_base,
+                    &archive,
+                    release_epoch,
+                    &smoke_results,
+                    &output,
+                    json,
+                )?,
+                ReleaseAction::TransitionPlan {
+                    previous,
+                    candidate,
+                    public_base,
+                    receipt,
+                    json,
+                } => release_cli::transition_plan(
+                    &previous,
+                    &candidate,
+                    receipt.as_deref(),
+                    &public_base,
+                    json,
+                )?,
+                ReleaseAction::WriteChecksums {
+                    manifest,
+                    root,
+                    output,
+                    json,
+                } => release_cli::write_checksums(&manifest, &root, &output, json)?,
+                ReleaseAction::VerifyChecksums {
+                    root,
+                    checksums,
+                    json,
+                } => release_cli::verify_checksums(&root, &checksums, json)?,
+                ReleaseAction::AppInstaller {
+                    output,
+                    identity,
+                    publisher,
+                    version,
+                    self_uri,
+                    artifact_uri,
+                    update_policy,
+                    json,
+                } => release_cli::appinstaller(
+                    &output,
+                    &identity,
+                    &publisher,
+                    &version,
+                    &self_uri,
+                    &artifact_uri,
+                    &update_policy,
+                    json,
+                )?,
+                ReleaseAction::DocsIndex {
+                    docs_dir,
+                    output_dir,
+                    site_base,
+                    source_prefix,
+                    json,
+                } => release_cli::docs_index(
+                    &docs_dir,
+                    &output_dir,
+                    &site_base,
+                    &source_prefix,
+                    json,
+                )?,
+                ReleaseAction::DocsLinks {
+                    docs_dir,
+                    fix,
+                    include_generated,
+                    json,
+                } => release_cli::docs_links(&docs_dir, fix, include_generated, json)?,
+                ReleaseAction::DownloadsPage {
+                    manifest,
+                    base_url,
+                    output,
+                    repo,
+                    proofs,
+                    json,
+                } => release_cli::downloads_page(
+                    &manifest,
+                    &base_url,
+                    output.as_deref(),
+                    &repo,
+                    proofs.as_deref(),
+                    json,
+                )?,
+                ReleaseAction::InstallerManifest {
+                    include_desktop,
+                    json,
+                } => release_cli::installer_manifest(include_desktop, json)?,
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Action::Eval { action } => {
+            let code = match action {
+                eval_cmd::EvalAction::TrajectoryCompress {
+                    input,
+                    output,
+                    config,
+                    target_max_tokens,
+                    tokenizer,
+                    sample_percent,
+                    seed,
+                    dry_run,
+                    summary_fixture,
+                } => eval_cmd::trajectory_compress(
+                    input,
+                    output,
+                    config,
+                    target_max_tokens,
+                    tokenizer,
+                    sample_percent,
+                    seed,
+                    dry_run,
+                    summary_fixture,
+                )?,
+                eval_cmd::EvalAction::BatchRun {
+                    dataset_file,
+                    batch_size,
+                    run_name,
+                    distribution,
+                    model,
+                    max_turns,
+                    num_workers,
+                    resume,
+                    verbose,
+                    max_samples,
+                    output_dir,
+                    results_fixture,
+                } => eval_cmd::batch_run(
+                    dataset_file,
+                    batch_size,
+                    run_name,
+                    distribution,
+                    model,
+                    max_turns,
+                    num_workers,
+                    resume,
+                    verbose,
+                    max_samples,
+                    output_dir,
+                    results_fixture,
+                )?,
+                eval_cmd::EvalAction::SessionSearchReport { files } => {
+                    eval_cmd::session_search_report(&files)?
+                }
+                eval_cmd::EvalAction::CompactionReport { results_dir } => {
+                    eval_cmd::compaction_report(&results_dir)?
+                }
+                eval_cmd::EvalAction::Grade {
+                    suite,
+                    task,
+                    answer,
+                    answer_file,
+                    json,
+                } => eval_cmd::grade(&suite, &task, answer, answer_file, json)?,
+                eval_cmd::EvalAction::VerifyGatewayReceipt {
+                    receipt,
+                    manifest,
+                    expected_sha,
+                    expected_os,
+                } => eval_cmd::verify_gateway_receipt(
+                    &receipt,
+                    &manifest,
+                    &expected_sha,
+                    &expected_os,
+                )?,
             };
             if code != 0 {
                 std::process::exit(code);
