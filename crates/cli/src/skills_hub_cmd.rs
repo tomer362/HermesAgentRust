@@ -335,9 +335,23 @@ pub fn install(
     force: bool,
     skip_confirm: bool,
 ) -> Result<()> {
+    match install_inner(profile, identifier, category, name, force, skip_confirm) {
+        Ok(()) => Ok(()),
+        Err(error) => fail(&error),
+    }
+}
+
+fn install_inner(
+    profile: &Path,
+    identifier: &str,
+    category: &str,
+    name: Option<&str>,
+    force: bool,
+    skip_confirm: bool,
+) -> std::result::Result<(), String> {
     let raw = identifier.trim();
     if raw.is_empty() {
-        fail("skill identifier is required");
+        return Err("skill identifier is required".to_owned());
     }
     let path = Path::new(raw);
     let local_dir = if !raw.starts_with("http://") && !raw.starts_with("https://") {
@@ -375,7 +389,7 @@ pub fn install(
                 print_outcome(outcome);
                 Ok(())
             }
-            Err(error) => fail(&error),
+            Err(error) => Err(error),
         };
     }
     // A bundled skill identifier restores the repo-shipped copy instead of fetching/rescanning
@@ -386,12 +400,11 @@ pub fn install(
     {
         let result = skills_sync::ops::ensure_bundled_skill(profile, &bundled, &builtin);
         if result.get("ok") != Some(&Value::Bool(true)) {
-            fail(
-                result
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("could not restore bundled skill"),
-            );
+            return Err(result
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("could not restore bundled skill")
+                .to_owned());
         }
         match result.get("action").and_then(Value::as_str) {
             Some("present") => {
@@ -403,12 +416,13 @@ pub fn install(
                 println!("'{builtin}' is a built-in skill and is already available{where_at}.");
                 return Ok(());
             }
-            Some("hub_shadowed") => fail(
-                result
+            Some("hub_shadowed") => {
+                return Err(result
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("hub install shadows this built-in"),
-            ),
+                    .unwrap_or("hub install shadows this built-in")
+                    .to_owned());
+            }
             _ => {
                 println!(
                     "Restored built-in skill: {builtin} ({})",
@@ -419,18 +433,15 @@ pub fn install(
         }
     }
     let Some(router) = skills_hub::remote::router_from_env(profile) else {
-        fail(
-            "No local skill directory found and remote Skills Hub adapters are disabled. Set HERMES_SKILLS_HUB_REMOTE=1 (or endpoint overrides) for registry/URL installs, or pass a local skill directory path (e.g. `hermes skills install ./path/to/skill`).",
+        return Err(
+            "No local skill directory found and remote Skills Hub adapters are disabled. Set HERMES_SKILLS_HUB_REMOTE=1 (or endpoint overrides) for registry/URL installs, or pass a local skill directory path (e.g. `hermes skills install ./path/to/skill`).".to_owned(),
         );
     };
-    let resolved_identifier = match router.resolve_identifier(raw, "all") {
-        Ok(identifier) => identifier,
-        Err(error) => fail(&error),
-    };
+    let resolved_identifier = router.resolve_identifier(raw, "all")?;
     let Some((meta, mut bundle, source_id)) =
         skills_hub::resolve_bundle(&router, &resolved_identifier, None)
     else {
-        fail(&format!("Could not download '{resolved_identifier}'."));
+        return Err(format!("Could not download '{resolved_identifier}'."));
     };
     let url_unnamed = bundle.source == "url"
         && (bundle.name.trim().is_empty()
@@ -447,13 +458,17 @@ pub fn install(
                     metadata.insert("awaiting_name".into(), Value::Bool(false));
                 }
             }
-            Some(_) => fail(
-                "Invalid --name: must be a lowercase identifier (letters, digits, hyphens, underscores; starts with a letter).",
-            ),
-            None => fail(&format!(
-                "Cannot install from URL: {}\nThe SKILL.md has no `name:` in its frontmatter, and the URL path doesn't produce a valid identifier. Retry with an explicit name: hermes skills install <url> --name <your-name>",
-                resolved_identifier
-            )),
+            Some(_) => {
+                return Err(
+                    "Invalid --name: must be a lowercase identifier (letters, digits, hyphens, underscores; starts with a letter).".to_owned(),
+                );
+            }
+            None => {
+                return Err(format!(
+                    "Cannot install from URL: {}\nThe SKILL.md has no `name:` in its frontmatter, and the URL path doesn't produce a valid identifier. Retry with an explicit name: hermes skills install <url> --name <your-name>",
+                    resolved_identifier
+                ));
+            }
         }
     }
     let mut category = category.trim().to_owned();
@@ -488,7 +503,7 @@ pub fn install(
             print_outcome(outcome);
             Ok(())
         }
-        Err(error) => fail(&error),
+        Err(error) => Err(error),
     }
 }
 
@@ -868,6 +883,227 @@ pub fn reset(profile: &Path, name: &str, restore: bool, skip_confirm: bool) -> R
     } else {
         fail(&message);
     }
+}
+
+/// `hermes skills browse` — paginated browse across configured Skills Hub registries,
+/// official entries first (upstream `do_browse` / `browse_skills`).
+pub fn browse(profile: &Path, page: usize, size: usize, source: &str) -> Result<()> {
+    let Some(router) = skills_hub::remote::router_from_env(profile) else {
+        println!("No skills found in the Skills Hub.");
+        println!(
+            "Remote registries are disabled. Set HERMES_SKILLS_HUB_REMOTE=1 (or endpoint overrides) to browse."
+        );
+        return Ok(());
+    };
+    let result = router.browse(source, page, size);
+    if result.total == 0 {
+        if skills_hub::remote::HubRouter::provider_filter_of(source).is_some() {
+            println!("No skills found for provider '{source}'.\n");
+        } else {
+            println!("No skills found in the Skills Hub.\n");
+        }
+        return Ok(());
+    }
+    let source_label = if source == "all" {
+        "all sources"
+    } else {
+        source
+    };
+    println!(
+        "\nSkills Hub — Browse — {source_label}  ({} skills loaded, page {}/{})\n",
+        result.total, result.page, result.total_pages
+    );
+    let official_count = result.source_counts.get("official").copied().unwrap_or(0);
+    if official_count > 0 && result.page == 1 {
+        println!("★ {official_count} official optional skill(s) from Nous Research\n");
+    }
+    println!(
+        "{:<4} {:<22} {:<44} {:<12} {:<10} Identifier",
+        "#", "Name", "Description", "Source", "Trust"
+    );
+    let start = (result.page - 1) * size.clamp(1, 100);
+    for (offset, meta) in result.items.iter().enumerate() {
+        let display_source = if meta.source == "github" {
+            meta.extra
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or(meta.source.as_str())
+        } else {
+            meta.source.as_str()
+        };
+        let trust = if meta.source == "official" {
+            "★ official"
+        } else {
+            meta.trust_level.as_str()
+        };
+        let description: String = meta.description.chars().take(44).collect();
+        println!(
+            "{:<4} {:<22} {:<44} {:<12} {:<10} {}",
+            start + offset + 1,
+            meta.name.chars().take(22).collect::<String>(),
+            description,
+            display_source,
+            trust,
+            meta.identifier
+        );
+    }
+    let mut nav = Vec::new();
+    if result.page > 1 {
+        nav.push(format!("--page {} ← prev", result.page - 1));
+    }
+    if result.page < result.total_pages {
+        nav.push(format!("--page {} → next", result.page + 1));
+    }
+    if !nav.is_empty() {
+        println!("  {}", nav.join(" | "));
+    }
+    if source == "all" && !result.source_counts.is_empty() {
+        let counts: Vec<String> = result
+            .source_counts
+            .iter()
+            .map(|(id, count)| format!("{id}: {count}"))
+            .collect();
+        println!("  Sources: {}", counts.join(", "));
+    }
+    println!(
+        "Tip: 'hermes skills inspect <identifier>' to preview, 'hermes skills install <identifier>' to install, 'hermes skills search <query>' to search deeper\n"
+    );
+    Ok(())
+}
+
+/// `hermes skills publish <path> [--to github] [--repo owner/repo]` — scan locally with Skills
+/// Guard, then publish through the injectable GitHub seam (or report ClawHub manual submission).
+pub fn publish(profile: &Path, skill_path: &str, target: &str, repo: &str) -> Result<()> {
+    let preview = match skills_hub::publish::preview_publish(profile, skill_path) {
+        Ok(preview) => preview,
+        Err(error) => {
+            println!("Error: {error}");
+            return Ok(());
+        }
+    };
+    println!("Scanning '{}' before publish...", preview.name);
+    println!("{}", preview.report);
+    if preview.scan.verdict == "dangerous" {
+        println!("Cannot publish a skill with DANGEROUS verdict.\n");
+        return Ok(());
+    }
+    if target == "clawhub" {
+        println!(
+            "ClawHub publishing is not yet supported. Submit manually at https://clawhub.ai/submit\n"
+        );
+        return Ok(());
+    }
+    if target != "github" {
+        println!("Unknown target: {target}. Use 'github' or 'clawhub'.\n");
+        return Ok(());
+    }
+    if repo.trim().is_empty() {
+        println!(
+            "Error: --repo required for GitHub publish.\nUsage: hermes skills publish <path> --to github --repo owner/repo"
+        );
+        return Ok(());
+    }
+    let settings = skills_hub::HubSettings::from_env(profile);
+    let client = settings.client();
+    let auth = skills_hub::github_auth::GitHubAuth::new(client.clone())
+        .with_app_api_base(&settings.api_base)
+        .with_pat_token(settings.github_token.clone());
+    if auth.auth_method() == "anonymous" {
+        println!(
+            "Error: GitHub authentication required.\nSet GITHUB_TOKEN in {}/.env or run 'gh auth login'.",
+            profile.display()
+        );
+        return Ok(());
+    }
+    println!("Publishing '{}' to {repo}...", preview.name);
+    match skills_hub::publish::publish_prepared(
+        profile, &preview, target, repo, &settings, &client, &auth,
+    ) {
+        Ok(message) => println!("{message}\n"),
+        Err(error) => println!("Error: {error}\n"),
+    }
+    Ok(())
+}
+
+/// `hermes skills snapshot export <output|->`.
+pub fn snapshot_export(profile: &Path, output: &str) -> Result<()> {
+    let snapshot = skills_hub::snapshot::export_snapshot(profile).map_err(anyhow::Error::msg)?;
+    let mut payload = serde_json::to_string_pretty(&snapshot)?;
+    payload.push('\n');
+    if output == "-" {
+        print!("{payload}");
+        return Ok(());
+    }
+    std::fs::write(output, payload)?;
+    let skills = snapshot
+        .get("skills")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let taps = snapshot
+        .get("taps")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    println!("Snapshot exported: {output}");
+    println!("{skills} skill(s), {taps} tap(s)\n");
+    Ok(())
+}
+
+/// `hermes skills snapshot import <input> [--force] [--yes]`.
+pub fn snapshot_import(profile: &Path, input: &str, force: bool, skip_confirm: bool) -> Result<()> {
+    let path = Path::new(input);
+    if !path.exists() {
+        fail(&format!("File not found: {input}"));
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => fail(&format!("Could not read {input}: {error}")),
+    };
+    let snapshot: Value = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(value) => value,
+        Err(_) => fail(&format!("Invalid JSON in {input}")),
+    };
+    let taps = skills_hub::snapshot::parse_snapshot_taps(&snapshot);
+    if !taps.is_empty() {
+        if let Err(error) = skills_hub::snapshot::restore_snapshot_taps(profile, &snapshot) {
+            fail(&format!("Could not restore snapshot taps: {error}"));
+        }
+        println!("Restored {} tap(s)", taps.len());
+    }
+    let skills = skills_hub::snapshot::parse_snapshot_skills(&snapshot);
+    if skills.is_empty() {
+        println!("No skills in snapshot to install.\n");
+        return Ok(());
+    }
+    println!("Importing {} skill(s) from snapshot...\n", skills.len());
+    let mut failed: Vec<String> = Vec::new();
+    for entry in skills {
+        if entry.identifier.is_empty() {
+            println!("Skipping entry with no identifier: {}", entry.name);
+            continue;
+        }
+        println!("--- {} ---", entry.name);
+        if let Err(error) = install_inner(
+            profile,
+            &entry.identifier,
+            &entry.category,
+            None,
+            force,
+            skip_confirm,
+        ) {
+            println!("Error: {error}");
+            failed.push(entry.name);
+        }
+    }
+    if !failed.is_empty() {
+        fail(&format!(
+            "Snapshot import incomplete. Not installed: {} (see the messages above).\n",
+            failed.join(", ")
+        ));
+    }
+    println!("Snapshot import complete.\n");
+    Ok(())
 }
 
 /// Backfill or restore official optional skills from the repo `optional-skills/` source.

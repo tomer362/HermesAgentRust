@@ -14,6 +14,70 @@ override is configured, so offline/CI runs stay local.
 
 ## Implemented
 
+### Follow-up depth slice (roots, readiness/preprocessing, guidance, scanner and hub depth)
+
+- **Project/external roots and same-tier resolution** (`crates/tools/src/skills_list.rs`,
+  `skills_tool.rs`): roots resolve in shared precedence (`project > local > create_dir >
+  external_dirs`), lower-tier copies are shadowed, byte-identical same-root copies prefer the
+  shallowest path, and different same-tier skills sharing a declared name stay loadable under
+  their exact relative path (`declared_name` retained for ambiguous inspect/view errors). Local
+  root symlinks are rejected and project/external scans never follow symlinked skill dirs or
+  `SKILL.md` files, confining reads to configured roots. `skill_view` ambiguity now requires an
+  exact relative path/permitted alias and reports `load_names`/`matches`.
+- **Readiness, secret-capture seam and preprocessing** (`crates/tools/src/skills_readiness.rs`,
+  `skills_preprocessing.rs`, wired into `skill_view`): required env extraction merges
+  `required_environment_variables`, `setup.collect_secrets` and legacy
+  `prerequisites.env_vars` (validation, prompts, help, `required_for`, optional), checks profile
+  `.env`/profile-process secret persistence and `required_credential_files`, emits
+  `setup_needed`/`setup_skipped`/`readiness_status`/`missing_*`/`setup_help`/`setup_note` and a
+  remote-backend suffix; a deterministic `SecretCapture` callback seam prompts missing secrets
+  (skipped/failed capture keeps `setup_needed`); template-variable substitution
+  (`${HERMES_SKILL_DIR}`, `${HERMES_SESSION_ID}`) and opt-in inline ``!`cmd``` expansion with a
+  bounded timeout/output cap and injectable `InlineShellRunner`, never executing for community
+  hub installs (owning hub lock, unreadable lock fails closed) or when disabled.
+- **Per-session catalog cache** (`skills_tool.rs`): disk catalog scans are cached per
+  profile/project/session identity keyed by root tree signatures (mtime + child-dir names +
+  `SKILL.md` mtime/size, depth-bounded) + disabled set + platform, 30s TTL, shared clones, capped
+  entries and `clear_skills_cache()` reload hook; nested installs/removals/frontmatter edits
+  invalidate immediately without sleeps; plugins append after the cached disk catalog.
+- **Hermes-agent help guidance** (`crates/tools/src/dispatcher.rs`): upstream
+  `HERMES_AGENT_HELP_GUIDANCE` / `_NO_SKILLS` constants are emitted in the stable system-prompt
+  prefix; the `skill_view(name='hermes-agent')` pointer variant is selected only when `skill_view`
+  is offered and the rendered `## Skills` index contains `hermes-agent`.
+- **Scanner depth** (`crates/tools/src/skills_guard.rs`): Markdown inline-link destinations are
+  masked only in prose (fenced/indented/container code blocks still scan traversal arguments);
+  Python lexical views distinguish docstrings/comments/strings from code for
+  `python_os_environ`/`hermes_env_dotenv` and provider-key read upgrades (f-string expressions
+  count, literal parts don't; lexer/string failures fail closed); PEP 263 coding cookies
+  (utf-7, latin-1/cp1252, utf-16, unsupported/idna fallback), invalid-UTF-8 and NUL-byte views
+  keep scanning while reporting CR/LF-aware line numbers and merging highest severity; missing
+  `other_agent_config_mod_shell`, case-sensitive token rules (`ghp_`, `sk-`, `AKIA`, `glpat-`,
+  Ruby `ENV`), all-caps env-name/Solana exemptions for `hardcoded_secret`, active-only `sudo`
+  dotted-event filtering, concealment/negation exemptions and comment/denylist path severity
+  demotion are covered.
+- **Hub publish, snapshot, browse and config** (`crates/tools/src/skills_hub/publish.rs`,
+  `snapshot.rs`, `remote.rs`, `http.rs`; `crates/cli/src/skills_hub_cmd.rs`,
+  `crates/cli/src/skills_config_cmd.rs`): `HttpClient`/`HubClient` gained a guarded PUT seam;
+  `skills publish` validates `SKILL.md` description, scans with Skills Guard (refuses dangerous),
+  and publishes via GitHub fork -> branch -> per-file contents PUT -> PR using `GitHubAuth`
+  headers (`--repo`/token required), reporting ClawHub manual-submission; `skills snapshot
+  export|import` serializes installed hub skills (category from install path) + taps to a file or
+  `-` stdout and restores taps then re-installs each identifier with failure exit code; `skills
+  browse` paginates selected adapters official-first with identifier trust dedupe, page nav and
+  source counts; `skills config` lists all skills (disabled included) and supports global or
+  `--platform` `--enable`/`--disable` through the essential-skill guard plus `--json`.
+- **Adapter cache/concurrency seams** (`skills_hub/sources.rs`, `remote.rs`, `cache.rs`):
+  `SkillsShSource` shares the `.hub/index-cache` disk cache for search results, detail pages,
+  complete sitemap catalogs and homepage featured fallback (bounded/partial walks are not
+  cached); `HubRouter` fans selected adapters out through a bounded worker pool with deterministic
+  source-order merge, panic isolation, per-source progress callback
+  (`search_with_progress`), provider filtering before counts/dedupe and paginated `browse`.
+- **Bundled manifest sync edges** (`skills_sync.rs`, `skills_sync/ops.rs`): category
+  `DESCRIPTION.md` seeding (opt-out seeds only essential categories), orphan `.bak` recovery
+  before classification, provenance-preserving manifest cleanup (active/archived copies keep
+  their built-in entry), strict skills-root scope guard on pristine removal, external-dir
+  deferral in `ensure_bundled_skill`, and symlink/junction refusal in leftover directories.
+
 ### Follow-up depth slice (remote adapters, inspect/update, metadata)
 
 - **Centralized Hermes index** (`crates/tools/src/skills_hub/hermes_index.rs`): ranked search
@@ -197,7 +261,19 @@ override is configured, so offline/CI runs stay local.
   configured router; local-skill inspection is unchanged.
 - Project-local loading is profile/CLI/cwd based; gateway session-cwd pinning and slash-command
   untrusted notices beyond the helper are not wired. Project-tier provenance is reported through
-  the external root path.
+  the external root path. The interactive CLI/gateway secret-prompt callback is exposed as
+  `SkillsTool::with_secret_capture` but no terminal prompt UI is attached by default; only the
+  gateway unsupported hint/missing-env readiness fields are wired.
+- `skills publish` CLI has no interactive credential prompt (uses `GitHubAuth` env/`gh`/App
+  chain); `skills config` is non-interactive flags/list instead of the upstream curses checklist;
+  `skills browse` requires remote adapters enabled (offline local browse remains `skills list`).
+  `skills search`/`browse` do not yet apply the upstream Hermes-index source skip / index-miss
+  fallback budget; skills.sh search/detail caches are per-key TTL entries without stale-fallback
+  on fetch error.
+- Scanner rule simplifications without look-around remain (some `deception_hide`/`forget_rules`
+  contextual exemptions are approximated by hand; Python tokenization is a bounded lexical view
+  rather than a full tokenizer); linter rule set matches upstream `skill_linter.py` (no
+  additional linter rules added in this slice).
 - `skill_view` dedup has no hook to the upstream spill-preview release call site in Rust's runtime;
   the release API exists and is tested, and reset runs on session reset.
 - File-tool guards act on the local workspace/profile; remote/SSH backend write paths are not
@@ -226,8 +302,16 @@ override is configured, so offline/CI runs stay local.
 - `crates/tools/tests/skills_project_lock.rs`: dispatcher `write_file`/`patch`/V4A/record lock
   refusals and free-file allowance.
 - Unit tests in `crates/config/src/skills.rs` (project root/trust/layout/precedence),
-  `crates/tools/src/skills_list.rs` (project shadowing/quarantine/cache),
-  `crates/tools/src/skills_tool.rs` (dedup + project cwd + plugin skill lookup/prefix/banner/stale),
-  `skill_view_dedup.rs`, `skills_sync.rs` (rename relocation), `skills_sync/{ops,optional}.rs`,
-  `skills_guard.rs` (scan cache/secrets findings), `skill_usage.rs` (lifecycle events/plugin rows),
-  `crates/cli/tests/{skills_hub_seam,skills_opt,skills_trust}.rs`.
+  `crates/tools/src/skills_list.rs` (project shadowing/quarantine/cache, root precedence/same-tier
+  ambiguity/symlink confinement), `crates/tools/src/skills_tool.rs` (dedup + project cwd + plugin
+  skill lookup/prefix/banner/stale, readiness/capture, template/inline-shell trust, per-session
+  catalog cache, same-tier ambiguity), `skills_preprocessing.rs`, `skills_readiness.rs`,
+  `skill_view_dedup.rs`, `skills_sync.rs` (rename relocation, category descriptions/orphan
+  recovery/manifest provenance/ops guards), `skills_sync/{ops,optional}.rs`, `skills_guard.rs`
+  (scan cache/secrets findings, markdown/docstring/provider/encoding/NUL/rule fixes),
+  `skill_usage.rs` (lifecycle events/plugin rows, archive collision/recursive restore/pins),
+  `skill_ledger.rs` (complete-package backup fill), `skills_hub/publish.rs` + `snapshot.rs`
+  (fake-HTTP GitHub flow, validation, snapshot/tap parsing), `dispatcher.rs` (help guidance),
+  `crates/cli/tests/{skills_hub_seam,skills_opt,skills_trust}.rs`,
+  `crates/tools/tests/skills_hub_depth.rs` (parallel search/progress/browse/skills.sh cache) and
+  `crates/cli/tests/skills_depth.rs` (config/browse/snapshot/publish CLI).

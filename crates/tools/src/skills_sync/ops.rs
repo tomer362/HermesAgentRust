@@ -54,6 +54,13 @@ pub fn remove_pristine_bundled_skills(profile: &Path, bundled_dir: &Path, dry_ru
             }
             continue;
         }
+        let skills_dir = profile.join("skills");
+        let skills_root = fs::canonicalize(&skills_dir).unwrap_or_else(|_| skills_dir.clone());
+        let dest_resolved = fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
+        if dest_resolved == skills_root || !dest_resolved.starts_with(&skills_root) {
+            skipped.push(json!({"name": name, "reason": "unsafe target path (kept)"}));
+            continue;
+        }
         if fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_symlink()) {
             skipped.push(json!({"name": name, "reason": "user-modified (kept)"}));
             continue;
@@ -122,6 +129,25 @@ fn remove_suppressed(profile: &Path, name: &str) {
     let _ = fs::write(path, rendered);
 }
 
+fn directory_contains_symlink(directory: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_symlink() {
+            return true;
+        }
+        if metadata.is_dir() && directory_contains_symlink(&path) {
+            return true;
+        }
+    }
+    false
+}
+
 fn copy_missing(src: &Path, dest: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(src).map_err(|error| error.to_string())?;
     if metadata.is_symlink() {
@@ -185,14 +211,19 @@ pub fn ensure_bundled_skill(profile: &Path, bundled_dir: &Path, name: &str) -> V
             ),
         });
     }
-    let disabled = std::collections::HashSet::new();
-    if let Ok(skills) = crate::skills_list::read_profile_skills(profile, "all", false, &disabled)
-        && let Some(found) = skills.into_iter().find(|skill| skill.name == name)
-    {
+    if let Some(dir) = skill_usage::find_local_skill_dir(profile, name) {
         return json!({
             "ok": true,
             "action": "present",
-            "path": found.root.join(&found.path).display().to_string(),
+            "path": dir.display().to_string(),
+            "message": "",
+        });
+    }
+    if super::is_external_skill_name(profile, name) {
+        return json!({
+            "ok": true,
+            "action": "present",
+            "path": Value::Null,
             "message": "",
         });
     }
@@ -201,6 +232,32 @@ pub fn ensure_bundled_skill(profile: &Path, bundled_dir: &Path, name: &str) -> V
             "message": "unsafe bundled path"});
     };
     let dest = profile.join("skills").join(&relative);
+    let skills_dir = profile.join("skills");
+    let mut ancestor = dest.parent();
+    while let Some(parent) = ancestor {
+        if parent == skills_dir {
+            break;
+        }
+        if let Ok(metadata) = fs::symlink_metadata(parent)
+            && metadata.is_symlink()
+        {
+            return json!({
+                "ok": false,
+                "action": "not_restored",
+                "path": dest.display().to_string(),
+                "message": format!("Could not copy the built-in skill '{name}' to {}: the leftover directory contains a symlink or junction", dest.display()),
+            });
+        }
+        ancestor = parent.parent();
+    }
+    if dest.exists() && directory_contains_symlink(&dest) {
+        return json!({
+            "ok": false,
+            "action": "not_restored",
+            "path": dest.display().to_string(),
+            "message": format!("Could not copy the built-in skill '{name}' to {}: the leftover directory contains a symlink or junction", dest.display()),
+        });
+    }
     if let Ok(metadata) = fs::symlink_metadata(dest.join("SKILL.md"))
         && (!metadata.is_file() || metadata.is_symlink())
     {

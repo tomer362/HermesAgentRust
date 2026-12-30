@@ -445,18 +445,44 @@ impl ProbeRecord {
     }
 }
 
-fn python_executable() -> String {
-    std::env::var("HERMES_PLUGIN_PYTHON")
+fn python_executable_for(profile: Option<&Path>) -> String {
+    if let Some(value) = std::env::var("HERMES_PLUGIN_PYTHON")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                "python".to_owned()
-            } else {
-                "python3".to_owned()
-            }
-        })
+    {
+        return value;
+    }
+    if let Some(profile) = profile {
+        let venv = hermes_tools::plugins::pm::pm_venv_python(profile);
+        if venv.is_file() {
+            return venv.to_string_lossy().into_owned();
+        }
+    }
+    if cfg!(windows) {
+        "python".to_owned()
+    } else {
+        "python3".to_owned()
+    }
+}
+
+fn configure_probe_command(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+fn terminate_probe_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn probe_timeout() -> Duration {
@@ -487,8 +513,13 @@ fn read_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHan
     })
 }
 
-fn run_python_bounded(script: &str, args: &[String], label: &str) -> Result<String, String> {
-    let mut command = Command::new(python_executable());
+fn run_python_bounded(
+    python: &str,
+    script: &str,
+    args: &[String],
+    label: &str,
+) -> Result<String, String> {
+    let mut command = Command::new(python);
     command
         .arg("-I")
         .arg("-c")
@@ -498,6 +529,7 @@ fn run_python_bounded(script: &str, args: &[String], label: &str) -> Result<Stri
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_probe_command(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| format!("{label} could not start Python: {error}"))?;
@@ -518,15 +550,13 @@ fn run_python_bounded(script: &str, args: &[String], label: &str) -> Result<Stri
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_probe_child(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_probe_child(&mut child);
                 return Err(format!("{label} wait failed: {error}"));
             }
         }
@@ -547,13 +577,15 @@ fn run_python_bounded(script: &str, args: &[String], label: &str) -> Result<Stri
 /// metadata (mirrors upstream `unsatisfied_python_requirements` without importing plugin code).
 /// Returns the requirements that are missing or whose version does not satisfy the specifier.
 pub(crate) fn unsatisfied_python_requirements(
+    profile: Option<&Path>,
     requirements: &[String],
 ) -> Result<Vec<String>, String> {
     if requirements.is_empty() {
         return Ok(Vec::new());
     }
     let encoded = serde_json::to_string(requirements).map_err(|error| error.to_string())?;
-    let stdout = run_python_bounded(DEPS_SCRIPT, &[encoded], "Python dependency check")
+    let python = python_executable_for(profile);
+    let stdout = run_python_bounded(&python, DEPS_SCRIPT, &[encoded], "Python dependency check")
         .map_err(|error| error.to_string())?;
     let line = stdout
         .lines()
@@ -583,6 +615,7 @@ pub(crate) fn run_capability_probe_in_home(
     kind: &str,
     manifest: &Value,
     home: Option<&Path>,
+    profile: Option<&Path>,
 ) -> Result<ProbeRecord, String> {
     if !plugin_dir.join("__init__.py").is_file() {
         return Err("no __init__.py to import".to_owned());
@@ -606,7 +639,7 @@ pub(crate) fn run_capability_probe_in_home(
         "context_methods": CONTEXT_METHODS,
         "context_properties": CONTEXT_PROPERTIES,
     });
-    let mut command = Command::new(python_executable());
+    let mut command = Command::new(python_executable_for(profile));
     command
         .arg("-I")
         .arg("-c")
@@ -621,6 +654,7 @@ pub(crate) fn run_capability_probe_in_home(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_probe_command(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| format!("capability probe could not start Python: {error}"))?;
@@ -641,15 +675,13 @@ pub(crate) fn run_capability_probe_in_home(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_probe_child(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_probe_child(&mut child);
                 return Err(format!("capability probe wait failed: {error}"));
             }
         }

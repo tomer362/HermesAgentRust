@@ -165,6 +165,39 @@ pub fn prepend_shell_init(command: &str, files: &[String]) -> String {
     format!("{}\n{command}", lines.join("\n"))
 }
 
+/// Re-append PATH entries a login profile dropped (`_append_dropped_path_entries`). A login
+/// profile can reset PATH outright (Debian `/etc/profile`), and the snapshot's `export -p` then
+/// pins that reset PATH over every later spawn; dropped absolute dirs are appended AFTER the
+/// login PATH in parent order, never duplicating present entries and skipping missing dirs.
+/// Background `bash -lic` spawns use the same prelude so both paths agree.
+pub fn append_dropped_path_entries(command: &str, parent_path: &str, windows: bool) -> String {
+    if windows {
+        return command.to_owned();
+    }
+    let mut entries: Vec<String> = Vec::new();
+    for entry in parent_path.split(':') {
+        if entry.is_empty() {
+            continue;
+        }
+        let path = Path::new(entry);
+        if path.is_absolute() && !path.is_dir() {
+            continue;
+        }
+        if !entries.iter().any(|existing| existing == entry) {
+            entries.push(entry.to_owned());
+        }
+    }
+    if entries.is_empty() {
+        return command.to_owned();
+    }
+    let quoted: Vec<String> = entries.iter().map(|entry| shell_quote(entry)).collect();
+    let restore = format!(
+        "for __hermes_p in {}; do case \":$PATH:\" in *\":$__hermes_p:\"*) ;; *) PATH=\"${{PATH:+$PATH:}}$__hermes_p\" ;; esac; done; unset __hermes_p; export PATH",
+        quoted.join(" ")
+    );
+    format!("{restore}\n{command}")
+}
+
 /// Local session scratch directory (`LocalEnvironment.get_temp_dir`): a configured existing
 /// absolute `terminal.temp_dir` wins, else the profile's real `cache/terminal` storage, then
 /// the OS temp directory. Remote backends stay on `/tmp` inside the sandbox.
@@ -869,6 +902,51 @@ mod tests {
         assert!(snapshot.contains("init-ok"), "{snapshot}");
         // Single quotes in the path are sh-quoted instead of breaking the prelude.
         assert!(script.contains("init'\\'' file.sh"), "{script}");
+    }
+
+    #[test]
+    fn dropped_path_entries_are_reappended_after_login_and_skip_missing_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("bin one");
+        let second = dir.path().join("bin-two");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let missing = dir.path().join("missing");
+        let parent = format!(
+            "/opt/system:{}:{}:{}:relative",
+            missing.display(),
+            first.display(),
+            second.display()
+        );
+        let script = append_dropped_path_entries("echo hi", &parent, false);
+        assert!(script.ends_with("\necho hi"), "{script}");
+        let restore = script.lines().next().unwrap();
+        assert!(restore.starts_with("for __hermes_p in "), "{restore}");
+        assert!(!restore.contains("/opt/system"), "{restore}");
+        assert!(
+            restore.contains(&shell_quote(&first.to_string_lossy())),
+            "{restore}"
+        );
+        assert!(
+            restore.contains(&shell_quote(&second.to_string_lossy())),
+            "{restore}"
+        );
+        assert!(!restore.contains("missing"), "{restore}");
+        assert!(restore.contains("relative"), "{restore}");
+        assert_eq!(append_dropped_path_entries("echo hi", "", false), "echo hi");
+        assert_eq!(
+            append_dropped_path_entries("echo hi", &parent, true),
+            "echo hi"
+        );
+        // A PATH reset by the login shell is repaired by the prelude when executed.
+        let repaired = std::process::Command::new("bash")
+            .args(["-c", &format!("PATH=/nonexistent\n{}", script)])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(repaired.status.success());
+        let stdout = String::from_utf8_lossy(&repaired.stdout);
+        assert_eq!(stdout.trim(), "hi");
     }
 
     #[test]

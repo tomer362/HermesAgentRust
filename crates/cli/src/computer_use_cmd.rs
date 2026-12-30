@@ -1,20 +1,26 @@
-//! `hermes computer-use` — cua-driver status and permission capability checks.
+//! `hermes computer-use` — cua-driver status, doctor health matrix and permission helpers.
 //!
 //! Bounded port of `hermes_cli/subcommands/computer_use.py`: `status` reports the selected
 //! cua-driver path, runtime contract checks and TCC/health readiness; `permissions status`
-//! reports the normalized permission payload. `install`, `doctor` (health_report MCP) and
-//! `permissions grant` remain upstream/desktop-specific and fail closed with explicit parity
-//! errors.
+//! reports the normalized permission payload and `permissions grant` launches the driver's
+//! LaunchServices request; `doctor` drives `health_report` over stdio MCP with a composite
+//! probe fallback. `install` remains upstream/desktop-specific and fails closed.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use hermes_config::browser::ComputerUseSettings;
-use hermes_tools::computer_use::driver::SystemDriverRunner;
+use hermes_tools::computer_use::doctor::{
+    DoctorEnvironment, build_doctor_report, render_doctor_text, stdio_transport_opener,
+};
+use hermes_tools::computer_use::driver::{
+    DriverRunner, SystemDriverRunner, resolve_cua_driver_cmd,
+};
 use hermes_tools::computer_use::permissions::{
     ComputerUseStatus, TCC_FIELDS, computer_use_status, permission_capabilities,
-    stale_tcc_grant_hint,
+    request_permissions_grant, stale_tcc_grant_hint,
 };
 use serde_json::Value;
 
@@ -37,11 +43,17 @@ pub enum ComputerUseAction {
         #[arg(long)]
         upgrade: bool,
     },
-    /// Run cua-driver's health_report check matrix (not ported).
+    /// Run cua-driver's health_report check matrix (falls back to composite probes).
     Doctor {
         /// Emit JSON.
         #[arg(long)]
         json: bool,
+        /// Run only the listed checks (repeatable).
+        #[arg(long, action = clap::ArgAction::Append)]
+        include: Vec<String>,
+        /// Skip the listed checks (repeatable; wins over --include).
+        #[arg(long, action = clap::ArgAction::Append)]
+        skip: Vec<String>,
     },
 }
 
@@ -218,9 +230,27 @@ pub fn run(profile: &Path, action: Option<ComputerUseAction>) -> Result<()> {
                     );
                     std::process::exit(64);
                 }
-                bail!(
-                    "hermes computer-use permissions grant is not supported by this port yet: launching CuaDriver via LaunchServices is not ported."
-                )
+                println!(
+                    "Requesting Accessibility + Screen Recording for CuaDriver.\nmacOS will show a dialog attributed to CuaDriver (com.trycua.driver) — approve it, then return here."
+                );
+                let outcome = request_permissions_grant(profile, &runner, None);
+                if outcome.binary_missing {
+                    println!("cua-driver: not installed. Run: hermes computer-use install");
+                    std::process::exit(2);
+                }
+                if !outcome.stdout.is_empty() {
+                    print!("{}", outcome.stdout);
+                    if !outcome.stdout.ends_with('\n') {
+                        println!();
+                    }
+                }
+                if !outcome.stderr.is_empty() {
+                    eprint!("{}", outcome.stderr);
+                    if !outcome.stderr.ends_with('\n') {
+                        eprintln!();
+                    }
+                }
+                std::process::exit(outcome.status);
             }
             None => {
                 bail!("hermes computer-use permissions requires a subcommand: `status` or `grant`.")
@@ -229,11 +259,62 @@ pub fn run(profile: &Path, action: Option<ComputerUseAction>) -> Result<()> {
         Some(ComputerUseAction::Install { .. }) => bail!(
             "hermes computer-use install is not supported by this port yet: the pinned cua-driver package installer is not ported. Install cua-driver yourself and set HERMES_CUA_DRIVER_CMD, or use `hermes tools post-setup cua_driver` to check the install."
         ),
-        Some(ComputerUseAction::Doctor { .. }) => bail!(
-            "hermes computer-use doctor is not supported by this port yet: driving cua-driver's health_report MCP tool is not ported; use `hermes computer-use status --json` for the runtime contract and health checks."
-        ),
+        Some(ComputerUseAction::Doctor {
+            json,
+            include,
+            skip,
+        }) => {
+            let Some(binary) = resolve_cua_driver_cmd(profile, None) else {
+                println!(
+                    "cua-driver: not installed (looked for 'cua-driver (PATH and canonical install paths)').\n  Run: hermes computer-use install"
+                );
+                std::process::exit(2);
+            };
+            let binary_text = binary.to_string_lossy().into_owned();
+            let runner: Arc<dyn DriverRunner> = Arc::new(SystemDriverRunner);
+            let (_, mut opener) = match stdio_transport_opener(profile, &runner, None) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("cua-driver health_report failed: {error}");
+                    std::process::exit(2);
+                }
+            };
+            let platform = hermes_tools::computer_use::permissions::platform_name();
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let environment = DoctorEnvironment::from_process(&platform, &home);
+            match build_doctor_report(
+                &binary_text,
+                &environment,
+                runner.as_ref(),
+                &mut opener,
+                &include,
+                &skip,
+            ) {
+                Ok(outcome) => {
+                    if json {
+                        match serde_json::to_string_pretty(&outcome.json_payload()) {
+                            Ok(text) => println!("{text}"),
+                            Err(error) => {
+                                eprintln!("cua-driver health_report failed: {error}");
+                                std::process::exit(2);
+                            }
+                        }
+                    } else {
+                        println!("{}", render_doctor_text(&outcome, false));
+                    }
+                    std::process::exit(outcome.exit_code());
+                }
+                Err(error) => {
+                    eprintln!("cua-driver health_report failed: {error}");
+                    std::process::exit(2);
+                }
+            }
+        }
         None => bail!(
-            "hermes computer-use requires a subcommand: `status`, `permissions status` (install/doctor are not supported by this port yet)."
+            "hermes computer-use requires a subcommand: `status`, `doctor`, `permissions status` or `permissions grant` (install remains unsupported)."
         ),
     }
 }

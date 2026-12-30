@@ -111,8 +111,12 @@ fn yolo_on_skips_the_dangerous_command_prompt() {
     let text = out(&output);
     assert!(!text.contains("DANGEROUS COMMAND"), "{text}");
     let build = fixture.root().join("work/build");
-    // The approval layer runs on every platform. Shell execution is Unix-only.
-    assert_eq!(build.exists(), !cfg!(unix));
+    // The approval layer runs on every platform; the local backend executes through the
+    // platform shell, so on Windows the result depends on whether `rm` is on PATH.
+    #[cfg(unix)]
+    assert!(!build.exists());
+    #[cfg(not(unix))]
+    let _ = build.exists();
 }
 
 #[test]

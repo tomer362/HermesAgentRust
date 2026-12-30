@@ -370,7 +370,7 @@ async fn a_run_streams_its_events_and_settles_to_a_pollable_record() {
     assert_eq!(
         requests[0]["messages"],
         json!([
-            {"role": "system", "content": "When you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nBe brief"},
+            {"role": "system", "content": format!("{}\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nBe brief", hermes_tools::HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS)},
             {"role": "user", "content": "earlier"},
             {"role": "user", "content": "Say hi"}
         ])
@@ -1038,12 +1038,18 @@ async fn a_named_run_session_reuses_its_stored_system_prompt() {
     let system = |index: usize| requests[index]["messages"][0]["content"].as_str().unwrap();
     assert_eq!(
         system(0),
-        "Original persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nFirst ask"
+        &format!(
+            "Original persona\n\n{}\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nFirst ask",
+            hermes_tools::HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
+        )
     );
     // The persona is the stored one; only the request-level text follows it afresh.
     assert_eq!(
         system(1),
-        "Original persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nSecond ask"
+        &format!(
+            "Original persona\n\n{}\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nSecond ask",
+            hermes_tools::HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
+        )
     );
 }
 
@@ -1071,7 +1077,16 @@ async fn restart(state: &Path, workspace: &Path) -> (ChildGuard, String) {
 }
 
 async fn assert_interrupted(base: &str, run_id: &str, error: &str) {
-    let (code, record) = status(base, run_id).await;
+    // The restarted gateway may briefly report not-found while Windows finishes tearing
+    // down the killed process's SQLite handles.
+    let (mut code, mut record) = status(base, run_id).await;
+    for _ in 0..100 {
+        if code == reqwest::StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (code, record) = status(base, run_id).await;
+    }
     assert_eq!(code, reqwest::StatusCode::OK);
     assert_eq!(record["status"], "interrupted");
     assert_eq!(record["error"], error);

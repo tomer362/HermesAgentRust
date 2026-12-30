@@ -11,8 +11,11 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
 - `hermes plugins install <identifier>` — local directory, local `.zip` archive, curated catalog
   name, Git URL or `owner/repo[/subdir]` shorthand, `#subdir`, GitHub browser URLs, `--ref` exact
   40-hex commit pins, `--force`, `--allow-removed`, `--enable`/`--no-enable`, `--no-deps`
-  (dependency installation is still an explicit gap; `--yes-deps` remains refused).
-- `hermes plugins update [name]` — local source refresh, archive refresh, Git autostash
+  (installs disabled), and `--yes-deps` (answers the Python dependency consent question for
+  non-interactive installs). Declared Python requirements are admitted and installed through the
+  bounded PM (`crates/tools/src/plugins/pm.rs`); a decline, non-interactive refusal, invalid
+  declaration or admission refusal leaves the plugin installed but disabled with a clear reason.
+- `hermes plugins update [name] [--yes-deps]` — local source refresh, archive refresh, Git autostash
   `git pull --ff-only`, catalog re-pin to the reviewed SHA (including annotated-tag pin peeling),
   feed updates (`artifacts.git` commit or `artifacts.bundle` ZIP with mandatory SHA-256 digest and
   version check), surface-widening consent gate, user-file carrying, tracked-edit backup under
@@ -20,6 +23,10 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   (`<profile>/cache/plugin-update-locks/<name>.lock`, busy holder refuses without changing the
   tree), and `update` without a name (`--yes` for non-interactive; interactive confirmation on a
   TTY; per-plugin lock/refusal failures continue and exit non-zero; records check results).
+  Python dependencies added by an update pass the same admission/consent gate: `--yes-deps`
+  installs new/changed requirements, interactive TTY prompts, and non-interactive updates without
+  consent disable the plugin with a warning instead of leaving it broken. `plugin_surface` tracks
+  effective pyproject/manifest Python requirements for widening-surface consent.
 - Plugin update cadence (`plugin_cadence.rs`): clock-gated check with
   `plugins.auto_update_check_hours` (default 24, 0 disables), `last-run` marker, persisted
   results, `plugin-check` update receipt under `logs/update_receipts/` rotated to 20 entries,
@@ -36,14 +43,16 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   HEAD into `.install-metadata.json`; refuses manual/drift/already-provenanced dirs.
 - `hermes plugins trust-update-url <name>` — the only path that moves a saved `update_url` tag;
   validates https, reports old → new, and refuses unapproved plaintext/file URLs.
-- `hermes plugins doctor [target] [--ci]` — resolves explicit paths, single-plugin categories or
-  installed plugin ids, copies the plugin into a throwaway `HERMES_HOME` staging tree, runs the
+- `hermes plugins doctor [target] [--ci] [--install-deps] [--yes-deps]` — resolves explicit
+  paths, single-plugin categories or installed plugin ids, copies the plugin into a throwaway `HERMES_HOME` staging tree, runs the
   subprocess capability probe (sockets blocked, `register(ctx)` or model-provider import-time
   registration), reports manifest/v2/hook/builtin-tool/dependency/update_url/permission/scan
   checks, checks effective Python requirements (`python_dependencies` / `pip_dependencies`, or an
   authored `pyproject.toml` `[project].dependencies`) against the probe interpreter's
-  distribution metadata without importing plugin code, reports actual registration diffs and hook
-  callback signature errors, `requires_plugins` missing-id/advisory-range warnings and unknown
+  distribution metadata without importing plugin code, runs bounded PM admission policy checks
+  (refusing direct URLs/paths/editable specs, warning on unbounded requirements), supports
+  `--install-deps`/`--yes-deps` to prepare declared requirements through the PM, reports actual
+  registration diffs and hook callback signature errors, `requires_plugins` missing-id/advisory-range warnings and unknown
   `config_schema` type warnings, prints `Plugin Doctor:` findings plus registered tool/hook/provider
   counts and exits non-zero under `--ci` on errors.
 - `hermes plugins validate` — admission checks (manifest_version, python_runtime, python
@@ -53,6 +62,17 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   (including `providers.register_provider` for `kind: model-provider`), `no core override` static
   audit and private-core-import/attribute warnings. Empty `__init__.py` files skip the probe to
   keep manifest-only fixtures admissible.
+- `hermes pm plan|install|remove|admit|verify` — bounded Python package manager over
+  `<profile>/pm/venv` and `<profile>/pm/state.json` (`crates/cli/src/pm_cmd.rs`). `plan` shows
+  deterministic steps without executing; `install`/`remove` require `--yes` (or interactive TTY
+  confirmation); `--offline`/`HERMES_PM_OFFLINE=1`/`plugins.pm.offline: true` disable network
+  resolution (`PIP_NO_INDEX=1`, fail-closed when requirements need network); `admit` validates
+  requirement policy without running commands; `verify` checks the interpreter's distribution
+  metadata through a sentinel probe. Plugins can be targeted with `--plugin <dir|id>` and/or
+  explicit `--package <requirement>` specs. Direct URLs, paths, editable/option-shaped specs and
+  malformed markers are refused before any subprocess starts; child envs are scrubbed to safe OS
+  variables plus isolated pip config/cache and package-manager constants.
+
 - `hermes plugins search [term] [--json]`, `browse`, `info` — local `plugin-catalog/*.yaml`
   directory and live JSON catalog (`entries` + `removed`) with a disk cache
   (`<profile>/cache/plugin-catalog.json`), 6h success TTL, 24h stale window, 60s failed-fetch
@@ -113,6 +133,25 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   failure after the backup move so restore-old-tree behavior is testable.
 - **Version axis**: `HERMES_VERSION` overrides the running version used for `requires_hermes` /
   `min_hermes` gating (defaults to the crate version).
+- **Bounded PM**: `PmRunner`/`ProcessPmRunner` (injectable fake runner in unit tests),
+  `HERMES_PM_INTERPRETER` (interpreter used for pip/verify/uninstall, skipping venv creation),
+  `HERMES_PM_PYTHON` (base interpreter for venv creation), `HERMES_PM_TIMEOUT_SECONDS` (default
+  300, clamped to 3600), `HERMES_PM_OFFLINE` (`1` disables network resolution) and
+  `plugins.pm.offline: true`. The verification probe prints
+  `HERMES_PM_VERIFY_JSON:{"missing":[...],"present":[...]}`; tests inject a fake interpreter
+  script that logs argv/env to a temp file and prints this sentinel. PM commands run in their own
+  process group and timeouts terminate the group.
+- **Plugin host subunit seams**: `plugins.in_process.enabled: true` explicitly requests in-process
+  Python and fails closed with an error diagnostic when no embedded backend is linked (the
+  `in-process-python` feature is only the backend seam; default discovery-only `in_process`
+  behavior is unchanged). `plugins.load_timeout_seconds: 0` and
+  `plugins.hook_callback_timeout: 0` disable those deadlines; negative values keep defaults.
+- **Object providers / state / events**: bidirectional worker protocol ops `provider_call`,
+  `state_get`, `state_set`, `state_delete`, `state_keys` and `emit_event`; tests drive real
+  Python plugins in a tempdir and assert object-provider descriptors/method calls, built-in
+  collision rejection, durable state files and host/worker events. The fake worker fixture adds
+  `load_delayed`, `hook_delayed`, `load_slow_child` (with pid file) for deterministic timeout and
+  process-group cleanup tests.
 
 ## Deterministic tests
 
@@ -137,6 +176,20 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   show/install/config seeding/partial failure; gzip live catalog + metadata field/tier
   validation, shallow/sparse fake-git clone args + clone timeout warning, doctor Python
   requirement probe + `pyproject.toml` parsing + manifest-v2 warnings.
+- `crates/cli/tests/plugins_pm_depth.rs`: `--yes-deps` install preparing requirements with
+  scrubbed env + fake PM interpreter, non-interactive dependency refusal leaving disabled,
+  direct-URL admission refusal, `--yes-deps` update admission and non-interactive update
+  disabling, doctor admission diagnostics, and `hermes pm` plan/install/remove/admit/verify
+  confirmation, offline/network and safe-env gates.
+- `crates/tools/tests/plugins_pm_inprocess.rs`: object-taking provider registrars + method calls +
+  built-in collision validation, `ctx.state` host-backed durable JSON, host/worker event round
+  trip, explicit in-process Python refusal without executing plugin code, zero-timeout disabled
+  load/hook deadlines, and worker process-group descendant reaping on timeout.
+- `crates/tools/src/plugins/pm.rs` unit tests: declaration parsing (manifest/pyproject/external),
+  requirement policy refusals/markers, admission errors/warnings, deterministic plan/install/
+  remove gates with fake runner, offline env/plan, verification missing-report handling and safe
+  env scrub. `crates/tools/src/plugins/in_process.rs` tests cover the refusal status/message and
+  safe in-process env contract.
 - `crates/cli/tests/plugins_runtime_depth.rs`: capability probe (declared/undeclared/crashing
   register, socket block, staged doctor home, hook `**kwargs`, model-provider registration),
   fake interpreter process seam and bounded timeout, scanner depth/comment/test/main-guard
@@ -160,18 +213,28 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
 
 ## Known gaps / parity notes
 
-- In-process Python plugins, bundled plugin loading, Python dependency installation/admission
-  (`pm/*`), capability consent UI, and the full upstream security scanner pattern engine remain
-  out of scope; the native installer uses a bounded static scanner (structural checks + curated
-  dangerous/caution patterns with comment/doc/test/main-guard/locale context demotions) and
-  refuses dangerous verdicts (non-interactive caution verdicts unless `--force`/reviewed catalog
-  pin). The scanner does not reproduce every context heuristic in
-  `plugins_install_scan_context.py`.
+- In-process Python plugins: default `in_process` remains discovery-only and an explicit
+  `plugins.in_process.enabled: true` fails closed with an error diagnostic (no Rust Python
+  embedding backend linked). Bundled plugin loading, capability consent UI, and the full upstream
+  security scanner pattern engine remain out of scope; the native installer uses a bounded static
+  scanner (structural checks + curated dangerous/caution patterns with comment/doc/test/
+  main-guard/locale context demotions) and refuses dangerous verdicts (non-interactive caution
+  verdicts unless `--force`/reviewed catalog pin). The scanner does not reproduce every context
+  heuristic in `plugins_install_scan_context.py`.
+- Bounded PM: plugin Python dependency admission/installation is pip-based into
+  `<profile>/pm/venv` with profile-local state; upstream uv workspace members/generation
+  environments, core `uv.lock` closure sync, installing the plugin package itself from
+  `pyproject.toml`, Node sidecar `npm ci`, PyPI mirror/release-age policy, plugin eviction/
+  rollback generations, PM receipts/gc/update/bundle and PM doctor probes remain gaps. The
+  external worker uses the PM venv interpreter when it exists, but a running process needs a
+  restart before newly installed distributions become importable.
 - `plugins doctor` runs the staged subprocess probe and checks Python dependency satisfaction
-  against the runtime interpreter's metadata; full upstream desktop/locale/OAuth admission checks
-  and actual dependency installation/admission remain gaps. `plugins validate` runs core-override
-  and private-import static audits as a bounded line/scope analyzer (not a full Python AST); it
-  does not run OAuth admission, desktop surface/locale pack checks or the isolation audit.
+  against the runtime interpreter's metadata plus bounded admission policy; `--install-deps`/
+  `--yes-deps` prepare dependencies through the PM (non-interactive requires `--yes-deps`). Full
+  upstream desktop/locale/OAuth admission checks remain gaps. `plugins validate` runs
+  core-override and private-import static audits as a bounded line/scope analyzer (not a full
+  Python AST); it does not run OAuth admission, desktop surface/locale pack checks or the
+  isolation audit.
 - Catalog live fetch has a disk cache/TTL/stale window/failure backoff, newer-pin merge and bounded
   gzip support, but still has no default remote URL (configured by `HERMES_PLUGIN_CATALOG_URL`).
 - Git clones are shallow depth-1 (blobless + sparse checkout for subdirs), no credential helper
@@ -198,9 +261,9 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   `HERMES_SAFE_MODE`), bounded subprocess execution with JSON stdin and Hermes/Claude-Code wire
   response parsing (block/modify/approve/context, exit-2 `pre_tool_call` blocks, `fail_closed`),
   fullmatch tool matchers, and runtime `TurnHooks` integration in CLI/gateway/RPC/ACP turns plus
-  gateway/RPC lifecycle hooks. Timeout kill is child-only (`kill_on_drop`) without a Unix process
-  group tree reaper; live gateway config/allowlist re-sync and allowlist persistence for
-  `--accept-hooks` are gaps.
+  gateway/RPC lifecycle hooks. Shell hooks run in their own Unix process group and timeout
+  cleanup now SIGTERM/SIGKILLs the group (Windows uses `taskkill /T /F`); live gateway
+  config/allowlist re-sync and allowlist persistence for `--accept-hooks` are gaps.
 - **Plugin lifecycle and host depth** (`crates/tools/src/plugins/runtime.rs`): shared
   `ProfileHookRuntime` composes plugin host then shell hooks; manifest `platforms` runtime gating
   with `win32`/`darwin` aliases and skip diagnostics; `register_tool(default_platforms=...)`
@@ -212,6 +275,10 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   `agent_loop_stopped`); ACP lifecycle hooks (`on_session_open` on new/load/resume/fork,
   `pre_command` for local slash commands, `on_session_finalize` on disconnect) via
   `AcpRunner::invoke_hook`/`ProfileTurnRunner`; `hermes acp --accept-hooks` propagated through
-  `ProfileTurnRunner` into `ProfileBackend`. Remaining hooks listed in
-  `crates/tools/src/plugins/GAPS.md` (API-request, streaming, approval, kanban, cron,
-  auxiliary-call, platform events) and gateway API per-turn host reload remain bounded gaps.
+  `ProfileTurnRunner` into `ProfileBackend`. Object-taking provider registrars stay as validated
+  descriptors in `object_provider_registrations()` and can be called via `call_object_provider()`;
+  wiring them into native media/web/browser/secret/memory/delegation registries (ABC adaptation)
+  remains a gap, as do `ctx.set_config`, `ctx.llm`, session RPC, callable references and remote
+  facades. Remaining hooks listed in `crates/tools/src/plugins/GAPS.md` (API-request, streaming,
+  approval, kanban, cron, auxiliary-call, platform events) and gateway API per-turn host reload
+  remain bounded gaps.

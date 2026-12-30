@@ -70,12 +70,14 @@ mod plugin_git;
 mod plugin_install;
 mod plugin_lifecycle;
 mod plugin_packs;
+mod plugin_pm;
 mod plugin_probe;
 mod plugin_scan;
 mod plugin_store;
 mod plugin_updates;
 mod plugin_validate;
 mod plugins_cmd;
+mod pm_cmd;
 mod profile_alias;
 mod profile_cmd;
 mod profile_info;
@@ -96,6 +98,7 @@ mod sessions_repair_prompts;
 mod sessions_retitle;
 mod setup_cmd;
 mod setup_terminal;
+mod skills_config_cmd;
 mod skills_hub_cmd;
 mod skills_opt;
 mod skills_tap;
@@ -715,6 +718,11 @@ enum Action {
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
+    },
+    /// Plan, install, remove, admit or verify Python dependencies through bounded PM.
+    Pm {
+        #[command(subcommand)]
+        action: pm_cmd::PmAction,
     },
     /// List, inspect, enable or disable installed plugins.
     Plugins {
@@ -1774,6 +1782,53 @@ enum SkillsAction {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Browse all available Skills Hub skills, paginated (official first).
+    Browse {
+        #[arg(long, default_value_t = 1, allow_negative_numbers = true)]
+        page: i64,
+        #[arg(long = "size", default_value_t = 20, allow_negative_numbers = true)]
+        size: i64,
+        #[arg(long, default_value = "all")]
+        source: String,
+    },
+    /// List or toggle per-skill enablement, globally or for one platform.
+    Config {
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long = "enable")]
+        enable: Vec<String>,
+        #[arg(long = "disable")]
+        disable: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Publish a local skill to a registry (GitHub PR or ClawHub submission).
+    Publish {
+        skill_path: String,
+        #[arg(long = "to", default_value = "github")]
+        target: String,
+        #[arg(long, default_value = "")]
+        repo: String,
+    },
+    /// Export/import hub skill configuration and taps.
+    Snapshot {
+        #[command(subcommand)]
+        action: SkillsSnapshotAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillsSnapshotAction {
+    /// Export installed skills and taps to a file (use `-` for stdout).
+    Export { output: String },
+    /// Import taps and install skills from a snapshot file.
+    Import {
+        input: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1946,6 +2001,12 @@ enum PluginsAction {
         /// Exit non-zero when any error finding is reported.
         #[arg(long)]
         ci: bool,
+        /// Prepare declared Python dependencies through the bounded PM before probing.
+        #[arg(long)]
+        install_deps: bool,
+        /// Answer the Python dependency consent question non-interactively for doctor.
+        #[arg(long)]
+        yes_deps: bool,
     },
     /// Remove an installed plugin.
     #[command(visible_aliases = ["rm", "uninstall"])]
@@ -1993,7 +2054,7 @@ enum PluginsAction {
         /// Skip dependency consent (installs disabled).
         #[arg(long, conflicts_with = "yes_deps")]
         no_deps: bool,
-        /// Answer Python dependency consent yourself (Python dependency installation is not ported).
+        /// Answer Python dependency consent yourself (prepares declared Python deps through the bounded PM).
         #[arg(long, conflicts_with = "no_deps")]
         yes_deps: bool,
         /// Enable the plugin after install.
@@ -2013,6 +2074,9 @@ enum PluginsAction {
         /// Apply even when a security scan returns a caution verdict (one named plugin).
         #[arg(long, short = 'f')]
         force: bool,
+        /// Answer Python dependency consent for new/changed requirements on this update.
+        #[arg(long)]
+        yes_deps: bool,
     },
     /// Search the curated plugin catalog (local YAML directory or live JSON catalog).
     Search {
@@ -4449,6 +4513,43 @@ async fn run() -> Result<()> {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_hub_cmd::repair_official(&root, &name, restore, yes)?;
             }
+            SkillsAction::Browse { page, size, source } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::browse(
+                    &root,
+                    usize::try_from(page.max(1)).unwrap_or(1),
+                    usize::try_from(size.max(1)).unwrap_or(20),
+                    &source,
+                )?;
+            }
+            SkillsAction::Config {
+                platform,
+                enable,
+                disable,
+                json,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_config_cmd::run(&root, platform.as_deref(), &enable, &disable, json)?;
+            }
+            SkillsAction::Publish {
+                skill_path,
+                target,
+                repo,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::publish(&root, &skill_path, &target, &repo)?;
+            }
+            SkillsAction::Snapshot { action } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                match action {
+                    SkillsSnapshotAction::Export { output } => {
+                        skills_hub_cmd::snapshot_export(&root, &output)?;
+                    }
+                    SkillsSnapshotAction::Import { input, force, yes } => {
+                        skills_hub_cmd::snapshot_import(&root, &input, force, yes)?;
+                    }
+                }
+            }
         },
         Action::Curator { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
@@ -4514,6 +4615,10 @@ async fn run() -> Result<()> {
                 std::process::exit(code);
             }
         }
+        Action::Pm { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            pm_cmd::run(&root, action)?;
+        }
         Action::Plugins { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             match action {
@@ -4539,8 +4644,19 @@ async fn run() -> Result<()> {
                 PluginsAction::TrustUpdateUrl { name } => {
                     plugins_cmd::trust_update_url(&root, &name)?
                 }
-                PluginsAction::Doctor { target, ci } => {
-                    if !plugins_cmd::doctor(&root, &target, ci)? {
+                PluginsAction::Doctor {
+                    target,
+                    ci,
+                    install_deps,
+                    yes_deps,
+                } => {
+                    if !plugins_cmd::doctor_with_options(
+                        &root,
+                        &target,
+                        ci,
+                        install_deps,
+                        yes_deps,
+                    )? {
                         std::process::exit(1);
                     }
                 }
@@ -4596,8 +4712,13 @@ async fn run() -> Result<()> {
                     no_deps,
                     yes_deps,
                 )?,
-                PluginsAction::Update { name, yes, force } => {
-                    if !plugins_cmd::update(&root, name.as_deref(), yes, force)? {
+                PluginsAction::Update {
+                    name,
+                    yes,
+                    force,
+                    yes_deps,
+                } => {
+                    if !plugins_cmd::update(&root, name.as_deref(), yes, force, yes_deps)? {
                         std::process::exit(1);
                     }
                 }
