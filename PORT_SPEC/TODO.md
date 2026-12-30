@@ -845,17 +845,20 @@ entry links to its detailed parity document and open-gap list.
   #313/#315/#331/#338/#339); remaining gaps in the linked `docs/parity/*.md` documents.
 - [x] ACP stdio server core and gateway WebSocket relay (#285/#304); remaining gaps in
   `ACP_SERVER_PARITY.md`.
-- [ ] Remaining release gaps (ordered list in `inventory.md`): live/platform verification and
-  the failed/unrun differential harness cases recorded in parity.md; 190 unported RPC methods;
-  227 unported dashboard routes; remaining gateway/platform/hosted-room/outbound gaps; agent/
-  provider/aux/native adapter gaps; tools/MCP/plugins/skills/terminal/media/browser/kanban
-  gaps; ops/vault/security/migration gaps; inventory generator extraction gaps.
+- [ ] Remaining release gaps (ordered list in `inventory.md`; reconciled through #385 in
+  `parity.md`): live/platform verification and macOS Arm64 release build/CI; all 294
+  contract-listed RPC names are implemented (#385) but behavioral gaps remain in
+  `crates/rpc/GAPS.md`; dashboard router slices 1–3 merged (#363/#373/#383) with remaining
+  routes/SPA gaps in `DASHBOARD_PARITY.md`; remaining gateway/platform/messaging/outbound/
+  webhook and ACP/TUI gaps; agent/provider/auth/catalog/aux/native-adapter gaps;
+  tools/MCP/plugins/skills/terminal/media/browser/kanban gaps; ops/vault/security/
+  migration/release/evals gaps; inventory generator extraction gaps.
 
 ## Misc CLI follow-ups
 
-- Model catalog and picker: offline/live catalogs, interactive `hermes model` picker, `moa configure` and `fallback add` are ported (#298); remaining gaps are Codex CLI import prompt during `hermes model`, Anthropic/Claude Code OAuth submenu, auxiliary-model config menu, Portal tier partitioning and live `/v1/models` probing for custom endpoints (`docs/parity/INTERACTIVE_PICKERS_PARITY.md`). MoA `save_traces`/privacy-filter runtime remains open (`MODEL_CATALOG_DEPTH_PARITY.md`).
-- `skills opt-out --remove` / `opt-in --sync` (`skills_hub.py:do_opt_out`, `do_opt_in`) now use the bundled-skill manifest/sync ops (#281/#303); remaining gaps are publish/snapshot/config/browse and some remote adapter caches/concurrency (`SKILLS_REMOTE_PROJECT_PARITY.md`).
-- `plugins`: the bounded external Python plugin host and install/update/update-all/search/browse/doctor/check-updates/adopt/trust-update-url/pack CLI are ported (#233/#270/#299/#324/#348/#349); remaining gaps are in-process Python plugins, Python dependency installation/admission (`pm/*`), dynamic/object provider protocols, project/entry-point runtime loading limits, OS sandbox/process-group isolation and bounded static scanners (`crates/tools/src/plugins/GAPS.md`, `PLUGINS_CLI_PARITY.md`).
+- Model catalog and picker: offline/live catalogs, interactive `hermes model` picker, `moa configure`/`fallback add` (#298), auxiliary-model menu/pricing columns (#353), custom endpoint + LM Studio probing, Anthropic auth submenu and status probes (#384) are ported; remaining gap details are in `docs/parity/INTERACTIVE_PICKERS_PARITY.md`, `STATUS_DEEP_PROBES_PARITY.md`, `MODEL_CATALOG_DEPTH_PARITY.md`.
+- `skills opt-out --remove` / `opt-in --sync` (`skills_hub.py:do_opt_out`, `do_opt_in`) use the bundled-skill manifest/sync ops (#281/#303); project/external roots, readiness/preprocessing/cache, scanner, curator/ledger, publish/snapshot/browse/config and hub caches/concurrency depth landed in #368; remaining gaps in `SKILLS_CURATOR_GUARD_PARITY.md`, `SKILLS_REMOTE_PROJECT_PARITY.md`.
+- `plugins`: the bounded external Python plugin host, install/update/catalog/doctor/pack CLI (#233/#270/#299/#324/#348/#349) and PM/admission, object-provider descriptors/state/event bus, fail-closed in-process refusal and process-group cleanup (#367) are ported; remaining gaps in `crates/tools/src/plugins/GAPS.md`, `PLUGINS_CLI_PARITY.md`.
 
 ## Completion
 
