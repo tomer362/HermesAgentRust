@@ -1576,6 +1576,56 @@ async fn handle_webhook(
                             .routes
                             .remove(&route_name);
                     }
+                    let deliver = route_string(&route_config, "deliver").unwrap_or("log");
+                    if deliver != "log" {
+                        let event = mcp_event_block(&route_config)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let error = payload.get("error").and_then(Value::as_object);
+                        let message = error
+                            .and_then(|error| error.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("no reason given");
+                        let detail: String = hermes_tools::mcp::sanitize_error(message)
+                            .chars()
+                            .take(200)
+                            .collect();
+                        let code = match error.and_then(|error| error.get("code")) {
+                            Some(Value::String(text)) => text.clone(),
+                            Some(other) => other.to_string(),
+                            None => "None".to_owned(),
+                        };
+                        let server = event.get("server").and_then(Value::as_str).unwrap_or("");
+                        let name = event.get("name").and_then(Value::as_str).unwrap_or("");
+                        let notice = format!(
+                            "MCP server '{server}' ended the subscription to '{name}': {detail} (code {code}). Subscribe again to keep receiving these events."
+                        );
+                        let extra =
+                            render_delivery_extra(route_config.get("deliver_extra"), &payload);
+                        let destination = DeliveryDestination::from_route(
+                            &route_config,
+                            extra,
+                            &route_name,
+                            profile.clone(),
+                        );
+                        let result = inner.deliver_message(&destination, &notice).await;
+                        if !result.success {
+                            eprintln!(
+                                "[webhook] MCP event terminated notice delivery failed for {route_name}: {}",
+                                result.error.as_deref().unwrap_or("unknown error")
+                            );
+                        }
+                        inner.record_receipt(
+                            profile.as_deref(),
+                            &route_name,
+                            &format!("mcp-terminated:{route_name}"),
+                            if result.success {
+                                "delivered"
+                            } else {
+                                "delivery_failed"
+                            },
+                        );
+                    }
                     return json_response(StatusCode::OK, json!({"status": "terminated"}));
                 }
                 "gap" => {

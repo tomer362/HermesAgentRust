@@ -494,6 +494,49 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
 - `crates/tui/tests/app_tests.rs` — direct pending poll/render/accept/decline/cancel, stale card
   sync and unsupported-method polling disable; `crates/tui/src/mcp_interactive.rs` unit tests.
 
+## Implemented (durable OAuth flow records, automatic URL-elicitation retry, terminated notices)
+
+- **Durable OAuth flow records with injectable storage** (`tools/src/mcp/oauth_flow_store.rs`,
+  `tools/src/mcp/oauth_session.rs`):
+  - New `OAuthFlowStore` trait (`save`/`load`/`remove`) with `MemoryOAuthFlowStore` for tests and
+    embedders and the default `FileOAuthFlowStore` (`<profile>/mcp-oauth-flows/<flow>.json`,
+    0600 files in a 0700 directory on Unix, atomic writes, corrupt/invalid records skipped).
+  - `OAuthFlowRecord` snapshots are bounded/validated (flow id/server/status/authorization URL/
+    error length, finite timestamps) and store no PKCE verifier, callback code or token bytes.
+  - `OAuthFlowRegistry::with_store` / `with_limits_and_store` inject storage; create/progress/
+    cancel/completion/GC/Drop mirror snapshots. A fresh registry hydrates persisted records once
+    per profile: terminal `approved`/`error` snapshots remain pollable until TTL while tokens stay
+    in `TokenStorage`; a pre-restart `pending` record fails closed as interrupted with its old
+    authorization URL dropped, so browser/paste callbacks can never resume dead state. Expired
+    records are removed from memory and storage.
+- **Automatic `-32042 URLElicitationRequiredError` retry** (`tools/src/mcp/elicitation_retry.rs`,
+  `client.rs`, `interactive.rs`, `interactive_session.rs`):
+  - `request`/progress/tool-call paths detect JSON-RPC `-32042`, validate a bounded
+    `data.elicitations` payload (at most 8 URL-mode requests, unique safe ids, validated
+    `http(s)` URLs, sanitized messages), present each through the injected `ElicitationHandler`
+    (capability must advertise `url`; consent stays with the handler), wait for
+    `notifications/elicitation/complete` through a new `ElicitationHandler::wait_for_url_completion`
+    seam (Session handler uses its `UrlElicitationTracker`), and retry with the original
+    params/progress token at most 3 times. Malformed data, missing/URL-incapable handlers,
+    declined/cancelled consent, completion timeout, cancellation and retry exhaustion fail closed
+    with sanitized errors; raw error data/URLs are dropped from surfaced errors.
+- **MCP event terminated notice delivery** (`gateway/src/webhook.rs`):
+  - When a subscribed MCP event route receives a signed `terminated` control envelope, the route
+    and `mcp_event_subscriptions.json` entry are removed as before, and non-`log` destinations now
+    receive upstream's bounded, credential-redacted notice (`deliver_extra` honored, delivery
+    receipt recorded) without starting an agent run.
+
+### Tests added (durable flow snapshots, URL-required retry, terminated notices)
+
+- `crates/tools/tests/mcp_oauth_session.rs` — memory/file flow-store persistence across registry
+  restarts, interrupted pending fail-closed hydration, approved snapshot/tokens survival, private
+  file permissions and corrupt-file tolerance.
+- `crates/tools/tests/mcp_url_retry.rs` — progress-call `-32042` acceptance retry with preserved
+  params/progress token, decline/missing-capability fail-closed, malformed payload rejection,
+  retry bound and completion timeout; unit tests in `oauth_flow_store.rs` / `elicitation_retry.rs`.
+- `crates/gateway/src/webhook/tests.rs` — terminated control envelope notice delivery, redaction,
+  delivery receipt and route/state removal.
+
 ## Remaining gaps
 
 - **Session wiring**: RPC/gateway turns and interactive CLI refresh between turns (and the CLI
@@ -501,8 +544,9 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   it started with, and one-off `hermes cron tick`/`cron run` now merge MCP tools but remain
   otherwise prompt-only (native toolsets/scripts/skills stay in the daemon path).
 
-- **OAuth (remaining gaps)**: session-backed OAuth flow records are process-local (a gateway
-  restart drops pending flows; completed tokens/quarantine remain on disk), dashboard MCP lifecycle/
+- **OAuth (remaining gaps)**: durable flow records are per-profile snapshots rather than
+  resumable cross-process flows (a gateway restart reports terminal outcomes and interrupts
+  pending flows closed), dashboard MCP lifecycle/
   management routes (`/api/mcp/servers` list/add/remove/test/catalog/install beyond the OAuth auth
   flow) are not ported, background "authorize even if anonymous" login probe semantics (login
   mode), full CIMD document hosting/publishing and cross-process pinned-port reservation (we bind
@@ -512,13 +556,12 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
 - **Interactive capabilities**: TUI renders bounded host-registry pending cards for polling,
   safe consent/decline/cancel and sampling preview/cancel, but typed free-form elicitation and
   URL-mode consent still route through the full `clarify`/`approval` surfaces; the Ink/Desktop
-  specific host cards and automatic retry of `-32042 URLElicitationRequiredError` are not ported,
-  and upstream's deprecated sampling MRTR behavior is not ported. Streamable HTTP session-expired
+  specific host cards and upstream's deprecated sampling MRTR behavior are not ported. Streamable HTTP session-expired
   recovery remains at the supervisor/explicit `reconnect()` layer (SSE stream resume and protocol
   re-negotiation on reconnect are supported).
-- **Resources/prompts/events (remaining gaps)**: gateway webhook delivery/signing and
-  `webhook_subscriptions.json` route execution (the client persists compatible routes/state and
-  exposes utilities, but the gateway receiver/delivery modes `poll`/`push` are not ported), a
+- **Resources/prompts/events (remaining gaps)**: MCP event webhook delivery/signing and
+  verification/terminated/gap control handling are ported, but the experimental delivery modes
+  `poll`/`push` (unimplemented upstream as well) are not ported, a
   subjective event-approval UI bridge (handlers are injectable; the default fails closed), generated
   resource subscription utility tools, and prompt/resource content caching / document-cache
   materialization for binary blobs remain placeholders.
