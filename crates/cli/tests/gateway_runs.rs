@@ -1071,7 +1071,16 @@ async fn restart(state: &Path, workspace: &Path) -> (ChildGuard, String) {
 }
 
 async fn assert_interrupted(base: &str, run_id: &str, error: &str) {
-    let (code, record) = status(base, run_id).await;
+    // The restarted gateway may briefly report not-found while Windows finishes tearing
+    // down the killed process's SQLite handles.
+    let (mut code, mut record) = status(base, run_id).await;
+    for _ in 0..100 {
+        if code == reqwest::StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (code, record) = status(base, run_id).await;
+    }
     assert_eq!(code, reqwest::StatusCode::OK);
     assert_eq!(record["status"], "interrupted");
     assert_eq!(record["error"], error);
