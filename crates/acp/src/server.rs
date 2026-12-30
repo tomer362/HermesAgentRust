@@ -14,12 +14,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use hermes_config::model::ModelConfig;
 use hermes_contracts::{Message, SessionId, TokenUsage, TurnEvent};
-use hermes_rpc::backend::{PromptClient, RouteInfo, TurnOutcome};
+use hermes_rpc::backend::{CompressRunRequest, PromptClient, RouteInfo, TurnOutcome};
 use hermes_runtime::SteerQueue;
 use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, PromptChoice};
 use hermes_sqlite::{
-    SessionFilters, SessionPatch, get_session_api, list_sessions, patch_session_api,
-    session_history_messages,
+    SessionFilters, SessionPatch, SessionRoute, get_session_api, list_sessions,
+    merge_session_model_config, patch_session_api, session_history_messages, session_model_config,
+    set_session_route, set_session_title,
 };
 use hermes_tools::clarify::{ClarifyQuestion, ClarifyReply};
 use serde_json::{Map, Value, json};
@@ -294,9 +295,21 @@ struct SessionState {
     inner: Mutex<SessionInner>,
 }
 
+struct CommandOpGuard<'a> {
+    session: &'a SessionState,
+}
+
+impl Drop for CommandOpGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.session.inner).command_op = false;
+    }
+}
+
 struct SessionInner {
     cwd: PathBuf,
     mode: String,
+    command_op: bool,
+    drain_active: bool,
     model: String,
     provider: String,
     config: HashMap<String, String>,
@@ -321,6 +334,8 @@ impl SessionInner {
         Self {
             cwd,
             mode: DEFAULT_MODE.to_owned(),
+            command_op: false,
+            drain_active: false,
             model: route.model.clone(),
             provider: route.provider.clone(),
             config: HashMap::new(),
@@ -388,6 +403,7 @@ struct PendingClientRequest {
 struct PendingPermission {
     session_id: String,
     viewers: Vec<u64>,
+    option_ids: Vec<String>,
 }
 
 struct Connection {
@@ -623,8 +639,10 @@ impl AcpServer {
                     .filter(|(_, pending)| pending.session_id == *session_id)
                     .map(|(tool_call_id, pending)| {
                         json!({
+                            "session_id": pending.session_id,
                             "tool_call_id": tool_call_id,
                             "viewers": pending.viewers,
+                            "option_ids": pending.option_ids,
                         })
                     })
                     .collect();
@@ -668,6 +686,30 @@ impl AcpServer {
             "connections": connections,
             "sessions": rows,
         })
+    }
+
+    /// Bounded page of the credential-free relay snapshot (`total`/`limit`/`offset`/`has_more`).
+    pub fn relay_snapshot_page(&self, limit: usize, offset: usize) -> Value {
+        let mut snapshot = self.relay_snapshot();
+        let all = snapshot
+            .get("sessions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let total = all.len();
+        let page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
+        let count = page.len();
+        if let Some(object) = snapshot.as_object_mut() {
+            object.insert("sessions".to_owned(), Value::Array(page));
+            object.insert("total".to_owned(), json!(total));
+            object.insert("limit".to_owned(), json!(limit));
+            object.insert("offset".to_owned(), json!(offset));
+            object.insert(
+                "has_more".to_owned(),
+                json!(offset.saturating_add(count) < total),
+            );
+        }
+        snapshot
     }
 
     /// Credential-free relay snapshot row for one session (dashboard detail routes).
@@ -806,6 +848,126 @@ impl AcpServer {
 
     fn get_session(&self, session_id: &str) -> Option<Arc<SessionState>> {
         lock(&self.inner.sessions).get(session_id).cloned()
+    }
+
+    /// Persist session metadata (route, ACP mode/config, title) for an existing profile row.
+    async fn persist_session_state(&self, session: &SessionState) {
+        let Some(root) = self.inner.config.profile_root.clone() else {
+            return;
+        };
+        let (cwd, model, provider, mode, config, title) = {
+            let inner = lock(&session.inner);
+            (
+                inner.cwd.clone(),
+                inner.model.trim().to_owned(),
+                inner.provider.trim().to_owned(),
+                inner.mode.clone(),
+                inner.config.clone(),
+                inner.title.clone(),
+            )
+        };
+        let id_text = session.id.clone();
+        let Ok(id) = id_text.parse::<SessionId>() else {
+            return;
+        };
+        let root_exists = root.clone();
+        let id_exists = id_text.clone();
+        let stored = tokio::task::spawn_blocking(move || {
+            get_session_api(&root_exists, &id_exists).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(stored) = stored else {
+            return;
+        };
+        if stored
+            .source
+            .as_deref()
+            .is_some_and(|source| source != "acp")
+        {
+            return;
+        }
+        let _ = hermes_sqlite::set_session_identity(
+            root.clone(),
+            id.clone(),
+            "acp",
+            Some(cwd.to_string_lossy().as_ref()),
+        )
+        .await;
+        if !model.is_empty() {
+            let _ = set_session_route(
+                root.clone(),
+                id.clone(),
+                SessionRoute {
+                    model,
+                    provider: (!provider.is_empty()).then_some(provider),
+                    base_url: None,
+                    api_mode: None,
+                },
+            )
+            .await;
+        }
+        let mut acp = Map::new();
+        acp.insert("mode".to_owned(), json!(mode));
+        acp.insert(
+            "config".to_owned(),
+            Value::Object(
+                config
+                    .into_iter()
+                    .map(|(key, value)| (key, json!(value)))
+                    .collect(),
+            ),
+        );
+        let mut patch = Map::new();
+        patch.insert("acp".to_owned(), Value::Object(acp));
+        let root_patch = root.clone();
+        let id_patch = id_text.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            merge_session_model_config(&root_patch, &id_patch, &patch)
+        })
+        .await;
+        if let Some(title) = title
+            .map(|title| title.trim().to_owned())
+            .filter(|title| !title.is_empty())
+        {
+            let _ = set_session_title(root, id, &title).await;
+        }
+    }
+
+    /// Consume the interrupted prompt text once an idle session is given follow-up guidance.
+    fn take_interrupted_prompt(&self, session_id: &str) -> Option<String> {
+        let session = self.get_session(session_id)?;
+        let mut inner = lock(&session.inner);
+        if inner.running {
+            return None;
+        }
+        let text = std::mem::take(&mut inner.interrupted_prompt_text);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    /// Upstream `_rewrite_prompt_for_interrupt`: keep a cancelled request attached to the editor's
+    /// next text-only correction (plain follow-up or idle `/steer`).
+    fn rewrite_prompt_for_interrupt(&self, session_id: &str, text: &str) -> Option<String> {
+        let trimmed = text.trim();
+        if let Some(rest) = trimmed.strip_prefix("/steer")
+            && (rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
+        {
+            let guidance = rest.trim();
+            if guidance.is_empty() {
+                return None;
+            }
+            if let Some(interrupted) = self.take_interrupted_prompt(session_id) {
+                return Some(attach_interrupted_prompt(&interrupted, guidance));
+            }
+            return Some(guidance.to_owned());
+        }
+        if !trimmed.starts_with('/')
+            && let Some(interrupted) = self.take_interrupted_prompt(session_id)
+        {
+            return Some(attach_interrupted_prompt(&interrupted, trimmed));
+        }
+        None
     }
 
     fn attach_viewer(&self, session_id: &str, connection_id: u64) {
@@ -1162,22 +1324,22 @@ impl AcpServer {
         let Some(session) = self.get_session(&session_id) else {
             return;
         };
-        let has_queued = {
-            let inner = lock(&session.inner);
-            !inner.running && !inner.queued.is_empty()
-        };
-        if !has_queued {
-            return;
+        {
+            let mut inner = lock(&session.inner);
+            if inner.drain_active || inner.running || inner.command_op || inner.queued.is_empty() {
+                return;
+            }
+            inner.drain_active = true;
         }
         let server = self.clone();
         tokio::spawn(async move {
             loop {
                 let Some(session) = server.get_session(&session_id) else {
-                    break;
+                    return;
                 };
                 let next = {
                     let mut inner = lock(&session.inner);
-                    if inner.running {
+                    if inner.running || inner.command_op {
                         break;
                     }
                     inner.queued.pop_front()
@@ -1208,6 +1370,16 @@ impl AcpServer {
                             error.message
                         ));
                     }
+                }
+            }
+            if let Some(session) = server.get_session(&session_id) {
+                let more = {
+                    let mut inner = lock(&session.inner);
+                    inner.drain_active = false;
+                    !inner.running && !inner.command_op && !inner.queued.is_empty()
+                };
+                if more {
+                    server.spawn_drain_if_needed(Arc::clone(&connection), session_id);
                 }
             }
         });
@@ -1258,28 +1430,18 @@ impl AcpServer {
         }
         let root = self.inner.config.profile_root.clone()?;
         let id = session_id.to_owned();
-        let exists = tokio::task::spawn_blocking(move || {
-            Ok::<_, hermes_runtime::AdapterError>(
-                get_session_api(&root, &id).ok().flatten().is_some()
-                    || !session_history_messages(&root, &id)
-                        .unwrap_or_default()
-                        .is_empty(),
-            )
+        let stored = tokio::task::spawn_blocking(move || {
+            let api = get_session_api(&root, &id).ok().flatten();
+            let history_values = session_history_messages(&root, &id).unwrap_or_default();
+            if api.is_none() && history_values.is_empty() {
+                return None;
+            }
+            let model_config = session_model_config(&root, &id).ok().flatten();
+            Some((api, history_values, model_config))
         })
         .await
-        .ok()?
-        .ok()?;
-        if !exists {
-            return None;
-        }
-        let root = self.inner.config.profile_root.clone()?;
-        let id = session_id.to_owned();
-        let history_values = tokio::task::spawn_blocking(move || {
-            session_history_messages(&root, &id).unwrap_or_default()
-        })
-        .await
-        .ok()
-        .unwrap_or_default();
+        .ok()??;
+        let (stored_api, history_values, stored_config) = stored;
         let history: Vec<Message> = history_values
             .into_iter()
             .filter_map(|value| serde_json::from_value(value).ok())
@@ -1287,6 +1449,60 @@ impl AcpServer {
         let route = self.inner.runner.route_info();
         let mut inner = SessionInner::new(cwd, &route);
         inner.history = history;
+        if let Some(api) = &stored_api {
+            if let Some(model) = api
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                inner.model = model.to_owned();
+            }
+            if let Some(title) = api
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                inner.title = Some(title.to_owned());
+            }
+        }
+        if let Some(config) = &stored_config {
+            let provider = config.get("provider").and_then(Value::as_str).or_else(|| {
+                config
+                    .pointer("/gateway_runtime/provider")
+                    .and_then(Value::as_str)
+            });
+            if let Some(provider) = provider.map(str::trim).filter(|value| !value.is_empty()) {
+                inner.provider = provider.to_owned();
+            }
+            if inner.model.trim().is_empty()
+                && let Some(model) = config
+                    .pointer("/gateway_runtime/model")
+                    .and_then(Value::as_str)
+                    .or_else(|| config.get("model").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+            {
+                inner.model = model.to_owned();
+            }
+            if let Some(acp) = config.get("acp").and_then(Value::as_object) {
+                if let Some(mode) = acp.get("mode").and_then(Value::as_str) {
+                    inner.mode = if MODES.iter().any(|(id, _, _)| *id == mode) {
+                        mode.to_owned()
+                    } else {
+                        DEFAULT_MODE.to_owned()
+                    };
+                }
+                if let Some(config_map) = acp.get("config").and_then(Value::as_object) {
+                    for (key, value) in config_map {
+                        if let Some(text) = value.as_str() {
+                            inner.config.insert(key.clone(), text.to_owned());
+                        }
+                    }
+                }
+            }
+        }
         let session = Arc::new(SessionState {
             id: session_id.to_owned(),
             inner: Mutex::new(inner),
@@ -1453,6 +1669,7 @@ impl AcpServer {
         self.apply_editor_mcp_on_attach(&session_id, editor_mcp)?;
         lock(&session.inner).cwd = cwd.clone();
         self.retire_unacked(&session_id);
+        self.persist_session_state(&session).await;
         if let Some(connection) = connection {
             self.attach_viewer(&session_id, connection.id);
             self.replay_after_attach(connection, &session, Self::parse_last_seen(params));
@@ -1490,6 +1707,7 @@ impl AcpServer {
             }
         }
         self.retire_unacked(&session.id);
+        self.persist_session_state(&session).await;
         if let Some(connection) = connection {
             self.attach_viewer(&session.id, connection.id);
             self.replay_after_attach(connection, &session, Self::parse_last_seen(params));
@@ -1660,7 +1878,7 @@ impl AcpServer {
                 rows.push(json!({
                     "sessionId": session.id,
                     "cwd": inner.cwd.to_string_lossy(),
-                    "title": Value::Null,
+                    "title": inner.title.as_deref(),
                     "updatedAt": inner.last_active.to_string(),
                 }));
             }
@@ -1759,6 +1977,7 @@ impl AcpServer {
             }),
         );
         self.broadcast_config_update(session_id);
+        self.persist_session_state(&session).await;
         Ok(json!({}))
     }
 
@@ -1790,7 +2009,7 @@ impl AcpServer {
                         "invalid params: model config value must be a non-empty string",
                     ));
                 };
-                self.apply_model_choice(&session, model_id);
+                self.apply_model_choice(&session, model_id).await;
             }
             REASONING_CONFIG_ID => {
                 let Some(level) = value.as_str() else {
@@ -1852,6 +2071,7 @@ impl AcpServer {
                 }),
             );
         }
+        self.persist_session_state(&session).await;
         let options = self.session_config_options(&session);
         self.broadcast_session_update(
             &session_id,
@@ -1863,19 +2083,22 @@ impl AcpServer {
         Ok(json!({ "configOptions": options }))
     }
 
-    fn apply_model_choice(&self, session: &SessionState, model_id: &str) {
+    async fn apply_model_choice(&self, session: &SessionState, model_id: &str) {
         let model_id = model_id.trim();
-        let mut inner = lock(&session.inner);
-        if let Some((provider, model)) = model_id.split_once(':')
-            && !provider.trim().is_empty()
-            && !model.trim().is_empty()
         {
-            inner.provider = provider.trim().to_owned();
-            inner.model = model.trim().to_owned();
-        } else {
-            inner.model = model_id.to_owned();
+            let mut inner = lock(&session.inner);
+            if let Some((provider, model)) = model_id.split_once(':')
+                && !provider.trim().is_empty()
+                && !model.trim().is_empty()
+            {
+                inner.provider = provider.trim().to_owned();
+                inner.model = model.trim().to_owned();
+            } else {
+                inner.model = model_id.to_owned();
+            }
         }
         self.retire_unacked(&session.id);
+        self.persist_session_state(session).await;
     }
 
     async fn session_set_model(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -1889,7 +2112,7 @@ impl AcpServer {
                 ));
             }
             let model_id = required_string(params, "modelId")?;
-            self.apply_model_choice(&session, model_id);
+            self.apply_model_choice(&session, model_id).await;
             self.broadcast_config_update(session_id);
             Ok(json!({}))
         } else {
@@ -2041,11 +2264,17 @@ impl AcpServer {
         if outstanding == 0 {
             return PromptChoice::Unavailable;
         }
+        let option_ids: Vec<String> = permission_request
+            .options()
+            .into_iter()
+            .map(|option| option.option_id)
+            .collect();
         lock(&self.inner.pending_permissions).insert(
             tool_call_id.clone(),
             PendingPermission {
                 session_id: session_id.to_owned(),
                 viewers,
+                option_ids,
             },
         );
         enum QuorumOutcome {
@@ -2410,7 +2639,10 @@ impl AcpServer {
                 "No lost turn to discard in this session.".to_owned()
             };
             self.emit_quick_reply(connection, &session, &message);
-            return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
+            return Ok(PromptCompletion::for_session(
+                &session_id,
+                json!({"stopReason": "end_turn"}),
+            ));
         }
         if let Some(admission_id) = self.lost_turn(&session_id) {
             return Err(RpcError::new(
@@ -2419,21 +2651,40 @@ impl AcpServer {
             ));
         }
         if normalized.text_only
-            && let Some((command, argument)) = slash_commands::parse_command(&text)
+            && let Some(rewritten) = self.rewrite_prompt_for_interrupt(&session_id, &text)
+        {
+            text = rewritten;
+            normalized =
+                normalize_prompt_blocks(&json!([{"type": "text", "text": text}]), Some(&cwd))?;
+        }
+        if normalized.text_only
+            && let Some(parsed) = slash_commands::parse_command_full(&text)
         {
             match self
-                .run_slash_command(&session, connection, &command, &argument)
+                .run_slash_command(
+                    &session,
+                    connection,
+                    &parsed.name,
+                    &parsed.alias_used,
+                    &parsed.argument,
+                )
                 .await
             {
                 SlashOutcome::Answer(reply) => {
                     self.emit_quick_reply(connection, &session, &reply);
-                    return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
+                    return Ok(PromptCompletion::for_session(
+                        &session_id,
+                        json!({"stopReason": "end_turn"}),
+                    ));
                 }
                 SlashOutcome::Submit(replacement) => {
                     let replacement = replacement.trim().to_owned();
                     if replacement.is_empty() {
                         self.emit_quick_reply(connection, &session, "Empty prompt.");
-                        return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
+                        return Ok(PromptCompletion::for_session(
+                            &session_id,
+                            json!({"stopReason": "end_turn"}),
+                        ));
                     }
                     text = replacement;
                     normalized = normalize_prompt_blocks(
@@ -2443,11 +2694,11 @@ impl AcpServer {
                 }
             }
         }
-        // Claim the turn or steer/queue behind a running turn.
-        let busy = {
+        // Claim the turn or steer/queue behind a running turn (or a mutating slash command).
+        {
             let mut inner = lock(&session.inner);
-            if inner.running {
-                if normalized.text_only && inner.steer.push(&text) {
+            if inner.running || inner.command_op {
+                if inner.running && normalized.text_only && inner.steer.push(&text) {
                     inner.last_active = now_secs();
                     self.emit_quick_reply(
                         connection,
@@ -2468,9 +2719,7 @@ impl AcpServer {
                 );
                 return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
             }
-            false
-        };
-        let _ = busy;
+        }
         let fingerprint = prompt_fingerprint(&session_id, &normalized);
         let cached_hit: Option<CachedCompletion>;
         let input_id = {
@@ -2523,11 +2772,13 @@ impl AcpServer {
             inner.message_ids.close();
             inner.steer.clone()
         };
-        let (model, provider, editor_mcp_servers) = {
+        let (model, provider, reasoning_effort, title, editor_mcp_servers) = {
             let inner = lock(&session.inner);
             (
                 inner.model.clone(),
                 inner.provider.clone(),
+                inner.config.get(REASONING_CONFIG_ID).cloned(),
+                inner.title.clone(),
                 inner.editor_mcp_servers.clone(),
             )
         };
@@ -2554,6 +2805,8 @@ impl AcpServer {
             input_id: input_id.clone(),
             model: (!model.trim().is_empty()).then_some(model),
             provider: (!provider.trim().is_empty()).then_some(provider),
+            reasoning_effort,
+            title,
             steer,
             prompts: Some(prompts),
             mcp_servers: editor_mcp_servers,
@@ -2727,6 +2980,7 @@ impl AcpServer {
         if error_text.is_some() {
             final_text = error_text;
         }
+        self.persist_session_state(&session).await;
         let mut result = Map::new();
         result.insert("stopReason".to_owned(), json!(stop_reason));
         if let Some(usage_json) = usage_json(usage) {
@@ -2750,6 +3004,7 @@ impl AcpServer {
         session: &Arc<SessionState>,
         _connection: &Connection,
         command: &str,
+        alias_used: &str,
         arg: &str,
     ) -> SlashOutcome {
         let _ = self
@@ -2758,7 +3013,7 @@ impl AcpServer {
                 json!({
                     "surface": "acp",
                     "command": command,
-                    "alias_used": command,
+                    "alias_used": alias_used,
                     "args_raw": arg,
                     "session_key": session.id,
                     "platform": "acp",
@@ -2769,26 +3024,46 @@ impl AcpServer {
             let inner = lock(&session.inner);
             (
                 inner.running,
+                inner.command_op,
                 inner.model.clone(),
                 inner.provider.clone(),
                 inner.cwd.clone(),
                 inner.title.clone(),
                 inner.usage,
                 inner.history.clone(),
+                inner
+                    .editor_mcp
+                    .as_ref()
+                    .map(|selection| selection.names.clone())
+                    .unwrap_or_default(),
             )
         };
-        let (running, model, provider, cwd, title, usage, history) = snapshot;
+        let (running, command_op, model, provider, cwd, title, usage, history, editor_mcp_names) =
+            snapshot;
         let busy = |name: &str| {
             SlashOutcome::Answer(format!(
                 "⏳ Session is busy; /{name} only works while the session is idle. Wait for the current response or cancel first."
             ))
         };
+        let mutating = matches!(command, "reset" | "compress" | "model");
+        let _command_guard = if mutating {
+            let mut inner = lock(&session.inner);
+            if inner.running || inner.command_op {
+                drop(inner);
+                return busy(command);
+            }
+            inner.command_op = true;
+            Some(CommandOpGuard { session })
+        } else {
+            None
+        };
+        let idle_busy = running || command_op;
         match command {
             "help" => SlashOutcome::Answer(slash_commands::help_text()),
             "version" => {
                 SlashOutcome::Answer(format!("Hermes Agent v{}", self.inner.config.version))
             }
-            "tools" => SlashOutcome::Answer(slash_commands::tools_text()),
+            "tools" => SlashOutcome::Answer(slash_commands::tools_text_with_mcp(&editor_mcp_names)),
             "status" => {
                 let running_label = if running { "running" } else { "idle" };
                 let mut lines = vec![
@@ -2889,9 +3164,6 @@ impl AcpServer {
                 SlashOutcome::Answer(lines.join("\n"))
             }
             "model" => {
-                if running {
-                    return busy("model");
-                }
                 if arg.trim().is_empty() {
                     return SlashOutcome::Answer(format!(
                         "Current model: {model}\nProvider: {}",
@@ -2902,7 +3174,7 @@ impl AcpServer {
                         }
                     ));
                 }
-                self.apply_model_choice(session, arg);
+                self.apply_model_choice(session, arg).await;
                 self.broadcast_config_update(&session.id);
                 let (new_model, new_provider) = {
                     let inner = lock(&session.inner);
@@ -2922,25 +3194,97 @@ impl AcpServer {
                 ))
             }
             "reset" => {
-                if running {
-                    return busy("reset");
-                }
                 {
                     let mut inner = lock(&session.inner);
                     inner.history.clear();
                     inner.message_ids.close();
                 }
                 self.retire_unacked(&session.id);
+                let _ = self
+                    .invoke_hook(
+                        "on_session_reset",
+                        json!({
+                            "session_id": session.id,
+                            "old_session_id": session.id,
+                            "new_session_id": session.id,
+                            "reason": "new_session",
+                            "session_key": session.id,
+                            "platform": "acp",
+                        }),
+                    )
+                    .await;
+                self.persist_session_state(session).await;
                 SlashOutcome::Answer("Conversation history cleared.".to_owned())
             }
             "compress" => {
-                if running {
-                    return busy("compress");
+                let parsed = hermes_runtime::manual_compress::parse_compress_args(arg);
+                if parsed.aggressive {
+                    return SlashOutcome::Answer(
+                        hermes_runtime::manual_compress::AGGRESSIVE_UNSUPPORTED.to_owned(),
+                    );
                 }
-                SlashOutcome::Answer(
-                    "Context compression is not available in this ACP session; use `hermes chat` for manual /compress."
-                        .to_owned(),
-                )
+                if history.is_empty() {
+                    return SlashOutcome::Answer(
+                        "Nothing to compress — conversation is empty.".to_owned(),
+                    );
+                }
+                let Ok(session_id_parsed) = session.id.parse::<SessionId>() else {
+                    return SlashOutcome::Answer(
+                        "Compression failed: invalid session id".to_owned(),
+                    );
+                };
+                let request = CompressRunRequest {
+                    session_id: session_id_parsed,
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    source: "acp".to_owned(),
+                    transcript: history,
+                    focus_topic: (!arg.trim().is_empty()).then(|| arg.trim().to_owned()),
+                };
+                match self.inner.runner.compress(request).await {
+                    Err(error) if error.contains("not supported") => SlashOutcome::Answer(
+                        "Context compression is not available in this ACP session; use `hermes chat` for manual /compress."
+                            .to_owned(),
+                    ),
+                    Err(error) => SlashOutcome::Answer(format!("Compression failed: {error}")),
+                    Ok(outcome) => {
+                        let reply = if outcome.status == "preview" {
+                            outcome
+                                .preview_lines
+                                .as_ref()
+                                .map(|lines| lines.join("\n"))
+                                .filter(|text| !text.is_empty())
+                                .or_else(|| outcome.message.clone())
+                                .unwrap_or_else(|| "Preview — no changes made.".to_owned())
+                        } else if outcome.status == "aborted" {
+                            outcome
+                                .message
+                                .clone()
+                                .unwrap_or_else(|| "Compression aborted.".to_owned())
+                        } else if outcome.compressed {
+                            format!(
+                                "Context compressed: {} -> {} messages\n~{} -> ~{} tokens",
+                                outcome.before_messages,
+                                outcome.after_messages,
+                                format_thousands(outcome.before_tokens),
+                                format_thousands(outcome.after_tokens)
+                            )
+                        } else {
+                            outcome
+                                .message
+                                .clone()
+                                .unwrap_or_else(|| "No changes from compression.".to_owned())
+                        };
+                        if let Some(messages) = outcome.messages {
+                            let mut inner = lock(&session.inner);
+                            inner.history = messages;
+                            inner.message_ids.close();
+                            inner.last_active = now_secs();
+                        }
+                        self.retire_unacked(&session.id);
+                        self.persist_session_state(session).await;
+                        SlashOutcome::Answer(reply)
+                    }
+                }
             }
             "steer" => {
                 let guidance = arg.trim();
@@ -2982,7 +3326,7 @@ impl AcpServer {
                 SlashOutcome::Submit(prompt.to_owned())
             }
             "title" => {
-                if running {
+                if idle_busy {
                     return busy("title");
                 }
                 if arg.trim().is_empty() {
@@ -2991,19 +3335,37 @@ impl AcpServer {
                     );
                 }
                 let new_title = arg.trim().to_owned();
+                if let Some(root) = self.inner.config.profile_root.clone()
+                    && let Ok(id) = session.id.parse::<SessionId>()
+                {
+                    match set_session_title(root, id, &new_title).await {
+                        Ok(Some(owner)) => {
+                            return SlashOutcome::Answer(format!(
+                                "Session title is already in use by session {owner}."
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            return SlashOutcome::Answer(format!(
+                                "Could not save session title: {error}"
+                            ));
+                        }
+                    }
+                }
                 lock(&session.inner).title = Some(new_title.clone());
+                let meta = self.provenance_meta(&session.id);
                 self.broadcast_session_update(
                     &session.id,
                     session_info_update(
                         Some(&new_title),
                         Some(&chrono::Utc::now().to_rfc3339()),
-                        None,
+                        Some(meta),
                     ),
                 );
                 SlashOutcome::Answer(format!("Session title set: {new_title}"))
             }
             "undo" => {
-                if running {
+                if idle_busy {
                     return busy("undo");
                 }
                 let turns = if arg.trim().is_empty() {
@@ -3014,26 +3376,43 @@ impl AcpServer {
                         _ => return SlashOutcome::Answer("Usage: /undo [N]".to_owned()),
                     }
                 };
-                let mut inner = lock(&session.inner);
-                let user_indices: Vec<usize> = inner
-                    .history
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, message)| {
-                        matches!(message, Message::User { .. }).then_some(index)
-                    })
-                    .collect();
-                if user_indices.is_empty() {
-                    return SlashOutcome::Answer("No user message to undo.".to_owned());
+                let (removed, removed_message) = {
+                    let mut inner = lock(&session.inner);
+                    let user_indices: Vec<usize> = inner
+                        .history
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, message)| {
+                            matches!(message, Message::User { .. }).then_some(index)
+                        })
+                        .collect();
+                    if user_indices.is_empty() {
+                        return SlashOutcome::Answer("No user message to undo.".to_owned());
+                    }
+                    let start = user_indices[user_indices.len().saturating_sub(turns)];
+                    let removed = inner.history.len() - start;
+                    let removed_message = inner
+                        .history
+                        .get(start)
+                        .and_then(|message| match message {
+                            Message::User { content } => Some(content.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    inner.history.truncate(start);
+                    inner.message_ids.close();
+                    (removed, removed_message)
+                };
+                self.retire_unacked(&session.id);
+                self.persist_session_state(session).await;
+                let mut reply = format!("Undid {turns} turn(s) ({removed} message(s)).");
+                if !removed_message.trim().is_empty() {
+                    reply.push_str(&format!("\nRemoved message: {removed_message}"));
                 }
-                let start = user_indices[user_indices.len().saturating_sub(turns)];
-                let removed = inner.history.len() - start;
-                inner.history.truncate(start);
-                inner.message_ids.close();
-                SlashOutcome::Answer(format!("Undid {turns} turn(s) ({removed} message(s))."))
+                SlashOutcome::Answer(reply)
             }
             "retry" => {
-                if running {
+                if idle_busy {
                     return busy("retry");
                 }
                 let last = {
@@ -3051,11 +3430,21 @@ impl AcpServer {
                 if slash_commands::parse_command(&content).is_some() {
                     return SlashOutcome::Answer("Cannot retry a slash command.".to_owned());
                 }
+                if content.contains("[Attached image:")
+                    || content.contains("[Image omitted:")
+                    || content.contains("[Attached file:")
+                    || content.contains("[Binary file omitted:")
+                {
+                    return SlashOutcome::Answer(
+                        "/retry: retry does not support media or unknown content parts".to_owned(),
+                    );
+                }
                 {
                     let mut inner = lock(&session.inner);
                     inner.history.truncate(index);
                     inner.message_ids.close();
                 }
+                self.retire_unacked(&session.id);
                 SlashOutcome::Submit(content)
             }
             other => SlashOutcome::Answer(format!("Unknown command: /{other}")),
@@ -3278,6 +3667,26 @@ impl AcpServer {
     }
 }
 
+fn attach_interrupted_prompt(interrupted_prompt: &str, guidance: &str) -> String {
+    format!(
+        "{}\n\nUser correction/guidance after interrupt: {}",
+        interrupted_prompt.trim(),
+        guidance.trim()
+    )
+}
+
+fn format_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 enum SlashOutcome {
     Answer(String),
     Submit(String),
@@ -3298,6 +3707,16 @@ impl PromptCompletion {
             result,
             final_text: None,
             session_id: None,
+            input_id: None,
+            fingerprint: None,
+        }
+    }
+
+    fn for_session(session_id: &str, result: Value) -> Self {
+        Self {
+            result,
+            final_text: None,
+            session_id: Some(session_id.to_owned()),
             input_id: None,
             fingerprint: None,
         }

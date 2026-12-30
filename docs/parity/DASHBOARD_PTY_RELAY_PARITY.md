@@ -92,10 +92,12 @@ with the TUI bridge in `crates/tui/src/{marker,sidecar}.rs` and `app.rs`/`main.r
 
 - **ACP WebSocket relay (`/api/acp`)**: feature-gated into the same dashboard auth/security
   path (`is_ws_path`), ticket `socket=acp` scoping, 16-connection cap, served profile only, and
-  a dashboard-gated `GET /api/acp/sessions` relay snapshot (including per-session
-  `pending_permissions` quorum cards). Frames bridge through `hermes-acp`'s stdio server core
-  with multi-viewer broadcast/replay/end semantics, permission quorum settlement across viewers,
-  slash-command routing and model/service-tier config inventory; see
+  a dashboard-gated `GET /api/acp/sessions` relay snapshot (bounded `limit`/`offset` paging with
+  `total`/`has_more` and `invalid_query` 400s; per-session `pending_permissions` quorum cards).
+  `GET /api/acp/sessions/{session_id}` returns one live credential-free row plus `replay_epoch`
+  under the same auth gate (404 `acp_session_not_found`). Frames bridge through `hermes-acp`'s
+  stdio server core with multi-viewer broadcast/replay/end semantics, permission quorum
+  settlement across viewers, slash-command routing and model/service-tier config inventory; see
   `docs/parity/ACP_SERVER_PARITY.md`.
 
 ## Tests

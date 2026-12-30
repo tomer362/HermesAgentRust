@@ -34,23 +34,38 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   the in-process upstream server. Load/resume replay persisted SQLite history via `session/update`
   **before** responding; persisted rows ended by a previous adapter process are reopened via
   `hermes_sqlite::reopen_session` (`crates/sqlite/src/session_resources.rs`, exported in
-  `crates/sqlite/src/lib.rs`).
+  `crates/sqlite/src/lib.rs`). Per-session route (model/provider), edit mode, reasoning/config
+  values and title are persisted to the profile store (`set_session_route`,
+  `merge_session_model_config` under `model_config["acp"]`, `set_session_title`) once the session
+  row exists, and restored on `session/load`/`session/resume`; `session/list` reports live titles
+  and `/title` rejects a duplicate title with the owning session id.
 - **Prompt streaming**: `session/prompt` normalization, slash `/discard` recovery, busy-turn
-  steering/queueing (bounded queue, drained after the active turn), native turn driving through the
-  injectable runner seam, `session/update` notifications for `agent_message_chunk` (UUID
-  `messageId` shared across a contiguous reply), tool call start/update (`tool_call`/
-  `tool_call_update`, Hermes→ACP kinds, open calls closed `failed` on abort), usage aggregation,
-  final-text exactly-once/remainder emission, `PromptResponse` `stopReason`
-  (`end_turn`/`cancelled`/`refusal`) + `usage` counters. `session/cancel` cancels the active turn
-  token and withdraws pending permission requests across all viewers.
+  steering/queueing (bounded queue, drained after the active turn or a mutating slash command
+  completes; concurrent prompts queue while a mutating `/reset`/`/compress`/`/model` holds the
+  session command gate and are announced as `user_message_chunk` when drained), native turn
+  driving through the injectable runner seam (model/provider/reasoning effort/title forwarded),
+  `session/update` notifications for `agent_message_chunk` (UUID `messageId` shared across a
+  contiguous reply), tool call start/update (`tool_call`/`tool_call_update`, Hermes→ACP kinds,
+  open calls closed `failed` on abort), usage aggregation, final-text exactly-once/remainder
+  emission, `PromptResponse` `stopReason` (`end_turn`/`cancelled`/`refusal`) + `usage` counters.
+  `session/cancel` cancels the active turn token, records the interrupted prompt and withdraws
+  pending permission requests across all viewers; idle text-only follow-ups and `/steer <guidance>`
+  attach the cancelled request as `User correction/guidance after interrupt:` guidance, consuming
+  it once (running `/steer` keeps steering the active turn).
 - **Slash-command routing** (`crates/acp/src/commands.rs`, `server.rs`): `available_commands_update`
   is sent after `session/new|load|resume|fork` replies. Registered commands are answered locally
   and never submitted to the runner: `/help`, `/model [provider:model]`, `/tools`, `/context`,
-  `/reset` (aliases `/new`/`/clear`), `/compress` (explicit bounded refusal), `/steer <text>`
-  (injects into an active turn, otherwise submits), `/queue <prompt>` (queues while running,
-  otherwise submits), `/usage`, `/status`, `/version`, `/title [name]`, `/undo [N]`, `/retry`.
-  Paths (`/etc/hosts is wrong`) and unknown `/words` still flow to the model. Idle-only commands
-  answer with the busy notice while a turn runs; `/title` broadcasts `session_info_update`.
+  `/reset` (aliases `/new`/`/clear`), `/compress [here [N] | <focus>] [--preview] [--aggressive]`
+  (real manual compression through the injectable `AcpRunner::compress` seam, delegating to the
+  shared `ProfileBackend::compress`; preview/noop/aborted/compressed replies and history
+  replacement, `--aggressive` refused by name), `/steer <text>` (injects into an active turn,
+  otherwise submits), `/queue <prompt>` (queues while running, otherwise submits), `/usage`,
+  `/status`, `/version`, `/title [name]` (persisted), `/undo [N]` (reports the removed message),
+  `/retry` (refuses media/attachment transcripts fail-closed). Paths (`/etc/hosts is wrong`) and
+  unknown `/words` still flow to the model. Idle-only commands answer with the busy notice while a
+  turn runs; `/title` broadcasts `session_info_update` with provenance meta; `/tools` lists the
+  compiled registry plus the session's editor MCP server names. `pre_command` payloads preserve
+  the alias spelling (`alias_used`) while carrying the canonical `command`.
 - **Model inventory, configOptions and service tier** (`crates/acp/src/session_config.rs`,
   `server.rs`): session replies carry `configOptions` with the edit mode, model picker,
   reasoning-effort picker and — only when the current route supports fast mode — a five-value
@@ -79,7 +94,8 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   disconnect, JSON-RPC failure or withdrawn request does not deny while another viewer remains
   answerable; late answers after settlement are ignored, all-unavailable fails closed as
   `Unavailable`, timeout as `TimedOut`, and `session/cancel` withdraws pending requests on every
-  connection. Pending cards are visible as `pending_permissions` rows in `/api/acp/sessions` /
+  connection. Pending cards are visible as credential-free `pending_permissions` rows
+  (`session_id`, `tool_call_id`, `viewers`, `option_ids`) in `/api/acp/sessions` /
   `relay_snapshot`.
 - **Native-turn seam** (`crates/acp/src/runner.rs`): `AcpRunner`/`AcpTurnRequest` (including the
   stable `input_id`) with `ProfileTurnRunner` adapting `hermes-rpc`'s `ProfileBackend`
@@ -97,12 +113,14 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   text-loop text.
 - **Filesystem capability seam** (`crates/acp/src/fs.rs`, `server.rs`,
   `crates/acp/src/client.rs`): `FsBridge` for `fs/read_text_file`/`fs/write_text_file` with
-  absolute-path and canonical-cwd confinement (symlink/traversal escape refused), UTF-8-sig
-  decoding, upstream line/limit slicing, secret redaction on read, missing-file empty read,
-  write size/NUL validation, secret/protected-filename denial, `HERMES_WRITE_SAFE_ROOT`
-  enforcement, fail-closed approval-required mode, injected `FsCapability` trait
-  (`LocalFsCapability` default), client-advertised `fs` capability routing over the wire, plus the
-  client-side request handler/permission-cancel/stream collector in `client.rs`.
+  absolute-path and canonical-cwd confinement (symlink/traversal escape refused, including a
+  missing read target whose nearest existing ancestor must canonicalize inside the session cwd),
+  UTF-8-sig decoding, upstream line/limit slicing, secret redaction on read, in-cwd missing-file
+  empty read, write size/NUL validation, secret/protected-filename denial,
+  `HERMES_WRITE_SAFE_ROOT` enforcement, fail-closed approval-required mode, injected
+  `FsCapability` trait (`LocalFsCapability` default), client-advertised `fs` capability routing
+  over the wire, plus the client-side request handler/permission-cancel/stream collector in
+  `client.rs`.
 - **Terminal capability bridge and client projection** (`crates/acp/src/terminal.rs`,
   `client.rs`, `server.rs`): `TerminalBridge` implements `terminal/create|output|wait_for_exit|
   kill|release` behind explicit client capability (`ClientCapabilities::initialize_params`;
@@ -113,7 +131,8 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   `release`/registry drop. `handle_server_request` stays fs-only fail-closed; the new
   `handle_server_request_with_capabilities` routes terminals only when a bridge is supplied
   (`terminal_unavailable` otherwise). `SessionUpdateProjection` folds streamed text/thought/tool
-  calls, command catalog, mode/config/title/usage updates and relay gap/end markers; typed
+  calls, user message chunks, native plan entries, command catalog, mode/config/title/updatedAt/
+  usage updates and relay gap/end markers; typed
   `-32601` errors carry `data.kind = "unsupported_method"` + method/surface (client
   unsupported requests, server unknown methods), and busy/model errors carry `session_busy`.
 - **Clarify elicitation** (`crates/acp/src/elicitation.rs`, `server.rs`): clients advertising
@@ -124,9 +143,10 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
 - **Plugin lifecycle hooks** (`runner.rs`, `server.rs`): `AcpRunner::invoke_hook` (default
   no-op, `ProfileTurnRunner` delegates to `ProfileBackend::invoke_hook`) fires
   `on_session_open` on `session/new|load|resume|fork` (`platform="acp"`, reason/cwd),
-  `pre_command` for local slash commands, and `on_session_finalize` with
-  `reason="acp_disconnect"` when a detached session ends; profile plugin/shell-hook composition
-  and `--accept-hooks` continue through the shared runtime.
+  `pre_command` for local slash commands (canonical `command` + `alias_used` + `args_raw`),
+  `on_session_reset` for `/reset`/`/new`/`/clear` (`reason="new_session"` with old/new ids), and
+  `on_session_finalize` with `reason="acp_disconnect"` when a detached session ends; profile
+  plugin/shell-hook composition and `--accept-hooks` continue through the shared runtime.
 - **MCP server pass-through** (`editor_mcp.rs`, `runner.rs`, `server.rs`,
   `crates/rpc/src/backend.rs`, `crates/tools/src/mcp/session.rs`): validated editor `mcpServers`
   now retain parsed server specs (`EditorMcpServer`, credential-redacted `Debug`) in session
@@ -162,8 +182,10 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   profile only, 16-connection cap) bridges each socket through `serve_stdio` to one shared
   `hermes_acp::AcpServer`. `/api/acp/sessions` exposes the credential-free relay snapshot
   (`object`, replay epoch, connections, sessions/viewers/replay/editor MCP, mode/model/provider,
-  pending permissions) and `/api/acp/sessions/{session_id}` returns one live session row
-  or a 404 `acp_session_not_found` payload.
+  pending permissions) with bounded `limit` (default 100, max 200)/`offset` pagination
+  (`total`/`limit`/`offset`/`has_more`, 400 `invalid_query` on malformed values), and
+  `/api/acp/sessions/{session_id}` returns one live session row plus the relay `replay_epoch` or a
+  404 `acp_session_not_found` payload (both routes share the dashboard auth gate).
 - **Multi-viewer admission and lifecycle** (`crates/acp/src/server.rs`): multiple connections
   attach as viewers to sessions via `session/new|load|resume|fork|prompt`; `session/update`
   frames broadcast to every viewer with monotonic `_meta.hermes.seq` + `replayEpoch`; one
@@ -196,9 +218,14 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   config/usage/relay events); `crates/acp/tests/lifecycle.rs` (ACP plugin lifecycle hooks for
   new/load/resume/fork/slash/disconnect, MCP spec pass-through with secret-redacted Debug and
   response/snapshot); `crates/acp/tests/elicitation.rs` (`elicitation/create` form clarify
-  round trip and permission-card fallback);
+  round trip and permission-card fallback); `crates/acp/tests/controls.rs` (interrupt rewrite for
+  follow-up/idle `/steer`, mutating command gate + queued drain, `/compress` success/refusal and
+  runner seam, alias hook payloads, reset hook, title/undo/retry/MCP-tools fidelity, live list
+  title); `crates/acp/tests/native_loop.rs` also covers persisted mode/model/config/title across a
+  fresh server load;
   `crates/gateway/src/api_server/dashboard/acp.rs` loopback WS/HTTP (ticket scoping both ways,
-  handshake, invalid/valid MCP, snapshot, session detail/404, viewer detach, auth gate).
+  handshake, invalid/valid MCP, snapshot, paginated query limits/invalid query, session detail/
+  404/auth, viewer detach, auth gate).
 
 ## Deterministic tests
 
@@ -265,9 +292,10 @@ touching crate sources:
 - **Session provenance/title/compression**: provenance meta is the minimal root shape (no
   compression-chain walk or head rotation events); `available_commands_update`,
   `session_info_update` (for `/title`) and `config_option_update` are emitted, while
-  `usage_update`/context-window figures and real `/compress` remain unported (`/compress` answers
-  with a bounded refusal; `/tools` lists the compiled registry rather than per-session toolsets;
-  `/title` is in-memory). Fork works for live in-memory sessions.
+  `usage_update`/context-window figures remain unported (`/tools` lists the compiled registry plus
+  editor MCP names rather than per-session toolsets). Fork works for live in-memory sessions.
+  `/compress` delegates to the runner's shared manual compression implementation and does not
+  refresh a context indicator.
 - **Lost-turn/unacked persistence**: retained prompt identities and lost-turn markers are
   in-memory (bounded), not persisted to the gateway authority; `session/load` replays SQLite
   history and reopens ended rows, but cross-process unknown-turn receipts are limited to the
@@ -278,8 +306,10 @@ touching crate sources:
   profile registration, model-selection wire parsing and process lifecycle/reaping are not wired
   into `hermes-providers`; terminal bridge process-group tree reaping is not implemented (child
   kill/reap only). Plugin lifecycle hooks (`on_session_open`, `pre_command`,
-  `on_session_finalize`) are wired on the ACP server; other plugin hooks remain via the shared
-  `TurnHooks`/`ProfileHookRuntime` layers documented in `plugins/GAPS.md`.
+  `on_session_reset`, `on_session_finalize`) are wired on the ACP server; other plugin hooks remain
+  via the shared `TurnHooks`/`ProfileHookRuntime` layers documented in `plugins/GAPS.md`. Editor
+  edit-approval policies are still a session setting only (native tool writes do not yet consult
+  `accept_edits`/`dont_ask` auto-approval).
 - **Setup**: `--setup` invokes the existing `hermes model` picker on a TTY; `--setup-browser`
   (pinned Chromium install) remains an explicit parity error because browser_exec setup is not
   ported.

@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use hermes_acp::AcpServer;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
@@ -26,9 +26,43 @@ use super::super::GatewayState;
 use super::ws;
 
 const MAX_ACP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_ACP_SESSIONS_LIMIT: usize = 100;
+const MAX_ACP_SESSIONS_LIMIT: usize = 200;
 
-pub(super) async fn acp_sessions(State(state): State<GatewayState>) -> Json<Value> {
-    Json(state.acp.relay_snapshot())
+fn parse_query_usize(
+    query: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<usize>, Response> {
+    let Some(raw) = query.get(key) else {
+        return Ok(None);
+    };
+    raw.parse::<usize>().map(Some).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_query",
+                "detail": format!("{key} must be a non-negative integer"),
+            })),
+        )
+            .into_response()
+    })
+}
+
+pub(super) async fn acp_sessions(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let limit = match parse_query_usize(&query, "limit") {
+        Ok(value) => value
+            .unwrap_or(DEFAULT_ACP_SESSIONS_LIMIT)
+            .min(MAX_ACP_SESSIONS_LIMIT),
+        Err(response) => return response,
+    };
+    let offset = match parse_query_usize(&query, "offset") {
+        Ok(value) => value.unwrap_or(0),
+        Err(response) => return response,
+    };
+    Json(state.acp.relay_snapshot_page(limit, offset)).into_response()
 }
 
 /// Credential-free detail row for one live ACP relay session.
@@ -40,6 +74,7 @@ pub(super) async fn acp_session(
         Some(session) => Json(json!({
             "object": "hermes.acp.session",
             "session": session,
+            "replay_epoch": state.acp.replay_epoch(),
         }))
         .into_response(),
         None => (
@@ -459,6 +494,133 @@ mod tests {
             .await
             .is_err()
         );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn acp_sessions_page_query_bounds_and_detail_auth() {
+        let (directory, root) = test_root();
+        let state = test_state(&root, dashboard(None), Arc::new(NoopRunner));
+        let (base, handle) = spawn_gateway(state).await;
+        let client = reqwest::Client::new();
+
+        let unauthenticated_detail = client
+            .get(format!("{base}/api/acp/sessions/any-session"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauthenticated_detail.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        let ticket = mint_ticket(&base, "acp").await;
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(ws_url(&base, &format!("/api/acp?ticket={ticket}")))
+                .await
+                .expect("acp websocket connect");
+        let init = acp_request(
+            &mut ws,
+            1,
+            "initialize",
+            json!({"protocolVersion": 1, "clientInfo": {"name": "gateway-test"}}),
+        )
+        .await;
+        assert_eq!(init["result"]["protocolVersion"], 1);
+        let created = acp_request(
+            &mut ws,
+            2,
+            "session/new",
+            json!({"cwd": directory.path().to_string_lossy(), "mcpServers": []}),
+        )
+        .await;
+        let first_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        let created = acp_request(
+            &mut ws,
+            3,
+            "session/new",
+            json!({"cwd": directory.path().to_string_lossy(), "mcpServers": []}),
+        )
+        .await;
+        let second_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        assert_ne!(first_id, second_id);
+
+        let page = client
+            .get(format!("{base}/api/acp/sessions?limit=1&offset=0"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), reqwest::StatusCode::OK);
+        let page: Value = page.json().await.unwrap();
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["limit"], 1);
+        assert_eq!(page["offset"], 0);
+        assert_eq!(page["has_more"], true);
+        assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
+        let row_one_id = page["sessions"][0]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let second_page: Value = client
+            .get(format!("{base}/api/acp/sessions?limit=1&offset=1"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(second_page["has_more"], false);
+        assert_eq!(second_page["sessions"].as_array().unwrap().len(), 1);
+        assert_ne!(
+            second_page["sessions"][0]["session_id"].as_str().unwrap(),
+            row_one_id
+        );
+
+        let clamped: Value = client
+            .get(format!("{base}/api/acp/sessions?limit=9999"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(clamped["limit"], 200);
+        assert_eq!(clamped["sessions"].as_array().unwrap().len(), 2);
+
+        let invalid = client
+            .get(format!("{base}/api/acp/sessions?limit=abc"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+        let invalid: Value = invalid.json().await.unwrap();
+        assert_eq!(invalid["error"], "invalid_query");
+        let invalid_offset = client
+            .get(format!("{base}/api/acp/sessions?offset=-1"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_offset.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let detail: Value = client
+            .get(format!("{base}/api/acp/sessions/{first_id}"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["object"], "hermes.acp.session");
+        assert_eq!(detail["session"]["session_id"], first_id);
+        assert!(detail["replay_epoch"].is_string());
+        assert_eq!(detail["session"]["pending_permissions"], json!([]));
         handle.abort();
     }
 }
