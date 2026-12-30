@@ -434,18 +434,50 @@ pub fn credential_fingerprint(profile_root: &Path, provider: &str) -> String {
 }
 
 /// The endpoint `/models` is fetched from.
+fn confirmed_kimi_coding_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let path = url.path().trim_end_matches('/');
+    url.scheme() == "https"
+        && url.host_str() == Some("api.kimi.com")
+        && matches!(url.port(), None | Some(443))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(path, "/coding" | "/coding/v1")
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 pub fn models_endpoint(provider: &str, base_url: &str, api_key: &str) -> Option<String> {
     let canonical = normalized_cache_slug(provider);
+    let base = base_url.trim().trim_end_matches('/');
     if let Some(data) = provider_data::resolve_provider_data(&canonical)
         && !data.models_url.is_empty()
     {
+        if matches!(canonical.as_str(), "commandcode" | "commandcode-anthropic")
+            && !base.is_empty()
+            && base != data.base_url.trim_end_matches('/')
+        {
+            return Some(format!("{base}/models"));
+        }
         return Some(data.models_url.to_owned());
     }
-    let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return None;
     }
     let _ = api_key;
+    if matches!(canonical.as_str(), "kimi-coding" | "kimi-coding-cn") {
+        if confirmed_kimi_coding_url(base) {
+            let base = if base.ends_with("/coding") {
+                format!("{base}/v1")
+            } else {
+                base.to_owned()
+            };
+            return Some(format!("{base}/models"));
+        }
+        return Some(format!("{base}/models"));
+    }
     let path = reqwest::Url::parse(base)
         .ok()
         .map(|url| url.path().trim_end_matches('/').to_owned());
@@ -462,6 +494,102 @@ pub fn models_endpoint(provider: &str, base_url: &str, api_key: &str) -> Option<
     // A base URL rooted at an Anthropic-compatible `/anthropic` endpoint still serves a
     // root-level model listing; default to the OpenAI-style `{base}/models` otherwise.
     Some(format!("{base}/models"))
+}
+
+/// Provider-specific live model filters (`CommandCodeAnthropicProfile`, `MetaAIProfile`,
+/// `KimiProfile.fetch_models`).
+pub fn filter_models_for_provider(
+    provider: &str,
+    base_url: &str,
+    models: Vec<String>,
+) -> Vec<String> {
+    let canonical = normalized_cache_slug(provider);
+    match canonical.as_str() {
+        "meta-ai" => models
+            .into_iter()
+            .filter(|model| !model.starts_with("muse-image-") && !model.starts_with("muse-voice-"))
+            .collect(),
+        "commandcode-anthropic" => models
+            .into_iter()
+            .filter(|model| model.starts_with("claude-"))
+            .collect(),
+        "kimi-coding" | "kimi-coding-cn" => {
+            if confirmed_kimi_coding_url(base_url.trim().trim_end_matches('/')) {
+                models
+            } else {
+                models
+                    .into_iter()
+                    .filter(|model| !model.trim().eq_ignore_ascii_case("k3"))
+                    .collect()
+            }
+        }
+        _ => models,
+    }
+}
+
+fn next_anthropic_cursor(
+    payload: &Value,
+    seen: &mut std::collections::BTreeSet<String>,
+) -> Option<String> {
+    if payload.get("has_more").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let last_id = payload
+        .get("last_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    seen.insert(last_id.clone()).then_some(last_id)
+}
+
+async fn fetch_anthropic_models(
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+) -> Result<Vec<String>, String> {
+    const MAX_PAGES: usize = 12;
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let mut url = reqwest::Url::parse(endpoint)
+            .map_err(|_| "invalid model listing endpoint".to_owned())?;
+        if let Some(cursor) = cursor.as_deref() {
+            url.query_pairs_mut().append_pair("after_id", cursor);
+        }
+        let mut request = client
+            .get(url)
+            .header("Accept", "application/json")
+            .header("anthropic-version", "2023-06-01");
+        if !api_key.trim().is_empty() {
+            request = request.header("x-api-key", api_key.trim());
+        }
+        let response = request.send().await.map_err(|error| {
+            let mut text = error.to_string();
+            if let Some(url) = error.url() {
+                text = text.replace(url.as_str(), "<provider>");
+            }
+            text
+        })?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(format!("model listing returned HTTP {status}"));
+        }
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        let payload: Value =
+            serde_json::from_str(&body).map_err(|_| "model listing was not JSON".to_owned())?;
+        for id in parse_models_payload(&payload) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        cursor = next_anthropic_cursor(&payload, &mut seen);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(ids)
 }
 
 /// Parse a `/models` payload into chat model ids.
@@ -533,15 +661,23 @@ pub async fn fetch_api_models(
         return Err("no base URL for model discovery".to_owned());
     };
     let client = client(timeout_seconds)?;
-    let mut request = client.get(&endpoint).header("Accept", "application/json");
-    if !api_key.trim().is_empty() {
-        if provider.trim().eq_ignore_ascii_case("anthropic") {
-            request = request
-                .header("x-api-key", api_key.trim())
-                .header("anthropic-version", "2023-06-01");
-        } else {
-            request = request.bearer_auth(api_key.trim());
+    let canonical = normalized_cache_slug(provider);
+    if canonical == "anthropic" {
+        let ids = filter_models_for_provider(
+            &canonical,
+            base_url,
+            fetch_anthropic_models(&client, &endpoint, api_key).await?,
+        );
+        if ids.is_empty() {
+            return Err("model listing carried no chat models".to_owned());
         }
+        return Ok(ids);
+    }
+    let mut request = client.get(&endpoint).header("Accept", "application/json");
+    if !api_key.trim().is_empty()
+        && !matches!(canonical.as_str(), "commandcode" | "commandcode-anthropic")
+    {
+        request = request.bearer_auth(api_key.trim());
     }
     let response = request.send().await.map_err(|error| {
         let mut text = error.to_string();
@@ -558,6 +694,11 @@ pub async fn fetch_api_models(
     let payload: Value =
         serde_json::from_str(&body).map_err(|_| "model listing was not JSON".to_owned())?;
     let ids = parse_models_payload(&payload);
+    // The Router profile's live listing also seeds the Responses reasoning-effort map.
+    if canonical == "router" {
+        let _ = crate::request_policy::seed_router_efforts(&payload);
+    }
+    let ids = filter_models_for_provider(&canonical, base_url, ids);
     if ids.is_empty() {
         return Err("model listing carried no chat models".to_owned());
     }

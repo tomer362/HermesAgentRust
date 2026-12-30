@@ -793,7 +793,13 @@ impl Completions {
         messages: &[Value],
     ) -> Result<(String, Option<TokenUsage>), AdapterError> {
         let summary_model = self.request_model(self.summary_model_name(route));
-        let mut body = json!({"model": summary_model, "messages": messages});
+        let mut prepared_messages = messages.to_vec();
+        crate::request_policy::prepare_messages(
+            self.provider.as_deref(),
+            &self.base_url,
+            &mut prepared_messages,
+        );
+        let mut body = json!({"model": summary_model, "messages": prepared_messages});
         if let Some(cap) = self.output_tokens_cap {
             let param = crate::request_policy::max_tokens_param(
                 self.provider.as_deref(),
@@ -962,6 +968,11 @@ impl Completions {
             ..Default::default()
         };
         let policy = crate::request_policy::build_request_plan(&policy_context);
+        crate::request_policy::prepare_messages(
+            self.provider.as_deref(),
+            &self.base_url,
+            &mut messages,
+        );
         let request_model = self.request_model(&self.model);
         let mut body = json!({"model": request_model, "messages": messages, "stream": self.stream});
         if tools_enabled {

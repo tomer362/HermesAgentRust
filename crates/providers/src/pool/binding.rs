@@ -14,6 +14,14 @@ pub struct Binding {
     provider: String,
     strategy: Strategy,
     current: Credential,
+    /// Whether `current` came from a pool row (as opposed to a stored OAuth singleton fallback).
+    from_pool: bool,
+}
+
+enum StoreSync {
+    Unchanged,
+    Adopted { key_changed: bool, benched: bool },
+    Removed,
 }
 
 /// Statuses that rotate to the next credential, as upstream's agent loop does.
@@ -34,6 +42,7 @@ impl Binding {
             provider: provider.to_owned(),
             strategy,
             current,
+            from_pool: true,
         }))
     }
 
@@ -54,6 +63,7 @@ impl Binding {
             provider: provider.to_owned(),
             strategy: Strategy::for_profile(profile_root, provider),
             current,
+            from_pool: false,
         }))
     }
 
@@ -79,9 +89,66 @@ impl Binding {
         Pool::load(&self.root, &self.provider, self.strategy)
     }
 
+    /// Bring this binding's row in line with the auth store: adopt a peer process's rotation
+    /// (or health change), or report that the row was removed. Never persists.
+    fn sync_from_store(&mut self) -> StoreSync {
+        if !self.from_pool {
+            return StoreSync::Unchanged;
+        }
+        let Ok(pool) = self.pool() else {
+            return StoreSync::Unchanged;
+        };
+        let Some(entry) = pool.find(&self.current.id) else {
+            return StoreSync::Removed;
+        };
+        let sole = pool
+            .entries()
+            .iter()
+            .filter(|entry| entry.last_status.as_deref() != Some(STATUS_DEAD))
+            .count()
+            <= 1;
+        let benched = entry.last_status.as_deref() == Some(STATUS_DEAD)
+            || entry
+                .exhausted_until(sole)
+                .is_some_and(|until| until > now());
+        let old_key = self.current.runtime_key().to_owned();
+        let changed = self.current.access_token != entry.access_token
+            || self.current.refresh_token != entry.refresh_token
+            || self.current.agent_key != entry.agent_key
+            || self.current.expires_at != entry.expires_at
+            || self.current.last_status != entry.last_status
+            || self.current.last_error_reset_at != entry.last_error_reset_at;
+        if changed {
+            self.current = entry.clone();
+            return StoreSync::Adopted {
+                key_changed: old_key != self.current.runtime_key(),
+                benched,
+            };
+        }
+        StoreSync::Unchanged
+    }
+
     /// Refresh an OAuth credential that is about to expire. Returns the new key when it
-    /// changed; a dead grant rotates to the next entry.
+    /// changed; a dead grant rotates to the next entry. Before refreshing, adopt a rotation
+    /// another process wrote to the store, drop a row another process removed, and leave
+    /// dead/benched rows alone (reactive recovery owns those).
     pub async fn ensure_fresh(&mut self) -> Option<String> {
+        let sync = self.sync_from_store();
+        match sync {
+            StoreSync::Removed => return None,
+            StoreSync::Adopted {
+                key_changed,
+                benched,
+            } => {
+                if benched {
+                    return None;
+                }
+                if key_changed && !oauth::is_expiring(&self.current, now()) {
+                    return Some(self.key().to_owned());
+                }
+            }
+            StoreSync::Unchanged => {}
+        }
         if !oauth::can_refresh(&self.current) || !oauth::is_expiring(&self.current, now()) {
             return None;
         }
@@ -260,6 +327,16 @@ impl Binding {
         };
         if !rotate && !auth_refusal {
             return None;
+        }
+        if auth_refusal && self.from_pool {
+            match self.sync_from_store() {
+                StoreSync::Removed => return None,
+                StoreSync::Adopted {
+                    key_changed: true,
+                    benched: false,
+                } => return Some(self.key().to_owned()),
+                _ => {}
+            }
         }
         if auth_refusal && !*refreshed && oauth::can_refresh(&self.current) {
             *refreshed = true;

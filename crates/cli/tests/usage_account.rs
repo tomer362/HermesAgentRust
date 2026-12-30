@@ -424,3 +424,147 @@ fn account_usage_names_an_unsupported_provider() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn nous_usage_reads_portal_account_gauges_and_caches_snapshot() {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (address, task) = server(vec![json!({
+        "logged_in": true,
+        "subscription": {"plan": "Pro", "current_period_end": "2027-01-01"},
+        "paid_service_access": true,
+        "paid_service_access_info": {"purchased_credits_remaining": 5.0},
+        "usage_window": {
+            "gauges": [
+                {"id": "day", "scope": "all", "label": "Today", "used_bp": 7600, "resets_at_ms": now_ms + 3_600_000},
+                {"id": "week", "scope": "all", "label": "This week", "used_bp": 4000, "resets_at_ms": now_ms + 86_400_000},
+                {"id": "top_tier", "scope": "top_tier", "label": "Large models (monthly)", "used_bp": 10000, "resets_at_ms": now_ms + 86_400_000}
+            ],
+            "keep_going_on_credits": false
+        }
+    })]);
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    std::fs::write(
+        state.join("profiles/coder/auth.json"),
+        json!({
+            "version": 1,
+            "providers": {
+                "nous": {
+                    "access_token": "portal-token-secret",
+                    "portal_base_url": format!("http://{address}")
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = run(
+        &state,
+        address,
+        &["usage", "--provider", "nous", "--json"],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data: Value = serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(data["provider"], "nous");
+    assert_eq!(data["source"], "portal-account");
+    assert_eq!(data["title"], "Nous credits");
+    assert_eq!(data["plan"], "Pro");
+    assert_eq!(data["windows"][0]["label"], "Today");
+    assert_eq!(data["windows"][0]["used_percent"], 76.0);
+    assert_eq!(data["windows"][1]["label"], "This week");
+    assert_eq!(data["windows"][2]["label"], "Large models (monthly)");
+    assert!(
+        data["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "Top-up credits: $5.00")
+    );
+    assert!(data["details"].as_array().unwrap().iter().any(|line| {
+        line.as_str()
+            .unwrap()
+            .starts_with("Monthly large-model usage is used up.")
+    }));
+    assert!(!data.to_string().contains("portal-token-secret"));
+    assert_eq!(task.join().unwrap(), ["/api/oauth/account"]);
+    let cached = hermes_providers::usage_windows::load_usage_cache(&state.join("profiles/coder"));
+    let snapshot = cached.provider("nous").unwrap();
+    assert_eq!(snapshot.windows[0].label, "Today");
+    assert!(
+        !snapshot
+            .to_json()
+            .to_string()
+            .contains("portal-token-secret")
+    );
+
+    // Human output uses the stacked usage-window layout.
+    let (address, task) = server(vec![json!({
+        "logged_in": true,
+        "usage_window": {"gauges": [
+            {"id": "day", "scope": "all", "label": "Today", "used_bp": 7600, "resets_at_ms": now_ms + 3_600_000}
+        ]}
+    })]);
+    std::fs::write(
+        state.join("profiles/coder/auth.json"),
+        json!({
+            "version": 1,
+            "providers": {
+                "nous": {
+                    "access_token": "portal-token-secret",
+                    "portal_base_url": format!("http://{address}")
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = run(&state, address, &["usage", "--provider", "nous"], &[]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Today"), "{text}");
+    assert!(text.contains("76% used"), "{text}");
+    assert!(text.contains("Top up via /billing topup"), "{text}");
+    assert_eq!(task.join().unwrap(), ["/api/oauth/account"]);
+}
+
+#[test]
+fn opencode_go_usage_reads_percent_windows_from_configured_base() {
+    let (address, task) = server(vec![json!({"usage": {
+        "rolling": {"percent": 12.5, "resetsAt": "2027-01-01T00:00:00Z"},
+        "weekly": {"percent": 40},
+        "monthly": {"percent": 75}
+    }})]);
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    std::fs::write(
+        state.join("profiles/coder/config.yaml"),
+        format!("model:\n  provider: opencode-go\n  base_url: http://{address}/zen/go/v1\n"),
+    )
+    .unwrap();
+    let output = run(
+        &state,
+        address,
+        &["usage", "--provider", "opencode-go", "--json"],
+        &[("OPENCODE_GO_API_KEY", "go-key-secret")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data: Value = serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(data["provider"], "opencode-go");
+    assert_eq!(data["source"], "go_usage_api");
+    assert_eq!(data["windows"][0]["label"], "Rolling window");
+    assert_eq!(data["windows"][0]["used_percent"], 12.5);
+    assert_eq!(data["windows"][2]["label"], "Monthly");
+    assert!(!data.to_string().contains("go-key-secret"));
+    assert_eq!(task.join().unwrap(), ["/zen/go/v1/usage"]);
+}

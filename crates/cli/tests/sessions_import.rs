@@ -296,3 +296,53 @@ fn picker_lists_discovered_sessions_and_honors_env_roots() {
         stdout(&none)
     );
 }
+
+#[test]
+fn imports_codex_and_refuses_directory_paths() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(&state);
+    let foreign = temporary.path().join("rollout-codex.jsonl");
+    std::fs::write(
+        &foreign,
+        concat!(
+            r#"{"type":"session_meta","payload":{"cwd":"/tmp","session_id":"cx-2"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"Hello Codex"}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let output = cli(
+        &state,
+        &[
+            "sessions",
+            "import",
+            "--from",
+            "codex",
+            foreign.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).contains("\u{2713} Imported Codex CLI session as "),
+        "{}",
+        stdout(&output)
+    );
+    let directory = cli(
+        &state,
+        &["sessions", "import", temporary.path().to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(directory.status.code(), Some(1));
+    assert!(
+        stdout(&directory).contains("file not found"),
+        "{}",
+        stdout(&directory)
+    );
+}

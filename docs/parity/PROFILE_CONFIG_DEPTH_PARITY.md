@@ -61,7 +61,10 @@ config migration, `--sync-imports`, Relay config migration, and profile transfer
     symlinks; removes runtime trees (`installs`, `tools`, `cache`, `.hermes-runtime`, `bin`,
     `node_modules`, models, `profiles`, ...), tightens `config.yaml`/`.env`, materialises a
     symlinked `.env` owner-only, repairs missing identity files, and publishes with one rename
-    (a racing publish wins with the standard exists error; staging cleans up).
+    (a racing publish wins with the standard exists error; staging cleans up);
+  - extraction runs a final real-resolved containment pass across archive symlinks after every
+    link exists, its staging guard clears read-only bits before removal on every exit path, and
+    create/import publication serializes in-process;
 - CLI (`hermes profile export [name] [-o PATH]`, `hermes profile import <archive> [--name NAME]`)
   with upstream wording and best-effort wrapper alias creation on import.
 - Dashboard (`crates/gateway/src/api_server/dashboard/profiles_admin.rs`):
@@ -98,6 +101,27 @@ config migration, `--sync-imports`, Relay config migration, and profile transfer
   fallback model, voice modes, IANA timezone, provider-like root keys, quoted container slots)
   wired into `hermes doctor` under `◆ Config Structure`.
 
+### Cross-platform clone/remove and credential mirroring
+
+- `crates/config/src/profile_remove.rs` replaces the plain `remove_dir_all` with
+  `remove_tree_with_retry` (three attempts, injectable sleeper, owner-write fallback for 0555/0444
+  trees and Windows read-only files, never following symlinks). Profile delete, stale-staging
+  repair, create staging cleanup and import runtime/staging cleanup share it.
+- `crates/config/src/profile_clone.rs` preserves symlinks on Windows (`symlink_file`/`symlink_dir`)
+  and detects/re-creates NTFS directory junctions (skipping dangling ones, never traversing them),
+  so a junctioned skill stays one external candidate and an excluded root junction stays excluded;
+  `profile_transfer` treats junctions as links for export instead of duplicating their trees.
+- `crates/config/src/profile_provision.rs` ports launch credential mirroring: fresh profiles copy
+  the launch `.env` over the seeded placeholder (channel keys stripped unless `--clone-channels`),
+  merge missing `stt`/`tts`/`voice` sections comment-preservingly, inherit the launch model seed
+  unless `--no-credentials`, and copy `auth.json` only when isolated (`--isolated-auth`) or when
+  the source is a named/cloned profile (single-use OAuth grants stripped; subscription-login
+  warnings use upstream wording). `CreateOptions` exposes `launch_home`, `mirror_credentials` and
+  `share_auth`; `create_with_report` returns the `mirrored` receipt for the CLI and dashboard.
+- CLI `hermes profile create` adds `--isolated-auth` and `--no-credentials` (the latter refused
+  with `--clone*` using upstream wording); dashboard `POST /api/profiles` accepts
+  `mirror_credentials` / `share_auth` and returns `mirrored`.
+
 ### Skin CLI robustness
 
 `crates/cli/src/skin_cmd.rs`:
@@ -117,8 +141,16 @@ config migration, `--sync-imports`, Relay config migration, and profile transfer
   exclusion/scrub/import round-trip with permissions, default root allow-list, escaping-symlink
   and traversal archive refusal.
 - `crates/config/src/profile_create.rs` / `profiles.rs` unit tests: fresh `.env`/`SOUL.md`/marker
-  seeding, launch model + selected endpoint inheritance, markerless collision refusal, legacy
+  seeding, launch model + selected endpoint inheritance, launch credential mirroring (`.env`
+  channel stripping, voice merge, isolated auth with OAuth-grant stripping + named-source warning,
+  `--no-credentials`, existing `.env` preservation), markerless collision refusal, legacy
   marker listing/repair, staging cleanup, identity write mode/symlink safety.
+- `crates/config/src/profile_remove.rs` unit test: read-only tree removal with injectable sleeper
+  and symlink non-traversal.
+- `crates/config/src/profile_transfer.rs` unit tests: read-only staging cleanup on failed import,
+  name inference/multi-root wording, uppercase/copy credential stores, symlinked text redaction.
+- `crates/cli/tests/profile_provision_cli.rs`: fresh create credential mirroring / `--isolated-auth`
+  / `--no-credentials` / clone refusal.
 - `crates/config/src/config_validation.rs` unit tests: malformed providers/fallback/voice/timezone,
   clean shorthand configs, quoted container remedies.
 - `crates/cli/tests/profile_config_depth_cli.rs`: end-to-end create/soul/agents/export/import
@@ -143,6 +175,8 @@ config migration, `--sync-imports`, Relay config migration, and profile transfer
   alias creation/removal on dashboard rename/import, setup-command/open-terminal, and live
   multiplexer hot-serving remain unported.
 - Archive export builds entries in memory and caps expansion at 1 GiB / 100k members; Windows
-  extraction cleanup of read-only files and NTFS junction recreation are not covered.
+  junction re-creation uses `cmd /C mklink /J` from safe Rust (no unsafe WinAPI) and symlink
+  creation still needs the OS symlink privilege. Mirroring copies config/env/auth/voice sections;
+  provider-specific credential pool merging beyond the single-use OAuth strip is unchanged.
 - Doctor structural validation reports warnings/errors using Rust's IANA tz database; the
   Python interpreter's `zoneinfo` availability check has no separate analogue.

@@ -40,6 +40,13 @@
 //! admission controls, session extras, profiles transfer, workers, etc.) remain
 //! absent and answer `-32601`; see `crates/rpc/GAPS.md` and
 //! `docs/parity/RPC_REMAINING_SLICE2_PARITY.md`.
+//!
+//! Slice 3 adds the canonical session extras (`session.info`/`transcript`/`context_breakdown`/
+//! `account_usage`/`export`/`save`/`prune`/`detach`/`automation`, `terminal.resize`,
+//! `rollback.session_diff`, `clarify.respond`, `command.observe`), reactions/insights,
+//! profile create/describe/configure/assets, tools config/reload/CLI/one-shot/agents,
+//! free-tier and shared-metrics consent/reporting, battery/diagnostics, delegation/handoff
+//! rows and image generation/render seams; see `docs/parity/RPC_REMAINING_SLICE3_PARITY.md`.
 
 #![forbid(unsafe_code)]
 
@@ -47,34 +54,47 @@ pub mod attachments;
 pub mod backend;
 pub mod billing;
 pub mod browser;
+pub mod cli_ops;
 pub mod commands;
 pub mod completion;
 pub mod connectors;
 pub mod cron;
+pub mod delegation_handoff;
+pub mod diagnostics;
 pub mod display;
+mod files;
 pub mod foreign;
+pub mod free_tier;
 pub mod groups;
 pub mod groups_approval;
 pub mod groups_discussion;
 pub mod groups_service;
 pub mod host;
 pub mod i18n;
+pub mod image;
+pub mod insights;
 mod mcp;
 mod model_keys;
 pub mod onboarding;
 pub mod paste;
 pub mod plugins;
+pub mod profiles_admin;
 pub mod projects;
 pub mod protocol;
+pub mod reactions;
 pub mod replay;
 pub mod roomlink;
 pub mod server;
 pub mod server_requests;
+pub mod session_export;
+pub mod session_ops;
 mod settings;
+pub mod shared_metrics;
 pub mod shell;
 pub mod side_agent;
 pub mod skin;
 pub mod spawn_tree;
+pub mod tools_ops;
 pub mod transport;
 pub mod vault;
 pub mod voice;
@@ -86,8 +106,13 @@ pub use backend::{
 };
 pub use billing::BillingBackend;
 pub use browser::BrowserController;
+pub use cli_ops::{CliExecError, CliExecutor, CliOutput};
 pub use connectors::ConnectorRegistry;
+pub use diagnostics::DiagnosticsBackend;
 pub use display::DisplayBackend;
+pub use free_tier::{FreeTierBackend, FreeTierFailure};
+pub use host::{BatteryBackend, BatteryReading};
+pub use image::{GeneratedImage, ImageBackend};
 pub use protocol::{
     HANDLER_ERROR, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     RpcError, RpcRequest, error_frame, error_response, event_frame, normalize_request,
@@ -98,6 +123,7 @@ pub use server::RpcServer;
 pub use server_requests::{
     CancelNotice, LockOutcome, PromptResolution, SUPPORTED_SERVER_REQUESTS, ServerRequestRegistry,
 };
+pub use shared_metrics::SharedMetricsBackend;
 pub use shell::{ShellExecutor, ShellOutput};
 pub use transport::{accept_websocket, run_stdio, serve_stdio, serve_websocket};
 pub use voice::{VoiceBackend, VoiceRequirements, WakeRequirements};

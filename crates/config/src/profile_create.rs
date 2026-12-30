@@ -16,11 +16,30 @@ use crate::profiles::{
     CONFIG_MARKER, DEFAULT, Profiles, SOUL_FILE, has_profile_identity, normalize,
 };
 
+/// Serialize profile create/import publication in-process so a racing publish of one name
+/// loses cleanly with the standard "already exists" error instead of interleaving staging.
+static PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn publish_guard() -> std::sync::MutexGuard<'static, ()> {
+    PUBLISH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Removes a hidden staging tree on every exit path, clearing read-only bits first so a copied
+/// read-only file cannot strand a `.name.staging-*` directory on Windows.
+struct StagingTree(PathBuf);
+
+impl Drop for StagingTree {
+    fn drop(&mut self) {
+        let _ = crate::profile_remove::remove_tree_with_retry(&self.0, 2, &|_| {});
+    }
+}
+
 /// Marker written by `create --no-skills` (`NO_BUNDLED_SKILLS_MARKER`).
 pub const NO_BUNDLED_SKILLS_MARKER: &str = ".no-bundled-skills";
 const NO_BUNDLED_SKILLS_MARKER_TEXT: &str = "This profile opted out of bundled-skill seeding (`hermes profile create --no-skills`).\nDelete this file to re-enable sync on the next `hermes update`.\n";
 
-#[derive(Default)]
 pub struct CreateOptions {
     /// Source profile directory to clone from.
     pub clone_from: Option<PathBuf>,
@@ -34,6 +53,37 @@ pub struct CreateOptions {
     pub soul: Option<String>,
     pub no_skills: bool,
     pub description: Option<String>,
+    /// Launch profile directory providing mirrored credentials/model; `None` resolves the active
+    /// profile (or the default root).
+    pub launch_home: Option<PathBuf>,
+    /// Mirror the launch profile's `.env`, voice sections, model seed and (unless shared) logins.
+    pub mirror_credentials: bool,
+    /// Read the default root's `auth.json` instead of copying it (false = `--isolated-auth`).
+    pub share_auth: bool,
+}
+
+impl Default for CreateOptions {
+    fn default() -> Self {
+        Self {
+            clone_from: None,
+            clone_all: false,
+            clone_channels: false,
+            sync_imports: false,
+            soul: None,
+            no_skills: false,
+            description: None,
+            launch_home: None,
+            mirror_credentials: true,
+            share_auth: true,
+        }
+    }
+}
+
+/// Result of a profile create including what credentials were mirrored for the CLI/dashboard
+/// receipt.
+pub struct CreatedProfile {
+    pub path: PathBuf,
+    pub mirror: crate::profile_provision::CredentialMirror,
 }
 
 /// Upstream `_profile_exists_error` wording.
@@ -169,6 +219,15 @@ fn seed_launch_model_config(launch_root: &Path, dir: &Path) -> Result<bool> {
 
 impl Profiles {
     pub fn create_with(&self, name: &str, options: &CreateOptions) -> Result<PathBuf> {
+        self.create_with_report(name, options)
+            .map(|created| created.path)
+    }
+
+    pub fn create_with_report(
+        &self,
+        name: &str,
+        options: &CreateOptions,
+    ) -> Result<CreatedProfile> {
         ensure!(
             !(options.no_skills && options.clone_from.is_some()),
             "--no-skills is mutually exclusive with --clone / --clone-from / --clone-all \
@@ -182,6 +241,11 @@ impl Profiles {
             !(options.clone_channels && options.clone_from.is_none()),
             "--clone-channels only applies to a clone (--clone, --clone-from or --clone-all)."
         );
+        ensure!(
+            options.mirror_credentials || options.clone_from.is_none(),
+            "--no-credentials cannot be combined with --clone / --clone-from / --clone-all \
+             (a clone copies the source's keys); create without cloning instead."
+        );
         let name = normalize(name)?;
         ensure!(
             name != DEFAULT,
@@ -190,6 +254,7 @@ impl Profiles {
         fs::create_dir_all(self.root.join("profiles"))?;
         let base = self.named_base()?;
         let target = base.join(&name);
+        let _publish = publish_guard();
         if fs::symlink_metadata(&target).is_ok() {
             refuse_existing_target(&target, &name)?;
         }
@@ -225,23 +290,70 @@ impl Profiles {
             .prefix(&format!(".{name}.staging-"))
             .tempdir_in(&base)
             .context("create profile staging directory")?;
+        let staging_path = staging.keep();
+        let _staging = StagingTree(staging_path.clone());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(&staging_path, fs::Permissions::from_mode(0o700))?;
         }
-        let dir = staging.path();
-        self.build(dir, options)
+        let launch_home = options.launch_home.clone().unwrap_or_else(|| {
+            let active = self.active().unwrap_or_else(|_| DEFAULT.to_owned());
+            if active == DEFAULT {
+                self.root.clone()
+            } else {
+                self.resolve(&active).unwrap_or_else(|_| self.root.clone())
+            }
+        });
+        let dir = staging_path.as_path();
+        let model_inherited = self
+            .build(dir, options, &launch_home)
             .with_context(|| format!("initialize profile {name}"))?;
+        let mirror = if options.mirror_credentials {
+            let auth_home = if let Some(source) = &options.clone_from {
+                if source.join("auth.json").exists() {
+                    source.clone()
+                } else {
+                    self.root.clone()
+                }
+            } else if launch_home.join("auth.json").exists() {
+                launch_home.clone()
+            } else {
+                self.root.clone()
+            };
+            let mut mirrored = crate::profile_provision::mirror_launch_credentials(
+                dir,
+                &name,
+                &launch_home,
+                &self.root,
+                &auth_home,
+                options.share_auth,
+                options.clone_channels,
+            );
+            mirrored.model_inherited = model_inherited;
+            mirrored
+        } else {
+            crate::profile_provision::CredentialMirror {
+                auth: if dir.join("auth.json").exists() {
+                    crate::profile_provision::AuthMirror::NotCopied
+                } else {
+                    crate::profile_provision::AuthMirror::Shared
+                },
+                ..crate::profile_provision::CredentialMirror::default()
+            }
+        };
         if fs::symlink_metadata(&target).is_ok() {
             refuse_existing_target(&target, &name)?;
         }
         fs::rename(dir, &target).with_context(|| format!("create profile {name}"))?;
         self.notify_profile_created(&name, &target);
-        Ok(target)
+        Ok(CreatedProfile {
+            path: target,
+            mirror,
+        })
     }
 
-    fn build(&self, dir: &Path, options: &CreateOptions) -> Result<()> {
+    fn build(&self, dir: &Path, options: &CreateOptions, launch_home: &Path) -> Result<bool> {
         match (&options.clone_from, options.clone_all) {
             (Some(source), true) => {
                 let root = fs::canonicalize(&self.root)?;
@@ -272,19 +384,15 @@ impl Profiles {
         // The profile marker: a source without a config.yaml still yields a usable profile.
         // A fresh profile inherits only the launch profile's `model` (and its selected custom
         // endpoint) so its first turn resolves; everything else stays fresh.
+        let mut model_inherited = false;
         if !dir.join(CONFIG_MARKER).exists() {
             let fresh = options.clone_from.is_none();
-            let seeded = if fresh {
-                let active = self.active().unwrap_or_else(|_| DEFAULT.to_owned());
-                let launch_root = if active == DEFAULT {
-                    self.root.clone()
-                } else {
-                    self.resolve(&active).unwrap_or_else(|_| self.root.clone())
-                };
-                seed_launch_model_config(&launch_root, dir).unwrap_or(false)
+            let seeded = if fresh && options.mirror_credentials {
+                seed_launch_model_config(launch_home, dir).unwrap_or(false)
             } else {
                 false
             };
+            model_inherited = seeded;
             if !seeded {
                 seed_config(dir)?;
             }
@@ -323,7 +431,7 @@ impl Profiles {
         if options.clone_from.is_some() && !options.clone_all {
             crate::profile_config::migrate_profile_config_if_outdated(dir);
         }
-        Ok(())
+        Ok(model_inherited)
     }
 }
 
@@ -809,5 +917,153 @@ mod tests {
             crate::document::parse_document(&fs::read_to_string(path.join("config.yaml")).unwrap())
                 .unwrap();
         assert_eq!(config["model"]["default"], "fine-tune");
+    }
+    #[test]
+    fn fresh_profile_mirrors_launch_credentials_and_honors_policy_flags() {
+        use crate::profile_provision::AuthMirror;
+        let state = tempdir().unwrap();
+        fs::write(
+            state.path().join("config.yaml"),
+            "model:\n  provider: openrouter\n  default: launch-model\ntts:\n  provider: edge\n",
+        )
+        .unwrap();
+        fs::write(
+            state.path().join(".env"),
+            "OPENROUTER_API_KEY=sk-key\nTELEGRAM_BOT_TOKEN=1:secret\n",
+        )
+        .unwrap();
+        fs::write(
+            state.path().join("auth.json"),
+            r#"{"version":1,"providers":{},"credential_pool":{"openrouter":[{"id":"root-key","auth_type":"api_key","access_token":"sk-or-root"}],"anthropic":[{"id":"a","auth_type":"oauth","refresh_token":"rt-root","access_token":"at"}]}}"#,
+        )
+        .unwrap();
+        let profiles = Profiles::at(state.path().to_path_buf()).unwrap();
+        let created = profiles
+            .create_with_report("shared", &CreateOptions::default())
+            .unwrap();
+        assert!(created.mirror.env);
+        assert!(created.mirror.voice);
+        assert!(created.mirror.model_inherited);
+        assert_eq!(created.mirror.auth, AuthMirror::Shared);
+        let env = fs::read_to_string(created.path.join(".env")).unwrap();
+        assert!(env.contains("OPENROUTER_API_KEY=sk-key"), "{env}");
+        assert!(
+            !env.contains("TELEGRAM") && !env.contains("DISCORD"),
+            "{env}"
+        );
+        let config = crate::document::parse_document(
+            &fs::read_to_string(created.path.join("config.yaml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["tts"]["provider"], "edge");
+        assert_eq!(config["model"]["provider"], "openrouter");
+        assert_eq!(config["model"]["default"], "launch-model");
+        assert!(!created.path.join("auth.json").exists());
+
+        let isolated = profiles
+            .create_with_report(
+                "isolated",
+                &CreateOptions {
+                    share_auth: false,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(isolated.mirror.auth, AuthMirror::Copied);
+        let auth = fs::read_to_string(isolated.path.join("auth.json")).unwrap();
+        assert!(auth.contains("root-key"), "{auth}");
+        assert!(
+            !auth.contains("refresh_token") && !auth.contains("rt-root"),
+            "{auth}"
+        );
+
+        let launch = state.path().join("profiles/launch");
+        fs::create_dir_all(&launch).unwrap();
+        fs::write(
+            launch.join("config.yaml"),
+            "model:\n  provider: openrouter\n  default: named-model\n",
+        )
+        .unwrap();
+        fs::write(launch.join(".env"), "OPENROUTER_API_KEY=sk-launch\n").unwrap();
+        fs::write(
+            launch.join("auth.json"),
+            r#"{"version":1,"providers":{},"credential_pool":{"openrouter":[{"id":"launch-key","auth_type":"api_key","access_token":"sk-or-launch"}],"anthropic":[{"id":"a","auth_type":"oauth","refresh_token":"rt-launch","access_token":"at"}]}}"#,
+        )
+        .unwrap();
+        let named = profiles
+            .create_with_report(
+                "named-child",
+                &CreateOptions {
+                    launch_home: Some(launch.clone()),
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(named.mirror.auth, AuthMirror::Copied);
+        assert!(
+            named
+                .mirror
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("subscription logins not carried over (anthropic)")),
+            "{:?}",
+            named.mirror.warnings
+        );
+        assert!(
+            fs::read_to_string(named.path.join(".env"))
+                .unwrap()
+                .contains("OPENROUTER_API_KEY=sk-launch")
+        );
+        let auth = fs::read_to_string(named.path.join("auth.json")).unwrap();
+        assert!(
+            auth.contains("launch-key") && !auth.contains("rt-launch"),
+            "{auth}"
+        );
+
+        fs::write(
+            state.path().join("config.yaml"),
+            "model:\n  provider: lab\n  default: m\nproviders:\n  lab:\n    base_url: http://lab\n    api_key: sk-inline\nvoice:\n  provider: openai\n",
+        )
+        .unwrap();
+        let bare = profiles
+            .create_with_report(
+                "bare",
+                &CreateOptions {
+                    mirror_credentials: false,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(!bare.mirror.env && !bare.mirror.voice && !bare.mirror.model_inherited);
+        assert_eq!(bare.mirror.auth, AuthMirror::Shared);
+        assert_eq!(
+            fs::read_to_string(bare.path.join(".env")).unwrap(),
+            crate::profile_config::PLACEHOLDER_ENV
+        );
+        let config_text = fs::read_to_string(bare.path.join("config.yaml")).unwrap();
+        assert!(
+            !config_text.contains("sk-inline") && !config_text.contains("lab"),
+            "{config_text}"
+        );
+        assert!(!bare.path.join("auth.json").exists());
+
+        // A clone that already carries its own .env keeps it untouched by mirroring.
+        let existing = state.path().join("profiles/custom");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join(".env"), "CUSTOM=1\n").unwrap();
+        let mirrored = crate::profile_provision::mirror_launch_credentials(
+            &existing,
+            "custom",
+            state.path(),
+            state.path(),
+            state.path(),
+            true,
+            false,
+        );
+        assert!(!mirrored.env);
+        assert_eq!(
+            fs::read_to_string(existing.join(".env")).unwrap(),
+            "CUSTOM=1\n"
+        );
     }
 }

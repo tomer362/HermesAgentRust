@@ -62,6 +62,15 @@ and the matching upstream tests. Existing web behavior, redaction and SSRF tests
 - Perplexity requests carry the `HermesAgent/<version>` user agent on both direct and managed
   routes; xAI JSON result fields use Python `str()` semantics (`None`/`True`/numbers) and
   annotation descriptions remain character-indexed with `citations` as the last fallback.
+- xAI OAuth 401 recovery is wired through the profile auth store: a first-call 401 on an OAuth
+  credential force-refreshes via `hermes_providers::oauth::xai` (updating `providers.xai-oauth`, or a
+  matching `credential_pool.xai-oauth` row) and retries once with the rotated bearer; `XAI_API_KEY`
+  requests never retry. `Settings` carries `xai_oauth`/`profile` for this seam.
+- Website policy parsing is now cached per profile for 30 seconds
+  (`web::policy::Policy::load_cached`, injectable clock and malformed-config non-caching), with
+  `WEB_TOOLS_DEBUG=true` debug-session logging ported (`web/debug.rs`): one JSON manifest per
+  process/web instance under the profile's `logs/` with search/extract call parameters, counts,
+  truncation metrics and processing steps; `Web::with_debug_log_dir` is the deterministic test seam.
 
 ### DNS/SSRF pinning and policy edges (`crates/tools/src/web/{safety,policy}.rs`, media/kanban)
 
@@ -80,29 +89,33 @@ and the matching upstream tests. Existing web behavior, redaction and SSRF tests
 - `crates/tools/src/web/tests.rs`: configured char limit + caller override + stored full text
   footer/path/read_file offset and 2M cap, no-cache footer fallback, cancellation of hanging
   search/extract HTTP requests and pre-cancel, configured extract timeout + timeout=0 disable,
-  policy-blocked redirect not rescued, `search` subset toolset vs `web`.
+  policy-blocked redirect not rescued, `search` subset toolset vs `web`, debug-session manifest for
+  search/extract and strict-selection errors.
 - `crates/tools/src/web/backend_tests.rs`: timeout triggers keyless rescue, keyless failover
   eligibility matrix, keyless Keenable origin reason, managed Firecrawl selection over direct
   credentials, source-URL cache attribution, keyless Firecrawl redirect cache/final URL, xAI
-  character-range annotations/citations fallback/Python string coercion.
+  character-range annotations/citations fallback/Python string coercion, xAI OAuth 401 refresh/retry
+  with persisted rotated tokens, env-key 401 no-retry.
 - `crates/tools/src/web/safety.rs`: fake-DNS resolver validation/metadata/fake-range cases and a
   real reqwest pinned-connect test preserving `Host`.
-- `crates/tools/src/web/policy.rs`: `fnmatch` character classes/ranges.
+- `crates/tools/src/web/policy.rs`: `fnmatch` character classes/ranges, profile-scoped 30s policy
+  cache TTL/edit refresh and malformed-config non-caching.
+- `crates/tools/src/web/debug.rs`: debug manifest shape, empty-session save and log path.
 - `crates/config/src/web.rs`: `extract_char_limit`/`extract_timeout` parsing/clamping/defaults and
   netmask-form CIDR parsing.
 
 ## Remaining gaps
 
-- `WEB_TOOLS_DEBUG` debug-session logging is not ported.
-- xAI OAuth 401 force-refresh retry is not wired into the web xAI adapter (credentials still come
-  from the profile auth store / `XAI_API_KEY`; token refresh lives in the provider OAuth module).
+- `WEB_TOOLS_DEBUG` reads the env var per call (upstream snapshots at import) and redacts nothing
+  from call parameters (matching upstream); gateway shared-media adapters still build their own
+  reqwest clients without connect-time DNS pinning (tools media/Kanban paths are pinned; target
+  page fetches for web_extract happen at the configured vendor/self-hosted backend).
 - Exa/Parallel SDK wording for transport/SDK-missing errors still differs from the lazy Python
   SDK paths; the REST wire shapes and normalized results match.
-- The website-policy 30-second cache TTL is still not cached in Rust (config is re-read per call);
-  gateway shared-media adapters still build their own reqwest clients without connect-time DNS
-  pinning (tools media/Kanban paths are pinned; target page fetches for web_extract happen at the
-  configured vendor/self-hosted backend).
 - Free-fast-search vs billed managed Firecrawl entitlement probing is simplified to
   token+gateway availability; full Portal account-tier probing is not ported.
 - Perplexity direct/managed search `User-Agent` uses the crate version rather than the upstream
   install-stamp/git version resolver.
+- xAI OAuth refresh covers the stored singleton and direct pool-row refresh; multi-row pool
+  selection/round-robin mid-window recovery and token refresh from `XAI_API_KEY` (not refreshable)
+  are bounded as described above.

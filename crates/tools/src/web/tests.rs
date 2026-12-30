@@ -1139,3 +1139,102 @@ async fn extract_cache_serves_only_the_body_its_entry_was_recorded_for() {
     assert_eq!(output["results"][0]["content"], "moved");
     assert_eq!(calls(&seen, "/v2/scrape"), 2);
 }
+
+#[tokio::test]
+async fn web_tools_debug_records_search_and_extract_call_payloads() {
+    let (url, _) = mock().await;
+    let logs = tempfile::tempdir().unwrap();
+    let tool = Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(url),
+        config: uncached(),
+        ..Settings::default()
+    })
+    .with_debug_log_dir(logs.path());
+    let search = parse(
+        &tool
+            .search(&json!({"query": "rust ownership", "limit": 2}))
+            .await,
+    );
+    assert_eq!(search["success"], true);
+    assert_eq!(search["data"]["web"].as_array().unwrap().len(), 2);
+    let extract = parse(
+        &tool
+            .extract(&json!({
+                "urls": ["https://93.184.216.34/ok"],
+                "char_limit": 10000
+            }))
+            .await,
+    );
+    assert_eq!(extract["results"][0]["title"], "Hello page");
+
+    let files: Vec<std::path::PathBuf> = std::fs::read_dir(logs.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("web_tools_debug_") && name.ends_with(".json"))
+        })
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+    assert_eq!(stored["debug_enabled"], true);
+    assert_eq!(stored["total_calls"], 2);
+    let search_call = &stored["tool_calls"][0];
+    assert_eq!(search_call["tool_name"], "web_search_tool");
+    assert_eq!(search_call["parameters"]["query"], "rust ownership");
+    assert_eq!(search_call["parameters"]["limit"], 2);
+    assert_eq!(search_call["results_count"], 2);
+    assert_eq!(search_call["error"], Value::Null);
+    assert!(search_call["final_response_size"].as_u64().unwrap() > 0);
+    let extract_call = &stored["tool_calls"][1];
+    assert_eq!(extract_call["tool_name"], "web_extract_tool");
+    assert_eq!(
+        extract_call["parameters"]["urls"][0],
+        "https://93.184.216.34/ok"
+    );
+    assert_eq!(extract_call["parameters"]["format"], "markdown");
+    assert_eq!(extract_call["parameters"]["char_limit"], 10000);
+    assert_eq!(extract_call["pages_extracted"], 1);
+    assert_eq!(extract_call["pages_truncated"], 0);
+    assert_eq!(extract_call["error"], Value::Null);
+    assert_eq!(
+        extract_call["processing_applied"],
+        json!(["truncate_and_store", "base64_image_conversion"])
+    );
+    assert!(extract_call["original_response_size"].as_u64().unwrap() > 0);
+    assert!(extract_call["final_response_size"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn web_tools_debug_records_a_strict_selection_error_without_diagnostics() {
+    let logs = tempfile::tempdir().unwrap();
+    let tool = Web::with_settings(Settings {
+        config: WebConfig {
+            backend: "nonexistent".to_owned(),
+            keyless_fallback: false,
+            cache_enabled: false,
+            ..WebConfig::default()
+        },
+        ..Settings::default()
+    })
+    .with_debug_log_dir(logs.path());
+    let output = parse(&tool.search(&json!({"query": "q"})).await);
+    assert_eq!(output["success"], false);
+    let file = std::fs::read_dir(logs.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .next()
+        .unwrap();
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let call = &stored["tool_calls"][0];
+    assert!(
+        call["error"]
+            .as_str()
+            .unwrap()
+            .contains("no registered web search provider")
+    );
+    assert_eq!(call["results_count"], 0);
+    assert!(call["error"].as_str().unwrap().find("traceback").is_none());
+}

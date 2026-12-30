@@ -53,6 +53,7 @@ pub mod read_file;
 pub mod redact;
 pub mod registry;
 pub mod search_files;
+pub mod session_export;
 pub mod session_search;
 pub mod setup_beat;
 pub mod skill_ledger;

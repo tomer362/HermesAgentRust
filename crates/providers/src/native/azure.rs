@@ -4,8 +4,12 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use hermes_config::model::NativeConfig;
-use serde_json::Value;
+use ring::digest;
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+use serde_json::{Value, json};
 
 use super::*;
 
@@ -210,6 +214,152 @@ fn client_secret_token(
     }))
 }
 
+fn decode_pem_block(text: &str, label: &str) -> Result<Vec<u8>, String> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = text
+        .find(&begin)
+        .ok_or_else(|| format!("Azure client certificate PEM has no {label} block"))?
+        + begin.len();
+    let stop = text[start..]
+        .find(&end)
+        .map(|offset| start + offset)
+        .ok_or_else(|| format!("Azure client certificate PEM has no {label} block"))?;
+    let body: String = text[start..stop]
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .map_err(|_| format!("Azure client certificate PEM has an invalid {label} block"))
+}
+
+fn client_certificate_assertion(
+    cert_path: &Path,
+    client_id: &str,
+    token_endpoint: &str,
+    now: i64,
+) -> Result<String, String> {
+    let pem = read_bounded_file(cert_path).ok_or_else(|| {
+        "Azure client certificate file is missing, empty or unreadable".to_owned()
+    })?;
+    let certificate = decode_pem_block(&pem, "CERTIFICATE")?;
+    let (der, pkcs1) = match decode_pem_block(&pem, "PRIVATE KEY") {
+        Ok(der) => (der, false),
+        Err(_) => (decode_pem_block(&pem, "RSA PRIVATE KEY")?, true),
+    };
+    let thumbprint = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, &certificate);
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header = json!({
+        "alg": "RS256",
+        "typ": "JWT",
+        "x5t": engine.encode(thumbprint.as_ref()),
+    });
+    let claims = json!({
+        "aud": token_endpoint,
+        "iss": client_id,
+        "sub": client_id,
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": now - 60,
+        "iat": now,
+        "exp": now + 600,
+    });
+    let signing_input = format!(
+        "{}.{}",
+        engine.encode(header.to_string()),
+        engine.encode(claims.to_string())
+    );
+    let key_pair = if pkcs1 {
+        RsaKeyPair::from_der(&der)
+    } else {
+        RsaKeyPair::from_pkcs8(&der)
+    }
+    .map_err(|_| "Azure client certificate private key is invalid".to_owned())?;
+    let rng = SystemRandom::new();
+    let mut signature = vec![0_u8; key_pair.public().modulus_len()];
+    key_pair
+        .sign(
+            &RSA_PKCS1_SHA256,
+            &rng,
+            signing_input.as_bytes(),
+            &mut signature,
+        )
+        .map_err(|_| "Azure client certificate JWT signing failed".to_owned())?;
+    Ok(format!("{signing_input}.{}", engine.encode(signature)))
+}
+
+fn client_certificate_token(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    native: &NativeConfig,
+    now: i64,
+) -> Option<Result<String, String>> {
+    let tenant = clean(env.get("AZURE_TENANT_ID"))?;
+    let client_id = clean(env.get("AZURE_CLIENT_ID"))?;
+    let cert_path = clean(env.get("AZURE_CLIENT_CERTIFICATE_PATH"))?;
+    if clean(env.get("AZURE_CLIENT_CERTIFICATE_PASSWORD")).is_some() {
+        return Some(Err(
+            "Azure client certificate password-protected PEM keys are not supported".to_owned(),
+        ));
+    }
+    let path = expand_home_with(env, &cert_path);
+    let scope = scope(native);
+    let endpoint = token_endpoint(env, &tenant);
+    let cert_bytes = match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() <= MAX_CREDENTIAL_BODY => bytes,
+        Ok(_) => return Some(Err("Azure client certificate file is too large".to_owned())),
+        Err(_) => {
+            return Some(Err(
+                "Azure client certificate file is missing, empty or unreadable".to_owned(),
+            ));
+        }
+    };
+    let cache_key = format!(
+        "cert:{}:{}:{}:{}:{}",
+        endpoint,
+        client_id,
+        sha256_hex(&cert_bytes),
+        scope,
+        tenant
+    );
+    Some(cached_token(cache_key, now, || {
+        let assertion = client_certificate_assertion(&path, &client_id, &endpoint, now)?;
+        let body = form_body(&[
+            ("grant_type", "client_credentials".to_owned()),
+            ("client_id", client_id.clone()),
+            ("scope", scope.clone()),
+            (
+                "client_assertion_type",
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".to_owned(),
+            ),
+            ("client_assertion", assertion),
+        ]);
+        let headers = vec![(
+            "content-type".to_owned(),
+            "application/x-www-form-urlencoded".to_owned(),
+        )];
+        let response = http.request(
+            "POST",
+            &endpoint,
+            &headers,
+            Some(body.as_bytes()),
+            AZURE_TOKEN_TIMEOUT,
+        )?;
+        if response.status != 200 {
+            return Err(format!(
+                "Azure client-certificate token request failed with HTTP {}",
+                response.status
+            ));
+        }
+        parse_token_response(
+            &response.body,
+            "Azure client-certificate token request",
+            now,
+        )
+    }))
+}
+
 fn workload_identity_token(
     env: &dyn EnvSource,
     http: &dyn CredentialHttp,
@@ -378,30 +528,15 @@ fn managed_identity_request(
     })
 }
 
-fn run_azure_cli(
-    env: &dyn EnvSource,
-    resource: &str,
-    tenant: Option<&str>,
-) -> Result<String, String> {
-    let binary = clean(env.get("AZURE_CLI_PATH")).unwrap_or_else(|| "az".to_owned());
-    let mut command = Command::new(&binary);
-    command.args([
-        "account",
-        "get-access-token",
-        "--output",
-        "json",
-        "--resource",
-        resource,
-    ]);
-    if let Some(tenant) = tenant {
-        command.args(["--tenant", tenant]);
-    }
+fn run_azure_command(binary: &str, args: &[String], label: &str) -> Result<String, String> {
+    let mut command = Command::new(binary);
+    command.args(args);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "Azure CLI credential could not be started".to_owned())?;
+        .map_err(|_| format!("{label} credential could not be started"))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let read = |pipe: Option<Box<dyn Read + Send>>| {
@@ -427,10 +562,10 @@ fn run_azure_cli(
                     let code = status
                         .code()
                         .map_or_else(|| "signal".to_owned(), |code| code.to_string());
-                    return Err(format!("Azure CLI credential exited {code}"));
+                    return Err(format!("{label} credential exited {code}"));
                 }
                 if out.len() > MAX_CREDENTIAL_BODY {
-                    return Err("Azure CLI credential produced too much output".to_owned());
+                    return Err(format!("{label} credential produced too much output"));
                 }
                 return Ok(String::from_utf8_lossy(&out).into_owned());
             }
@@ -442,14 +577,14 @@ fn run_azure_cli(
                 let _ = child.wait();
                 let _ = stdout.join();
                 let _ = stderr.join();
-                return Err("Azure CLI credential timed out".to_owned());
+                return Err(format!("{label} credential timed out"));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout.join();
                 let _ = stderr.join();
-                return Err("Azure CLI credential could not be waited on".to_owned());
+                return Err(format!("{label} credential could not be waited on"));
             }
         }
     }
@@ -498,6 +633,76 @@ fn azure_cli_token(
     }))
 }
 
+fn run_azure_cli(
+    env: &dyn EnvSource,
+    resource: &str,
+    tenant: Option<&str>,
+) -> Result<String, String> {
+    let binary = clean(env.get("AZURE_CLI_PATH")).unwrap_or_else(|| "az".to_owned());
+    let mut args = vec![
+        "account".to_owned(),
+        "get-access-token".to_owned(),
+        "--output".to_owned(),
+        "json".to_owned(),
+        "--resource".to_owned(),
+        resource.to_owned(),
+    ];
+    if let Some(tenant) = tenant {
+        args.push("--tenant".to_owned());
+        args.push(tenant.to_owned());
+    }
+    run_azure_command(&binary, &args, "Azure CLI")
+}
+
+/// Bounded Azure Developer CLI (`azd auth token`) source. `AZD_CLI_PATH` overrides the binary
+/// for tests/installations outside PATH.
+fn azd_cli_token(
+    env: &dyn EnvSource,
+    native: &NativeConfig,
+    now: i64,
+) -> Option<Result<String, String>> {
+    let scope = scope(native);
+    let binary = clean(env.get("AZD_CLI_PATH")).unwrap_or_else(|| "azd".to_owned());
+    let tenant = clean(env.get("AZURE_TENANT_ID"));
+    let cache_key = format!(
+        "azd:{}:{}:{}",
+        binary,
+        scope,
+        tenant.as_deref().unwrap_or("")
+    );
+    Some(cached_token(cache_key, now, || {
+        let mut args = vec![
+            "auth".to_owned(),
+            "token".to_owned(),
+            "--output".to_owned(),
+            "json".to_owned(),
+            "--scope".to_owned(),
+            scope.clone(),
+        ];
+        if let Some(tenant) = tenant.as_deref() {
+            args.push("--tenant-id".to_owned());
+            args.push(tenant.to_owned());
+        }
+        let output = run_azure_command(&binary, &args, "Azure Developer CLI")?;
+        let value: Value = serde_json::from_str(output.trim())
+            .map_err(|_| "Azure Developer CLI credential returned invalid JSON".to_owned())?;
+        let token = value
+            .get("token")
+            .or_else(|| value.get("accessToken"))
+            .or_else(|| value.get("access_token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| "Azure Developer CLI credential returned no token".to_owned())?
+            .to_owned();
+        let expires_at = value
+            .get("expiresOn")
+            .or_else(|| value.get("expires_on"))
+            .and_then(parse_expiration);
+        Ok((token, expires_at))
+    }))
+}
+
 fn resolve_azure_bearer_token_with(
     env: &dyn EnvSource,
     http: &dyn CredentialHttp,
@@ -527,6 +732,12 @@ fn resolve_azure_bearer_token_with(
             Err(error) => errors.push(error),
         }
     }
+    if let Some(result) = client_certificate_token(env, http, native, now) {
+        match result {
+            Ok(token) => return Ok(token),
+            Err(error) => errors.push(error),
+        }
+    }
     if let Some(result) = workload_identity_token(env, http, native, now) {
         match result {
             Ok(token) => return Ok(token),
@@ -545,8 +756,14 @@ fn resolve_azure_bearer_token_with(
             Err(error) => errors.push(error),
         }
     }
+    if let Some(result) = azd_cli_token(env, native, now) {
+        match result {
+            Ok(token) => return Ok(token),
+            Err(error) => errors.push(error),
+        }
+    }
     Err(
-        "No Azure Entra ID credential available. Set AZURE_TENANT_ID/AZURE_CLIENT_ID/AZURE_CLIENT_SECRET (or AZURE_FEDERATED_TOKEN_FILE), enable managed identity, run `az login`, or provide AZURE_FOUNDRY_ACCESS_TOKEN / model.api_key."
+        "No Azure Entra ID credential available. Set AZURE_TENANT_ID/AZURE_CLIENT_ID/AZURE_CLIENT_SECRET, AZURE_CLIENT_CERTIFICATE_PATH, or AZURE_FEDERATED_TOKEN_FILE, enable managed identity, run `az login`/`azd auth login`, or provide AZURE_FOUNDRY_ACCESS_TOKEN / model.api_key."
             .to_owned(),
     )
 }
@@ -566,6 +783,8 @@ mod tests {
     use super::*;
     use crate::native::test_support::{MapEnv, ScriptedHttp, ok_json, status};
     use serde_json::json;
+
+    const TEST_CERT_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIEuwIBADANBgkqhkiG9w0BAQEFAASCBKUwggShAgEAAoIBAQDnbhU/fY6YEv7A\n8723iUJhONygQh6rk3RJ7z5354MJtdgr9hUKYnOYaAcHw6wNuXV1YMMQLELjpWRV\nHZPCS7c03pGiB8joye+mn7ZYHNOfectXO7u6zLzr4RruXESrGGY7UOKO+0g1hWL2\nMqCDvlTXeocgMsKZrgdv8IxY42KefxgGVzEvtaKAAortWc9TQfqGJMUr6AltVLKL\nKuGrKUYOi9HQNYeaTmNhzfb4KUdo2VAncfGyb9ktjSbf2HCyki0tgeS44yHchBDO\nKlHF7X/17iLjyOaKuQz9i0AUSn7MeaO5LJPlyhAUjHllL/Cw0RozZZonKnUNhzBq\npxphQidBAgMBAAECgf86pcr8q/TW1Pl6LEqHmGEaAi7m7dqX4GY31kkeWaz7aPm/\nKj1qxEhG9xXRAeU4FSeO91Z3YsAQsHkcmMI5GrbyzvRY+2AOnh39O7wZ2DRI1bSS\nBrEsRXYa0JDilr9QHH7LyVOgqE1EQukxOuMyf6lAceyMXFC0YUXBOFRYskbrow4e\n7O+1CsPTJCJfXlhS8ESD6eZ7KXDZ5p9ySkF83bbfh9JC/stLrhecaqdpPr1NwNNm\nBCG682bchziSydxFQlZeazD1CdfYVhdKVrazGjsYx87jfJC09QO/B0zg9Ao25/VD\nWjrBmCv5UAyNO+sfwO7aTdj7nxnEkMeWWw4zdwkCgYEA/NUTEAxa+ryvj0InWG9k\nXglcfu4HMhCEfJdoQG5PHT6BB8iC9MwQ+VreUBvS/rO+C3ZLz7Bh7tK6yXw2YIbd\nhIj2WYGcWfcL3VG65k/p0+417+m7hIn/ebcOuP+zIEOplpzsK7A0U9jKi0DvbWhv\nClBu92tsLPrfUVilTPmTnVkCgYEA6lRdD1mykJy6PDs3hmhrTrwwrzouGOoEGu6t\nm7O9Pw053hY7enmAckAec7+iJQAcPLHF1BZyBL68VhUq9M7+tu9++bOoPzsU0NQE\n3EPvOsgLcPP05ul0I32PlMOu35lNpNvjtDwy3/i8af2lv4bXO13VyJFx/Yjf6k4k\nwNmLFCkCgYAPQAbrU+N09kacnH/lDKsAJQ5oNZFHismC/lryb/Tjra54urZzb4+i\nisGYEWWTqWHQLS17dIcjsaBEoPJith/Ma7p4QaIdpxIXImPkmnNfLiIgu3dtEinP\nvKPtsraqPoqPJB32sKUnXY8yAROwBLmV5K4czGT0/ZjUvkUSNIeb2QKBgQCJSFGY\n26kElf15qgu2n9g2MYSoNAKrr/YlvS1SqfO2S85aMVY5Q5Of27a7g0rAOJdSa6gF\nv/yekQwPtqkK8XZCwH74VWu9V6SzT3NlhBtUqbwiOZqB6cWTwUzsD9SUxOC7M+Ps\nRNRdaQEha2u+kIXqDuhfb+6DZbwhLhTUMt8LOQKBgBVzJfHLvWARpmiMWSVx+52Z\n2kwtX2IjQNvyZADXvYEmgOsGaRwTvXhUB5LwmzpRYxxWghZudp/wS9qBg+jwJ2BG\nmKPjXqduwkr7ZhgdR0D6qPL3Ern1mHy/9syMyp9Iwl3OuqxjEUjfle+o5QQRczUs\nX6q1EvdjcteWF3Wx5yIN\n-----END PRIVATE KEY-----\n";
 
     fn native(auth_mode: &str) -> NativeConfig {
         NativeConfig {
@@ -701,6 +920,136 @@ mod tests {
         assert_eq!(token, "cli-jwt");
         let again = resolve_azure_bearer_token_with(&env, &http, &native, None, 501).unwrap();
         assert_eq!(again, "cli-jwt");
+    }
+
+    #[test]
+    fn client_certificate_chain_mints_jwt_assertion_and_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_file = dir.path().join("cert.pem");
+        let cert_der = b"test-certificate-der";
+        let cert_b64 = base64::engine::general_purpose::STANDARD.encode(cert_der);
+        std::fs::write(
+            &cert_file,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{cert_b64}\n-----END CERTIFICATE-----\n{}",
+                TEST_CERT_PRIVATE_KEY
+            ),
+        )
+        .unwrap();
+        let env = MapEnv::new(&[
+            ("AZURE_TENANT_ID", "tenant"),
+            ("AZURE_CLIENT_ID", "client"),
+            ("AZURE_CLIENT_CERTIFICATE_PATH", cert_file.to_str().unwrap()),
+            ("AZURE_AUTHORITY_HOST", "http://127.0.0.1:13"),
+        ]);
+        let http = ScriptedHttp::new(vec![
+            ok_json(json!({"access_token": "cert-jwt", "expires_in": 3600})),
+            Err("should be cached".to_owned()),
+        ]);
+        let native = native("entra_id");
+        let token = resolve_azure_bearer_token_with(&env, &http, &native, None, 700).unwrap();
+        assert_eq!(token, "cert-jwt");
+        let requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].1,
+            "http://127.0.0.1:13/tenant/oauth2/v2.0/token"
+        );
+        let body = String::from_utf8(requests[0].3.clone().unwrap()).unwrap();
+        assert!(body.contains("grant_type=client_credentials"));
+        assert!(body.contains("client_id=client"));
+        assert!(body.contains(
+            "client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer"
+        ));
+        let assertion = body
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("client_assertion="))
+            .expect("client_assertion");
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header: Value =
+            serde_json::from_slice(&engine.decode(assertion.split('.').next().unwrap()).unwrap())
+                .unwrap();
+        let claims: Value =
+            serde_json::from_slice(&engine.decode(assertion.split('.').nth(1).unwrap()).unwrap())
+                .unwrap();
+        let thumbprint = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, cert_der);
+        assert_eq!(header["alg"], "RS256");
+        assert_eq!(header["x5t"], engine.encode(thumbprint.as_ref()));
+        assert_eq!(
+            claims["aud"],
+            "http://127.0.0.1:13/tenant/oauth2/v2.0/token"
+        );
+        assert_eq!(claims["iss"], "client");
+        assert_eq!(claims["sub"], "client");
+        assert_eq!(claims["exp"].as_i64(), Some(1300));
+        assert!(
+            assertion
+                .split('.')
+                .nth(2)
+                .is_some_and(|sig| !sig.is_empty())
+        );
+        let again = resolve_azure_bearer_token_with(&env, &http, &native, None, 701).unwrap();
+        assert_eq!(again, "cert-jwt");
+        assert_eq!(http.requests().len(), 1);
+
+        // Missing file and password-protected keys fail closed without leaking paths/secrets.
+        let missing = MapEnv::new(&[
+            ("AZURE_TENANT_ID", "tenant"),
+            ("AZURE_CLIENT_ID", "client"),
+            (
+                "AZURE_CLIENT_CERTIFICATE_PATH",
+                dir.path().join("missing.pem").to_str().unwrap(),
+            ),
+        ]);
+        let error = resolve_azure_bearer_token_with(
+            &missing,
+            &ScriptedHttp::new(Vec::new()),
+            &native,
+            None,
+            702,
+        )
+        .unwrap_err();
+        assert!(!error.contains("missing.pem"));
+        assert!(error.contains("No Azure Entra ID credential"));
+        let locked = MapEnv::new(&[
+            ("AZURE_TENANT_ID", "tenant"),
+            ("AZURE_CLIENT_ID", "client"),
+            ("AZURE_CLIENT_CERTIFICATE_PATH", cert_file.to_str().unwrap()),
+            ("AZURE_CLIENT_CERTIFICATE_PASSWORD", "secret-password"),
+        ]);
+        let error = client_certificate_token(&locked, &ScriptedHttp::new(Vec::new()), &native, 703)
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("password-protected"));
+        assert!(!error.contains("secret-password"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn azd_cli_token_is_parsed_and_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("azd");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"token\":\"azd-jwt\",\"expiresOn\":\"2099-01-01T00:00:00Z\"}'\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).unwrap();
+        }
+        let env = MapEnv::new(&[
+            ("AZD_CLI_PATH", script.to_str().unwrap()),
+            ("AZURE_TENANT_ID", "tenant"),
+        ]);
+        let http = ScriptedHttp::new(Vec::new());
+        let native = native("entra_id");
+        let token = resolve_azure_bearer_token_with(&env, &http, &native, None, 800).unwrap();
+        assert_eq!(token, "azd-jwt");
+        let again = resolve_azure_bearer_token_with(&env, &http, &native, None, 801).unwrap();
+        assert_eq!(again, "azd-jwt");
     }
 
     #[test]

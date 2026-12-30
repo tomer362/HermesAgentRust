@@ -22,7 +22,78 @@ fn endpoints_cover_v1_anthropic_and_models_url_overrides() {
         models_endpoint("openrouter", "https://ignored.example/v1", "k"),
         Some("https://openrouter.ai/api/v1/models".to_owned())
     );
+    assert_eq!(
+        models_endpoint("commandcode", "http://127.0.0.1:9/provider/v1", "k"),
+        Some("http://127.0.0.1:9/provider/v1/models".to_owned())
+    );
+    assert_eq!(
+        models_endpoint(
+            "commandcode-anthropic",
+            "http://127.0.0.1:9/provider/v1",
+            "k"
+        ),
+        Some("http://127.0.0.1:9/provider/v1/models".to_owned())
+    );
+    assert_eq!(
+        models_endpoint("commandcode", "https://api.commandcode.ai/provider/v1", "k"),
+        Some("https://api.commandcode.ai/provider/v1/models".to_owned())
+    );
+    assert_eq!(
+        models_endpoint("kimi-coding", "https://api.kimi.com/coding", "k"),
+        Some("https://api.kimi.com/coding/v1/models".to_owned())
+    );
+    assert_eq!(
+        models_endpoint("kimi-coding", "https://api.kimi.com/coding/v1", "k"),
+        Some("https://api.kimi.com/coding/v1/models".to_owned())
+    );
+    assert_eq!(
+        models_endpoint("kimi-coding", "https://api.moonshot.ai/v1", "k"),
+        Some("https://api.moonshot.ai/v1/models".to_owned())
+    );
     assert_eq!(models_endpoint("deepseek", "", "k"), None);
+}
+
+#[test]
+fn provider_specific_live_filters_match_upstream_profiles() {
+    assert_eq!(
+        filter_models_for_provider(
+            "meta-ai",
+            "https://api.meta.ai/v1",
+            vec![
+                "muse-spark-1.2".to_owned(),
+                "muse-image-1".to_owned(),
+                "muse-voice-1".to_owned()
+            ]
+        ),
+        ["muse-spark-1.2"]
+    );
+    assert_eq!(
+        filter_models_for_provider(
+            "commandcode-anthropic",
+            "https://api.commandcode.ai/provider/v1",
+            vec![
+                "claude-sonnet-4-6".to_owned(),
+                "deepseek/deepseek-v4-pro".to_owned()
+            ]
+        ),
+        ["claude-sonnet-4-6"]
+    );
+    assert_eq!(
+        filter_models_for_provider(
+            "kimi-coding",
+            "https://api.moonshot.ai/v1",
+            vec!["kimi-k2".to_owned(), "k3".to_owned()]
+        ),
+        ["kimi-k2"]
+    );
+    assert_eq!(
+        filter_models_for_provider(
+            "kimi-coding",
+            "https://api.kimi.com/coding",
+            vec!["kimi-k2".to_owned(), "k3".to_owned()]
+        ),
+        ["kimi-k2", "k3"]
+    );
 }
 
 #[test]
@@ -251,4 +322,82 @@ async fn provider_model_ids_uses_injected_probe_and_caches_without_network() {
     let fallback = provider_model_ids_with_probe(root.path(), "deepseek", true, &failing).await;
     assert_eq!(fallback.source, CatalogSource::Cache);
     assert_eq!(fallback.error.as_deref(), Some("offline"));
+}
+#[derive(Clone)]
+struct PageSeen(Arc<Mutex<Vec<(String, String, String)>>>);
+
+async fn anthropic_models(
+    State(seen): State<PageSeen>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::BTreeMap<String, String>>,
+) -> impl IntoResponse {
+    let after = query.get("after_id").cloned().unwrap_or_default();
+    let api_key = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let version = headers
+        .get("anthropic-version")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    seen.0.lock().unwrap().push((after, api_key, version));
+    if query.contains_key("after_id") {
+        Json(json!({"data": [{"id": "claude-opus-5"}], "has_more": false}))
+    } else {
+        Json(
+            json!({"data": [{"id": "claude-sonnet-5"}], "has_more": true, "last_id": "claude-sonnet-5"}),
+        )
+    }
+}
+
+#[tokio::test]
+async fn anthropic_live_listing_follows_cursor_pages_with_anthropic_headers() {
+    let seen = PageSeen(Arc::new(Mutex::new(Vec::new())));
+    let app = Router::new()
+        .route("/v1/models", get(anthropic_models))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ids = fetch_api_models("anthropic", &format!("http://{address}"), "secret-key", 2.0)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["claude-sonnet-5", "claude-opus-5"]);
+    let seen = seen.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, "");
+    assert_eq!(seen[1].0, "claude-sonnet-5");
+    assert!(
+        seen.iter()
+            .all(|(_, key, version)| { key == "secret-key" && version == "2023-06-01" })
+    );
+}
+
+async fn router_models() -> Json<Value> {
+    Json(json!({"data": [
+        {"id": "grok-4.6", "router": {"capabilities": {"reasoning": {
+            "supported": true, "efforts": [{"value": "low"}, {"value": "high"}]
+        }}}},
+        {"id": "plain"}
+    ]}))
+}
+
+#[tokio::test]
+async fn router_live_listing_seeds_catalog_declared_efforts() {
+    crate::request_policy::clear_router_efforts();
+    let app = Router::new().route("/v1/models", get(router_models));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ids = fetch_api_models("router", &format!("http://{address}/v1"), "router-key", 2.0)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["grok-4.6", "plain"]);
+    assert_eq!(
+        crate::request_policy::router_supported_efforts("grok-4.6").unwrap(),
+        vec!["low", "high"]
+    );
+    crate::request_policy::clear_router_efforts();
 }

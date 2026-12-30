@@ -430,7 +430,7 @@ pub(crate) fn any_provider_configured(root: &Path) -> bool {
     false
 }
 
-fn resolve_profile_root(current: &Path, requested: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_profile_root(current: &Path, requested: &str) -> Option<PathBuf> {
     let requested = requested.trim();
     if requested.is_empty() {
         return Some(current.to_path_buf());
@@ -450,6 +450,21 @@ fn resolve_profile_root(current: &Path, requested: &str) -> Option<PathBuf> {
     let profiles = Profiles::at(current.to_path_buf()).ok()?;
     let details = profiles.show_details(requested).ok()?;
     Some(details.path)
+}
+
+/// Whether `requested` names the profile home `current` (empty matches the focused profile).
+pub(crate) fn profile_matches(current: &Path, requested: &str) -> bool {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return true;
+    }
+    let Some(root) = resolve_profile_root(current, requested) else {
+        return false;
+    };
+    match (fs::canonicalize(current), fs::canonicalize(&root)) {
+        (Ok(current), Ok(root)) => current == root,
+        _ => root == current,
+    }
 }
 
 fn requested_profile(params: &Map<String, Value>) -> String {
@@ -685,4 +700,161 @@ pub(crate) fn setup_runtime_check(profile_root: &Path, params: &Map<String, Valu
         "",
         "No Hermes provider is configured.".to_owned(),
     )
+}
+
+// ── system.battery ────────────────────────────────────────────────────────────────────────────
+
+/// One host battery reading (`agent/battery.py::BatteryStatus`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatteryReading {
+    pub available: bool,
+    pub percent: Option<u8>,
+    pub plugged: Option<bool>,
+}
+
+impl BatteryReading {
+    pub const UNAVAILABLE: Self = Self {
+        available: false,
+        percent: None,
+        plugged: None,
+    };
+
+    pub fn category(&self) -> &'static str {
+        if !self.available || self.percent.is_none() {
+            return "dim";
+        }
+        if self.plugged == Some(true) {
+            return "good";
+        }
+        match self.percent.unwrap_or(100) {
+            0..=10 => "critical",
+            11..=20 => "bad",
+            21..=50 => "warn",
+            _ => "good",
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "available": self.available,
+            "percent": self.percent,
+            "plugged": self.plugged,
+            "category": self.category(),
+        })
+    }
+}
+
+/// Injectable host battery source for `system.battery`.
+pub trait BatteryBackend: Send + Sync {
+    fn read(&self) -> BatteryReading {
+        BatteryReading::UNAVAILABLE
+    }
+}
+
+pub(crate) struct LocalBatteryBackend;
+
+impl BatteryBackend for LocalBatteryBackend {
+    fn read(&self) -> BatteryReading {
+        read_local_battery().unwrap_or(BatteryReading::UNAVAILABLE)
+    }
+}
+
+fn parse_percent(raw: &str) -> Option<u8> {
+    let value = raw
+        .trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    value
+        .is_finite()
+        .then(|| value.round().clamp(0.0, 100.0) as u8)
+}
+
+fn read_local_battery() -> Option<BatteryReading> {
+    match std::env::consts::OS {
+        "macos" => {
+            let output = Command::new("pmset")
+                .args(["-g", "batt"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut percent = None;
+            let mut status = String::new();
+            for line in text.lines() {
+                if let Some(index) = line.find('%') {
+                    let start = line[..index]
+                        .rfind(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+                        .map_or(0, |at| at + 1);
+                    percent = parse_percent(&line[start..=index]);
+                    let mut fields = line[index + 1..].split(';');
+                    status = fields.next().unwrap_or("").trim().to_ascii_lowercase();
+                    break;
+                }
+            }
+            let percent = percent?;
+            let from_ac = text.to_ascii_lowercase().contains("'ac power'");
+            let plugged = if status.contains("discharg") {
+                Some(false)
+            } else if status.contains("charg")
+                || status.contains("finishing")
+                || status.contains("ac attached")
+                || from_ac
+            {
+                Some(true)
+            } else {
+                None
+            };
+            Some(BatteryReading {
+                available: true,
+                percent: Some(percent),
+                plugged,
+            })
+        }
+        "linux" => {
+            let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let kind = fs::read_to_string(path.join("type")).unwrap_or_default();
+                if kind.trim() != "Battery" {
+                    continue;
+                }
+                let Some(percent) = fs::read_to_string(path.join("capacity"))
+                    .ok()
+                    .and_then(|raw| parse_percent(raw.trim()))
+                else {
+                    continue;
+                };
+                let status = fs::read_to_string(path.join("status"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let plugged = if status.contains("discharg") {
+                    Some(false)
+                } else if status.contains("charg") || status == "full" {
+                    Some(true)
+                } else {
+                    None
+                };
+                return Some(BatteryReading {
+                    available: true,
+                    percent: Some(percent),
+                    plugged,
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn system_battery(backend: &dyn BatteryBackend) -> Value {
+    let reading = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.read()))
+        .unwrap_or(BatteryReading::UNAVAILABLE);
+    reading.to_json()
 }
