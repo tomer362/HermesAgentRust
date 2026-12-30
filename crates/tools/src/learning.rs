@@ -1633,7 +1633,7 @@ mod tests {
             nodes[1]["id"]
                 .as_str()
                 .unwrap()
-                .starts_with("memory:memory:1:")
+                .starts_with("memory:memory:0:")
         );
         let detail = node_detail(root, "learned").unwrap();
         assert_eq!(detail["kind"], "skill");
