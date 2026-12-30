@@ -1318,6 +1318,9 @@ mod tests {
         let win_env = RealProfileEnv {
             home: temp.path().join("home"),
             local_appdata: Some(local),
+            program_files: None,
+            program_files_x86: None,
+            path: None,
             ..RealProfileEnv::default()
         };
         assert_eq!(
