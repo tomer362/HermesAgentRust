@@ -1936,26 +1936,46 @@ mod tests {
             server.abort();
         }
 
+        fn vault_fake_evaluate(expression: &str) -> Value {
+            if expression == "window.location.href" {
+                return json!("https://example.com/login");
+            }
+            if expression.contains("elements.forEach") {
+                return json!(json!([
+                    {"autocomplete": "username", "formIndex": 0, "index": 0, "label": "", "name": "user", "type": "text"},
+                    {"autocomplete": "current-password", "formIndex": 0, "index": 1, "label": "", "name": "pw", "type": "password"}
+                ]).to_string());
+            }
+            if expression.contains("iframe, frame, object, embed") {
+                return json!(false);
+            }
+            if expression.contains("let filled = 0") {
+                return json!({"filled": expression.matches("\"index\":").count()});
+            }
+            if expression.contains("let landed = 0;") {
+                return json!({
+                    "landed": expression.matches("\"index\":").count(),
+                    "reverted": 0,
+                    "missing": []
+                });
+            }
+            if expression.contains("refused: \"focus_lost\"") {
+                return json!({"focused": 0});
+            }
+            if expression.contains("unstamped") {
+                return json!({"unstamped": true});
+            }
+            json!(null)
+        }
+
         #[tokio::test]
         async fn browser_vault_enforces_exact_origin_and_fills_login() {
             let (endpoint, server) = spawn(Arc::new(|message| {
                 let method = message["method"].as_str().unwrap_or("");
                 if method == "Runtime.evaluate" {
                     let expression = message["params"]["expression"].as_str().unwrap_or("");
-                    if expression == "window.location.href" {
-                        return (
-                            json!({"result": {"result": {"value": "https://example.com/login"}}}),
-                            Vec::new(),
-                        );
-                    }
-                    if expression.contains("setValue") {
-                        return (
-                            json!({"result": {"result": {"value": "{\"origin\":\"https://example.com\",\"filled_fields\":[\"identifier\",\"password\"],\"identifier_filled\":true}"}}}),
-                            Vec::new(),
-                        );
-                    }
                     return (
-                        json!({"result": {"result": {"value": "https://evil.example/"}}}),
+                        json!({"result": {"result": {"value": vault_fake_evaluate(expression)}}}),
                         Vec::new(),
                     );
                 }
@@ -2143,14 +2163,8 @@ mod tests {
                 let method = message["method"].as_str().unwrap_or("");
                 if method == "Runtime.evaluate" {
                     let expression = message["params"]["expression"].as_str().unwrap_or("");
-                    if expression == "window.location.href" {
-                        return (
-                            json!({"result": {"result": {"value": "https://example.com/login"}}}),
-                            Vec::new(),
-                        );
-                    }
                     return (
-                        json!({"result": {"result": {"value": "{\"origin\":\"https://example.com\",\"filled_fields\":[\"identifier\",\"password\"],\"identifier_filled\":true}"}}}),
+                        json!({"result": {"result": {"value": vault_fake_evaluate(expression)}}}),
                         Vec::new(),
                     );
                 }

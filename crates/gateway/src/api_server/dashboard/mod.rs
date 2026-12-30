@@ -874,9 +874,9 @@ impl DashboardState {
         self.completed_callback_at(state, now)
     }
 
-    fn login_rate_limited(&self, ip: &str) -> bool {
-        let now = Instant::now();
+    fn login_rate_limited_at(&self, ip: &str, now: Instant) -> bool {
         let cutoff = now.checked_sub(PW_RATE_WINDOW).unwrap_or(now);
+        let key = if ip.is_empty() { "_unknown_" } else { ip };
         let mut buckets = self
             .login_attempts
             .lock()
@@ -888,7 +888,7 @@ impl DashboardState {
             !bucket.is_empty()
         });
         if buckets.len() >= PW_RATE_MAX_BUCKETS
-            && !buckets.contains_key(ip)
+            && !buckets.contains_key(key)
             && let Some(oldest) = buckets
                 .iter()
                 .min_by_key(|(_, bucket)| bucket.front().copied())
@@ -896,12 +896,16 @@ impl DashboardState {
         {
             buckets.remove(&oldest);
         }
-        let bucket = buckets.entry(ip.to_owned()).or_default();
+        let bucket = buckets.entry(key.to_owned()).or_default();
         if bucket.len() >= PW_RATE_MAX_ATTEMPTS {
             return true;
         }
         bucket.push_back(now);
         false
+    }
+
+    fn login_rate_limited(&self, ip: &str) -> bool {
+        self.login_rate_limited_at(ip, Instant::now())
     }
 
     #[allow(dead_code)]

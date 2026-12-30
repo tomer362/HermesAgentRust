@@ -137,9 +137,36 @@ file-write refusals are unchanged when no new option/config is used.
     (gateway.log) apply the active profile root's own policy (`security.redact_secrets: false`
     opt-out, profile `.env` override), giving routed profiles independent log policies.
   - **Dashboard auth audit depth**: UTC RFC3339 timestamps, bounded `log_with_limits` seam,
-    nested value bounding/token-key dropping, pre-append cap-crossing rotation with three
-    bounded backups, and `session_verify_failure` audit rows alongside `session_rejected` for
-    expired/unverifiable cookie sessions.
+    nested value bounding/token-key dropping (top-level and nested token-like keys),
+    pre-append cap-crossing rotation with three bounded backups, and `session_verify_failure`
+    audit rows alongside `session_rejected` for expired/unverifiable cookie sessions. The login
+    rate limiter exposes an injectable-clock `login_rate_limited_at` seam, shares one bucket for
+    empty client IPs, expires attempts on the sliding window, and caps buckets.
+  - **Approval-display and structured redaction hardening**:
+    `redact_approval_display` / `sanitize_command_for_display`
+    (`crates/tools/src/redact/approval.rs`, port of `agent/redact_approval_display.py`) escape
+    controls/format/private-use/separator/blank glyphs, collapse 4+ repeated hidden glyphs and
+    padding/blank-line runs while preserving indentation, and have a lighter prose mode. Gateway
+    approval text/cards and dashboard/RPC approval events render redacted + sanitized command and
+    description copies while execution keeps the raw command.
+    `redact_structured` (`crates/tools/src/redact/structured.rs`, port of
+    `agent/redact_structured.py`) walks JSON-shaped values with key context, reaches a fixed
+    point of forced redaction, falls back to a hard mask, then a content-free
+    `[redaction-unverified]` sentinel; mapping keys are scrubbed too.
+  - **Pre-truncation capture redaction** (`crates/tools/src/terminal.rs`): terminal capture is
+    ANSI-stripped and redacted before the 40/60 head/tail cut, so an opaque registered secret
+    crossing the final truncation boundary is not emitted as two unmatchable fragments.
+  - **Plugin host capability probing and unload cleanup** (`crates/tools/src/plugins/`):
+    `ctx.has_capability` probes host config (`granted_capabilities`, deprecated legacy
+    `allow_*` paths, bundled `tools.override` trust; unknown/error fail closed);
+    `ctx.redact_text` now applies `file_read` + `secret_file` + strict URL-credential options like
+    upstream and fails closed to `[redaction-unavailable]` on host errors. `PluginHost::unload_plugin`
+    runs worker `on_unload` callbacks, drops all host registrations and removes that plugin's
+    redaction patterns; plugin reloads/restarts and shutdown also clear stale patterns before
+    re-registering.
+  - **Startup posture logging** (`crates/cli/src/security_posture.rs`): once-per-process
+    `log_startup_security_warnings`/`emit_startup_warnings` (force override for tests) now wired
+    into gateway boot through `gateway.log` warnings without blocking startup.
   - **Static plugin isolation audit** (`crates/tools/src/plugins/isolation.rs`, port of
     `hermes_cli/plugin_isolation_audit.py`): host/in_process/portable verdict without importing
     code, manifest `kind: platform`, dashboard streaming markers vs buffered note, Hermes-module
@@ -160,14 +187,17 @@ file-write refusals are unchanged when no new option/config is used.
   Telegram escapes/identity, Azure/SAS, header references/JSON, modes/credential stores,
   cookie/field-dump/leak shapes, dotted/nested JSON, weak vs strong keys, egress/log/derived
   scrubs, read-file refusals, terminal policy and protected instruction patterns.
-- Unit tests in `crates/tools/src/redact/{references,control_split,egress,debug,plugin_patterns}.rs`
-  (debug strict cases; plugin registry validation/lookahead/reset/builtin dedupe),
-  `crates/tools/src/plugins/isolation.rs` (portable/host/in_process, unsupported ctx, registry
-  calls, monkeypatch/setattr, platform/dashboard/model-provider cases),
-  `crates/config/src/{vault,redaction}.rs` (scoped exact values, env/config precedence),
-  `crates/cli/src/{security_posture,logs_cmd}.rs` (root/sshd/mount/network evaluators and
-  per-profile log opt-out/URL strictness), `crates/gateway/src/api_server/dashboard/audit.rs`
-  (nested bounding, UTC timestamp, cap-crossing rotation, three backups).
+- Unit tests in `crates/tools/src/redact/{references,control_split,egress,debug,plugin_patterns,approval,structured}.rs`
+  (debug strict cases; plugin registry validation/lookahead/reset/builtin dedupe; approval hidden
+  glyph/padding/blank-line/prose/secret cases; structured fixed-point/hard-fallback/sentinel
+  cases), `crates/tools/src/plugins/isolation.rs` (portable/host/in_process, unsupported ctx,
+  registry calls, monkeypatch/setattr, platform/dashboard/model-provider cases),
+  `crates/tools/tests/plugins_host.rs` (worker `has_capability`, upstream `redact_text` options,
+  unload pattern cleanup), `crates/config/src/{vault,redaction}.rs` (scoped exact values, env/config
+  precedence), `crates/cli/src/{security_posture,logs_cmd}.rs` (root/sshd/mount/network evaluators,
+  startup warning idempotency and per-profile log opt-out/URL strictness),
+  `crates/gateway/src/api_server/dashboard/{audit.rs,tests.rs}` (nested token-key dropping,
+  UTC timestamp, cap-crossing rotation, three backups, injectable-clock login rate limiter).
 - CLI integration tests: `security_cli` (posture warnings in JSON/text), `doctor_cli`
   (posture advisories keep doctor passing), `approvals_test` (imported `command_allowlist` and
   saved `terminal` store grants, no store creation on read-only dry-run, hardline unchanged),
@@ -195,7 +225,13 @@ file-write refusals are unchanged when no new option/config is used.
   start; the Python venv scan stays not applicable to the standalone Rust binary.
 - Plugin static isolation audit is line-based (no Python AST): it is conservative for the
   documented rules, may miss non-`ctx` aliases or unusual multiline expressions, and does not
-  flag unparseable Python files the way upstream's `SyntaxError` note does. Provider object
-  proxy/unload cleanup of redaction patterns and Python worker capability probing remain gaps.
+  flag unparseable Python files the way upstream's `SyntaxError` note does. Python worker
+  `ctx.has_capability` probing and plugin unload/reload redaction-pattern cleanup are ported;
+  plugin provider objects are still bounded worker-side descriptors without live class/ABC
+  adaptation, and the host still has no full in-process Python plugin runtime.
+- Startup security posture warnings are logged once on gateway boot (via `gateway.log`), plus
+  surfaced by `doctor`/`security audit`; other long-running CLI/TUI/ACP entry points do not yet
+  call the once-per-process logger, and the exact upstream logger name/format is not used for
+  stderr verbosity routing.
 - Protected-instruction writes remain hard-denied/extra-pattern denied rather than prompting per
   operation; ordinary workspace writes stay fail-closed as in the prior slice.

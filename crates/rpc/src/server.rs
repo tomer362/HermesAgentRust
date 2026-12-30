@@ -8231,9 +8231,11 @@ impl PromptClient for RpcPromptClient {
         } else {
             vec!["once", "session", "deny"]
         };
+        let display =
+            hermes_tools::redact::redact_approval_display(request.description, true, false);
         let params = json!({
-            "command": request.description,
-            "description": request.description,
+            "command": display.clone(),
+            "description": display,
             "choices": choices,
             "allow_session": allow_session,
             "allow_permanent": allow_permanent,

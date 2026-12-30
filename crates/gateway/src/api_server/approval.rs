@@ -69,11 +69,13 @@ impl ApprovalPrompt for SsePrompt {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64();
+        let display =
+            hermes_tools::redact::redact_approval_display(request.description, true, false);
         let event = json!({
-            "command": request.description,
+            "command": display.clone(),
             "pattern_key": pattern_key,
             "pattern_keys": [pattern_key],
-            "description": request.description,
+            "description": display,
             "allow_permanent": allow_permanent,
             "allow_session": allow_session,
             "request_id": request_id,

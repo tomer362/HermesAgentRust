@@ -4,14 +4,17 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+mod approval;
 mod control_split;
 mod debug;
 mod egress;
 mod plugin_patterns;
 mod provider_tokens;
 mod references;
+mod structured;
 mod text;
 
+pub use approval::{redact_approval_display, sanitize_command_for_display};
 pub use debug::redact_debug_support_text;
 pub use egress::{
     REDACTION_UNAVAILABLE, command_reads_secret_file, is_env_dump_command, redact_derived_text,
@@ -20,6 +23,7 @@ pub use egress::{
 pub use plugin_patterns::{
     register_redaction_patterns, reset_plugin_redaction_patterns, unregister_redaction_patterns,
 };
+pub use structured::{redact_structured, redact_structured_with};
 pub use text::{
     RedactOptions, is_secret_field_name, redact_code_output, redact_file_text,
     redact_sensitive_text, redact_sensitive_text_full, redact_sensitive_text_options,
