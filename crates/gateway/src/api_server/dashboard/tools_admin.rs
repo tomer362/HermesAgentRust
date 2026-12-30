@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 
 use super::super::GatewayState;
 use super::{json_error, read_config, state_write_lock};
+use hermes_config::credentials::ProfileEnv;
 use hermes_config::document;
+use hermes_config::env_file;
 use hermes_config::toolsets::toolset_allowed_for_platform;
 use hermes_tools::registry::{TOOLSETS, Toolset};
 use hermes_tools::toolset_scope::DisabledToolsets;
@@ -264,4 +266,512 @@ pub(super) async fn select_terminal_backend(
             "Failed to save terminal backend",
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Toolset provider/config/model/env/post-setup routes
+// ---------------------------------------------------------------------------
+
+fn parse_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Response> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(object)) => Ok(object),
+        Ok(_) => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object",
+        )),
+        Err(_) => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid JSON in request body",
+        )),
+    }
+}
+
+fn known_toolset(name: &str) -> bool {
+    Toolset::from_name(name).is_some()
+}
+
+fn resolve_target_scope(
+    state: &GatewayState,
+    query: &std::collections::HashMap<String, String>,
+    body: Option<&serde_json::Map<String, Value>>,
+) -> Result<super::scope::ProfileScope, Response> {
+    let requested = body
+        .and_then(|body| body.get("profile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .get("profile")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        });
+    super::scope::resolve_requested(state, requested.as_deref(), true)
+        .map_err(|error| json_error(error.status(), error.detail()))
+}
+
+fn env_is_set(root: &std::path::Path, key: &str) -> bool {
+    ProfileEnv::load(root)
+        .resolve(key, |name| std::env::var(name).ok())
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn toolset_config_payload(root: &std::path::Path, name: &str) -> Result<Value, Response> {
+    if !known_toolset(name) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown toolset: {name}"),
+        ));
+    }
+    let category = hermes_tools::post_setup::category(name);
+    let mut providers = Vec::new();
+    let mut active_provider = None;
+    if let Some(category) = category {
+        for provider in category.providers {
+            let env_vars: Vec<Value> = provider
+                .env
+                .iter()
+                .map(|prompt| {
+                    json!({
+                        "key": prompt.key,
+                        "prompt": prompt.label,
+                        "url": prompt.url,
+                        "default": null,
+                        "is_set": env_is_set(root, prompt.key),
+                    })
+                })
+                .collect();
+            let is_active = hermes_tools::post_setup::provider_active(root, provider);
+            if is_active && active_provider.is_none() {
+                active_provider = Some(provider.name.to_owned());
+            }
+            let env_ready = hermes_tools::post_setup::provider_env_ready(root, provider, &|key| {
+                std::env::var(key).ok()
+            });
+            let status = if !provider.env.is_empty() {
+                if env_ready { "ready" } else { "needs_keys" }
+            } else if provider.post_setup == Some("cua_driver") {
+                if hermes_tools::post_setup::cua_driver_installed(root, &|key| {
+                    std::env::var(key).ok()
+                }) {
+                    "ready"
+                } else {
+                    "needs_setup"
+                }
+            } else if provider.post_setup.is_some() {
+                if is_active { "ready" } else { "needs_setup" }
+            } else {
+                "ready"
+            };
+            providers.push(json!({
+                "name": provider.name,
+                "badge": provider.badge,
+                "tag": provider.tag,
+                "env_vars": env_vars,
+                "post_setup": provider.post_setup,
+                "requires_nous_auth": false,
+                "managed_nous_feature": null,
+                "is_active": is_active,
+                "status": status,
+            }));
+        }
+    }
+    Ok(json!({
+        "name": name,
+        "has_category": category.is_some(),
+        "providers": providers,
+        "active_provider": active_provider,
+    }))
+}
+
+/// `GET /api/tools/toolsets/{name}/config?profile=`.
+pub(super) async fn get_toolset_config(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let scope = match resolve_target_scope(&state, &query, None) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let root = scope.root;
+    let name_for_read = name.clone();
+    let result =
+        tokio::task::spawn_blocking(move || toolset_config_payload(&root, &name_for_read)).await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to read toolset config",
+        ),
+    }
+}
+
+/// `PUT /api/tools/toolsets/{name}/provider`.
+pub(super) async fn select_toolset_provider(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_object(&body) {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let scope = match resolve_target_scope(&state, &query, Some(&payload)) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    if !known_toolset(&name) {
+        return json_error(StatusCode::BAD_REQUEST, format!("Unknown toolset: {name}"));
+    }
+    let Some(provider) = payload.get("provider").and_then(Value::as_str) else {
+        return json_error(StatusCode::BAD_REQUEST, "provider is required");
+    };
+    let capability = match payload.get("capability") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.trim().to_owned()),
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "capability must be a string"),
+    };
+    if let Some(capability) = capability.as_deref() {
+        if name != "web" {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "capability selection is only supported for the web toolset",
+            );
+        }
+        if !matches!(capability, "search" | "extract") {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("Unknown capability: '{capability}' (expected 'search' or 'extract')"),
+            );
+        }
+    }
+    let Some(category) = hermes_tools::post_setup::category(&name) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown provider '{provider}' for toolset '{name}'"),
+        );
+    };
+    let Some(row) = category.providers.iter().find(|row| row.name == provider) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown provider '{provider}' for toolset '{name}'"),
+        );
+    };
+    let writes: Vec<(String, String)> = if let Some(capability) = capability.clone() {
+        let Some(backend) = row
+            .config
+            .iter()
+            .find(|(path, _)| *path == "web.backend")
+            .map(|(_, expected)| (*expected).to_owned())
+        else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("Provider '{provider}' has no web backend key"),
+            );
+        };
+        vec![(format!("web.{capability}_backend"), backend)]
+    } else {
+        row.config
+            .iter()
+            .map(|(path, expected)| ((*path).to_owned(), (*expected).to_owned()))
+            .collect()
+    };
+    let root = scope.root;
+    let result = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
+        let _guard = state_write_lock();
+        let mut raw = read_config(&root)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+        for (path, value) in &writes {
+            if hermes_config::managed::is_key_managed(path) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Cannot update '{path}': it is managed by your administrator ({}).",
+                        hermes_config::managed::managed_source("config.yaml")
+                    ),
+                ));
+            }
+            raw = document::set_text(&raw, path, &Value::String(value.clone()), false)
+                .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+        }
+        hermes_tools::profile_store::write_config(&root, &raw)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {
+            let mut response = json!({"ok": true, "name": name, "provider": provider});
+            if let Some(capability) = capability {
+                response["capability"] = json!(capability);
+            }
+            Json(response).into_response()
+        }
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save toolset provider",
+        ),
+    }
+}
+
+/// `PUT /api/tools/toolsets/{name}/env`.
+pub(super) async fn save_toolset_env(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_object(&body) {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let scope = match resolve_target_scope(&state, &query, Some(&payload)) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    if !known_toolset(&name) {
+        return json_error(StatusCode::BAD_REQUEST, format!("Unknown toolset: {name}"));
+    }
+    let env = match payload.get("env") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => return json_error(StatusCode::BAD_REQUEST, "env must be a mapping of strings"),
+    };
+    let mut values = Vec::with_capacity(env.len());
+    for (key, value) in &env {
+        let Some(text) = value.as_str() else {
+            return json_error(StatusCode::BAD_REQUEST, "env values must be strings");
+        };
+        values.push((key.clone(), text.to_owned()));
+    }
+    let root = scope.root;
+    let name_for_check = name.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let _guard = state_write_lock();
+        let category = hermes_tools::post_setup::category(&name_for_check);
+        let mut allowed: Vec<String> = category
+            .map(|category| {
+                category
+                    .providers
+                    .iter()
+                    .flat_map(|provider| provider.env.iter().map(|prompt| prompt.key.to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        allowed.sort();
+        allowed.dedup();
+        let mut unknown: Vec<String> = values
+            .iter()
+            .map(|(key, _)| key.clone())
+            .filter(|key| !allowed.contains(key))
+            .collect();
+        unknown.sort();
+        if !unknown.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Unknown env var(s) for toolset {name_for_check}: {}",
+                    unknown.join(", ")
+                ),
+            ));
+        }
+        let mut saved = Vec::new();
+        let mut skipped = Vec::new();
+        for (key, value) in &values {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                skipped.push(key.clone());
+                continue;
+            }
+            env_file::set_env_value(&root, key, trimmed)
+                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+            saved.push(key.clone());
+        }
+        let mut is_set = serde_json::Map::new();
+        for key in &allowed {
+            is_set.insert(key.clone(), json!(env_is_set(&root, key)));
+        }
+        Ok(json!({
+            "ok": true,
+            "name": name_for_check,
+            "saved": saved,
+            "skipped": skipped,
+            "is_set": Value::Object(is_set),
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save toolset env",
+        ),
+    }
+}
+
+fn no_models(name: &str) -> Value {
+    json!({
+        "name": name,
+        "has_models": false,
+        "models": [],
+        "current": null,
+        "default": null,
+    })
+}
+
+/// `GET /api/tools/toolsets/{name}/models`.
+pub(super) async fn get_toolset_models(Path(name): Path<String>) -> Json<Value> {
+    Json(no_models(&name))
+}
+
+/// `PUT /api/tools/toolsets/{name}/model`.
+pub(super) async fn select_toolset_model(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_object(&body) {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let _ = match resolve_target_scope(&state, &query, Some(&payload)) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    if !matches!(name.as_str(), "image_gen" | "video_gen") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Toolset has no model catalog: {name}"),
+        );
+    }
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if model.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "model is required");
+    }
+    json_error(
+        StatusCode::BAD_REQUEST,
+        format!("No model-capable backend is active for {name}"),
+    )
+}
+
+/// `POST /api/tools/toolsets/{name}/post-setup`.
+pub(super) async fn run_toolset_post_setup(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_object(&body) {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let scope = match resolve_target_scope(&state, &query, Some(&payload)) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    if !known_toolset(&name) {
+        return json_error(StatusCode::BAD_REQUEST, format!("Unknown toolset: {name}"));
+    }
+    let Some(key) = payload
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "key is required");
+    };
+    if !hermes_tools::post_setup::is_valid_post_setup_key(&key) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown post-setup key: {key}"),
+        );
+    }
+    let root = scope.root;
+    let key_for_run = key.clone();
+    state.dashboard.actions().begin("tools-post-setup");
+    let result = tokio::task::spawn_blocking(move || {
+        let lookup = |name: &str| std::env::var(name).ok();
+        let mut out = Vec::new();
+        let mut ctx = hermes_tools::post_setup::PostSetupContext {
+            profile: &root,
+            env: &lookup,
+            out: &mut out,
+        };
+        let outcome = hermes_tools::post_setup::run_post_setup(&mut ctx, &key_for_run);
+        (outcome, out)
+    })
+    .await;
+    match result {
+        Ok((outcome, output)) => {
+            let text = String::from_utf8_lossy(&output).into_owned();
+            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+            let (label, exit_code) = match outcome {
+                Ok(hermes_tools::post_setup::PostSetupOutcome::Ready) => ("ready", 0),
+                Ok(hermes_tools::post_setup::PostSetupOutcome::NeedsSetup) => ("needs_setup", 0),
+                Ok(hermes_tools::post_setup::PostSetupOutcome::Unavailable) => ("unavailable", 0),
+                Err(_) => ("error", 1),
+            };
+            state
+                .dashboard
+                .actions()
+                .finish("tools-post-setup", exit_code, &lines);
+            if exit_code != 0 {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown post-setup key: {key}"),
+                );
+            }
+            Json(json!({
+                "ok": true,
+                "name": "tools-post-setup",
+                "pid": null,
+                "key": key,
+                "outcome": label,
+                "output": lines,
+            }))
+            .into_response()
+        }
+        Err(_) => {
+            state.dashboard.actions().finish(
+                "tools-post-setup",
+                1,
+                &["post-setup failed".to_owned()],
+            );
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to run post-setup",
+            )
+        }
+    }
+}
+
+pub(super) fn router() -> axum::Router<GatewayState> {
+    use axum::routing::{get, post, put};
+    axum::Router::new()
+        .route("/api/tools/toolsets/{name}/config", get(get_toolset_config))
+        .route("/api/tools/toolsets/{name}/models", get(get_toolset_models))
+        .route(
+            "/api/tools/toolsets/{name}/model",
+            put(select_toolset_model),
+        )
+        .route(
+            "/api/tools/toolsets/{name}/provider",
+            put(select_toolset_provider),
+        )
+        .route("/api/tools/toolsets/{name}/env", put(save_toolset_env))
+        .route(
+            "/api/tools/toolsets/{name}/post-setup",
+            post(run_toolset_post_setup),
+        )
 }

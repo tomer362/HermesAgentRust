@@ -44,14 +44,21 @@ mod audit;
 mod browser_admin;
 mod config_admin;
 mod console;
+mod credentials_pool;
 mod cron_admin;
 mod cron_blueprints;
 mod custom_providers_admin;
+mod delegation_admin;
+mod desktop_plugins;
 mod env;
 pub(crate) mod event_relay;
+mod files_admin;
+mod fs_safety;
 mod git;
+mod hooks_admin;
 mod insights;
 mod logs;
+mod mcp_admin;
 mod mcp_oauth;
 mod memory;
 mod memory_runtime;
@@ -66,6 +73,9 @@ mod pty;
 mod redact;
 mod scope;
 mod session_depth;
+mod shared_metrics;
+mod status_admin;
+mod ui_preferences;
 pub(super) use session_depth::{
     compat_bulk_delete, compat_empty_count, compat_empty_delete, compat_import,
     compat_latest_descendant, compat_mutation_snapshot, compat_owner_backfill, compat_prune,
@@ -230,6 +240,7 @@ pub(super) struct DashboardState {
     actions: actions::ActionStore,
     oauth_sessions: Mutex<HashMap<String, OAuthSession>>,
     mcp_oauth_flows: hermes_tools::mcp::OAuthFlowRegistry,
+    mcp_probe: Mutex<Arc<dyn mcp_admin::McpProbe>>,
     oauth_driver: Mutex<Arc<dyn providers_admin::ProviderOAuthFlow>>,
     /// Native/injected memory providers; storage=provider writers and legacy get_config_schema
     /// panels resolve providers through this registry.
@@ -313,6 +324,7 @@ impl DashboardState {
             actions: actions::ActionStore::default(),
             oauth_sessions: Mutex::default(),
             mcp_oauth_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
+            mcp_probe: Mutex::new(Arc::new(mcp_admin::LiveMcpProbe)),
             oauth_driver: Mutex::new(Arc::new(providers_admin::DefaultOAuthFlow)),
             memory_registry: Mutex::default(),
             memory_setup_runner: Mutex::new(Arc::new(memory_runtime::DefaultMemorySetupRunner)),
@@ -482,6 +494,25 @@ impl DashboardState {
 
     pub(super) fn mcp_oauth_flows(&self) -> &hermes_tools::mcp::OAuthFlowRegistry {
         &self.mcp_oauth_flows
+    }
+
+    pub(in crate::api_server::dashboard) fn mcp_probe(&self) -> Arc<dyn mcp_admin::McpProbe> {
+        self.mcp_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Tests inject a deterministic MCP probe through this seam.
+    #[allow(dead_code)]
+    pub(in crate::api_server::dashboard) fn set_mcp_probe(
+        &self,
+        probe: Arc<dyn mcp_admin::McpProbe>,
+    ) {
+        *self
+            .mcp_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
     }
 
     #[cfg(test)]
@@ -2264,6 +2295,16 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(custom_providers_admin::router())
         .merge(providers_admin::router())
         .merge(vault::router())
+        .merge(mcp_admin::router())
+        .merge(tools_admin::router())
+        .merge(ui_preferences::router())
+        .merge(shared_metrics::router())
+        .merge(delegation_admin::router())
+        .merge(desktop_plugins::router())
+        .merge(files_admin::router())
+        .merge(credentials_pool::router())
+        .merge(hooks_admin::router())
+        .merge(status_admin::router())
         .with_state(state)
 }
 
@@ -3274,6 +3315,9 @@ async fn sessions_stats(State(state): State<GatewayState>) -> Response {
 
 #[cfg(test)]
 mod admin_tests;
+
+#[cfg(test)]
+mod admin_routers_tests;
 
 #[cfg(test)]
 mod chat_runtime_tests;
