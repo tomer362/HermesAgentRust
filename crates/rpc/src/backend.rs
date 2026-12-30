@@ -94,6 +94,9 @@ pub struct TurnRunRequest {
     pub reasoning_effort: Option<String>,
     pub steer: SteerQueue,
     pub prompts: Option<Arc<dyn PromptClient>>,
+    /// Session-local MCP server specs (for example ACP editor `mcpServers`) merged into this
+    /// turn's MCP selection without persisting them to profile config.
+    pub mcp_servers: Vec<(String, hermes_tools::mcp::ServerConfig)>,
 }
 
 /// Manual `session.compress` request passed to [`TurnRunner::compress`]. The transcript is the
@@ -385,6 +388,7 @@ impl TurnRunner for ProfileBackend {
             reasoning_effort: None,
             steer: SteerQueue::default(),
             prompts: None,
+            mcp_servers: Vec::new(),
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = self
@@ -945,9 +949,12 @@ impl ProfileBackend {
                 toolsets.push(Toolset::CODE_EXECUTION);
             }
         }
-        let mcp = hermes_tools::mcp::session_tools_with_context(
+        let local_mcp: std::collections::BTreeMap<_, _> =
+            request.mcp_servers.iter().cloned().collect();
+        let mcp = hermes_tools::mcp::session_tools_with_context_and_servers(
             &root,
             &hermes_tools::mcp::McpSelection::Configured(selected.clone()),
+            local_mcp,
             Some(Arc::clone(mcp_context)),
         )
         .await;
@@ -1349,6 +1356,7 @@ def register(ctx):
             reasoning_effort: None,
             steer: SteerQueue::default(),
             prompts: None,
+            mcp_servers: Vec::new(),
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = backend.prepare(&request, &mcp_context).await.unwrap();

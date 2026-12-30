@@ -6784,6 +6784,7 @@ impl RpcServer {
                 reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
                 steer,
                 prompts,
+                mcp_servers: Vec::new(),
             },
             cancel,
         ))
@@ -7162,6 +7163,7 @@ impl RpcServer {
             reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
             steer,
             prompts,
+            mcp_servers: Vec::new(),
         };
         let server = self.clone();
         let session_for_task = Arc::clone(&session);
@@ -7420,6 +7422,7 @@ impl RpcServer {
                     .then_some(state.reasoning_effort.clone()),
                 steer,
                 prompts,
+                mcp_servers: Vec::new(),
             },
             cancel,
         ))
@@ -7585,6 +7588,7 @@ impl RpcServer {
                     .then_some(state.reasoning_effort.clone()),
                 steer,
                 prompts,
+                mcp_servers: Vec::new(),
             },
             cancel,
         ))

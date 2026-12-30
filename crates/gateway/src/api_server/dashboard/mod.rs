@@ -2245,6 +2245,7 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/ws", get(ws::gateway_ws))
         .route("/api/acp", get(acp::acp_ws))
         .route("/api/acp/sessions", get(acp::acp_sessions))
+        .route("/api/acp/sessions/{session_id}", get(acp::acp_session))
         .route("/api/pty", get(ws::pty_ws))
         .route("/api/console", get(ws::console_ws))
         .route("/api/sessions/stats", get(sessions_stats))
