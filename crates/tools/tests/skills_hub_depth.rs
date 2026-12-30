@@ -567,6 +567,14 @@ fn router_timeout_and_fallback_budget_are_bounded_and_report_timed_out_sources()
         vec!["clawhub".to_owned(), "skills-sh".to_owned()]
     );
     assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+    // The zero fallback budget returns without waiting, but its detached workers still start
+    // and consult the fallback sources; wait briefly for that scheduling to happen.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while (sh_calls.load(Ordering::SeqCst) < 1 || claw_calls.load(Ordering::SeqCst) < 1)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
     assert!(sh_calls.load(Ordering::SeqCst) >= 1);
     assert!(claw_calls.load(Ordering::SeqCst) >= 1);
 }
