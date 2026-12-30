@@ -20,6 +20,7 @@ pub mod catalog_metadata;
 pub mod context_lengths;
 pub mod custom;
 pub mod delegation;
+pub mod endpoint_probe;
 pub mod fallback;
 mod fixture;
 pub mod key_cmd;

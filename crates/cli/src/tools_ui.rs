@@ -18,6 +18,8 @@ use hermes_config::toolsets::{
     filter_allowed_toolsets, is_platform_meta_toolset, platform_toolsets_raw,
     toolset_allowed_for_platform,
 };
+use hermes_tools::mcp::config::matches_filter;
+use hermes_tools::mcp::manage as mcp_manage;
 use hermes_tools::post_setup::{self, PostSetupContext, ProviderRow};
 use hermes_tools::registry::{self, Toolset};
 use serde_json::Value;
@@ -46,6 +48,62 @@ pub(crate) fn run_with_console(
     run_with_io(root, input, output, tty)
 }
 
+/// One configured MCP server's live tool-discovery result.
+#[derive(Clone, Debug)]
+pub(crate) struct McpServerOutcome {
+    pub name: String,
+    pub result: Result<Vec<(String, String)>, String>,
+}
+
+/// Injectable MCP tool-discovery seam for the interactive tools UI.
+pub(crate) trait McpToolProbe {
+    fn probe(
+        &self,
+        root: &Path,
+        servers: &[(String, Value)],
+    ) -> Result<Vec<McpServerOutcome>, String>;
+}
+
+/// Production probe: one bounded connect/list/disconnect per enabled server on a worker thread
+/// with its own current-thread Tokio runtime (the UI stays synchronous and deterministic tests
+/// never touch the network).
+struct LiveMcpToolProbe;
+
+impl McpToolProbe for LiveMcpToolProbe {
+    fn probe(
+        &self,
+        root: &Path,
+        servers: &[(String, Value)],
+    ) -> Result<Vec<McpServerOutcome>, String> {
+        let root = root.to_path_buf();
+        let servers = servers.to_vec();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            Ok(runtime.block_on(async move {
+                let mut outcomes = Vec::new();
+                for (name, entry) in servers {
+                    let result = mcp_manage::probe_configured_server(&root, &name, &entry, None)
+                        .await
+                        .map(|report| {
+                            report
+                                .tools
+                                .into_iter()
+                                .map(|tool| (tool.name, tool.description))
+                                .collect()
+                        });
+                    outcomes.push(McpServerOutcome { name, result });
+                }
+                outcomes
+            }))
+        })
+        .join()
+        .map_err(|_| "MCP probe worker panicked".to_owned())?
+    }
+}
+
 /// Injectable entry point used by tests and hosts with their own terminal streams.
 pub(crate) fn run_with_io(
     root: &Path,
@@ -53,7 +111,18 @@ pub(crate) fn run_with_io(
     output: &mut dyn Write,
     tty: bool,
 ) -> Result<()> {
-    let mut ui = ToolsUi::new(input, output, tty);
+    run_with_io_and_probe(root, input, output, tty, &LiveMcpToolProbe)
+}
+
+/// Same as [`run_with_io`] with an injected MCP discovery probe (deterministic unit tests).
+pub(crate) fn run_with_io_and_probe(
+    root: &Path,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+    tty: bool,
+    mcp_probe: &dyn McpToolProbe,
+) -> Result<()> {
+    let mut ui = ToolsUi::new(input, output, tty, mcp_probe);
     ui.run(root)
 }
 
@@ -61,6 +130,7 @@ struct ToolsUi<'a> {
     input: &'a mut dyn BufRead,
     output: &'a mut dyn Write,
     tty: bool,
+    mcp_probe: &'a dyn McpToolProbe,
 }
 
 enum ChecklistOutcome {
@@ -70,8 +140,18 @@ enum ChecklistOutcome {
 }
 
 impl<'a> ToolsUi<'a> {
-    fn new(input: &'a mut dyn BufRead, output: &'a mut dyn Write, tty: bool) -> Self {
-        Self { input, output, tty }
+    fn new(
+        input: &'a mut dyn BufRead,
+        output: &'a mut dyn Write,
+        tty: bool,
+        mcp_probe: &'a dyn McpToolProbe,
+    ) -> Self {
+        Self {
+            input,
+            output,
+            tty,
+            mcp_probe,
+        }
     }
 
     fn say(&mut self, text: &str) -> Result<()> {
@@ -107,6 +187,7 @@ impl<'a> ToolsUi<'a> {
             let raw = read_config(root)?;
             let merged = doc::merged_config_for_profile(root, &raw).unwrap_or(Value::Null);
             let platforms = tools_cmd::known_platforms(&raw)?;
+            let has_mcp = has_mcp_servers(&raw);
             let mut choices: Vec<MenuChoice> = platforms
                 .iter()
                 .cloned()
@@ -117,6 +198,9 @@ impl<'a> ToolsUi<'a> {
             }
             choices.push(MenuChoice::Reconfigure);
             choices.push(MenuChoice::SharedMetrics);
+            if has_mcp {
+                choices.push(MenuChoice::McpTools);
+            }
             choices.push(MenuChoice::Done);
 
             let mut rows = Vec::new();
@@ -134,6 +218,9 @@ impl<'a> ToolsUi<'a> {
             }
             rows.push("Reconfigure an existing tool's provider or API key".to_owned());
             rows.push(crate::setup_cmd::shared_metrics_label(&merged));
+            if has_mcp {
+                rows.push("Configure MCP server tools".to_owned());
+            }
             rows.push("Done".to_owned());
 
             self.say("Select an option:")?;
@@ -175,6 +262,7 @@ impl<'a> ToolsUi<'a> {
                 }
                 MenuChoice::Reconfigure => self.reconfigure_tool(root)?,
                 MenuChoice::SharedMetrics => self.configure_shared_metrics(root)?,
+                MenuChoice::McpTools => self.configure_mcp_tools(root)?,
                 MenuChoice::Done => break,
             }
             self.say("")?;
@@ -564,6 +652,189 @@ impl<'a> ToolsUi<'a> {
         Ok(true)
     }
 
+    fn configure_mcp_tools(&mut self, root: &Path) -> Result<()> {
+        let mut current_text = read_config(root)?;
+        let parsed = doc::parse_document(&current_text)?;
+        let Some(servers) = parsed
+            .get("mcp_servers")
+            .and_then(Value::as_object)
+            .filter(|servers| !servers.is_empty())
+            .cloned()
+        else {
+            self.say("  No MCP servers configured.")?;
+            return Ok(());
+        };
+        let enabled: Vec<(String, Value)> = servers
+            .iter()
+            .filter(|(_, entry)| {
+                entry.is_object() && hermes_tools::mcp::manage::entry_enabled(entry)
+            })
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        if enabled.is_empty() {
+            self.say("  All MCP servers are disabled.")?;
+            return Ok(());
+        }
+        self.say("")?;
+        self.say("  Discovering tools from MCP servers...")?;
+        let names: Vec<&str> = enabled.iter().map(|(name, _)| name.as_str()).collect();
+        self.say(&format!(
+            "  Connecting to {} server(s): {}",
+            enabled.len(),
+            names.join(", ")
+        ))?;
+        let outcomes = match self.mcp_probe.probe(root, &enabled) {
+            Ok(outcomes) => outcomes,
+            Err(error) => {
+                let error = hermes_tools::redact::redact_sensitive_text(&error, true);
+                self.say(&format!("  Failed to probe MCP servers: {error}"))?;
+                return Ok(());
+            }
+        };
+        let connected = outcomes
+            .iter()
+            .filter(|outcome| outcome.result.is_ok())
+            .count();
+        for outcome in &outcomes {
+            if let Err(error) = &outcome.result {
+                self.say(&format!(
+                    "  \u{26a0} Could not connect to '{}'",
+                    outcome.name
+                ))?;
+                if !error.trim().is_empty() {
+                    let error = hermes_tools::redact::redact_sensitive_text(error, true);
+                    self.say(&format!("    \u{2192} {error}"))?;
+                }
+            }
+        }
+        if connected == 0 {
+            self.say("  \u{26a0} Could not discover tools from any MCP server.")?;
+            self.say("    \u{2192} Check that server commands/URLs are correct and dependencies are installed.")?;
+            return Ok(());
+        }
+        let total_tools: usize = outcomes
+            .iter()
+            .filter_map(|outcome| outcome.result.as_ref().ok())
+            .map(Vec::len)
+            .sum();
+        self.say(&format!(
+            "  Found {total_tools} tool(s) across {connected} server(s)"
+        ))?;
+        self.say("")?;
+
+        let mut any_changes = false;
+        let mut quit = false;
+        for outcome in &outcomes {
+            let Ok(tools) = &outcome.result else {
+                continue;
+            };
+            if tools.is_empty() {
+                self.say(&format!("  {}: no tools found", outcome.name))?;
+                continue;
+            }
+            let entry = servers.get(&outcome.name).cloned().unwrap_or(Value::Null);
+            let (include, exclude) = mcp_tool_filter(entry.get("tools"));
+            let tool_names: Vec<String> = tools.iter().map(|(name, _)| name.clone()).collect();
+            let pre_selected = preselected_mcp_tools(&tool_names, include.as_deref(), &exclude);
+            let labels: Vec<String> = tools
+                .iter()
+                .map(|(name, description)| {
+                    let short: String = description.trim().chars().take(70).collect();
+                    let short = if description.trim().chars().count() > 70 {
+                        format!("{short}...")
+                    } else {
+                        short
+                    };
+                    if short.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}  ({short})")
+                    }
+                })
+                .collect();
+            let mut chosen = pre_selected.clone();
+            let mut save = false;
+            loop {
+                self.say(&format!(
+                    "MCP Server: {}  ({} tools)",
+                    outcome.name,
+                    tools.len()
+                ))?;
+                for (index, label) in labels.iter().enumerate() {
+                    let mark = if chosen.contains(&index) { "x" } else { " " };
+                    self.say(&format!("  {}. [{mark}] {label}", index + 1))?;
+                }
+                self.say("  s. Save")?;
+                self.say("  b. Keep current (no changes)")?;
+                let Some(answer) = self.prompt("Choice (numbers toggle, 's' to save): ")? else {
+                    break;
+                };
+                match answer.to_ascii_lowercase().as_str() {
+                    "" | "b" | "back" => break,
+                    "s" | "save" => {
+                        save = true;
+                        break;
+                    }
+                    "q" | "quit" => {
+                        quit = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                let Some(indices) = parse_toggle_indices(&answer, tool_names.len()) else {
+                    self.say(&format!(
+                        "Invalid selection '{answer}'. Enter number(s) 1-{}, 's' to save, or Enter to keep current.",
+                        tool_names.len()
+                    ))?;
+                    continue;
+                };
+                for index in indices {
+                    if chosen.contains(&index) {
+                        chosen.remove(&index);
+                        self.say(&format!("  disabled {}", tool_names[index]))?;
+                    } else {
+                        chosen.insert(index);
+                        self.say(&format!("  enabled {}", tool_names[index]))?;
+                    }
+                }
+            }
+            if quit {
+                break;
+            }
+            if !save || chosen == pre_selected {
+                self.say(&format!("  {}: no changes", outcome.name))?;
+                continue;
+            }
+            let (updated, warning) = apply_mcp_checklist_text(
+                &current_text,
+                &outcome.name,
+                &tool_names,
+                &chosen,
+                include.as_deref(),
+                &exclude,
+            )?;
+            if let Some(warning) = warning {
+                self.say(&warning)?;
+            }
+            current_text = updated;
+            any_changes = true;
+            self.say(&format!(
+                "  {}: {} enabled, {} disabled",
+                outcome.name,
+                chosen.len(),
+                tools.len() - chosen.len()
+            ))?;
+        }
+        if any_changes {
+            crate::config_cmd::write_config(root, &current_text)?;
+            self.say("")?;
+            self.say("  \u{2713} MCP tool configuration saved")?;
+        } else {
+            self.say("  No changes to MCP tools")?;
+        }
+        Ok(())
+    }
+
     fn reconfigure_tool(&mut self, root: &Path) -> Result<()> {
         let raw = read_config(root)?;
         let platforms = tools_cmd::known_platforms(&raw)?;
@@ -621,7 +892,20 @@ enum MenuChoice {
     Global,
     Reconfigure,
     SharedMetrics,
+    McpTools,
     Done,
+}
+
+fn has_mcp_servers(raw: &str) -> bool {
+    doc::parse_document(raw)
+        .ok()
+        .and_then(|config| {
+            config
+                .get("mcp_servers")
+                .and_then(Value::as_object)
+                .cloned()
+        })
+        .is_some_and(|servers| !servers.is_empty())
 }
 
 fn checklist_toolsets(platform: &str) -> Vec<Toolset> {
@@ -666,6 +950,164 @@ fn label_for(name: &str) -> String {
         }
         None => String::new(),
     }
+}
+
+fn mcp_tool_filter(tools: Option<&Value>) -> (Option<Vec<String>>, Vec<String>) {
+    let Some(tools) = tools.and_then(Value::as_object) else {
+        return (None, Vec::new());
+    };
+    let include = tools.get("include").and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    let exclude = tools
+        .get("exclude")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    (include, exclude)
+}
+
+fn preselected_mcp_tools(
+    tool_names: &[String],
+    include: Option<&[String]>,
+    exclude: &[String],
+) -> BTreeSet<usize> {
+    if let Some(include) = include {
+        return tool_names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| matches_filter(name, include))
+            .map(|(index, _)| index)
+            .collect();
+    }
+    if !exclude.is_empty() {
+        return tool_names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| !matches_filter(name, exclude))
+            .map(|(index, _)| index)
+            .collect();
+    }
+    (0..tool_names.len()).collect()
+}
+
+fn mcp_config_path(server: &str, leaf: Option<&str>) -> String {
+    let segment = server.replace('\\', "\\\\").replace('.', "\\.");
+    match leaf {
+        Some(leaf) => format!("mcp_servers.{segment}.tools.{leaf}"),
+        None => format!("mcp_servers.{segment}.tools"),
+    }
+}
+
+fn python_string_list(items: &[String]) -> String {
+    format!(
+        "[{}]",
+        items
+            .iter()
+            .map(|item| format!("'{item}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Write one MCP server checklist result back as `tools.include` / `tools.exclude`
+/// (`_apply_mcp_checklist`): all-enabled clears filters, exclude-mode keeps globs and updates
+/// literals, include-mode stores the checked tool names in tool order. Returns the updated
+/// config text and an optional glob-shadow warning.
+fn apply_mcp_checklist_text(
+    text: &str,
+    server: &str,
+    tool_names: &[String],
+    chosen: &BTreeSet<usize>,
+    include: Option<&[String]>,
+    exclude: &[String],
+) -> Result<(String, Option<String>)> {
+    let mut updated = text.to_owned();
+    let unset = |text: &str, leaf: &str| -> Result<String> {
+        Ok(doc::unset_text(text, &mcp_config_path(server, Some(leaf)))?
+            .unwrap_or_else(|| text.to_owned()))
+    };
+    let exclude_mode = !exclude.is_empty() && include.is_none();
+    if chosen.len() == tool_names.len() && !exclude_mode {
+        updated = unset(&updated, "exclude")?;
+        updated = unset(&updated, "include")?;
+        return Ok((updated, None));
+    }
+    if exclude_mode {
+        let globs: Vec<String> = exclude
+            .iter()
+            .filter(|pattern| pattern.contains(['*', '?', '[']))
+            .cloned()
+            .collect();
+        let old_literals: BTreeSet<String> = exclude
+            .iter()
+            .filter(|pattern| !pattern.contains(['*', '?', '[']))
+            .cloned()
+            .collect();
+        let checked: BTreeSet<String> = chosen
+            .iter()
+            .filter_map(|index| tool_names.get(*index).cloned())
+            .collect();
+        let unchecked: Vec<String> = (0..tool_names.len())
+            .filter(|index| !chosen.contains(index))
+            .filter_map(|index| tool_names.get(index).cloned())
+            .collect();
+        let mut new_literals: BTreeSet<String> =
+            old_literals.difference(&checked).cloned().collect();
+        for name in &unchecked {
+            if !matches_filter(name, exclude) {
+                new_literals.insert(name.clone());
+            }
+        }
+        let glob_shadowed: Vec<String> = checked
+            .iter()
+            .filter(|name| !globs.is_empty() && matches_filter(name, &globs))
+            .cloned()
+            .collect();
+        let warning = (!glob_shadowed.is_empty()).then(|| {
+            format!(
+                "  {server}: {} re-enabled tool(s) still match glob exclude pattern(s) {} and stay excluded \u{2014} edit mcp_servers.{server}.tools.exclude in config.yaml to enable them.",
+                glob_shadowed.len(),
+                python_string_list(&globs)
+            )
+        });
+        let mut new_exclude = globs;
+        new_exclude.extend(new_literals);
+        updated = unset(&updated, "include")?;
+        if new_exclude.is_empty() {
+            updated = unset(&updated, "exclude")?;
+        } else {
+            updated = doc::set_text(
+                &updated,
+                &mcp_config_path(server, Some("exclude")),
+                &Value::Array(new_exclude.into_iter().map(Value::String).collect()),
+                false,
+            )?;
+        }
+        return Ok((updated, warning));
+    }
+    let chosen_names: Vec<String> = chosen
+        .iter()
+        .filter_map(|index| tool_names.get(*index).cloned())
+        .collect();
+    updated = doc::set_text(
+        &updated,
+        &mcp_config_path(server, Some("include")),
+        &Value::Array(chosen_names.into_iter().map(Value::String).collect()),
+        false,
+    )?;
+    updated = unset(&updated, "exclude")?;
+    Ok((updated, None))
 }
 
 fn parse_toggle_indices(input: &str, len: usize) -> Option<Vec<usize>> {
@@ -934,6 +1376,182 @@ mod tests {
         assert_eq!(
             doc::get_path(&parsed, "telemetry.shared_metrics.send").unwrap(),
             Some(&Value::Bool(true))
+        );
+    }
+
+    struct FakeMcpProbe {
+        outcomes: Vec<McpServerOutcome>,
+        fail: Option<String>,
+    }
+
+    impl FakeMcpProbe {
+        fn tools(name: &str, tools: &[(&str, &str)]) -> Self {
+            Self {
+                outcomes: vec![McpServerOutcome {
+                    name: name.to_owned(),
+                    result: Ok(tools
+                        .iter()
+                        .map(|(name, description)| ((*name).to_owned(), (*description).to_owned()))
+                        .collect()),
+                }],
+                fail: None,
+            }
+        }
+    }
+
+    impl McpToolProbe for FakeMcpProbe {
+        fn probe(
+            &self,
+            _root: &Path,
+            _servers: &[(String, Value)],
+        ) -> Result<Vec<McpServerOutcome>, String> {
+            if let Some(fail) = &self.fail {
+                return Err(fail.clone());
+            }
+            Ok(self.outcomes.clone())
+        }
+    }
+
+    fn run_ui_with_probe(root: &Path, lines: &str, probe: &FakeMcpProbe) -> String {
+        let mut terminal = ScriptedTerminal::new(lines, false);
+        run_with_io_and_probe(
+            root,
+            &mut terminal.input,
+            &mut terminal.output,
+            false,
+            probe,
+        )
+        .unwrap();
+        terminal.output()
+    }
+
+    #[test]
+    fn mcp_checklist_exclude_mode_preserves_globs_and_updates_literals() {
+        let (_dir, root) = fixture(
+            "# keep\nmodel:\n  default: x\nmcp_servers:\n  github:\n    command: npx\n    tools:\n      exclude: [\"*_secret*\", \"remove_me\"]\n",
+        );
+        let probe = FakeMcpProbe::tools(
+            "github",
+            &[
+                ("create_issue", "Create an issue"),
+                ("remove_me", "Remove me"),
+                ("team_secret", "Secret tool"),
+            ],
+        );
+        // Menu: 6 = Configure MCP server tools, 7 = Done. Toggle create_issue off, save, Done.
+        let output = run_ui_with_probe(&root, "6\n1\ns\n7\n", &probe);
+        assert!(
+            output.contains("Found 3 tool(s) across 1 server(s)"),
+            "{output}"
+        );
+        assert!(output.contains("MCP Server: github  (3 tools)"), "{output}");
+        assert!(output.contains("github: 0 enabled, 3 disabled"), "{output}");
+        assert!(
+            output.contains("\u{2713} MCP tool configuration saved"),
+            "{output}"
+        );
+        let text = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+        assert!(text.contains("# keep"), "{text}");
+        let parsed = doc::parse_document(&text).unwrap();
+        assert_eq!(
+            doc::get_path(&parsed, "mcp_servers.github.tools.exclude").unwrap(),
+            Some(&serde_json::json!([
+                "*_secret*",
+                "create_issue",
+                "remove_me"
+            ]))
+        );
+        assert_eq!(
+            doc::get_path(&parsed, "mcp_servers.github.tools.include").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn mcp_checklist_include_mode_writes_include_then_all_enabled_clears_filters() {
+        let (_dir, root) =
+            fixture("model:\n  default: x\nmcp_servers:\n  github:\n    command: npx\n");
+        let probe = FakeMcpProbe::tools("github", &[("a", "Tool A"), ("b", "Tool B")]);
+        // Toggle b off -> chosen [a] -> include list.
+        let output = run_ui_with_probe(&root, "6\n2\ns\n7\n", &probe);
+        assert!(output.contains("github: 1 enabled, 1 disabled"), "{output}");
+        let parsed =
+            doc::parse_document(&std::fs::read_to_string(root.join("config.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            doc::get_path(&parsed, "mcp_servers.github.tools.include").unwrap(),
+            Some(&serde_json::json!(["a"]))
+        );
+        assert_eq!(
+            doc::get_path(&parsed, "mcp_servers.github.tools.exclude").unwrap(),
+            None
+        );
+
+        // Re-open: pre-selected [a]; toggle b back on -> all enabled clears the filters.
+        let output = run_ui_with_probe(&root, "6\n2\ns\n7\n", &probe);
+        assert!(output.contains("github: 2 enabled, 0 disabled"), "{output}");
+        let parsed =
+            doc::parse_document(&std::fs::read_to_string(root.join("config.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            doc::get_path(&parsed, "mcp_servers.github.tools.include").unwrap(),
+            None
+        );
+        assert_eq!(
+            doc::get_path(&parsed, "mcp_servers.github.tools.exclude").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn mcp_checklist_warns_when_glob_keeps_re_enabled_tool_excluded() {
+        let (_dir, root) = fixture(
+            "model:\n  default: x\nmcp_servers:\n  github:\n    command: npx\n    tools:\n      exclude: [\"*_secret*\"]\n",
+        );
+        let probe = FakeMcpProbe::tools(
+            "github",
+            &[("create_issue", "Create"), ("team_secret", "Secret")],
+        );
+        let output = run_ui_with_probe(&root, "6\n2\ns\n7\n", &probe);
+        assert!(
+            output.contains(
+                "github: 1 re-enabled tool(s) still match glob exclude pattern(s) ['*_secret*'] and stay excluded \u{2014} edit mcp_servers.github.tools.exclude in config.yaml to enable them."
+            ),
+            "{output}"
+        );
+        let parsed =
+            doc::parse_document(&std::fs::read_to_string(root.join("config.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            doc::get_path(&parsed, "mcp_servers.github.tools.exclude").unwrap(),
+            Some(&serde_json::json!(["*_secret*"]))
+        );
+    }
+
+    #[test]
+    fn mcp_checklist_skip_and_probe_failure_leave_config_untouched() {
+        let (_dir, root) =
+            fixture("model:\n  default: x\nmcp_servers:\n  github:\n    command: npx\n");
+        let before = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+        let probe = FakeMcpProbe::tools("github", &[("a", "Tool A")]);
+        let output = run_ui_with_probe(&root, "6\n1\nb\n7\n", &probe);
+        assert!(output.contains("github: no changes"), "{output}");
+        assert!(output.contains("No changes to MCP tools"), "{output}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+            before
+        );
+
+        let failing = FakeMcpProbe {
+            outcomes: Vec::new(),
+            fail: Some("boom with sk-secret-token".to_owned()),
+        };
+        let output = run_ui_with_probe(&root, "6\n7\n", &failing);
+        assert!(output.contains("Failed to probe MCP servers:"), "{output}");
+        assert!(!output.contains("sk-secret-token"), "{output}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("config.yaml")).unwrap(),
+            before
         );
     }
 

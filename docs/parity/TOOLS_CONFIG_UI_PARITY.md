@@ -30,6 +30,18 @@ without changing its validation, comment-preserving writes or per-runtime defaul
   `telemetry.shared_metrics.enabled`/`send` writes through the comment-preserving writer, and
   collect-only profiles keep their state and are labelled `collecting locally`. EOF at the
   prompt leaves config untouched.
+- **MCP server tool checklist**: when `mcp_servers` is configured, the main menu adds
+  `Configure MCP server tools` (after the shared-metrics row, preserving prior menu indices on
+  profiles without MCP servers). `crates/cli/src/tools_ui.rs` discovers each enabled server's
+  tools through an injectable `McpToolProbe` seam (`run_with_io_and_probe`); production
+  `LiveMcpToolProbe` runs the existing bounded `hermes_tools::mcp::manage::probe_configured_server`
+  on a worker thread with its own current-thread runtime. The numbered per-server checklist
+  mirrors upstream `_apply_mcp_checklist`: `*`/`?`/`[` globs are preserved in exclude mode,
+  literals track unchecked/checked tools, include mode writes selected names in tool order,
+  all-enabled clears both filters, explicit `tools.include: []` reopens with nothing selected,
+  re-enabled tools shadowed by a glob print the upstream exclusion warning, and a probe failure
+  or skip leaves config untouched. Saves use the comment-preserving editor and failed server
+  connections print bounded redacted diagnostics instead of aborting the menu.
 - **Saving**: writes `platform_toolsets.<platform>` (and `known_builtin_toolsets.<platform>`)
   through the comment-preserving config editor, drops composite platform aliases and
   restricted toolsets, preserves passthrough/MCP server entries, prints `+`/`-` diffs, and
@@ -134,12 +146,14 @@ without changing its validation, comment-preserving writes or per-runtime defaul
   numbered toggle/save with comment preservation, back/EOF no-op, no-changes save, provider +
   env + post-setup selection, skipped provider still saves toolset, disabled reconciliation,
   global save, reconfigure menu, single-provider hook, shared metrics row toggling consent and
-  updating its label.
+  updating its label, and the MCP server tool checklist through an injected probe (exclude-mode
+  glob preservation and literal updates, include-mode write then all-enabled clear, glob-shadow
+  warning, skip/failure no-op and redaction).
 - `crates/cli/tests/tools_cli.rs`: existing list/enable/disable behavior plus restriction and
   disabled gating, partial-strip warnings + enable reconciliation, MCP server filter display
   and `server:tool` enable/disable/list/no-op/unknown-server validation, bare UI with piped
   stdio and deterministic toggle/back/provider-env/shared-metrics scripts
-  (`interactive_stdio_*`).
+  (`interactive_stdio_*`), and the interactive MCP menu's bounded connection-failure path.
 - `crates/rpc/src/server.rs` unit tests: explicit-empty fail-closed, disabled/restricted gating,
   composite expansion.
 - `crates/gateway/src/api_server/mod.rs` test: gateway turn restriction + disabled gating.
@@ -148,10 +162,9 @@ without changing its validation, comment-preserving writes or per-runtime defaul
 
 ## Open gaps
 
-- MCP `server:tool` targets work in the non-interactive command and `list` shows server filters;
-  the interactive MCP server tool checklist (probing each server and editing
-  `tools.include`/`tools.exclude` from `hermes tools`) and upstream's MCP server filter menu
-  remain open, as does MCP catalog/picker tool checklist editing.
+- Upstream's separate MCP server filter menu remains open; the per-server tool checklist above
+  edits `tools.include`/`tools.exclude` interactively (probe/test seam included), and MCP
+  catalog/picker tool checklist editing remains open.
 - Full upstream `TOOL_CATEGORIES`/plugin provider catalogs, Nous subscription managed rows,
   provider model pickers (image/video/STT/vision model catalogs), voice/model configuration
   panels and plugin-registered provider rows. Media plugin-provider rows are not injected into

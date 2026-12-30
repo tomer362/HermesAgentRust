@@ -60,6 +60,7 @@ fn clean_env(command: &mut Command) {
 fn hermes_in(state: &Path, arguments: &[&str], input: &str) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
     clean_env(&mut command);
+    command.env("CLAUDE_CONFIG_DIR", state.join("no-claude"));
     command
         .arg("--state-dir")
         .arg(state)
@@ -74,6 +75,61 @@ fn hermes_in(state: &Path, arguments: &[&str], input: &str) -> Output {
         let _ = stdin.write_all(input.as_bytes());
     }
     child.wait_with_output().unwrap()
+}
+
+fn probe_server_sequence(
+    replies: Vec<(u16, &'static str)>,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for (status, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 2048];
+            loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+                if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                401 => "Unauthorized",
+                _ => "Status",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{address}"), handle)
+}
+
+fn probe_server(
+    status: u16,
+    body: &'static str,
+    replies: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    probe_server_sequence(vec![(status, body); replies])
+}
+
+fn not_found_server() -> (String, std::thread::JoinHandle<()>) {
+    probe_server(404, "not found", 2)
+}
+
+fn models_server(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+    probe_server(200, body, 1)
 }
 
 fn stdout(output: &Output) -> String {
@@ -220,14 +276,18 @@ fn model_picker_custom_endpoint_collects_url_key_mode_model_context_and_reasonin
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");
     let profile = seed(&state, "{}\n", "");
-    let output = hermes_in(
-        &state,
-        &["model"],
-        "custom\nhttps://api.example.com/v1\nsk-custom-key\n2\ngpt-4o-mini\n128k\nExample\n4\n",
-    );
+    let (base, server) = not_found_server();
+    let url = format!("{base}/v1");
+    let input = format!("custom\n{url}\nsk-custom-key\n2\ngpt-4o-mini\n128k\nExample\n4\n");
+    let output = hermes_in(&state, &["model"], &input);
+    server.join().unwrap();
     let text = ok(&output);
     assert!(
         text.contains("Custom OpenAI-compatible endpoint configuration:"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Warning: could not verify this endpoint"),
         "{text}"
     );
     assert!(text.contains("  API mode: chat_completions"), "{text}");
@@ -236,10 +296,10 @@ fn model_picker_custom_endpoint_collects_url_key_mode_model_context_and_reasonin
         "{text}"
     );
     let stored = config(&profile);
-    let env_name = hermes_config::secret_refs::endpoint_api_key_env("https://api.example.com/v1");
+    let env_name = hermes_config::secret_refs::endpoint_api_key_env(&url);
     assert_eq!(stored["model"]["default"], "gpt-4o-mini");
     assert_eq!(stored["model"]["provider"], "custom");
-    assert_eq!(stored["model"]["base_url"], "https://api.example.com/v1");
+    assert_eq!(stored["model"]["base_url"], url.as_str());
     assert_eq!(stored["model"]["api_mode"], "chat_completions");
     assert_eq!(
         stored["model"]["api_key"],
@@ -250,7 +310,7 @@ fn model_picker_custom_endpoint_collects_url_key_mode_model_context_and_reasonin
     let providers = stored["custom_providers"].as_array().unwrap();
     assert_eq!(providers.len(), 1, "{stored}");
     assert_eq!(providers[0]["name"], "Example");
-    assert_eq!(providers[0]["base_url"], "https://api.example.com/v1");
+    assert_eq!(providers[0]["base_url"], url.as_str());
     assert_eq!(providers[0]["key_env"], env_name);
     assert_eq!(providers[0]["model"], "gpt-4o-mini");
     assert_eq!(providers[0]["api_mode"], "chat_completions");
@@ -278,26 +338,22 @@ fn model_picker_custom_endpoint_validates_url_and_cancels() {
     assert!(config(&profile).get("model").is_none());
     assert!(config(&profile).get("custom_providers").is_none());
 
-    let local = hermes_in(
-        &state,
-        &["model"],
-        "custom\nhttp://localhost:11434\n\ny\n2\nllama3\n4k\nLocal Box\n9\n",
-    );
+    let (base, server) = not_found_server();
+    let input = format!("custom\n{base}\n\ny\n2\nllama3\n4k\nLocal Box\n9\n");
+    let local = hermes_in(&state, &["model"], &input);
+    server.join().unwrap();
     let text = ok(&local);
     assert!(
         text.contains("Did you mean to add /v1 at the end?"),
         "{text}"
     );
-    assert!(
-        text.contains("Updated URL: http://localhost:11434/v1"),
-        "{text}"
-    );
+    assert!(text.contains(&format!("Updated URL: {base}/v1")), "{text}");
     assert!(
         text.contains("Saved default model: llama3 (custom)"),
         "{text}"
     );
     let stored = config(&profile);
-    assert_eq!(stored["model"]["base_url"], "http://localhost:11434/v1");
+    assert_eq!(stored["model"]["base_url"], format!("{base}/v1"));
     assert_eq!(
         stored["custom_providers"][0]["models"]["llama3"]["context_length"],
         4000
@@ -585,11 +641,11 @@ fn fallback_add_custom_endpoint_persists_custom_provider_without_clobbering_chai
         "model:\n  default: primary-model\n  provider: deepseek\n",
         "DEEPSEEK_API_KEY=sk-deepseek-test\n",
     );
-    let output = hermes_in(
-        &state,
-        &["fallback", "add"],
-        "custom\nhttps://api.example.com/v1\nsk-fb-key\n2\nfb-model\n\nFbEndpoint\n",
-    );
+    let (base, server) = not_found_server();
+    let url = format!("{base}/v1");
+    let input = format!("custom\n{url}\nsk-fb-key\n2\nfb-model\n\nFbEndpoint\n");
+    let output = hermes_in(&state, &["fallback", "add"], &input);
+    server.join().unwrap();
     let text = ok(&output);
     assert!(
         text.contains("Added fallback: fb-model  (via custom)"),
@@ -602,13 +658,10 @@ fn fallback_add_custom_endpoint_persists_custom_provider_without_clobbering_chai
     assert_eq!(custom[0]["model"], "fb-model");
     assert_eq!(stored["fallback_providers"][0]["provider"], "custom");
     assert_eq!(stored["fallback_providers"][0]["model"], "fb-model");
-    assert_eq!(
-        stored["fallback_providers"][0]["base_url"],
-        "https://api.example.com/v1"
-    );
+    assert_eq!(stored["fallback_providers"][0]["base_url"], url.as_str());
     assert_eq!(stored["model"]["default"], "primary-model");
     assert_eq!(stored["model"]["provider"], "deepseek");
-    let env_name = hermes_config::secret_refs::endpoint_api_key_env("https://api.example.com/v1");
+    let env_name = hermes_config::secret_refs::endpoint_api_key_env(&url);
     assert!(env_text(&profile).contains(&format!("{env_name}=sk-fb-key")));
 
     let eof = hermes_in(&state, &["fallback", "add"], "");
@@ -1111,4 +1164,230 @@ fn model_json_noninteractive_surface_remains_available() {
     // JSON mode never opens an interactive prompt or changes the config.
     assert_eq!(config(&profile)["model"]["default"], "safe-model");
     let _ = get_path(&config(&profile), "model.default").unwrap();
+}
+
+#[test]
+fn model_picker_custom_endpoint_probes_detected_models_and_uses_selection() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state, "{}\n", "");
+    let (base, server) = models_server(r#"{"data":[{"id":"first-model"},{"id":"second-model"}]}"#);
+    let url = format!("{base}/v1");
+    let input = format!("custom\n{url}\nsk-probe-key\n2\n2\n8k\nDetected Box\n9\n");
+    let output = hermes_in(&state, &["model"], &input);
+    server.join().unwrap();
+    let text = ok(&output);
+    assert!(
+        text.contains(&format!(
+            "Verified endpoint via {url}/models (2 model(s) visible)"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("  Available models:"), "{text}");
+    assert!(text.contains("    2. second-model"), "{text}");
+    assert!(
+        text.contains("Saved default model: second-model (custom)"),
+        "{text}"
+    );
+    let stored = config(&profile);
+    assert_eq!(stored["model"]["default"], "second-model");
+    assert_eq!(stored["model"]["base_url"], url.as_str());
+    assert_eq!(stored["model"]["api_mode"], "chat_completions");
+    let providers = stored["custom_providers"].as_array().unwrap();
+    assert_eq!(providers[0]["name"], "Detected Box");
+    assert_eq!(providers[0]["model"], "second-model");
+    assert_eq!(
+        providers[0]["models"]["second-model"]["context_length"],
+        8000
+    );
+    let env_name = hermes_config::secret_refs::endpoint_api_key_env(&url);
+    assert!(env_text(&profile).contains(&format!("{env_name}=sk-probe-key")));
+}
+
+#[test]
+fn model_picker_custom_endpoint_saves_working_fallback_base_url() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state, "{}\n", "");
+    let (base, server) = probe_server_sequence(vec![
+        (404, "not found"),
+        (200, r#"{"data":[{"id":"fallback-model"}]}"#),
+    ]);
+    let input = format!("custom\n{base}\nsk-fallback-key\nn\n2\n\n8k\nFallback Box\n9\n");
+    let output = hermes_in(&state, &["model"], &input);
+    server.join().unwrap();
+    let text = ok(&output);
+    let working_url = format!("{base}/v1");
+    assert!(
+        text.contains(&format!(
+            "Warning: endpoint verification worked at {working_url}/models, not the exact URL you entered. Saving the working base URL instead."
+        )),
+        "{text}"
+    );
+    assert!(text.contains("  Detected model: fallback-model"), "{text}");
+    assert!(
+        text.contains("Saved default model: fallback-model (custom)"),
+        "{text}"
+    );
+    let stored = config(&profile);
+    assert_eq!(stored["model"]["base_url"], working_url.as_str());
+    assert_eq!(
+        stored["custom_providers"][0]["base_url"],
+        working_url.as_str()
+    );
+    let env_name = hermes_config::secret_refs::endpoint_api_key_env(&working_url);
+    assert!(env_text(&profile).contains(&format!("{env_name}=sk-fallback-key")));
+}
+
+#[test]
+fn model_picker_custom_endpoint_reuses_known_key_env_and_refuses_cross_endpoint_overwrite() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let (base, server) = not_found_server();
+    let url = format!("{base}/v1");
+    let legacy = "HERMES_CUSTOM_LEGACY_DEADBEEF_API_KEY";
+    let profile = seed(
+        &state,
+        &format!(
+            "custom_providers:\n  - name: Legacy Box\n    base_url: {url}\n    key_env: {legacy}\n    model: old-model\n"
+        ),
+        &format!("{legacy}=sk-old-secret\n"),
+    );
+    let input = format!("custom\n{url}\nsk-rotated-key\n2\nnew-model\n\nLegacy Box\n9\n");
+    let output = hermes_in(&state, &["model"], &input);
+    server.join().unwrap();
+    let text = ok(&output);
+    assert!(
+        text.contains(&format!("API key saved to .env as {legacy}")),
+        "{text}"
+    );
+    let stored = config(&profile);
+    assert_eq!(stored["model"]["api_key"], format!("${{{legacy}}}"));
+    assert_eq!(stored["custom_providers"][0]["key_env"], legacy);
+    let env = env_text(&profile);
+    assert!(env.contains(&format!("{legacy}=sk-rotated-key")), "{env}");
+    assert!(
+        !env.contains(&hermes_config::secret_refs::endpoint_api_key_env(&url)),
+        "{env}"
+    );
+
+    // Another endpoint reading the target endpoint's derived env var blocks the overwrite.
+    let temp2 = TempDir::new().unwrap();
+    let state2 = temp2.path().join("home");
+    let (base2, server2) = not_found_server();
+    let url2 = format!("{base2}/v1");
+    let target_env = hermes_config::secret_refs::endpoint_api_key_env(&url2);
+    let profile2 = seed(
+        &state2,
+        &format!(
+            "providers:\n  other:\n    base_url: http://other.invalid/v1\n    key_env: {target_env}\n"
+        ),
+        &format!("{target_env}=sk-other-secret\n"),
+    );
+    let input = format!("custom\n{url2}\nsk-target-secret\n2\nmodel-x\n\n\n");
+    let output = hermes_in(&state2, &["model"], &input);
+    server2.join().unwrap();
+    let text = ok(&output);
+    assert!(
+        text.contains(&format!(
+            "refusing to overwrite {target_env}: another endpoint in config.yaml reads it and it holds a different key"
+        )),
+        "{text}"
+    );
+    assert!(config(&profile2).get("model").is_none());
+    let env = env_text(&profile2);
+    assert!(
+        env.contains(&format!("{target_env}=sk-other-secret")),
+        "{env}"
+    );
+    assert!(!env.contains("sk-target-secret"), "{env}");
+}
+
+#[test]
+fn model_picker_anthropic_auth_submenu_saves_api_key_and_setup_token() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let base_config = "auth:\n  adopt_external_logins: false\n";
+    let profile = seed(&state, base_config, "");
+    let output = hermes_in(&state, &["model"], "anthropic\n2\nsk-ant-api-key\n1\n9\n");
+    let text = ok(&output);
+    assert!(text.contains("Choose authentication method:"), "{text}");
+    assert!(text.contains("1. Claude Pro/Max subscription"), "{text}");
+    assert!(text.contains("2. Anthropic API key"), "{text}");
+    assert!(text.contains("\u{2713} API key saved."), "{text}");
+    assert!(text.contains("Saved default model:"), "{text}");
+    let stored = config(&profile);
+    assert_eq!(stored["model"]["provider"], "anthropic");
+    let env = env_text(&profile);
+    assert!(env.contains("ANTHROPIC_API_KEY=sk-ant-api-key"), "{env}");
+    assert!(env.contains("ANTHROPIC_TOKEN="), "{env}");
+    assert!(!env.contains("ANTHROPIC_TOKEN=sk-ant"));
+
+    std::fs::write(profile.join("config.yaml"), base_config).unwrap();
+    std::fs::write(profile.join(".env"), "").unwrap();
+    let output = hermes_in(
+        &state,
+        &["model"],
+        "anthropic\n1\nsk-ant-oat01-manual-token\n1\n9\n",
+    );
+    let text = ok(&output);
+    assert!(
+        text.contains("The 'claude' CLI is required for OAuth login."),
+        "{text}"
+    );
+    assert!(text.contains("\u{2713} Setup-token saved."), "{text}");
+    assert!(text.contains("Saved default model:"), "{text}");
+    let stored = config(&profile);
+    assert_eq!(stored["model"]["provider"], "anthropic");
+    let env = env_text(&profile);
+    assert!(
+        env.contains("ANTHROPIC_TOKEN=sk-ant-oat01-manual-token"),
+        "{env}"
+    );
+    assert!(
+        env.contains("ANTHROPIC_API_KEY=\n") || env.contains("ANTHROPIC_API_KEY="),
+        "{env}"
+    );
+}
+
+#[test]
+fn model_picker_anthropic_reuses_existing_and_claude_code_credentials() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state, "{}\n", "ANTHROPIC_API_KEY=sk-ant-stored-key\n");
+    let output = hermes_in(&state, &["model"], "anthropic\n1\n1\n9\n");
+    let text = ok(&output);
+    assert!(
+        text.contains("Anthropic credentials: sk-ant-store... \u{2713}"),
+        "{text}"
+    );
+    assert!(text.contains("Use existing credentials"), "{text}");
+    assert!(text.contains("Saved default model:"), "{text}");
+    assert_eq!(config(&profile)["model"]["provider"], "anthropic");
+    assert!(!text.contains("sk-ant-stored-key"), "{text}");
+
+    // Claude Code's own credential file is auto-detected and can be reused.
+    let temp2 = TempDir::new().unwrap();
+    let state2 = temp2.path().join("home");
+    let profile2 = seed(&state2, "{}\n", "");
+    let claude_dir = state2.join("no-claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        claude_dir.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"cc-access-token","refreshToken":"cc-refresh-token","expiresAt":9999999999999}}"#,
+    )
+    .unwrap();
+    let output = hermes_in(&state2, &["model"], "anthropic\n1\n1\n9\n");
+    let text = ok(&output);
+    assert!(
+        text.contains("Claude Code credentials: \u{2713} (auto-detected)"),
+        "{text}"
+    );
+    assert!(text.contains("Saved default model:"), "{text}");
+    assert_eq!(config(&profile2)["model"]["provider"], "anthropic");
+    assert!(
+        !env_text(&profile2).contains("sk-ant-"),
+        "{}",
+        env_text(&profile2)
+    );
 }

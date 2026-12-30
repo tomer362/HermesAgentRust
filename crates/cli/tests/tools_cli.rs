@@ -453,6 +453,40 @@ fn list_warns_about_partially_stripped_toolsets_and_enable_restores() {
 }
 
 #[test]
+fn interactive_stdio_mcp_menu_probes_and_reports_connection_failures() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let config_text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        format!("{config_text}mcp_servers:\n  ghost:\n    command: definitely-not-a-real-mcp-binary-xyz\n"),
+    )
+    .unwrap();
+    // Menu: 1 CLI, 2 API Server, 3 Global, 4 Reconfigure, 5 shared metrics,
+    // 6 Configure MCP server tools, 7 Done.
+    let output = cli_with_input(&state, &["tools"], Some("6\n7\n"));
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Configure MCP server tools"), "{text}");
+    assert!(
+        text.contains("Discovering tools from MCP servers..."),
+        "{text}"
+    );
+    assert!(text.contains("Could not connect to 'ghost'"), "{text}");
+    assert!(
+        text.contains("Could not discover tools from any MCP server."),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+        format!(
+            "{config_text}mcp_servers:\n  ghost:\n    command: definitely-not-a-real-mcp-binary-xyz\n"
+        )
+    );
+}
+
+#[test]
 fn interactive_stdio_shared_metrics_menu_row_saves_telemetry_consent() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");
