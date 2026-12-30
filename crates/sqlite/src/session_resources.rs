@@ -1227,6 +1227,39 @@ pub fn session_model_config(root: &Path, id: &str) -> Result<Option<Value>> {
         .filter(Value::is_object))
 }
 
+/// Merge top-level keys into an existing session's `model_config` JSON object.
+///
+/// Missing rows are left untouched (empty editor/session drafts stay ephemeral until a turn writes
+/// history). Callers own their namespaced section; existing keys are preserved.
+pub fn merge_session_model_config(root: &Path, id: &str, patch: &Map<String, Value>) -> Result<()> {
+    strict_session_id(id)?;
+    let connection = store_connection(root)?;
+    let transaction = connection.unchecked_transaction()?;
+    let stored: Option<Option<String>> = transaction
+        .query_row(
+            "SELECT model_config FROM session_metadata WHERE session_id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let mut config = match stored.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    for (key, value) in patch {
+        config.insert(key.clone(), value.clone());
+    }
+    transaction.execute(
+        "UPDATE session_metadata SET model_config = ?2 WHERE session_id = ?1",
+        params![id, Value::Object(config).to_string()],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1410,5 +1443,36 @@ mod tests {
         let page = session_messages_api(root, "child", 500, 0, None, false, true).unwrap();
         assert_eq!(page.messages.len(), 1);
         assert_eq!(page.messages[0]["content"], "hello");
+    }
+
+    #[test]
+    fn merge_session_model_config_preserves_existing_keys_and_ignores_missing_rows() {
+        let directory = temp_root();
+        let root = directory.path();
+        create_session_api(
+            root,
+            NewSession {
+                id: Some("settings".into()),
+                source: "acp".into(),
+                model: Some("m".into()),
+                model_config: Some(r#"{"cwd":"/work","provider":"openai"}"#.into()),
+                ..NewSession::default()
+            },
+        )
+        .unwrap();
+        let mut patch = Map::new();
+        patch.insert(
+            "acp".into(),
+            json!({"mode": "accept_edits", "config": {"reasoning_effort": "high"}}),
+        );
+        merge_session_model_config(root, "settings", &patch).unwrap();
+        let stored = session_model_config(root, "settings").unwrap().unwrap();
+        assert_eq!(stored["provider"], "openai");
+        assert_eq!(stored["cwd"], "/work");
+        assert_eq!(stored["acp"]["mode"], "accept_edits");
+        assert_eq!(stored["acp"]["config"]["reasoning_effort"], "high");
+
+        merge_session_model_config(root, "missing", &patch).unwrap();
+        assert!(get_session_api(root, "missing").unwrap().is_none());
     }
 }

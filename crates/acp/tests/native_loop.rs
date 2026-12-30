@@ -194,3 +194,135 @@ async fn native_fixture_turn_streams_and_persisted_history_replays_on_load() {
     drop(wire);
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }
+
+#[tokio::test]
+async fn persisted_acp_settings_mode_config_route_and_title_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(profile.join("config.yaml"), "{}\n").unwrap();
+    let fixture = profile.join("fixture.json");
+    std::fs::write(
+        &fixture,
+        r#"[{"expected_messages": [{"role": "user", "content": "hello"}], "reply": {"type": "text", "chunks": ["Hi"]}}]"#,
+    )
+    .unwrap();
+
+    let server = AcpServer::with_fixture(profile.clone(), fixture.clone());
+    let (mut wire, task) = Wire::connect(server).await;
+    wire.request("initialize", json!({"protocolVersion": 1}))
+        .await;
+    let (created, _) = wire
+        .request(
+            "session/new",
+            json!({"cwd": workspace.to_string_lossy(), "mcpServers": []}),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let (prompted, _) = wire
+        .request(
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "hello"}]}),
+        )
+        .await;
+    assert_eq!(prompted["result"]["stopReason"], "end_turn", "{prompted}");
+
+    let (mode, _) = wire
+        .request(
+            "session/set_mode",
+            json!({"sessionId": session_id, "modeId": "accept_edits"}),
+        )
+        .await;
+    assert_eq!(mode["result"], json!({}));
+    let (effort, _) = wire
+        .request(
+            "session/set_config_option",
+            json!({"sessionId": session_id, "configId": "reasoning_effort", "value": "high"}),
+        )
+        .await;
+    assert!(effort.get("error").is_none(), "{effort}");
+    let (model, _) = wire
+        .request(
+            "session/set_model",
+            json!({"sessionId": session_id, "modelId": "openai:gpt-5"}),
+        )
+        .await;
+    assert!(model.get("error").is_none(), "{model}");
+    let (title, _) = wire
+        .request(
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "/title Persisted Chat"}]}),
+        )
+        .await;
+    assert_eq!(title["result"]["stopReason"], "end_turn", "{title}");
+
+    drop(wire);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("server task finished")
+        .unwrap()
+        .unwrap();
+
+    let stored = hermes_sqlite::session_model_config(&profile, &session_id)
+        .unwrap()
+        .expect("persisted model config");
+    assert_eq!(stored["provider"], "openai");
+    assert_eq!(stored["acp"]["mode"], "accept_edits");
+    assert_eq!(stored["acp"]["config"]["reasoning_effort"], "high");
+
+    let server = AcpServer::with_fixture(profile.clone(), fixture);
+    let (mut wire, task) = Wire::connect(server).await;
+    wire.request("initialize", json!({"protocolVersion": 1}))
+        .await;
+    let (loaded, _) = wire
+        .request(
+            "session/load",
+            json!({
+                "cwd": workspace.to_string_lossy(),
+                "sessionId": session_id,
+                "mcpServers": []
+            }),
+        )
+        .await;
+    assert_eq!(loaded["result"]["sessionId"], session_id, "{loaded}");
+    assert_eq!(loaded["result"]["modes"]["currentModeId"], "accept_edits");
+    assert_eq!(loaded["result"]["models"]["currentModelId"], "openai:gpt-5");
+    let options = loaded["result"]["configOptions"].as_array().unwrap();
+    assert_eq!(
+        options
+            .iter()
+            .find(|option| option["id"] == "edit_approval_policy")
+            .unwrap()["currentValue"],
+        "workspace_session"
+    );
+    assert_eq!(
+        options
+            .iter()
+            .find(|option| option["id"] == "reasoning_effort")
+            .unwrap()["currentValue"],
+        "high"
+    );
+    let (title, _) = wire
+        .request(
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "/title"}]}),
+        )
+        .await;
+    assert_eq!(title["result"]["stopReason"], "end_turn");
+    let listed = wire
+        .request("session/list", json!({"cwd": workspace.to_string_lossy()}))
+        .await
+        .0;
+    assert!(
+        listed["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["sessionId"] == session_id && row["title"] == "Persisted Chat"),
+        "{listed}"
+    );
+    drop(wire);
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}

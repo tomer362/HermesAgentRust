@@ -201,10 +201,10 @@ pub use session_resources::{
     ApiSession, ForkSession, GatewaySessionIdentity, LockUpdate, MAX_SESSION_ID_CHARS,
     MAX_TITLE_LENGTH, MessagePage, NewSession, SessionListQuery, SessionPage, SessionPatch,
     SessionResourceError, clear_session_tombstone, create_session_api, delete_session_api,
-    fork_session_api, get_session_api, list_sessions_api, patch_session_api,
-    record_gateway_session_identity, reopen_session, sanitize_title, session_by_title,
-    session_history_messages, session_messages_api, session_model_config, session_tombstoned,
-    set_session_lock_api,
+    fork_session_api, get_session_api, list_sessions_api, merge_session_model_config,
+    patch_session_api, record_gateway_session_identity, reopen_session, sanitize_title,
+    session_by_title, session_history_messages, session_messages_api, session_model_config,
+    session_tombstoned, set_session_lock_api,
 };
 pub use session_search::{
     AnchoredView, AnchoredWindow, BOUNDARY_END_REASONS, DEMOTED_SOURCES, HIDDEN_SOURCES,
