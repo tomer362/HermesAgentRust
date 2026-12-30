@@ -2249,11 +2249,16 @@ mod tests {
             .with_inline_shell_runner(Arc::clone(&runner));
         let rendered = parse(&tool.view(&json!({"name": "sample"})));
         let content = rendered["content"].as_str().unwrap();
+        let normalized_content = content.replace('\\', "/");
+        let expected_dir = root
+            .join("skills")
+            .join("ops")
+            .join("sample")
+            .display()
+            .to_string()
+            .replace('\\', "/");
         assert!(
-            content.contains(&format!(
-                "Dir={} Session=session-42",
-                root.join("skills").join("ops").join("sample").display()
-            )),
+            normalized_content.contains(&format!("Dir={expected_dir} Session=session-42")),
             "{content}"
         );
         assert!(content.contains("Run: ran-inline"), "{content}");
