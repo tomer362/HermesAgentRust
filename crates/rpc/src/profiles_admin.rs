@@ -457,6 +457,7 @@ pub(crate) fn create(
         soul: soul.clone(),
         no_skills: truthy(params.get("no_skills")),
         description,
+        ..hermes_config::profile_create::CreateOptions::default()
     };
     let path = profiles.create_with(&name, &options).map_err(|error| {
         let message = format!("{error:#}");
