@@ -26,6 +26,11 @@ use super::content::{
     CallToolResult, sanitize_error, tool_error_json, truncate_mcp_text_result,
     validate_resource_blob,
 };
+use super::elicitation_retry::{
+    MAX_URL_ELICITATION_RETRIES, URL_ELICITATION_COMPLETION_TIMEOUT,
+    fulfill_required_url_elicitations, is_url_elicitation_required,
+    sanitized_url_elicitation_error,
+};
 use super::inbound::{FrameReplySink, InboundDispatcher, ReplySink};
 use super::interactive::{
     ElicitationHandler, ElicitationRequest, ProgressHandler, RootsProvider, SamplingHandler,
@@ -1907,7 +1912,78 @@ impl McpClient {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, McpError> {
-        self.request_internal(method, params, timeout, None).await
+        self.request_with_url_retry(method, params, timeout, None)
+            .await
+    }
+
+    /// Send one request, automatically handling `-32042 URLElicitationRequiredError` up to a
+    /// bounded retry count by presenting the required URL elicitations through the configured
+    /// handler and waiting for completion notifications.
+    async fn request_with_url_retry(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, McpError> {
+        let mut attempts = 0usize;
+        loop {
+            match self
+                .request_internal(method, params.clone(), timeout, cancel)
+                .await
+            {
+                Ok(value) => return Ok(value),
+                Err(error) if is_url_elicitation_required(&error) => {
+                    if attempts >= MAX_URL_ELICITATION_RETRIES {
+                        return Err(sanitized_url_elicitation_error(
+                            &error,
+                            Some("retry limit reached"),
+                        ));
+                    }
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(McpError::Cancelled(format!(
+                            "request '{method}' was cancelled"
+                        )));
+                    }
+                    fulfill_required_url_elicitations(
+                        self.options.elicitation.as_ref(),
+                        &error,
+                        URL_ELICITATION_COMPLETION_TIMEOUT,
+                        cancel,
+                    )
+                    .await?;
+                    attempts += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn progress_params(params: Option<Value>, progress_token: Value) -> Result<Value, McpError> {
+        if !progress_token.is_string() && !progress_token.is_number() {
+            return Err(McpError::Config(
+                "progress token must be a string or number".to_owned(),
+            ));
+        }
+        let mut object = match params {
+            None => Map::new(),
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(McpError::Config(
+                    "progress request params must be an object".to_owned(),
+                ));
+            }
+        };
+        let mut meta = match object.remove("_meta") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(McpError::Config("_meta must be an object".to_owned()));
+            }
+        };
+        meta.insert("progressToken".to_owned(), progress_token);
+        object.insert("_meta".to_owned(), Value::Object(meta));
+        Ok(Value::Object(object))
     }
 
     async fn request_internal(
@@ -2085,30 +2161,8 @@ impl McpClient {
         progress_token: Value,
         cancel: Option<&CancellationToken>,
     ) -> Result<Value, McpError> {
-        if !progress_token.is_string() && !progress_token.is_number() {
-            return Err(McpError::Config(
-                "progress token must be a string or number".to_owned(),
-            ));
-        }
-        let mut object = match params {
-            None => Map::new(),
-            Some(Value::Object(map)) => map,
-            Some(_) => {
-                return Err(McpError::Config(
-                    "progress request params must be an object".to_owned(),
-                ));
-            }
-        };
-        let mut meta = match object.remove("_meta") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map,
-            Some(_) => {
-                return Err(McpError::Config("_meta must be an object".to_owned()));
-            }
-        };
-        meta.insert("progressToken".to_owned(), progress_token);
-        object.insert("_meta".to_owned(), Value::Object(meta));
-        self.request_internal(method, Some(Value::Object(object)), timeout, cancel)
+        let params = Self::progress_params(params, progress_token)?;
+        self.request_with_url_retry(method, Some(params), timeout, cancel)
             .await
     }
 
@@ -2166,7 +2220,7 @@ impl McpClient {
             arguments
         };
         let result = self
-            .request_internal(
+            .request_with_url_retry(
                 "tools/call",
                 Some(json!({"name": tool_name, "arguments": arguments})),
                 self.tool_timeout,

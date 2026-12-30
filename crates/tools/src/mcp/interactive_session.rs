@@ -720,6 +720,16 @@ impl ElicitationHandler for SessionElicitationHandler {
         self.url_tracker.complete(elicitation_id);
     }
 
+    async fn wait_for_url_completion(
+        &self,
+        elicitation_id: &str,
+        timeout: std::time::Duration,
+    ) -> UrlCompletionOutcome {
+        self.url_tracker
+            .wait_for_completion(elicitation_id, timeout)
+            .await
+    }
+
     async fn elicit(&self, request: ElicitationRequest) -> Result<ElicitationResponse, McpError> {
         self.counters.requests.fetch_add(1, Ordering::SeqCst);
         let context = self.slot.current();
