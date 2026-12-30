@@ -172,7 +172,8 @@ mod tests {
         assert!(section.contains("MEMORY PROVIDER CONTEXT"));
         assert!(section.contains("\\u003c/memory-provider-context\\u003e"));
         assert!(section.contains("\\u0026"));
-        assert!(!section.contains("</memory-provider-context>"));
+        // Only the wrapper's own closing tag remains literal.
+        assert_eq!(section.matches("</memory-provider-context>").count(), 1);
         assert!(memory_provider_section("  ").is_empty());
     }
 }
