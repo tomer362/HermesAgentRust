@@ -143,4 +143,7 @@ WS/PTY/memory/model/provider routes or their tests.
   `projects.db` metadata and repo/lane grouping in the project tree, and isolated-profile
   advertising filters remain gaps.
 - Files/uploads, audio, messaging, transfer, webapp/relay, MCP OAuth, curator, learning graph,
-  UI preferences and SSH ownership routes remain unported.
+  UI preferences and SSH ownership routes remain partly outside this depth slice; slice 2 ports
+  browser uploads, audio/voice REST, messaging platforms/onboarding seams, transfer/backup chunks,
+  Web Access, portal/cloud, learning graph and gateway connections as bounded slices in
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md`.

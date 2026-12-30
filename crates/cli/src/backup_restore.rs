@@ -56,6 +56,7 @@ pub struct RestoreOptions {
     pub force: bool,
     pub dry_run: bool,
     pub keep_host: bool,
+    pub messaging_off: bool,
 }
 
 struct RestoreItem {
@@ -686,21 +687,72 @@ fn profile_auth_relative(relative: &Path) -> bool {
         && components[2].as_os_str() == "auth.json"
 }
 
-fn apply_keep_host_policy(items: &mut Vec<RestoreItem>, root: &Path) -> Result<()> {
+fn profile_env_relatives(relative: &Path) -> Option<(String, bool)> {
+    let components: Vec<_> = relative.components().collect();
+    if components.len() == 3
+        && components[0].as_os_str() == "profiles"
+        && components[2].as_os_str() == ".env"
+    {
+        return components[1]
+            .as_os_str()
+            .to_str()
+            .map(|name| (name.to_owned(), true));
+    }
+    if components.len() == 3
+        && components[0].as_os_str() == "profiles"
+        && components[2].as_os_str() == "config.yaml"
+    {
+        return components[1]
+            .as_os_str()
+            .to_str()
+            .map(|name| (name.to_owned(), false));
+    }
+    None
+}
+
+fn apply_keep_host_policy(
+    items: &mut Vec<RestoreItem>,
+    root: &Path,
+    messaging_off: bool,
+) -> Result<Vec<(String, Vec<String>)>> {
     let host = read_host_root_state(root);
     let mut has_root_env = false;
     let mut has_root_auth = false;
+    let mut has_root_config = false;
+    let mut profile_envs: BTreeMap<String, String> = BTreeMap::new();
+    for item in items.iter() {
+        if item.base != root || item.symlink.is_some() {
+            continue;
+        }
+        if let Some((name, true)) = profile_env_relatives(&item.relative)
+            && let Ok(text) = std::str::from_utf8(&item.data)
+        {
+            profile_envs.insert(name, text.to_owned());
+        }
+    }
+    let mut switched_off: Vec<(String, Vec<String>)> = Vec::new();
     for item in items.iter_mut() {
         if item.base != root {
             continue;
         }
         if item.relative == Path::new("config.yaml") {
+            has_root_config = true;
             if item.symlink.is_some() {
                 bail!("keep-host: refusing symlinked root config.yaml");
             }
             let text = std::str::from_utf8(&item.data)
                 .context("keep-host: root config.yaml is not valid UTF-8")?;
-            let merged = merge_host_config(text, &host.config_text)?;
+            let mut merged = merge_host_config(text, &host.config_text)?;
+            if messaging_off {
+                let (updated, labels) = crate::backup_messaging_off::switch_off_messaging_config(
+                    &merged,
+                    &host.env_text,
+                )?;
+                merged = updated;
+                if !labels.is_empty() {
+                    switched_off.push(("root".to_owned(), labels));
+                }
+            }
             item.data = merged.into_bytes();
         } else if item.relative == Path::new(".env") {
             if item.symlink.is_some() {
@@ -731,9 +783,77 @@ fn apply_keep_host_policy(items: &mut Vec<RestoreItem>, root: &Path) -> Result<(
             let mut bytes = serde_json::to_vec_pretty(&stripped)?;
             bytes.push(b'\n');
             item.data = bytes;
+        } else if messaging_off && let Some((name, false)) = profile_env_relatives(&item.relative) {
+            if item.symlink.is_some() {
+                bail!("keep-host: refusing symlinked profile config.yaml");
+            }
+            let text = std::str::from_utf8(&item.data)
+                .with_context(|| format!("keep-host: {} is not valid UTF-8", item.label))?;
+            let env_text = profile_envs
+                .get(&name)
+                .cloned()
+                .or_else(|| fs::read_to_string(root.join("profiles").join(&name).join(".env")).ok())
+                .unwrap_or_default();
+            let (updated, labels) =
+                crate::backup_messaging_off::switch_off_messaging_config(text, &env_text)?;
+            if !labels.is_empty() {
+                switched_off.push((format!("profile {name}"), labels));
+            }
+            item.data = updated.into_bytes();
         }
     }
     let mut synthetic = Vec::new();
+    if messaging_off {
+        if !has_root_config && !host.config_text.trim().is_empty() {
+            let host_env = fs::read_to_string(root.join(".env")).unwrap_or_default();
+            let (updated, labels) = crate::backup_messaging_off::switch_off_messaging_config(
+                &host.config_text,
+                &host_env,
+            )?;
+            if !labels.is_empty() {
+                switched_off.push(("root".to_owned(), labels));
+                synthetic.push(RestoreItem {
+                    label: "config.yaml".to_owned(),
+                    base: root.to_path_buf(),
+                    relative: PathBuf::from("config.yaml"),
+                    data: updated.into_bytes(),
+                    mode: None,
+                    symlink: None,
+                });
+            }
+        }
+        let profile_config_names: BTreeSet<String> = items
+            .iter()
+            .filter(|item| item.base == root && item.symlink.is_none())
+            .filter_map(|item| match profile_env_relatives(&item.relative) {
+                Some((name, false)) => Some(name),
+                _ => None,
+            })
+            .collect();
+        for (name, env_text) in &profile_envs {
+            if profile_config_names.contains(name) {
+                continue;
+            }
+            let (value, labels) =
+                crate::backup_messaging_off::switch_off_messaging_value(&json!({}), env_text)?;
+            if labels.is_empty() {
+                continue;
+            }
+            let mut text = doc::render_value(&value, false);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            synthetic.push(RestoreItem {
+                label: format!("profiles/{name}/config.yaml"),
+                base: root.to_path_buf(),
+                relative: PathBuf::from("profiles").join(name).join("config.yaml"),
+                data: text.into_bytes(),
+                mode: None,
+                symlink: None,
+            });
+            switched_off.push((format!("profile {name}"), labels));
+        }
+    }
     if !has_root_env && !host_env_lines(&host.env_text).is_empty() {
         let mut text = host_env_lines(&host.env_text).join("\n");
         text.push('\n');
@@ -759,10 +879,10 @@ fn apply_keep_host_policy(items: &mut Vec<RestoreItem>, root: &Path) -> Result<(
             symlink: None,
         });
     }
-    // Keep an archive that omits the root config untouched: destination config (including any
-    // non-host keys) remains as it was; host-key merging applies when the archive carries one.
+    // Keep an archive that omits the root config untouched unless --messaging-off rewrote bots:
+    // destination config (including any non-host keys) remains as it was otherwise.
     items.extend(synthetic);
-    Ok(())
+    Ok(switched_off)
 }
 
 enum Previous {
@@ -1010,6 +1130,9 @@ pub fn restore_with_options(
 ) -> Result<()> {
     let force = options.force;
     let dry_run = options.dry_run;
+    if options.messaging_off && !options.keep_host {
+        bail!("--messaging-off needs --keep-host");
+    }
     let archive_path = if archive_path.is_absolute() {
         archive_path.to_path_buf()
     } else {
@@ -1158,8 +1281,9 @@ pub fn restore_with_options(
         (ordered, skipped, file_count) = classify_items(root, &members, None, prefix.as_deref())?;
     }
 
+    let mut switched_off = Vec::new();
     if options.keep_host {
-        apply_keep_host_policy(&mut ordered, root)
+        switched_off = apply_keep_host_policy(&mut ordered, root, options.messaging_off)
             .context("keep-host import refused; no files restored")?;
     }
 
@@ -1188,6 +1312,24 @@ pub fn restore_with_options(
         println!(
             "Keep-host mode: host-owned root config sections, .env names and Nous sign-in preserved"
         );
+    }
+    if options.messaging_off && !switched_off.is_empty() {
+        let mut seen = BTreeSet::new();
+        let mut names = Vec::new();
+        for (_, labels) in &switched_off {
+            for label in labels {
+                if seen.insert(label.clone()) {
+                    names.push(label.clone());
+                }
+            }
+        }
+        println!("Messaging switched off: {}", names.join(", "));
+        for (home, labels) in &switched_off {
+            println!(
+                "  {home}: {} (token and settings kept; turn on on the Messaging page)",
+                labels.join(", ")
+            );
+        }
     }
     if !skipped.is_empty() {
         println!(

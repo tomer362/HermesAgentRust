@@ -4,6 +4,7 @@ pub mod foreign_sessions;
 mod session_import;
 
 mod approval;
+mod approval_queue;
 mod cron_claims;
 mod cron_executions;
 mod cron_history;
@@ -18,6 +19,7 @@ mod hosted_room_attachments;
 mod hosted_room_context;
 mod hosted_room_driver;
 mod hosted_room_log;
+mod hosted_room_replicas;
 mod hosted_rooms;
 mod insights;
 mod kanban;
@@ -45,6 +47,10 @@ mod webhook_ledger;
 mod workspace_roots;
 
 pub use approval::{SqliteApprovalGrants, read_permanent_approvals};
+pub use approval_queue::{
+    APPROVAL_RETENTION_SECONDS, ApprovalQueueStatus, MAX_APPROVAL_ROWS, NewPendingApproval,
+    PendingApprovalRecord, SqliteApprovalQueue,
+};
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
 pub use cron_executions::{
     CronExecution, CronExecutions, HANDOFF_ADOPTION_GRACE_SECONDS,
@@ -110,6 +116,10 @@ pub use hosted_room_log::{
     create_hosted_room, disband_hosted_room, hosted_room_authority_claim,
     hosted_room_authority_permits, hosted_room_record, list_hosted_rooms, read_hosted_room_events,
     rename_hosted_room,
+};
+pub use hosted_room_replicas::{
+    ReplicaEvent, ReplicaPromotion, ReplicaState, demote_room, ingest_replica_page,
+    promote_replica, read_replica_events, replica_state,
 };
 pub use hosted_rooms::{
     HostedRoomPeerRoute, RoomGrantScope, delete_peer_routes, existing_peer_route, list_peer_routes,
@@ -213,7 +223,7 @@ pub use verification_evidence::{
 pub use webhook_ledger::{
     CoalescePendingRow, MAX_COALESCE_ROWS as MAX_WEBHOOK_COALESCE_ROWS,
     MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, MAX_RATE_ROWS as MAX_WEBHOOK_RATE_ROWS,
-    SqliteWebhookLedger, WebhookReceipt,
+    SqliteWebhookLedger, WebhookAdmissionClaim, WebhookReceipt,
 };
 pub use workspace_roots::{
     ProjectTreeSession, SessionCwdUsage, distinct_session_cwds, project_tree_sessions,

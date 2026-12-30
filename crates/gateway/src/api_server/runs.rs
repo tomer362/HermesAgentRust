@@ -204,8 +204,7 @@ impl Durable {
                     record = found;
                     break;
                 }
-                Err(error) if attempt < 24 => {
-                    let _ = error;
+                Err(_) if attempt < 24 => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 Err(_) => return None,

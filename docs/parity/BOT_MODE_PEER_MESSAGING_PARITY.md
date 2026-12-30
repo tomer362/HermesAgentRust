@@ -106,7 +106,7 @@ their tests).
   remain explicit parity errors.
 
 ## Tests (deterministic, no sleeps)
-- `crates/tools/src/messaging/{author,dm,failure,peer,reactions,relay,roster}.rs` unit tests:
+- `crates/tools/src/messaging/{author,chain,dm,failure,peer,reactions,relay,roster}.rs` unit tests:
   fake-clock TTL/replay/timeout/sweep, roster discovery/tombstones/hermes handle/aliases/peers,
   relay validation/resolution/ordering/reply immutability, outcome lines/combined summary/completion
   groups, receipt status/listing, failure classifier fixtures, peer parsing/silence, reaction
@@ -115,7 +115,7 @@ their tests).
   transports and fake clock; Bot Chat gate containment, peer attribution/author/profile/completion,
   peer/local collision refusal, fan-out dedupe/combined notice/notify-only, relay qualify/offline/
   poll reply, cancel ownership/terminal, durable reaction store actions/live event, loopback axum
-  fake peer HTTP roundtrip.
+  fake peer HTTP roundtrip, and bot-chain hop-cap/human-exemption through `message_agent`.
 - `crates/sqlite/src/message_reactions.rs`: row lookup/offset and reaction set/replace/retract/
   ownership tests.
 - `crates/gateway/src/api_server/mod.rs`: Bot Chat session gate controls the messaging tool
@@ -136,9 +136,11 @@ their tests).
   in-process.
 - Peer asynchronous run control (`hermes peer run/status/stop`) and peer `/v1/runs` routing are not
   ported; `peer dm` is synchronous.
-- Bot-to-bot chain/hop loop guard (`agent/bot_chain.py`, `gateway.bot_loop_guard`) and `per_events`
-  cooldown state are not enforced by `message_agent` yet (the failure-reason retry policy is
-  ported).
+- Bot-to-bot chain/hop loop guard (`agent/bot_chain.py` / `crates/tools/src/messaging/chain.rs`:
+  runtime hop cap, identical-ask dedupe, notify-only reply rule, `[no reply needed]` marker,
+  envelope hops, release-on-failed-send, chain carry and `gateway.bot_loop_guard` settings incl.
+  cooldown stale sweep) is enforced by `message_agent`; remaining: review-fork machinery-display
+  exemption and per-session re-binding through every compression path beyond `carry_bot_chain`.
 - Message reaction `seen` acknowledgement/`message.react` RPC and `take_unseen_reactions` were not
   ported; reactions are stored and emitted as `message.reaction` events only. The desktop
   `display.message_reactions` Settings toggle is not consulted by the gateway tool gate.

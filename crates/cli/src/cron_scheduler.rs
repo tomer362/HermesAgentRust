@@ -4078,6 +4078,25 @@ fn spawn_shutdown_listener(shutdown: CancellationToken) {
     });
 }
 
+/// Drain pending handoff rows between standalone daemon ticks when the queue file or WAL moved
+/// (upstream `gateway.run_delivery_queue_watch.wait_for_next_tick`): a worker enqueue is picked
+/// up promptly without waiting a full tick interval or evaluating due jobs.
+pub async fn drain_daemon_queue_watch(
+    config: &SchedulerConfig,
+    watch: &mut hermes_gateway::cron_ticker::DeliveryQueueWatch,
+    now: DateTime<Utc>,
+    shutdown: &CancellationToken,
+) -> Result<Vec<String>> {
+    if !watch.changed() {
+        return Ok(Vec::new());
+    }
+    let lines = drain_delivery_handoff(config, now, shutdown).await?;
+    for line in &lines {
+        println!("{line}");
+    }
+    Ok(lines)
+}
+
 /// Run the bounded daemon loop. Explicit opt-in is enforced by the CLI (both activation flags
 /// are required); this function additionally requires `max_iterations >= 1`, takes a per-profile
 /// daemon lock, checks ESTOP on every pass, reacts to SIGINT/SIGTERM via the shutdown token, and
@@ -4092,6 +4111,7 @@ pub async fn run_daemon(config: SchedulerConfig, options: DaemonOptions) -> Resu
     spawn_shutdown_listener(shutdown.clone());
     let mut report = TickReport::default();
     let mut fake_clock = options.fake_now;
+    let mut queue_watch = hermes_gateway::cron_ticker::DeliveryQueueWatch::new(&config.root);
     for iteration in 0..options.max_iterations {
         if shutdown.is_cancelled() {
             break;
@@ -4117,9 +4137,23 @@ pub async fn run_daemon(config: SchedulerConfig, options: DaemonOptions) -> Resu
             };
             fake_clock = Some(now + step);
         } else {
-            tokio::select! {
-                () = shutdown.cancelled() => break,
-                () = tokio::time::sleep(options.interval) => {}
+            let deadline = tokio::time::Instant::now() + options.interval;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let slice = remaining.min(Duration::from_secs_f64(
+                    hermes_gateway::cron_ticker::DELIVERY_QUEUE_WATCH_SECONDS,
+                ));
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(slice) => {}
+                }
+                let lines =
+                    drain_daemon_queue_watch(&config, &mut queue_watch, Utc::now(), &shutdown)
+                        .await?;
+                report.lines.extend(lines);
             }
         }
     }
@@ -6119,5 +6153,124 @@ mod tests {
         handle.await.unwrap();
         assert!(state.join("cron/ticker_heartbeat").is_file());
         assert!(coder.join("cron/ticker_heartbeat").is_file());
+    }
+
+    #[tokio::test]
+    async fn daemon_queue_watch_drains_changed_queue_without_ticking_due_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let next = "2030-01-01T10:00:00+00:00";
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": [{
+                "id": "j", "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": next,
+                "last_status": "delivery_queued",
+                "last_delivery_queued": {"canonical": {"status": "pending"}},
+                "canonical_completions": ["exec-1"]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        let execution = executions
+            .create(
+                "j",
+                "worker",
+                None,
+                "proc",
+                42,
+                None,
+                "2030-01-01T09:00:00Z",
+            )
+            .unwrap();
+        executions
+            .finish(
+                &execution.id,
+                "proc",
+                42,
+                true,
+                None,
+                false,
+                Some("queued"),
+                "2030-01-01T09:00:01Z",
+            )
+            .unwrap();
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": [{
+                "id": "j", "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": next,
+                "last_status": "delivery_queued",
+                "last_delivery_queued": {"canonical": {"status": "pending"}},
+                "canonical_completions": [execution.id]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut watch = hermes_gateway::cron_ticker::DeliveryQueueWatch::new(&root);
+        assert!(!watch.changed());
+        let queue = DeliveryQueue::open(root.clone());
+        queue
+            .enqueue(
+                &execution.id,
+                &json!({"id": "j", "name": "J", "deliver": "telegram:42"}),
+                "watched payload",
+                false,
+                "2030-01-01T09:59:00Z",
+            )
+            .unwrap();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_sender = sent.clone();
+        let config = SchedulerConfig::new(root.clone()).with_sender(move |target, body| {
+            sent_sender
+                .lock()
+                .unwrap()
+                .push((target.to_target_string(), body.to_owned()));
+            DeliveryResult {
+                target: target.to_target_string(),
+                success: true,
+                message_id: Some("m1".to_owned()),
+                error: None,
+            }
+        });
+        let now = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let lines = drain_daemon_queue_watch(&config, &mut watch, now, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&execution.id) && line.contains("delivered")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![("telegram:42".to_owned(), "watched payload".to_owned())]
+        );
+        assert_eq!(
+            queue.get_status(&execution.id).unwrap().unwrap().status,
+            DeliveryQueueStatus::Delivered
+        );
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        assert_eq!(stored["jobs"][0]["next_run_at"], next);
+        assert!(stored["jobs"][0]["last_delivery_queued"].is_null());
+        // Queue drain itself moved the stamp once; an unchanged close pass is a no-op.
+        let _ = watch.changed();
+        assert!(
+            drain_daemon_queue_watch(&config, &mut watch, now, &CancellationToken::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

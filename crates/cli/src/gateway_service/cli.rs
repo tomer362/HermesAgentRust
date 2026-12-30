@@ -1,5 +1,6 @@
 //! CLI orchestration and rendering for `hermes gateway install|uninstall|setup`.
 
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use anyhow::Result;
@@ -20,8 +21,16 @@ pub struct InstallCommand {
     pub no_start_now: bool,
     pub no_start_on_login: bool,
     pub if_missing: bool,
+    pub force_unit_path: bool,
     pub backend: Option<ServiceBackend>,
     pub run_as_user: Option<String>,
+    pub json: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MigrateLegacyCommand {
+    pub dry_run: bool,
+    pub yes: bool,
     pub json: bool,
 }
 
@@ -62,6 +71,16 @@ fn refuse_if_managed(root: &Path, action: &str) -> bool {
     if let Some(system) = managed::managed_system_for(root) {
         eprintln!(
             "Cannot {action}: this Hermes installation is managed by {system}.\n  Service definitions are owned by the package manager."
+        );
+        return true;
+    }
+    false
+}
+
+fn refuse_non_root_system_scope(ctx: &ServiceContext, dry_run: bool, action: &str) -> bool {
+    if ctx.system && !dry_run && ctx.uid != Some(0) {
+        eprintln!(
+            "✗ Gateway service needs root for this scope: `{action} --system` requires root.\n  Re-run with sudo, or use a per-user service without --system."
         );
         return true;
     }
@@ -176,6 +195,9 @@ pub fn run_install(
         options.system,
         options.run_as_user.clone(),
     );
+    if refuse_non_root_system_scope(&ctx, options.dry_run, "install") {
+        return Ok(1);
+    }
     if options.if_missing {
         if service_installed(&ctx) {
             println!("✓ Gateway service already installed");
@@ -193,10 +215,25 @@ pub fn run_install(
             || options.system
             || options.run_as_user.is_some()
             || options.no_start_now
-            || options.no_start_on_login;
+            || options.no_start_on_login
+            || options.force_unit_path;
         if choice.as_deref() != Some("install") && !explicit {
             println!("Gateway service not installed. Run: hermes gateway setup --install");
             return Ok(0);
+        }
+    }
+    if !options.json && super::legacy::has_legacy_units(&ctx) {
+        let legacy = super::legacy::find_legacy_units(&ctx);
+        {
+            println!("\u{26a0} Legacy Hermes gateway unit(s) detected from an older install:");
+            for unit in &legacy {
+                println!(
+                    "    {}  ({} scope)",
+                    unit.path.display(),
+                    if unit.system { "system" } else { "user" }
+                );
+            }
+            println!("  Remove them with: hermes gateway migrate-legacy");
         }
     }
     let plan = match plan_install(
@@ -205,6 +242,7 @@ pub fn run_install(
             force: options.force,
             start_now: !options.no_start_now,
             start_on_login: !options.no_start_on_login,
+            force_unit_path: options.force_unit_path,
         },
     ) {
         Ok(plan) => plan,
@@ -264,6 +302,9 @@ pub fn run_uninstall(
         options.system,
         None,
     );
+    if refuse_non_root_system_scope(&ctx, options.dry_run, "uninstall") {
+        return Ok(1);
+    }
     let plan = match plan_uninstall(&ctx) {
         Ok(plan) => plan,
         Err(error) => {
@@ -314,6 +355,9 @@ pub fn run_setup(
         return Ok(0);
     }
     if options.start {
+        if refuse_non_root_system_scope(&ctx, options.dry_run, "start") {
+            return Ok(1);
+        }
         if !service_installed(&ctx) {
             eprintln!("Gateway service is not installed. Run: hermes gateway setup --install");
             return Ok(1);
@@ -335,12 +379,16 @@ pub fn run_setup(
         );
     }
     if options.install {
+        if refuse_non_root_system_scope(&ctx, options.dry_run, "install") {
+            return Ok(1);
+        }
         let plan = match plan_install(
             &ctx,
             InstallOptions {
                 force: options.force,
                 start_now: !options.no_start_now,
                 start_on_login: true,
+                force_unit_path: false,
             },
         ) {
             Ok(plan) => plan,
@@ -409,6 +457,9 @@ pub fn run_setup(
             .collect();
         println!("  Overlay:     {}", pairs.join(", "));
     }
+    if let Some(warning) = super::legacy::scope_conflict_warning(&ctx) {
+        println!("  \u{26a0} {warning}");
+    }
     if !installed {
         println!();
         println!("Install with:  hermes gateway setup --install");
@@ -416,6 +467,114 @@ pub fn run_setup(
     } else if running != Some(true) {
         println!();
         println!("Start with:    hermes gateway start");
+    }
+    Ok(0)
+}
+
+/// `hermes gateway migrate-legacy`: stop, disable and remove legacy `hermes.service` units.
+pub fn run_migrate_legacy(
+    root: &Path,
+    state_root: &Path,
+    profile: Option<&str>,
+    options: &MigrateLegacyCommand,
+    runner: &dyn CommandRunner,
+) -> Result<i32> {
+    if refuse_if_managed(root, "migrate legacy gateway services") {
+        return Ok(0);
+    }
+    let ctx = context(root, state_root, profile, None, false, None);
+    let units = super::legacy::find_legacy_units(&ctx);
+    if units.is_empty() {
+        if options.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"ok": true, "units": [], "removed": []}))?
+            );
+        } else {
+            println!("No legacy Hermes gateway units found.");
+        }
+        return Ok(0);
+    }
+    if options.dry_run {
+        let user_plan = super::legacy::plan_remove_legacy_units(&ctx, &units, false);
+        let system_plan = super::legacy::plan_remove_legacy_units(&ctx, &units, true);
+        if options.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "units": units,
+                    "plans": [user_plan, system_plan],
+                }))?
+            );
+        } else {
+            println!("\nLegacy Hermes gateway unit(s) found:");
+            for unit in &units {
+                println!(
+                    "  {}  ({} scope)",
+                    unit.path.display(),
+                    if unit.system { "system" } else { "user" }
+                );
+            }
+            for line in user_plan
+                .describe()
+                .into_iter()
+                .chain(system_plan.describe())
+            {
+                println!("  {line}");
+            }
+            println!("(dry-run — nothing removed)");
+        }
+        return Ok(0);
+    }
+    if !options.yes {
+        println!("\nLegacy Hermes gateway unit(s) found:");
+        for unit in &units {
+            println!(
+                "  {}  ({} scope)",
+                unit.path.display(),
+                if unit.system { "system" } else { "user" }
+            );
+        }
+        print!("\nRemove these legacy units? [Y/n] ");
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        let read = io::stdin().lock().read_line(&mut answer);
+        let answer = answer.trim().to_ascii_lowercase();
+        if read.is_ok() && matches!(answer.as_str(), "n" | "no") {
+            println!("Skipped. Run again with: hermes gateway migrate-legacy");
+            return Ok(0);
+        }
+    }
+    let uid = ctx.uid.unwrap_or(0);
+    let outcome = super::legacy::remove_legacy_units(&ctx, &units, uid, runner);
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": outcome.remaining.is_empty(),
+                "units": units,
+                "removed": outcome.removed,
+                "remaining": outcome.remaining,
+                "warnings": outcome.warnings,
+            }))?
+        );
+    } else {
+        for path in &outcome.removed {
+            println!("  \u{2713} Removed {}", path.display());
+        }
+        for warning in &outcome.warnings {
+            println!("  \u{26a0} {warning}");
+        }
+        if outcome.remaining.is_empty() {
+            println!("Removed {} legacy unit(s).", outcome.removed.len());
+        } else {
+            println!(
+                "{} legacy unit(s) still present — see messages above.",
+                outcome.remaining.len()
+            );
+        }
     }
     Ok(0)
 }

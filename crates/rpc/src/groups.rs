@@ -8,8 +8,8 @@
 //! Driver lease/task operations are exposed through `groups.driver` so the bounded driver state
 //! machine (two-phase cancellation, indeterminate resolution, requeue/defer and recovery) is
 //! reachable over the same authenticated TUI WebSocket/stdio dispatcher without spawning a
-//! background worker. Replication, the Discussion service worker/publication planner and a live
-//! room approval waiter remain documented gaps (see `GAPS.md`).
+//! background worker. Replication pages/takeover and live room approval waiters are exposed here;
+//! the transport-free service worker/lease keeper lives in `crate::groups_service`.
 
 use std::fs;
 use std::io::Write;
@@ -23,19 +23,20 @@ use hermes_sqlite::{
     abort_attachment_commit, acquire_driver_lease, admit_driver_task, append_hosted_room_event,
     begin_driver_task_cancel, cancel_driver_task, claim_hosted_room_authority,
     commit_attachment_message, complete_driver_task_cancel, create_hosted_room,
-    defer_indeterminate_driver_task, delete_peer_routes, disband_hosted_room,
+    defer_indeterminate_driver_task, delete_peer_routes, demote_room, disband_hosted_room,
     discard_hosted_room_task, existing_peer_route, get_driver_task, hosted_room_authority_claim,
-    hosted_room_authority_permits, hosted_room_record, list_driver_tasks, list_hosted_rooms,
-    list_peer_routes, put_attachment, read_attachment, read_hosted_room_events,
-    recover_driver_tasks, release_driver_lease, rename_hosted_room, renew_driver_lease,
-    requeue_indeterminate_driver_task, resolve_indeterminate_driver_task, retry_hosted_room_task,
-    room_context, save_peer_route, set_hosted_room_context, settle_driver_task, start_driver_task,
-    stop_hosted_room_work,
+    hosted_room_authority_permits, hosted_room_record, ingest_replica_page, list_driver_tasks,
+    list_hosted_rooms, list_peer_routes, promote_replica, put_attachment, read_attachment,
+    read_hosted_room_events, read_replica_events, recover_driver_tasks, release_driver_lease,
+    rename_hosted_room, renew_driver_lease, replica_state, requeue_indeterminate_driver_task,
+    resolve_indeterminate_driver_task, retry_hosted_room_task, room_context, save_peer_route,
+    set_hosted_room_context, settle_driver_task, start_driver_task, stop_hosted_room_work,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::groups_approval::{ApprovalResolveError, shared_registry as room_approvals};
 use crate::groups_discussion::{MAX_DISCUSSION_CONTINUES, paused_discussion, turn_round};
 use crate::protocol::RpcError;
 use crate::roomlink::{
@@ -78,6 +79,10 @@ pub const METHODS: &[&str] = &[
     "groups.attachment.download",
     "groups.driver",
     "groups.authority.claim",
+    "groups.replicate",
+    "groups.replica_state",
+    "groups.promote",
+    "groups.demote",
 ];
 
 fn launch_home(profile_root: &Path) -> PathBuf {
@@ -841,6 +846,38 @@ fn driver_action(profile_root: &Path, params: &Map<String, Value>) -> Result<Val
     }
 }
 
+fn replica_state_value(state: &hermes_sqlite::ReplicaState) -> Value {
+    json!({
+        "room_id": state.room_id,
+        "room_name": state.room_name,
+        "authority": {
+            "gateway_id": state.authority_gateway_id,
+            "epoch": state.authority_epoch,
+        },
+        "latest_seq": state.latest_seq,
+        "promoted_epoch": state.promoted_epoch,
+        "demoted_epoch": state.demoted_epoch,
+        "updated_at": state.updated_at,
+        "event_count": state.event_count,
+    })
+}
+
+fn find_task_thread(profile_root: &Path, room_id: &str, task_id: &str) -> Option<String> {
+    list_driver_tasks(profile_root, room_id, None)
+        .ok()?
+        .into_iter()
+        .find(|task| task["task_id"].as_str() == Some(task_id))
+        .and_then(|task| task["thread_id"].as_str().map(str::to_owned))
+}
+
+fn find_task_turn(profile_root: &Path, room_id: &str, task_id: &str) -> Option<String> {
+    list_driver_tasks(profile_root, room_id, None)
+        .ok()?
+        .into_iter()
+        .find(|task| task["task_id"].as_str() == Some(task_id))
+        .and_then(|task| task["turn_id"].as_str().map(str::to_owned))
+}
+
 pub async fn handle(
     profile_root: &Path,
     method: &str,
@@ -954,6 +991,19 @@ pub async fn handle(
                 let member_id = task_member_id(task);
                 let task_id = task["task_id"].as_str().unwrap_or("");
                 let generation = task["execution_generation"].as_i64().unwrap_or(0);
+                if matches!(status, "running" | "indeterminate" | "deferred")
+                    && let Some(approval) =
+                        room_approvals().pending_for_task(&room_id, &member_id, task_id, generation)
+                {
+                    pending_actions.push(json!({
+                        "kind": "approval",
+                        "member_id": member_id,
+                        "task_id": task_id,
+                        "execution_generation": generation,
+                        "request_id": approval.request_id,
+                        "approval": approval.to_value(),
+                    }));
+                }
                 match status {
                     "indeterminate" => {
                         blocked = true;
@@ -1218,7 +1268,8 @@ pub async fn handle(
                 now_secs(),
             )
             .map_err(error)?;
-            Ok(json!({"cancelled": cancelled}))
+            let withdrawn = room_approvals().withdraw_room(&room_id).len();
+            Ok(json!({"cancelled": cancelled, "approvals_withdrawn": withdrawn}))
         }
         "groups.continue" => {
             let room_id = required_string(params, "room_id")?;
@@ -1282,6 +1333,9 @@ pub async fn handle(
                 }
                 _ => error(message),
             })?;
+            let generation = task["execution_generation"].as_i64().unwrap_or(0);
+            let member = task_member_id(&task);
+            room_approvals().withdraw_task(&room_id, &member, &task_id, generation);
             Ok(json!({"retried": true, "task": task_receipt(&task)}))
         }
         "groups.approve" => {
@@ -1301,12 +1355,46 @@ pub async fn handle(
             let _ = validate_identifier(&task_id, "task_id").map_err(invalid)?;
             let _ = validate_identifier(&request_id, "request_id").map_err(invalid)?;
             let _room = local_owned_room(profile_root, &room_id)?;
-            // This standalone backend has no live approval waiter bound to a room task; keep the
-            // wire method and exact-coordinate validation, and fail closed like an expired card.
-            Err(room_error(
-                "room_approval_not_pending",
-                "room approval is no longer pending",
-            ))
+            let approval = room_approvals()
+                .resolve(
+                    &room_id,
+                    &member_id,
+                    &task_id,
+                    execution_generation,
+                    &request_id,
+                    &choice,
+                )
+                .map_err(|err| match err {
+                    ApprovalResolveError::InvalidChoice => {
+                        invalid("room approval choice must be once or deny")
+                    }
+                    ApprovalResolveError::NotPending => room_error(
+                        "room_approval_not_pending",
+                        "room approval is no longer pending",
+                    ),
+                })?;
+            let mut response = json!({
+                "resolved": true,
+                "request_id": approval.request_id,
+                "choice": choice,
+                "member_id": approval.member_id,
+                "task_id": approval.task_id,
+                "execution_generation": approval.execution_generation,
+            });
+            let thread_id = find_task_thread(profile_root, &room_id, &approval.task_id);
+            let turn_id = find_task_turn(profile_root, &room_id, &approval.task_id);
+            if let (Some(thread_id), Some(turn_id)) = (thread_id, turn_id)
+                && let Ok(Some(task)) = get_driver_task(
+                    profile_root,
+                    &room_id,
+                    &approval.task_id,
+                    &thread_id,
+                    &turn_id,
+                )
+            {
+                response["task"] = task_receipt(&task);
+            }
+            Ok(response)
         }
         "groups.discard" => {
             let room_id = required_string(params, "room_id")?;
@@ -1331,6 +1419,7 @@ pub async fn handle(
                 ),
                 _ => error(message),
             })?;
+            room_approvals().withdraw_task(&room_id, &member_id, &task_id, execution_generation);
             Ok(json!({"discarded": true, "task": task_receipt(&task)}))
         }
         "groups.peer.invite" => {
@@ -1680,6 +1769,7 @@ pub async fn handle(
             )
             .map_err(error)?;
             let _ = delete_peer_routes(profile_root, &room_id);
+            room_approvals().withdraw_room(&room_id);
             Ok(json!({
                 "tombstone": {
                     "room_id": disbanded.room_id,
@@ -1687,6 +1777,99 @@ pub async fn handle(
                     "idempotent": true,
                 }
             }))
+        }
+        "groups.replicate" => {
+            let room_id = required_string(params, "room_id")?;
+            let room_name = optional_string(params, "room_name")
+                .or_else(|| optional_string(params, "name"))
+                .unwrap_or_else(|| room_id.clone());
+            let members = params
+                .get("members")
+                .ok_or_else(|| invalid("members is required"))?;
+            if !members.is_array() {
+                return Err(invalid("members must be a list"));
+            }
+            let page = params
+                .get("page")
+                .ok_or_else(|| invalid("page is required"))?;
+            let state = ingest_replica_page(
+                profile_root,
+                &room_id,
+                &room_name,
+                &members.to_string(),
+                page,
+                now_secs(),
+            )
+            .map_err(error)?;
+            Ok(replica_state_value(&state))
+        }
+        "groups.replica_state" => {
+            let room_id = required_string(params, "room_id")?;
+            let state = replica_state(profile_root, &room_id)
+                .map_err(error)?
+                .ok_or_else(|| error("hosted room replica not found"))?;
+            let mut value = replica_state_value(&state);
+            if optional_bool(params, "include_events") {
+                let events =
+                    read_replica_events(profile_root, &room_id, 0, MAX_LOG_LIMIT).map_err(error)?;
+                value["events"] = Value::Array(
+                    events
+                        .into_iter()
+                        .map(|event| {
+                            json!({
+                                "room_id": room_id,
+                                "seq": event.seq,
+                                "event_id": event.event_id,
+                                "kind": event.kind,
+                                "actor": serde_json::from_str::<Value>(&event.actor_json)
+                                    .unwrap_or(Value::Null),
+                                "authority_epoch": event.authority_epoch,
+                                "payload": serde_json::from_str::<Value>(&event.payload_json)
+                                    .unwrap_or(Value::Null),
+                                "created_at": event.created_at,
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            Ok(value)
+        }
+        "groups.promote" => {
+            let room_id = required_string(params, "room_id")?;
+            let local_gateway_id = local_gateway_id(profile_root).map_err(error)?;
+            let reason = optional_string(params, "reason")
+                .unwrap_or_else(|| "authority-unreachable".to_owned());
+            let event_id = optional_string(params, "event_id")
+                .unwrap_or_else(|| format!("claim-{}", Uuid::new_v4().simple()));
+            let promoted = promote_replica(
+                profile_root,
+                &room_id,
+                &local_gateway_id,
+                &reason,
+                &event_id,
+                now_secs(),
+            )
+            .map_err(error)?;
+            Ok(json!({
+                "room": room_value(&promoted.room, false),
+                "claim_event": event_value(&promoted.claim_event),
+            }))
+        }
+        "groups.demote" => {
+            let room_id = required_string(params, "room_id")?;
+            let observed_gateway_id = required_string(params, "observed_gateway_id")?;
+            let observed_epoch = integer(params, "observed_epoch")?;
+            let local_gateway_id = local_gateway_id(profile_root).map_err(error)?;
+            let room = demote_room(
+                profile_root,
+                &room_id,
+                &local_gateway_id,
+                &observed_gateway_id,
+                observed_epoch,
+                now_secs(),
+            )
+            .map_err(error)?;
+            Ok(json!({"room": room_value(&room, false)}))
         }
         "groups.driver" => driver_action(profile_root, params),
         "groups.authority.claim" => {
@@ -1822,6 +2005,15 @@ pub fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "expected_epoch",
             "new_gateway_id",
             "event_id",
+        ]),
+        "groups.replicate" => Some(&["profile", "room_id", "room_name", "name", "members", "page"]),
+        "groups.replica_state" => Some(&["profile", "room_id", "include_events"]),
+        "groups.promote" => Some(&["profile", "room_id", "reason", "event_id"]),
+        "groups.demote" => Some(&[
+            "profile",
+            "room_id",
+            "observed_gateway_id",
+            "observed_epoch",
         ]),
         "groups.driver" => Some(&[
             "profile",
