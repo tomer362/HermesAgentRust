@@ -28,7 +28,7 @@ const MAX_BODY_BYTES: usize = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD;
 const UPLOAD_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 const STAGED_PREFIX: &str = "web-";
 
-fn boundary_from_content_type(value: &str) -> Option<String> {
+pub(super) fn boundary_from_content_type(value: &str) -> Option<String> {
     for part in value.split(';').skip(1) {
         let part = part.trim();
         let Some(rest) = part.strip_prefix("boundary=") else {
@@ -76,10 +76,22 @@ fn header_param(header: &str, key: &str) -> Option<String> {
     }
 }
 
-fn parse_file_part(body: &[u8], boundary: &str) -> Result<(String, Vec<u8>), String> {
+/// One parsed multipart/form-data part (small bounded uploads only; the whole body is buffered).
+pub(super) struct MultipartPart {
+    pub(super) name: String,
+    pub(super) filename: Option<String>,
+    pub(super) content: Vec<u8>,
+}
+
+/// Parse every multipart part in `body` for `boundary`, keeping file/field names and raw bytes.
+pub(super) fn parse_multipart_parts(
+    body: &[u8],
+    boundary: &str,
+) -> Result<Vec<MultipartPart>, String> {
     let delimiter = format!("--{boundary}");
     let delimiter_bytes = delimiter.as_bytes();
     let mut offset = 0usize;
+    let mut parts = Vec::new();
     while let Some(found) = find_bytes(&body[offset..], delimiter_bytes) {
         let mut cursor = offset + found + delimiter_bytes.len();
         if body.get(cursor..cursor + 2) == Some(b"--") {
@@ -110,13 +122,27 @@ fn parse_file_part(body: &[u8], boundary: &str) -> Result<(String, Vec<u8>), Str
                     .starts_with("content-disposition:")
             })
             .unwrap_or("");
-        let disposition_lower = disposition.to_ascii_lowercase();
-        if disposition_lower.contains("name=\"file\"") || disposition_lower.contains("name=file") {
-            let filename =
-                header_param(disposition, "filename").unwrap_or_else(|| "attachment".to_owned());
-            return Ok((filename, content));
+        let name = header_param(disposition, "name").unwrap_or_default();
+        let filename = header_param(disposition, "filename");
+        if !name.is_empty() {
+            parts.push(MultipartPart {
+                name,
+                filename,
+                content,
+            });
         }
         offset = content_start + content_end;
+    }
+    Ok(parts)
+}
+
+fn parse_file_part(body: &[u8], boundary: &str) -> Result<(String, Vec<u8>), String> {
+    let parts = parse_multipart_parts(body, boundary)?;
+    for part in parts {
+        if part.name == "file" {
+            let filename = part.filename.unwrap_or_else(|| "attachment".to_owned());
+            return Ok((filename, part.content));
+        }
     }
     Err("file is required".to_owned())
 }

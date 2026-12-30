@@ -706,9 +706,22 @@ class RemotePluginContext:
                 "redact_text",
                 {"plugin": self._state.plugin_key, "text": value, "force": bool(force)},
             )
-            return result if isinstance(result, str) else value
+            return result if isinstance(result, str) else "[redaction-unavailable]"
         except Exception:
-            return value
+            return "[redaction-unavailable]"
+
+    def has_capability(self, capability: str) -> bool:
+        """True when *capability* is live for this plugin; fail closed on unknown/error."""
+        if not isinstance(capability, str) or not capability.strip():
+            return False
+        try:
+            result = self._host_call(
+                "has_capability",
+                {"plugin": self._state.plugin_key, "capability": capability.strip()},
+            )
+            return result is True
+        except Exception:
+            return False
 
     def has_plugin(self, plugin_id: str) -> bool:
         return self._runtime.has_plugin(plugin_id)

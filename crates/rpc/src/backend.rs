@@ -824,6 +824,12 @@ struct ClientApprovalPrompt {
 
 #[async_trait]
 impl ApprovalPrompt for ClientApprovalPrompt {
+    fn manages_timeout(&self) -> bool {
+        // The RPC request deadline emits the request.cancel timeout event before returning
+        // TimedOut; a competing outer timeout drops the future and would report "interrupted".
+        true
+    }
+
     async fn ask(&self, session: &SessionId, request: &ApprovalRequest<'_>) -> PromptChoice {
         self.prompt.approval(session, request, self.timeout).await
     }

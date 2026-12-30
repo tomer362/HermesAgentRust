@@ -20,8 +20,9 @@ use hermes_config::document as doc;
 use hermes_config::model::ModelConfig;
 use hermes_config::providers::CustomProvider;
 use hermes_config::secret_refs;
+use hermes_providers::endpoint_probe::{self, EndpointProbeRunner, HttpEndpointProbeRunner};
 use hermes_providers::oauth::store::ActiveMode;
-use hermes_providers::oauth::{self, nous};
+use hermes_providers::oauth::{self, anthropic, nous};
 use hermes_providers::picker::{self, PickerChoice, ProviderOptionRow};
 use hermes_providers::pool::{Pool, Strategy};
 use hermes_providers::registry;
@@ -148,6 +149,9 @@ const CUSTOM_API_MODES: [ApiModeChoice; 4] = [
 
 const REASONING_LEVELS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
+/// Bounded timeout for the custom-endpoint `/models` verification probe.
+const CUSTOM_ENDPOINT_PROBE_TIMEOUT_SECONDS: f64 = 5.0;
+
 /// Run the interactive picker. All prompts go through `console`; returns `None` on cancel/EOF
 /// or when the chosen provider has no usable flow (e.g. a logged-out OAuth provider).
 #[allow(clippy::too_many_arguments)]
@@ -202,15 +206,18 @@ pub async fn select(
             remove_custom_provider(root, source, console)?;
             Ok(None)
         }
-        MenuEntry::CustomEndpoint => pick_custom_endpoint(
-            root,
-            source,
-            merged,
-            config,
-            current_model,
-            settings,
-            console,
-        ),
+        MenuEntry::CustomEndpoint => {
+            pick_custom_endpoint(
+                root,
+                source,
+                merged,
+                config,
+                current_model,
+                settings,
+                console,
+            )
+            .await
+        }
         MenuEntry::Provider(row) => {
             pick_provider_row(
                 root,
@@ -390,7 +397,8 @@ async fn pick_provider_row(
             current_model,
             settings,
             console,
-        );
+        )
+        .await;
     }
     if row.slug == "moa" {
         return pick_moa_preset(root, merged, settings.ask_reasoning, console);
@@ -414,7 +422,11 @@ async fn pick_provider_row(
         row.label.clone()
     };
 
-    if is_oauth_provider(&slug) {
+    if slug == "anthropic" {
+        if !ensure_anthropic_credentials(root, console)? {
+            return Ok(None);
+        }
+    } else if is_oauth_provider(&slug) {
         if slug == "nous" {
             if !nous_logged_in(root) {
                 console.line("Not logged into Nous Portal. Starting login...");
@@ -1131,7 +1143,286 @@ fn prompt_custom_api_mode(
     None
 }
 
-fn pick_custom_endpoint(
+fn anthropic_env_credential() -> Option<String> {
+    [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ]
+    .iter()
+    .find_map(|name| {
+        hermes_config::credentials::secret(name)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn anthropic_pool_has_credentials(root: &Path) -> bool {
+    Pool::load(root, "anthropic", Strategy::for_profile(root, "anthropic")).is_ok_and(|pool| {
+        pool.entries()
+            .iter()
+            .any(|entry| !entry.source.starts_with("env:"))
+    })
+}
+
+fn anthropic_claude_code_available() -> bool {
+    anthropic::read_claude_code_credentials().is_some_and(|credentials| {
+        credentials.is_valid()
+            || credentials
+                .refresh_token
+                .as_deref()
+                .is_some_and(|token| !token.trim().is_empty())
+    })
+}
+
+fn save_anthropic_oauth_token(root: &Path, token: &str) -> Result<()> {
+    config_cmd::set_env_value(root, "ANTHROPIC_TOKEN", token)?;
+    config_cmd::set_env_value(root, "ANTHROPIC_API_KEY", "")?;
+    Ok(())
+}
+
+fn use_anthropic_claude_code_credentials(root: &Path) -> Result<()> {
+    config_cmd::set_env_value(root, "ANTHROPIC_TOKEN", "")?;
+    config_cmd::set_env_value(root, "ANTHROPIC_API_KEY", "")?;
+    Ok(())
+}
+
+fn save_anthropic_api_key(root: &Path, api_key: &str) -> Result<()> {
+    config_cmd::set_env_value(root, "ANTHROPIC_API_KEY", api_key)?;
+    config_cmd::set_env_value(root, "ANTHROPIC_TOKEN", "")?;
+    Ok(())
+}
+
+enum AnthropicCredentialChoice {
+    Use,
+    Reauth,
+    Cancel,
+}
+
+/// `_prompt_auth_credentials_choice`: numbered reuse/reauthenticate/cancel menu, defaulting to
+/// reuse on blank or EOF like upstream's non-curses fallback.
+fn prompt_auth_credentials_choice(
+    console: &mut Console<'_>,
+    title: &str,
+) -> AnthropicCredentialChoice {
+    let rows = [
+        "Use existing credentials",
+        "Reauthenticate (new OAuth login)",
+        "Cancel",
+    ];
+    console.line(title);
+    for (index, row) in rows.iter().enumerate() {
+        let marker = if index == 0 { "\u{2192}" } else { " " };
+        console.line(format!("  {marker} {}. {row}", index + 1));
+    }
+    console.blank();
+    match console
+        .ask("  Choice [1/2/3]: ")
+        .unwrap_or_default()
+        .as_str()
+    {
+        "2" => AnthropicCredentialChoice::Reauth,
+        "3" => AnthropicCredentialChoice::Cancel,
+        _ => AnthropicCredentialChoice::Use,
+    }
+}
+
+/// Bounded Claude setup-token flow: link an existing valid Claude Code login when present,
+/// otherwise guide installation and accept a pasted `sk-ant-oat...` setup-token.
+fn anthropic_oauth_flow(root: &Path, console: &mut Console<'_>) -> Result<bool> {
+    if anthropic_claude_code_available() {
+        use_anthropic_claude_code_credentials(root)?;
+        console.line("  \u{2713} Claude Code credentials linked.");
+        console.line(format!(
+            "    Hermes will use Claude's credential store directly instead of copying a setup-token into {}/.env.",
+            root.display()
+        ));
+        return Ok(true);
+    }
+    console.blank();
+    console.line("  The 'claude' CLI is required for OAuth login.");
+    console.blank();
+    console.line("  To install and authenticate:");
+    console.blank();
+    console.line("    1. Install Claude Code:  npm install -g @anthropic-ai/claude-code");
+    console.line("    2. Run:                  claude setup-token");
+    console.line("    3. Follow the browser prompts to authorize");
+    console.line("    4. Re-run:               hermes model");
+    console.blank();
+    console.line("  Or paste an existing setup-token now (sk-ant-oat-...):");
+    console.blank();
+    let Some(token) = console.ask_secret("  Setup-token (or Enter to cancel): ") else {
+        console.line("  Cancelled \u{2014} install Claude Code and try again.");
+        return Ok(false);
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        console.line("  Cancelled \u{2014} install Claude Code and try again.");
+        return Ok(false);
+    }
+    save_anthropic_oauth_token(root, token)?;
+    console.line("  \u{2713} Setup-token saved.");
+    Ok(true)
+}
+
+fn anthropic_authenticate(root: &Path, console: &mut Console<'_>) -> Result<bool> {
+    console.blank();
+    console.line("  Choose authentication method:");
+    console.blank();
+    console.line("    1. Claude Pro/Max subscription (OAuth login)");
+    console.line("    2. Anthropic API key (pay-per-token)");
+    console.line("    3. Cancel");
+    console.blank();
+    let choice = console.ask("  Choice [1/2/3]: ").unwrap_or_default();
+    match choice.trim() {
+        "1" => anthropic_oauth_flow(root, console),
+        "2" => {
+            console.blank();
+            console.line("  Get an API key at: https://platform.claude.com/settings/keys");
+            console.blank();
+            let Some(api_key) = console.ask_secret("  API key (sk-ant-...): ") else {
+                console.line("  Cancelled.");
+                return Ok(false);
+            };
+            let api_key = api_key.trim();
+            if api_key.is_empty() {
+                console.line("  Cancelled.");
+                return Ok(false);
+            }
+            save_anthropic_api_key(root, api_key)?;
+            console.line("  \u{2713} API key saved.");
+            Ok(true)
+        }
+        _ => {
+            console.line("  No change.");
+            Ok(false)
+        }
+    }
+}
+
+/// Anthropic provider auth menu (`_model_flow_anthropic` + `_anthropic_authenticate`):
+/// reuse existing env/pool/Claude Code credentials, or authenticate via subscription OAuth
+/// (Claude Code link / pasted setup-token) or an API key.
+fn ensure_anthropic_credentials(root: &Path, console: &mut Console<'_>) -> Result<bool> {
+    let existing = anthropic_env_credential();
+    let claude_code = anthropic_claude_code_available();
+    let pooled = anthropic_pool_has_credentials(root);
+    let has_creds = existing.is_some() || claude_code || pooled;
+    let mut needs_auth = !has_creds;
+    if has_creds {
+        if let Some(key) = &existing {
+            let prefix: String = key.chars().take(12).collect();
+            console.line(format!("  Anthropic credentials: {prefix}... \u{2713}"));
+        } else if claude_code {
+            console.line("  Claude Code credentials: \u{2713} (auto-detected)");
+        } else {
+            console.line("  Anthropic credentials: \u{2713} (credential pool)");
+        }
+        console.blank();
+        match prompt_auth_credentials_choice(console, "Anthropic credentials:") {
+            AnthropicCredentialChoice::Cancel => return Ok(false),
+            AnthropicCredentialChoice::Reauth => needs_auth = true,
+            AnthropicCredentialChoice::Use => {}
+        }
+    }
+    if needs_auth && !anthropic_authenticate(root, console)? {
+        return Ok(false);
+    }
+    console.blank();
+    Ok(true)
+}
+
+enum DetectedModelChoice {
+    Model(String),
+    Cancel,
+}
+
+/// Model-name step of the custom endpoint flow: confirm/choose from probed `/models` results,
+/// falling back to the existing manual prompt when the endpoint could not be verified.
+fn pick_detected_model(
+    detected: &[String],
+    current_model: &str,
+    console: &mut Console<'_>,
+    manual_prompt: &str,
+) -> DetectedModelChoice {
+    match detected.len() {
+        1 => {
+            let model = &detected[0];
+            console.line(format!("  Detected model: {model}"));
+            let Some(answer) = console.ask("  Use this model? [Y/n]: ") else {
+                console.line("\nCancelled.");
+                return DetectedModelChoice::Cancel;
+            };
+            if matches!(answer.to_lowercase().as_str(), "" | "y" | "yes") {
+                return DetectedModelChoice::Model(model.clone());
+            }
+            match console.ask(manual_prompt) {
+                Some(input) => DetectedModelChoice::Model(if input.is_empty() {
+                    current_model.to_owned()
+                } else {
+                    input
+                }),
+                None => {
+                    console.line("\nCancelled.");
+                    DetectedModelChoice::Cancel
+                }
+            }
+        }
+        count if count > 1 => {
+            console.line("  Available models:");
+            for (index, model) in detected.iter().enumerate() {
+                console.line(format!("    {}. {model}", index + 1));
+            }
+            let Some(pick) = console.ask(&format!("  Select model [1-{count}] or type name: "))
+            else {
+                console.line("\nCancelled.");
+                return DetectedModelChoice::Cancel;
+            };
+            match pick.parse::<usize>() {
+                Ok(number) if (1..=count).contains(&number) => {
+                    DetectedModelChoice::Model(detected[number - 1].clone())
+                }
+                _ => DetectedModelChoice::Model(pick),
+            }
+        }
+        _ => match console.ask(manual_prompt) {
+            Some(input) => DetectedModelChoice::Model(if input.is_empty() {
+                current_model.to_owned()
+            } else {
+                input
+            }),
+            None => {
+                console.line("\nCancelled.");
+                DetectedModelChoice::Cancel
+            }
+        },
+    }
+}
+
+async fn pick_custom_endpoint(
+    root: &Path,
+    source: &str,
+    merged: &Value,
+    config: &ModelConfig,
+    current_model: &str,
+    settings: &FlowSettings,
+    console: &mut Console<'_>,
+) -> Result<Option<Selection>> {
+    pick_custom_endpoint_with_runner(
+        root,
+        source,
+        merged,
+        config,
+        current_model,
+        settings,
+        console,
+        &HttpEndpointProbeRunner,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pick_custom_endpoint_with_runner(
     root: &Path,
     _source: &str,
     merged: &Value,
@@ -1139,6 +1430,7 @@ fn pick_custom_endpoint(
     current_model: &str,
     settings: &FlowSettings,
     console: &mut Console<'_>,
+    probe_runner: &dyn EndpointProbeRunner,
 ) -> Result<Option<Selection>> {
     let env = ProfileEnv::load(root);
     let current_url = env
@@ -1266,6 +1558,57 @@ fn pick_custom_endpoint(
         console.blank();
     }
 
+    let probe = endpoint_probe::probe_api_models_with(
+        probe_runner,
+        &effective_key,
+        &effective_url,
+        CUSTOM_ENDPOINT_PROBE_TIMEOUT_SECONDS,
+        None,
+    )
+    .await;
+    let detected_models = probe.models.clone().unwrap_or_default();
+    if probe.used_fallback
+        && let Some(resolved) = probe.resolved_base_url.as_deref()
+    {
+        console.line(format!(
+            "Warning: endpoint verification worked at {}/models, not the exact URL you entered. Saving the working base URL instead.",
+            resolved.trim_end_matches('/')
+        ));
+        effective_url = resolved.trim_end_matches('/').to_owned();
+    } else if let Some(models) = &probe.models {
+        let probed = probe
+            .probed_url
+            .as_deref()
+            .unwrap_or(effective_url.as_str());
+        console.line(format!(
+            "Verified endpoint via {probed} ({} model(s) visible)",
+            models.len()
+        ));
+    } else {
+        let probed = probe
+            .probed_url
+            .clone()
+            .unwrap_or_else(|| format!("{}/models", effective_url.trim_end_matches('/')));
+        console.line(format!(
+            "Warning: could not verify this endpoint via {probed}. Hermes will still save it."
+        ));
+        if let Some(suggested) = probe
+            .suggested_base_url
+            .as_deref()
+            .filter(|suggested| !suggested.is_empty() && *suggested != effective_url)
+        {
+            if suggested.ends_with("/v1") {
+                console.line(format!(
+                    "  If this server expects /v1 in the path, try base URL: {suggested}"
+                ));
+            } else {
+                console.line(format!(
+                    "  If /v1 should not be in the base URL, try: {suggested}"
+                ));
+            }
+        }
+    }
+
     let current_api_mode = config.api_mode.clone().unwrap_or_default();
     let api_mode = prompt_custom_api_mode(&effective_url, &current_api_mode, console);
     let displayed_mode = api_mode.as_deref().unwrap_or("auto-detect");
@@ -1276,15 +1619,11 @@ fn pick_custom_endpoint(
     } else {
         format!("Model name (e.g. gpt-4, llama-3-70b) [{current_model}]: ")
     };
-    let Some(model_input) = console.ask(&model_prompt) else {
-        console.line("\nCancelled.");
-        return Ok(None);
-    };
-    let model_name = if model_input.is_empty() {
-        current_model.to_owned()
-    } else {
-        model_input
-    };
+    let model_name =
+        match pick_detected_model(&detected_models, current_model, console, &model_prompt) {
+            DetectedModelChoice::Model(model) => model,
+            DetectedModelChoice::Cancel => return Ok(None),
+        };
     let Some(context_input) =
         console.ask("Context length in tokens [leave blank for auto-detect]: ")
     else {
@@ -1305,9 +1644,44 @@ fn pick_custom_endpoint(
 
     let mut key_env = None;
     if !effective_key.trim().is_empty() {
-        let env_name = secret_refs::endpoint_api_key_env(&effective_url);
+        let raw_now =
+            doc::parse_document(&crate::profiles::read_config(root)?).unwrap_or_else(|_| json!({}));
+        let shared_envs = secret_refs::shared_endpoint_key_envs(&raw_now, &effective_url);
+        let env_name = secret_refs::known_endpoint_key_env(&raw_now, &effective_url)
+            .unwrap_or_else(|| secret_refs::endpoint_api_key_env(&effective_url));
+        if secret_refs::other_endpoint_reads(&raw_now, &env_name, &effective_url, None) {
+            let current = config_cmd::env_file_value(root, &env_name)
+                .or_else(|| hermes_config::credentials::secret(&env_name));
+            if current
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|current| !current.is_empty() && current != effective_key.trim())
+            {
+                console.line(format!(
+                    "  \u{2717} refusing to overwrite {env_name}: another endpoint in config.yaml reads it and it holds a different key"
+                ));
+                return Ok(None);
+            }
+        }
         config_cmd::set_env_value(root, &env_name, effective_key.trim())?;
         console.line(format!("  API key saved to .env as {env_name}"));
+        if shared_envs.iter().any(|old| old != &env_name) {
+            let fresh_text = crate::profiles::read_config(root)?;
+            let mut updated = fresh_text.clone();
+            for old in &shared_envs {
+                if old != &env_name {
+                    updated = secret_refs::repoint_endpoint_key_env_text(
+                        &updated,
+                        &effective_url,
+                        old,
+                        &env_name,
+                    )?;
+                }
+            }
+            if updated != fresh_text {
+                config_cmd::write_config(root, &updated)?;
+            }
+        }
         key_env = Some(env_name);
     }
     let fresh = crate::profiles::read_config(root)?;

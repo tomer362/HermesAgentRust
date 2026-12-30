@@ -5,14 +5,18 @@
 //! profile environment); tests may inject an [`OtlpExporter`] instead. Fail-open throughout.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, FixedOffset, Local};
 use hermes_config::document as doc;
+use hermes_runtime::cron_store_health::{self, StoreDegraded};
 use hermes_runtime::monitoring::{
-    GatewayHealthSnapshot, MonitoringRuntime, OtlpExporter, OtlpHttpClient, OtlpHttpExporter,
-    build_gateway_health_snapshot, get_emitter, parse_monitoring_config,
+    CronHealthReader, HealthSnapshotExtras, MemoryHealthSampler, MonitoringRuntime, OtlpExporter,
+    OtlpHttpClient, OtlpHttpExporter, PeriodicExporter, SnapshotProvider,
+    build_cron_health_snapshot, build_gateway_health_snapshot, extend_gateway_health_snapshot,
+    get_emitter, parse_monitoring_config,
 };
 use serde_json::Value;
 
@@ -96,26 +100,213 @@ fn supervision_mode() -> String {
     }
 }
 
+fn epoch_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+fn read_cron_jobs(root: &Path) -> Result<Vec<Value>, String> {
+    let path = root.join("cron").join("jobs.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|error| error.to_string())?;
+    match value {
+        Value::Array(jobs) => Ok(jobs),
+        Value::Object(mut object) => match object.remove("jobs") {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(jobs)) => Ok(jobs),
+            Some(Value::Object(entries)) => Ok(entries
+                .into_iter()
+                .filter_map(|(key, mut value)| {
+                    let object = value.as_object_mut()?;
+                    if object.get("id").is_none_or(Value::is_null) {
+                        object.insert("id".into(), Value::String(key));
+                    }
+                    Some(value)
+                })
+                .collect()),
+            Some(_) => Err("cron jobs field must be an array".to_owned()),
+        },
+        _ => Err("cron jobs file must contain an object or array".to_owned()),
+    }
+}
+
+/// Production cron health reader for one profile root: ticker liveness markers, jobs store,
+/// durable execution ledger and process-wide degraded-store records.
+struct ProfileCronHealthReader {
+    root: PathBuf,
+}
+
+impl CronHealthReader for ProfileCronHealthReader {
+    fn now(&self) -> DateTime<FixedOffset> {
+        Local::now().fixed_offset()
+    }
+
+    fn ticker_heartbeat_age(&self) -> Result<Option<f64>, String> {
+        Ok(crate::cron_ticker::ticker_heartbeat_age(
+            &self.root,
+            epoch_secs(),
+        ))
+    }
+
+    fn ticker_success_age(&self) -> Result<Option<f64>, String> {
+        Ok(crate::cron_ticker::ticker_success_age(
+            &self.root,
+            epoch_secs(),
+        ))
+    }
+
+    fn catch_up_occurrences(&self) -> Result<u64, String> {
+        let path = self.root.join("cron").join("catch_up_occurrences");
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(_) => return Ok(0),
+        };
+        Ok(raw
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .map_or(0, |value| value.max(0) as u64))
+    }
+
+    fn jobs(&self) -> Result<Vec<Value>, String> {
+        read_cron_jobs(&self.root)
+    }
+
+    fn running_jobs(&self) -> Result<u64, String> {
+        if !self.root.join("cron").join("executions.db").is_file() {
+            return Ok(0);
+        }
+        let executions = hermes_sqlite::CronExecutions::open(self.root.clone())
+            .map_err(|error| error.to_string())?;
+        let rows = executions.inflight().map_err(|error| error.to_string())?;
+        Ok(rows.len() as u64)
+    }
+
+    fn degraded_stores(&self) -> Result<Vec<StoreDegraded>, String> {
+        Ok(cron_store_health::degraded_records())
+    }
+}
+
+/// Optional injectable background-work counter `(background_work, background_delegations)`
+/// matching upstream's async-delegation/process-registry count pair.
+pub type BackgroundCounts = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
+
 /// Build the snapshot provider from the profile's `gateway_runtime.json` (missing/malformed
-/// runtime status still produces the gateway/memory baseline gauges, as upstream does).
-pub fn snapshot_provider(
+/// runtime status still produces the gateway baseline gauges), appended memory, cron and
+/// background gauges as upstream `_read_runtime_snapshot` does.
+pub fn snapshot_provider(profile_root: &Path, install_id: &str) -> SnapshotProvider {
+    snapshot_provider_with_background(profile_root, install_id, None)
+}
+
+/// Snapshot provider with an injected background-work counter (hosts/tests).
+pub fn snapshot_provider_with_background(
     profile_root: &Path,
     install_id: &str,
-) -> Arc<dyn Fn() -> GatewayHealthSnapshot + Send + Sync> {
+    background: Option<BackgroundCounts>,
+) -> SnapshotProvider {
     let profile = profile_name(profile_root);
     let root = profile_root.to_path_buf();
     let install_id = install_id.to_owned();
+    let sampler = Arc::new(MemoryHealthSampler::new());
     Arc::new(move || {
         let runtime = read_runtime_status(&root).unwrap_or(Value::Null);
-        build_gateway_health_snapshot(
+        let mut snapshot = build_gateway_health_snapshot(
             &runtime,
             true,
             &profile,
             &install_id,
             &version(),
             &supervision_mode(),
-        )
+        );
+        let memory = sampler.collect_now(&root);
+        let cron = build_cron_health_snapshot(&ProfileCronHealthReader { root: root.clone() });
+        let (background_work, background_delegations) = match &background {
+            Some(counts) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| counts()))
+                .unwrap_or((0, 0)),
+            None => (0, 0),
+        };
+        extend_gateway_health_snapshot(
+            &mut snapshot,
+            HealthSnapshotExtras {
+                memory: Some(&memory),
+                cron: Some(&cron),
+                background_work,
+                background_delegations,
+            },
+        );
+        snapshot
     })
+}
+
+struct PeriodicWorker {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    done: mpsc::Receiver<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PeriodicWorker {
+    fn spawn(mut exporter: PeriodicExporter) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_stop = Arc::clone(&stop);
+        let (sender, receiver) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("hermes-gateway-monitoring-periodic".to_owned())
+            .spawn(move || {
+                loop {
+                    let now = epoch_secs();
+                    let wait = exporter
+                        .seconds_until_next(now)
+                        .unwrap_or(5.0)
+                        .clamp(0.01, 60.0);
+                    let (lock, condvar) = &*thread_stop;
+                    let guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (guard, _) = condvar
+                        .wait_timeout_while(guard, Duration::from_secs_f64(wait), |stopped| {
+                            !*stopped
+                        })
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let stopped = *guard;
+                    drop(guard);
+                    if stopped {
+                        break;
+                    }
+                    let _ = exporter.tick(epoch_secs());
+                }
+                let _ = sender.send(());
+            })
+            .ok();
+        Self {
+            stop,
+            done: receiver,
+            handle,
+        }
+    }
+
+    fn shutdown(mut self) {
+        {
+            let (lock, condvar) = &*self.stop;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            condvar.notify_all();
+        }
+        // Bounded wait: a network export already in flight has its own 5 s request timeout; this
+        // worker never blocks gateway teardown past 2 s (detach if still finishing).
+        if self.done.recv_timeout(Duration::from_secs(2)).is_ok()
+            && let Some(handle) = self.handle.take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Start monitoring for one profile with an optional injected exporter. Never fails startup: any
@@ -130,6 +321,7 @@ pub fn start_with_exporter(
     let Some(config) = config else {
         return MonitoringGuard {
             runtime: Some(MonitoringRuntime::disabled("config_unavailable")),
+            periodic: None,
         };
     };
     let exporter = exporter.or_else(|| live_exporter(profile_root, &config));
@@ -137,8 +329,20 @@ pub fn start_with_exporter(
     let provider = snapshot_provider(profile_root, &install_id);
     let runtime =
         MonitoringRuntime::start_with_snapshot(&config, exporter, &get_emitter(), Some(provider));
+    let periodic =
+        if runtime.enabled && (runtime.metrics_enabled || runtime.diagnostic_events_enabled) {
+            let now = epoch_secs();
+            let exporter = runtime.periodic_exporter(now);
+            exporter
+                .next_due()
+                .is_some()
+                .then(|| PeriodicWorker::spawn(exporter))
+        } else {
+            None
+        };
     MonitoringGuard {
         runtime: Some(runtime),
+        periodic,
     }
 }
 
@@ -148,9 +352,10 @@ pub fn start(profile_root: &Path) -> MonitoringGuard {
     start_with_exporter(profile_root, None)
 }
 
-/// Owns the monitoring runtime and shuts its subscribers/exporter down on drop.
+/// Owns the monitoring runtime and periodic driver and shuts both down on drop.
 pub struct MonitoringGuard {
     runtime: Option<MonitoringRuntime>,
+    periodic: Option<PeriodicWorker>,
 }
 
 impl MonitoringGuard {
@@ -165,6 +370,9 @@ impl MonitoringGuard {
     pub fn shutdown(&mut self) {
         if let Some(runtime) = self.runtime.as_mut() {
             runtime.shutdown();
+        }
+        if let Some(periodic) = self.periodic.take() {
+            periodic.shutdown();
         }
     }
 }
@@ -367,7 +575,6 @@ mod tests {
             );
             assert!(!body.contains("loopback-secret-token"), "{body}");
             assert!(!body.contains("install-loopback"), "{body}");
-            assert!(body.contains("hermes.gateway.monitoring"), "{body}");
         }
         assert!(
             requests[0].2.contains("hermes.gateway.up"),
@@ -375,11 +582,66 @@ mod tests {
             requests[0].2
         );
         assert!(
-            requests[1].2.contains("resourceSpans") && requests[1].2.contains("gateway_health"),
+            requests[0].2.contains("hermes.gateway.health")
+                && requests[0].2.contains("hermes.gateway.up")
+                && requests[0].2.contains("hermes.gateway.memory_pressure"),
+            "{}",
+            requests[0].2
+        );
+        assert!(
+            requests[1].2.contains("resourceSpans")
+                && requests[1].2.contains("hermes.monitoring")
+                && requests[1].2.contains("gateway_health"),
             "{}",
             requests[1].2
         );
         guard.shutdown();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_provider_appends_cron_memory_and_background_gauges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profiles").join("coder");
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": [
+                {"id": "due", "enabled": true, "schedule": {"kind": "interval", "minutes": 1}, "next_run_at": "2020-01-01T00:00:00Z"},
+                {"id": "off", "enabled": false, "schedule": {"kind": "interval", "minutes": 1}, "next_run_at": "2020-01-01T00:00:00Z"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("state/gateway.lifecycle.json"),
+            json!({"phase": "running", "pid": 1, "started_at": "2026-01-01T00:00:00Z", "prior_unclean_exit": true})
+                .to_string(),
+        )
+        .unwrap();
+        let counts: BackgroundCounts = Arc::new(|| (3, 2));
+        let provider = snapshot_provider_with_background(&root, "install-test", Some(counts));
+        let snapshot = provider();
+        let metric = |name: &str| {
+            snapshot
+                .metrics
+                .iter()
+                .find(|metric| metric.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        assert_eq!(metric("hermes.cron.jobs.enabled").value, 1.0);
+        assert_eq!(metric("hermes.cron.jobs.overdue").value, 1.0);
+        assert_eq!(metric("hermes.cron.store.writable").value, 1.0);
+        assert_eq!(metric("hermes.gateway.background_work").value, 3.0);
+        assert_eq!(metric("hermes.gateway.background_delegations").value, 2.0);
+        assert_eq!(
+            metric("hermes.gateway.previous_exit").attributes["hermes.previous_exit"],
+            "unclean"
+        );
+        assert_eq!(
+            metric("hermes.gateway.memory_pressure").attributes["hermes.memory_pressure"],
+            "unknown"
+        );
     }
 }

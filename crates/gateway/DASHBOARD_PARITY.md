@@ -613,7 +613,8 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   security audit performs local pinned-component inventory only (no OSV.dev
   network scan or Python venv scan) and doctor reports local checks only (no
   `--fix` actions or advisory ack mutation); backup/import/pairing/checkpoint
-  prune routes are not ported. Credential-pool list/add/delete, shell-hook
+  prune routes are ported to bounded slices (import/import-upload and
+  open-terminal use injectable seams defaulting to 501). Credential-pool list/add/delete, shell-hook
   list/create/delete with consent recording, curator status/pause/inline-run and
   host identity are ported in the admin slice (`docs/parity/DASHBOARD_ADMIN_ROUTERS_PARITY.md`);
   pool removal records source suppression only (no external source cleanup). `/api/logs` is a bounded tail viewer (no follow,
@@ -636,15 +637,16 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `webhook/subscriptions.rs` ordered atomic 0600 store; `?profile=` selects a sibling profile
   when it exists. Enabling does not spawn a gateway restart (`needs_restart: true`).
 - **Profile administration limits**: model pinning (`PUT /api/profiles/{name}/model`),
-  `open-terminal`, wrapper alias creation/removal on rename/import and live multiplexer
-  hot-serving are not ported (setup-command/model pinning and a bounded describe-auto
-  outcome plus sidebar slices are ported in the remaining-routers slice 2 doc). Session
-  fan-out, sidebar slices and project preview tree are bounded read-only slices without
-  sidebar caching/singleflight, project-tree `repos`/lane grouping, PR-transcript
-  scanning, or declared `projects.db` metadata. Profile create accepts `clone_channels`,
-  `sync_imports`, `soul`, `model`/`provider`, `mcp_servers`, `keep_skills` and `hub_skills` (hub
-  installs are reported as a warning), but credential mirroring/auth sharing remain unported (see
-  `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`).
+  wrapper alias creation/removal on rename/import and live multiplexer hot-serving are not
+  ported (setup-command/model pinning and a bounded describe-auto outcome plus sidebar slices
+  are ported in the remaining-routers slice 2 doc; open-terminal uses an injectable launcher
+  seam defaulting to 501 and `POST /api/profiles/sessions/pull-requests` scans tool outputs
+  through bounded SQLite chunks in slice 3). Session fan-out, sidebar slices and project
+  preview tree are bounded read-only slices without sidebar caching/singleflight, project-tree
+  `repos`/lane grouping or declared `projects.db` metadata. Profile create accepts
+  `clone_channels`, `sync_imports`, `soul`, `model`/`provider`, `mcp_servers`, `keep_skills`
+  and `hub_skills` (hub installs are reported as a warning), but credential mirroring/auth
+  sharing remain unported (see `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`).
   The listener still serves one profile per process.
 - **Dashboard plugins / themes**: user theme discovery + theme/font writes,
   dashboard-extension discovery, visibility persistence and
@@ -672,10 +674,17 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   chunk + transfer chunk/restore seam + legacy checkpoint prune, and Web Access pane routes
   with the injectable gateway restart launcher — see
   `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md` for route semantics, tests and
-  bounded gaps. Still unported: managed-root files/media proxying and ticket downloads,
-  local models, actions/backend-migration routes, audio streaming WebSockets, real SSH
-  tunnels/token refresh rotation, plugin-platform discovery/install, the import CLI
-  pipeline, and Webapp window/display sockets. Ops/diagnostics/logs/analytics/git are
+  bounded gaps. Slice 3 adds gateway start/stop/restart + atomic drain-marker controls,
+  `/api/health/idle` + `/api/health/retirement` (gateway-owned refusal default plus fence
+  seam), `/api/ops/import` + `/api/ops/import-upload` with an injectable import seam,
+  `/api/fs/download` + `/api/media` bounded host-local reads, profile open-terminal seam and
+  transcript PR scanning, dashboard plugin auto-update/provider persistence, and the
+  computer-use permission grant seam — see
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`. Still unported: managed-root
+  files/media proxying (`/api/media/proxy`) and ticket downloads, local models,
+  actions/backend-migration routes, audio streaming WebSockets, real SSH tunnels/token refresh
+  rotation, plugin-platform discovery/install, the CLI import/terminal launch pipelines, and
+  Webapp window/display sockets. Ops/diagnostics/logs/analytics/git are
   ported to bounded slices; MCP OAuth start/status/cancel/callback routes are
   ported to the bounded slice above. Cron UI/blueprints, ops/diagnostics/logs/
   analytics, git reads/mutations and bounded profile session fan-out/project

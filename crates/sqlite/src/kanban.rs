@@ -1241,6 +1241,24 @@ impl KanbanStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Append one audit event to a task's run stream (bounded helper for RPC producers that
+    /// need the durable `owner_admitted` claim marker).
+    pub fn append_task_event(
+        &self,
+        board: &str,
+        task_id: &str,
+        run_id: Option<i64>,
+        kind: &str,
+        payload: Option<Value>,
+    ) -> KanbanResult<i64> {
+        let board = validate_board_slug(board)?;
+        let mut connection = self.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = append_event(&transaction, &board, task_id, run_id, kind, payload)?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
     pub fn list_events(&self, board: &str, task_id: &str) -> KanbanResult<Vec<Event>> {
         let board = validate_board_slug(board)?;
         let connection = self.connection()?;

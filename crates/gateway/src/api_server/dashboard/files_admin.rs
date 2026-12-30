@@ -2,13 +2,13 @@
 //!
 //! Ports the host-local core of `hermes_cli/web_routers/files.py` and the JSON
 //! `/api/chat/image-upload` route from that file: `GET /api/fs/list`, `GET /api/fs/read-text`,
-//! `POST /api/fs/write-text`, `GET /api/fs/read-data-url`, `GET /api/fs/git-root`,
-//! `GET /api/fs/default-cwd` and `POST /api/chat/image-upload`, with profile-scoped path
-//! resolution, `file:` URL decoding, credential/sensitive-file denial, hidden-directory
-//! filtering, regular-file-only and size bounds, atomic writes and git-branch probing from
-//! `.git/HEAD` (no subprocess). Managed-root `/api/files/*`, `/api/fs/download`, media proxying,
-//! SSH workspaces, tickets and session sandbox translation remain explicit gaps in
-//! `DASHBOARD_PARITY.md`.
+//! `POST /api/fs/write-text`, `GET /api/fs/read-data-url`, `GET`/`HEAD /api/fs/download`,
+//! `GET /api/fs/git-root`, `GET /api/fs/default-cwd`, `GET /api/media` and
+//! `POST /api/chat/image-upload`, with profile-scoped path resolution, `file:` URL decoding,
+//! credential/sensitive-file denial, hidden-directory filtering, regular-file-only and size
+//! bounds, atomic writes and git-branch probing from `.git/HEAD` (no subprocess). Managed-root
+//! `/api/files/*`, media proxying, SSH workspaces, tickets and session sandbox translation
+//! remain explicit gaps in `DASHBOARD_PARITY.md`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -16,9 +16,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -48,6 +48,8 @@ const TEXT_SOURCE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const TEXT_PREVIEW_MAX_BYTES: u64 = 512 * 1024;
 const TEXT_WRITE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DATA_URL_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const DOWNLOAD_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const MEDIA_MAX_BYTES: u64 = 25 * 1024 * 1024;
 const CHAT_IMAGE_MAX_BYTES: usize = 25 * 1024 * 1024;
 const FS_WRITE_BODY_LIMIT: usize = TEXT_WRITE_MAX_BYTES + 256 * 1024;
 const CHAT_IMAGE_BODY_LIMIT: usize = CHAT_IMAGE_MAX_BYTES * 4 / 3 + 128 * 1024;
@@ -904,6 +906,166 @@ pub(super) async fn chat_image_upload(
     }
 }
 
+const MEDIA_CONTENT_TYPES: [(&str, &str); 8] = [
+    (".png", "image/png"),
+    (".jpg", "image/jpeg"),
+    (".jpeg", "image/jpeg"),
+    (".gif", "image/gif"),
+    (".webp", "image/webp"),
+    (".svg", "image/svg+xml"),
+    (".bmp", "image/bmp"),
+    (".ico", "image/x-icon"),
+];
+
+fn media_mime(ext: &str) -> Option<&'static str> {
+    MEDIA_CONTENT_TYPES
+        .iter()
+        .find(|(suffix, _)| *suffix == ext)
+        .map(|(_, mime)| *mime)
+}
+
+fn media_roots(root: &Path) -> Vec<PathBuf> {
+    ["images", "screenshots", "cache"]
+        .iter()
+        .filter_map(|name| fs::canonicalize(root.join(name)).ok())
+        .collect()
+}
+
+fn content_disposition(filename: &str) -> String {
+    let mut encoded = String::new();
+    for byte in filename.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("attachment; filename*=UTF-8''{encoded}")
+}
+
+/// `GET` / `HEAD /api/fs/download`.
+pub(super) async fn fs_download(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    method: Method,
+) -> Response {
+    let (_, cwd) = match profile_root_and_query(&state, &query) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let raw = match required_query(&query, "path") {
+        Ok(raw) => raw,
+        Err(response) => return response,
+    };
+    let head = method == Method::HEAD;
+    let result = tokio::task::spawn_blocking(move || {
+        let target = resolve_param(&raw, &cwd)?;
+        let (size, _) = regular_file(&target)?;
+        if size > DOWNLOAD_MAX_BYTES {
+            return Err(json_error(StatusCode::PAYLOAD_TOO_LARGE, "File too large"));
+        }
+        let data = if head {
+            Vec::new()
+        } else {
+            read_prefix(&target, size)?
+        };
+        let ext = preview_ext(&raw, &target);
+        let mime = mime_for_ext(&ext).unwrap_or("application/octet-stream");
+        let filename = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("download")
+            .to_owned();
+        Ok::<(Vec<u8>, &'static str, String, u64), Response>((data, mime, filename, size))
+    })
+    .await;
+    let (data, mime, filename, size) = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file");
+        }
+    };
+    let mut response = Response::new(Body::from(data));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(mime) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&content_disposition(&filename)) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    response
+}
+
+/// `GET /api/media` — gateway-local image as a base64 data URL (media roots + size caps).
+pub(super) async fn get_media(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (root, cwd) = match profile_root_and_query(&state, &query) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let raw = match required_query(&query, "path") {
+        Ok(raw) => raw,
+        Err(response) => return response,
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+        let target = resolve_param(&raw, &cwd)?;
+        let target = match fs::canonicalize(&target) {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(json_error(StatusCode::NOT_FOUND, "File not found"));
+            }
+            Err(_) => return Err(json_error(StatusCode::BAD_REQUEST, "Invalid path")),
+        };
+        let ext = extension_lower(&target.to_string_lossy());
+        let Some(mime) = media_mime(&ext) else {
+            return Err(json_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Unsupported media type",
+            ));
+        };
+        let roots = media_roots(&root);
+        if !roots
+            .iter()
+            .any(|base| target == *base || target.starts_with(base))
+        {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Path outside media roots",
+            ));
+        }
+        let metadata = match fs::metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(_) => return Err(json_error(StatusCode::NOT_FOUND, "File not found")),
+        };
+        if !metadata.is_file() {
+            return Err(json_error(StatusCode::NOT_FOUND, "File not found"));
+        }
+        if metadata.len() > MEDIA_MAX_BYTES {
+            return Err(json_error(StatusCode::PAYLOAD_TOO_LARGE, "File too large"));
+        }
+        let data = fs::read(&target)
+            .map_err(|_| json_error(StatusCode::BAD_REQUEST, "File read failed"))?;
+        Ok(json!({
+            "data_url": format!("data:{mime};base64,{}", BASE64.encode(data)),
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read media"),
+    }
+}
+
 pub(super) fn router() -> axum::Router<GatewayState> {
     use axum::routing::{get, post};
     axum::Router::new()
@@ -914,8 +1076,10 @@ pub(super) fn router() -> axum::Router<GatewayState> {
             post(fs_write_text).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)),
         )
         .route("/api/fs/read-data-url", get(fs_read_data_url))
+        .route("/api/fs/download", get(fs_download).head(fs_download))
         .route("/api/fs/git-root", get(fs_git_root))
         .route("/api/fs/default-cwd", get(fs_default_cwd))
+        .route("/api/media", get(get_media))
         .route(
             "/api/chat/image-upload",
             post(chat_image_upload).layer(DefaultBodyLimit::max(CHAT_IMAGE_BODY_LIMIT)),

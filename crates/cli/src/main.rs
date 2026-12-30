@@ -360,7 +360,7 @@ enum Action {
     /// List recent sessions in the selected profile.
     Sessions {
         #[command(subcommand)]
-        action: Box<sessions_cmd::SessionsAction>,
+        action: Option<Box<sessions_cmd::SessionsAction>>,
     },
     /// Inspect approval settings or revoke permanent approvals for a Rust profile.
     Approvals {
@@ -3475,7 +3475,12 @@ async fn run() -> Result<()> {
             writeln!(stdout)?;
         }
         Action::Sessions { action } => {
-            sessions_cmd::run(&profiles, cli.profile.as_deref(), *action).await?;
+            sessions_cmd::run(
+                &profiles,
+                cli.profile.as_deref(),
+                action.map(|action| *action),
+            )
+            .await?;
         }
         Action::Approvals { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
@@ -3831,6 +3836,25 @@ async fn run() -> Result<()> {
                     }
                     let profile_name = gateway::selected_profile_name(&root);
                     let config_source = profiles::read_config(&root).unwrap_or_default();
+                    let posture_config =
+                        hermes_config::document::merged_config_for_profile(&root, &config_source)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                    let log_root = root.clone();
+                    crate::security_posture::log_startup_security_warnings(
+                        &root,
+                        &posture_config,
+                        false,
+                        &mut |line| {
+                            let _ = hermes_gateway::logging::append(
+                                &log_root,
+                                "gateway.log",
+                                "WARNING",
+                                "hermes.security_audit",
+                                "",
+                                line,
+                            );
+                        },
+                    );
                     let ticker_shutdown = tokio_util::sync::CancellationToken::new();
                     let state_root = profiles.state_root().to_path_buf();
                     let launch_name = profile_name.clone().unwrap_or_else(|| "default".to_owned());

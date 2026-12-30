@@ -1381,7 +1381,8 @@ pub fn markdown_lines(
     base: Style,
 ) -> Vec<Line<'static>> {
     let width = width.max(1);
-    let raw_lines: Vec<String> = text.split('\n').map(sanitize).collect();
+    let normalized = crate::emoji::ensure_emoji_presentation(text);
+    let raw_lines: Vec<String> = normalized.split('\n').map(sanitize).collect();
     let mut lines = Vec::new();
     let mut index = 0usize;
     while index < raw_lines.len() {

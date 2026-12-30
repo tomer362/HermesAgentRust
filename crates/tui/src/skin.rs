@@ -131,7 +131,7 @@ impl Skin {
         let (r, g, b) = parse_hex(background)?;
         let luminance =
             (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0;
-        Some(luminance >= 0.55)
+        Some(luminance >= 0.6)
     }
 
     pub fn effective_branding(&self) -> SkinBranding {
