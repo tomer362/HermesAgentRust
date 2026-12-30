@@ -1079,6 +1079,8 @@ pub struct VisionAuxConfig {
     pub key_env: String,
     pub timeout_secs: u64,
     pub download_timeout_secs: u64,
+    /// `auxiliary.vision.temperature`: sampling temperature forwarded on the vision request.
+    pub temperature: f64,
     /// `auxiliary.vision.max_tokens`: optional output cap forwarded on the vision request.
     pub max_tokens: Option<u64>,
 }
@@ -1093,6 +1095,7 @@ impl Default for VisionAuxConfig {
             key_env: String::new(),
             timeout_secs: 120,
             download_timeout_secs: 30,
+            temperature: 0.1,
             max_tokens: None,
         }
     }
@@ -1139,6 +1142,7 @@ impl MediaConfig {
                 aux_vision.and_then(|node| field(node, "download_timeout")),
                 30,
             ),
+            temperature: f64_or(aux_vision.and_then(|node| field(node, "temperature")), 0.1),
             max_tokens: aux_vision
                 .and_then(|node| field(node, "max_tokens"))
                 .map(|node| u64_or(Some(node), 0))
@@ -1211,6 +1215,7 @@ mod tests {
         assert_eq!(config.stt.openai.timeout_secs, 60);
         assert_eq!(config.vision.provider, "auto");
         assert_eq!(config.vision.timeout_secs, 120);
+        assert_eq!(config.vision.temperature, 0.1);
         assert_eq!(config.tts.max_text_length("openai"), 4096);
         assert_eq!(config.tts.max_text_length("xai"), 15000);
         assert_eq!(config.tts.max_text_length("elevenlabs"), 10000);
@@ -1259,6 +1264,7 @@ auxiliary:
     base_url: http://127.0.0.1:9005/v1
     timeout: 45
     download_timeout: 9
+    temperature: 0.35
 vision:
   embed_target_bytes: 4096
 security:
@@ -1288,6 +1294,7 @@ security:
         assert_eq!(config.vision.model, "vision-model");
         assert_eq!(config.vision.timeout_secs, 45);
         assert_eq!(config.vision.download_timeout_secs, 9);
+        assert_eq!(config.vision.temperature, 0.35);
         assert_eq!(config.vision_section.embed_target_bytes, Some(4096));
         assert_eq!(allow_private_urls(document).unwrap(), Some(true));
     }

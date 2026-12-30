@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::command_runner::{CommandRunner, ProcessCommandRunner};
 use crate::image_codec::{self, CropOffset, ScaleInfo};
-use crate::media::{self, MediaKind, pretty, resolve_media, timeout_secs};
+use crate::media::{self, MediaKind, pretty, timeout_secs};
 use crate::video_probe::{self, MAX_EXTRACTED_FRAMES};
 
 pub const VISION_TOOL: &str = "vision_analyze";
@@ -52,6 +52,7 @@ pub struct VisionAnalyze {
     profile: PathBuf,
     command_runner: Arc<dyn CommandRunner>,
     session_id: Option<String>,
+    sleeper: Arc<dyn media::MediaSleeper>,
 }
 
 impl VisionAnalyze {
@@ -60,6 +61,7 @@ impl VisionAnalyze {
             profile: profile.to_owned(),
             command_runner: Arc::new(ProcessCommandRunner),
             session_id: None,
+            sleeper: Arc::new(media::TokioSleeper),
         }
     }
 
@@ -68,6 +70,17 @@ impl VisionAnalyze {
             profile: self.profile.clone(),
             command_runner: runner,
             session_id: self.session_id.clone(),
+            sleeper: Arc::clone(&self.sleeper),
+        }
+    }
+
+    /// Inject the media download retry sleeper (deterministic tests avoid real backoff sleeps).
+    pub fn with_sleeper(&self, sleeper: Arc<dyn media::MediaSleeper>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            command_runner: Arc::clone(&self.command_runner),
+            session_id: self.session_id.clone(),
+            sleeper,
         }
     }
 
@@ -75,6 +88,17 @@ impl VisionAnalyze {
     pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
         self.session_id = session_id;
         self
+    }
+
+    fn download_timeout(&self, configured_secs: u64) -> Duration {
+        if let Some(raw) = media::profile_env(&self.profile, "HERMES_VISION_DOWNLOAD_TIMEOUT")
+            && let Ok(seconds) = raw.parse::<f64>()
+            && seconds.is_finite()
+            && seconds > 0.0
+        {
+            return Duration::from_secs_f64(seconds);
+        }
+        timeout_secs(configured_secs)
     }
 
     pub fn available(profile: &Path) -> bool {
@@ -192,11 +216,12 @@ impl VisionAnalyze {
             "Fully describe and explain everything about this image, then answer the following question:\n\n{question}"
         );
         let config = media::media_config(&self.profile);
-        let resolved = match resolve_media(
+        let resolved = match media::resolve_media_with_sleeper(
             &self.profile,
             source,
             MediaKind::Image,
-            timeout_secs(config.vision.download_timeout_secs),
+            self.download_timeout(config.vision.download_timeout_secs),
+            self.sleeper.as_ref(),
         )
         .await
         {
@@ -379,17 +404,20 @@ impl VisionAnalyze {
             "Fully describe and explain everything happening in this video, including visual content, motion, audio cues, text overlays, and scene transitions. Then answer the following question:\n\n{question}"
         );
         let config = media::media_config(&self.profile);
-        let resolved =
-            match resolve_media(&self.profile, source, MediaKind::Video, timeout_secs(60)).await {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    return error_envelope(
-                        "video",
-                        &format!("Error analyzing video: {error}"),
-                        None,
-                    );
-                }
-            };
+        let resolved = match media::resolve_media_with_sleeper(
+            &self.profile,
+            source,
+            MediaKind::Video,
+            self.download_timeout(60),
+            self.sleeper.as_ref(),
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                return error_envelope("video", &format!("Error analyzing video: {error}"), None);
+            }
+        };
         let metadata = video_probe::parse_video_metadata(&resolved.bytes);
         let frame_count = match arguments.get("frame_count") {
             None | Some(Value::Null) => None,
@@ -702,7 +730,9 @@ impl VisionAnalyze {
             .build()
             .map_err(|error| error.to_string())?;
         let base = base_url.trim_end_matches('/');
-        let max_tokens = media::media_config(&self.profile).vision.max_tokens;
+        let vision_config = media::media_config(&self.profile).vision;
+        let max_tokens = vision_config.max_tokens;
+        let temperature = vision_config.temperature;
         let url = match provider {
             "anthropic" => {
                 if base.ends_with("/v1") {
@@ -737,6 +767,7 @@ impl VisionAnalyze {
                 json!({
                     "model": model,
                     "max_tokens": max_tokens.unwrap_or(4096),
+                    "temperature": temperature,
                     "messages": [{"role": "user", "content": content}]
                 })
             }
@@ -750,7 +781,7 @@ impl VisionAnalyze {
                         }
                     }));
                 }
-                let mut generation = json!({"temperature": 0.1});
+                let mut generation = json!({"temperature": temperature});
                 if let Some(cap) = max_tokens {
                     generation["maxOutputTokens"] = json!(cap);
                 }
@@ -761,8 +792,11 @@ impl VisionAnalyze {
             }
             _ => {
                 let content = openai_content(payload);
-                let mut body =
-                    json!({"model": model, "messages": [{"role": "user", "content": content}]});
+                let mut body = json!({
+                    "model": model,
+                    "temperature": temperature,
+                    "messages": [{"role": "user", "content": content}]
+                });
                 if let Some(cap) = max_tokens {
                     let param = hermes_providers::request_policy::max_tokens_param(
                         Some(provider),
@@ -1326,6 +1360,24 @@ mod tests {
                 .to_lowercase()
                 .contains("png or jpeg")
         );
+    }
+
+    #[test]
+    fn download_timeout_env_override_is_parsed_safely() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let vision = VisionAnalyze::new(profile);
+        assert_eq!(vision.download_timeout(30), Duration::from_secs(30));
+        std::fs::write(profile.join(".env"), "HERMES_VISION_DOWNLOAD_TIMEOUT=0.5\n").unwrap();
+        assert_eq!(vision.download_timeout(30), Duration::from_millis(500));
+        std::fs::write(profile.join(".env"), "HERMES_VISION_DOWNLOAD_TIMEOUT=-3\n").unwrap();
+        assert_eq!(vision.download_timeout(45), Duration::from_secs(45));
+        std::fs::write(
+            profile.join(".env"),
+            "HERMES_VISION_DOWNLOAD_TIMEOUT=not-a-number\n",
+        )
+        .unwrap();
+        assert_eq!(vision.download_timeout(45), Duration::from_secs(45));
     }
 
     #[test]

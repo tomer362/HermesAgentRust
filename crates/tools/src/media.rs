@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use regex::Regex;
 
 use base64::Engine as _;
@@ -50,6 +51,58 @@ pub struct ResolvedMedia {
     pub bytes: Vec<u8>,
     pub mime: String,
     pub origin: &'static str,
+}
+
+/// Injectable sleep seam for media download retry backoff (deterministic tests use a recorder).
+#[async_trait]
+pub trait MediaSleeper: Send + Sync {
+    async fn sleep(&self, duration: Duration);
+}
+
+pub struct TokioSleeper;
+
+#[async_trait]
+impl MediaSleeper for TokioSleeper {
+    async fn sleep(&self, duration: Duration) {
+        if !duration.is_zero() {
+            tokio::time::sleep(duration).await;
+        }
+    }
+}
+
+/// Retry policy for media downloads, mirroring upstream `_download_media`: image downloads retry
+/// only transient failures (429/5xx/transport), video downloads retry every non-fatal failure.
+#[derive(Clone, Copy, Debug)]
+pub struct DownloadPolicy {
+    pub attempts: usize,
+    pub retry_all: bool,
+    pub base_delay: Duration,
+}
+
+impl DownloadPolicy {
+    pub const NONE: Self = Self {
+        attempts: 1,
+        retry_all: false,
+        base_delay: Duration::ZERO,
+    };
+    pub const IMAGE: Self = Self {
+        attempts: 3,
+        retry_all: false,
+        base_delay: Duration::from_secs(2),
+    };
+    pub const VIDEO: Self = Self {
+        attempts: 3,
+        retry_all: true,
+        base_delay: Duration::from_secs(2),
+    };
+
+    pub fn for_kind(kind: MediaKind) -> Self {
+        match kind {
+            MediaKind::Image => Self::IMAGE,
+            MediaKind::Video => Self::VIDEO,
+            MediaKind::Audio => Self::IMAGE,
+        }
+    }
 }
 
 /// Read the profile's config.yaml source (empty when absent).
@@ -152,8 +205,17 @@ pub fn image_mime_for_path(path: &str) -> &'static str {
     }
 }
 
+fn source_path_component(path: &str) -> &str {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        path.split(['?', '#']).next().unwrap_or(path)
+    } else {
+        path
+    }
+}
+
 /// Video extension -> MIME, mirroring `_VIDEO_MIME_TYPES`.
 pub fn video_mime_for_path(path: &str) -> Option<&'static str> {
+    let path = source_path_component(path);
     let lower = path.to_ascii_lowercase();
     let extension = lower.rsplit('.').next().unwrap_or("");
     Some(match extension {
@@ -168,6 +230,7 @@ pub fn video_mime_for_path(path: &str) -> Option<&'static str> {
 }
 
 pub fn unsupported_video_format(path: &str) -> String {
+    let path = source_path_component(path);
     let extension = path
         .rsplit('.')
         .next()
@@ -241,7 +304,7 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         return Some("image/x-icon");
     }
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     let trimmed = head.trim_start();
     if (trimmed.starts_with("<svg") || trimmed.starts_with("<?xml"))
         && head.to_ascii_lowercase().contains("<svg")
@@ -404,6 +467,9 @@ pub fn validate_image_data(data: &[u8], mime: &str) -> Result<(), String> {
 /// Best-effort video MIME sniff from container magic bytes.
 pub fn sniff_video_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        if sniff_ftyp_image_mime(bytes).is_some() {
+            return None;
+        }
         return Some("video/mp4");
     }
     if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
@@ -580,6 +646,36 @@ async fn check_url(profile: &Path, url: &str) -> Result<(), String> {
     Ok(())
 }
 
+struct DownloadFailure {
+    message: String,
+    retryable: bool,
+    fatal: bool,
+}
+
+impl DownloadFailure {
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+            fatal: true,
+        }
+    }
+    fn terminal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+            fatal: false,
+        }
+    }
+    fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+            fatal: false,
+        }
+    }
+}
+
 /// Download a bounded HTTP(S) media URL through the shared SSRF/redirect/size policy.
 pub async fn download_url(
     profile: &Path,
@@ -587,21 +683,61 @@ pub async fn download_url(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<(Vec<u8>, Option<String>), String> {
-    download(profile, url, max_bytes, timeout).await
+    download_with_policy(
+        profile,
+        url,
+        max_bytes,
+        timeout,
+        DownloadPolicy::NONE,
+        &TokioSleeper,
+    )
+    .await
 }
 
-async fn download(
+async fn download_with_policy(
     profile: &Path,
     url: &str,
     max_bytes: usize,
     timeout: Duration,
+    policy: DownloadPolicy,
+    sleeper: &dyn MediaSleeper,
 ) -> Result<(Vec<u8>, Option<String>), String> {
-    check_url(profile, url).await?;
+    let attempts = policy.attempts.max(1);
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        match download_once(profile, url, max_bytes, timeout).await {
+            Ok(result) => return Ok(result),
+            Err(failure) => {
+                last_error = failure.message;
+                let retry = attempt + 1 < attempts
+                    && !failure.fatal
+                    && (failure.retryable || policy.retry_all);
+                if !retry {
+                    return Err(last_error);
+                }
+                let shift = u32::try_from(attempt).unwrap_or(0).min(8);
+                let delay = policy.base_delay.saturating_mul(1u32 << shift);
+                sleeper.sleep(delay).await;
+            }
+        }
+    }
+    Err(last_error)
+}
+
+async fn download_once(
+    profile: &Path,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Option<String>), DownloadFailure> {
+    check_url(profile, url)
+        .await
+        .map_err(DownloadFailure::fatal)?;
     let client = crate::web::safety::pinned_client_builder(allow_private(profile), &[])
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| DownloadFailure::fatal(error.to_string()))?;
     let mut current = url.to_owned();
     for _ in 0..5 {
         let response = client
@@ -611,27 +747,40 @@ async fn download(
             .await
             .map_err(|error| {
                 if error.is_timeout() {
-                    "media download timed out".to_owned()
+                    DownloadFailure::retryable("media download timed out")
                 } else {
-                    format!("media download failed: {}", error.without_url())
+                    DownloadFailure::retryable(format!(
+                        "media download failed: {}",
+                        error.without_url()
+                    ))
                 }
             })?;
         let status = response.status();
         if status.is_redirection() {
             let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
-                return Err(format!("HTTP {} from media URL", status.as_u16()));
+                return Err(DownloadFailure::fatal(format!(
+                    "HTTP {} from media URL",
+                    status.as_u16()
+                )));
             };
             let location = location.to_str().unwrap_or("").trim();
             let next = reqwest::Url::parse(&current)
                 .and_then(|base| base.join(location))
-                .map_err(|_| "invalid redirect target".to_owned())?;
+                .map_err(|_| DownloadFailure::fatal("invalid redirect target"))?;
             let next_text = next.to_string();
-            check_url(profile, &next_text).await?;
+            check_url(profile, &next_text)
+                .await
+                .map_err(DownloadFailure::fatal)?;
             current = next_text;
             continue;
         }
         if !status.is_success() {
-            return Err(format!("HTTP {} from media URL", status.as_u16()));
+            let message = format!("HTTP {} from media URL", status.as_u16());
+            return if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                Err(DownloadFailure::retryable(message))
+            } else {
+                Err(DownloadFailure::terminal(message))
+            };
         }
         if let Some(length) = response
             .headers()
@@ -640,7 +789,9 @@ async fn download(
             .and_then(|value| value.trim().parse::<usize>().ok())
             && length > max_bytes
         {
-            return Err(format!("media too large ({length} bytes, max {max_bytes})"));
+            return Err(DownloadFailure::fatal(format!(
+                "media too large ({length} bytes, max {max_bytes})"
+            )));
         }
         let content_type = response
             .headers()
@@ -657,22 +808,22 @@ async fn download(
             .filter(|value| !value.is_empty());
         let mut response = response;
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| format!("media download failed: {}", error.without_url()))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            DownloadFailure::retryable(format!("media download failed: {}", error.without_url()))
+        })? {
             if bytes.len() + chunk.len() > max_bytes {
-                return Err(format!(
+                return Err(DownloadFailure::fatal(format!(
                     "media too large ({} bytes, max {max_bytes})",
                     bytes.len() + chunk.len()
-                ));
+                )));
             }
             bytes.extend_from_slice(&chunk);
         }
         return Ok((bytes, content_type));
     }
-    Err("media download exceeded redirect limit".to_owned())
+    Err(DownloadFailure::fatal(
+        "media download exceeded redirect limit",
+    ))
 }
 
 /// Resolve a media source (`data:`, `http(s):`, `file://`, local path) with size/MIME/credential
@@ -682,6 +833,17 @@ pub async fn resolve_media(
     source: &str,
     kind: MediaKind,
     timeout: Duration,
+) -> Result<ResolvedMedia, String> {
+    resolve_media_with_sleeper(profile, source, kind, timeout, &TokioSleeper).await
+}
+
+/// Resolve a media source with an injectable retry sleeper (deterministic tests).
+pub async fn resolve_media_with_sleeper(
+    profile: &Path,
+    source: &str,
+    kind: MediaKind,
+    timeout: Duration,
+    sleeper: &dyn MediaSleeper,
 ) -> Result<ResolvedMedia, String> {
     let source = source.trim();
     if source.is_empty() {
@@ -708,7 +870,15 @@ pub async fn resolve_media(
         });
     }
     if source.starts_with("http://") || source.starts_with("https://") {
-        let (bytes, content_type) = download(profile, source, max_bytes, timeout).await?;
+        let (bytes, content_type) = download_with_policy(
+            profile,
+            source,
+            max_bytes,
+            timeout,
+            DownloadPolicy::for_kind(kind),
+            sleeper,
+        )
+        .await?;
         if bytes.len() > max_bytes {
             return Err("media exceeds size limit".to_owned());
         }
@@ -788,14 +958,21 @@ fn finalize_mime(
                     .map_err(|error| format!("not an image: {error}"))?;
                 return Ok(mime.to_owned());
             }
-            if let Some(mime) = declared.filter(|mime| is_image_mime(mime)) {
-                // Declared image MIME still has to carry recognizable image bytes; a mislabelled
-                // text/credential file must not be sent as an image.
-                let _ = mime;
+            if declared.is_some_and(|mime| mime.starts_with("video/"))
+                || sniff_video_mime(bytes).is_some()
+            {
+                return Err("source is not a recognized image".to_owned());
             }
-            Err("not an image: unsupported or corrupted image data".to_owned())
+            // Declared image MIME still has to carry recognizable image bytes; a mislabelled
+            // text/credential file must not be sent as an image.
+            Err("source is not a recognized image".to_owned())
         }
         MediaKind::Video => {
+            if sniff_image_mime(bytes).is_some()
+                || declared.is_some_and(|mime| mime.starts_with("image/"))
+            {
+                return Err("source is an image, but this argument takes a video".to_owned());
+            }
             if let Some(mime) = sniff_video_mime(bytes) {
                 return Ok(mime.to_owned());
             }
@@ -808,7 +985,7 @@ fn finalize_mime(
             if let Some(mime) = video_mime_for_path(source) {
                 return Ok(mime.to_owned());
             }
-            Err(unsupported_video_format(source))
+            Err("source is not a recognized video (mp4 expected)".to_owned())
         }
         MediaKind::Audio => Ok(declared
             .filter(|mime| !mime.is_empty() && *mime != "application/octet-stream")
@@ -1052,6 +1229,40 @@ mod tests {
         assert!(path_is_secret(&ssh));
         let normal = temporary.path().join("photo.png");
         assert!(credential_read_block(normal.to_str().unwrap(), &normal).is_none());
+    }
+
+    #[test]
+    fn mime_sniffing_handles_query_urls_brands_and_cross_kind_sources() {
+        assert_eq!(
+            video_mime_for_path("https://cdn.test/clip.mp4?token=abc#t=1"),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            unsupported_video_format("https://cdn.test/clip.flv?token=abc"),
+            "Unsupported video format: '.flv'. Supported: .avi, .mkv, .mov, .mp4, .mpeg, .mpg, .webm"
+        );
+        let mut avif = vec![0u8; 24];
+        avif[3] = 24;
+        avif[4..8].copy_from_slice(b"ftyp");
+        avif[8..12].copy_from_slice(b"mif1");
+        avif[16..20].copy_from_slice(b"avif");
+        assert_eq!(sniff_video_mime(&avif), None);
+        assert_eq!(
+            sniff_video_mime(b"\x00\x00\x00\x18ftypmp42"),
+            Some("video/mp4")
+        );
+        let error = finalize_mime("still.mp4", b"GIF89a", None, MediaKind::Video).unwrap_err();
+        assert!(error.contains("source is an image"), "{error}");
+        let error = finalize_mime(
+            "clip.png",
+            b"\x00\x00\x00\x18ftypmp42",
+            None,
+            MediaKind::Image,
+        )
+        .unwrap_err();
+        assert!(error.contains("not a recognized image"), "{error}");
+        let gif = finalize_mime("x", b"GIF89a", Some("image/gif"), MediaKind::Image).unwrap();
+        assert_eq!(gif, "image/gif");
     }
 
     #[test]
