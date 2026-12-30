@@ -2301,7 +2301,16 @@ enum CuratorAction {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Take a manual tar.gz snapshot of skills (not ported).
+    /// Permanently delete archived skills older than curator.archive_ttl_days.
+    Purge {
+        #[arg(long, allow_negative_numbers = true)]
+        days: Option<i64>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Take a manual tar.gz snapshot of skills.
     Backup {
         #[arg(long)]
         reason: Option<String>,
@@ -5075,6 +5084,9 @@ async fn run() -> Result<()> {
                 CuratorAction::Archive { skill } => curator_cmd::archive(&root, &skill),
                 CuratorAction::Prune { days, dry_run, yes } => {
                     curator_cmd::prune(&root, days, dry_run, yes)
+                }
+                CuratorAction::Purge { days, dry_run, yes } => {
+                    curator_cmd::purge(&root, days, dry_run, yes)
                 }
                 CuratorAction::Backup { reason } => curator_cmd::backup(&root, reason.as_deref()),
                 CuratorAction::Ledger {

@@ -440,3 +440,54 @@ fn cli_remote_search_install_update_check_and_url_install_use_loopback_fixtures(
     .unwrap();
     assert_eq!(lock["installed"]["named-url"]["source"], "url");
 }
+
+#[test]
+fn cli_remote_install_classifies_stale_index_entries_and_generic_failures() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    let _ = profile;
+    let server = TestServer::start(move |_addr| {
+        Arc::new(move |target: &str| {
+            let (path, _) = target.split_once('?').unwrap_or((target, ""));
+            match path {
+                "/hermes-index/skills-index.json" => json_response(json!({
+                    "skills": [{
+                        "name": "gone",
+                        "description": "Gone upstream.",
+                        "source": "github",
+                        "identifier": "github/acme/stale/skills/gone",
+                        "trust_level": "community",
+                        "repo": "acme/stale",
+                        "path": "skills/gone"
+                    }]
+                })),
+                _ => (404, Vec::new()),
+            }
+        })
+    });
+    let base = server.base();
+    let stale = cli(
+        &state,
+        &base,
+        &["skills", "install", "acme/stale/skills/gone", "--yes"],
+    );
+    assert_eq!(stale.status.code(), Some(1), "{}", stdout(&stale));
+    let text = stdout(&stale);
+    assert!(text.contains("Stale index entry"), "{text}");
+    assert!(text.contains("hermes-index"), "{text}");
+    assert!(!text.contains("Could not download"), "{text}");
+
+    let generic = cli(
+        &state,
+        &base,
+        &["skills", "install", "acme/missing/skills/absent", "--yes"],
+    );
+    assert_eq!(generic.status.code(), Some(1), "{}", stdout(&generic));
+    let text = stdout(&generic);
+    assert!(
+        text.contains("Could not download 'acme/missing/skills/absent'"),
+        "{text}"
+    );
+    assert!(!text.contains("Stale index entry"), "{text}");
+}

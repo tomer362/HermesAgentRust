@@ -4,7 +4,7 @@
 //! `skills_hub_models.py` and `skills_hub_install.py`: the `.hub/lock.json` provenance file,
 //! path/name validation, bundle hashing symmetric with `skills_guard::content_hash`,
 //! quarantine staging + scan gate, install/uninstall under `skills/`, audit-log rows and update
-//! checks (orphaned/invalid entries; remote registry adapters are not ported).
+//! checks (orphaned/invalid entries plus remote router checks when adapters are enabled).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1080,9 +1080,9 @@ pub fn audit_targets(
     Ok(out)
 }
 
-/// Update-check rows for hub-installed skills. Remote registry adapters are not ported, so a
-/// valid existing install reports `unavailable`; missing/replaced directories are `orphaned`
-/// and poisoned lock paths `invalid_install`.
+/// Update-check rows for hub-installed skills. When remote adapters are configured they check
+/// upstream revisions/bundles; otherwise a valid existing install reports `unavailable`, while
+/// missing/replaced directories are `orphaned` and poisoned lock paths `invalid_install`.
 pub fn check_for_skill_updates(profile: &Path, name: Option<&str>) -> Vec<Value> {
     if let Some(router) = remote::router_from_env(profile) {
         return router.check_for_updates(profile, name);
