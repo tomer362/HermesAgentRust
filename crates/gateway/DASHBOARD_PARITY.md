@@ -627,11 +627,12 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `webhook/subscriptions.rs` ordered atomic 0600 store; `?profile=` selects a sibling profile
   when it exists. Enabling does not spawn a gateway restart (`needs_restart: true`).
 - **Profile administration limits**: model pinning (`PUT /api/profiles/{name}/model`),
-  describe-auto, setup-command/open-terminal, wrapper alias creation/removal on rename/import
-  and live multiplexer hot-serving are not ported. Session fan-out and project
-  preview tree are bounded read-only slices without sidebar caching/singleflight,
-  project-tree `repos`/lane grouping, PR-transcript scanning, or declared
-  `projects.db` metadata. Profile create accepts `clone_channels`,
+  `open-terminal`, wrapper alias creation/removal on rename/import and live multiplexer
+  hot-serving are not ported (setup-command/model pinning and a bounded describe-auto
+  outcome plus sidebar slices are ported in the remaining-routers slice 2 doc). Session
+  fan-out, sidebar slices and project preview tree are bounded read-only slices without
+  sidebar caching/singleflight, project-tree `repos`/lane grouping, PR-transcript
+  scanning, or declared `projects.db` metadata. Profile create accepts `clone_channels`,
   `sync_imports`, `soul`, `model`/`provider`, `mcp_servers`, `keep_skills` and `hub_skills` (hub
   installs are reported as a warning), but credential mirroring/auth sharing remain unported (see
   `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`).
@@ -644,9 +645,24 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   auto-update/plugin-provider persistence, Python plugin backend loading and
   `/api/plugins/*` backend routes, `/ds-assets/` and `/fonts/` serving, and the
   active-user-theme bootstrap CSS injection into the embedded page.
-- **Other web routers**: MCP server/catalog management REST routes, files/uploads, audio, messaging, transfer,
-  webapp/relay, portal/cloud, curator, learning graph, UI preferences and SSH
-  ownership routes are not ported. Ops/diagnostics/logs/analytics/git are
+- **Other web routers**: the remaining-routers slice adds bounded ports for
+  pairing (`/api/pairing*`), Skills Hub REST (`/api/skills/hub/*`), profile
+  setup-command/model/describe-auto plus cross-profile sidebar slices, portal/
+  cloud agents snapshots (injectable client), local learning graph + node
+  mutations, host SSH/system status, saved gateway connections + OAuth PKCE
+  native sign-in + probe/callback (SSH reach reports not_supported), messaging
+  platform catalog/update/test + WhatsApp/Telegram onboarding seams + relay-link
+  control seam, browser file-upload staging, audio/voice config + TTS/STT +
+  voice list/live session/leases, backup ZIP create/download/chunk + transfer
+  chunk/restore seam + legacy checkpoint prune, and Web Access pane routes with
+  the injectable gateway restart launcher. See
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md` for full route
+  semantics, tests and bounded gaps (audio streaming WebSockets, real SSH
+  tunnels/refresh rotation, plugin platform discovery/install, import CLI
+  pipeline, Webapp window/display sockets remain unported). MCP server/catalog
+  management REST routes, managed files/fs roots, local models, webapp window/
+  display sockets, curator/learning follow-ups and UI preferences belong to the
+  admin-routers slice where present. Ops/diagnostics/logs/analytics/git are
   ported to bounded slices; MCP OAuth start/status/cancel/callback routes are
   ported to the bounded slice above. Cron UI/blueprints, ops/diagnostics/logs/
   analytics, git reads/mutations and bounded profile session fan-out/project

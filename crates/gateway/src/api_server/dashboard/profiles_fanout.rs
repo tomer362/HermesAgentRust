@@ -440,8 +440,10 @@ pub(super) async fn profiles_projects_tree(
                 json!({
                     "id": format!("auto:{}", bucket.merge_key),
                     "path": path_value,
+                    "label": name,
                     "name": name,
                     "isAuto": true,
+                    "isNoProject": bucket.path.is_none(),
                     "repos": [],
                     "previewSessions": bucket.previews,
                     "sessionCount": bucket.session_count,
@@ -480,10 +482,311 @@ pub(super) async fn profiles_projects_tree(
     }
 }
 
+fn csv_list(query: &HashMap<String, String>, key: &str) -> Vec<String> {
+    query
+        .get(key)
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct SidebarSliceRows {
+    recents: Vec<Value>,
+    cron: Vec<Value>,
+    messaging: Vec<Value>,
+    usage: Value,
+    recents_truncated: bool,
+}
+
+fn sidebar_profile_query(
+    limit: usize,
+    source: Option<&str>,
+    exclude_sources: Vec<String>,
+) -> DashboardListQuery {
+    DashboardListQuery {
+        limit,
+        offset: 0,
+        order_recent: true,
+        archived: "exclude".to_owned(),
+        source: source.map(str::to_owned),
+        sources: Vec::new(),
+        exclude_sources,
+        cwd_prefix: None,
+        title: None,
+        pinned: None,
+        include_children: false,
+        include_subagents: false,
+        include_hidden: false,
+        min_messages: 1,
+        full: false,
+    }
+}
+
+fn sidebar_read_profile(
+    root: &PathBuf,
+    name: &str,
+    now: f64,
+    caps: (usize, usize, usize),
+    recents_exclude: &[String],
+    messaging_exclude: &[String],
+) -> Result<SidebarSliceRows, String> {
+    let recents_page = dashboard_list_sessions(
+        root,
+        &sidebar_profile_query(caps.0, None, recents_exclude.to_vec()),
+        name,
+    )
+    .map_err(|error| error.to_string())?;
+    let cron_page = dashboard_list_sessions(
+        root,
+        &sidebar_profile_query(caps.1, Some("cron"), Vec::new()),
+        name,
+    )
+    .map_err(|error| error.to_string())?;
+    let messaging_page = dashboard_list_sessions(
+        root,
+        &sidebar_profile_query(caps.2, None, messaging_exclude.to_vec()),
+        name,
+    )
+    .map_err(|error| error.to_string())?;
+    let recents_truncated = recents_page.sessions.len() >= caps.0 && recents_page.has_more;
+    let recents: Vec<Value> = recents_page
+        .sessions
+        .iter()
+        .map(|session| session.to_json(name, now, false))
+        .collect();
+    let cron: Vec<Value> = cron_page
+        .sessions
+        .iter()
+        .map(|session| session.to_json(name, now, false))
+        .collect();
+    let messaging: Vec<Value> = messaging_page
+        .sessions
+        .iter()
+        .map(|session| session.to_json(name, now, false))
+        .collect();
+    let usage = match hermes_sqlite::usage_summary(root) {
+        Ok(summary) => json!({
+            "tokens": summary.input_tokens + summary.output_tokens,
+            "cost_usd": summary.estimated_cost_usd,
+            "sessions": recents_page.total,
+        }),
+        Err(_) => json!({
+            "tokens": 0,
+            "cost_usd": 0.0,
+            "sessions": recents_page.total,
+        }),
+    };
+    Ok(SidebarSliceRows {
+        recents,
+        cron,
+        messaging,
+        usage,
+        recents_truncated,
+    })
+}
+
+fn sidebar_sort_and_window(rows: &mut Vec<Value>, cap: usize) {
+    rows.sort_by(|left, right| {
+        let left_value = left
+            .get("last_active")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
+        let right_value = right
+            .get("last_active")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
+        right_value.total_cmp(&left_value)
+    });
+    if rows.len() > cap {
+        let mut window: Vec<Value> = rows.iter().take(cap).cloned().collect();
+        let seen: HashSet<String> = window
+            .iter()
+            .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        for row in rows.iter().skip(cap) {
+            if row.get("pinned").and_then(Value::as_bool) == Some(true) {
+                let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+                if !seen.contains(id) {
+                    window.push(row.clone());
+                }
+            }
+        }
+        *rows = window;
+    }
+}
+
+fn sidebar_failed_slice<'a>(errors: &[Value], mut extra: Vec<(&'a str, Value)>) -> Value {
+    let mut payload = json!({
+        "failed": true,
+        "retry": true,
+        "errors": errors,
+    });
+    if let Some(object) = payload.as_object_mut() {
+        for (key, value) in extra.drain(..) {
+            object.insert(key.to_owned(), value);
+        }
+    }
+    payload
+}
+
+/// `GET /api/profiles/sessions/sidebar`.
+pub(super) async fn profiles_sessions_sidebar(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let cap_recents = match parse_bounded(&query, "recents_limit", 20, MAX_LIMIT, 1) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let cap_cron = match parse_bounded(&query, "cron_limit", 50, MAX_LIMIT, 1) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let cap_messaging = match parse_bounded(&query, "messaging_limit", 100, MAX_LIMIT, 1) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let recents_profile = query
+        .get("recents_profile")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "all".to_owned());
+    let recents_exclude = csv_list(&query, "recents_exclude");
+    let messaging_exclude = csv_list(&query, "messaging_exclude");
+    let targets: Vec<(String, PathBuf)> = if recents_profile == "all" {
+        scope::profile_homes(&state)
+            .into_iter()
+            .map(|(name, home)| (name, home.canonicalize().unwrap_or(home)))
+            .collect()
+    } else {
+        match scope::resolve_requested(&state, Some(&recents_profile), true) {
+            Ok(resolved) => vec![(
+                resolved.name,
+                resolved.root.canonicalize().unwrap_or(resolved.root),
+            )],
+            Err(error) => return json_error(error.status(), error.detail()),
+        }
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let now = super::unix_now();
+        let mut recents: Vec<Value> = Vec::new();
+        let mut cron: Vec<Value> = Vec::new();
+        let mut messaging: Vec<Value> = Vec::new();
+        let mut errors: Vec<Value> = Vec::new();
+        let mut storage = Map::new();
+        let mut truncated = Map::new();
+        let mut usage_totals = Map::new();
+        let mut contributed = 0usize;
+        let mut scanned = 0usize;
+        for (name, home) in &targets {
+            scanned += 1;
+            match sidebar_read_profile(
+                home,
+                name,
+                now,
+                (cap_recents, cap_cron, cap_messaging),
+                &recents_exclude,
+                &messaging_exclude,
+            ) {
+                Ok(slices) => {
+                    if !slices.recents.is_empty()
+                        || !slices.cron.is_empty()
+                        || !slices.messaging.is_empty()
+                    {
+                        contributed += 1;
+                    }
+                    truncated.insert(name.clone(), json!(slices.recents_truncated));
+                    usage_totals.insert(name.clone(), slices.usage);
+                    recents.extend(slices.recents);
+                    cron.extend(slices.cron);
+                    messaging.extend(slices.messaging);
+                }
+                Err(message) => {
+                    let message = redact_bounded_line(&message, 300);
+                    errors.push(json!({"profile": name, "error": message}));
+                    storage.insert(name.clone(), json!("corrupt"));
+                }
+            }
+        }
+        if !errors.is_empty() && contributed == 0 && scanned > 0 {
+            return json!({
+                "recents": sidebar_failed_slice(
+                    &errors,
+                    vec![
+                        ("profiles_truncated", Value::Object(truncated)),
+                        ("profiles_usage", Value::Object(usage_totals)),
+                    ],
+                ),
+                "cron": sidebar_failed_slice(&errors, vec![]),
+                "messaging": sidebar_failed_slice(&errors, vec![("total", json!(0))]),
+                "errors": errors,
+                "storage": Value::Object(storage),
+            });
+        }
+        let messaging_total = messaging.len();
+        sidebar_sort_and_window(&mut recents, cap_recents);
+        sidebar_sort_and_window(&mut cron, cap_cron);
+        sidebar_sort_and_window(&mut messaging, cap_messaging);
+        let mut body = json!({
+            "recents": {
+                "sessions": recents,
+                "profiles_truncated": Value::Object(truncated),
+                "profiles_usage": Value::Object(usage_totals),
+            },
+            "cron": {"sessions": cron},
+            "messaging": {"sessions": messaging, "total": messaging_total},
+            "errors": errors,
+            "storage": Value::Object(storage),
+        });
+        if !errors.is_empty() {
+            let mut failed = Map::new();
+            for error in &errors {
+                if let Some(profile) = error.get("profile").and_then(Value::as_str) {
+                    failed.insert(
+                        profile.to_owned(),
+                        json!({
+                            "failed": true,
+                            "retry": true,
+                            "error": error.get("error").cloned().unwrap_or(json!("")),
+                        }),
+                    );
+                }
+            }
+            let failed_value = Value::Object(failed);
+            body["profiles_failed"] = failed_value.clone();
+            for key in ["recents", "cron", "messaging"] {
+                if let Some(slice) = body.get_mut(key).and_then(Value::as_object_mut) {
+                    slice.insert("profiles_failed".to_owned(), failed_value.clone());
+                    slice.insert("errors".to_owned(), Value::Array(errors.clone()));
+                }
+            }
+        }
+        body
+    })
+    .await;
+    match result {
+        Ok(payload) => Json(payload).into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to load sidebar sessions",
+        ),
+    }
+}
+
 /// Dashboard router fragment for profile session fan-out and project previews.
 pub(super) fn router() -> axum::Router<GatewayState> {
     use axum::routing::get;
     axum::Router::new()
         .route("/api/profiles/sessions", get(profiles_sessions))
+        .route(
+            "/api/profiles/sessions/sidebar",
+            get(profiles_sessions_sidebar),
+        )
         .route("/api/profiles/projects/tree", get(profiles_projects_tree))
 }
