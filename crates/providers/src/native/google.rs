@@ -182,11 +182,11 @@ fn resolve_gemini_project_id_with(env: &dyn EnvSource, native: &NativeConfig) ->
         .or_else(|| project_id_from_file(env, native))
 }
 
-/// Bounded GCE metadata project-id lookup (`computeMetadata/v1/project/project-id`). Runs only
-/// when a metadata endpoint override (`GCE_METADATA_HOST` / `GCE_METADATA_IP`) is configured or
-/// the default metadata host is reachable within the short timeout; results are cached.
+/// Bounded GCE metadata project-id lookup (`computeMetadata/v1/project/project-id`). Uses the
+/// configured `GCE_METADATA_HOST` / `GCE_METADATA_IP` override, else the default GCE metadata host
+/// with a short timeout; results are cached.
 fn metadata_project_id_with(env: &dyn EnvSource, http: &dyn CredentialHttp) -> Option<String> {
-    let (base, explicit) = metadata_base(env)?;
+    let (base, explicit) = metadata_base(env);
     if let Some(cached) = PROJECT_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -686,7 +686,7 @@ fn mint_from_credentials_file(
     Err("Google credential file is neither a service account nor an ADC user credential".to_owned())
 }
 
-fn metadata_base(env: &dyn EnvSource) -> Option<(String, bool)> {
+fn metadata_base(env: &dyn EnvSource) -> (String, bool) {
     let host = clean(env.get("GCE_METADATA_HOST")).or_else(|| clean(env.get("GCE_METADATA_IP")));
     match host {
         Some(host) => {
@@ -695,9 +695,9 @@ fn metadata_base(env: &dyn EnvSource) -> Option<(String, bool)> {
             } else {
                 format!("http://{host}")
             };
-            Some((base.trim_end_matches('/').to_owned(), true))
+            (base.trim_end_matches('/').to_owned(), true)
         }
-        None => None,
+        None => ("http://metadata.google.internal".to_owned(), false),
     }
 }
 
@@ -706,8 +706,7 @@ fn fetch_metadata_token(
     http: &dyn CredentialHttp,
     now: i64,
 ) -> Result<String, String> {
-    let (base, explicit) =
-        metadata_base(env).unwrap_or_else(|| ("http://metadata.google.internal".to_owned(), false));
+    let (base, explicit) = metadata_base(env);
     let url = format!("{base}/computeMetadata/v1/instance/service-accounts/default/token");
     let timeout = if explicit {
         GOOGLE_METADATA_TIMEOUT
@@ -1193,6 +1192,58 @@ mod tests {
         assert!(!error.contains("super-secret-should-not-leak"));
         assert!(!error.contains("BEGIN PRIVATE KEY"));
         assert!(error.contains("500"));
+    }
+
+    #[test]
+    fn default_metadata_host_project_lookup_is_bounded_and_cached() {
+        // Only clear the fixed default-host project cache key; clearing the shared cache would
+        // race parallel credential tests.
+        let drop_key = |key: &str| {
+            PROJECT_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key);
+        };
+        let default_key = "http://metadata.google.internal";
+        drop_key(default_key);
+        let native = NativeConfig::default();
+        let http = ScriptedHttp::new(vec![
+            Ok(crate::native::HttpResponse {
+                status: 200,
+                body: b"metadata-default-project\n".to_vec(),
+            }),
+            Err("should be cached".to_owned()),
+        ]);
+        let env = MapEnv::new(&[]);
+        assert_eq!(
+            resolve_gemini_project_id_http_with(&env, &http, &native).as_deref(),
+            Some("metadata-default-project")
+        );
+        let requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].1,
+            "http://metadata.google.internal/computeMetadata/v1/project/project-id"
+        );
+        assert!(
+            requests[0]
+                .2
+                .iter()
+                .any(|(key, value)| key == "metadata-flavor" && value == "Google")
+        );
+        assert_eq!(
+            resolve_gemini_project_id_http_with(&env, &http, &native).as_deref(),
+            Some("metadata-default-project")
+        );
+        assert_eq!(http.requests().len(), 1);
+
+        drop_key(default_key);
+        let failing = ScriptedHttp::new(vec![status(500)]);
+        assert!(resolve_gemini_project_id_http_with(&env, &failing, &native).is_none());
+        assert_eq!(
+            failing.requests()[0].1,
+            "http://metadata.google.internal/computeMetadata/v1/project/project-id"
+        );
     }
 
     #[test]

@@ -473,6 +473,25 @@ fn usable_inference_url(value: Option<&Value>) -> Option<String> {
     (url.scheme() == "https" && url.host_str().is_some()).then(|| text.to_owned())
 }
 
+/// The local-clock expiry deadline of a Nous invoke JWT (`_nous_jwt_deadline`), or `None` when
+/// the token is not JWT-shaped / has no `exp` claim. Uses arrival + issued lifetime when `iat`
+/// is present so a locally skewed clock does not discard a fresh token.
+fn nous_jwt_deadline(token: &str, obtained: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    let payload = token.split('.').nth(1)?;
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&decoded).ok()?;
+    let exp = claims.get("exp").and_then(Value::as_f64)?;
+    let iat = claims.get("iat").and_then(Value::as_f64);
+    let deadline = match iat {
+        Some(iat) if exp > iat => obtained.timestamp() as f64 + (exp - iat),
+        _ => exp,
+    };
+    Some(deadline.floor() as i64)
+}
+
 /// Copy a token response into `credential` (`_apply_nous_refreshed_tokens`): the new pair, its
 /// expiry, and the portal's inference URL when it names one. The status is cleared.
 pub fn apply_tokens(credential: &mut Credential, tokens: &Map<String, Value>) {
@@ -490,10 +509,34 @@ pub fn apply_tokens(credential: &mut Credential, tokens: &Map<String, Value>) {
         credential.refresh_token = Some(refresh.to_owned());
     }
     let expires_in = expires_in(tokens);
-    credential.expires_at = Some(iso_after(now, expires_in));
+    let jwt_deadline = nous_jwt_deadline(&access, now);
+    let expires_at = jwt_deadline
+        .and_then(|deadline| chrono::DateTime::<chrono::Utc>::from_timestamp(deadline, 0))
+        .map(|deadline| deadline.to_rfc3339())
+        .unwrap_or_else(|| iso_after(now, expires_in));
+    let remaining = jwt_deadline
+        .map(|deadline| {
+            let now_epoch = now.timestamp();
+            u64::try_from(deadline.saturating_sub(now_epoch).max(0)).unwrap_or(0)
+        })
+        .unwrap_or(expires_in);
+    credential.expires_at = Some(expires_at.clone());
     credential.last_refresh = Some(now.to_rfc3339());
     credential.agent_key = Some(access.clone());
     credential.access_token = access;
+    credential
+        .extra
+        .insert("agent_key_expires_at".to_owned(), Value::String(expires_at));
+    credential.extra.insert(
+        "agent_key_obtained_at".to_owned(),
+        Value::String(now.to_rfc3339()),
+    );
+    credential
+        .extra
+        .insert("agent_key_expires_in".to_owned(), Value::from(remaining));
+    credential
+        .extra
+        .insert("agent_key_reused".to_owned(), Value::Bool(false));
     if let Some(url) = usable_inference_url(tokens.get("inference_base_url")) {
         credential.inference_base_url = Some(url);
     }
@@ -512,7 +555,7 @@ pub fn apply_tokens(credential: &mut Credential, tokens: &Map<String, Value>) {
         .insert("obtained_at".to_owned(), Value::String(now.to_rfc3339()));
     credential
         .extra
-        .insert("expires_in".to_owned(), Value::from(expires_in));
+        .insert("expires_in".to_owned(), Value::from(remaining));
     credential.last_status = None;
     credential.last_status_at = None;
     credential.last_error_code = None;
