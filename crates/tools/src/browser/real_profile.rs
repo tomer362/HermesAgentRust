@@ -4,10 +4,11 @@
 //! Consent-gated snapshot of the user's default Chromium profile into a Hermes-owned copy,
 //! default-browser classification for Chromium-family products (stable vs pre-release
 //! channels), profile selection (`browser.real_profile_pin` + `Local State` last_used),
-//! lock-aware auth-file mirroring, owner-only permissions, cleanup on consent-off and
-//! decryption-free saved-login metadata reads. The actual real-profile browser launch and
-//! `close-profile` process-tree kill remain host/desktop seams; this module provides the
-//! deterministic copy/consent half with injectable lock detection.
+//! lock-aware auth-file mirroring, owner-only permissions, cleanup on consent-off,
+//! decryption-free saved-login metadata reads, per-platform executable resolution and Windows
+//! default-ProgId parsing. The actual consented launch, `close-profile` process-tree kill and
+//! `export-signins` cookie pipe live in `real_profile_lifecycle`; this module provides the
+//! deterministic copy/consent/platform half with injectable lock detection.
 
 use std::path::{Path, PathBuf};
 
@@ -75,6 +76,17 @@ pub fn is_real_profile_browser(browser: &str) -> bool {
     REAL_PROFILE_BROWSERS.contains(&browser)
 }
 
+/// Host platform key used by the real-profile platform tables (`darwin`/`win32`/`linux`).
+pub fn host_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(windows) {
+        "win32"
+    } else {
+        "linux"
+    }
+}
+
 /// Stable native user-data-dir for `browser` on `platform` (`darwin`/`win32`/`linux`).
 /// Linux tries native `$XDG_CONFIG_HOME`, snap and Flatpak locations (first existing wins,
 /// else native so errors name the expected path).
@@ -83,6 +95,9 @@ pub struct RealProfileEnv {
     pub home: PathBuf,
     pub xdg_config_home: Option<PathBuf>,
     pub local_appdata: Option<PathBuf>,
+    pub program_files: Option<PathBuf>,
+    pub program_files_x86: Option<PathBuf>,
+    pub path: Option<std::ffi::OsString>,
 }
 
 impl RealProfileEnv {
@@ -95,6 +110,210 @@ impl RealProfileEnv {
             home,
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
             local_appdata: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            program_files: std::env::var_os("PROGRAMFILES").map(PathBuf::from),
+            program_files_x86: std::env::var_os("PROGRAMFILES(X86)").map(PathBuf::from),
+            path: std::env::var_os("PATH"),
+        }
+    }
+}
+
+/// Extra flags on top of the launcher's base set for the user's real binary launched on a
+/// profile copy: no hang monitor / popup blocking / repost prompts, and Chrome >= 158's
+/// per-user-data-dir Keychain key protection disabled so the snapshot's cookies still decrypt.
+pub const REAL_PROFILE_EXTRA_FLAGS: [&str; 4] = [
+    "--disable-hang-monitor",
+    "--disable-popup-blocking",
+    "--disable-prompt-on-repost",
+    "--disable-features=KeychainKeyProviderUserDataDirProtection",
+];
+
+fn executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+    }
+}
+
+const DARWIN_EXECUTABLES: &[(&str, &str)] = &[
+    (
+        "chrome",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ),
+    (
+        "chromium",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ),
+    (
+        "brave",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ),
+    (
+        "brave-origin",
+        "/Applications/Brave Origin.app/Contents/MacOS/Brave Origin",
+    ),
+    (
+        "edge",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ),
+];
+
+const WINDOWS_EXECUTABLES: &[(&str, &[&[&str]])] = &[
+    (
+        "chrome",
+        &[&["Google", "Chrome", "Application", "chrome.exe"]],
+    ),
+    (
+        "chromium",
+        &[
+            &["Chromium", "Application", "chrome.exe"],
+            &["Chromium", "Application", "chromium.exe"],
+        ],
+    ),
+    (
+        "brave",
+        &[&["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]],
+    ),
+    (
+        "brave-origin",
+        &[
+            &["BraveSoftware", "Brave-Origin", "Application", "brave.exe"],
+            &[
+                "BraveSoftware",
+                "Brave-Origin",
+                "Application",
+                "brave-origin.exe",
+            ],
+        ],
+    ),
+    (
+        "edge",
+        &[&["Microsoft", "Edge", "Application", "msedge.exe"]],
+    ),
+];
+
+const LINUX_PATH_BINS: &[(&str, &str)] = &[
+    ("chrome", "google-chrome"),
+    ("chromium", "chromium"),
+    ("brave", "brave-browser"),
+    ("brave-origin", "brave-origin"),
+    ("edge", "microsoft-edge"),
+];
+
+const LINUX_ABSOLUTE_EXECUTABLES: &[(&str, &[&str])] = &[
+    (
+        "chrome",
+        &[
+            "/opt/google/chrome/chrome",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+        ],
+    ),
+    (
+        "chromium",
+        &["/usr/bin/chromium-browser", "/usr/bin/chromium"],
+    ),
+    (
+        "brave",
+        &[
+            "/usr/bin/brave-browser",
+            "/usr/bin/brave-browser-stable",
+            "/usr/bin/brave",
+            "/snap/bin/brave",
+            "/opt/brave.com/brave/brave-browser",
+            "/opt/brave.com/brave/brave",
+            "/opt/brave-bin/brave",
+        ],
+    ),
+    (
+        "brave-origin",
+        &[
+            "/usr/bin/brave-origin",
+            "/opt/brave.com/brave-origin/brave-origin",
+            "/opt/brave.com/brave-origin-nightly/brave-origin",
+        ],
+    ),
+    (
+        "edge",
+        &[
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/microsoft-edge-stable",
+            "/opt/microsoft/msedge/microsoft-edge",
+            "/opt/microsoft/msedge/msedge",
+        ],
+    ),
+];
+
+/// Resolve the user's real browser binary for a canonical Chromium `browser` key on
+/// `platform` (`darwin`/`win32`/`linux`). Linux searches PATH first, then known absolute
+/// install paths; Darwin/Windows check the platform install locations.
+pub fn chromium_executable(browser: &str, platform: &str, env: &RealProfileEnv) -> Option<PathBuf> {
+    if !is_real_profile_browser(browser) {
+        return None;
+    }
+    match platform {
+        "darwin" => DARWIN_EXECUTABLES
+            .iter()
+            .find(|(key, _)| *key == browser)
+            .map(|(_, path)| PathBuf::from(path))
+            .filter(|path| executable_file(path)),
+        "win32" | "windows" => {
+            let bases: Vec<PathBuf> = vec![
+                env.program_files
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Program Files")),
+                env.program_files_x86
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)")),
+                env.local_appdata
+                    .clone()
+                    .unwrap_or_else(|| env.home.join("AppData").join("Local")),
+            ];
+            let candidates = WINDOWS_EXECUTABLES
+                .iter()
+                .find(|(key, _)| *key == browser)
+                .map(|(_, parts)| *parts)
+                .unwrap_or(&[]);
+            for base in bases {
+                for parts in candidates {
+                    let mut path = base.clone();
+                    for part in *parts {
+                        path.push(part);
+                    }
+                    if executable_file(&path) {
+                        return Some(path);
+                    }
+                }
+            }
+            None
+        }
+        _ => {
+            let bin = LINUX_PATH_BINS
+                .iter()
+                .find(|(key, _)| *key == browser)
+                .map(|(_, bin)| *bin)?;
+            if let Some(path_env) = &env.path {
+                for directory in std::env::split_paths(path_env) {
+                    let candidate = directory.join(bin);
+                    if executable_file(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+            LINUX_ABSOLUTE_EXECUTABLES
+                .iter()
+                .find(|(key, _)| *key == browser)
+                .and_then(|(_, paths)| {
+                    paths
+                        .iter()
+                        .map(PathBuf::from)
+                        .find(|path| executable_file(path))
+                })
         }
     }
 }
@@ -381,6 +600,39 @@ pub fn launchservices_https_handler(dump: &str) -> Option<String> {
 
 /// Detect the default Chromium key using the platform's user preference command. Returns
 /// `UNSUPPORTED_CHANNEL` for a recognized pre-release channel or `None` when unsupported.
+/// Parse the `ProgId` value out of `reg query ... /v ProgId` output (`ProgId  REG_SZ  ChromeHTML`).
+pub fn parse_reg_progid(dump: &str) -> Option<String> {
+    for line in dump.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("progid") {
+            continue;
+        }
+        let _kind = parts.next();
+        let value = parts.collect::<Vec<_>>().join(" ");
+        let value = value.trim().trim_matches('"').trim();
+        if !value.is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn detect_default_windows() -> Option<String> {
+    const BASE: &str = r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https";
+    for sub in ["UserChoiceLatest", "UserChoice"] {
+        let key = format!("{BASE}\\{sub}");
+        if let Some(prog_id) = command_stdout("reg", &["query", &key, "/v", "ProgId"])
+            .and_then(|output| parse_reg_progid(&output))
+        {
+            return Some(prog_id);
+        }
+    }
+    None
+}
+
 pub fn detect_default_chromium(platform: &str) -> Option<String> {
     let output = match platform {
         "darwin" => command_stdout(
@@ -392,7 +644,7 @@ pub fn detect_default_chromium(platform: &str) -> Option<String> {
             ],
         )
         .and_then(|dump| launchservices_https_handler(&dump)),
-        "win32" | "windows" => return None,
+        "win32" | "windows" => detect_default_windows(),
         _ => command_stdout("xdg-settings", &["get", "default-web-browser"]),
     };
     output
@@ -1036,13 +1288,81 @@ mod tests {
     }
 
     #[test]
+    fn chromium_executables_resolve_per_platform_tables() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let linux_bin = bin_dir.join("google-chrome");
+        fake_executable(&linux_bin);
+        let env = RealProfileEnv {
+            home: temp.path().join("home"),
+            path: Some(std::ffi::OsString::from(
+                bin_dir.to_string_lossy().into_owned(),
+            )),
+            ..RealProfileEnv::default()
+        };
+        assert_eq!(
+            chromium_executable("chrome", "linux", &env),
+            Some(linux_bin)
+        );
+        assert!(chromium_executable("firefox", "linux", &env).is_none());
+
+        let local = temp.path().join("local");
+        let win_bin = local
+            .join("Microsoft")
+            .join("Edge")
+            .join("Application")
+            .join("msedge.exe");
+        std::fs::create_dir_all(win_bin.parent().unwrap()).unwrap();
+        fake_executable(&win_bin);
+        let win_env = RealProfileEnv {
+            home: temp.path().join("home"),
+            local_appdata: Some(local),
+            ..RealProfileEnv::default()
+        };
+        assert_eq!(
+            chromium_executable("edge", "win32", &win_env),
+            Some(win_bin)
+        );
+        assert!(chromium_executable("brave-origin", "win32", &win_env).is_none());
+        assert!(chromium_executable("firefox", "darwin", &env).is_none());
+    }
+
+    fn fake_executable(path: &Path) {
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn windows_progid_parser_reads_reg_query_shapes() {
+        assert_eq!(
+            parse_reg_progid(
+                "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice\\ProgId\r\n    ProgId    REG_SZ    ChromeHTML\r\n"
+            )
+            .as_deref(),
+            Some("ChromeHTML")
+        );
+        assert_eq!(
+            parse_reg_progid("    ProgId    REG_SZ    \"MSEdgeHTM\"\n").as_deref(),
+            Some("MSEdgeHTM")
+        );
+        assert!(
+            parse_reg_progid("ERROR: The system was unable to find the specified registry key")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn profile_data_dirs_follow_platform_tables() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let env = RealProfileEnv {
             home: home.clone(),
-            xdg_config_home: None,
-            local_appdata: None,
+            ..RealProfileEnv::default()
         };
         assert_eq!(
             real_profile_data_dir("chrome", "darwin", &env).unwrap(),
