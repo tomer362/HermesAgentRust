@@ -49,6 +49,31 @@ pub const SESSION_OPERATION_FAILED: i32 = 5000;
 pub const SESSION_LIST_FAILED: i32 = 5006;
 pub const SESSION_DELETE_FAILED: i32 = 5036;
 
+/// Upstream canonical `AuthorityRefusal` wire code.
+pub const REFUSAL_CODE: i32 = 4001;
+
+/// Upstream canonical refusal frame (`code: 4001`, message = reason, data carries reason/field/detail).
+pub fn refusal(reason: &str) -> RpcError {
+    refusal_detail(reason, reason, None, None)
+}
+
+pub fn refusal_detail(
+    reason: &str,
+    message: impl Into<String>,
+    field: Option<&str>,
+    detail: Option<&str>,
+) -> RpcError {
+    let mut data = Map::new();
+    data.insert("reason".to_owned(), json!(reason));
+    if let Some(field) = field.filter(|field| !field.is_empty()) {
+        data.insert("field".to_owned(), json!(field));
+    }
+    if let Some(detail) = detail.filter(|detail| !detail.is_empty()) {
+        data.insert("detail".to_owned(), json!(detail));
+    }
+    RpcError::new(REFUSAL_CODE, message).with_data(Value::Object(data))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RpcError {
     pub code: i32,

@@ -2271,6 +2271,133 @@ pub async fn set_session_archived(
     .await?
 }
 
+/// Queue a durable session handoff request (`handoff.request`). Creates the session metadata row
+/// (with upstream's `handoff-<id[:8]>` placeholder title) when it does not exist yet. Returns
+/// `false` when a handoff for the session is already `pending` or `running`.
+pub async fn request_session_handoff(
+    root: PathBuf,
+    session_id: String,
+    platform: String,
+) -> Result<bool, AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        let existing: Option<Option<String>> = transaction
+            .query_row(
+                "SELECT handoff_state FROM session_metadata WHERE session_id = ?1",
+                [session_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let state = match existing {
+            Some(state) => state,
+            None => {
+                let short: String = session_id.chars().take(8).collect();
+                transaction.execute(
+                    "INSERT INTO session_metadata(session_id, title) VALUES (?1, ?2)",
+                    params![session_id.as_str(), format!("handoff-{short}")],
+                )?;
+                None
+            }
+        };
+        if state
+            .as_deref()
+            .is_some_and(|value| matches!(value, "pending" | "running"))
+        {
+            transaction.commit()?;
+            return Ok(false);
+        }
+        transaction.execute(
+            "INSERT OR IGNORE INTO session_metadata(session_id) VALUES (?1)",
+            [session_id.as_str()],
+        )?;
+        transaction.execute(
+            "UPDATE session_metadata SET handoff_state = 'pending', handoff_platform = ?2, \
+             handoff_error = NULL WHERE session_id = ?1",
+            params![session_id, platform],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    })
+    .await?
+}
+
+/// Read `(state, platform, error)` of a session's handoff row, all empty when absent.
+pub async fn session_handoff_state(
+    root: PathBuf,
+    session_id: String,
+) -> Result<(String, String, String), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let db_path = root.join("sessions.sqlite3");
+        if !db_path.is_file() {
+            return Ok((String::new(), String::new(), String::new()));
+        }
+        let connection = connect_existing(&db_path)?;
+        let has_table: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_metadata')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Ok((String::new(), String::new(), String::new()));
+        }
+        let has_state: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_metadata') WHERE name='handoff_state')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_state {
+            return Ok((String::new(), String::new(), String::new()));
+        }
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = connection
+            .query_row(
+                "SELECT handoff_state, handoff_platform, handoff_error \
+                 FROM session_metadata WHERE session_id = ?1",
+                [session_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.map_or_else(
+            || (String::new(), String::new(), String::new()),
+            |(state, platform, error)| (
+                state.unwrap_or_default(),
+                platform.unwrap_or_default(),
+                error.unwrap_or_default(),
+            ),
+        ))
+    })
+    .await?
+}
+
+/// Fail a not-yet-claimed (`pending`) handoff, compare-and-swapping against the watcher.
+pub async fn fail_session_handoff(
+    root: PathBuf,
+    session_id: String,
+    error: String,
+) -> Result<bool, AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let db_path = root.join("sessions.sqlite3");
+        if !db_path.is_file() {
+            return Ok(false);
+        }
+        let mut connection = connect(&db_path)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        let changed = transaction.execute(
+            "UPDATE session_metadata SET handoff_state = 'failed', handoff_error = ?2 \
+             WHERE session_id = ?1 AND handoff_state = 'pending'",
+            params![session_id, error],
+        )?;
+        transaction.commit()?;
+        Ok(changed > 0)
+    })
+    .await?
+}
+
 /// Update the durable hidden flag on a session + its compression lineage.
 pub async fn set_session_hidden(
     root: PathBuf,

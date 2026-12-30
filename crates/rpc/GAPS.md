@@ -5,7 +5,8 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
 `methods_session.py`, `methods_session_interrupt.py`, `methods_prompt.py`,
 `event_replay.py`, `contracts/registry.py`, `contracts/liveness.py`,
 `contracts/events.py` and `contracts/sessions.py`.
-See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice notes.
+See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md`, `docs/parity/RPC_REMAINING_SLICE2_PARITY.md`
+and `docs/parity/RPC_REMAINING_SLICE3_PARITY.md` for the slice notes.
 
 ## Implemented wire/transport core
 
@@ -92,6 +93,20 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   `model.save_key`/`model.disconnect` (profile `.env` + auth store clearing), `browser.manage`
   (CDP URL status/connect/disconnect seam), and `client.activity` (validated report accepted
   without presence storage; `client.capabilities.client_activity` stays false).
+- Slice 3 bounded local/seam surfaces (see `docs/parity/RPC_REMAINING_SLICE3_PARITY.md`):
+  canonical session extras `session.info`, `session.transcript`, `session.context_breakdown`,
+  `session.account_usage`, `session.export`, `session.save`, `session.prune`, `session.detach`,
+  `session.automation`, `terminal.resize`, `rollback.session_diff`, `clarify.respond`,
+  `command.observe`; activity `message.react`, `insights.get`; profiles `profiles.create`,
+  `profiles.describe`, `profiles.configure`, `profiles.get_asset`, `profiles.set_asset`;
+  tools/config/CLI `tools.show`, `tools.configure`, `reload.env`, `reload.mcp`,
+  `llm.oneshot`, `cli.exec`, `agents.list`; free tier `free_tier.status`/`provision`/
+  `ack_notice`/`claim_nudge`/`challenge_result` (plus `billing.state` local override when a
+  guest trial is active); shared metrics `shared_metrics.status`/`set`/`slash_command`/
+  `startup_latency`/`update_run`/`desktop_feature_use`/`desktop_friction`/`desktop_onboarding`/
+  `desktop_dislike`/`desktop_daily`/`desktop_long_frames`; host `system.battery`,
+  `diagnostics.share_nous`; delegation/handoff `delegation.status`, `delegation.pause`,
+  `handoff.request`, `handoff.state`, `handoff.fail`; image `image.generate`, `image.render`.
 - Background subagent methods (`subagent.list`/`roster`/`tail`/`steer`/
   `interrupt`/`continue`): live registry snapshots plus persisted SQLite status
   records, bounded transcript tails, steering queues and hard interrupts,
@@ -130,15 +145,14 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   `hermes-tools::Tools` and the profile system prompt/tool pin helpers.
 
 - **Parity audit**: the pinned upstream `tui_gateway` handlers/contracts expose
-  294 contract-declared method names (the generated `rpc_methods.tsv` only
-  captures 148 static `@method(...)` decorators). This crate implements 192 of
-  those upstream names (104 from the core/extended slices plus 88 from slice 2)
-  plus port extensions (`gateway.ping`, `session.fork`, `session.mutate`,
-  `session.stats`, `subagent.continue`, `mcp.interactive.*`,
-  `groups.authority.claim`, `groups.driver`). The remaining 102 contract-listed
-  names are listed below; inventory row statuses are tracked in
-  `PORT_SPEC/inventory/rpc_methods.tsv` (PORT_SPEC edits were intentionally
-  deferred for slice 2).
+  294 contract-declared method names (excluding the `plugin.{plugin_id}.{name}`
+  namespace pattern; the generated `rpc_methods.tsv` only captures 148 static
+  `@method(...)` decorators). This crate implements 258 of those upstream names
+  (206 before slice 3 plus 52 from slice 3) plus port extensions (`gateway.ping`,
+  `session.fork`, `session.stats`, `subagent.continue`, `mcp.interactive.*`,
+  `groups.driver`). The remaining 36 contract-listed names are listed below;
+  inventory row statuses are tracked in `PORT_SPEC/inventory/rpc_methods.tsv`
+  (PORT_SPEC edits were intentionally deferred for slice 3).
 
 ## Behavioral gaps within implemented methods
 
@@ -268,10 +282,11 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   upstream's full rendered `/status` (egress, project info, billing, host
   details, goals/loops sections) is not ported. `config.show`
   renders the model/agent/environment sections from the profile config with a
-  masked API key; `profiles.list` lists the launch state root only (no
-  cross-profile previews/install id/avatar/ui_meta); `model.options` reports a
-  static provider catalog with env-credential auth flags and does not probe
-  live model catalogs or pricing.
+  masked API key; `profiles.list` lists the launch state root only (cross-profile
+  previews and install id remain simplified; `ui_meta`, `_ui_meta_revisions` and
+  `has_avatar` are now projected by the slice 3 profile helpers); `model.options`
+  reports a static provider catalog with env-credential auth flags and does not
+  probe live model catalogs or pricing.
 - `tools.list`/`toolsets.list` report the port's registry toolsets and
   `platform_toolsets` enable state, not deferred `tool_search` or MCP/plugin
   tools. `skills.manage` supports `list` and `inspect` from the profile skills
@@ -416,36 +431,120 @@ See `docs/parity/RPC_EXTENDED_METHODS_PARITY.md` for the extended-method slice n
   probe or browser launch. `client.activity` validates the report shape and returns
   `{}` without storing presence (capability remains `client_activity: false`).
 
+## Slice 3 bounded implementation notes
+
+- **Canonical session extras** (`crates/rpc/src/session_ops.rs`, `session_export.rs`):
+  `session.info` projects the canonical inventory (source/provider/model/lazy/profile
+  identity/cwd/title/archived/times/reasoning/tools/skills/MCP status/version/branch/
+  enabled toolsets/tool count); project refs, release dates, update notices, prompt-cache
+  clock and credential hints remain simplified/empty. `session.transcript` pages durable
+  active rows over the compression lineage (`limit` 1..500, oldest/latest order, bound
+  cursor to session/child/order, 2 MiB page shaping, live-seed fallback, subagent child
+  availability/running from the registry or persisted status records); compaction handoff
+  rows are not re-inserted, `reset` is always false, cursor durability is offset-based
+  per process, and tool rows keep bounded context/args rather than upstream's full
+  display projection. `session.context_breakdown` uses the shared local context
+  estimator without live-agent `context_files` or prompt-cache window; `session.account_usage`
+  returns empty plan lines and `nous_route` without portal usage bars. `session.export`/
+  `session.save` share `hermes_tools::session_export` with CLI `/save` (JSON/Markdown/HTML,
+  redaction, 16 MiB cap, atomic no-clobber save under `<profile>/sessions/saved`).
+  `session.prune` maps the supported `DashboardPruneQuery` filters and never-active empty
+  session deletion; `lineage_tips_only` is rejected as unsupported, live-session retirement
+  and routing/media cleanup are not performed. `session.detach` removes only the matching
+  connection subscription (no idle row completion/orphan-close timer); stale/foreign
+  subscription ids answer `detached:false`. `session.automation` runs the persisted
+  goal/loop/heartbeat managers (`evaluate_after_turn` and `command` fail closed in the
+  result `error` field; viewer-driven ownership fencing is absent). `terminal.resize` stores
+  per-session `cols`. `rollback.session_diff` wraps `CheckpointManager.session_diff` with a
+  4 MiB line-bounded body. `clarify.respond` resolves an open clarify request by id for
+  the session (empty answer skipped); execution generation is type-checked but not fenced.
+  `command.observe` validates recognized built-ins/extra command names, skips running-turn
+  escape hatches, and fires `pre_command` in the session's profile (awaited in-process;
+  plugin/skill command discovery is bounded).
+- **Activity** (`crates/rpc/src/reactions.rs`, `insights.rs`): `message.react` stores
+  Tapback-style reactions through `hermes_sqlite::set_message_reaction` (row id or newest
+  role, clear/retract, author checks, upstream error codes). `insights.get` summarizes
+  `hermes_sqlite::insights_report` over the last `days` (0..3650).
+- **Profiles** (`crates/rpc/src/profiles_admin.rs`): `profiles.create` creates profiles
+  through `hermes_config::Profiles::create_with` (clone/source resolution, raw config refs
+  preserved, best-effort env/auth mirroring, model pin, optional receipt; alias creation
+  and full provision receipt parity are simplified). `profiles.describe` lists soul,
+  model pin, installed skills, configurable toolsets and MCP server enable/transport state.
+  `profiles.configure` applies independent sections: `ui_meta` merge with 64 KiB cap and
+  per-key CAS revisions in `profile.yaml`, SOUL/description/model pin, toolsets pin
+  (`platform_toolsets.cli`), disabled skills and MCP toggles copying missing launch servers
+  verbatim; `--ignore-user-config` refuses with `5064`. The model-selection guard
+  (`confirm_expensive_model`/`confirm_required`) is not ported and `profile.yaml` writes
+  normalize YAML formatting.
+- **Tools/config/CLI** (`crates/rpc/src/tools_ops.rs`, `cli_ops.rs`, `side_agent.rs`,
+  `shell.rs`, `backend.rs`): `tools.show` groups the enabled port registry tool definitions
+  by toolset (workspace-gated tools use the session/default cwd; deferred `tool_search`,
+  MCP and plugin definitions are absent). `tools.configure` persists toolset pins and
+  `mcp_servers.<server>.tools.exclude` edits and reports `changed`/`unknown`/
+  `missing_servers`/`reset`/`info`; it does not rebuild a resident agent. `reload.env`
+  re-reads the profile `.env` into a per-server snapshot and reports changed keys without
+  mutating the process environment. `reload.mcp` honours the confirmation gate (persisting
+  the `always` opt-out), hashes the raw `mcp_servers` config as `loaded_rev`, reports
+  cached enabled/connected/unavailable servers and updates a live idle session's
+  `session.info` (no real MCP shutdown/rediscovery or coalescing). `llm.oneshot` renders
+  the `commit_message` template or accepts explicit instructions/input through the
+  injectable `SideAgentRunner`/`AuxiliaryTaskClient` seam (temperature/max_tokens/model
+  override are not forwarded). `cli.exec` refuses interactive argv shapes, runs an
+  injectable `CliExecutor` seam (local default resolves `HERMES_CLI_BIN`/`hermes` on PATH
+  with scrubbed env, bounded timeout, trimmed output cap). `agents.list` projects
+  `TurnRunner::process_summary` (implemented by `ProfileBackend` from its process registry).
+- **Free tier** (`crates/rpc/src/free_tier.rs`): guest identity state lives in the profile
+  `auth.json` `providers.nous` block (`is_guest_state`), sign-in offer schedules in
+  `<profile>/free_tier/*.json`; provisioning/challenges route through the injectable
+  `FreeTierBackend` seam (default fails closed with no network). Status/ack/claim/challenge
+  validation and the local `billing.state` guest override are wired; install-wide offer
+  roots (vs per-profile), persistent mint-failure memo/cooldown, shared-root guest state
+  fallback and real portal minting are not ported.
+- **Shared metrics** (`crates/rpc/src/shared_metrics.rs`): raw `config.yaml`
+  `telemetry.shared_metrics.{enabled,send,offer_version}` consent with `{enabled,send,
+  decided,reask}` (`OFFER_VERSION=2`), opt-out purging of onboarding/pending receivables,
+  first-run setup event, fire-and-forget reports through an injectable
+  `SharedMetricsBackend` (default no-op), onboarding latch files and desktop daily/
+  long-frame day latches under `<profile>/telemetry/shared_metrics/`, per-day caps and
+  startup launch-id dedup. No uploader or SQLite consent-window store is ported; vocabulary
+  bucketing is bounded rather than upstream's full closed sets.
+- **Host/diagnostics** (`crates/rpc/src/host.rs`, `diagnostics.rs`): `system.battery` runs
+  an injectable `BatteryBackend` (local `pmset`/sysfs probe, fail-open category); host
+  battery scripts/types are absent. `diagnostics.share_nous` builds a force-redacted
+  bundle (`summary.txt`, bounded `error-context.txt`, up to four sanitized `client/*`
+  files) and wraps an injectable `DiagnosticsBackend` upload seam, always returning a
+  structured `{ok,...}` envelope (default fails closed with no network; no gzip/envelope
+  packaging or log collection beyond the supplied context/files).
+- **Delegation/handoff** (`crates/rpc/src/delegation_handoff.rs`, `crates/sqlite/src/lib.rs`):
+  `delegation.status` reports all live registry children plus parsed delegation limits;
+  `delegation.pause` toggles the process-local spawn-pause flag (spawn admission itself
+  still does not consult the flag). `handoff.request` validates a live idle session and a
+  locally configured/enabled platform home (no relay-fronted/platform-plugin resolution),
+  then writes durable `session_metadata.handoff_*` rows; `handoff.state` reads them and
+  `handoff.fail` compare-and-swaps only `pending -> failed` with a 500-char error bound.
+  No watcher claims/runs/completes handoffs.
+- **Image** (`crates/rpc/src/image.rs`): `image.generate` probes/runs an injectable
+  `ImageBackend` sealing onto `hermes_tools::image_generate::ImageGenerate`; local/data-URL
+  results become `image_data` within the cap (remote provider URLs are not downloaded;
+  backend failures map to `5071`). `image.render` honours `display.inline_images` and the
+  client terminal pick (`unicode` half-block cells or `kitty` virtual placements with
+  stable hashed ids, chunked APC transmits and placeholder rows), clamping previews to
+  64×16 cells; only local PNG/BMP are decoded by the built-in codec (JPEG/WebP/TIFF/GIF
+  render as `off`), and iTerm icons/placements are not emitted.
+
 ## Unported upstream methods (answer `-32601`)
 
-Inventory rows not registered by this crate (102 remaining contract-listed names):
+Inventory rows not registered by this crate (36 remaining contract-listed names, excluding the
+`plugin.{plugin_id}.{name}` namespace pattern):
 
-- **Billing / free tier**: `free_tier.ack_notice`, `free_tier.challenge_result`,
-  `free_tier.claim_nudge`, `free_tier.provision`, `free_tier.status`.
-- **Display / desktop / pets / system**: `pet.cancel`, `pet.cells`, `pet.disable`,
-  `pet.export`, `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`,
-  `pet.info`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`,
-  `pet.thumb`, `preview.restart`, `system.battery`, `diagnostics.share_nous`,
-  `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`,
-  `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`,
-  `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`,
-  `shared_metrics.set`, `shared_metrics.slash_command`,
-  `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run`.
-- **Attachments / media / input**: `image.generate`, `image.render`, `terminal.resize`.
-- **Voice / browser / shell / CLI**: `cli.exec`, `llm.oneshot`, `reload.env`,
-  `reload.mcp`, `tools.configure`, `tools.show`, `command.observe`.
-- **Sessions / prompts / handoff / projects / onboarding**:
-  `session.account_usage`, `session.automation`, `session.context_breakdown`,
-  `session.detach`, `session.export`, `session.info`, `session.prune`,
-  `session.save`, `session.transcript`, `prompt.cancel`, `prompt.receipt`,
-  `prompt.replace_queued`, `prompt.resolve_unknown`, `prompt.steer_queued`,
-  `clarify.respond`, `rollback.session_diff`, `delegation.pause`,
-  `delegation.status`, `handoff.fail`, `handoff.request`, `handoff.state`,
-  `insights.get`, `learning.delete`, `learning.detail`, `learning.edit`,
-  `learning.frames`, `message.react`, `agents.list`, `kanban.run`,
-  `inbox.list`, `inbox.read`, `a2a.forward`.
-- **Profiles / groups replication / workers**: `profiles.configure`,
-  `profiles.create`, `profiles.describe`, `profiles.get_asset`,
-  `profiles.set_asset`, `groups.demote`, `groups.promote`,
-  `groups.replica_state`, `groups.replicate`, `worker.adopt`, `worker.persist`,
-  `worker.register`.
+- **Learning / inbox / queue producers**: `learning.delete`, `learning.detail`, `learning.edit`,
+  `learning.frames`, `inbox.list`, `inbox.read`, `kanban.run`, `a2a.forward`.
+- **Prompt admission controls**: `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`,
+  `prompt.resolve_unknown`, `prompt.steer_queued` (the existing `prompt.submit` response shape
+  `{"status":"streaming"}` is preserved).
+- **Pets / desktop extras**: `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`,
+  `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info`,
+  `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb`,
+  `preview.restart`.
+- **Groups replication / workers**: `groups.demote`, `groups.promote`, `groups.replica_state`,
+  `groups.replicate`, `worker.adopt`, `worker.persist`, `worker.register`.

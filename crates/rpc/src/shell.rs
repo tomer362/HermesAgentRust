@@ -179,6 +179,14 @@ pub(crate) async fn shell_exec(
     }
 }
 
+pub(crate) fn agents_list(
+    runner: &dyn TurnRunner,
+    _params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    let processes = runner.process_summary().unwrap_or_default();
+    Ok(json!({"processes": processes}))
+}
+
 pub(crate) fn process_list(
     runner: &dyn TurnRunner,
     params: &Map<String, Value>,

@@ -34,7 +34,7 @@ use hermes_tools::dispatcher::platform_default_toolsets;
 use hermes_tools::terminal::background::Registry as ProcessRegistry;
 use hermes_tools::workspace::Workspace;
 use hermes_tools::{PromptIdentity, Tools, Toolset};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -194,6 +194,11 @@ pub trait TurnRunner: Send + Sync {
 
     /// Kill every background process owned by `session_id` (`process.stop`), returning the count.
     fn process_stop(&self, _session_id: &str) -> Option<usize> {
+        None
+    }
+
+    /// Registry-wide background process summary (`agents.list`).
+    fn process_summary(&self) -> Option<Vec<Value>> {
         None
     }
 }
@@ -409,6 +414,34 @@ impl TurnRunner for ProfileBackend {
 
     fn process_stop(&self, session_id: &str) -> Option<usize> {
         Some(self.processes.kill_owned_by(session_id, "process.stop"))
+    }
+
+    fn process_summary(&self) -> Option<Vec<Value>> {
+        let listed = self.processes.list();
+        let rows = listed
+            .get("processes")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(|process| {
+                        let command: String = process
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .chars()
+                            .take(80)
+                            .collect();
+                        json!({
+                            "session_id": process.get("session_id").cloned().unwrap_or(Value::Null),
+                            "command": command,
+                            "status": process.get("status").cloned().unwrap_or_else(|| json!("running")),
+                            "uptime": process.get("uptime_seconds").cloned().unwrap_or_else(|| json!(0)),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(rows)
     }
 
     async fn compress(
