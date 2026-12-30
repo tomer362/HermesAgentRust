@@ -952,7 +952,12 @@ mod tests {
             }),
         );
         let linked = installer.try_install("pyright").unwrap();
-        assert!(linked.ends_with("lsp/bin/pyright-langserver"), "{linked}");
+        assert!(
+            linked
+                .replace('\\', "/")
+                .ends_with("lsp/bin/pyright-langserver"),
+            "{linked}"
+        );
         assert!(Path::new(&linked).exists());
         // Cached result: a second call does not spawn again.
         assert_eq!(
@@ -1015,7 +1020,7 @@ mod tests {
                 env: &[(String, String)],
                 _timeout: Duration,
             ) -> CommandOutput {
-                assert!(program.ends_with("/bin/go"), "{program}");
+                assert!(program.replace('\\', "/").ends_with("/bin/go"), "{program}");
                 assert_eq!(
                     args,
                     &[
@@ -1038,7 +1043,7 @@ mod tests {
             .with_strategy(InstallStrategy::Auto);
         let installer = LspInstaller::with_runner(env, Arc::new(GoRunner));
         let path = installer.try_install("gopls").unwrap();
-        assert!(path.ends_with("lsp/bin/gopls"), "{path}");
+        assert!(path.replace('\\', "/").ends_with("lsp/bin/gopls"), "{path}");
     }
 
     #[test]
