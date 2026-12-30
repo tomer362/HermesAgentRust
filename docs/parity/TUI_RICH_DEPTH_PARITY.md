@@ -341,14 +341,69 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   `{"value":""}`. Prompt rendering/title/no-secret masking and footer hint are
   updated.
 
+### Terminal integration, OSC 7501 program status and runtime seams
+
+- `crates/tui/src/terminal.rs`: upstream `TERMINAL_MODE_RESET` sequence (DEC
+  locator, passive/SGR/urxvt/UTF-8 mouse modes, focus, bracketed paste,
+  alternate screen, kitty keyboard, modifyOtherKeys, attributes, cursor show)
+  written at startup and on exit by a `TerminalGuard` that also clears an
+  emitted program status; `TerminalDefaults` OSC 10/11 paint slots with
+  provenance-based restore (paint only `#RRGGBB`, clear when a later skin drops
+  the background, foreground painted only while a paintable background is
+  active). `theme::terminal_defaults_for` derives the paint pair from the
+  active skin's `background` and text tone (or base ink seeds), applied in the
+  main loop whenever the theme/skin changes. Pure Apple Terminal truecolor
+  policy helpers (`should_force_truecolor`,
+  `should_downgrade_apple_terminal_truecolor`, `plan_truecolor_env`;
+  `HERMES_TUI_TRUECOLOR` / `NO_COLOR` / `COLORTERM` / `FORCE_COLOR` aware) and
+  `clear_native_frame_sequence` are exposed without mutating process
+  environment (crate forbids `unsafe`, Rust 2024 `set_var` unsafe).
+- `crates/tui/src/program_status.rs`: OSC 7501 program status protocol
+  (`encode_program_status`, `PROGRAM_STATUS_CLEAR`, C0/DEL/C1 stripping,
+  whitespace collapse, 2048-byte UTF-8-safe message cap, base64 `msg=`),
+  precedence derivation (blocking approval → permission/command, clarify →
+  first unanswered question, sudo/secret/vault + `vault.save_login` → auth,
+  MCP host cards → question; then busy working; then completion outcome),
+  `completion_outcome` rules (interrupted → idle, reply-less error → error with
+  reason, partial/previewed error → done), and a debounced/deduplicated
+  `ProgramStatusTracker` (150 ms settle, injectable `now_ms`, clear once on
+  exit). `App::program_status()` feeds the tracker from the main loop, gated on
+  a TTY with `HERMES_TUI_PROGRAM_STATUS=0/false/off/no` opt-out.
+- `crates/tui/src/terminal_setup.rs` + `/terminal-setup
+  [auto|vscode|cursor|windsurf]`: VS Code/Cursor/Windsurf detection, explicit
+  cross-platform config paths (`~/Library/Application Support/...` on macOS,
+  `~/.config/...` on Linux, `%APPDATA%` on Windows), JSONC comment/trailing
+  comma stripping that preserves string literals, legacy multiline
+  `\\\r\n` binding migration to CSI-u sequences, `when`-clause overlap
+  conflict detection (global/terminal/non-overlapping/negated contexts),
+  backup-before-write, remote SSH refusal and upstream copy. The local slash
+  command emits `LocalAction::TerminalSetup`, the main loop executes it off the
+  event loop and reports the result/restart hint as a system notice. Startup
+  parity hints (IDE setup pending, Apple Terminal, tmux, SSH with upstream
+  English copy and ordering) are appended as system lines from `main`.
+- `crates/tui/src/runtime.rs`: `ClientRuntime` pure timer seam (`now_ms`-driven
+  heartbeat 15 s, immediate-then-750 ms MCP interactive polling) replaces
+  wall-clock `Instant` bookkeeping in the main loop; deterministic unit tests
+  cover leading/trailing tick timing and backwards clocks.
+- `crates/tui/src/emoji.rs`: upstream `ensureEmojiPresentation` (VS16 after
+  text-default emoji, explicit VS15/VS16 respected, ZWJ/keycap preservation)
+  applied to markdown text before line splitting.
+- `crates/tui/src/theme.rs`: `detect_light_mode` now honors
+  `HERMES_TUI_BACKGROUND` strict 3/6-digit hex luminance (threshold 0.6),
+  treats `COLORFGBG` dark slots 0–15 as authoritative over the allow-list,
+  falls through on malformed fields, and supports an injectable allow-list via
+  `detect_light_mode_with_defaults`. `terminal_defaults_for` returns the OSC
+  11/10 paint pair for a skin/theme.
+
 ## Remaining gaps (explicitly bounded)
 
-- Full upstream theme/skin pipeline extras remain unported: OSC 10/11
-  terminal probes, truecolor forcing, terminal default painting, built-in
-  skin color derivation engine and i18n catalogs (local `tui-state.json`
-  persistence, `display.tui_theme`/`display.skin` config sync, resolved
-  profile skin YAML payloads and gateway skin colors/branding parsing are
-  implemented).
+- Full upstream theme/skin pipeline extras remain unported: live OSC 10/11
+  terminal probes with timeouts, actual truecolor env forcing / limited-palette
+  ansi256 quantization for Apple Terminal, built-in skin color derivation
+  engine and i18n catalogs (local `tui-state.json` persistence,
+  `display.tui_theme`/`display.skin` config sync, resolved profile skin YAML
+  payloads, gateway skin colors/branding parsing, OSC 10/11 default color
+  painting and pure truecolor policy/plans are implemented).
 - Dynamic catalog discovery still lacks plugin command discovery/execution
   server-side, bundles, and retired-alias handling beyond palette hiding;
   quick commands and skill bodies execute through RPC, while plugin command
@@ -356,9 +411,10 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   and branding header, not the full dynamic backend catalog; `hermes-rpc`
   `/compress` is wired through the shared manual-compress core while
   `/worktree` still has no server handler.
-- Rich markdown beyond this subset: ANSI color passthrough, emoji presentation
-  normalization, footnotes reflow, full inline image/kitty/sixel/terminal
-  graphics, file/image attachments, clipboard images and startup images.
+- Rich markdown beyond this subset: ANSI color passthrough, footnotes reflow,
+  full inline image/kitty/sixel/terminal graphics, file/image attachments,
+  clipboard images and startup images (emoji presentation normalization is
+  wired).
 - OSC 52 clipboard fallback is wired for `/copy` (when native tools fail or
   `HERMES_TUI_FORCE_OSC52=1`) and `/paste` queries OSC 52 with a bounded
   terminal response timeout; clipboard-image attachment and JSON/HTML/redact
@@ -382,7 +438,9 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   client queue only.
 - CLI entry points were inspected for profile/state conventions; the TUI
   binary gains only `--auto-resume-recent` / `--no-auto-resume-recent` (plus
-  `HERMES_TUI_AUTO_RESUME_RECENT`) for the recent-session resume toggle.
+  `HERMES_TUI_AUTO_RESUME_RECENT`) and the `HERMES_TUI_PROGRAM_STATUS` opt-out;
+  `/terminal-setup` writes IDE keybindings from inside the TUI, while startup
+  parity hints are appended as system lines rather than an activity overlay.
 - Activity chrome is a bounded braille/ASCII spinner + rotating verbs; upstream
   kaomoji faces, battery (`system.battery` RPC unported), prompt-cache timers
   and server-queued `prompt.cancel` admission rows remain unported. Statusbar
@@ -397,7 +455,14 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
 ## Verification
 
 CI needs no real terminal: `cargo test -p hermes-tui` runs the deterministic
-`App`/`TestBackend` and loopback suites; `cargo test -p hermes-rpc --test
+`App`/`TestBackend` and loopback suites; `crates/tui/tests/terminal_runtime.rs`
+covers program status derivation/encoding from App events and prompts,
+markdown emoji normalization snapshots, `/terminal-setup` local actions,
+`HERMES_TUI_BACKGROUND`/skin terminal-default paint contracts and status
+tracker frames; unit tests cover terminal mode reset/OSC 10/11 slots/truecolor
+policy, OSC 7501 encoding/control stripping/UTF-8 cap/settling, IDE keybinding
+planning/JSONC/conflicts/backups/parity hints, emoji normalization and the
+pure client runtime timers. `cargo test -p hermes-rpc --test
 session_methods --test method_coverage --test server_requests --test
 todo_projection --test subagents --test tui_completion_config` covers the RPC projections, subagent RPC controls, todo
 projection and completion/config methods.

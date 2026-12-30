@@ -358,6 +358,16 @@ impl RpcServer {
         subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
         mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
     ) -> Self {
+        Self::new_with_parts_inner(profile_root, runner, subagents, mcp_host, true)
+    }
+
+    fn new_with_parts_inner(
+        profile_root: PathBuf,
+        runner: Arc<dyn TurnRunner>,
+        subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
+        mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
+        spawn_idle_poller: bool,
+    ) -> Self {
         let inner = Arc::new(Inner {
             profile_root,
             runner,
@@ -413,7 +423,7 @@ impl RpcServer {
         });
         // One idle poller per server instance; a Weak keeps it from pinning the server after
         // tests/hosts drop every handle.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if spawn_idle_poller && let Ok(handle) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&inner);
             handle.spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(250));
@@ -438,6 +448,17 @@ impl RpcServer {
     }
 
     pub fn with_profile_backend(profile_root: PathBuf) -> Self {
+        Self::with_profile_backend_and_poller(profile_root, true)
+    }
+
+    /// Profile backend without the background idle-automation poller (deterministic driver tests
+    /// that invoke `session.automation` calls explicitly).
+    #[doc(hidden)]
+    pub fn with_profile_backend_without_idle_poller(profile_root: PathBuf) -> Self {
+        Self::with_profile_backend_and_poller(profile_root, false)
+    }
+
+    fn with_profile_backend_and_poller(profile_root: PathBuf, spawn_idle_poller: bool) -> Self {
         let slot = Arc::new(Mutex::new(None));
         let mcp_host = hermes_tools::mcp::HostInteractiveRegistry::new();
         let runner = Arc::new(
@@ -445,7 +466,7 @@ impl RpcServer {
                 .with_mcp_host(Arc::clone(&mcp_host))
                 .with_subagent_registry_slot(Arc::clone(&slot)),
         );
-        Self::new_with_parts(profile_root, runner, slot, mcp_host)
+        Self::new_with_parts_inner(profile_root, runner, slot, mcp_host, spawn_idle_poller)
     }
 
     pub fn with_fixture(profile_root: PathBuf, fixture: PathBuf) -> Self {
@@ -9053,9 +9074,11 @@ impl PromptClient for RpcPromptClient {
         } else {
             vec!["once", "session", "deny"]
         };
+        let display =
+            hermes_tools::redact::redact_approval_display(request.description, true, false);
         let params = json!({
-            "command": request.description,
-            "description": request.description,
+            "command": display.clone(),
+            "description": display,
             "choices": choices,
             "allow_session": allow_session,
             "allow_permanent": allow_permanent,

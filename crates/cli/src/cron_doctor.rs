@@ -2,8 +2,9 @@
 //!
 //! Ports the local inspection slice of upstream `hermes_cli/cron.py::cron_doctor`: last-run and
 //! delivery failures, dispatch lateness, missed fires, missing/overdue `next_run_at`, no-agent
-//! scripts without a script, script/workdir presence, invalid timezones and unusable
-//! `grace_minutes`. Gateway liveness, quota holds and incident records remain gaps.
+//! scripts without a script, script/workdir presence, invalid timezones, unusable
+//! `grace_minutes` and the cron-store write probe. Gateway liveness, quota holds and incident
+//! records remain gaps.
 
 use std::path::Path;
 
@@ -278,6 +279,16 @@ fn issues_for_job(root: &Path, job: &Value) -> Vec<String> {
 
 /// Run read-only checks. Returns true when at least one issue was found.
 pub fn doctor(root: &Path) -> Result<bool> {
+    doctor_with_store_probe(root, hermes_runtime::cron_store_health::probe_store)
+}
+
+/// Deterministic-probe variant: `probe` checks the profile's cron directory for writability.
+pub fn doctor_with_store_probe(
+    root: &Path,
+    probe: impl Fn(&Path) -> Option<String>,
+) -> Result<bool> {
+    let cron_dir = root.join("cron");
+    let store_error = probe(&cron_dir);
     let jobs = read_jobs(root)?
         .into_iter()
         .filter(|job| job.get("enabled").and_then(Value::as_bool).unwrap_or(true))
@@ -289,7 +300,7 @@ pub fn doctor(root: &Path) -> Result<bool> {
             (!issues.is_empty()).then_some((job, issues))
         })
         .collect::<Vec<_>>();
-    if findings.is_empty() {
+    if findings.is_empty() && store_error.is_none() {
         println!("✓ Cron doctor found no issues");
         if jobs.is_empty() {
             println!("  No active jobs configured.");
@@ -301,11 +312,26 @@ pub fn doctor(root: &Path) -> Result<bool> {
     let issue_count = findings
         .iter()
         .map(|(_, issues)| issues.len())
-        .sum::<usize>();
+        .sum::<usize>()
+        + usize::from(store_error.is_some());
     println!(
         "Cron doctor found {issue_count} issue(s) across {} job(s):\n",
         findings.len()
     );
+    if let Some(error) = store_error {
+        let fields = hermes_runtime::cron_store_health::report_fields(
+            &cron_dir.to_string_lossy(),
+            &error,
+            None,
+            None,
+        );
+        println!("  Cron store {} is unwritable", cron_dir.display());
+        println!("    - {error}");
+        if let Some(fix) = fields["fix"].as_str() {
+            println!("    Fix: {fix}");
+        }
+        println!();
+    }
     for (job, issues) in findings {
         let id = text(job.get("id")).unwrap_or_else(|| "?".to_owned());
         let name = text(job.get("name")).unwrap_or_else(|| "(unnamed)".to_owned());
@@ -316,4 +342,27 @@ pub fn doctor(root: &Path) -> Result<bool> {
     }
     println!("\nReview the findings above, then run `hermes cron doctor` again.");
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwritable_store_probe_is_reported_even_without_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profiles").join("coder");
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(root.join("cron/jobs.json"), "{\"jobs\":[]}\n").unwrap();
+        let found = doctor_with_store_probe(&root, |cron_dir| {
+            Some(format!(
+                "OS error 28: No space left on device ({})",
+                cron_dir.display()
+            ))
+        })
+        .unwrap();
+        assert!(found);
+        let healthy = doctor_with_store_probe(&root, |_| None).unwrap();
+        assert!(!healthy);
+    }
 }

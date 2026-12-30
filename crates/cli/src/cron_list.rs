@@ -75,16 +75,40 @@ pub fn with_jobs_lock<T>(root: &Path, f: impl FnOnce() -> Result<T>) -> Result<T
 }
 
 /// Atomically replace `cron/jobs.json` under the jobs lock (callers doing a read-modify-write
-/// wrap the whole cycle in `with_jobs_lock`; the lock is re-entrant).
+/// wrap the whole cycle in `with_jobs_lock`; the lock is re-entrant). Write failures feed the
+/// shared cron-store health tracker (unwritable detection) and a landed write clears it.
 pub fn write_jobs(root: &Path, doc: &Value) -> Result<()> {
+    use hermes_runtime::cron_store_health;
+    let cron_dir = root.join("cron");
     with_jobs_lock(root, || {
-        let path = root.join("cron/jobs.json");
-        let mut temporary = tempfile::NamedTempFile::new_in(path.parent().context("cron dir")?)?;
-        serde_json::to_writer_pretty(&mut temporary, doc)?;
-        temporary.as_file_mut().write_all(b"\n")?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&path).map_err(|error| error.error)?;
-        Ok(())
+        let write = (|| -> std::io::Result<()> {
+            let path = cron_dir.join("jobs.json");
+            let mut temporary = tempfile::NamedTempFile::new_in(&cron_dir)?;
+            serde_json::to_writer_pretty(&mut temporary, doc).map_err(std::io::Error::other)?;
+            temporary.as_file_mut().write_all(b"\n")?;
+            temporary.as_file().sync_all()?;
+            temporary.persist(&path).map_err(|error| error.error)?;
+            Ok(())
+        })();
+        match write {
+            Ok(()) => {
+                let _ = cron_store_health::note_writable(&cron_dir, cron_store_health::epoch_now());
+                Ok(())
+            }
+            Err(error) => {
+                if cron_store_health::is_unwritable_error(&error) {
+                    cron_store_health::note_write_error(
+                        &cron_dir,
+                        &error,
+                        "write",
+                        &[],
+                        cron_store_health::epoch_now(),
+                        cron_store_health::monotonic_now(),
+                    );
+                }
+                Err(error).context("write cron jobs file")
+            }
+        }
     })
 }
 

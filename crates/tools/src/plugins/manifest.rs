@@ -46,6 +46,22 @@ pub const VALID_CAPABILITIES: [&str; 10] = [
     "gateway.platform_actions",
 ];
 
+/// Deprecated config path under `plugins.entries.<id>` that still grants a capability (empty
+/// for capabilities born after the consent flow). Mirrors upstream `CAPABILITY_REGISTRY`.
+pub fn capability_legacy_path(capability: &str) -> Option<&'static [&'static str]> {
+    match capability {
+        "tools.override" => Some(&["allow_tool_override"]),
+        "llm.provider_override" => Some(&["llm", "allow_provider_override"]),
+        "llm.model_override" => Some(&["llm", "allow_model_override"]),
+        "llm.agent_id_override" => Some(&["llm", "allow_agent_id_override"]),
+        "llm.profile_override" => Some(&["llm", "allow_profile_override"]),
+        "llm.task_override" => Some(&["llm", "allow_task_override"]),
+        "llm.side_question" | "llm.session_fork" | "conversation.cards" => Some(&[]),
+        "gateway.platform_actions" => Some(&["allow_platform_actions"]),
+        _ => None,
+    }
+}
+
 const KNOWN_MANIFEST_FIELDS: &[&str] = &[
     "name",
     "version",

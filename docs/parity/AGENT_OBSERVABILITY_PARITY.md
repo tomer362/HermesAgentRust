@@ -223,3 +223,149 @@ new test relies on wall-clock sleeps for correctness.
   attached by default (NoopHooks) and API-server review summaries still log only. `turn_waits_for_
   background_work` / plugin-fork cancellation and upstream's `review.summary` TUI event are not
   ported in this slice.
+
+## Follow-up extension: health gauges, periodic OTLP export and log sinks (depth 2)
+
+Upstream sources re-read for this extension: `agent/monitoring/{cron_health,memory_health,
+gateway_health_export,otlp_exporter}.py`, `gateway/{memory_status,status,shutdown_watchdog,
+lifecycle_ledger}.py`, `hermes_logging.py`, `cron/store_health.py`, and
+`tests/monitoring/{test_cron_health_export,test_memory_health_export,test_gateway_health_export,
+test_otlp_exporter}.py`.
+
+### Cron health snapshot and execution lifecycle emission
+
+Module: `crates/runtime/src/monitoring/cron_health.rs` (re-exported from `runtime::monitoring`).
+
+- Injectable `CronHealthReader` + `build_cron_health_snapshot` port the full upstream metric
+  vocabulary with per-group panic/error fail-open: `hermes.cron.scheduler.heartbeat_age_seconds`
+  and `last_success_age_seconds` (omitted when no marker exists), `catch_up_occurrences`,
+  `jobs.enabled`, `jobs.running`, `jobs.overdue`, `store.writable` and `store.skipped_runs`.
+  Overdue detection matches `_is_overdue` / `_compute_grace_seconds`: half schedule cadence
+  clamped to 120 s..2 h for interval/cron schedules, explicit `grace_minutes` floored at 120 s,
+  tolerant 0..=1440 normalization, and naive timestamps inheriting the scheduler offset.
+- `project_execution_event` is complemented by `emit_execution_state` /
+  `emit_execution_state_with`: events go through the injected emitter and terminal statuses
+  (`completed`/`failed`/`unknown`/`cancelled`/`missed`) flush synchronously with a bounded 1 s
+  wait, matching upstream `cron_health.emit_execution_state`. The CLI scheduler now emits for
+  durable execution create/running/terminal and missed-occurrence rows.
+- Gateway host wiring (`crates/gateway/src/monitoring.rs`): `ProfileCronHealthReader` reads
+  ticker markers (`cron_ticker`), `cron/catch_up_occurrences`, `cron/jobs.json`, the durable
+  executions ledger (`inflight()`) and process-local degraded-store records; the composed snapshot
+  appends cron gauges with upstream's empty attribute maps.
+
+### Memory health gauges and `/api/status` / `/health/detailed` probes
+
+Module: `crates/runtime/src/monitoring/memory_health.rs` (re-exported from `runtime::monitoring`).
+
+- `MemoryHealthStatus` / `collect_memory_status` port `gateway/memory_status.py`: reads
+  `<home>/state/gateway.heartbeat` (RSS/swap/MemTotal/MemAvailable in MB, 150 s freshness TTL)
+  and `<home>/state/gateway.lifecycle.json` (prior unclean/OOM/watchdog/memory-starved flags and
+  opaque `boot_id`), never raising on missing/corrupt files.
+- `classify_pressure` uses the upstream absolute (64/128 MiB) and fractional (5%/15%) thresholds;
+  `previous_exit_class` preserves worst-first precedence
+  (`oom_kill_cgroup` > `watchdog_memory_starved` > `watchdog` > `oom_kill_host` > `suspected_oom`
+  > `unclean` > `none` > `unknown`). `build_memory_health_metrics` emits
+  `hermes.gateway.previous_exit` and `hermes.gateway.memory_pressure` with value 1 and the
+  bounded label attribute carrying the gateway snapshot's base resource attributes.
+- `MemoryHealthSampler` memoizes the file read for 1 s of injectable monotonic time (upstream
+  `_status_memo`); `collect_now` is the production convenience. The gateway snapshot provider
+  appends these gauges, and the dashboard `/api/status` + API-server `/health/detailed` responses
+  include the advisory `memory` block (coarse MB/enums/booleans only, not folded into readiness
+  `overall`, matching upstream `_advisory_pressure`).
+- Snapshot composition: `extend_gateway_health_snapshot` / `HealthSnapshotExtras` append
+  `hermes.gateway.background_work`, `hermes.gateway.background_delegations`, memory gauges and
+  cron gauges in upstream order with shared base attributes, and `OBSERVABLE_METRIC_NAMES` lists
+  every registered gauge (regression-tested).
+
+### Periodic OTLP/metrics export, payload depth and redaction
+
+Modules: `crates/runtime/src/monitoring/{health,otlp,otlp_http}.rs`, wired in
+`crates/gateway/src/monitoring.rs`.
+
+- `PeriodicExportState` implements the deterministic metric (`export_interval_seconds`, min 5 s)
+  and diagnostics-snapshot (`logs_export_interval_seconds`, min 5 s) deadlines with explicit
+  `now` seconds, re-baselining overruns and no sleeps. `MonitoringRuntime::tick_periodic` and
+  `PeriodicExporter` run due exports via the injected exporter/emitter/provider; panicking
+  providers/exporters stay fail-open. `MonitoringGuard` owns a bounded background
+  `PeriodicWorker` (condvar wait, 2 s bounded shutdown) for the gateway host.
+- OTLP/HTTP JSON payload depth (`otlp_http.rs`): per-signal resources
+  (`telemetry.scope` `gateway_monitoring`/`gateway_health`/`gateway_diagnostics`) and scopes
+  (`hermes.monitoring` / `hermes.gateway.health` / per-source-logger or
+  `hermes.gateway.diagnostics`), event timestamps for spans/logs, `severityText` +
+  `severityNumber` (DEBUG=5, INFO=9, WARN=13, ERROR=17, FATAL=21), zero trace/span ids + flags
+  for log records, scope grouping for logs, and bounded batch splitting
+  (`DEFAULT_MAX_BATCH_SIZE = 512`, configurable via `with_batch_size`). Every exported string
+  passes a defense-in-depth fail-closed redaction pass in addition to signal mapping redaction.
+- Warning/error log bridge: `gateway_log_event` / `emit_gateway_log_event` project
+  gateway-owned WARNING/ERROR/CRITICAL log records into content-free `gateway_diagnostic`
+  events (canonical `hermes_agent.` prefix stripping, bounded error classification, source logger
+  allowlist); `crates/gateway/src/logging.rs` calls it for every gateway log line. The diagnostic
+  log streamer carries the validated source logger as the OTLP instrumentation scope and the
+  event timestamp.
+- Logging sink parity: `crates/cli/src/logs_cmd.rs::append` now also writes WARNING+ records to
+  the fixed 2 MiB/2-backup `errors.log` sink (same format/redaction as `agent.log`, best-effort),
+  closing the cron/CLI `errors.log` gap.
+
+### Cron store health tracking and probes
+
+Modules: `crates/runtime/src/cron_store_health.rs` (re-exported from `hermes_runtime`), wired in
+`crates/cli/src/{cron_list,cron_doctor,cron_status}.rs` and `crates/tools/src/cronjob_manage.rs`.
+
+- `CronStoreHealth` ports `cron/store_health.py`'s degraded/recovered records: entry/exit
+  transition data, preserved outage start across recovery, call-site tracking, distinct
+  `(job_id, next_run_at)` skipped-run keys, `outage_covers`, `forget_stores`, end-recovery window,
+  and the cross-process `report_fields`/`notice_fields` shape (`store`, `error`, `since`, `fix`,
+  optional `skipped`). `probe_store` stages a same-size temporary payload beside `jobs.json`
+  (or its symlink target), checks `jobs.json`/`.tick.lock` writability and removes the temp file;
+  `probe_report` exposes the status/doctor view. `note_writable` clears degraded state on a
+  landed save; unwritable errno classification mirrors EPERM/EACCES/ENOSPC/EROFS/EDQUOT.
+- `cron_list::write_jobs` and the `cronjob` tool `save_store` record write failures/recovery in the
+  process-wide registry. `hermes cron doctor` reports an unwritable store (injectable
+  `doctor_with_store_probe` seam) and `hermes cron status` prints the probe warning/fix hint.
+  `build_cron_health_snapshot` exports `hermes.cron.store.writable` (0 when any tracked store is
+  degraded, host-wide) and summed `hermes.cron.store.skipped_runs`.
+
+### Deterministic tests added
+
+- `crates/runtime/src/monitoring/cron_health.rs`: full metric vocabulary/order/values, omitted
+  freshness markers, degraded store counts, per-group error/panic fail-open, overdue grace
+  boundaries (interval/cron/override/disabled/naive timestamps), terminal event emission/flush
+  and opaque job key.
+- `crates/runtime/src/monitoring/memory_health.rs`: all previous-exit precedence labels, unknown
+  without ledger, pressure tiers + stale-heartbeat unknown, malformed/OOM-scope checks, JSON
+  shape, 1 s sampler memoization.
+- `crates/runtime/src/monitoring/{health,otlp_http}.rs`: extended gauge vocabulary invariant,
+  gateway log bridge allowlist/redaction, periodic schedule due/re-baseline/no-sleep behavior,
+  interval clamping, panicking provider fail-open, OTLP per-signal resources/scopes, severity
+  numbers, event timestamps, log scope grouping, batch splitting, defense-in-depth redaction.
+- `crates/runtime/src/cron_store_health.rs`: degrade/recover/outage-window, carried start,
+  throttled dispatch probe, forget departed stores, writable probe/temp cleanup, errno
+  classification, skip-key extraction.
+- `crates/gateway/src/monitoring.rs`: snapshot provider appends cron/memory/background gauges;
+  loopback OTLP test updated for per-signal resource/scope names and memory/cron metrics.
+- `crates/cli/src/{logs_cmd,cron_doctor}.rs`: `errors.log` WARNING+ sink and injectable
+  unwritable-store doctor check.
+
+### Remaining gaps / parity notes (depth 2)
+
+- `ensure_install_id` persistence (minting and writing `monitoring.install_id` into config.yaml)
+  is still not ported; an empty id hashes as `unknown`.
+- Background work/delegation gauges are wired with an injectable host counter
+  (`snapshot_provider_with_background`) and default to 0 in the gateway startup provider because
+  the background subagent/process registries are created later in API-server state; host wiring
+  of live counts remains open.
+- OTLP wire details still differ from the vendor Python SDK: OTLP/HTTP JSON only (no protobuf or
+  gzip), no exporter retry/backoff queue, deterministic hash trace/span ids instead of random SDK
+  ids, and no periodic metric observable-gauge callback model (the port snapshots on explicit
+  interval ticks and splits batches itself).
+- `/api/status` and `/health/detailed` expose the advisory memory block, but `gateway/disk_status`
+  + the readiness `disk` probe remain unported (`disk probe not ported` detail is preserved) and
+  memory pressure is not folded into readiness status (matching upstream's advisory contract).
+- `cron/store_health` scheduler dispatch skip uses the runtime `dispatch_blocked` seam and
+  degraded/recovered metrics, but the CLI scheduler's due scan does not yet consult
+  `dispatch_blocked` before dispatch or pass due-job keys into `note_unwritable`; `skipped_runs`
+  is therefore 0 unless callers record skipped keys. `recheck_idle`/`probe_store` confirmation on
+  idle ticks and the transition listener/notice hook are not wired into the CLI tick loop.
+- Full gateway warning/error log handler attachment happens in the log writer path (sync bridge);
+  logs written directly to `gateway.log` by other writers bypass it, and the Python logging
+  filter/queue semantics are not replicated.

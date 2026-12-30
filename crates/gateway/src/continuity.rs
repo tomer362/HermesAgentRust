@@ -128,6 +128,47 @@ pub fn drain_refusal(profile_root: &Path) -> Option<Response> {
     Some(response)
 }
 
+/// Atomically write a begin-drain marker into `profile_root` (`0600` on Unix when supported by
+/// the tempfile crate) and return its payload. Re-writing refreshes `requested_at`.
+pub fn write_drain_request(
+    profile_root: &Path,
+    principal: &str,
+    suppress_notification: bool,
+) -> io::Result<Value> {
+    fs::create_dir_all(profile_root)?;
+    let payload = json!({
+        "action": "drain",
+        "requested_at": chrono::Utc::now().to_rfc3339(),
+        "principal": principal,
+        "epoch": current_instantiation_epoch(),
+        "suppress_notification": suppress_notification,
+    });
+    let mut staged = tempfile::NamedTempFile::new_in(profile_root)?;
+    serde_json::to_writer_pretty(&mut staged, &payload).map_err(io::Error::other)?;
+    staged.write_all(b"\n")?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist(profile_root.join(DRAIN_REQUEST_FILE))
+        .map_err(|error| error.error)?;
+    Ok(payload)
+}
+
+/// Remove the drain marker; returns whether one was present and removed.
+pub fn clear_drain_request(profile_root: &Path) -> bool {
+    match fs::remove_file(profile_root.join(DRAIN_REQUEST_FILE)) {
+        Ok(()) => true,
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                eprintln!(
+                    "drain-control: failed to remove {}: {error}",
+                    profile_root.join(DRAIN_REQUEST_FILE).display()
+                );
+            }
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeSession {
     pub session_key: String,

@@ -9,7 +9,7 @@
 //!   server in-process over an stdio duplex (useful without a separate daemon).
 
 use std::future::Future;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,6 +26,8 @@ use crossterm::terminal::{
 use hermes_rpc::{RpcError, RpcServer};
 use hermes_tui::app::{App, AppOptions, Effect, LocalAction, RequestTag};
 use hermes_tui::client::CLIENT_DISCONNECTED;
+use hermes_tui::program_status::{self, ProgramStatusTracker};
+use hermes_tui::runtime::{ClientRuntime, RuntimeIntervals};
 use hermes_tui::state::{self, TuiState};
 use hermes_tui::transport::StdioFrameIo;
 use hermes_tui::ui::render_app;
@@ -33,7 +35,7 @@ use hermes_tui::{
     ClientIncoming, ConnectionState, RpcClient, RpcConnection, SidecarPublisher, spawn_client,
     write_active_session_file,
 };
-use hermes_tui::{clipboard, editor};
+use hermes_tui::{clipboard, editor, terminal as terminal_mod, terminal_setup};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use serde_json::{Value, json};
@@ -43,7 +45,6 @@ type ConnectorFuture = Pin<Box<dyn Future<Output = Result<RpcConnection, String>
 type Connector = Arc<dyn Fn() -> ConnectorFuture + Send + Sync>;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 enum LoopMsg {
     Client {
@@ -272,6 +273,23 @@ fn dispatch_effects(effects: Vec<Effect>, ctx: &EffectCtx) {
                             // the ticker cannot repaint over the child process.
                             let _ = tx.send(LoopMsg::RunEditor { initial });
                         }
+                        LocalAction::TerminalSetup { target } => {
+                            let result = tokio::task::spawn_blocking(move || {
+                                terminal_setup::configure_from_env(&target)
+                            })
+                            .await;
+                            let message = match result {
+                                Ok(result) if result.success && result.requires_restart => {
+                                    format!(
+                                        "{}\nrestart the IDE terminal for the new keybindings to take effect",
+                                        result.message
+                                    )
+                                }
+                                Ok(result) => result.message,
+                                Err(error) => format!("terminal setup failed: {error}"),
+                            };
+                            let _ = tx.send(LoopMsg::LocalNotice(message));
+                        }
                         LocalAction::WriteFile { path, content } => {
                             let target = path.clone();
                             let message = match tokio::task::spawn_blocking(move || {
@@ -347,14 +365,83 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-struct TerminalGuard;
+struct TerminalGuard {
+    defaults: terminal_mod::TerminalDefaults,
+    program_status_reported: bool,
+}
+
+impl TerminalGuard {
+    fn new() -> Self {
+        Self {
+            defaults: terminal_mod::TerminalDefaults::default(),
+            program_status_reported: false,
+        }
+    }
+}
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut stdout = std::io::stdout();
+        let mut sequence = String::new();
+        if self.program_status_reported {
+            sequence.push_str(program_status::PROGRAM_STATUS_CLEAR);
+        }
+        sequence.push_str(&self.defaults.reset_sequences());
+        let _ = stdout.write_all(sequence.as_bytes());
+        let _ = stdout.flush();
         let _ = execute!(stdout, LeaveAlternateScreen, DisableBracketedPaste, Show);
     }
+}
+
+fn paint_terminal_defaults(guard: &mut TerminalGuard, app: &App) {
+    let (background, foreground) =
+        hermes_tui::theme::terminal_defaults_for(&app.theme, app.skin.as_ref());
+    let sequence = guard.defaults.paint(
+        background.as_deref().unwrap_or_default(),
+        foreground.as_deref().unwrap_or_default(),
+    );
+    if !sequence.is_empty() {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(sequence.as_bytes());
+        let _ = stdout.flush();
+    }
+}
+
+fn sync_program_status(
+    app: &App,
+    guard: &mut TerminalGuard,
+    tracker: &mut ProgramStatusTracker,
+    enabled: bool,
+    now_ms: u64,
+) {
+    if !enabled {
+        return;
+    }
+    tracker.observe(app.program_status().encode(), now_ms);
+    if let Some(sequence) = tracker.poll(now_ms) {
+        let mut stdout = std::io::stdout();
+        if stdout
+            .write_all(sequence.as_bytes())
+            .and_then(|_| stdout.flush())
+            .is_ok()
+        {
+            guard.program_status_reported = true;
+        }
+    }
+}
+
+fn program_status_enabled() -> bool {
+    let env_enabled = std::env::var("HERMES_TUI_PROGRAM_STATUS")
+        .ok()
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true);
+    env_enabled && std::io::stdout().is_terminal()
 }
 
 struct Cli {
@@ -464,7 +551,7 @@ fn usage() -> &'static str {
      HERMES_HOME or ~/.hermes (tui-state.json).\n\
      Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · Tab complete ·\n\
      Ctrl+F search · Ctrl+O models · Ctrl+X sessions · /help commands ·\n\
-     /resume sessions · Ctrl+C interrupt/clear/exit · Ctrl+D exit\n"
+     /resume sessions · /terminal-setup IDE keybindings · Ctrl+C interrupt/clear/exit · Ctrl+D exit\n"
 }
 
 fn build_connector(cli: &Cli) -> anyhow::Result<Connector> {
@@ -530,8 +617,13 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(terminal_mod::TERMINAL_MODE_RESET.as_bytes());
+        let _ = stdout.flush();
+    }
     enable_raw_mode().context("enable terminal raw mode")?;
-    let _guard = TerminalGuard;
+    let mut guard = TerminalGuard::new();
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
         .context("enter alternate screen")?;
@@ -614,6 +706,13 @@ async fn main() -> anyhow::Result<()> {
         theme_env_pinned,
         auto_resume_recent,
     });
+    for hint in terminal_setup::terminal_parity_hints_for_env() {
+        app.append_system(hint.message);
+    }
+    let mut client_runtime = ClientRuntime::with_intervals(now_ms(), RuntimeIntervals::default());
+    let mut program_status_tracker =
+        ProgramStatusTracker::new(program_status::PROGRAM_STATUS_SETTLE_MS);
+    let program_status_enabled = program_status_enabled();
     let next_conn_id = Arc::new(AtomicU64::new(1));
     let mut current_conn = 0u64;
     let mut client: Option<RpcClient> = None;
@@ -649,8 +748,6 @@ async fn main() -> anyhow::Result<()> {
 
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_heartbeat = Instant::now();
-    let mut last_mcp_poll = Instant::now() - Duration::from_millis(750);
 
     loop {
         tokio::select! {
@@ -786,19 +883,17 @@ async fn main() -> anyhow::Result<()> {
             }
             _ = ticker.tick() => {
                 let now = now_ms();
-                if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-                    last_heartbeat = Instant::now();
-                    if matches!(app.connection, ConnectionState::Connected)
-                        && let Some(active) = client.clone()
-                    {
-                        tokio::spawn(async move {
-                            let _ = active.request("gateway.ping", json!({})).await;
-                        });
-                    }
+                let tick = client_runtime.on_tick(now);
+                if tick.heartbeat
+                    && matches!(app.connection, ConnectionState::Connected)
+                    && let Some(active) = client.clone()
+                {
+                    tokio::spawn(async move {
+                        let _ = active.request("gateway.ping", json!({})).await;
+                    });
                 }
                 let mut effects = app.on_tick(now);
-                if last_mcp_poll.elapsed() >= Duration::from_millis(750) {
-                    last_mcp_poll = Instant::now();
+                if tick.mcp_poll {
                     effects.extend(app.poll_mcp_interactive());
                 }
                 if !effects.is_empty() {
@@ -814,6 +909,15 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        let now = now_ms();
+        paint_terminal_defaults(&mut guard, &app);
+        sync_program_status(
+            &app,
+            &mut guard,
+            &mut program_status_tracker,
+            program_status_enabled,
+            now,
+        );
         if let Some(path) = marker_path.as_deref()
             && let Some(session_id) = app
                 .session_id

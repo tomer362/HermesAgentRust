@@ -470,8 +470,12 @@ pub fn format_approval_prompt(
                 .unwrap_or("`/deny` to cancel")
         )
     };
-    let mut text = format!("⚠️ Approval required\n\n```\n{command}\n```\n");
-    if let Some(description) = description.filter(|text| !text.trim().is_empty()) {
+    let display_command = hermes_tools::redact::redact_approval_display(command, true, false);
+    let display_description = description
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| hermes_tools::redact::redact_approval_display(text, true, false));
+    let mut text = format!("⚠️ Approval required\n\n```\n{display_command}\n```\n");
+    if let Some(description) = display_description {
         text.push_str(&format!("\nReason: {description}\n"));
     }
     if smart_denied {
@@ -1680,11 +1684,13 @@ impl ApprovalPrompt for MessagingApprovalPrompt {
                 }
             }
         };
+        let display_command =
+            hermes_tools::redact::redact_approval_display(request.description, true, false);
         let card = ApprovalCard {
             request_id: request_id.clone(),
             session_key: self.session_key.clone(),
-            command: request.description.to_owned(),
-            description: Some(request.description.to_owned()),
+            command: display_command.clone(),
+            description: Some(display_command),
             allow_once,
             allow_session,
             allow_permanent,
