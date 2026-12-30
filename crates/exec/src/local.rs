@@ -33,7 +33,7 @@ mod non_unix {
     use tokio::io::AsyncReadExt;
     use tokio::process::Command;
 
-    use super::{CommandSpec, RawOutcome, Signal, Spawned, non_unix_shell};
+    use super::{CommandSpec, RawOutcome, Spawned, non_unix_shell};
     use crate::capture::Collector;
 
     fn command(spec: &CommandSpec) -> Command {

@@ -125,7 +125,7 @@ impl ProcessProbe for SystemProcessProbe {
             let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
             let tail = &stat[stat.rfind(')')? + 1..];
             let start = tail.split_whitespace().nth(19)?;
-            return start.parse::<u64>().ok();
+            start.parse::<u64>().ok()
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         {

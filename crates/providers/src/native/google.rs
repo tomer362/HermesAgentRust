@@ -1084,7 +1084,8 @@ mod tests {
 
     #[test]
     fn metadata_project_id_lookup_uses_loopback_header_and_caches() {
-        clear_cache();
+        // Cache keys include the unique loopback metadata host; clearing the shared cache here
+        // would race parallel credential tests.
         let env = MapEnv::new(&[
             ("GCE_METADATA_HOST", "127.0.0.1:29"),
             ("GOOGLE_CLOUD_PROJECT", ""),
