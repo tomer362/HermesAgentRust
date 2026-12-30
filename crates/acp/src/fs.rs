@@ -104,7 +104,10 @@ impl FsBridge {
         let path = self.absolute_path(params, "Read")?;
         let resolved = match path.canonicalize() {
             Ok(resolved) => resolved,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.confined_missing_ancestor(&path)?;
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         if !resolved.starts_with(&self.cwd) {
@@ -153,6 +156,60 @@ impl FsBridge {
             None => String::new(),
         };
         Ok(json!({ "content": content }))
+    }
+
+    /// Decide containment for a read target that does not exist yet: its nearest existing
+    /// ancestor must canonicalize inside the session cwd and the missing tail may only contain
+    /// normal components (no `..` / root escapes). Prevents `/outside/missing` leaking an empty
+    /// success instead of a confinement error.
+    fn confined_missing_ancestor(&self, raw: &Path) -> io::Result<()> {
+        let mut ancestor = raw.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if ancestor.exists() {
+                break;
+            }
+            let Some(name) = ancestor.file_name() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Path '{}' is outside the session cwd.", raw.display()),
+                ));
+            };
+            tail.push(name.to_os_string());
+            if !ancestor.pop() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Path '{}' is outside the session cwd.", raw.display()),
+                ));
+            }
+        }
+        let canonical_ancestor = ancestor.canonicalize()?;
+        if !canonical_ancestor.starts_with(&self.cwd) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Path '{}' is outside the session cwd.", raw.display()),
+            ));
+        }
+        if !canonical_ancestor.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read target ancestor is not a directory",
+            ));
+        }
+        for component in tail.into_iter().rev() {
+            let path = Path::new(&component);
+            let mut parts = path.components();
+            match (parts.next(), parts.next()) {
+                (Some(Component::Normal(_)), None) => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("Path '{}' escapes the session cwd.", raw.display()),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resolve_write_path(&self, raw: &Path) -> io::Result<PathBuf> {
