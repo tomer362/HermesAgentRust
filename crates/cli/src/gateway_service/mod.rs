@@ -9,6 +9,7 @@
 
 pub mod cli;
 pub mod definitions;
+pub mod legacy;
 pub mod paths;
 pub mod runtime;
 pub mod supervision;
@@ -243,6 +244,8 @@ pub struct InstallOptions {
     pub force: bool,
     pub start_now: bool,
     pub start_on_login: bool,
+    /// Repoint a definition that pins another `HERMES_HOME` at this context's home.
+    pub force_unit_path: bool,
 }
 
 impl Default for InstallOptions {
@@ -251,6 +254,7 @@ impl Default for InstallOptions {
             force: false,
             start_now: true,
             start_on_login: true,
+            force_unit_path: false,
         }
     }
 }
@@ -271,12 +275,16 @@ fn refuse_foreign_definition(
     backend: ServiceBackend,
     path: &Path,
     content: &str,
+    allow_repoint: bool,
 ) -> Result<(), String> {
+    if allow_repoint {
+        return Ok(());
+    }
     if let Some(pinned) = definition_pinned_home(backend, content)
         && !same_home(&pinned, &ctx.profile_root)
     {
         return Err(format!(
-            "Refusing to modify {}: it runs HERMES_HOME={pinned}, but this profile is {}",
+            "Refusing to modify {}: it runs HERMES_HOME={pinned}, but this profile is {} (pass --force-unit-path to repoint it)",
             path.display(),
             ctx.profile_root.display()
         ));
@@ -329,7 +337,13 @@ fn launchd_plan(
     if install {
         let expected = definitions::launchd_plist(ctx);
         if let Some((path, content)) = existing_definition(ctx)? {
-            refuse_foreign_definition(ctx, ServiceBackend::Launchd, &path, &content)?;
+            refuse_foreign_definition(
+                ctx,
+                ServiceBackend::Launchd,
+                &path,
+                &content,
+                options.force_unit_path,
+            )?;
             if !options.force && content == expected {
                 return Ok(ServicePlan {
                     action: "install".to_owned(),
@@ -391,7 +405,7 @@ fn launchd_plan(
     } else {
         let mut steps = Vec::new();
         if let Some((path, content)) = existing_definition(ctx)? {
-            refuse_foreign_definition(ctx, ServiceBackend::Launchd, &path, &content)?;
+            refuse_foreign_definition(ctx, ServiceBackend::Launchd, &path, &content, false)?;
         }
         steps.push(PlanStep::run(
             "launchctl",
@@ -423,7 +437,13 @@ fn windows_plan(
     let mut steps = Vec::new();
     if install {
         if let Some((path, content)) = existing_definition(ctx)? {
-            refuse_foreign_definition(ctx, ServiceBackend::Windows, &path, &content)?;
+            refuse_foreign_definition(
+                ctx,
+                ServiceBackend::Windows,
+                &path,
+                &content,
+                options.force_unit_path,
+            )?;
             if !options.force && content == definitions::windows_vbs_script(ctx) {
                 return Ok(ServicePlan {
                     action: "install".to_owned(),
@@ -487,7 +507,7 @@ fn windows_plan(
         })
     } else {
         if let Some((path, content)) = existing_definition(ctx)? {
-            refuse_foreign_definition(ctx, ServiceBackend::Windows, &path, &content)?;
+            refuse_foreign_definition(ctx, ServiceBackend::Windows, &path, &content, false)?;
         }
         steps.push(PlanStep::run(
             "schtasks",
@@ -527,7 +547,13 @@ fn s6_plan(
     let mut steps = Vec::new();
     if install {
         if let Some((path, content)) = existing_definition(ctx)? {
-            refuse_foreign_definition(ctx, ServiceBackend::S6, &path, &content)?;
+            refuse_foreign_definition(
+                ctx,
+                ServiceBackend::S6,
+                &path,
+                &content,
+                options.force_unit_path,
+            )?;
             if !options.force && content == definitions::s6_run_script(ctx) {
                 return Ok(ServicePlan {
                     action: "install".to_owned(),
@@ -599,7 +625,7 @@ fn s6_plan(
         })
     } else {
         if let Some((path, content)) = existing_definition(ctx)? {
-            refuse_foreign_definition(ctx, ServiceBackend::S6, &path, &content)?;
+            refuse_foreign_definition(ctx, ServiceBackend::S6, &path, &content, false)?;
         }
         let service_dir_arg = service_dir.display().to_string();
         let scandir_arg = ctx.s6_scandir.display().to_string();
@@ -655,7 +681,13 @@ fn systemd_install_plan(
     let unit_path = ctx.systemd_unit_path();
     let expected = definitions::systemd_unit(ctx);
     if let Some((path, content)) = existing_definition(ctx)? {
-        refuse_foreign_definition(ctx, ServiceBackend::Systemd, &path, &content)?;
+        refuse_foreign_definition(
+            ctx,
+            ServiceBackend::Systemd,
+            &path,
+            &content,
+            options.force_unit_path,
+        )?;
         if !options.force && content == expected {
             return Ok(ServicePlan {
                 action: "install".to_owned(),
@@ -711,7 +743,7 @@ pub fn plan_uninstall(ctx: &ServiceContext) -> Result<ServicePlan, String> {
     match ctx.backend {
         ServiceBackend::Systemd => {
             if let Some((path, content)) = existing_definition(ctx)? {
-                refuse_foreign_definition(ctx, ServiceBackend::Systemd, &path, &content)?;
+                refuse_foreign_definition(ctx, ServiceBackend::Systemd, &path, &content, false)?;
             }
             let unit_path = ctx.systemd_unit_path();
             let steps = vec![
@@ -1094,6 +1126,7 @@ mod tests {
                 force: true,
                 start_now: false,
                 start_on_login: false,
+                force_unit_path: false,
             },
         )
         .unwrap();
@@ -1124,6 +1157,43 @@ mod tests {
         assert!(error.contains("/somewhere/else"), "{error}");
         let error = plan_uninstall(&ctx).unwrap_err();
         assert!(error.contains("Refusing to modify"), "{error}");
+    }
+
+    #[test]
+    fn force_unit_path_repoints_foreign_definition_while_default_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(ServiceBackend::Systemd, dir.path(), Some("coder"), false);
+        fs::create_dir_all(ctx.systemd_unit_dir()).unwrap();
+        fs::write(
+            ctx.systemd_unit_path(),
+            "[Service]\nEnvironment=\"HERMES_HOME=/somewhere/else\"\n",
+        )
+        .unwrap();
+        let error = plan_install(&ctx, InstallOptions::default()).unwrap_err();
+        assert!(error.contains("--force-unit-path"), "{error}");
+        let plan = plan_install(
+            &ctx,
+            InstallOptions {
+                force: true,
+                start_now: true,
+                start_on_login: true,
+                force_unit_path: true,
+            },
+        )
+        .unwrap();
+        let outcome = apply_plan(&plan, &FakeRunner::default()).unwrap();
+        assert!(outcome.executed >= 4);
+        let unit = fs::read_to_string(ctx.systemd_unit_path()).unwrap();
+        assert!(unit.contains("HERMES_HOME="));
+        assert!(unit.contains(&ctx.profile_home()));
+        assert!(!unit.contains("/somewhere/else"));
+        // Uninstall still refuses a foreign definition even after a previous repoint flag.
+        fs::write(
+            ctx.systemd_unit_path(),
+            "[Service]\nEnvironment=\"HERMES_HOME=/somewhere/else\"\n",
+        )
+        .unwrap();
+        assert!(plan_uninstall(&ctx).is_err());
     }
 
     #[test]
