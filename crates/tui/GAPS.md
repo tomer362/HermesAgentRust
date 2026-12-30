@@ -54,7 +54,8 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   panel with jump-to-entry, and `/keys` opens a help/keys panel.
 - **Themes / skins / branding**: local dark/light palettes plus
   `/theme [dark|light|auto]` (alias `/colors`; `HERMES_TUI_LIGHT` /
-  `HERMES_TUI_THEME` / `COLORFGBG` detection for auto), persisted in
+  `HERMES_TUI_THEME` / `HERMES_TUI_BACKGROUND` / `COLORFGBG` detection for
+  auto), persisted in
   `tui-state.json` and synced with `display.tui_theme` through `config.get/set`.
   `gateway.ready` and `skin.changed` skin payloads apply hex color tokens
   (`crates/tui/src/skin.rs`, including `light_colors`/`dark_colors` paired
@@ -62,7 +63,20 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   (transcript response label, composer prompt symbol, welcome line, help
   header) and `/skin [name]` reads/writes `display.skin` through
   `config.get/set {key:"skin"}`. Palette colors drive transcript, tool, prompt,
-  footer, picker and code highlighting styles.
+  footer, picker and code highlighting styles. Skins that author a `#RRGGBB`
+  background paint the terminal's OSC 11/10 defaults (foreground tracks the
+  skin/base text tone) and restore them on exit, alongside the full terminal
+  mode reset sequence (`crates/tui/src/terminal.rs`).
+- **Terminal status / IDE setup / hints**: OSC 7501 program status frames
+  report working, blocked (approval/clarify/auth/question with the blocking
+  prompt), done, error (reason) or idle states with a 150 ms settle to the
+  terminal, and clear on exit (`crates/tui/src/program_status.rs`, opt out with
+  `HERMES_TUI_PROGRAM_STATUS=0`). `/terminal-setup [auto|vscode|cursor|windsurf]`
+  detects VS Code/Cursor/Windsurf terminals, migrates legacy multiline
+  keybindings to CSI-u, refuses conflicting `when` contexts, backs up existing
+  `keybindings.json` and writes the cross-platform config path
+  (`crates/tui/src/terminal_setup.rs`). Startup parity hints cover pending IDE
+  setup, Apple Terminal, tmux and SSH sessions with upstream English copy.
 - **Queue / steer editing**: `/queue [list|add <text>|edit <N> <text>|remove
   <N>|move <from> <to>|clear|steer <N>]` inspects and edits the local queue;
   `/steer <message>` (and `/queue steer <N>`) sends `session.steer` while a
@@ -210,15 +224,17 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   mouse hit-testing/selection/copy, hyperlinks, focus graph, resize coalescing,
   and terminal-keyboard setup (bracketed-paste input and OSC 52 clipboard
   copy/paste fallback are wired).
-- Full theming pipeline extras: OSC 10/11 probes, truecolor forcing, terminal
-  default painting, user skin YAML engine, and i18n catalogs/locale selection.
-  Gateway skin colors/branding parsing, paired light/dark overlays, local
-  `tui-state.json` persistence and `display.tui_theme`/`display.skin` config
-  sync are wired.
+- Full theming pipeline extras: live OSC 10/11 terminal probes with timeouts,
+  actual truecolor env forcing / Apple Terminal ansi256 quantization, user skin
+  YAML engine, and i18n catalogs/locale selection. Gateway skin colors/branding
+  parsing, paired light/dark overlays, OSC 10/11 default painting with
+  restore-on-exit, pure truecolor policy/plans, local `tui-state.json`
+  persistence and `display.tui_theme`/`display.skin` config sync are wired.
 - Advanced markdown/terminal media beyond the bounded subset: ANSI color
-  passthrough, emoji presentation normalization, inline images/kitty/sixel/
+  passthrough, inline images/kitty/sixel/
   terminal graphics, file/image attachments, clipboard images, startup images;
   transcript search covers rendered entries only and panels are not scrollable.
+  Emoji presentation normalization (VS16 after text-default emoji) is wired.
 - Full slash ecosystem: plugin command discovery/execution (client handles
   `plugin` dispatch payloads, but `hermes-rpc` has no plugin-command backend),
   bundles, skills/plugins hubs, reasoning/fast controls, `/billing` / credits /

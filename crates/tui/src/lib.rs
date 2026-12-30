@@ -15,15 +15,20 @@ pub mod client;
 pub mod clipboard;
 pub mod dock;
 pub mod editor;
+pub mod emoji;
 pub mod markdown;
 pub mod marker;
 pub mod math;
 pub mod mcp_interactive;
 pub mod paste;
+pub mod program_status;
 pub mod protocol;
+pub mod runtime;
 pub mod sidecar;
 pub mod skin;
 pub mod state;
+pub mod terminal;
+pub mod terminal_setup;
 pub mod theme;
 pub mod transport;
 pub mod ui;
@@ -39,9 +44,15 @@ pub use catalog::{CompletionItem, PaletteAliases, PaletteEntry, PaletteSource, S
 pub use client::{ClientIncoming, RpcClient, RpcConnection, spawn_client};
 pub use marker::write_active_session_file;
 pub use mcp_interactive::{McpInteractiveRequest, McpInteractiveUi, parse_pending_requests};
+pub use program_status::{
+    BlockedKind, ProgramState, ProgramStatusReport, ProgramStatusTracker, TurnOutcome,
+    completion_outcome, derive_program_status, encode_program_status,
+};
+pub use runtime::{ClientRuntime, RuntimeIntervals, RuntimeTick};
 pub use sidecar::SidecarPublisher;
 pub use skin::{Skin, SkinBranding};
 pub use state::TuiState;
+pub use terminal::{TerminalDefaultSlot, TerminalDefaults};
 pub use theme::{Theme, ThemeName};
 pub use transport::{
     BoxedFrameIo, ChildStdioIo, FrameIo, StdioFrameIo, TransportError, WebSocketFrameIo,

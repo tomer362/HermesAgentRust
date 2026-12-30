@@ -24,6 +24,10 @@ use crate::paste::{
     expand_paste_tokens, insert_at_cursor, inside_span, paste_token_label, prune_tokens,
     shift_span, should_collapse_paste, strip_trailing_paste_newlines, trim_tokens,
 };
+use crate::program_status::{
+    ProgramStatusReport, TurnOutcome, blocking_status_for_prompt, completion_outcome,
+    derive_program_status, error_outcome,
+};
 use crate::protocol::{
     ApprovalPrompt, ClarifyPrompt, ClarifyQuestion, ContextUsage, ControlSnapshot,
     EventsSinceResult, GatewayEvent, SessionInfo, SessionRow, SubagentEntry, TodoSnapshot,
@@ -35,6 +39,7 @@ use crate::protocol::{
 };
 use crate::skin::{Skin, SkinBranding};
 use crate::state::{self, TuiState, UNBOUND_QUEUE_KEY};
+use crate::terminal_setup::SupportedTerminal;
 use crate::theme::{Theme, ThemeName};
 
 pub const RECOVERY_LIMIT: usize = 3;
@@ -268,6 +273,12 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         aliases: &[],
         args_hint: "",
         description: "compose the prompt in $VISUAL/$EDITOR",
+    },
+    SlashCommandDef {
+        name: "terminal-setup",
+        aliases: &[],
+        args_hint: "[auto|vscode|cursor|windsurf]",
+        description: "configure IDE terminal keybindings for multiline + undo/redo",
     },
     SlashCommandDef {
         name: "agents",
@@ -777,6 +788,7 @@ pub enum LocalAction {
     ReadClipboard,
     EditText { initial: String },
     WriteFile { path: String, content: String },
+    TerminalSetup { target: String },
     SaveState { dir: PathBuf, state: TuiState },
 }
 
@@ -1065,6 +1077,7 @@ pub struct App {
     pub(crate) reasoning_by_entry: BTreeMap<usize, String>,
     pub streaming: Option<StreamingTurn>,
     pub running: bool,
+    pub turn_outcome: Option<TurnOutcome>,
     pub usage: Option<UsageSummary>,
     pub input: String,
     pub cursor: usize,
@@ -1161,6 +1174,7 @@ impl App {
             reasoning_by_entry: BTreeMap::new(),
             streaming: None,
             running: false,
+            turn_outcome: None,
             usage: None,
             input: String::new(),
             cursor: 0,
@@ -1461,6 +1475,13 @@ impl App {
     pub fn visible_prompt(&self) -> Option<&PendingPrompt> {
         self.visible_prompt_index()
             .and_then(|idx| self.prompts.get(idx))
+    }
+
+    /// Current OSC 7501 program status derived from blocking prompts, running
+    /// turn state and the last turn outcome.
+    pub fn program_status(&self) -> ProgramStatusReport {
+        let blocking = self.visible_prompt().map(blocking_status_for_prompt);
+        derive_program_status(self.running, blocking, self.turn_outcome.as_ref())
     }
 
     pub fn is_command_name_position(&self) -> bool {
@@ -1959,6 +1980,7 @@ impl App {
 
     fn finalize_lost_turn(&mut self, reason: &str) {
         self.running = false;
+        self.turn_outcome = Some(error_outcome(Some(reason)));
         if let Some(streaming) = self.streaming.take()
             && (!streaming.text.is_empty()
                 || !streaming.tools.is_empty()
@@ -2059,6 +2081,7 @@ impl App {
             GatewayEvent::Ready { .. } | GatewayEvent::SkinChanged { .. } => Vec::new(),
             GatewayEvent::MessageStart { .. } => {
                 self.running = true;
+                self.turn_outcome = None;
                 if self.turn_started_ms.is_none() {
                     self.turn_started_ms = Some(self.now_ms);
                 }
@@ -2304,9 +2327,16 @@ impl App {
         status: &str,
         error: Option<String>,
         recoverable: bool,
-        _response_previewed: bool,
+        response_previewed: bool,
     ) -> Vec<Effect> {
         self.running = false;
+        self.turn_outcome = Some(completion_outcome(
+            false,
+            status,
+            error.as_deref(),
+            &payload_text,
+            response_previewed,
+        ));
         self.turn_started_ms = None;
         if let Some(context) = context {
             self.merge_context(context);
@@ -3906,6 +3936,7 @@ impl App {
         self.reasoning_by_entry.clear();
         self.streaming = None;
         self.running = false;
+        self.turn_outcome = None;
         self.last_seq = 0;
         self.usage = None;
         self.queued.clear();
@@ -3999,6 +4030,7 @@ impl App {
         self.reasoning_by_entry.clear();
         self.streaming = None;
         self.running = was_running;
+        self.turn_outcome = None;
         self.last_seq = 0;
         self.recovery_attempts.clear();
         self.focused_entry = None;
@@ -6639,6 +6671,20 @@ impl App {
                     return Vec::new();
                 }
                 self.open_editor_effect()
+            }
+            "terminal-setup" => {
+                let target = args.trim().to_ascii_lowercase();
+                if !target.is_empty()
+                    && target != "auto"
+                    && SupportedTerminal::parse(&target).is_none()
+                {
+                    self.append_system("usage: /terminal-setup [auto|vscode|cursor|windsurf]");
+                    return Vec::new();
+                }
+                self.set_notice("Configuring terminal keybindings…");
+                vec![Effect::Local {
+                    action: LocalAction::TerminalSetup { target },
+                }]
             }
             "agents" | "subagents" => {
                 let arg = args.trim().to_ascii_lowercase();
