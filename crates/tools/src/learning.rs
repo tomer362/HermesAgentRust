@@ -801,7 +801,7 @@ fn compute_recency(nodes: &[Value]) -> Recency {
     let known: Vec<f64> = nodes.iter().filter_map(node_ts).collect();
     let min_ts = known.iter().copied().reduce(f64::min);
     let max_ts = known.iter().copied().reduce(f64::max);
-    let timed = known.len() > 0 && max_ts.zip(min_ts).is_some_and(|(max, min)| max > min);
+    let timed = !known.is_empty() && max_ts.zip(min_ts).is_some_and(|(max, min)| max > min);
     let mut ordered: Vec<(f64, String)> = nodes
         .iter()
         .map(|node| (node_ts(node).unwrap_or(f64::INFINITY), node_id_of(node)))
@@ -882,7 +882,7 @@ fn hsl_to_rgb(h: f64, s: f64, light: f64) -> (i64, i64, i64) {
     let c = (1.0 - (2.0 * light - 1.0).abs()) * s;
     let x = c * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
     let m = light - c / 2.0;
-    let sextant = (hue / 60.0).floor().min(5.0).max(0.0) as usize;
+    let sextant = (hue / 60.0).floor().clamp(0.0, 5.0) as usize;
     let (r, g, b) = match sextant {
         0 => (c, x, 0.0),
         1 => (x, c, 0.0),
@@ -1260,9 +1260,13 @@ fn trajectory_row(buckets: &[ChartBucket], width: usize, reveal: f64) -> Vec<Val
         acc += bucket.total();
         let p = ((acc as f64 / total as f64) * (width - 1) as f64).round() as usize;
         let p = p.min(width - 1);
-        for x in last.min(p)..=last.max(p).min(width - 1) {
-            if cells[x] == " " {
-                cells[x] = "·";
+        for cell in cells
+            .iter_mut()
+            .take(last.max(p).min(width - 1) + 1)
+            .skip(last.min(p))
+        {
+            if *cell == " " {
+                *cell = "·";
             }
         }
         cells[p] = "✦";
@@ -1489,8 +1493,8 @@ fn peak_day(payload: &Value) -> Option<String> {
     for ts in nodes.iter().filter_map(node_ts) {
         let (key, label) = period(ts, "day");
         *counts.entry(key).or_insert(0) += 1;
-        if !labels.contains_key(&key) {
-            labels.insert(key, label.clone());
+        if let std::collections::btree_map::Entry::Vacant(entry) = labels.entry(key) {
+            entry.insert(label.clone());
             order.push((key, label));
         }
     }

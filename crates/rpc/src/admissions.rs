@@ -76,6 +76,7 @@ pub(crate) fn next_generation(root: &Path, session_id: &str) -> Result<i64, RpcE
 
 /// Record one `prompt.submit` admission. Returns `(row, created)`; an exact request/payload
 /// retry returns the existing row with `created = false`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_submission(
     root: &Path,
     owner_epoch: i64,
@@ -363,14 +364,8 @@ pub(crate) async fn handle(
                         .queued
                         .retain(|queued| queued.admission_id != admission_id);
                 }
-                let updated = tokio::task::spawn_blocking({
-                    let root = root.clone();
-                    let admission_id = admission_id.clone();
-                    move || cancel_queued(&root, &admission_id)
-                })
-                .await
-                .map_err(|error| RpcError::new(E_ADMISSIONS, error.to_string()))??;
-                let updated = updated.ok_or_else(|| refusal("not_found"))?;
+                let updated =
+                    cancel_queued(&root, &admission_id)?.ok_or_else(|| refusal("not_found"))?;
                 if updated.outcome.as_deref() == Some("cancelled") {
                     emit_cancelled_completion(server, &session_id, &admission_id);
                 }
@@ -391,29 +386,12 @@ pub(crate) async fn handle(
                     cancel.cancel();
                 }
             }
-            tokio::task::spawn_blocking({
-                let root = root.clone();
-                let admission_id = admission_id.clone();
-                let session_id = session_id.clone();
-                move || {
-                    let _ = settle(&root, &admission_id, "interrupted", None, None)?;
-                    if let Some(generation) = generation {
-                        let _ = settle_steers(&root, &session_id, generation, false)?;
-                    }
-                    Ok::<(), RpcError>(())
-                }
-            })
-            .await
-            .map_err(|error| RpcError::new(E_ADMISSIONS, error.to_string()))??;
-            let updated = tokio::task::spawn_blocking({
-                let root = root.clone();
-                let admission_id = admission_id.clone();
-                let instance = instance.clone();
-                move || normalized_row(&root, &admission_id, &instance)
-            })
-            .await
-            .map_err(|error| RpcError::new(E_ADMISSIONS, error.to_string()))??
-            .ok_or_else(|| refusal("not_found"))?;
+            let _ = settle(&root, &admission_id, "interrupted", None, None)?;
+            if let Some(generation) = generation {
+                let _ = settle_steers(&root, &session_id, generation, false)?;
+            }
+            let updated = normalized_row(&root, &admission_id, &instance)?
+                .ok_or_else(|| refusal("not_found"))?;
             Ok(receipt_value(&updated, epoch, false))
         }
         "prompt.resolve_unknown" => {
@@ -634,10 +612,9 @@ pub(crate) async fn handle(
                         .queued
                         .iter()
                         .position(|queued| queued.admission_id == admission_id)
+                        && let Some(old) = state.queued.remove(index)
                     {
-                        if let Some(old) = state.queued.remove(index) {
-                            peer_id = old.peer_id;
-                        }
+                        peer_id = old.peer_id;
                     }
                     state.queued.push_back(crate::server::QueuedPrompt {
                         text,

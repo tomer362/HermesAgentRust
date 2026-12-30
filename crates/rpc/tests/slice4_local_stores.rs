@@ -287,7 +287,7 @@ async fn learning_graph_frames_and_node_mutations() {
     assert_eq!(frames["frames"].as_array().unwrap().len(), 4);
     assert_eq!(frames["count"], 5);
     assert_eq!(frames["cols"], 80);
-    assert_eq!(frames["axis"]["start"].as_str().is_some(), true);
+    assert!(frames["axis"]["start"].as_str().is_some());
     assert_eq!(frames["legend"].as_array().unwrap().len(), 2);
     assert!(
         frames["summary"][0]

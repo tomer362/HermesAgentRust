@@ -5955,20 +5955,15 @@ impl RpcServer {
         }
         if !queued_ids.is_empty() || current_admission.is_some() {
             let root = self.inner.profile_root.clone();
-            let session_key = session.id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for id in queued_ids {
-                    let _ = crate::admissions::cancel_queued(&root, &id);
-                }
-                if let Some(id) = current_admission {
-                    let _ = crate::admissions::settle(&root, &id, "interrupted", None, None);
-                }
-                if let Some(generation) = current_generation {
-                    let _ =
-                        crate::admissions::settle_steers(&root, &session_key, generation, false);
-                }
-            })
-            .await;
+            for id in queued_ids {
+                let _ = crate::admissions::cancel_queued(&root, &id);
+            }
+            if let Some(id) = current_admission {
+                let _ = crate::admissions::settle(&root, &id, "interrupted", None, None);
+            }
+            if let Some(generation) = current_generation {
+                let _ = crate::admissions::settle_steers(&root, &session.id, generation, false);
+            }
         }
         if was_running {
             let _ = self
@@ -6077,20 +6072,15 @@ impl RpcServer {
         };
         if !queued_ids.is_empty() || current_admission.is_some() {
             let root = self.inner.profile_root.clone();
-            let session_key = session.id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for id in queued_ids {
-                    let _ = crate::admissions::cancel_queued(&root, &id);
-                }
-                if let Some(id) = current_admission {
-                    let _ = crate::admissions::settle(&root, &id, "interrupted", None, None);
-                }
-                if let Some(generation) = current_generation {
-                    let _ =
-                        crate::admissions::settle_steers(&root, &session_key, generation, false);
-                }
-            })
-            .await;
+            for id in queued_ids {
+                let _ = crate::admissions::cancel_queued(&root, &id);
+            }
+            if let Some(id) = current_admission {
+                let _ = crate::admissions::settle(&root, &id, "interrupted", None, None);
+            }
+            if let Some(generation) = current_generation {
+                let _ = crate::admissions::settle_steers(&root, &session.id, generation, false);
+            }
         }
         self.inner.replay.forget_session(&session.id);
         let results = self

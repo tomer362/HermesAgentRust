@@ -474,7 +474,12 @@ fn read_sheet(path: &Path) -> Option<RgbaImage> {
 }
 
 fn frame_is_blank(frame: &RgbaImage) -> bool {
-    frame.pixels().chunks_exact(4).all(|pixel| pixel[3] <= 8)
+    frame
+        .pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|pixel| pixel[3] <= 8)
 }
 
 fn raw_frames(sheet: &RgbaImage, state: &str) -> Vec<RgbaImage> {
@@ -923,8 +928,8 @@ fn thumbnail_png(
         None => None,
     }?;
     let (image, _) = image_codec::decode_image(&sheet_bytes).ok()?;
-    let width = image.width().min(THUMB_FRAME_W).max(1);
-    let height = image.height().min(THUMB_FRAME_H).max(1);
+    let width = image.width().clamp(1, THUMB_FRAME_W);
+    let height = image.height().clamp(1, THUMB_FRAME_H);
     let frame = image.crop(0, 0, width as i64, height as i64).ok()?;
     let thumb_w = THUMB_W;
     let thumb_h = ((THUMB_W as f64 * THUMB_FRAME_H as f64 / THUMB_FRAME_W as f64).round()) as u32;
@@ -1042,11 +1047,10 @@ pub(crate) async fn handle(
             if !known.is_empty()
                 && payload.get("spritesheetRevision").and_then(Value::as_str)
                     == Some(known.as_str())
+                && let Some(object) = payload.as_object_mut()
             {
-                if let Some(object) = payload.as_object_mut() {
-                    object.remove("spritesheetBase64");
-                    object.insert("spritesheetUnchanged".to_owned(), json!(true));
-                }
+                object.remove("spritesheetBase64");
+                object.insert("spritesheetUnchanged".to_owned(), json!(true));
             }
             if let Some(object) = payload.as_object_mut() {
                 object.insert("enabled".to_owned(), json!(true));
@@ -1162,35 +1166,33 @@ pub(crate) async fn handle(
                 .collect();
             let mut gallery: Vec<Value> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            if !local_only {
-                if let Ok(entries) = backend.manifest(profile_root, local_only) {
-                    for entry in entries {
-                        let Some(slug) = entry.get("slug").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let slug = slug.trim();
-                        if slug.is_empty() || !seen.insert(slug.to_owned()) {
-                            continue;
-                        }
-                        let installed_pet = installed.get(slug);
-                        let display_name = entry
-                            .get("displayName")
-                            .and_then(Value::as_str)
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or(slug);
-                        let spritesheet_url = entry
-                            .get("spritesheetUrl")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        gallery.push(json!({
-                            "slug": slug,
-                            "displayName": display_name,
-                            "installed": installed_pet.is_some(),
-                            "spritesheetUrl": spritesheet_url,
-                            "curated": spritesheet_url.contains("/curated/"),
-                            "generated": installed_pet.is_some_and(Pet::generated),
-                        }));
+            if !local_only && let Ok(entries) = backend.manifest(profile_root, local_only) {
+                for entry in entries {
+                    let Some(slug) = entry.get("slug").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let slug = slug.trim();
+                    if slug.is_empty() || !seen.insert(slug.to_owned()) {
+                        continue;
                     }
+                    let installed_pet = installed.get(slug);
+                    let display_name = entry
+                        .get("displayName")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(slug);
+                    let spritesheet_url = entry
+                        .get("spritesheetUrl")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    gallery.push(json!({
+                        "slug": slug,
+                        "displayName": display_name,
+                        "installed": installed_pet.is_some(),
+                        "spritesheetUrl": spritesheet_url,
+                        "curated": spritesheet_url.contains("/curated/"),
+                        "generated": installed_pet.is_some_and(Pet::generated),
+                    }));
                 }
             }
             for (slug, pet) in &installed {
@@ -1257,8 +1259,7 @@ pub(crate) async fn handle(
                     let directory = pets_dir(profile_root).join(&safe);
                     if directory.is_dir() {
                         let _ = fs::remove_file(thumb_path(profile_root, &safe));
-                        let removed = fs::remove_dir_all(&directory).is_ok();
-                        removed
+                        fs::remove_dir_all(&directory).is_ok()
                     } else {
                         false
                     }

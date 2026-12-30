@@ -234,8 +234,10 @@ impl WorkerProcessProbe for FakeProbe {
     }
 }
 
+type SideCall = (String, String, Option<String>, String);
+
 struct FakeSide {
-    calls: Arc<Mutex<Vec<(String, String, Option<String>, String)>>>,
+    calls: Arc<Mutex<Vec<SideCall>>>,
     reply: String,
 }
 
@@ -312,7 +314,7 @@ async fn pet_backend_gallery_generate_hatch_and_default_fail_closed() {
     assert_eq!(hatch["displayName"], "Mochi");
     assert_eq!(hatch["warnings"], json!(["preview warning"]));
     assert_eq!(hatch["pet"]["slug"], "mochi");
-    assert_eq!(hatch["pet"]["spritesheetRevision"].as_str().is_some(), true);
+    assert!(hatch["pet"]["spritesheetRevision"].as_str().is_some());
     let progress = wire.wait_event("pet.hatch.progress").await;
     assert_eq!(progress["params"]["payload"]["event"], "compose");
 
@@ -601,18 +603,20 @@ async fn preview_restart_spawns_side_agent_and_emits_progress() {
         complete["params"]["payload"]["text"],
         "restarted dev server"
     );
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0, "preview_restart");
-    assert_eq!(calls[0].1, sid);
-    assert!(calls[0].3.contains("Preview URL: http://localhost:5173"));
-    assert!(
-        calls[0]
-            .3
-            .contains("Current working directory: /tmp/preview-project")
-    );
-    assert!(calls[0].3.contains("Preview console:\nboom"));
-    assert!(calls[0].3.contains("Restart exactly the app intended"));
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "preview_restart");
+        assert_eq!(calls[0].1, sid);
+        assert!(calls[0].3.contains("Preview URL: http://localhost:5173"));
+        assert!(
+            calls[0]
+                .3
+                .contains("Current working directory: /tmp/preview-project")
+        );
+        assert!(calls[0].3.contains("Preview console:\nboom"));
+        assert!(calls[0].3.contains("Restart exactly the app intended"));
+    }
 
     let unresolved = wire
         .error(

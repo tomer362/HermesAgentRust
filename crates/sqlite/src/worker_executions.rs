@@ -200,6 +200,7 @@ fn session_generation(connection: &Connection, session_id: &str) -> Option<i64> 
 /// Register one compute execution on a session generation. Registration is idempotent for the
 /// same assignment/digest and refuses conflicting reuse, active prompt admissions or another
 /// live worker on the session.
+#[allow(clippy::too_many_arguments)]
 pub fn register_worker_execution(
     root: &Path,
     epoch: i64,
@@ -732,13 +733,12 @@ fn apply_usage(
         field("api_call_count")?
     };
     for key in ["estimated_cost_usd", "actual_cost_usd"] {
-        if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
-            if !value
+        if let Some(value) = object.get(key).filter(|value| !value.is_null())
+            && !value
                 .as_f64()
                 .is_some_and(|number| number.is_finite() && (0.0..=1e12).contains(&number))
-            {
-                return Err(WorkerError::InvalidParams);
-            }
+        {
+            return Err(WorkerError::InvalidParams);
         }
     }
     transaction.execute(
@@ -792,6 +792,7 @@ fn apply_operation(
 }
 
 /// One sequence-fenced, idempotent worker persistence receipt.
+#[allow(clippy::too_many_arguments)]
 pub fn persist_worker_operation(
     root: &Path,
     epoch: i64,
