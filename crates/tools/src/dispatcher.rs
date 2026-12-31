@@ -1279,6 +1279,9 @@ impl Tools {
     /// Attach the live background subagent registry to `delegate_task` (control actions and
     /// opt-in background dispatch). Without one, `delegate_task` keeps the synchronous joined path.
     pub fn with_subagent_registry(self, registry: Arc<BackgroundSubagentRegistry>) -> Self {
+        if let Some(host) = &self.delegation_host {
+            host.set_background_enabled(true);
+        }
         for tool in &self.tools {
             if let Tool::DelegateTask(task) = tool {
                 task.set_registry(registry.clone());

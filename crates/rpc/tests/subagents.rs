@@ -483,6 +483,110 @@ impl TurnRunner for NoticeRunner {
     }
 }
 
+struct DoneRunner;
+
+#[async_trait]
+impl BackgroundSubagentRunner for DoneRunner {
+    async fn run_child(&self, request: BackgroundRunRequest) -> Result<Value, String> {
+        request.activity.set_child_session_id("child-reentry");
+        Ok(json!({
+            "task_index": request.task_index,
+            "status": "completed",
+            "summary": "background child done",
+            "api_calls": 1,
+            "exit_reason": "completed",
+            "model": "fake-model",
+        }))
+    }
+}
+
+struct ReentryRunner {
+    registry: Arc<BackgroundSubagentRegistry>,
+    texts: Mutex<Vec<String>>,
+    runs: Mutex<usize>,
+}
+
+#[async_trait]
+impl TurnRunner for ReentryRunner {
+    async fn run(
+        &self,
+        request: TurnRunRequest,
+        _events: mpsc::Sender<TurnEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<TurnOutcome, TurnFailure> {
+        self.texts.lock().unwrap().push(request.text.clone());
+        let run = {
+            let mut runs = self.runs.lock().unwrap();
+            let current = *runs;
+            *runs += 1;
+            current
+        };
+        if run == 0 {
+            let handle = self
+                .registry
+                .dispatch(
+                    Some(request.session_id.to_string()),
+                    vec![task("reenter background child")],
+                    BackgroundDispatchOptions::default(),
+                )
+                .unwrap();
+            let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
+            let _ = self.registry.wait_for_terminal(&id).await;
+        }
+        Ok(TurnOutcome {
+            response: format!("reply-{run}"),
+            usage: TokenUsage::default(),
+            model: "fake".to_owned(),
+            provider: "fake".to_owned(),
+            transcript: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn rpc_background_subagent_completion_reenters_as_followup_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(BackgroundSubagentRegistry::new(
+        Arc::new(DoneRunner) as Arc<dyn BackgroundSubagentRunner>,
+        Arc::new(FakeClock::new(10.0)),
+        dir.path().to_path_buf(),
+    ));
+    let runner = Arc::new(ReentryRunner {
+        registry: Arc::clone(&registry),
+        texts: Mutex::new(Vec::new()),
+        runs: Mutex::new(0),
+    });
+    let server = RpcServer::new(
+        dir.path().to_path_buf(),
+        Arc::clone(&runner) as Arc<dyn TurnRunner>,
+    )
+    .with_subagent_registry(Arc::clone(&registry));
+    let mut wire = Wire::connect(server).await;
+    let created = wire
+        .result("session.create", json!({"title": "Reentry"}))
+        .await;
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let submitted = wire
+        .result(
+            "prompt.submit",
+            json!({"session_id": sid, "text": "dispatch background child"}),
+        )
+        .await;
+    assert_eq!(submitted, json!({"status": "streaming"}));
+    let first = wire.wait_completion().await;
+    assert_eq!(first["text"], json!("reply-0"));
+    let second = wire.wait_completion().await;
+    assert_eq!(second["text"], json!("reply-1"));
+    let texts = runner.texts.lock().unwrap();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[1].contains("[ASYNC DELEGATION COMPLETE")
+            && texts[1].contains("background child done"),
+        "{}",
+        texts[1]
+    );
+}
+
 #[tokio::test]
 async fn rpc_drains_completion_notices_at_admission_and_after_turns() {
     let dir = tempfile::tempdir().unwrap();

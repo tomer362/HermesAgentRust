@@ -200,3 +200,91 @@ async fn spill_files_redact_secrets_and_resume_reopens_the_same_child_session() 
     assert_eq!(redacted["results"][0]["status"], json!("completed"));
     let _: Value = redacted;
 }
+
+#[tokio::test]
+async fn worktree_isolation_creates_child_worktree_and_reports_finalize_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Hermes Tests"]);
+    git(&["config", "user.email", "hermes@example.invalid"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: parent-model\ndelegation:\n  worktree_isolation: true\n",
+    )
+    .unwrap();
+    let fixture_path = profile.join("fixture.json");
+    std::fs::write(
+        &fixture_path,
+        json!({
+            "steps": [],
+            "delegation": {"steps": [
+                {"reply": {"type": "text", "chunks": ["child done"]}}
+            ]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fixture = FixtureModel::open(&fixture_path).unwrap();
+    let host = DelegationHost::new(DelegationHostOptions {
+        profile: profile.clone(),
+        workspace_root: Some(repo.clone()),
+        workspace_state: profile.clone(),
+        toolsets: child_toolsets(&[Toolset::FILE, Toolset::DELEGATION], SubagentRole::Leaf),
+        mcp_tools: Vec::new(),
+        depth: 0,
+        parent_session_id: Some("parent-session".to_owned()),
+        parent_model: "parent-model".to_owned(),
+        parent_provider: Some("custom".to_owned()),
+        parent_base_url: String::new(),
+        parent_mode: ApiMode::ChatCompletions,
+        parent_api_key: None,
+        fixture: fixture.delegation_schedule(),
+        compaction: None,
+        approval_context: ApprovalContext::SingleQuery,
+        process_registry: None,
+    });
+    let child = host.spawn(request("sa-0-worktree", None)).await.unwrap();
+    assert!(
+        repo.join(".worktrees/subagent-sa-0-worktree").is_dir(),
+        "worktree should be created before child runs"
+    );
+    assert!(
+        std::fs::read_to_string(repo.join(".gitignore"))
+            .unwrap_or_default()
+            .contains(".worktrees/")
+    );
+    let report = host.child_worktree_report("sa-0-worktree");
+    assert_eq!(
+        report["worktree"]["branch"],
+        json!("hermes-subagent/subagent-sa-0-worktree")
+    );
+    assert_eq!(report["worktree"]["pruned"], json!(true));
+    host.release_child_worktree("sa-0-worktree");
+    drop(child);
+}
