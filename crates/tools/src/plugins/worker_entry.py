@@ -13,6 +13,8 @@ than silently pretending to work.
 from __future__ import annotations
 
 import asyncio
+import base64
+from dataclasses import dataclass, field
 import importlib
 import importlib.util
 import inspect
@@ -66,11 +68,15 @@ UNSUPPORTED_CTX_METHODS = {
     "fork_session": "the returned handle tracks a fork thread of the live session agent in the Hermes process",
     "post_card": "the card is admitted on the gateway's event loop into a session it owns",
     "apost_card": "the card is admitted on the gateway's event loop into a session it owns",
-    "set_config": "config writes are not exposed by the bounded plugin host",
 }
 SKIPPED_CTX_METHODS = {
     "register_cli_command": "`hermes <command>` subcommands are wired into the local CLI parser",
 }
+
+CONFIG_KEY_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+RESERVED_CONFIG_ROOTS = frozenset({"model", "plugins", "security", "settings"})
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.+?)```", re.DOTALL | re.IGNORECASE)
+_NOT_JSON = object()
 
 
 class PluginHostUnsupported(RuntimeError):
@@ -79,6 +85,70 @@ class PluginHostUnsupported(RuntimeError):
 
 class PluginHostError(RuntimeError):
     pass
+
+
+class PluginLlmTrustError(PermissionError):
+    """Raised when a plugin attempts an LLM override without host trust."""
+
+
+def _plugin_config_segments(key: Any) -> tuple:
+    if not isinstance(key, str):
+        raise ValueError("Expected a plugin-relative config key string")
+    segments = tuple(key.split("."))
+    invalid = not key or "/" in key or "\\" in key or segments[0].lower() in RESERVED_CONFIG_ROOTS
+    if invalid or not all(CONFIG_KEY_SEGMENT_RE.fullmatch(segment) for segment in segments):
+        raise ValueError(
+            "Expected a plugin-relative config key such as 'endpoint' or "
+            "'retry.policy'; global, cross-plugin, and traversal paths are forbidden"
+        )
+    return segments
+
+
+@dataclass
+class PluginLlmTextInput:
+    text: str
+    type: str = "text"
+
+
+@dataclass
+class PluginLlmImageInput:
+    data: Optional[bytes] = None
+    url: Optional[str] = None
+    mime_type: str = "image/png"
+    file_name: str = ""
+    type: str = "image"
+
+
+@dataclass
+class PluginLlmUsage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cost_usd: Optional[float] = None
+
+
+@dataclass
+class PluginLlmCompleteResult:
+    text: str
+    provider: str
+    model: str
+    agent_id: str
+    usage: PluginLlmUsage = field(default_factory=PluginLlmUsage)
+    audit: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PluginLlmStructuredResult:
+    text: str
+    provider: str
+    model: str
+    agent_id: str
+    usage: PluginLlmUsage = field(default_factory=PluginLlmUsage)
+    parsed: Optional[Any] = None
+    content_type: str = "text"
+    audit: Dict[str, Any] = field(default_factory=dict)
 
 
 def _bound(text: Any, limit: int = MAX_ERROR_CHARS) -> str:
@@ -183,6 +253,328 @@ class PluginState:
         self.sections: Dict[str, Dict[str, Any]] = {}
         self.section_order: List[str] = []
         self.unload: List[Callable[[], Any]] = []
+
+
+def _json_or_missing(candidate: str) -> Any:
+    try:
+        return json.loads(candidate)
+    except (TypeError, ValueError):
+        return _NOT_JSON
+
+
+def _strip_code_fences(text: str) -> str:
+    match = _JSON_FENCE_RE.search(text)
+    return match.group(1).strip() if match else text.strip()
+
+
+def _check_schema(parsed: Any, json_schema: Optional[Any]) -> None:
+    if json_schema is None:
+        return
+    try:
+        import jsonschema  # type: ignore[import-untyped]
+        jsonschema.validate(parsed, json_schema)
+    except ImportError:
+        return
+    except Exception as exc:
+        message = getattr(exc, "message", None) or str(exc)
+        raise ValueError(f"Plugin LLM structured output did not match schema: {message}") from exc
+
+
+def _whole_reply(whole: str, json_schema: Optional[Any]) -> Any:
+    try:
+        parsed = _json_or_missing(whole)
+        if parsed is not _NOT_JSON:
+            _check_schema(parsed, json_schema)
+        return parsed
+    except Exception:
+        return _NOT_JSON
+
+
+def _parse_structured_text(*, text: str, json_mode: bool, json_schema: Optional[Any]) -> tuple:
+    if not (json_mode or json_schema is not None) or not text:
+        return None, "text"
+    fenced, whole = _strip_code_fences(text), text.strip()
+    parsed = _json_or_missing(fenced)
+    if parsed is not _NOT_JSON:
+        try:
+            _check_schema(parsed, json_schema)
+            return parsed, "json"
+        except ValueError:
+            if whole == fenced or (parsed := _whole_reply(whole, json_schema)) is _NOT_JSON:
+                raise
+            return parsed, "json"
+    if whole != fenced:
+        parsed = _whole_reply(whole, json_schema)
+        if parsed is not _NOT_JSON:
+            return parsed, "json"
+    return None, "text"
+
+
+def _normalize_input_block(block: Any) -> Dict[str, Any]:
+    if isinstance(block, dict):
+        kind = block.get("type")
+        if kind == "text":
+            if not isinstance(block.get("text"), str):
+                raise ValueError("text input block requires 'text' string")
+            return {"type": "text", "text": block["text"]}
+        if kind == "image":
+            if "data" not in block and not block.get("url"):
+                raise ValueError("image input block requires 'data' bytes or 'url'")
+            return {
+                "type": "image",
+                "data": block.get("data"),
+                "url": block.get("url"),
+                "mime_type": block.get("mime_type") or "image/png",
+                "file_name": block.get("file_name") or "",
+            }
+        raise ValueError(f"Unknown input block type: {kind!r}")
+    if hasattr(block, "text") and not hasattr(block, "data") and not hasattr(block, "url"):
+        text = getattr(block, "text")
+        if not isinstance(text, str):
+            raise ValueError("text input block requires 'text' string")
+        return {"type": "text", "text": text}
+    if hasattr(block, "data") or hasattr(block, "url"):
+        data = getattr(block, "data", None)
+        url = getattr(block, "url", None)
+        if data is None and not url:
+            raise ValueError("image input block requires 'data' bytes or 'url'")
+        return {
+            "type": "image",
+            "data": data,
+            "url": url,
+            "mime_type": getattr(block, "mime_type", None) or "image/png",
+            "file_name": getattr(block, "file_name", "") or "",
+        }
+    raise ValueError(f"Unsupported input block: {type(block).__name__}")
+
+
+def _image_part(norm: Dict[str, Any]) -> Dict[str, Any]:
+    url = norm.get("url")
+    if not url:
+        data = norm.get("data") or b""
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValueError("image input 'data' must be bytes")
+        url = f"data:{norm.get('mime_type') or 'image/png'};base64,{base64.b64encode(bytes(data)).decode('ascii')}"
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def _build_structured_messages(
+    *, instructions: str, inputs: List[Any], json_mode: bool, json_schema: Optional[Any],
+    schema_name: Optional[str], system_prompt: Optional[str],
+) -> List[Dict[str, Any]]:
+    messages: List[Dict[str, Any]] = []
+    sys_parts: List[str] = [system_prompt.strip()] if isinstance(system_prompt, str) and system_prompt.strip() else []
+    if json_mode or json_schema is not None:
+        sys_parts.append(
+            "Respond with a single JSON object that matches the requested shape. "
+            "Do not include prose or markdown fences."
+        )
+    if sys_parts:
+        messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
+    header = instructions.strip()
+    if schema_name:
+        header = f"{header}\n\nSchema name: {schema_name}"
+    if json_schema is not None:
+        try:
+            schema_text = json.dumps(json_schema, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            schema_text = str(json_schema)
+        header = f"{header}\n\nJSON schema:\n{schema_text}"
+    user_parts: List[Dict[str, Any]] = [{"type": "text", "text": header}]
+    for block in inputs:
+        norm = _normalize_input_block(block)
+        user_parts.append(
+            {"type": "text", "text": norm["text"]} if norm["type"] == "text" else _image_part(norm)
+        )
+    messages.append({"role": "user", "content": user_parts})
+    return messages
+
+
+def _json_response_format(*, json_mode: bool, json_schema: Optional[Any]) -> Optional[Dict[str, Any]]:
+    if json_schema is not None:
+        schema = {"name": "plugin_structured_output", "schema": json_schema, "strict": False}
+        return {"response_format": {"type": "json_schema", "json_schema": schema}}
+    if json_mode:
+        return {"response_format": {"type": "json_object"}}
+    return None
+
+
+class RemotePluginLlm:
+    """``ctx.llm``: host-owned, trust-gated LLM access for one plugin."""
+
+    def __init__(self, ctx: "RemotePluginContext"):
+        self._ctx = ctx
+        self._plugin_key = ctx._state.plugin_key
+
+    def _call(
+        self,
+        method: str,
+        messages: List[Dict[str, Any]],
+        *,
+        extra_body: Optional[Dict[str, Any]] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+        agent_id: Optional[str] = None,
+        profile: Optional[str] = None,
+        purpose: Optional[str] = None,
+        task: Optional[str] = None,
+        schema_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "plugin": self._plugin_key,
+            "method": method,
+            "messages": _json_safe(messages),
+            "provider": provider,
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "timeout": timeout,
+            "agent_id": agent_id,
+            "profile": profile,
+            "purpose": purpose,
+            "task": task,
+        }
+        if extra_body is not None:
+            params["extra_body"] = _json_safe(extra_body)
+        if schema_name is not None:
+            params["schema_name"] = schema_name
+        wait = 125.0
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+            wait = min(610.0, float(timeout) + 5.0)
+        result = self._ctx._host_call("llm_complete", params, timeout=wait)
+        if not isinstance(result, dict):
+            raise PluginHostError("plugin LLM host returned a non-object result")
+        return result
+
+    @staticmethod
+    def _usage(data: Any) -> PluginLlmUsage:
+        if not isinstance(data, dict):
+            return PluginLlmUsage()
+        return PluginLlmUsage(
+            input_tokens=int(data.get("input_tokens") or 0),
+            output_tokens=int(data.get("output_tokens") or 0),
+            total_tokens=int(data.get("total_tokens") or 0),
+            cache_read_tokens=int(data.get("cache_read_tokens") or 0),
+            cache_write_tokens=int(data.get("cache_write_tokens") or 0),
+            cost_usd=data.get("cost_usd"),
+        )
+
+    def _result(self, result: Dict[str, Any], extra: Optional[Dict[str, Any]] = None):
+        text = result.get("text") if isinstance(result.get("text"), str) else ""
+        provider = str(result.get("provider") or "auto")
+        model = str(result.get("model") or "default")
+        agent_id = str(result.get("agent_id") or "default")
+        usage = self._usage(result.get("usage"))
+        audit = result.get("audit") if isinstance(result.get("audit"), dict) else {}
+        if extra is None:
+            return text, provider, model, agent_id, usage, audit
+        return text, provider, model, agent_id, usage, extra, audit
+
+    def complete(
+        self,
+        messages: Any,
+        *,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+        agent_id: Optional[str] = None,
+        profile: Optional[str] = None,
+        purpose: Optional[str] = None,
+        task: Optional[str] = None,
+    ) -> PluginLlmCompleteResult:
+        if not isinstance(messages, (list, tuple)):
+            raise TypeError("complete() requires a messages list")
+        result = self._call(
+            "complete",
+            list(messages),
+            provider=provider,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            agent_id=agent_id,
+            profile=profile,
+            purpose=purpose,
+            task=task,
+        )
+        text, prov, mod, agent, usage, audit = self._result(result)
+        return PluginLlmCompleteResult(
+            text=text, provider=prov, model=mod, agent_id=agent, usage=usage, audit=audit
+        )
+
+    def complete_structured(
+        self,
+        *,
+        instructions: str,
+        input: Any,
+        json_schema: Optional[Any] = None,
+        json_mode: bool = False,
+        schema_name: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+        agent_id: Optional[str] = None,
+        profile: Optional[str] = None,
+        purpose: Optional[str] = None,
+        task: Optional[str] = None,
+    ) -> PluginLlmStructuredResult:
+        if not isinstance(instructions, str) or not instructions.strip():
+            raise ValueError("complete_structured requires non-empty instructions")
+        blocks = list(input) if isinstance(input, (list, tuple)) else None
+        if not blocks:
+            raise ValueError("complete_structured requires at least one input block")
+        messages = _build_structured_messages(
+            instructions=instructions,
+            inputs=blocks,
+            json_mode=bool(json_mode),
+            json_schema=json_schema,
+            schema_name=schema_name,
+            system_prompt=system_prompt,
+        )
+        extra_body = _json_response_format(json_mode=bool(json_mode), json_schema=json_schema)
+        result = self._call(
+            "complete_structured",
+            messages,
+            extra_body=extra_body,
+            provider=provider,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            agent_id=agent_id,
+            profile=profile,
+            purpose=purpose,
+            task=task,
+            schema_name=schema_name,
+        )
+        text, prov, mod, agent, usage, audit = self._result(result)
+        parsed, content_type = _parse_structured_text(
+            text=text, json_mode=bool(json_mode), json_schema=json_schema
+        )
+        return PluginLlmStructuredResult(
+            text=text,
+            provider=prov,
+            model=mod,
+            agent_id=agent,
+            usage=usage,
+            parsed=parsed,
+            content_type=content_type,
+            audit=audit,
+        )
+
+    async def acomplete(self, messages: Any, **kwargs: Any) -> PluginLlmCompleteResult:
+        return self.complete(messages, **kwargs)
+
+    async def acomplete_structured(self, **kwargs: Any) -> PluginLlmStructuredResult:
+        return self.complete_structured(**kwargs)
 
 
 class RemotePluginContext:
@@ -303,8 +695,8 @@ class RemotePluginContext:
 
         return Registration("on_unload", getattr(callback, "__name__", "callback"), dispose)
 
-    def _host_call(self, method: str, params: Dict[str, Any]) -> Any:
-        return self._runtime.host_call(method, params)
+    def _host_call(self, method: str, params: Dict[str, Any], timeout: float = 30.0) -> Any:
+        return self._runtime.host_call(method, params, timeout=timeout)
 
     def register_middleware(self, kind: str, callback: Callable[..., Any]) -> Registration:
         if not isinstance(kind, str) or kind.strip() not in VALID_MIDDLEWARE:
@@ -499,6 +891,14 @@ class RemotePluginContext:
                 if isinstance(clean, str) and len(clean) > 512:
                     clean = clean[:512]
                 attributes[attr] = clean
+            elif isinstance(value, (dict, list, tuple)):
+                clean = _json_safe(value)
+                try:
+                    encoded = json.dumps(clean, separators=(",", ":"), ensure_ascii=False)
+                except (TypeError, ValueError):
+                    continue
+                if len(encoded) <= 16384:
+                    attributes[attr] = clean
         descriptor = {
             "kind": kind,
             "name": name,
@@ -673,12 +1073,22 @@ class RemotePluginContext:
         return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
     def get_config(self, key: str, default: Any = None) -> Any:
-        if not isinstance(key, str) or not key.strip():
-            raise self._refuse("a config lookup with an empty key")
+        _plugin_config_segments(key)
         return self._host_call(
             "get_config",
-            {"plugin": self._state.plugin_key, "key": key.strip(), "default": _json_safe(default)},
+            {"plugin": self._state.plugin_key, "key": key, "default": _json_safe(default)},
         )
+
+    def set_config(self, key: str, value: Any) -> None:
+        _plugin_config_segments(key)
+        self._host_call(
+            "set_config",
+            {"plugin": self._state.plugin_key, "key": key, "value": _json_safe(value)},
+        )
+
+    @property
+    def llm(self) -> RemotePluginLlm:
+        return RemotePluginLlm(self)
 
     def register_redaction_patterns(self, patterns: Any) -> int:
         """Additively register credential-token regexes with the host redactor."""
@@ -892,7 +1302,19 @@ class HostRuntime:
         if "error" in box and box["error"] is not None:
             error = box["error"]
             if isinstance(error, dict):
-                raise PluginHostError(str(error.get("message") or "host request failed"))
+                type_name = str(error.get("type") or "")
+                message = str(error.get("message") or "host request failed")
+                if type_name == "PluginLlmTrustError":
+                    raise PluginLlmTrustError(message)
+                if type_name == "ValueError":
+                    raise ValueError(message)
+                if type_name == "PermissionError":
+                    raise PermissionError(message)
+                if type_name == "TimeoutError":
+                    raise TimeoutError(message)
+                if type_name == "RuntimeError":
+                    raise RuntimeError(message)
+                raise PluginHostError(message)
             raise PluginHostError(str(error))
         return box.get("result")
 
@@ -1048,8 +1470,11 @@ class HostRuntime:
         attr = attr.strip()
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", module_name):
             raise ImportError(f"invalid entry point {entrypoint!r}")
-        if path.is_dir() and str(path) not in sys.path:
-            sys.path.insert(0, str(path))
+        import_root = path
+        if path.is_dir() and path.name.endswith((".dist-info", ".egg-info")):
+            import_root = path.parent
+        if import_root.is_dir() and str(import_root) not in sys.path:
+            sys.path.insert(0, str(import_root))
         module = importlib.import_module(module_name)
         if attr:
             target = getattr(module, attr)
