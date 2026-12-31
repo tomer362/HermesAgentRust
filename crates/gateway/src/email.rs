@@ -2904,6 +2904,80 @@ impl Platform for EmailPlatform {
         .await
     }
 
+    async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if images.is_empty() {
+            return SendResult::failed("no images to send", SendErrorKind::BadFormat);
+        }
+        let mut body_parts: Vec<String> = Vec::new();
+        let mut attachments: Vec<(String, Vec<u8>)> = Vec::new();
+        for (location, alt_text) in images {
+            let alt = alt_text.trim();
+            if !alt.is_empty() {
+                body_parts.push(alt.to_owned());
+            }
+            if location.starts_with("http://") || location.starts_with("https://") {
+                body_parts.push(format!("Image: {location}"));
+                continue;
+            }
+            let path_text = location.strip_prefix("file://").unwrap_or(location);
+            let path = Path::new(path_text);
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(blocked) = self.validate_outbound_media(path_text) {
+                return blocked;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let filename = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "image.png".to_owned());
+            attachments.push((filename, bytes));
+        }
+        if attachments.is_empty() && body_parts.is_empty() {
+            return SendResult::failed("no valid images in batch", SendErrorKind::BadFormat);
+        }
+        let body = body_parts.join("\n\n");
+        let result = self.send_email(chat_id, &body, None, &attachments).await;
+        if result.success {
+            return result;
+        }
+        // Fall back to per-image delivery (text/link body or individual attachments).
+        let mut delivered = false;
+        for (location, alt_text) in images {
+            let media = MediaAttachment {
+                kind: MessageType::Photo,
+                location: location.clone(),
+                mime_type: None,
+                file_name: None,
+            };
+            let alt = alt_text.trim();
+            let result = self
+                .send_media_in(
+                    chat_id,
+                    &media,
+                    (!alt.is_empty()).then_some(alt),
+                    None,
+                    metadata,
+                )
+                .await;
+            delivered |= result.success;
+        }
+        if delivered {
+            SendResult::ok(None)
+        } else {
+            result
+        }
+    }
+
     async fn chat_info(&self, chat_id: &str) -> Value {
         let subject = self
             .inner

@@ -1739,6 +1739,15 @@ impl Platform for MattermostPlatform {
             .await
     }
 
+    async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        MattermostPlatform::send_multiple_images(self, chat_id, images, metadata).await
+    }
+
     async fn chat_info(&self, chat_id: &str) -> Value {
         match self
             .api_get(&format!("channels/{}", encode_segment(chat_id)))

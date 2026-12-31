@@ -54,8 +54,10 @@ use crate::registry::{PlatformEntry, PlatformSource};
 
 mod audio;
 mod block_kit;
+mod image_batch;
 mod interactions;
 mod model_picker;
+mod progress;
 mod thread_context;
 mod vault_code;
 mod workspaces;
@@ -567,6 +569,9 @@ pub struct SlackPlatform {
     parent_cache: Mutex<HashMap<String, (String, String)>>,
     last_thread: Mutex<HashMap<String, String>>,
     status_started: Mutex<HashMap<String, Instant>>,
+    status_message_ids: Mutex<HashMap<String, String>>,
+    native_task_card_streams:
+        Mutex<HashMap<(String, String, String), Arc<progress::NativeTaskCardStream>>>,
     stop: Mutex<Option<CancellationToken>>,
     backoff_initial: Duration,
     backoff_max: Duration,
@@ -652,6 +657,8 @@ impl SlackPlatform {
             parent_cache: Mutex::default(),
             last_thread: Mutex::default(),
             status_started: Mutex::default(),
+            status_message_ids: Mutex::default(),
+            native_task_card_streams: Mutex::default(),
             stop: Mutex::default(),
             backoff_initial: Duration::from_secs(1),
             backoff_max: MAX_BACKOFF,
@@ -960,14 +967,11 @@ impl SlackPlatform {
     }
 
     fn metadata_team_id_for_chat(&self, metadata: Option<&Value>, chat_id: &str) -> String {
-        if let Some(metadata) = metadata
-            && let Some(team) = metadata
-                .get("team_id")
-                .or_else(|| metadata.get("scope_id"))
-                .and_then(Value::as_str)
-                .filter(|team| !team.is_empty())
-        {
-            return team.to_owned();
+        if metadata.is_some() {
+            let team = self.metadata_team_id(metadata);
+            if !team.is_empty() {
+                return team;
+            }
         }
         if let Some(team) = self
             .channel_teams
@@ -2774,15 +2778,36 @@ impl SlackPlatform {
     }
 
     fn metadata_team_id(&self, metadata: Option<&Value>) -> String {
+        fn first_team(value: &Value) -> Option<String> {
+            for key in [
+                "scope_id",
+                "slack_team_id",
+                "team_id",
+                "team",
+                "guild_id",
+                "workspace_id",
+            ] {
+                if let Some(found) = value.get(key) {
+                    match found {
+                        Value::String(text) if !text.trim().is_empty() => {
+                            return Some(text.trim().to_owned());
+                        }
+                        Value::Number(number) => return Some(number.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            None
+        }
         metadata
             .and_then(|value| {
-                value
-                    .get("team_id")
-                    .or_else(|| value.get("scope_id"))
-                    .and_then(Value::as_str)
+                first_team(value).or_else(|| {
+                    value
+                        .get("source")
+                        .filter(|source| source.is_object())
+                        .and_then(first_team)
+                })
             })
-            .map(str::to_owned)
-            .filter(|value| !value.is_empty())
             .or_else(|| self.bot_team_id())
             .unwrap_or_default()
     }
@@ -5969,6 +5994,7 @@ impl Platform for SlackPlatform {
             .connected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.stop_all_native_task_cards().await;
         self.seal_all_streams().await;
         self.bot
             .lock()
@@ -6149,6 +6175,15 @@ impl Platform for SlackPlatform {
     ) -> SendResult {
         self.send_media_with(chat_id, media_attachment, caption, reply_to, metadata)
             .await
+    }
+
+    async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        SlackPlatform::send_multiple_images(self, chat_id, images, metadata).await
     }
 
     async fn send_typing(&self, chat_id: &str) -> anyhow::Result<()> {

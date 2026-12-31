@@ -19,6 +19,8 @@ pub const MODEL_PICKER_MODEL_SELECT_PREFIX: &str = "model_model_select_";
 pub const MODEL_PICKER_BACK_BUTTON: &str = "model_back";
 pub const MODEL_PICKER_CANCEL_BUTTON: &str = "model_cancel";
 pub const MODEL_PICKER_CANCEL_BUTTON_MODEL: &str = "model_cancel2";
+pub const MODEL_PICKER_EXPENSIVE_CONFIRM: &str = "model_expensive_confirm";
+pub const MODEL_PICKER_EXPENSIVE_CANCEL: &str = "model_expensive_cancel";
 
 const SELECT_FIELD_LIMIT: usize = 100;
 const SELECT_PLACEHOLDER_LIMIT: usize = 150;
@@ -36,6 +38,20 @@ pub type ModelSelectedFuture = Pin<Box<dyn Future<Output = Result<String, String
 pub type ModelSelectedCallback =
     Arc<dyn Fn(String, String, String) -> ModelSelectedFuture + Send + Sync>;
 
+/// Selection warning returned by a host-provided guard (expensive model, data policy, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelWarning {
+    pub title: String,
+    pub message: String,
+}
+
+/// Warning guard callback: `(provider_slug, model_id)` -> optional confirmation warning.
+pub type ModelWarningCallback = Arc<
+    dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Option<ModelWarning>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub(super) struct ModelPickerState {
     pub providers: Vec<Value>,
@@ -47,6 +63,7 @@ pub(super) struct ModelPickerState {
     pub requester_id: Option<String>,
     pub stage: String,
     pub selected_provider_slug: String,
+    pub pending_expensive_model: String,
 }
 
 pub(super) fn is_model_picker_component(custom_id: &str) -> bool {
@@ -57,6 +74,8 @@ pub(super) fn is_model_picker_component(custom_id: &str) -> bool {
             MODEL_PICKER_BACK_BUTTON
                 | MODEL_PICKER_CANCEL_BUTTON
                 | MODEL_PICKER_CANCEL_BUTTON_MODEL
+                | MODEL_PICKER_EXPENSIVE_CONFIRM
+                | MODEL_PICKER_EXPENSIVE_CANCEL
         )
 }
 
@@ -395,6 +414,7 @@ impl DiscordPlatform {
                         .map(str::to_owned),
                     stage: "provider".to_owned(),
                     selected_provider_slug: String::new(),
+                    pending_expensive_model: String::new(),
                 };
                 let mut pickers = self
                     .model_picker_state
@@ -419,6 +439,108 @@ impl DiscordPlatform {
                 failed
             }
         }
+    }
+
+    fn expensive_confirm_components() -> Vec<Value> {
+        vec![json!({
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 4,
+                    "label": "Switch anyway",
+                    "custom_id": MODEL_PICKER_EXPENSIVE_CONFIRM,
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "Cancel",
+                    "custom_id": MODEL_PICKER_EXPENSIVE_CANCEL,
+                },
+            ],
+        })]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_model_switch(
+        &self,
+        payload: &Value,
+        id: &str,
+        token: &str,
+        custom_id: &str,
+        state: ModelPickerState,
+        model_id: String,
+        user_id: &str,
+        user_name: &str,
+        message_id: &str,
+        channel_id: &str,
+    ) -> Option<Value> {
+        let Some(callback) = state.on_model_selected.clone() else {
+            self.model_picker_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(message_id);
+            self.update_picker_callback(id, token, EXPIRED_NOTICE, Vec::new())
+                .await;
+            return None;
+        };
+        let slug = state.selected_provider_slug.clone();
+        self.model_picker_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(message_id);
+        let switching = format!("⚙ **Switching model**\nSwitching to `{model_id}`...");
+        self.update_picker_callback(id, token, &switching, Vec::new())
+            .await;
+        let outcome = callback(state.chat_id.clone(), model_id.clone(), slug.clone()).await;
+        let (success, confirmation) = match outcome {
+            Ok(confirmation) if !confirmation.starts_with("Error:") => (true, confirmation),
+            Ok(error) => (false, error),
+            Err(error) => (false, format!("Failed to switch model: {error}")),
+        };
+        let final_content = if success {
+            format!("✅ **Model switched to `{model_id}`**\n{confirmation}")
+        } else {
+            format!("❌ **Model switch failed**\n{confirmation}")
+        };
+        let application_id = payload
+            .get("application_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if application_id.is_empty() {
+            eprintln!("[discord] model picker interaction missing application_id");
+        } else {
+            let body = json!({
+                "content": final_content,
+                "components": [],
+                "allowed_mentions": {"parse": [], "replied_user": false},
+            });
+            if let Err(error) = self
+                .edit_interaction_original(application_id, token, &body)
+                .await
+            {
+                eprintln!(
+                    "[discord] model picker final edit failed: {}",
+                    super::redact(&error.to_string(), self.token())
+                );
+            }
+        }
+        let decision = json!({
+            "kind": "model_picker",
+            "custom_id": custom_id,
+            "model_id": model_id,
+            "provider_slug": slug,
+            "session_key": state.session_key,
+            "user_id": user_id,
+            "user_name": user_name,
+            "channel_id": if channel_id.is_empty() { state.chat_id.clone() } else { channel_id.to_owned() },
+            "message_id": message_id,
+            "success": success,
+            "confirmation": confirmation,
+            "authorized": true,
+        });
+        self.record_interaction_decision(decision.clone());
+        Some(decision)
     }
 
     /// Handle a model picker select/button component interaction.
@@ -463,7 +585,9 @@ impl DiscordPlatform {
         }
         if matches!(
             custom_id,
-            MODEL_PICKER_CANCEL_BUTTON | MODEL_PICKER_CANCEL_BUTTON_MODEL
+            MODEL_PICKER_CANCEL_BUTTON
+                | MODEL_PICKER_CANCEL_BUTTON_MODEL
+                | MODEL_PICKER_EXPENSIVE_CANCEL
         ) {
             self.model_picker_state
                 .lock()
@@ -472,6 +596,28 @@ impl DiscordPlatform {
             self.update_picker_callback(id, token, CANCELLED_NOTICE, Vec::new())
                 .await;
             return None;
+        }
+        if custom_id == MODEL_PICKER_EXPENSIVE_CONFIRM {
+            if state.pending_expensive_model.trim().is_empty() {
+                self.reply_picker_ephemeral(id, token, "Model selection expired.")
+                    .await;
+                return None;
+            }
+            let model_id = state.pending_expensive_model.clone();
+            return self
+                .finish_model_switch(
+                    payload,
+                    id,
+                    token,
+                    custom_id,
+                    state,
+                    model_id,
+                    user_id,
+                    user_name,
+                    &message_id,
+                    &channel_id,
+                )
+                .await;
         }
         if custom_id == MODEL_PICKER_BACK_BUTTON {
             let mut state = state;
@@ -561,72 +707,48 @@ impl DiscordPlatform {
                     .await;
                 return None;
             };
-            let Some(callback) = state.on_model_selected.clone() else {
+            let slug = state.selected_provider_slug.clone();
+            let warning_callback = self
+                .model_warning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(warning_callback) = warning_callback
+                && let Some(warning) = warning_callback(slug.clone(), model_id.clone()).await
+            {
+                let mut state = state;
+                state.pending_expensive_model = model_id;
                 self.model_picker_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&message_id);
-                self.update_picker_callback(id, token, EXPIRED_NOTICE, Vec::new())
-                    .await;
-                return None;
-            };
-            let slug = state.selected_provider_slug.clone();
-            self.model_picker_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&message_id);
-            let switching = format!("⚙ **Switching model**\nSwitching to `{model_id}`...");
-            self.update_picker_callback(id, token, &switching, Vec::new())
+                    .insert(message_id.clone(), state);
+                let content = truncate_chars(
+                    &format!("⚠ **{}**\n{}", warning.title, warning.message),
+                    2000,
+                );
+                self.update_picker_callback(
+                    id,
+                    token,
+                    &content,
+                    Self::expensive_confirm_components(),
+                )
                 .await;
-            let outcome = callback(state.chat_id.clone(), model_id.clone(), slug.clone()).await;
-            let (success, confirmation) = match outcome {
-                Ok(confirmation) if !confirmation.starts_with("Error:") => (true, confirmation),
-                Ok(error) => (false, error),
-                Err(error) => (false, format!("Failed to switch model: {error}")),
-            };
-            let final_content = if success {
-                format!("✅ **Model switched to `{model_id}`**\n{confirmation}")
-            } else {
-                format!("❌ **Model switch failed**\n{confirmation}")
-            };
-            let application_id = payload
-                .get("application_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if application_id.is_empty() {
-                eprintln!("[discord] model picker interaction missing application_id");
-            } else {
-                let body = json!({
-                    "content": final_content,
-                    "components": [],
-                    "allowed_mentions": {"parse": [], "replied_user": false},
-                });
-                if let Err(error) = self
-                    .edit_interaction_original(application_id, token, &body)
-                    .await
-                {
-                    eprintln!(
-                        "[discord] model picker final edit failed: {}",
-                        super::redact(&error.to_string(), self.token())
-                    );
-                }
+                return None;
             }
-            let decision = json!({
-                "kind": "model_picker",
-                "custom_id": custom_id,
-                "model_id": model_id,
-                "provider_slug": slug,
-                "session_key": state.session_key,
-                "user_id": user_id,
-                "user_name": user_name,
-                "channel_id": if channel_id.is_empty() { state.chat_id.clone() } else { channel_id },
-                "message_id": message_id,
-                "success": success,
-                "confirmation": confirmation,
-                "authorized": true,
-            });
-            self.record_interaction_decision(decision.clone());
-            return Some(decision);
+            return self
+                .finish_model_switch(
+                    payload,
+                    id,
+                    token,
+                    custom_id,
+                    state,
+                    model_id,
+                    user_id,
+                    user_name,
+                    &message_id,
+                    &channel_id,
+                )
+                .await;
         }
         None
     }

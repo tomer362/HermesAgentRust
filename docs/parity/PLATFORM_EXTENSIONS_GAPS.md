@@ -142,10 +142,10 @@ preserving existing text transport behavior.
   retirement lifecycle beyond the shared gateway approval registry binding
   (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); voice-channel playback/libopus loading (voice-message
   upload + ffmpeg transcode seam are ported); interaction snapshot refresh is host-provided rather
-  than an automatic config-file watcher; Discord model-picker expensive-model confirmation,
-  usage-window plan metadata beyond `model_labels`/`plan_line`, and
-  `approvals.discord_prompt_timeout` UI timers are not ported (the shared approval registry timeout
-  still retires cards).
+  than an automatic config-file watcher; Discord model-picker usage-window plan metadata beyond
+  `model_labels`/`plan_line` and `approvals.discord_prompt_timeout` UI timers are not ported (the
+  shared approval registry timeout still retires cards); expensive-model confirmation now ships
+  through the injectable `ModelWarningCallback` seam.
 - Slack: full `slack_tokens.json` metadata beyond token/team identity (upstream itself only reads
   `token`/`team_name`); voice clips are classified and cached as audio (no separate native Slack
   voice-note upload API).
@@ -308,3 +308,93 @@ See `docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md` ("Outbound delivery, dead-t
 and `hermes send` depth slice 2") for the persistent dead-target registry, silence-narration
 suppression, partial split-delivery contract, metadata-aware `send_media_in`, shared outbound
 send module and the new `hermes send` CLI command/tests.
+
+---
+
+# Platform interactivity and delivery depth slice 4 (non-Telegram + cross-platform)
+
+Bounded non-Telegram interactivity/delivery slice closing matrix picker, Discord choice-picker
+and multi-image/status/progress gaps without changing existing transports, authz, approvals or
+tests.
+
+## Implemented
+
+### Matrix reaction pickers (`crates/gateway/src/matrix/picker.rs`, `matrix.rs`)
+- `send_model_picker` renders the ten-slot numbered reaction model picker (flat provider/model
+  list capped at ten, `model_labels` row chips, provider `plan_line` headers, current model/provider,
+  provider/model emoji mapping) and `send_choice_picker` renders the twelve-slot choice picker
+  (`/reasoning`, `/fast` with `← current` markers). Both register a bounded prompt keyed by event
+  id and seed the bot's reactions.
+- Inbound `m.reaction` handling resolves pending pickers inside the prompt room: lazy expiry
+  (`with_picker_timeout`, default 300s; model expiry redacts controls and posts the `/model`
+  retry notice), allowlist authorization, optional `requester_user_id` binding, invalid-choice
+  feedback, single-claim resolution (duplicate taps cannot re-fire), model callback failures
+  reported as `Failed to switch model: ...`, choice failures as `Failed to apply selection: ...`,
+  positive confirmations posted as replies, and seeded model reactions redacted on resolution.
+- Approval reaction prompts now honor `requester_user_id` with `approval_require_sender`
+  (default true; extra boolean/string/number override) and refuse other authorized users with
+  the non-requester notice; `disconnect` clears pending picker state.
+
+### Discord interactive picker/upload depth (`discord/choice_picker.rs`, `discord/media_batch.rs`,
+`discord/model_picker.rs`)
+- `send_choice_picker` posts a flat single-select `hermes_choice_select` card (first title line,
+  body, Current description, 25-option cap, requester binding, bounded state) and
+  `handle_choice_picker_component` authorizes through the existing component gate, refuses
+  non-requesters ephemerally, stale-expires missing state with an edit, fires the async callback,
+  edits the message with the result/error and records a `choice_picker` decision.
+- Model picker optional host warning guard (`with_model_warning` + `ModelWarningCallback` /
+  `ModelWarning`): selecting a warned model renders `⚠ **title**` + message with
+  `model_expensive_confirm` ("Switch anyway") and `model_expensive_cancel` buttons; confirm
+  completes the existing switch flow and records the confirmation `custom_id`, cancel retires
+  without switching, expired confirms return the expiry ephemeral notice.
+- Native Discord multi-image upload (`Platform::send_multiple_images`): up to ten attachments per
+  multipart message (local paths validated/read with upload-size cap, remote URLs fetched through
+  the shared SSRF/policy media layer), first caption used, chunk failure falls back to per-image
+  `send_media_with`, forum parents keep per-image starter/follow-up semantics.
+
+### Slack delivery/picker depth (`slack/progress.rs`, `slack/image_batch.rs`, `slack.rs`)
+- `send_or_update_status` edits one status bubble per `(workspace, channel, thread, status_key)`
+  with bounded FIFO cache, falls back to a fresh send when the edit fails, and respects ignored
+  channels.
+- Native task-card progress (`native_task_cards_enabled` opt-in, `send_native_task_card_progress`,
+  `stop_native_task_card_progress`, `native_task_card_destination_supported`): serialized
+  per-thread `chat.startStream` (`task_display_mode=plan`, recipient team/user metadata) +
+  `chat.appendStream` with `plan_update`/`task_update` chunks (unknown statuses coerce to
+  `in_progress`, no `markdown_text` mixing), one fresh-card reopen on
+  `message_not_in_streaming_state`, `chat.stopStream` finalization, disconnect cleanup and
+  workspace-scoped keys.
+- Native multi-image batching: ten images per external-upload batch (`files.getUploadURLExternal`
+  per file + one `files.completeUploadExternal` with joined alt comments and thread anchoring),
+  refused remote links posted as text, per-image fallback on batch failure.
+- `metadata_team_id` now reads the full upstream field set (`scope_id`, `slack_team_id`,
+  `team_id`, `team`, `guild_id`, `workspace_id`, nested `source`) so workspace-scoped progress
+  and status bubbles match upstream routing.
+
+### Cross-platform + other adapters (`platform.rs`, `matrix.rs`, `email.rs`, `mattermost.rs`, `signal.rs`)
+- `Platform::send_multiple_images` default loop delivers each `(location, alt)` through
+  `send_media_in` and succeeds when at least one image lands; Mattermost and Signal delegate
+  their existing schedulers/batches; Matrix adds `(i/n)` position captions and per-image
+  delivery; Email groups local images as one multipart mail and lists URL images as body lines,
+  with per-image fallback.
+
+## Tests
+- Gateway lib suite (885 tests): Matrix reaction model/choice picker resolution, outsider/
+  non-requester/invalid/expired/duplicate refusal and reaction redaction, approval requester
+  binding; Discord choice picker refusal/callback/stale expiry/decision, expensive-warning
+  confirm/cancel/decision, 12-image Discord batching (10+2 multipart) and empty/missing guards;
+  Slack status edit/fallback/ignored-channel, native task cards (start/append/plan+task chunks,
+  seal reopen once, stop on disconnect, serialized concurrent updates, workspace isolation),
+  11-image Slack batch upload (10+1) and empty/missing guards; Matrix multi-image position
+  captions; Email loopback multi-image single multipart message.
+
+## Remaining gaps
+- Matrix: Olm/Megolm E2EE, encrypted media, cross-signing, catch-up replay windows,
+  model/choice picker opener-authority fields beyond requester/allowlist, and picker reaction
+  redaction for choice pickers (model pickers redact).
+- Discord: full approval requester-binding beyond shared registry, voice-channel playback,
+  config-file watcher for authorization refresh, and per-channel prompt/no-thread channel config.
+- Slack: full `slack_tokens.json` metadata beyond token/team identity and native Slack voice-note
+  upload; native task-card fallback text remains gateway-owned.
+- Cross-platform: channel-directory discovery/alias resolution and plugin standalone senders
+  remain open; `send_multiple_images` is not yet wired into the markdown-image extraction path
+  of turn replies.

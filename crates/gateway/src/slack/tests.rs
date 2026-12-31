@@ -2842,3 +2842,261 @@ async fn workspace_scoped_caches_isolate_same_timestamp_and_threads_across_works
     assert!(adapter.status_started.lock().unwrap().is_empty());
     let _ = fake;
 }
+
+#[tokio::test]
+async fn status_update_edits_same_bubble_and_falls_back_to_fresh_send() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base);
+    let metadata = json!({"thread_id": "100.1", "team_id": "T1"});
+    let first = adapter
+        .send_or_update_status("C1", "context_pressure", "compressing", Some(&metadata))
+        .await;
+    assert!(first.success, "{:?}", first.error);
+    assert_eq!(fake.bodies("chat.postMessage").len(), 1);
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    assert_eq!(posted["thread_ts"], json!("100.1"));
+    let first_ts = first.message_id.clone().unwrap();
+
+    let second = adapter
+        .send_or_update_status(
+            "C1",
+            "context_pressure",
+            "still compressing",
+            Some(&metadata),
+        )
+        .await;
+    assert!(second.success);
+    assert_eq!(fake.bodies("chat.postMessage").len(), 1);
+    let update = fake.bodies("chat.update").pop().unwrap();
+    assert_eq!(update["channel"], json!("C1"));
+    assert_eq!(update["ts"], json!(first_ts));
+    assert!(
+        update["text"]
+            .as_str()
+            .unwrap()
+            .contains("still compressing")
+    );
+
+    // Distinct status keys get independent bubbles in the same thread.
+    let other = adapter
+        .send_or_update_status("C1", "model_fallback", "falling back", Some(&metadata))
+        .await;
+    assert!(other.success);
+    assert_eq!(fake.bodies("chat.postMessage").len(), 2);
+    assert_eq!(fake.bodies("chat.update").len(), 1);
+
+    // A rejected edit drops the cached ts and posts a fresh message.
+    fake.failures.lock().unwrap().push((
+        "chat.update".to_owned(),
+        200,
+        None,
+        json!({"ok": false, "error": "message_not_found"}),
+    ));
+    let fallback = adapter
+        .send_or_update_status("C1", "context_pressure", "recovered", Some(&metadata))
+        .await;
+    assert!(fallback.success);
+    assert_eq!(fake.bodies("chat.postMessage").len(), 3);
+    assert_ne!(fallback.message_id.as_deref(), Some(first_ts.as_str()));
+
+    // Ignored channels stay suppressed.
+    let extra = BTreeMap::from([("ignored_channels".to_owned(), json!(["C_IGN"]))]);
+    let ignored = platform(&base).with_extra(extra);
+    let blocked = ignored
+        .send_or_update_status("C_IGN", "ctx", "nope", None)
+        .await;
+    assert!(!blocked.success);
+    assert_eq!(blocked.error.as_deref(), Some("ignored_channel"));
+}
+
+#[tokio::test]
+async fn native_task_card_progress_streams_reopens_on_seal_and_stops_on_disconnect() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base);
+    assert!(!adapter.native_task_cards_enabled());
+    let enabled = platform(&base).with_extra(BTreeMap::from([(
+        "native_task_cards".to_owned(),
+        json!("true"),
+    )]));
+    assert!(enabled.native_task_cards_enabled());
+    let metadata = json!({
+        "thread_id": "thread-1",
+        "slack_team_id": "T1",
+        "recipient_team_id": "T1",
+        "recipient_user_id": "U1",
+    });
+    assert!(adapter.native_task_card_destination_supported("C1", None, Some(&metadata)));
+    assert!(!adapter.native_task_card_destination_supported("C1", None, None));
+
+    let running = vec![json!({"id": "call-1", "title": "terminal", "status": "in_progress"})];
+    let first = adapter
+        .send_native_task_card_progress("C1", &running, None, None, Some(&metadata), None)
+        .await;
+    assert!(first.success, "{:?}", first.error);
+    let first_ts = first.message_id.clone().unwrap();
+    let start = fake.bodies("chat.startStream").pop().unwrap();
+    assert_eq!(start["channel"], json!("C1"));
+    assert_eq!(start["thread_ts"], json!("thread-1"));
+    assert_eq!(start["task_display_mode"], json!("plan"));
+    assert_eq!(start["recipient_team_id"], json!("T1"));
+    assert_eq!(start["recipient_user_id"], json!("U1"));
+    let append = fake.bodies("chat.appendStream").pop().unwrap();
+    assert_eq!(append["channel"], json!("C1"));
+    assert_eq!(append["ts"], json!(first_ts));
+    assert_eq!(append["chunks"][0]["type"], json!("plan_update"));
+    assert_eq!(append["chunks"][0]["title"], json!("Hermes is working"));
+    assert_eq!(append["chunks"][1]["type"], json!("task_update"));
+    assert_eq!(append["chunks"][1]["status"], json!("in_progress"));
+    assert!(append.get("markdown_text").is_none());
+
+    // Server-side seal reopens one fresh card carrying the full projection.
+    fake.failures.lock().unwrap().push((
+        "chat.appendStream".to_owned(),
+        200,
+        None,
+        json!({"ok": false, "error": "message_not_in_streaming_state"}),
+    ));
+    let done = vec![
+        json!({"id": "call-1", "title": "terminal", "status": "complete"}),
+        json!({"id": "call-2", "title": "search", "status": "weird"}),
+    ];
+    let second = adapter
+        .send_native_task_card_progress("C1", &done, None, None, Some(&metadata), Some("fallback"))
+        .await;
+    assert!(second.success, "{:?}", second.error);
+    let second_ts = second.message_id.clone().unwrap();
+    assert_ne!(second_ts, first_ts);
+    assert_eq!(fake.bodies("chat.startStream").len(), 2);
+    let appends = fake.bodies("chat.appendStream");
+    assert_eq!(appends.len(), 3);
+    let reopened = appends.last().unwrap();
+    assert_eq!(reopened["ts"], json!(second_ts));
+    let tasks: Vec<(String, String)> = reopened["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|chunk| chunk["type"] == "task_update")
+        .map(|chunk| {
+            (
+                chunk["id"].as_str().unwrap().to_owned(),
+                chunk["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tasks,
+        vec![
+            ("call-1".to_owned(), "complete".to_owned()),
+            ("call-2".to_owned(), "in_progress".to_owned())
+        ]
+    );
+
+    // Disconnect finalizes the active native stream exactly once.
+    adapter.disconnect().await.unwrap();
+    let stops = fake.bodies("chat.stopStream");
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0]["ts"], json!(second_ts));
+    assert!(adapter.native_task_card_streams.lock().unwrap().is_empty());
+    // No tasks and no thread target fail closed without API calls.
+    assert!(
+        !adapter
+            .send_native_task_card_progress("C1", &[], None, None, Some(&metadata), None)
+            .await
+            .success
+    );
+    assert!(
+        !adapter
+            .send_native_task_card_progress("C1", &running, None, None, None, None)
+            .await
+            .success
+    );
+}
+
+#[tokio::test]
+async fn native_task_card_updates_are_serialized_and_workspace_scoped() {
+    let (fake, base) = server().await;
+    let adapter = Arc::new(platform(&base));
+    let metadata = json!({"thread_id": "thread-1", "slack_team_id": "T1"});
+    let tasks = vec![json!({"id": "call-1", "title": "terminal", "status": "in_progress"})];
+    let (a, b) = tokio::join!(
+        adapter.send_native_task_card_progress("C1", &tasks, None, None, Some(&metadata), None),
+        adapter.send_native_task_card_progress("C1", &tasks, None, None, Some(&metadata), None),
+    );
+    assert!(a.success && b.success);
+    assert_eq!(fake.bodies("chat.startStream").len(), 1);
+    assert_eq!(fake.bodies("chat.appendStream").len(), 2);
+    adapter
+        .stop_native_task_card_progress("C1", None, Some(&metadata))
+        .await;
+    assert!(adapter.native_task_card_streams.lock().unwrap().is_empty());
+
+    let other = json!({"thread_id": "thread-1", "slack_team_id": "T2"});
+    let c = adapter
+        .send_native_task_card_progress("C1", &tasks, None, None, Some(&metadata), None)
+        .await;
+    let d = adapter
+        .send_native_task_card_progress("C1", &tasks, None, None, Some(&other), None)
+        .await;
+    assert!(c.success && d.success);
+    assert_eq!(fake.bodies("chat.startStream").len(), 3);
+    assert_eq!(adapter.native_task_card_streams.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn slack_send_multiple_images_batches_uploads_in_tens() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base);
+    let temp = tempfile::tempdir().unwrap();
+    let mut images = Vec::new();
+    for index in 0..11 {
+        let path = temp.path().join(format!("img{index}.png"));
+        std::fs::write(&path, format!("png-{index}")).unwrap();
+        images.push((path.to_string_lossy().into_owned(), format!("alt {index}")));
+    }
+    let result = Platform::send_multiple_images(
+        &adapter,
+        "C1",
+        &images,
+        Some(&json!({"thread_id": "100.1"})),
+    )
+    .await;
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(fake.bodies("files.getUploadURLExternal").len(), 11);
+    assert_eq!(fake.uploads.lock().unwrap().len(), 11);
+    let completes = fake.bodies("files.completeUploadExternal");
+    assert_eq!(completes.len(), 2);
+    assert_eq!(completes[0]["files"].as_array().unwrap().len(), 10);
+    assert_eq!(completes[0]["channel_id"], json!("C1"));
+    assert_eq!(completes[0]["thread_ts"], json!("100.1"));
+    assert!(
+        completes[0]["initial_comment"]
+            .as_str()
+            .unwrap()
+            .contains("alt 0")
+    );
+    assert_eq!(completes[1]["files"].as_array().unwrap().len(), 1);
+    assert!(
+        completes[1]["initial_comment"]
+            .as_str()
+            .unwrap()
+            .contains("alt 10")
+    );
+
+    let empty = Platform::send_multiple_images(&adapter, "C1", &[], None).await;
+    assert!(!empty.success);
+    assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+    let missing = Platform::send_multiple_images(
+        &adapter,
+        "C1",
+        &[(
+            temp.path()
+                .join("missing.png")
+                .to_string_lossy()
+                .into_owned(),
+            String::new(),
+        )],
+        None,
+    )
+    .await;
+    assert!(!missing.success);
+}
