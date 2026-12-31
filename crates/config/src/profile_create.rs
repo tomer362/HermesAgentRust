@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::NamedTempFile;
@@ -33,6 +34,22 @@ struct StagingTree(PathBuf);
 impl Drop for StagingTree {
     fn drop(&mut self) {
         let _ = crate::profile_remove::remove_tree_with_retry(&self.0, 2, &|_| {});
+    }
+}
+
+/// Deletes a clone's own keychain entry unless publication succeeds (upstream
+/// `discard_unpublished_vault_key`): a failed create must not leave an orphan entry behind.
+struct PendingKeychainAdoption {
+    store: crate::vault::VaultStore,
+    handle: crate::vault::KeychainHandle,
+    armed: bool,
+}
+
+impl Drop for PendingKeychainAdoption {
+    fn drop(&mut self) {
+        if self.armed {
+            self.store.discard_keychain_entry(&self.handle);
+        }
     }
 }
 
@@ -309,6 +326,31 @@ impl Profiles {
         let model_inherited = self
             .build(dir, options, &launch_home)
             .with_context(|| format!("initialize profile {name}"))?;
+        // A --clone-all copy carries the source's vault.keyref; give the clone its own keychain
+        // entry before publication so it never depends on another profile's entry.
+        let pending_keychain = if options.clone_all
+            && let Some(source) = options.clone_from.as_ref()
+        {
+            let store = match &self.keychain {
+                Some(backend) => {
+                    crate::vault::VaultStore::with_keychain(dir, Arc::clone(backend), None)
+                }
+                None => crate::vault::VaultStore::new(dir),
+            };
+            match store.own_copied_key(&target) {
+                Ok(Some(handle)) => Some(PendingKeychainAdoption {
+                    store,
+                    handle,
+                    armed: true,
+                }),
+                Ok(None) => None,
+                Err(error) => {
+                    bail!("Cannot copy the vault from {}: {error}", source.display());
+                }
+            }
+        } else {
+            None
+        };
         let mirror = if options.mirror_credentials {
             let auth_home = if let Some(source) = &options.clone_from {
                 if source.join("auth.json").exists() {
@@ -346,6 +388,9 @@ impl Profiles {
             refuse_existing_target(&target, &name)?;
         }
         fs::rename(dir, &target).with_context(|| format!("create profile {name}"))?;
+        if let Some(mut pending) = pending_keychain {
+            pending.armed = false;
+        }
         self.notify_profile_created(&name, &target);
         Ok(CreatedProfile {
             path: target,
@@ -1065,5 +1110,117 @@ mod tests {
             fs::read_to_string(existing.join(".env")).unwrap(),
             "CUSTOM=1\n"
         );
+    }
+
+    struct TestKeychain {
+        entries: std::sync::Mutex<std::collections::BTreeMap<(String, String), String>>,
+        fail_store: std::sync::atomic::AtomicBool,
+    }
+
+    impl TestKeychain {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                fail_store: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl crate::vault::KeychainBackend for TestKeychain {
+        fn label(&self) -> String {
+            "test keychain".to_owned()
+        }
+        fn get_password(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(&(service.to_owned(), account.to_owned()))
+                .cloned())
+        }
+        fn set_password(&self, service: &str, account: &str, password: &str) -> Result<(), String> {
+            if self.fail_store.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("keychain unavailable".to_owned());
+            }
+            self.entries.lock().unwrap().insert(
+                (service.to_owned(), account.to_owned()),
+                password.to_owned(),
+            );
+            Ok(())
+        }
+        fn delete_password(&self, service: &str, account: &str) -> Result<bool, String> {
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&(service.to_owned(), account.to_owned()));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn clone_all_gives_keychain_vault_its_own_entry_and_fails_closed_without_keychain() {
+        let state = tempdir().unwrap();
+        let keychain = TestKeychain::new();
+        let profiles = Profiles::at(state.path().to_path_buf())
+            .unwrap()
+            .with_keychain_backend(keychain.clone());
+        let source = profiles.create("source").unwrap();
+        let store =
+            crate::vault::VaultStore::with_keychain(&source, keychain.clone(), Some("keychain"));
+        let item = store
+            .add_item(
+                "login",
+                "Example",
+                &serde_json::json!({"identifier_type": "email", "identifier": "u@example.com", "password": "keychain-pw"}),
+                Some("https://example.com"),
+            )
+            .unwrap();
+        let source_ref = fs::read_to_string(store.keyref_path()).unwrap();
+        assert_eq!(keychain.entries.lock().unwrap().len(), 1);
+
+        let clone = profiles
+            .create_with(
+                "clone",
+                &CreateOptions {
+                    clone_from: Some(source.clone()),
+                    clone_all: true,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        let clone_store =
+            crate::vault::VaultStore::with_keychain(&clone, keychain.clone(), Some("keychain"));
+        let clone_ref = fs::read_to_string(clone_store.keyref_path()).unwrap();
+        assert_ne!(clone_ref, source_ref);
+        assert_eq!(keychain.entries.lock().unwrap().len(), 2);
+        assert_eq!(
+            clone_store.resolve_secret(&item.id).unwrap()["password"],
+            "keychain-pw"
+        );
+        assert_eq!(
+            store.resolve_secret(&item.id).unwrap()["password"],
+            "keychain-pw"
+        );
+
+        // A keychain that cannot store the clone's key aborts publication: no profile is
+        // published and the source entry is left intact.
+        keychain
+            .fail_store
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = profiles.create_with(
+            "clone-fail",
+            &CreateOptions {
+                clone_from: Some(source.clone()),
+                clone_all: true,
+                ..CreateOptions::default()
+            },
+        );
+        let error = failed.unwrap_err().to_string();
+        assert!(error.contains("Cannot copy the vault"), "{error}");
+        assert!(!state.path().join("profiles/clone-fail").exists());
+        assert_eq!(keychain.entries.lock().unwrap().len(), 2);
+        keychain
+            .fail_store
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }

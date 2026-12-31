@@ -63,6 +63,14 @@ impl KeyRef {
     }
 }
 
+/// Handle to one keychain entry created for a copied vault, so a failed publication can
+/// delete exactly the entry it created (upstream `discard_unpublished_vault_key`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeychainHandle {
+    pub service: String,
+    pub account: String,
+}
+
 pub(super) fn normalize_dir(path: &Path) -> String {
     path.canonicalize()
         .unwrap_or_else(|_| path.to_path_buf())

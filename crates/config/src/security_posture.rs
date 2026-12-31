@@ -6,6 +6,7 @@
 //! contributes no finding and nothing here blocks startup or a command.
 
 use std::fs;
+use std::io::Write;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -297,7 +298,7 @@ pub fn audit(root: &Path, config: &Value) -> Vec<String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let extra = api.and_then(|api| api.get("extra"));
-    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    let profile_env = crate::credentials::ProfileEnv::load(root);
     let env = |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok());
     let host = non_empty_string(extra.and_then(|extra| extra.get("host")))
         .or_else(|| non_empty_string(api.and_then(|api| api.get("host"))))
@@ -364,9 +365,46 @@ pub fn log_startup_security_warnings(
     findings
 }
 
+/// Effective merged profile config (raw `config.yaml` + env refs) for posture checks.
+pub fn effective_config(root: &Path) -> Value {
+    let raw = crate::profile_config::read_config(root).unwrap_or_default();
+    crate::document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+/// Once-per-process startup posture logger for a profile root, resolving the merged config.
+pub fn log_startup_security_warnings_for_profile(
+    root: &Path,
+    force: bool,
+    log: &mut impl FnMut(&str),
+) -> Vec<String> {
+    let config = effective_config(root);
+    log_startup_security_warnings(root, &config, force, log)
+}
+
+/// Append startup posture warnings to `<profile>/logs/agent.log` (for entry points without the
+/// CLI logging pipeline, e.g. the TUI binary). Warnings are static host-posture strings.
+pub fn log_startup_security_warnings_to_agent_log(root: &Path, force: bool) -> Vec<String> {
+    log_startup_security_warnings_for_profile(root, force, &mut |line| {
+        let dir = root.join("logs");
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("agent.log"))
+        {
+            let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S,%3f");
+            let _ = writeln!(file, "{timestamp} WARNING hermes.security_audit: {line}");
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static STARTUP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn warnings(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_owned()).collect()
@@ -506,7 +544,38 @@ mod tests {
     }
 
     #[test]
+    fn startup_warnings_to_agent_log_write_findings_once() {
+        let _guard = STARTUP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("config.yaml"),
+            "platforms:\n  api_server:\n    enabled: true\n    extra:\n      host: 0.0.0.0\n",
+        )
+        .unwrap();
+        STARTUP_AUDIT_RAN.store(false, Ordering::SeqCst);
+        let findings = log_startup_security_warnings_to_agent_log(root, false);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("NO API_SERVER_KEY")),
+            "{findings:?}"
+        );
+        let log = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+        assert!(log.contains("WARNING hermes.security_audit:"), "{log}");
+        assert!(log.contains("NO API_SERVER_KEY"), "{log}");
+        let second = log_startup_security_warnings_to_agent_log(root, false);
+        assert!(second.is_empty());
+        STARTUP_AUDIT_RAN.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
     fn startup_warnings_emit_once_per_process_unless_forced() {
+        let _guard = STARTUP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let config = serde_json::json!({});

@@ -195,7 +195,7 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
     println!("◆ Security Posture");
     let posture_config =
         doc::merged_config_for_profile(root, &source).unwrap_or_else(|_| serde_json::json!({}));
-    let posture = crate::security_posture::audit(root, &posture_config);
+    let posture = hermes_config::security_posture::audit(root, &posture_config);
     if posture.is_empty() {
         findings.ok("No startup security posture warnings");
     } else {

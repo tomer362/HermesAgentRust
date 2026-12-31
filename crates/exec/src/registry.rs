@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hermes_config::vault::ExactValueStreamScrubber;
 use hermes_runtime::completion_notices::{
     NoticeLifecycle, drain_notifications as drain_notice_events, format_process_notification,
     heartbeat_output_tail,
@@ -299,11 +300,23 @@ pub struct Process {
     retained: bool,
     host_start_time: Option<i64>,
     state: Mutex<State>,
+    /// Exact-value stream scrubber bound at spawn: rolling buffer cuts happen on masked text.
+    scrubber: Mutex<ExactValueStreamScrubber>,
     exit: watch::Sender<bool>,
 }
 
 impl Process {
     fn append(&self, text: &str) {
+        // Feed before storing so a value split across chunks is masked whole before the rolling
+        // tail can cut it; a held partial prefix is released by the next chunk or on exit.
+        let text = {
+            let mut scrubber = lock(&self.scrubber);
+            scrubber.feed(text)
+        };
+        if text.is_empty() {
+            return;
+        }
+        let text = text.as_str();
         {
             let mut state = lock(&self.state);
             // Once a kill has been requested, its snapshot is final: ignore output that races in.
@@ -589,9 +602,17 @@ impl Process {
     }
 
     fn mark_exited_with_reason(&self, code: i64, reason: &'static str, source: &'static str) {
+        let flushed = {
+            let mut scrubber = lock(&self.scrubber);
+            scrubber.flush()
+        };
         let mut state = lock(&self.state);
         if state.exited {
             return;
+        }
+        if !flushed.is_empty() {
+            state.buffer.push(&flushed);
+            state.total_chars += flushed.chars().count();
         }
         let (code, reason, source) = match state.kill_source {
             Some(source) => (-15, "killed", source),
@@ -1178,6 +1199,7 @@ fn spawn_process(seed: ProcessSeed) -> Arc<Process> {
         output_log: seed.output_log,
         retained: seed.retained,
         host_start_time: seed.host_start_time,
+        scrubber: Mutex::new(ExactValueStreamScrubber::new()),
         state: Mutex::new(State {
             buffer: Buffer::default(),
             total_chars: 0,
@@ -3031,6 +3053,32 @@ mod tests {
         let log = registry.read_log(process.id(), None, 200);
         assert_eq!(log["total_lines"], 1);
         assert_eq!(log["showing"], "1 lines");
+    }
+
+    #[tokio::test]
+    async fn exact_registered_values_are_masked_before_rolling_buffer_boundaries() {
+        let scope = "exec-registry-boundary-test";
+        let secret = "registry-secret-abc123";
+        hermes_config::vault::clear_secret_values_for(scope);
+        hermes_config::vault::register_secret_value_for(scope, secret);
+        let temp = tempfile::tempdir().unwrap();
+        let payload = temp.path().join("payload.txt");
+        std::fs::write(&payload, format!("{secret} done\n")).unwrap();
+        let registry = Registry::default();
+        let process = registry
+            .spawn(&local(), &format!("cat '{}'", payload.display()), &cwd())
+            .unwrap();
+        until_exited(&process).await;
+        let poll = registry.poll(process.id());
+        let output = poll["output_preview"].as_str().unwrap_or("");
+        assert!(!output.contains(secret), "{output:?}");
+        assert!(
+            output.contains("«redacted-vault-secret» done"),
+            "{output:?}"
+        );
+        let receipt = process.receipt_record();
+        assert!(!receipt.to_string().contains(secret));
+        hermes_config::vault::clear_secret_values_for(scope);
     }
 
     #[tokio::test]

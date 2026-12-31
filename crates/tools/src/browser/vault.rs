@@ -8,6 +8,7 @@
 //! re-asserts the origin immediately before writing. External managers/plugin backends remain
 //! ported at the RPC/CLI layer (`VaultRuntime`) and are a recorded gap in this tool.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,14 +17,41 @@ use serde_json::{Value, json};
 
 use crate::browser::cdp::CdpClient;
 use crate::browser::policy;
-use hermes_config::vault::backends::{VaultResolveError, VaultRuntime};
+use hermes_config::vault::backends::{VaultLoginSource, VaultResolveError, VaultRuntime};
 use hermes_config::vault::{
-    self as config_vault, ClassifiedLoginControl, Fill, LoginControl, VaultItemMeta,
-    VaultStore as ConfigVaultStore, build_fill_js, build_fill_verify_js, build_focus_js,
-    build_inspection_js, build_origin_check_js, build_otp_fills, build_unstamp_js,
-    classify_login_control, classify_otp_controls, frame_probe_js, is_excluded_login_control,
-    parse_inspected_controls, register_secret_value, select_password_fill,
+    self as config_vault, ADDRESS_FIELD_TOKENS, ClassifiedLoginControl, Fill, LoginControl,
+    PAYMENT_FIELD_TOKENS, VaultItemMeta, VaultStore as ConfigVaultStore, build_fill_js,
+    build_fill_verify_js, build_focus_js, build_inspection_js, build_origin_check_js,
+    build_otp_fills, build_unstamp_js, classify_checkout_control, classify_login_control,
+    classify_otp_controls, frame_probe_js, is_excluded_login_control, parse_inspected_controls,
+    register_secret_value, select_checkout_fills, select_password_fill,
 };
+
+/// Result of a user-surface prompt (unlock master password or payment confirmation).
+/// Headless sessions have no surface and answer [`VaultPromptOutcome::Unavailable`], never a
+/// decline; only a real user answer can accept or decline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultPromptOutcome<T> {
+    Answered(T),
+    Declined,
+    Unavailable,
+}
+
+/// Injectable user-prompt surface for vault actions. The default [`UnavailableVaultPrompts`]
+/// fails closed: no master password is guessed and no payment card is filled without a human.
+pub trait VaultPromptSurface: Send + Sync {
+    fn unlock(&self, _backend: &str, _display_name: &str) -> VaultPromptOutcome<String> {
+        VaultPromptOutcome::Unavailable
+    }
+
+    fn confirm_payment(&self, _label: &str, _origin: &str) -> VaultPromptOutcome<()> {
+        VaultPromptOutcome::Unavailable
+    }
+}
+
+pub struct UnavailableVaultPrompts;
+
+impl VaultPromptSurface for UnavailableVaultPrompts {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VaultItem {
@@ -790,42 +818,147 @@ async fn fill_login_on_page(
     }))
 }
 
+/// Fill a saved card or address after origin binding (and, for cards, explicit human
+/// confirmation). Only the guarded JS write path is used: trusted typing is reserved for a
+/// login identifier; card and address values go through stamped writes verified by read-back.
+#[allow(clippy::too_many_arguments)]
+async fn fill_checkout_on_page(
+    client: &CdpClient,
+    session_id: &str,
+    meta: &VaultItemMeta,
+    secret: &BTreeMap<String, String>,
+    origin: &str,
+    nonce: &str,
+    timeout: Duration,
+    secret_json: &Value,
+) -> Result<Value, Value> {
+    let inspect = evaluate_script(client, session_id, &build_inspection_js(nonce), timeout)
+        .await
+        .map_err(|_| page_refusal("eval_failed", "Could not inspect page inputs: eval failed"))?;
+    let inspected = parse_page_payload(&inspect);
+    let controls = parse_inspected_controls(&inspected).map_err(|_| {
+        page_refusal(
+            "no_form_field",
+            "Page input inspection returned no usable controls.",
+        )
+    })?;
+    let classified: Vec<ClassifiedLoginControl> = controls
+        .iter()
+        .filter_map(classify_checkout_control)
+        .collect();
+    if classified.is_empty() {
+        return Err(page_refusal(
+            "no_form_field",
+            format!(
+                "No {} form fields were found on the current page.",
+                meta.kind
+            ),
+        ));
+    }
+    let field_tokens: &[(&str, &str)] = if meta.kind == "payment" {
+        &PAYMENT_FIELD_TOKENS
+    } else {
+        &ADDRESS_FIELD_TOKENS
+    };
+    let fills = select_checkout_fills(&classified, secret, field_tokens);
+    if fills.is_empty() {
+        return Err(page_refusal(
+            "no_fillable_field",
+            format!(
+                "No fillable {} field matched the saved item on this page.",
+                meta.kind
+            ),
+        ));
+    }
+    js_write(
+        client,
+        session_id,
+        &fills,
+        origin,
+        nonce,
+        timeout,
+        secret_json,
+    )
+    .await?;
+    let checked = verify_fills(
+        client,
+        session_id,
+        &fills,
+        origin,
+        nonce,
+        false,
+        timeout,
+        secret_json,
+    )
+    .await?;
+    if !verify_landed(&checked, fills.len()) {
+        let reverted = checked.get("reverted").and_then(Value::as_i64).unwrap_or(0);
+        return Err(page_refusal(
+            "fill_reverted",
+            format!(
+                "The page did not keep the value: {reverted} of {} field(s) reverted or were re-rendered. Nothing is filled.",
+                fills.len()
+            ),
+        ));
+    }
+    let mut fields: Vec<String> = fills.iter().map(|fill| fill.token.clone()).collect();
+    fields.sort();
+    Ok(json!({
+        "success": true,
+        "kind": meta.kind,
+        "origin": origin,
+        "filled_fields": fills.len(),
+        "fields": fields,
+    }))
+}
+
 async fn check_page_origin(
     profile: &Path,
     handle: &str,
     endpoint: Option<&str>,
     timeout: std::time::Duration,
     runtime: &VaultRuntime,
+    prompts: &dyn VaultPromptSurface,
 ) -> Result<(VaultItemMeta, CdpClient, String, String), Value> {
-    let meta = match runtime.lookup_meta(profile, handle) {
-        Ok(Some(item)) => item.meta,
-        Ok(None) => {
-            return Err(json!({
-                "success": false,
-                "error_type": "unknown_handle",
-                "error": format!("No vault item named {handle:?}.")
-            }));
-        }
-        Err(VaultResolveError::Locked { source }) => {
-            return Err(json!({
-                "success": false,
-                "error_type": "vault_locked",
-                "error": format!("{} is locked; unlock it with `hermes vault unlock {}` before filling.", source.display_name(), source.name())
-            }));
-        }
-        Err(error) => {
-            return Err(json!({
-                "success": false,
-                "error_type": "vault_error",
-                "error": error.to_string()
-            }));
+    let mut allow_unlock = true;
+    let meta = loop {
+        let lookup = runtime.lookup_meta(profile, handle);
+        match lookup {
+            Ok(Some(item)) => break item.meta,
+            Ok(None) => {
+                return Err(json!({
+                    "success": false,
+                    "error_type": "unknown_handle",
+                    "error": format!("No vault item named {handle:?}.")
+                }));
+            }
+            Err(VaultResolveError::Locked { source }) if allow_unlock => {
+                allow_unlock = false;
+                if let Some(refusal) = unlock_for_source(profile, source, runtime, prompts) {
+                    return Err(refusal);
+                }
+            }
+            Err(VaultResolveError::Locked { source }) => {
+                return Err(json!({
+                    "success": false,
+                    "error_type": "unlock_required",
+                    "error": format!("{} locked again; call browser_vault action=unlock.", source.display_name())
+                }));
+            }
+            Err(error) => {
+                return Err(json!({
+                    "success": false,
+                    "error_type": "vault_error",
+                    "error": error.to_string()
+                }));
+            }
         }
     };
-    if meta.kind != "login" {
+    if !matches!(meta.kind.as_str(), "login" | "payment" | "address") {
         return Err(json!({
             "success": false,
             "error_type": "unsupported_kind",
-            "error": "This bounded vault slice fills saved logins only."
+            "error": "This vault item kind cannot be filled."
         }));
     }
     let allowed = meta.fill_origins();
@@ -880,18 +1013,124 @@ async fn check_page_origin(
     Ok((meta, client, session_id, actual_origin))
 }
 
-pub async fn vault_fill(
+fn unlock_backend_value(
+    profile: &Path,
+    backend: &str,
+    runtime: &VaultRuntime,
+    prompts: &dyn VaultPromptSurface,
+) -> Value {
+    let name = backend.trim();
+    let Some(source) = VaultLoginSource::from_name(name).filter(|source| source.needs_unlock())
+    else {
+        return json!({
+            "success": false,
+            "error": format!("No unlockable vault backend named {name:?}.")
+        });
+    };
+    let Some(row) = runtime.source_status(profile, source.name()) else {
+        return json!({
+            "success": false,
+            "error": format!("No unlockable vault backend named {name:?}.")
+        });
+    };
+    if !row.enabled {
+        return json!({
+            "success": false,
+            "error": format!("No unlockable vault backend named {name:?}.")
+        });
+    }
+    if row.unlocked {
+        return json!({
+            "success": true,
+            "backend": row.name,
+            "already_unlocked": true
+        });
+    }
+    let master = match prompts.unlock(&row.name, &row.display_name) {
+        VaultPromptOutcome::Answered(master) if !master.is_empty() => master,
+        VaultPromptOutcome::Answered(_) | VaultPromptOutcome::Declined => {
+            return json!({
+                "success": false,
+                "error_type": "unlock_cancelled",
+                "error": format!("The user declined to unlock {}.", row.display_name)
+            });
+        }
+        VaultPromptOutcome::Unavailable => {
+            return json!({
+                "success": false,
+                "error_type": "unlock_unavailable",
+                "error": format!(
+                    "{} is locked and this session cannot prompt for the master password (headless/cron/API). Unlock it from an interactive Hermes session or the Desktop app first.",
+                    row.display_name
+                )
+            });
+        }
+    };
+    match runtime.unlock(profile, &row.name, &master) {
+        Ok(()) => json!({"success": true, "backend": row.name}),
+        Err(error) => {
+            let message =
+                config_vault::scrub_secret_from_text(&error, &Value::String(master.clone()));
+            json!({
+                "success": false,
+                "error_type": "unlock_failed",
+                "error": message.chars().take(300).collect::<String>()
+            })
+        }
+    }
+}
+
+fn unlock_for_source(
+    profile: &Path,
+    source: VaultLoginSource,
+    runtime: &VaultRuntime,
+    prompts: &dyn VaultPromptSurface,
+) -> Option<Value> {
+    let unlocked = unlock_backend_value(profile, source.name(), runtime, prompts);
+    if unlocked.get("success").and_then(Value::as_bool) == Some(true) {
+        None
+    } else {
+        Some(unlocked)
+    }
+}
+
+/// Ask the user to unlock an external password manager for this session. The master password is
+/// answered by the prompt surface (never the model), passed only to the manager CLI, and scrubbed
+/// from any failure text.
+pub fn vault_unlock(
+    profile: &Path,
+    backend: &str,
+    runtime: &VaultRuntime,
+    prompts: &dyn VaultPromptSurface,
+) -> String {
+    unlock_backend_value(profile, backend, runtime, prompts).to_string()
+}
+
+async fn vault_fill_with_prompts(
     profile: &Path,
     handle: &str,
     endpoint: Option<&str>,
     timeout: std::time::Duration,
     runtime: &VaultRuntime,
+    prompts: &dyn VaultPromptSurface,
 ) -> String {
     let (meta, client, session_id, actual_origin) =
-        match check_page_origin(profile, handle, endpoint, timeout, runtime).await {
+        match check_page_origin(profile, handle, endpoint, timeout, runtime, prompts).await {
             Ok(value) => value,
             Err(refusal) => return refusal.to_string(),
         };
+    // A card is never written into a page without explicit human confirmation, after the origin
+    // guard passed and before any secret value is resolved or touched.
+    if meta.kind == "payment"
+        && prompts.confirm_payment(&meta.label, &actual_origin) != VaultPromptOutcome::Answered(())
+    {
+        return json!({
+            "success": false,
+            "error_type": "payment_declined",
+            "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."
+        })
+        .to_string();
+    }
     // The origin guard passed; only now resolve the secret payload (local encrypted store or
     // an unlocked external manager through the shared vault runtime).
     let secret = match runtime.resolve_secret(profile, handle) {
@@ -899,8 +1138,8 @@ pub async fn vault_fill(
         Err(VaultResolveError::Locked { source }) => {
             return json!({
                 "success": false,
-                "error_type": "vault_locked",
-                "error": format!("{} is locked; unlock it with `hermes vault unlock {}` before filling.", source.display_name(), source.name())
+                "error_type": "unlock_required",
+                "error": format!("{} locked again; call browser_vault action=unlock.", source.display_name())
             })
             .to_string();
         }
@@ -913,19 +1152,6 @@ pub async fn vault_fill(
             .to_string();
         }
     };
-    let identifier = meta
-        .identifier
-        .clone()
-        .or_else(|| secret.get("identifier").cloned())
-        .unwrap_or_default();
-    let password = secret.get("password").cloned().unwrap_or_default();
-    if password.is_empty() {
-        return json!({"success": false, "error_type": "no_secret", "error": "Vault item has no saved password."}).to_string();
-    }
-    register_secret_value(&password);
-    if !identifier.is_empty() {
-        register_secret_value(&identifier);
-    }
     let secret_json = Value::Object(
         secret
             .iter()
@@ -933,24 +1159,74 @@ pub async fn vault_fill(
             .collect(),
     );
     let nonce = operation_nonce();
-    let outcome = fill_login_on_page(
-        &client,
-        &session_id,
-        &meta,
-        &identifier,
-        &password,
-        &actual_origin,
-        &nonce,
-        timeout,
-        &secret_json,
-    )
-    .await;
+    let outcome = if meta.kind == "login" {
+        let identifier = meta
+            .identifier
+            .clone()
+            .or_else(|| secret.get("identifier").cloned())
+            .unwrap_or_default();
+        let password = secret.get("password").cloned().unwrap_or_default();
+        if password.is_empty() {
+            return json!({"success": false, "error_type": "no_secret", "error": "Vault item has no saved password."}).to_string();
+        }
+        register_secret_value(&password);
+        if !identifier.is_empty() {
+            register_secret_value(&identifier);
+        }
+        fill_login_on_page(
+            &client,
+            &session_id,
+            &meta,
+            &identifier,
+            &password,
+            &actual_origin,
+            &nonce,
+            timeout,
+            &secret_json,
+        )
+        .await
+    } else {
+        if meta.kind == "payment" {
+            for value in secret.values() {
+                register_secret_value(value);
+            }
+        }
+        fill_checkout_on_page(
+            &client,
+            &session_id,
+            &meta,
+            &secret,
+            &actual_origin,
+            &nonce,
+            timeout,
+            &secret_json,
+        )
+        .await
+    };
     // Every exit after the inspection removes this operation's own stamps.
     let _ = evaluate_script(&client, &session_id, &build_unstamp_js(&nonce), timeout).await;
     match outcome {
         Ok(result) => result.to_string(),
         Err(refusal) => refusal.to_string(),
     }
+}
+
+pub async fn vault_fill(
+    profile: &Path,
+    handle: &str,
+    endpoint: Option<&str>,
+    timeout: std::time::Duration,
+    runtime: &VaultRuntime,
+) -> String {
+    vault_fill_with_prompts(
+        profile,
+        handle,
+        endpoint,
+        timeout,
+        runtime,
+        &UnavailableVaultPrompts,
+    )
+    .await
 }
 
 /// Mint a TOTP code for a saved login and type it into the page's one-time-code control. The
@@ -962,8 +1238,27 @@ pub async fn vault_enter_code(
     timeout: std::time::Duration,
     runtime: &VaultRuntime,
 ) -> String {
+    vault_enter_code_with_prompts(
+        profile,
+        handle,
+        endpoint,
+        timeout,
+        runtime,
+        &UnavailableVaultPrompts,
+    )
+    .await
+}
+
+async fn vault_enter_code_with_prompts(
+    profile: &Path,
+    handle: &str,
+    endpoint: Option<&str>,
+    timeout: std::time::Duration,
+    runtime: &VaultRuntime,
+    prompts: &dyn VaultPromptSurface,
+) -> String {
     let (meta, client, session_id, actual_origin) =
-        match check_page_origin(profile, handle, endpoint, timeout, runtime).await {
+        match check_page_origin(profile, handle, endpoint, timeout, runtime, prompts).await {
             Ok(value) => value,
             Err(refusal) => return refusal.to_string(),
         };
@@ -1077,6 +1372,21 @@ pub fn vault_list_with_runtime(profile: &Path, runtime: &VaultRuntime) -> String
                 entries.push(entry);
             }
             let mut out = json!({"success": true, "items": entries});
+            let locked: Vec<Value> = runtime
+                .sources(profile)
+                .into_iter()
+                .filter(|row| row.enabled && row.needs_unlock && !row.unlocked)
+                .map(|row| {
+                    json!({
+                        "backend": row.name,
+                        "display_name": row.display_name,
+                        "unlock": "browser_vault action=unlock",
+                    })
+                })
+                .collect();
+            if !locked.is_empty() {
+                out["locked"] = json!(locked);
+            }
             if out["items"].as_array().is_some_and(Vec::is_empty) {
                 out["hint"] = json!(
                     "No saved logins. Never type or ask for a password yourself; saved items can be added by the user or the CLI."
@@ -1145,12 +1455,33 @@ pub async fn handle_vault_with_runtime(
     timeout: std::time::Duration,
     runtime: &VaultRuntime,
 ) -> String {
+    handle_vault_with_runtime_and_prompts(
+        profile,
+        args,
+        endpoint,
+        timeout,
+        runtime,
+        &UnavailableVaultPrompts,
+    )
+    .await
+}
+
+/// [`handle_vault_with_runtime`] with an explicit prompt surface for external-manager unlock
+/// and payment-card confirmation. Headless callers use the unavailable surface (fail closed).
+pub async fn handle_vault_with_runtime_and_prompts(
+    profile: &Path,
+    args: &Value,
+    endpoint: Option<&str>,
+    timeout: std::time::Duration,
+    runtime: &VaultRuntime,
+    prompts: &dyn VaultPromptSurface,
+) -> String {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     match action {
         "list" => vault_list_with_runtime(profile, runtime),
         "fill" => {
             let handle = args.get("handle").and_then(Value::as_str).unwrap_or("");
-            vault_fill(profile, handle, endpoint, timeout, runtime).await
+            vault_fill_with_prompts(profile, handle, endpoint, timeout, runtime, prompts).await
         }
         "enter_code" => {
             let handle = args.get("handle").and_then(Value::as_str).unwrap_or("");
@@ -1162,7 +1493,7 @@ pub async fn handle_vault_with_runtime(
                 })
                 .to_string();
             }
-            vault_enter_code(profile, handle, endpoint, timeout, runtime).await
+            vault_enter_code_with_prompts(profile, handle, endpoint, timeout, runtime, prompts).await
         }
         "save_login" => json!({
             "success": false,
@@ -1170,12 +1501,10 @@ pub async fn handle_vault_with_runtime(
             "error": "This session has no masked credential prompt surface. Ask the user to add the login via `hermes vault add` / the desktop settings, then retry."
         })
         .to_string(),
-        "unlock" => json!({
-            "success": false,
-            "error_type": "unlock_unavailable",
-            "error": "External password manager unlock is available through `hermes vault unlock` / vault.unlock RPC; this tool has no master-password prompt surface."
-        })
-        .to_string(),
+        "unlock" => {
+            let backend = args.get("backend").and_then(Value::as_str).unwrap_or("");
+            vault_unlock(profile, backend, runtime, prompts)
+        }
         other => json!({
             "success": false,
             "error": format!("Unknown action {other:?}; use list, fill, save_login, enter_code or unlock.")
