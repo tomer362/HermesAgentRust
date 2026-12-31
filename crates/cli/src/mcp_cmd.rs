@@ -11,7 +11,8 @@
 //! presets and catalog entries, and `add --auth oauth` running the interactive login.
 //! Curses checklists and upstream's dashboard HTTP callback routes remain recorded gaps.
 
-use std::io::{BufRead, Write};
+use std::collections::BTreeSet;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -682,18 +683,15 @@ pub fn configure(root: &Path, name: &str) -> Result<()> {
             return Ok(());
         }
     };
-    let existing_include = entry
-        .get("tools")
-        .and_then(|tools| tools.get("include"))
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>());
-    let selected_count = match &existing_include {
-        Some(include) => tools
-            .iter()
-            .filter(|tool| include.iter().any(|name| *name == tool.name))
-            .count(),
-        None => tools.len(),
-    };
+    let (existing_include, existing_exclude) =
+        crate::mcp_tool_filters::tool_filters(entry.get("tools"));
+    let tool_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+    let pre_selected = crate::mcp_tool_filters::preselected_indices(
+        &tool_names,
+        existing_include.as_deref(),
+        &existing_exclude,
+    );
+    let selected_count = pre_selected.len();
     info(&format!(
         "Currently {selected_count}/{} tools enabled for '{name}'.",
         tools.len()
@@ -719,7 +717,7 @@ pub fn configure(root: &Path, name: &str) -> Result<()> {
         ));
         return Ok(());
     }
-    let mut chosen = Vec::new();
+    let mut chosen_indices = BTreeSet::new();
     for part in raw.split(',') {
         let token = part.trim();
         if token.is_empty() {
@@ -730,36 +728,42 @@ pub fn configure(root: &Path, name: &str) -> Result<()> {
         } else {
             tools.iter().position(|tool| tool.name == token)
         };
-        if let Some(index) = index
-            && !chosen.contains(&tools[index].name)
-        {
-            chosen.push(tools[index].name.clone());
+        if let Some(index) = index {
+            chosen_indices.insert(index);
         }
     }
-    if chosen.is_empty() {
+    if chosen_indices.is_empty() {
         error("No valid tools selected.");
         return Ok(());
     }
+    let chosen: Vec<String> = chosen_indices
+        .iter()
+        .filter_map(|index| tools.get(*index).map(|tool| tool.name.clone()))
+        .collect();
     let mut updated = entry;
-    if chosen.len() == tools.len() {
-        if let Some(object) = updated.as_object_mut() {
-            object.remove("tools");
-        }
-    } else {
-        updated["tools"] = json!({"include": chosen});
+    let warning = crate::mcp_tool_filters::apply_selection(
+        &mut updated,
+        name,
+        &tool_names,
+        &chosen_indices,
+        existing_include.as_deref(),
+        &existing_exclude,
+    );
+    if let Some(warning) = warning {
+        warning_text(&warning);
     }
     save_server(root, name, &updated)?;
     success(&format!(
         "Updated config: {}/{} tools enabled",
-        if chosen.len() == tools.len() {
-            tools.len()
-        } else {
-            chosen.len()
-        },
+        chosen.len(),
         tools.len()
     ));
     info("Run /reload mcp for changes to take effect.");
     Ok(())
+}
+
+fn warning_text(text: &str) {
+    warning(text.trim_start());
 }
 
 /// List Nous-approved optional MCP catalog manifests (`HERMES_OPTIONAL_MCPS` or checkout dir).
@@ -848,6 +852,148 @@ pub fn presets(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Interactive tool checklist after a catalog install probe (`_apply_tool_selection`): probe
+/// failure/empty keeps the prior filter or manifest default; a saved selection writes
+/// `tools.include` (all enabled clears the filter, none writes `include: []`). The injectable
+/// reader/writer keeps the flow deterministic in tests; production only calls it on a TTY.
+fn catalog_install_checklist(
+    entry: &hermes_tools::mcp::catalog::CatalogEntry,
+    config: &mut Value,
+    existing_tools: Option<&Value>,
+    probed: std::result::Result<Vec<ListedTool>, String>,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) {
+    let configure_hint = format!("`hermes mcp configure {}`", entry.name);
+    let prior_include =
+        existing_tools.and_then(|tools| crate::mcp_tool_filters::tool_filters(Some(tools)).0);
+    let tools = match probed {
+        Err(message) => {
+            let message =
+                hermes_tools::redact::redact_sensitive_text(&sanitize_error(&message), true);
+            let _ = writeln!(
+                output,
+                "  \u{26a0} Couldn't probe server: {message}. Keeping the configured tool filter; run {configure_hint} after the server is reachable to refine."
+            );
+            return;
+        }
+        Ok(tools) if tools.is_empty() => {
+            let _ = writeln!(output, "  \u{26a0} Server reported no tools.");
+            if prior_include.is_none()
+                && let Some(object) = config.as_object_mut()
+            {
+                object.remove("tools");
+            }
+            return;
+        }
+        Ok(tools) => tools,
+    };
+    let tool_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+    let mut chosen = crate::mcp_tool_filters::catalog_pre_selection(
+        &tool_names,
+        prior_include.as_deref(),
+        entry.tools.default_enabled.as_deref(),
+    );
+    let _ = writeln!(
+        output,
+        "  Found {} tool(s). Pre-checked: {}.",
+        tools.len(),
+        chosen.len()
+    );
+    loop {
+        let _ = writeln!(
+            output,
+            "Select tools for '{}' (numbers toggle, 's' to save, 'b' to keep current):",
+            entry.name
+        );
+        for (index, tool) in tools.iter().enumerate() {
+            let mark = if chosen.contains(&index) { "x" } else { " " };
+            let description = tool.description.replace(['\n', '\r'], " ");
+            let short: String = if description.chars().count() > 70 {
+                format!("{}...", description.chars().take(67).collect::<String>())
+            } else {
+                description
+            };
+            let label = if short.trim().is_empty() {
+                tool.name.clone()
+            } else {
+                format!("{}  ({})", tool.name, short.trim())
+            };
+            let _ = writeln!(output, "  {}. [{mark}] {label}", index + 1);
+        }
+        let _ = write!(output, "Choice: ");
+        let _ = output.flush();
+        let mut line = String::new();
+        let read = input.read_line(&mut line).unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        let answer = crate::prompt::sanitize_pasted(&line).trim().to_owned();
+        match answer.to_ascii_lowercase().as_str() {
+            "b" | "back" => break,
+            "s" | "save" => {
+                let all =
+                    crate::mcp_tool_filters::apply_catalog_selection(config, &tool_names, &chosen);
+                if chosen.is_empty() {
+                    let _ = writeln!(
+                        output,
+                        "  No tools selected. Run {configure_hint} to change."
+                    );
+                } else if all {
+                    let _ = writeln!(
+                        output,
+                        "  \u{2713} All {} tools enabled (no filter \u{2014} new tools the server adds later will be auto-enabled).",
+                        tools.len()
+                    );
+                } else {
+                    let _ = writeln!(
+                        output,
+                        "  \u{2713} {}/{} tools enabled.",
+                        chosen.len(),
+                        tools.len()
+                    );
+                }
+                return;
+            }
+            _ => {}
+        }
+        let tokens: Vec<&str> = answer
+            .split(|character: char| character == ',' || character.is_whitespace())
+            .filter(|token| !token.is_empty())
+            .collect();
+        let mut indices = Vec::new();
+        let mut valid = !tokens.is_empty();
+        for token in tokens {
+            match token.parse::<usize>() {
+                Ok(number) if (1..=tools.len()).contains(&number) => {
+                    indices.push(number - 1);
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            let _ = writeln!(
+                output,
+                "  Invalid selection '{answer}'. Enter number(s) 1-{}, 's' to save, or 'b' to keep current.",
+                tools.len()
+            );
+            continue;
+        }
+        for index in indices {
+            if chosen.contains(&index) {
+                chosen.remove(&index);
+                let _ = writeln!(output, "  disabled {}", tool_names[index]);
+            } else {
+                chosen.insert(index);
+                let _ = writeln!(output, "  enabled {}", tool_names[index]);
+            }
+        }
+    }
+}
+
 /// Install one manifest-backed catalog entry into `mcp_servers` without probing or spawning.
 pub fn install(root: &Path, identifier: &str, env: &[String]) -> Result<i32> {
     let provided = match parse_env_assignments(env) {
@@ -929,6 +1075,24 @@ pub fn install(root: &Path, identifier: &str, env: &[String]) -> Result<i32> {
         config["tools"] = tools.clone();
     } else if let Some(filter) = default_tools_filter(&entry) {
         config["tools"] = filter;
+    }
+    if std::io::stdin().is_terminal()
+        && entry.install.is_none()
+        && entry.tools.default_excluded.is_none()
+    {
+        let probed = probe_server(root, &entry.name, &config, None)
+            .map(|report| report.tools)
+            .map_err(|error| redact_probe_text(&error));
+        let mut input = std::io::stdin().lock();
+        let mut output = std::io::stdout().lock();
+        catalog_install_checklist(
+            &entry,
+            &mut config,
+            existing.as_ref().and_then(|entry| entry.get("tools")),
+            probed,
+            &mut input,
+            &mut output,
+        );
     }
     if !validate_or_warn(&entry.name, &config) {
         return Ok(1);
@@ -1324,4 +1488,154 @@ pub fn logout(root: &Path, name: Option<&str>, all: bool) -> Result<i32> {
         info(&format!("No stored OAuth state for '{name}'"));
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_tools::mcp::catalog::{AuthSpec, ToolsSpec, TransportKind, TransportSpec};
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
+    fn entry(default_enabled: Option<Vec<&str>>) -> hermes_tools::mcp::catalog::CatalogEntry {
+        hermes_tools::mcp::catalog::CatalogEntry {
+            name: "demo".to_owned(),
+            description: "Demo".to_owned(),
+            source: "https://example.test".to_owned(),
+            transport: TransportSpec {
+                kind: TransportKind::Stdio,
+                command: Some("python".to_owned()),
+                args: Vec::new(),
+                url: None,
+                version: None,
+                env: std::collections::BTreeMap::new(),
+            },
+            auth: AuthSpec {
+                kind: "none".to_owned(),
+                env: Vec::new(),
+                provider: None,
+                scopes: Vec::new(),
+                env_var: None,
+                oauth: std::collections::BTreeMap::new(),
+            },
+            connector_slug: None,
+            tools: ToolsSpec {
+                default_enabled: default_enabled
+                    .map(|items| items.into_iter().map(str::to_owned).collect()),
+                default_excluded: None,
+            },
+            install: None,
+            post_install: String::new(),
+            suggest: None,
+            manifest_path: PathBuf::new(),
+        }
+    }
+
+    fn tools(names: &[&str]) -> Vec<ListedTool> {
+        names
+            .iter()
+            .map(|name| ListedTool {
+                name: (*name).to_owned(),
+                description: format!("{name} tool"),
+                input_schema: None,
+                read_only_hint: false,
+                annotations: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn catalog_install_checklist_toggles_saves_and_clears_filters() {
+        let catalog_entry = entry(None);
+        let mut config = json!({"command": "python"});
+        let mut input = Cursor::new(b"2\ns\n".as_slice());
+        let mut output = Vec::new();
+        catalog_install_checklist(
+            &catalog_entry,
+            &mut config,
+            None,
+            Ok(tools(&["one", "two", "three"])),
+            &mut input,
+            &mut output,
+        );
+        assert_eq!(config["tools"]["include"], json!(["one", "three"]));
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Found 3 tool(s). Pre-checked: 3."), "{text}");
+        assert!(text.contains("\u{2713} 2/3 tools enabled."), "{text}");
+
+        let mut config = json!({"command": "python"});
+        let mut input = Cursor::new(b"1\n2\n3\ns\n".as_slice());
+        let mut output = Vec::new();
+        catalog_install_checklist(
+            &catalog_entry,
+            &mut config,
+            None,
+            Ok(tools(&["one", "two", "three"])),
+            &mut input,
+            &mut output,
+        );
+        assert_eq!(config["tools"]["include"], json!([]));
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("No tools selected"),
+            "{config}"
+        );
+
+        let catalog_entry = entry(Some(vec!["two"]));
+        let mut config = json!({"command": "python", "tools": {"include": ["two"]}});
+        let mut input = Cursor::new(b"b\n".as_slice());
+        let mut output = Vec::new();
+        catalog_install_checklist(
+            &catalog_entry,
+            &mut config,
+            Some(&json!({"include": ["two"]})),
+            Ok(tools(&["one", "two"])),
+            &mut input,
+            &mut output,
+        );
+        assert_eq!(config["tools"], json!({"include": ["two"]}));
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Pre-checked: 1."), "{text}");
+    }
+
+    #[test]
+    fn catalog_install_checklist_probe_failure_keeps_prior_filter_and_redacts() {
+        let catalog_entry = entry(Some(vec!["one"]));
+        let mut config = json!({"command": "python", "tools": {"include": ["one"]}});
+        let mut input = Cursor::new(b"".as_slice());
+        let mut output = Vec::new();
+        catalog_install_checklist(
+            &catalog_entry,
+            &mut config,
+            Some(&json!({"include": ["one"]})),
+            Err("connect failed Authorization: Bearer sk-mcp-secret-value".to_owned()),
+            &mut input,
+            &mut output,
+        );
+        assert_eq!(config["tools"], json!({"include": ["one"]}));
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Couldn't probe server"), "{text}");
+        assert!(text.contains("hermes mcp configure demo"), "{text}");
+        assert!(!text.contains("sk-mcp-secret-value"), "{text}");
+
+        let mut config = json!({"command": "python"});
+        let mut input = Cursor::new(b"".as_slice());
+        let mut output = Vec::new();
+        catalog_install_checklist(
+            &catalog_entry,
+            &mut config,
+            None,
+            Ok(Vec::new()),
+            &mut input,
+            &mut output,
+        );
+        assert!(config.get("tools").is_none(), "{config}");
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("Server reported no tools"),
+            "{config}"
+        );
+    }
 }

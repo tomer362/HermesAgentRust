@@ -12,7 +12,7 @@ mod aux_config;
 
 use std::collections::HashSet;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use hermes_config::credentials::ProfileEnv;
@@ -679,6 +679,13 @@ fn nous_login_options(server: &NousLoginOptions) -> oauth::LoginOptions {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
+        ca_bundle: server
+            .ca_bundle
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        insecure: server.insecure,
     }
 }
 
@@ -1005,6 +1012,42 @@ fn save_legacy_custom_model(
     Ok(())
 }
 
+fn format_context_length(tokens: u64) -> String {
+    for (unit, divisor) in [("M", 1_000_000.0), ("K", 1_000.0)] {
+        if tokens as f64 >= divisor {
+            let value = tokens as f64 / divisor;
+            let rounded = value.round();
+            return if (value - rounded).abs() < 0.05 {
+                format!("{rounded:.0}{unit}")
+            } else {
+                format!("{value:.1}{unit}")
+            };
+        }
+    }
+    tokens.to_string()
+}
+
+/// `_report_context_length_detection`: feedback only after a blank custom-endpoint context prompt
+/// (the resolved value is not written to config, which would freeze a probe result into an
+/// override). Uses the offline resolver, so it never performs an extra network probe.
+fn report_context_length_detection(console: &mut Console<'_>, model_name: &str, base_url: &str) {
+    let detected = hermes_providers::context_lengths::get_model_context_length(
+        model_name, "custom", base_url, None,
+    );
+    let fallback = hermes_providers::context_lengths::DEFAULT_FALLBACK_CONTEXT;
+    if detected != 0 && detected != fallback {
+        console.line(format!(
+            "  Context length auto-detected: {} tokens",
+            format_context_length(detected)
+        ));
+    } else {
+        console.line(format!(
+            "  Context length: not detected \u{2014} using the default {} tokens (set model.context_length in config.yaml to override)",
+            format_context_length(fallback)
+        ));
+    }
+}
+
 fn parse_context_length(text: &str, console: &mut Console<'_>) -> Option<u64> {
     let cleaned = text.trim();
     if cleaned.is_empty() {
@@ -1227,8 +1270,72 @@ fn prompt_auth_credentials_choice(
     }
 }
 
+fn executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn claude_cli_lookup(
+    override_path: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(value) = override_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let path = PathBuf::from(value);
+        if executable_file(&path) {
+            return Some(path);
+        }
+        if path.components().count() == 1 {
+            return path_env.and_then(|paths| {
+                std::env::split_paths(paths)
+                    .map(|dir| dir.join(value))
+                    .find(|candidate| executable_file(candidate))
+            });
+        }
+        return None;
+    }
+    let path_env = path_env?;
+    let names: &[&str] = if cfg!(windows) {
+        &["claude.exe", "claude.cmd", "claude.bat", "claude"]
+    } else {
+        &["claude"]
+    };
+    for dir in std::env::split_paths(path_env) {
+        for name in names {
+            let candidate = dir.join(name);
+            if executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn anthropic_claude_cli() -> Option<PathBuf> {
+    let override_path = std::env::var("HERMES_CLAUDE_BIN").ok();
+    claude_cli_lookup(
+        override_path.as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
 /// Bounded Claude setup-token flow: link an existing valid Claude Code login when present,
-/// otherwise guide installation and accept a pasted `sk-ant-oat...` setup-token.
+/// run `claude setup-token` on an interactive terminal when the CLI is installed, otherwise
+/// guide installation and accept a pasted `sk-ant-oat...` setup-token.
 fn anthropic_oauth_flow(root: &Path, console: &mut Console<'_>) -> Result<bool> {
     if anthropic_claude_code_available() {
         use_anthropic_claude_code_credentials(root)?;
@@ -1237,6 +1344,48 @@ fn anthropic_oauth_flow(root: &Path, console: &mut Console<'_>) -> Result<bool> 
             "    Hermes will use Claude's credential store directly instead of copying a setup-token into {}/.env.",
             root.display()
         ));
+        return Ok(true);
+    }
+    let claude = anthropic_claude_cli();
+    if let Some(claude) = claude
+        && (console.is_tty() || std::env::var_os("HERMES_CLAUDE_BIN").is_some())
+    {
+        console.line("  Running 'claude setup-token' \u{2014} follow the prompts below.");
+        console.line("  A browser window will open for you to authorize access.");
+        console.blank();
+        let launched = std::process::Command::new(&claude)
+            .arg("setup-token")
+            .status();
+        if let Ok(status) = launched {
+            if !status.success() {
+                console.line(format!(
+                    "  'claude setup-token' exited with {}.",
+                    status.code().unwrap_or(-1)
+                ));
+            }
+            if anthropic_claude_code_available() {
+                use_anthropic_claude_code_credentials(root)?;
+                console.line("  \u{2713} Claude Code credentials linked.");
+                console.line(format!(
+                    "    Hermes will use Claude's credential store directly instead of copying a setup-token into {}/.env.",
+                    root.display()
+                ));
+                return Ok(true);
+            }
+        }
+        console.blank();
+        console.line("  If the setup-token was displayed above, paste it here:");
+        console.blank();
+        let Some(token) = console.ask_secret("  Paste setup-token (or Enter to cancel): ") else {
+            return Ok(false);
+        };
+        let token = token.trim();
+        if token.is_empty() {
+            console.line("  \u{26a0} Could not detect saved credentials.");
+            return Ok(false);
+        }
+        save_anthropic_oauth_token(root, token)?;
+        console.line("  \u{2713} Setup-token saved.");
         return Ok(true);
     }
     console.blank();
@@ -1636,6 +1785,9 @@ async fn pick_custom_endpoint_with_runner(
         console.line("\nCancelled.");
         return Ok(None);
     };
+    if context_length.is_none() && !model_name.trim().is_empty() {
+        report_context_length_detection(console, &model_name, &effective_url);
+    }
     let display_name = if display_input.is_empty() {
         default_name
     } else {
@@ -1865,6 +2017,34 @@ pub(super) fn pricing_for_models(
     hermes_providers::catalog_metadata::pricing_map(&registry, provider, models, Some(merged))
 }
 
+fn nous_account_is_free_tier(root: &Path) -> bool {
+    let state =
+        hermes_providers::oauth::store::load_provider_state(root, "nous").unwrap_or(Value::Null);
+    let anonymous = state
+        .get("account_tier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|tier| tier.eq_ignore_ascii_case("anonymous"));
+    let paid_service_access = state.get("paid_service_access").and_then(Value::as_bool);
+    let is_free_tier = state.get("is_free_tier").and_then(Value::as_bool) == Some(true);
+    anonymous || paid_service_access == Some(false) || is_free_tier
+}
+
+fn nous_portal_url(root: &Path) -> String {
+    hermes_providers::oauth::store::load_provider_state(root, "nous")
+        .and_then(|state| {
+            state
+                .get("portal_base_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| hermes_config::credentials::secret("HERMES_PORTAL_BASE_URL"))
+        .or_else(|| hermes_config::credentials::secret("NOUS_PORTAL_BASE_URL"))
+        .unwrap_or_else(|| oauth::DEFAULT_NOUS_PORTAL_URL.to_owned())
+}
+
 fn choose_model(
     console: &mut Console<'_>,
     models: &[String],
@@ -1876,13 +2056,32 @@ fn choose_model(
 ) -> Option<Pick> {
     let ordered = picker::picker_order(models, current);
     let pricing = pricing_for_models(root, merged, pricing_provider, &ordered);
-    let menu = picker::render_numbered_menu_with_pricing(
+    let (ordered, unavailable) = if catalog::normalize_provider(pricing_provider) == "nous"
+        && nous_account_is_free_tier(root)
+    {
+        picker::partition_models_by_tier(&ordered, &pricing, true)
+    } else {
+        (ordered, Vec::new())
+    };
+    let portal_url = nous_portal_url(root);
+    let menu = picker::render_numbered_menu_with_pricing_and_unavailable(
         &ordered,
         current,
         "Select default model:",
         Some(&pricing),
+        &unavailable,
+        &portal_url,
+        "",
     );
     console.print(format_args!("{menu}"));
+    if ordered.is_empty() && !unavailable.is_empty() {
+        console.line("No free models currently available.");
+        console.line(format!(
+            "Upgrade at {} to access paid models.",
+            portal_url.trim_end_matches('/')
+        ));
+        return None;
+    }
     loop {
         let prompt = format!("Choice [1-{}] (default: skip): ", ordered.len() + 2);
         let answer = console.ask(&prompt)?;
@@ -2266,6 +2465,31 @@ mod tests {
     }
 
     #[test]
+    fn context_length_feedback_matches_banner_format_and_offline_resolver() {
+        assert_eq!(format_context_length(128_000), "128K");
+        assert_eq!(format_context_length(1_048_576), "1M");
+        assert_eq!(format_context_length(4_000), "4K");
+        let mut output = Vec::new();
+        {
+            let mut console = Console::from_parts(
+                Box::new(std::io::Cursor::new(b"".as_slice())),
+                Box::new(&mut output),
+            );
+            report_context_length_detection(&mut console, "gpt-4o-mini", "https://x.test/v1");
+            report_context_length_detection(&mut console, "unknown-model", "https://x.test/v1");
+        }
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains("Context length auto-detected: 128K tokens"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Context length: not detected \u{2014} using the default 256K tokens (set model.context_length in config.yaml to override)"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn provider_names_and_origins_follow_upstream() {
         assert_eq!(
             auto_provider_name("http://localhost:11434/v1"),
@@ -2302,8 +2526,8 @@ mod tests {
             scope: Some("scope-y".into()),
             no_browser: true,
             timeout: Some(2.5),
-            ca_bundle: None,
-            insecure: false,
+            ca_bundle: Some(" /etc/ssl/custom.pem ".into()),
+            insecure: true,
         };
         let (portal, inference) = nous_login_urls(&options);
         assert_eq!(portal, "http://portal.test");
@@ -2312,10 +2536,14 @@ mod tests {
         assert_eq!(login.timeout_seconds, 2.5);
         assert_eq!(login.client_id.as_deref(), Some("client-x"));
         assert_eq!(login.scope.as_deref(), Some("scope-y"));
+        assert_eq!(login.ca_bundle.as_deref(), Some("/etc/ssl/custom.pem"));
+        assert!(login.insecure);
         assert!(!login.open_browser);
         let defaults = nous_login_options(&NousLoginOptions::default());
         assert_eq!(defaults.timeout_seconds, 15.0);
         assert_eq!(defaults.client_id, None);
+        assert_eq!(defaults.ca_bundle, None);
+        assert!(!defaults.insecure);
     }
 
     #[test]
@@ -2422,6 +2650,84 @@ mod tests {
         assert_eq!(selection.api_key.as_deref(), Some("${BOX_KEY}"));
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("Select a provider:"), "{text}");
+    }
+
+    #[test]
+    fn claude_cli_lookup_uses_override_and_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let bin_text = bin.display().to_string();
+        assert_eq!(claude_cli_lookup(Some(&bin_text), None), Some(bin.clone()));
+        let dir = temp.path().as_os_str();
+        if cfg!(unix) {
+            assert_eq!(claude_cli_lookup(None, Some(dir)), Some(bin.clone()));
+            assert_eq!(
+                claude_cli_lookup(Some("claude"), Some(dir)),
+                Some(bin.clone())
+            );
+        }
+        assert_eq!(claude_cli_lookup(Some("/missing/claude"), None), None);
+        assert_eq!(
+            claude_cli_lookup(None, Some(std::ffi::OsStr::new(""))),
+            None
+        );
+    }
+
+    #[test]
+    fn portal_tier_partition_marks_paid_models_unavailable_for_free_accounts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(!nous_account_is_free_tier(root));
+        std::fs::write(
+            root.join("auth.json"),
+            r#"{"providers":{"nous":{"access_token":"a","account_tier":"anonymous"}}}"#,
+        )
+        .unwrap();
+        assert!(nous_account_is_free_tier(root));
+        let pricing = json!({
+            "free-model": {"input": "free", "output": "free", "free": true},
+            "paid-model": {"input": "$1.00", "output": "$2.00", "free": false}
+        });
+        let models = vec!["free-model".to_owned(), "paid-model".to_owned()];
+        let (free_selectable, free_unavailable) =
+            picker::partition_models_by_tier(&models, &pricing, true);
+        assert_eq!(free_selectable, ["free-model"]);
+        assert_eq!(free_unavailable, ["paid-model"]);
+        let priced_only = json!({"free-model": pricing["free-model"].clone()});
+        let (selectable, unavailable) =
+            picker::partition_models_by_tier(&models, &priced_only, true);
+        assert_eq!(selectable, ["free-model"]);
+        assert_eq!(unavailable, ["paid-model"]);
+        let (selectable, unavailable) = picker::partition_models_by_tier(&models, &json!({}), true);
+        assert_eq!(selectable, models);
+        assert!(unavailable.is_empty());
+        let (selectable, unavailable) = picker::partition_models_by_tier(&models, &pricing, false);
+        assert_eq!(selectable, models);
+        assert!(unavailable.is_empty());
+        let menu = picker::render_numbered_menu_with_pricing_and_unavailable(
+            &free_selectable,
+            "",
+            "Select default model:",
+            Some(&pricing),
+            &free_unavailable,
+            "https://portal.example/",
+            "",
+        );
+        assert!(menu.contains("free-model"), "{menu}");
+        assert!(
+            menu.contains(
+                "Unavailable models (requires paid tier \u{2014} upgrade at https://portal.example)"
+            ),
+            "{menu}"
+        );
+        assert!(menu.contains("      paid-model  $1.00  $2.00"), "{menu}");
+        assert!(!menu.contains(". paid-model"), "{menu}");
     }
 
     #[test]

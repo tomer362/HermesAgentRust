@@ -1078,7 +1078,157 @@ fn check_config_drift(
             );
         }
     }
+    check_deprecated_config_and_env(root, raw, findings);
+    check_legacy_custom_providers(raw, findings);
     Ok(())
+}
+
+/// Legacy config keys still read for back-compat: warn-only, never auto-migrated
+/// (`doctor_config._DEPRECATED_CONFIG_KEYS`).
+const DEPRECATED_CONFIG_KEYS: [(&str, &str, &str); 5] = [
+    ("display", "tool_progress_overrides", "display.platforms"),
+    (
+        "delegation",
+        "max_async_children",
+        "delegation.max_concurrent_children",
+    ),
+    ("compression", "summary_model", "auxiliary.compression"),
+    ("compression", "summary_provider", "auxiliary.compression"),
+    ("compression", "summary_base_url", "auxiliary.compression"),
+];
+
+/// Deprecated env vars checked in the on-disk `.env` (not process env)
+/// (`doctor_config._DEPRECATED_ENV_VARS`).
+const DEPRECATED_ENV_VARS: [(&str, &str); 6] = [
+    (
+        "HERMES_TOOL_PROGRESS",
+        "display.tool_progress in config.yaml \u{2014} ignored/unsupported since config floor v12",
+    ),
+    (
+        "HERMES_TOOL_PROGRESS_MODE",
+        "display.tool_progress in config.yaml",
+    ),
+    ("TERMINAL_CWD", "terminal.cwd in config.yaml"),
+    ("MESSAGING_CWD", "terminal.cwd in config.yaml"),
+    ("QQ_HOME_CHANNEL", "QQBOT_HOME_CHANNEL"),
+    ("QQ_HOME_CHANNEL_NAME", "QQBOT_HOME_CHANNEL_NAME"),
+];
+
+fn env_file_map(root: &Path) -> std::collections::BTreeMap<String, String> {
+    let Ok(text) = fs::read_to_string(root.join(".env")) else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut values = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+        let Some((name, value)) = body.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|value| value.strip_suffix('\''))
+            })
+            .unwrap_or(value);
+        if !value.trim().is_empty() {
+            values.insert(name.trim().to_owned(), value.trim().to_owned());
+        }
+    }
+    values
+}
+
+fn collect_deprecated_config_keys(raw: &serde_json::Value) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for (section, key, replacement) in DEPRECATED_CONFIG_KEYS {
+        if raw
+            .get(section)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|object| object.contains_key(key))
+        {
+            found.push((format!("{section}.{key}"), replacement.to_owned()));
+        }
+    }
+    found
+}
+
+fn collect_deprecated_env_vars(root: &Path) -> Vec<(String, String)> {
+    let env = env_file_map(root);
+    DEPRECATED_ENV_VARS
+        .iter()
+        .filter(|(name, _)| env.get(*name).is_some_and(|value| !value.trim().is_empty()))
+        .map(|(name, replacement)| ((*name).to_owned(), (*replacement).to_owned()))
+        .collect()
+}
+
+fn check_deprecated_config_and_env(root: &Path, raw: &serde_json::Value, findings: &mut Findings) {
+    let deprecated = collect_deprecated_config_keys(raw);
+    let deprecated_env = collect_deprecated_env_vars(root);
+    if deprecated.is_empty() && deprecated_env.is_empty() {
+        findings.ok("No deprecated config keys or env vars");
+        return;
+    }
+    for (legacy, replacement) in deprecated.iter().chain(deprecated_env.iter()) {
+        findings.warn(&format!("Deprecated: {legacy} (use {replacement} instead)"));
+    }
+}
+
+fn custom_provider_endpoint_url(entry: &serde_json::Value) -> String {
+    ["api", "base_url", "url"]
+        .iter()
+        .find_map(|key| entry.get(*key).and_then(serde_json::Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn check_legacy_custom_providers(raw: &serde_json::Value, findings: &mut Findings) {
+    let Some(legacy) = raw
+        .get("custom_providers")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    let twins: std::collections::HashSet<String> = raw
+        .get("providers")
+        .and_then(serde_json::Value::as_object)
+        .map(|providers| {
+            providers
+                .values()
+                .filter(|entry| entry.is_object())
+                .map(custom_provider_endpoint_url)
+                .filter(|url| !url.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    for entry in legacy {
+        if !entry.is_object() {
+            continue;
+        }
+        let url = custom_provider_endpoint_url(entry);
+        if url.is_empty() || twins.contains(&url) {
+            continue;
+        }
+        let label = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&url)
+            .to_owned();
+        findings.warn(&format!(
+            "Legacy custom_providers entry '{label}' has no providers: twin"
+        ));
+        findings.info("Move it into config.yaml providers: as `providers.<key>.api: <url>` and delete it from the list");
+    }
 }
 
 fn auth_store(root: &Path) -> Option<serde_json::Value> {

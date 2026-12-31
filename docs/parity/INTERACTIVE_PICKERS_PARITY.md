@@ -57,9 +57,22 @@ configuration surfaces on top of the existing non-interactive commands and confi
 - Anthropic auth submenu (`_model_flow_anthropic` / `_anthropic_authenticate`): existing env,
   pool or Claude Code credentials offer use/reauthenticate/cancel (default reuse on blank/EOF);
   new auth offers `Claude Pro/Max subscription (OAuth login)` (links valid Claude Code
-  credentials or accepts a pasted `sk-ant-oat...` setup-token, clearing the API-key slot), an
-  Anthropic API key (saved to `.env`, clearing the setup-token slot), or cancel. The bounded
-  port guides users to `claude setup-token` instead of spawning the interactive CLI itself.
+  credentials, runs `claude setup-token` on a TTY via `HERMES_CLAUDE_BIN`/PATH when installed, or
+  accepts a pasted `sk-ant-oat...` setup-token, clearing the API-key slot), an Anthropic API key
+  (saved to `.env`, clearing the setup-token slot), or cancel. Non-TTY runs never spawn the
+  interactive Claude CLI and fall back to the install guide + paste prompt.
+- Nous OAuth login forwards `--ca-bundle` / `--insecure` into the shared OAuth client
+  (`oauth::LoginOptions::{ca_bundle,insecure}`, also exposed on `hermes auth add nous --ca-bundle
+  --insecure`): invalid PEM bundles fail closed, missing bundle paths fall back to the default
+  trust store like upstream, and `insecure` wins over a bundle.
+- Custom-endpoint context feedback: a blank context prompt now reports the offline resolver's
+  result (`Context length auto-detected: 128K tokens`) or the 256K default notice without writing
+  an override into config.
+- Portal free-tier partitioning: when the cached Nous pricing map is present and the account state
+  marks a free tier (`account_tier: anonymous`, `paid_service_access: false` or `is_free_tier`),
+  the picker renders non-free models in the unnumbered unavailable block with the upgrade footer
+  and refuses selection when no free models are available; paid accounts and cold catalogs render
+  unchanged.
 - Named `custom_providers` / `providers.<key>` entries preserve raw `${VAR}`/`key_env` references
   (no plaintext secret in config.yaml), update the selected model/default_model and clear stale
   primary route fields when persisted.
@@ -173,21 +186,15 @@ configuration surfaces on top of the existing non-interactive commands and confi
 ## Remaining gaps
 
 - Curses/arrow-key TUI navigation (Escape/Left navigation, radio lists) is not ported; the
-  numbered/injected line prompt is used everywhere.
-- `model --ca-bundle` / `--insecure` are accepted by the CLI parser but the shared OAuth client
-  owns its TLS trust store, so they are not forwarded to the device-code client yet.
+  numbered/injected line prompt is used everywhere. `claude setup-token` spawning is TTY-gated
+  (or explicit `HERMES_CLAUDE_BIN`) so scripted/non-interactive runs stay deterministic.
 - Codex CLI ambient-login auto-import during `hermes model` is intentionally absent: upstream
   removed shared-file auto-import (#12360) and keeps explicit adoption in
-  `hermes auth add openai-codex --from-cli`, which this port implements. Portal free/paid tier
-  partitioning remains open; named custom provider model discovery remains on-demand through the
-  edit/config surfaces rather than the picker. The model picker's pricing columns read the cached
-  models.dev registry offline only; live pricing fetchers feed `--json`/dashboard refresh as
-  before, and cached usage-gauge window rows (`model_picker_usage`) remain a separate
-  dashboard/JSON surface.
-- Context-length auto-detection feedback after a blank custom-endpoint context prompt is not
-  printed yet (the value is still saved only when provided); Anthropic's guided OAuth path links
-  existing Claude Code credentials or accepts a pasted setup-token instead of spawning
-  `claude setup-token` itself.
+  `hermes auth add openai-codex --from-cli`, which this port implements. Live Portal
+  `freeRecommendedModels`/`paidRecommendedModels` recommendation fetching and usage-window plan
+  gauges remain dashboard/JSON surfaces; the picker's tier partition reads the cached models.dev
+  registry offline. Named custom provider model discovery remains on-demand through the
+  edit/config surfaces rather than the picker.
 - `hermes setup tts|gateway` and the full setup summary/Tool Gateway opt-in remain open.
 - `hermes setup terminal` does not install Python SDK extras or offer Modal managed-subscription
   mode; plugin-registered terminal backends are not listed. Vercel's existing Vercel access token

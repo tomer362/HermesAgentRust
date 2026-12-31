@@ -3,9 +3,8 @@
 //! Bounded port of upstream `hermes_cli/mcp_config.py::_MCP_PRESETS` and
 //! `hermes_cli/mcp_catalog.py`: validated `manifest.yaml` entries under
 //! `HERMES_OPTIONAL_MCPS` (or a source checkout's `optional-mcps/`) can be listed and
-//! translated into `mcp_servers.<name>` config blocks. Git-clone bootstrap installs and
-//! interactive tool checklists stay in the CLI/catalog gaps; every manifest field that
-//! reaches `config.yaml` is shape-checked here.
+//! translated into `mcp_servers.<name>` config blocks. Git-clone bootstrap installs stay in the
+//! CLI/catalog gaps; every manifest field that reaches `config.yaml` is shape-checked here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

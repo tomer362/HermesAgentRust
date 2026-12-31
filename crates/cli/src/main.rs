@@ -54,6 +54,8 @@ mod lsp_cmd;
 pub(crate) use hermes_runtime::manual_compress;
 mod mcp_cmd;
 mod mcp_list;
+mod mcp_picker;
+mod mcp_tool_filters;
 mod memory_cmd;
 mod memory_host;
 mod migrate_agent;
@@ -118,6 +120,7 @@ mod skin_cmd;
 mod slash;
 mod slash_registry;
 mod status_cmd;
+mod status_gateway;
 mod status_probes;
 mod tools_cmd;
 mod tools_ui;
@@ -486,7 +489,7 @@ enum Action {
     /// Manage MCP server configuration entries.
     Mcp {
         #[command(subcommand)]
-        action: McpAction,
+        action: Option<McpAction>,
     },
     /// List profile-local SKILL.md metadata without executing skills.
     Skills {
@@ -1894,6 +1897,8 @@ enum CronAction {
 
 #[derive(Subcommand)]
 enum McpAction {
+    /// Open the interactive MCP catalog picker (default when no subcommand is given).
+    Picker,
     /// Add an MCP server entry to config.yaml.
     Add {
         /// Server name used as the config key.
@@ -4757,88 +4762,100 @@ async fn run() -> Result<()> {
                 }
             }
         },
-        Action::Mcp { action } => match action {
-            McpAction::Add {
-                name,
-                url,
-                command,
-                args,
-                env,
-                auth,
-                connect_timeout,
-                transport,
-                preset,
-            } => {
+        Action::Mcp { action } => {
+            let Some(action) = action else {
                 let root = profiles.select(cli.profile.as_deref())?;
-                mcp_cmd::add(
-                    &root,
-                    &name,
-                    url.as_deref(),
-                    command.as_deref(),
-                    &args,
-                    &env,
-                    auth.as_deref(),
+                mcp_picker::run(&root)?;
+                return Ok(());
+            };
+            match action {
+                McpAction::Picker => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    mcp_picker::run(&root)?;
+                }
+                McpAction::Add {
+                    name,
+                    url,
+                    command,
+                    args,
+                    env,
+                    auth,
                     connect_timeout,
-                    transport.as_deref(),
-                    preset.as_deref(),
-                )
-                .await?;
-            }
-            McpAction::Remove { name } => {
-                let root = profiles.select(cli.profile.as_deref())?;
-                mcp_cmd::remove(&root, &name)?;
-            }
-            McpAction::List { json } => {
-                let root = profiles.select(cli.profile.as_deref())?;
-                mcp_list::list(&root, json)?;
-            }
-            McpAction::Test { name } => {
-                let root = profiles.select(cli.profile.as_deref())?;
-                let code = mcp_cmd::test(&root, &name)?;
-                if code != 0 {
-                    std::process::exit(code);
+                    transport,
+                    preset,
+                } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    mcp_cmd::add(
+                        &root,
+                        &name,
+                        url.as_deref(),
+                        command.as_deref(),
+                        &args,
+                        &env,
+                        auth.as_deref(),
+                        connect_timeout,
+                        transport.as_deref(),
+                        preset.as_deref(),
+                    )
+                    .await?;
+                }
+                McpAction::Remove { name } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    mcp_cmd::remove(&root, &name)?;
+                }
+                McpAction::List { json } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    mcp_list::list(&root, json)?;
+                }
+                McpAction::Test { name } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    let code = mcp_cmd::test(&root, &name)?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                McpAction::Configure { name } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    mcp_cmd::configure(&root, &name)?;
+                }
+                McpAction::Login { name, flow } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    let code = mcp_cmd::login(&root, &name, flow.as_deref()).await?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                McpAction::Reauth { name, all, flow } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    let code =
+                        mcp_cmd::reauth(&root, name.as_deref(), all, flow.as_deref()).await?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                McpAction::Logout { name, all } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    let code = mcp_cmd::logout(&root, name.as_deref(), all)?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                McpAction::Presets { json } => {
+                    mcp_cmd::presets(json)?;
+                }
+                McpAction::Catalog { json } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    mcp_cmd::catalog(&root, json)?;
+                }
+                McpAction::Install { identifier, env } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    let code = mcp_cmd::install(&root, &identifier, &env)?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
                 }
             }
-            McpAction::Configure { name } => {
-                let root = profiles.select(cli.profile.as_deref())?;
-                mcp_cmd::configure(&root, &name)?;
-            }
-            McpAction::Login { name, flow } => {
-                let root = profiles.select(cli.profile.as_deref())?;
-                let code = mcp_cmd::login(&root, &name, flow.as_deref()).await?;
-                if code != 0 {
-                    std::process::exit(code);
-                }
-            }
-            McpAction::Reauth { name, all, flow } => {
-                let root = profiles.select(cli.profile.as_deref())?;
-                let code = mcp_cmd::reauth(&root, name.as_deref(), all, flow.as_deref()).await?;
-                if code != 0 {
-                    std::process::exit(code);
-                }
-            }
-            McpAction::Logout { name, all } => {
-                let root = profiles.select(cli.profile.as_deref())?;
-                let code = mcp_cmd::logout(&root, name.as_deref(), all)?;
-                if code != 0 {
-                    std::process::exit(code);
-                }
-            }
-            McpAction::Presets { json } => {
-                mcp_cmd::presets(json)?;
-            }
-            McpAction::Catalog { json } => {
-                let root = profiles.select(cli.profile.as_deref())?;
-                mcp_cmd::catalog(&root, json)?;
-            }
-            McpAction::Install { identifier, env } => {
-                let root = profiles.select(cli.profile.as_deref())?;
-                let code = mcp_cmd::install(&root, &identifier, &env)?;
-                if code != 0 {
-                    std::process::exit(code);
-                }
-            }
-        },
+        }
         Action::Webhook { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             let code = match action {

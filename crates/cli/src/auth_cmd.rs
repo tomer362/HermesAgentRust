@@ -72,6 +72,12 @@ pub enum AuthAction {
         /// Nous inference base URL.
         #[arg(long)]
         inference_url: Option<String>,
+        /// Path to CA bundle PEM file for OAuth TLS verification.
+        #[arg(long)]
+        ca_bundle: Option<String>,
+        /// Disable TLS verification for OAuth login (testing only).
+        #[arg(long)]
+        insecure: bool,
     },
     /// List pooled credentials.
     List {
@@ -590,12 +596,18 @@ fn login_options(
     no_browser: bool,
     client_id: Option<String>,
     scope: Option<String>,
+    ca_bundle: Option<String>,
+    insecure: bool,
 ) -> oauth::LoginOptions {
     oauth::LoginOptions {
         timeout_seconds: timeout.filter(|t| *t > 0.0).unwrap_or(15.0),
         open_browser: !no_browser && !oauth::is_remote_session() && io::stdout().is_terminal(),
         client_id,
         scope,
+        ca_bundle: ca_bundle
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty()),
+        insecure,
     }
 }
 
@@ -862,7 +874,7 @@ async fn upgrade(
     let inference = hermes_config::credentials::secret("NOUS_INFERENCE_BASE_URL")
         .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
     let mut pool = pool;
-    let options = login_options(timeout, no_browser, None, None);
+    let options = login_options(timeout, no_browser, None, None, None, false);
     match oauth::nous_device_login_with(
         &portal,
         &inference,
@@ -912,6 +924,8 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
             timeout,
             portal_url,
             inference_url,
+            ca_bundle,
+            insecure,
         } => {
             let key = pool_key(root, &provider, false)?;
             let custom = !OAUTH_DEFAULT_PROVIDERS.contains(&key.as_str());
@@ -1015,7 +1029,9 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                             label,
                             pool.entries().len() + 1,
                             &mut out,
-                            login_options(timeout, no_browser, client_id, scope),
+                            login_options(
+                                timeout, no_browser, client_id, scope, ca_bundle, insecure,
+                            ),
                         )
                         .await
                         .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
