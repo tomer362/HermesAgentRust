@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use hermes_runtime::AdapterError;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CronRunRecord {
@@ -132,4 +132,90 @@ pub fn cron_run_history(
     });
     records.truncate(limit as usize);
     Ok(records)
+}
+
+/// Cancel one job's outstanding durable claim, recording a terminal `cancelled` outcome and the
+/// operator reason (`SqliteCronClaims::cancel`, upstream `cron.cancellation.cancel_run`). Returns
+/// the fenced claim token when a claim was released; never creates the store or claim tables.
+pub fn cancel_cron_run(
+    root: &Path,
+    job_id: &str,
+    reason: Option<&str>,
+) -> Result<Option<String>, AdapterError> {
+    let db_path = root.join("sessions.sqlite3");
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let mut connection: Connection = crate::connect(&db_path)?;
+    let has_table = |connection: &Connection, name: &str| -> rusqlite::Result<bool> {
+        connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name],
+            |row| row.get(0),
+        )
+    };
+    if !has_table(&connection, "cron_claims")? {
+        return Ok(None);
+    }
+    let has_token = connection
+        .prepare("PRAGMA table_info(cron_claims)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|column| column == "token");
+    if !has_token {
+        return Ok(None);
+    }
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let claim: Option<(String, String)> = transaction
+        .query_row(
+            "SELECT occurrence, token FROM cron_claims WHERE job_id = ?1",
+            [job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((occurrence, token)) = claim else {
+        transaction.commit()?;
+        return Ok(None);
+    };
+    let removed = transaction.execute(
+        "DELETE FROM cron_claims WHERE job_id = ?1 AND occurrence = ?2 AND token = ?3",
+        params![job_id, occurrence, token],
+    )?;
+    if removed != 1 {
+        transaction.commit()?;
+        return Ok(None);
+    }
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cron_outcomes (
+            job_id TEXT NOT NULL,
+            occurrence TEXT NOT NULL,
+            outcome TEXT NOT NULL CHECK(outcome IN ('succeeded', 'failed', 'cancelled')),
+            PRIMARY KEY(job_id, occurrence)
+        );
+        CREATE TABLE IF NOT EXISTS cron_cancellations (
+            job_id TEXT NOT NULL,
+            occurrence TEXT NOT NULL,
+            reason TEXT,
+            cancelled_at INTEGER NOT NULL,
+            PRIMARY KEY(job_id, occurrence)
+        );",
+    )?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    transaction.execute(
+        "INSERT INTO cron_outcomes(job_id, occurrence, outcome) VALUES (?1, ?2, 'cancelled') \
+         ON CONFLICT(job_id, occurrence) DO UPDATE SET outcome = 'cancelled'",
+        params![job_id, occurrence],
+    )?;
+    transaction.execute(
+        "INSERT INTO cron_cancellations(job_id, occurrence, reason, cancelled_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(job_id, occurrence) DO UPDATE SET reason = excluded.reason, \
+         cancelled_at = excluded.cancelled_at",
+        params![job_id, occurrence, reason, now],
+    )?;
+    transaction.commit()?;
+    Ok(Some(token))
 }

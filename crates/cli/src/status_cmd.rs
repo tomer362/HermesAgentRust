@@ -247,10 +247,15 @@ fn render_apikey_providers(
     root: &Path,
     env: &ProfileEnv,
     lmstudio: Option<&crate::status_probes::ProbeRow>,
+    probes: &[crate::status_probes::ProbeRow],
 ) {
     println!();
     println!("\u{25c6} API-Key Providers");
     for (label, variables) in APIKEY_PROVIDERS {
+        if let Some(row) = probes.iter().find(|row| row.label == *label) {
+            println!("  {label:<16} {}", row.rendered());
+            continue;
+        }
         let ok = configured_any(root, env, variables);
         println!(
             "  {label:<16} {} {}",
@@ -264,6 +269,54 @@ fn render_apikey_providers(
     }
     if let Some(row) = lmstudio {
         println!("  {:<16} {}", "LM Studio", row.rendered());
+    }
+}
+
+/// Platforms the gateway would start: env-configured or explicitly enabled platform blocks,
+/// minus any platform explicitly disabled in config (upstream `GatewayConfig.get_connected_platforms`).
+fn connected_platforms(config: &Value, env: &ProfileEnv) -> Vec<String> {
+    let disabled = |name: &str| -> bool {
+        let section = doc::get_path(config, &format!("platforms.{name}"))
+            .ok()
+            .flatten()
+            .cloned()
+            .unwrap_or(Value::Null);
+        section.get("enabled").and_then(Value::as_bool) == Some(false)
+            || section.as_bool() == Some(false)
+    };
+    let mut platforms = PLATFORM_ENV
+        .iter()
+        .filter(|(platform, variable)| {
+            !disabled(platform)
+                && env
+                    .resolve(variable, |name| std::env::var(name).ok())
+                    .is_some_and(|value| !value.trim().is_empty())
+        })
+        .map(|(platform, _)| (*platform).to_owned())
+        .collect::<Vec<_>>();
+    for platform in crate::dump_cmd::config_platforms(config) {
+        if !platforms.contains(&platform) {
+            platforms.push(platform);
+        }
+    }
+    platforms
+}
+
+fn render_oauth_refresh_probes(root: &Path) {
+    let rows = crate::status_probes::oauth_refresh_rows(root);
+    println!();
+    println!("\u{25c6} OAuth Refresh Probes");
+    for row in rows {
+        kv(&format!("{}:", row.label), &row.rendered());
+    }
+}
+
+fn render_gateway_service(root: &Path) {
+    let snapshot = crate::status_gateway::snapshot(root);
+    println!();
+    println!("\u{25c6} Gateway Service");
+    for (label, value) in crate::status_gateway::render_rows(&snapshot) {
+        kv(&label, &value);
     }
 }
 
@@ -357,16 +410,7 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
     };
     kv("Providers:", &provider_text);
     kv("Gateway:", &crate::gateway_status::probe(root).await);
-    let mut platforms = PLATFORM_ENV
-        .iter()
-        .filter(|(_, name)| configured(root, &env, name))
-        .map(|(platform, _)| (*platform).to_owned())
-        .collect::<Vec<_>>();
-    for platform in crate::dump_cmd::config_platforms(&config) {
-        if !platforms.contains(&platform) {
-            platforms.push(platform);
-        }
-    }
+    let platforms = connected_platforms(&config, &env);
     let platform_text = if platforms.is_empty() {
         "none configured".to_owned()
     } else {
@@ -509,9 +553,17 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
             }
         }
         render_oauth_providers(root, store.as_ref());
+        if deep {
+            render_oauth_refresh_probes(root);
+        }
 
-        render_apikey_providers(root, &env, lmstudio.as_ref());
+        let apikey_probes = probe_report
+            .as_ref()
+            .map(|report| report.apikeys.as_slice())
+            .unwrap_or(&[]);
+        render_apikey_providers(root, &env, lmstudio.as_ref(), apikey_probes);
         render_messaging_platforms(&config, &platforms);
+        render_gateway_service(root);
 
         if let Some(report) = &probe_report {
             println!();
@@ -608,5 +660,24 @@ mod tests {
         assert_eq!(model_label(&merged), "some-model");
         let merged = doc::merged_config("model:\n  default: other\n").unwrap();
         assert_eq!(model_label(&merged), "other");
+    }
+
+    #[test]
+    fn connected_platforms_respect_explicit_disable_even_with_env_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=token\nDISCORD_BOT_TOKEN=token\n",
+        )
+        .unwrap();
+        let env = ProfileEnv::load(temp.path());
+        let config = doc::merged_config(
+            "platforms:\n  discord:\n    enabled: false\n  matrix:\n    enabled: true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            connected_platforms(&config, &env),
+            vec!["telegram".to_owned(), "matrix".to_owned()]
+        );
     }
 }

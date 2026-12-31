@@ -53,6 +53,7 @@ use hermes_tools::profile_store::{write_config, write_private_json};
 
 use super::super::GatewayState;
 use super::memory_runtime::{MemoryOAuthFlowError, run_setup_step};
+use super::scope;
 use hermes_config::memory_setup::trim_setup_output;
 
 fn json_error(status: StatusCode, detail: impl Into<String>) -> Response {
@@ -319,15 +320,23 @@ fn provider_storage_payload(
 }
 
 /// `GET /api/memory`.
-pub(super) async fn status(State(state): State<GatewayState>) -> Json<Value> {
-    let raw = read_config(&state.profile_root).unwrap_or_default();
+pub(super) async fn status(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let scoped = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped,
+        Err(response) => return response,
+    };
+    let root = scoped.root;
+    let raw = read_config(&root).unwrap_or_default();
     let config = MemoryProviderConfig::parse(&raw);
-    let rows: Vec<Value> = provider_statuses(&state.profile_root, &config)
+    let rows: Vec<Value> = provider_statuses(&root, &config)
         .iter()
         .map(ProviderStatusRow::to_json)
         .collect();
     let file_size = |name: &str| -> u64 {
-        let path = state.profile_root.join("memories").join(name);
+        let path = root.join("memories").join(name);
         fs::symlink_metadata(path)
             .ok()
             .filter(|metadata| metadata.file_type().is_file())
@@ -341,6 +350,7 @@ pub(super) async fn status(State(state): State<GatewayState>) -> Json<Value> {
             "user": file_size("USER.md"),
         },
     }))
+    .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -349,7 +359,16 @@ struct ProviderSelect {
 }
 
 /// `PUT /api/memory/provider`.
-pub(super) async fn select_provider(State(state): State<GatewayState>, body: Bytes) -> Response {
+pub(super) async fn select_provider(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let scoped = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped,
+        Err(response) => return response,
+    };
+    let root = scoped.root;
     let Ok(body) = serde_json::from_slice::<ProviderSelect>(&body) else {
         return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
     };
@@ -366,9 +385,9 @@ pub(super) async fn select_provider(State(state): State<GatewayState>, body: Byt
                 format!("Unknown memory provider: {provider}"),
             );
         }
-        let raw = read_config(&state.profile_root).unwrap_or_default();
+        let raw = read_config(&root).unwrap_or_default();
         let config = MemoryProviderConfig::parse(&raw);
-        let Some(row) = provider_status(&state.profile_root, &config, &provider) else {
+        let Some(row) = provider_status(&root, &config, &provider) else {
             return json_error(
                 StatusCode::NOT_FOUND,
                 format!("Unknown memory provider: {provider}"),
@@ -385,7 +404,7 @@ pub(super) async fn select_provider(State(state): State<GatewayState>, body: Byt
         }
     }
     let _guard = super::state_write_lock();
-    let raw = match read_config(&state.profile_root) {
+    let raw = match read_config(&root) {
         Ok(raw) => raw,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
     };
@@ -398,7 +417,7 @@ pub(super) async fn select_provider(State(state): State<GatewayState>, body: Byt
         Ok(updated) => updated,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
     };
-    if let Err(error) = write_config(&state.profile_root, &updated) {
+    if let Err(error) = write_config(&root, &updated) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"));
     }
     Json(json!({"ok": true, "active": provider})).into_response()
@@ -410,7 +429,16 @@ struct MemoryResetBody {
 }
 
 /// `POST /api/memory/reset`.
-pub(super) async fn reset_memory(State(state): State<GatewayState>, body: Bytes) -> Response {
+pub(super) async fn reset_memory(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let scoped = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped,
+        Err(response) => return response,
+    };
+    let root = scoped.root;
     let body = if body.is_empty() {
         MemoryResetBody { target: None }
     } else {
@@ -432,7 +460,7 @@ pub(super) async fn reset_memory(State(state): State<GatewayState>, body: Bytes)
         if target != "all" && target != key {
             continue;
         }
-        let path = state.profile_root.join("memories").join(file);
+        let path = root.join("memories").join(file);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_file() => {
                 if let Err(error) = fs::remove_file(&path) {
@@ -473,19 +501,24 @@ pub(super) async fn get_provider_config(
             format!("Unknown memory provider: {name}"),
         );
     }
+    let scoped = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped,
+        Err(response) => return response,
+    };
+    let root = scoped.root;
     let declared = query.get("surface").map(String::as_str) == Some("declared");
     let registry = state.dashboard.memory_registry();
-    let installed = find_installed_provider(&state.profile_root, &name);
-    let raw = read_config(&state.profile_root).unwrap_or_default();
+    let installed = find_installed_provider(&root, &name);
+    let raw = read_config(&root).unwrap_or_default();
     let config = MemoryProviderConfig::parse(&raw);
     let registered = registry.contains(&name);
     if !declared && registered {
-        let mut provider = match resolve_provider(&registry, &state.profile_root, &name) {
+        let mut provider = match resolve_provider(&registry, &root, &name) {
             Ok(provider) => provider,
             Err((status, detail)) => return json_error(status, detail),
         };
         return Json(legacy_provider_payload(
-            &state.profile_root,
+            &root,
             &config,
             &name,
             provider.as_mut(),
@@ -528,17 +561,17 @@ pub(super) async fn get_provider_config(
     };
     match schema.storage.as_str() {
         STORAGE_FLAT_JSON => {
-            if let Err(error) = read_flat_json(&state.profile_root, &schema) {
+            if let Err(error) = read_flat_json(&root, &schema) {
                 return json_error(StatusCode::BAD_REQUEST, error);
             }
-            Json(declared_payload(&state.profile_root, &config, &schema)).into_response()
+            Json(declared_payload(&root, &config, &schema)).into_response()
         }
         STORAGE_PROVIDER => {
-            let mut provider = match resolve_provider(&registry, &state.profile_root, &name) {
+            let mut provider = match resolve_provider(&registry, &root, &name) {
                 Ok(provider) => provider,
                 Err((status, detail)) => return json_error(status, detail),
             };
-            match provider_storage_payload(&state.profile_root, &schema, provider.as_mut()) {
+            match provider_storage_payload(&root, &schema, provider.as_mut()) {
                 Ok(payload) => Json(payload).into_response(),
                 Err((status, detail)) => json_error(status, detail),
             }
@@ -1129,6 +1162,7 @@ pub(super) fn memory_provider_schema_options(profile: &Path) -> Vec<String> {
 pub(super) async fn setup_provider(
     State(state): State<GatewayState>,
     AxumPath(name): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
     if !valid_dashboard_provider_name(&name) {
@@ -1137,6 +1171,10 @@ pub(super) async fn setup_provider(
             format!("Unknown memory provider: {name}"),
         );
     }
+    let scoped = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped,
+        Err(response) => return response,
+    };
     let mut submitted_values: Option<Map<String, Value>> = None;
     if !body.is_empty() {
         match serde_json::from_slice::<Value>(&body) {
@@ -1152,7 +1190,7 @@ pub(super) async fn setup_provider(
             _ => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
         }
     }
-    let profile_root = state.profile_root.clone();
+    let profile_root = scoped.root;
     let registry = state.dashboard.memory_registry();
     let runner = state.dashboard.memory_setup_runner();
     let name_for_task = name.clone();
@@ -1352,6 +1390,11 @@ pub(super) async fn put_provider_config(
             format!("Unknown memory provider: {name}"),
         );
     }
+    let scoped = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped,
+        Err(response) => return response,
+    };
+    let root = scoped.root;
     let value: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
@@ -1363,24 +1406,20 @@ pub(super) async fn put_provider_config(
     };
     let declared_surface = query.get("surface").map(String::as_str) == Some("declared");
     let registry = state.dashboard.memory_registry();
-    let installed = find_installed_provider(&state.profile_root, &name);
+    let installed = find_installed_provider(&root, &name);
     if !declared_surface && registry.contains(&name) {
         let _guard = super::state_write_lock();
-        let mut provider = match resolve_provider(&registry, &state.profile_root, &name) {
+        let mut provider = match resolve_provider(&registry, &root, &name) {
             Ok(provider) => provider,
             Err((status, detail)) => return json_error(status, detail),
         };
-        if let Err(error) =
-            apply_legacy_provider_values(&state.profile_root, provider.as_mut(), &values)
-        {
+        if let Err(error) = apply_legacy_provider_values(&root, provider.as_mut(), &values) {
             return json_error(StatusCode::BAD_REQUEST, error);
         }
-        if let Err((status, detail)) =
-            require_provider_ready(&state.profile_root, &name, provider.as_mut())
-        {
+        if let Err((status, detail)) = require_provider_ready(&root, &name, provider.as_mut()) {
             return json_error(status, detail);
         }
-        if let Err(error) = activate_memory_provider(&state.profile_root, &name) {
+        if let Err(error) = activate_memory_provider(&root, &name) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, error);
         }
         return Json(json!({"ok": true, "active": name})).into_response();
@@ -1460,13 +1499,13 @@ pub(super) async fn put_provider_config(
         }
     }
     if provider_storage {
-        let mut provider = match resolve_provider(&registry, &state.profile_root, &name) {
+        let mut provider = match resolve_provider(&registry, &root, &name) {
             Ok(provider) => provider,
             Err((status, detail)) => return json_error(status, detail),
         };
         let _guard = super::state_write_lock();
         let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            provider.write_config_fields(&Value::Object(provider_fields), &state.profile_root)
+            provider.write_config_fields(&Value::Object(provider_fields), &root)
         }));
         match saved {
             Ok(Ok(())) => {}
@@ -1486,17 +1525,17 @@ pub(super) async fn put_provider_config(
             }
         }
         for (key, value) in &secrets {
-            if let Err(error) = write_env_value(&state.profile_root, key, value) {
+            if let Err(error) = write_env_value(&root, key, value) {
                 return json_error(StatusCode::BAD_REQUEST, format!("{error:#}"));
             }
         }
-        if let Err(error) = activate_memory_provider(&state.profile_root, &name) {
+        if let Err(error) = activate_memory_provider(&root, &name) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, error);
         }
         return Json(json!({"ok": true, "active": schema.name})).into_response();
     }
     let _guard = super::state_write_lock();
-    let mut stored = match read_flat_json(&state.profile_root, &schema) {
+    let mut stored = match read_flat_json(&root, &schema) {
         Ok(stored) => stored,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
     };
@@ -1515,15 +1554,15 @@ pub(super) async fn put_provider_config(
             }
         }
     }
-    if let Err(message) = write_flat_json(&state.profile_root, &schema, &stored) {
+    if let Err(message) = write_flat_json(&root, &schema, &stored) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, message);
     }
     for (key, value) in &secrets {
-        if let Err(error) = write_env_value(&state.profile_root, key, value) {
+        if let Err(error) = write_env_value(&root, key, value) {
             return json_error(StatusCode::BAD_REQUEST, format!("{error:#}"));
         }
     }
-    if let Err(error) = activate_memory_provider(&state.profile_root, &schema.name) {
+    if let Err(error) = activate_memory_provider(&root, &schema.name) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, error);
     }
     Json(json!({"ok": true, "active": schema.name})).into_response()
@@ -1533,6 +1572,7 @@ pub(super) async fn put_provider_config(
 pub(super) async fn provider_oauth_status(
     State(state): State<GatewayState>,
     AxumPath(name): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !valid_oauth_provider_name(&name) {
         return json_error(
@@ -1540,8 +1580,12 @@ pub(super) async fn provider_oauth_status(
             format!("unknown memory provider '{name}'"),
         );
     }
+    let scoped = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped,
+        Err(response) => return response,
+    };
     let driver = state.dashboard.memory_oauth_driver();
-    let profile_root = state.profile_root.clone();
+    let profile_root = scoped.root;
     let name_for_task = name.clone();
     let result =
         tokio::task::spawn_blocking(move || driver.status(&profile_root, &name_for_task)).await;
@@ -1559,6 +1603,7 @@ pub(super) async fn provider_oauth_status(
 pub(super) async fn provider_oauth_start(
     State(state): State<GatewayState>,
     AxumPath(name): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !valid_oauth_provider_name(&name) {
         return json_error(
@@ -1566,8 +1611,12 @@ pub(super) async fn provider_oauth_start(
             format!("unknown memory provider '{name}'"),
         );
     }
+    let scoped = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped,
+        Err(response) => return response,
+    };
     let driver = state.dashboard.memory_oauth_driver();
-    let profile_root = state.profile_root.clone();
+    let profile_root = scoped.root;
     let name_for_task = name.clone();
     let result =
         tokio::task::spawn_blocking(move || driver.start(&profile_root, &name_for_task)).await;

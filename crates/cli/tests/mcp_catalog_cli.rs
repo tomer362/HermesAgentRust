@@ -296,6 +296,31 @@ install:
     assert!(stdout(&logout).contains("Removed OAuth tokens/client for 'demo'"));
 }
 
+#[test]
+fn bare_mcp_prints_catalog_picker_table_when_non_interactive() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let catalog = temporary.path().join("optional-mcps");
+    std::fs::create_dir_all(&catalog).unwrap();
+    seed(
+        &state,
+        "model:\n  default: safe-model\nmcp_servers:\n  local:\n    command: local-server\n    enabled: false\n",
+    );
+    write_manifest(
+        &catalog,
+        "demo",
+        "manifest_version: 1\nname: demo\ndescription: Demo MCP server\ntransport: {type: stdio, command: npx}\nauth: {type: none}\n",
+    );
+    let output = cli(&state, &catalog, &["mcp"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("MCP Catalog + configured servers:"), "{text}");
+    assert!(text.contains("available"), "{text}");
+    assert!(text.contains("demo"), "{text}");
+    assert!(text.contains("local"), "{text}");
+    assert!(text.contains("custom \u{2014} disabled"), "{text}");
+}
+
 #[cfg(unix)]
 #[test]
 fn add_preset_fills_codex_transport_and_unknown_preset_fails() {

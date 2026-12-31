@@ -823,6 +823,45 @@ fn doctor_reports_advisories_and_oauth_logins() {
 }
 
 #[test]
+fn doctor_reports_deprecated_config_and_env_and_legacy_custom_providers() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(
+        &state,
+        "model:\n  default: safe-model\ncompression:\n  summary_model: old-summary\ncustom_providers:\n  - name: Box\n    base_url: https://box.example/v1\n    model: box-model\n",
+    );
+    std::fs::write(
+        profile.join(".env"),
+        "OPENROUTER_API_KEY=sk-or-v1-abcdefghijklmnop\nTERMINAL_CWD=/tmp\n",
+    )
+    .unwrap();
+    let output = cli(&state, &["doctor"]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    assert!(
+        text.contains("Deprecated: compression.summary_model (use auxiliary.compression instead)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Deprecated: TERMINAL_CWD (use terminal.cwd in config.yaml instead)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Legacy custom_providers entry 'Box' has no providers: twin"),
+        "{text}"
+    );
+    assert!(!text.contains("HERMES_MAX_ITERATIONS"), "{text}");
+
+    let healthy_state = temporary.path().join("healthy");
+    seed(&healthy_state, "model:\n  default: safe-model\n");
+    let healthy = stdout(&cli(&healthy_state, &["doctor"]));
+    assert!(
+        healthy.contains("No deprecated config keys or env vars"),
+        "{healthy}"
+    );
+}
+
+#[test]
 fn doctor_reports_startup_security_posture_warnings_as_advisories() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");

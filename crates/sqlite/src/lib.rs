@@ -58,7 +58,7 @@ pub use cron_executions::{
     CronExecution, CronExecutions, HANDOFF_ADOPTION_GRACE_SECONDS,
     MAX_TERMINAL_EXECUTIONS as MAX_TERMINAL_CRON_EXECUTIONS,
 };
-pub use cron_history::{CronRunRecord, cron_run_history};
+pub use cron_history::{CronRunRecord, cancel_cron_run, cron_run_history};
 pub use cron_inbox::{
     CONTINUED_MARKER as CRON_INBOX_CONTINUED_MARKER, CronInboxItem,
     INBOX_MARKER as CRON_INBOX_MARKER, file_cron_inbox, list_cron_inbox, mark_cron_inbox_read,

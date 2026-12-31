@@ -418,6 +418,53 @@ fn active_setting(root: &Path, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_owned())
 }
 
+/// Critical-CSS `<style>` bootstrap for the active *user* theme (upstream
+/// `_render_active_theme_bootstrap_css`): built-in themes answer `""` because the bundle owns
+/// them, while a user YAML theme gets first-paint palette/typography variables injected into the
+/// embedded index page's `<head>`.
+pub(super) fn active_theme_bootstrap_css(profile_root: &Path) -> String {
+    let active = active_setting(profile_root, "theme", "default");
+    if active.is_empty() || BUILTIN_THEMES.iter().any(|(name, _, _)| *name == active) {
+        return String::new();
+    }
+    let Some(theme) = discover_user_themes(profile_root)
+        .into_iter()
+        .find(|theme| theme.get("name").and_then(Value::as_str) == Some(active.as_str()))
+    else {
+        return String::new();
+    };
+    let palette = theme.get("palette");
+    let layer_hex = |key: &str, default: &str| -> String {
+        palette
+            .and_then(|palette| palette.get(key))
+            .and_then(|layer| layer.get("hex"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(default)
+            .to_owned()
+    };
+    let typography = theme.get("typography");
+    let typo_value = |key: &str, default: &str| -> String {
+        typography
+            .and_then(|typo| typo.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(default)
+            .to_owned()
+    };
+    let escape = |value: &str| value.replace("</", "<\\/");
+    format!(
+        "<style id=\"hermes-theme-bootstrap\">:root{{--background-base:{background};--midground-base:{midground};--theme-font-sans:{font_sans};--theme-base-size:{base_size};}}html,body{{background-color:var(--background-base);color:var(--midground-base);font-family:var(--theme-font-sans);font-size:var(--theme-base-size);}}</style>",
+        background = escape(&layer_hex("background", "#0a0a0a")),
+        midground = escape(&layer_hex("midground", "#e5e5e5")),
+        font_sans = escape(&typo_value(
+            "fontSans",
+            "\"Mona Sans\", system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif"
+        )),
+        base_size = escape(&typo_value("baseSize", "15px")),
+    )
+}
+
 /// `GET /api/dashboard/themes`.
 pub(super) async fn themes(
     State(state): State<GatewayState>,

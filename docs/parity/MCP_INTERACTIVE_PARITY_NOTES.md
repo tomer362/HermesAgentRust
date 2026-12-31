@@ -633,7 +633,8 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   (pull snapshots are available via `snapshots()`); lifecycle decisions are available
   synchronously via `run_maintenance(now)` and an optional background task driven by injectable
   timers.
-- **CLI/dashboard**: curses/picker tool checklist editing, git-bootstrap catalog installs, and
-  dashboard non-OAuth MCP server/catalog REST routes remain unported. RPC
-  `mcp.servers.add/set_api_key/test/remove/status` lifecycle methods and catalog `suggest` metadata
-  are now wired (CLI add/remove/test/configure/install remain available).
+- **CLI/dashboard**: curses/arrow-key interaction and git-bootstrap catalog installs remain
+  unported (the numbered catalog picker and catalog install tool checklist are now ported in
+  `mcp_picker.rs` / `mcp_cmd.rs`), and dashboard non-OAuth MCP server/catalog REST routes remain
+  unported. RPC `mcp.servers.add/set_api_key/test/remove/status` lifecycle methods and catalog
+  `suggest` metadata are now wired (CLI add/remove/test/configure/install remain available).

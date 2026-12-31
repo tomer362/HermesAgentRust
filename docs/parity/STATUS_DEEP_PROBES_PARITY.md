@@ -10,6 +10,13 @@ connectivity probes. It does not touch `PORT_SPEC`.
 ## Implemented
 
 - **Local/full report (`--full`)**:
+  - `◆ Gateway Service` renders the profile gateway service snapshot (`Status` running/stopped,
+    `Manager` launchd/systemd/s6/Windows/manual, `PID(s)`, and `Service: installed but stopped` /
+    `installed but not managing the current running gateway`) from the pid file and installed
+    service definition (`crates/cli/src/status_gateway.rs`); host reads are fail-soft and render
+    pure rows testable without a service manager.
+  - The summary and full `Messaging Platforms` verdicts share one connected-platform list that
+    honors an explicit `platforms.<name>.enabled: false` even when its env credentials exist.
   - `◆ Nous Tool Gateway` derives the Nous Portal login state from `auth.json`, `TOOL_GATEWAY_USER_TOKEN`,
     `NOUS_API_KEY`, guest connector tokens and the provider credential pool without network I/O;
     lists managed tool selections (`web`, `image_gen`, `video_gen`, `tts`, `stt`, `browser`) from
@@ -31,6 +38,15 @@ connectivity probes. It does not touch `PORT_SPEC`.
   - The full report ends with the upstream dim footer (`Run 'hermes doctor' ...`,
     `Run 'hermes setup' ...`).
 - **Deep probes (`--deep`, which implies the full report)**:
+  - `◆ API-Key Providers` additionally probes each configured non-LM-Studio row (Z.AI/GLM, Kimi,
+    StepFun, MiniMax, DeepInfra) against its `/models` endpoint with `GLM_BASE_URL`,
+    `KIMI_BASE_URL`, `STEPFUN_BASE_URL`, `MINIMAX_BASE_URL`, `DEEPINFRA_BASE_URL` overrides;
+    MiniMax China reports `configured (key present)` without a health call. Reachable, invalid
+    API key, access denied, HTTP error and transport rows are redacted and bounded by the same
+    `ProbeRunner` timeout. Unconfigured rows and `--full` output keep the existing copy.
+  - `◆ OAuth Refresh Probes` renders read-only token expiry/refresh-token readiness for Codex,
+    Qwen, MiniMax, xAI and Nous from `auth.json`/pool state, including expired-with-refresh and
+    Nous grant-expiring warnings; it never swaps a refresh token or rewrites `auth.json`.
   - `OpenRouter:` calls the model-list endpoint with the configured key (env or pool) and reports
     `no key configured`, `reachable`, `error (HTTP N)` or a redacted error.
   - `◆ Nous Tool Gateway`: probes the Portal account endpoint (`/api/oauth/account`) with the
@@ -77,15 +93,24 @@ connectivity probes. It does not touch `PORT_SPEC`.
 
 ## Remaining gaps
 
-- `hermes status` still does not port upstream's full gateway runtime-manager verdict rows
-  (systemd/launchd/multiplexer service state), API-key-provider detail beyond LM Studio
-  (e.g. live OpenRouter/Anthropic API connectivity probes are doctor `--live` territory),
-  config drift checks, OAuth refresh/token probes or plugin-registered platform/terminal
-  probes. PID/lock liveness remains outside this slice.
+- `hermes status` still does not port upstream's multiplexer served-profile ingress URLs, full
+  plugin-registered platform/terminal discovery beyond the built-in platform table, or PID/lock
+  liveness beyond the pid-file fingerprint check; doctor `--live` API-connectivity probes (as
+  opposed to the status `--deep` provider probes above) remain doctor territory.
 - Platform connection probes cover only the four platforms with a bounded HTTP check here; other
-  platform plugins stay skipped rows, and the Messaging Platforms full-report rows derive from
-  env/config enablement rather than a live gateway connected-platforms snapshot.
+  platform plugins stay skipped rows, and gateway connected-platform snapshots derive from
+  env/config enablement rather than a live gateway process snapshot.
 - `--deep` probes are sequential (no parallel fan-out).
+
+## Related doctor config drift checks
+
+`hermes doctor`'s existing config drift pass now also mirrors upstream
+`doctor_config._drift_deprecations` (warn-only deprecated config keys under `display`/`delegation`/
+`compression` and on-disk `.env` names `HERMES_TOOL_PROGRESS`, `HERMES_TOOL_PROGRESS_MODE`,
+`TERMINAL_CWD`, `MESSAGING_CWD`, `QQ_HOME_CHANNEL`, `QQ_HOME_CHANNEL_NAME`) and
+`_drift_legacy_custom_providers` (legacy `custom_providers` entries without a matching
+`providers:` endpoint twin). Both report warnings/hints without appending blocking issues or
+auto-migrating, and healthy profiles print `No deprecated config keys or env vars`.
 
 ## Depth 2 extension
 
