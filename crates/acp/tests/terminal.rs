@@ -7,6 +7,8 @@ use hermes_acp::client::{
 use hermes_acp::protocol::{acp_client_method_not_found, acp_method_not_found, acp_session_busy};
 use hermes_acp::terminal::TerminalBridge;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::time::Duration;
 
 #[cfg(unix)]
 fn echo_exit(code: i32) -> Value {
@@ -194,6 +196,73 @@ fn terminal_bridge_kills_reaps_and_enforces_concurrency_cap() {
     bridge
         .handle_request("terminal/release", &json!({"terminalId": first}))
         .unwrap();
+    assert!(bridge.is_empty());
+}
+
+#[cfg(unix)]
+fn unix_pid_is_running(pid: u32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let stat = String::from_utf8_lossy(&output.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        }
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_release_kills_descendant_process_group_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = TerminalBridge::new(dir.path()).unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let script = format!(
+        "sleep 30 & child=$!; printf '%s' \"$child\" > '{}'; wait",
+        pid_file.to_string_lossy().replace('\'', "'\\''")
+    );
+    let created = bridge
+        .handle_request(
+            "terminal/create",
+            &json!({"command": "sh", "args": ["-c", script]}),
+        )
+        .unwrap();
+    let terminal_id = created["terminalId"].as_str().unwrap().to_owned();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let child_pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "shell did not report background child pid"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        unix_pid_is_running(child_pid),
+        "background child should start"
+    );
+    bridge
+        .handle_request("terminal/release", &json!({"terminalId": terminal_id}))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while unix_pid_is_running(child_pid) {
+        if std::time::Instant::now() >= deadline {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &child_pid.to_string()])
+                .status();
+            panic!("descendant process {child_pid} survived terminal/release");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(bridge.is_empty());
 }
 

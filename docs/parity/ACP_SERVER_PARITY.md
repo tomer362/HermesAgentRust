@@ -66,20 +66,30 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   turn runs; `/title` broadcasts `session_info_update` with provenance meta; `/tools` lists the
   compiled registry plus the session's editor MCP server names. `pre_command` payloads preserve
   the alias spelling (`alias_used`) while carrying the canonical `command`.
-- **Model inventory, configOptions and service tier** (`crates/acp/src/session_config.rs`,
-  `server.rs`): session replies carry `configOptions` with the edit mode, model picker,
-  reasoning-effort picker and — only when the current route supports fast mode — a five-value
-  service-tier picker (`normal`/`fast`/`auto`/`cold`/`ultrafast`). The model picker always includes
-  the current `provider:model` row and appends the provider's bounded static catalog (cap 200 rows);
-  `session/set_model`, `session/set_config_option` (`model`, `reasoning_effort`, `service_tier`,
-  `edit_approval_policy`), and `session/set_mode` validate/update session state and broadcast
-  `config_option_update`/`current_mode_update`; unsupported routes omit the tier picker and refuse
-  direct picks. `session/set_model` refuses a busy turn with a typed `-32603` `session_busy` error
-  (matching the upstream idle-switch rule). Slash `/model` and `/usage` share the same state.
-  Streaming maps `TurnEvent::Reasoning` deltas to `agent_thought_chunk` with shared message ids,
-  history replay maps persisted `todo` tool results to ACP `plan` updates, and
-  `session_info_update` carries `updatedAt`; reusable builders live in `updates.rs`
-  (`usage_update`, `session_info_update`, `plan_update_from_todo_result`).
+- **Model inventory, validation, context usage and service tier**
+  (`crates/acp/src/model_catalog.rs`, `session_config.rs`, `server.rs`): session replies carry
+  `configOptions` with the edit mode, model picker, reasoning-effort picker and — only when the
+  current route supports fast mode — a five-value service-tier picker
+  (`normal`/`fast`/`auto`/`cold`/`ultrafast`). The picker merges static canonical catalogs with
+  cached/injected live rows (`ModelCatalogSource` / `AcpServerConfig::with_model_catalog`, default
+  cached-only `provider_models_cache.json` with credential fingerprint checks, no network I/O),
+  named `providers:` / `custom_providers:` catalogs (`custom:<slug>` choice ids, declared default
+  plus per-model keys, authoritative-empty entries, credentialless endpoints skipped),
+  generation-model filtering, semantic dedupe (`ollama` == `custom:ollama`) and Codex
+  account-discovery gating (per-provider cap 200 rows). `session/set_model`,
+  `session/set_config_option` (`model`, `reasoning_effort`, `service_tier`,
+  `edit_approval_policy`), slash `/model` and `session/set_mode` share provider-validated
+  `provider:model` parsing (configured `custom:<slug>` longest prefix, vendor-model colons kept,
+  static short aliases, unknown provider / generation-model rejections as `-32602` with
+  `data.details`); unsupported routes omit the tier picker and refuse direct picks.
+  `session/set_model` refuses a busy turn with a typed `-32603` `session_busy` error (matching the
+  upstream idle-switch rule). Prompt turns emit the Zed context indicator `usage_update` with the
+  resolved context window (`model.context_length` → custom per-model `context_length` → offline
+  provider lookup / 256K fallback) and occupancy estimate from the visible history plus last-turn
+  usage (gated on a profile root). Streaming maps `TurnEvent::Reasoning` deltas to
+  `agent_thought_chunk` with shared message ids, history replay maps persisted `todo` tool results
+  to ACP `plan` updates, and `session_info_update` carries `updatedAt`; reusable builders live in
+  `updates.rs` (`usage_update`, `session_info_update`, `plan_update_from_todo_result`).
 - **Permissions** (`crates/acp/src/permissions.rs`, `server.rs`): upstream-stable option ids/kinds
   (`allow_once`, `allow_session`, `allow_always`, `deny`, `deny_always`), once-only collapse for
   smart-denied/session-less gates, unique `perm-check-N` pending cards with `sessionUpdate:
@@ -88,6 +98,19 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   and an injectable `ApprovalPrompt` seam (`FnApprovalPrompt`, `CancelApprovalPrompt`,
   `AcpServerConfig::with_approval_prompt`) for hosts/tests. Clarify questions bridge through
   permission choices (bounded, skip/cancel aware).
+- **Pre-execution edit approval** (`crates/tools/src/edit_approval.rs`, `crates/acp/src/permissions.rs`,
+  `server.rs`, `crates/rpc/src/backend.rs`): `AcpTurnRequest::edit_approval` carries the session
+  mode policy (`ask` / `workspace_session` / `session`). `ProfileBackend` intercepts `write_file`
+  and `patch` (replace + V4A, multi-file targets checked individually) before dispatch, builds an
+  old/new diff proposal (read-only; malformed edits fail closed), auto-approves non-sensitive
+  workspace/temp-dir edits under `accept_edits`/`dont_ask`, and always asks for sensitive targets
+  (`.git`, `.ssh`, `.env*`, `id_rsa`, `id_ed25519`, symlink targets and literal `.git` link
+  spellings; unresolvable symlinks fail closed). The permission card uses `kind: "edit"` with a
+  `diff` content block (`path`/`oldText`/`newText`) and the stable two-option
+  `allow_once`/`deny` menu; denial returns the upstream-shaped `Edit approval denied by ACP
+  client; file was not modified.` tool error and leaves the file untouched. Hosts without an
+  editor channel fail closed (`ApprovalDecision::EditDenied`); non-ACP RPC/CLI turns pass
+  `edit_approval: None` and keep their existing approval behavior.
 - **Permission quorum / multi-viewer routing** (`server.rs`): a pending approval card is offered to
   every attached viewer connection (prompt connection first, sorted viewer ids), the first valid
   answer settles the prompt once, and the card-close update broadcasts to all viewers. A viewer
@@ -97,10 +120,11 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   connection. Pending cards are visible as credential-free `pending_permissions` rows
   (`session_id`, `tool_call_id`, `viewers`, `option_ids`) in `/api/acp/sessions` /
   `relay_snapshot`.
-- **Native-turn seam** (`crates/acp/src/runner.rs`): `AcpRunner`/`AcpTurnRequest` (including the
-  stable `input_id`) with `ProfileTurnRunner` adapting `hermes-rpc`'s `ProfileBackend`
-  (`platform="acp"`, optional fixture, existing `run_turn_steered_with_policy` native loop,
-  SQLite sessions, prompts/approvals bridge). Tests inject scripted fake runners or use a fixture
+- **Native-turn seam** (`crates/acp/src/runner.rs`, `crates/rpc/src/backend.rs`):
+  `AcpRunner`/`AcpTurnRequest` (including the stable `input_id` and `edit_approval` policy) with
+  `ProfileTurnRunner` adapting `hermes-rpc`'s `ProfileBackend` (`platform="acp"`, optional
+  fixture, existing `run_turn_steered_with_policy` native loop, SQLite sessions,
+  prompts/approvals/edit-approval bridge). Tests inject scripted fake runners or use a fixture
   through the real native loop.
 - **Content normalization** (`crates/acp/src/content.rs`): strict prompt-block parsing
   (`text`, `image`, `resource_link`, embedded `resource` with text/blob), base64/data-URL
@@ -128,7 +152,10 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   absolute canonical `cwd` confined to the session root, inherited safe-env allowlist with
   loader-hook (`LD_*`/`DYLD_*` etc.) denial, bounded args/env/output (`outputByteLimit` clamped,
   truncation flag, readers drained/joined), 16-terminal cap, bounded waits, and kill/reap on
-  `release`/registry drop. `handle_server_request` stays fs-only fail-closed; the new
+  `release`/registry drop. On Unix each terminal child is spawned as its own process-group leader
+  (`process_group(0)`); `terminal/kill`, `terminal/release` and registry drop signal the whole
+  group (`killpg` TERM/KILL) so background descendants cannot outlive the direct child (Windows
+  falls back to `taskkill /T /F` plus child kill). `handle_server_request` stays fs-only fail-closed; the new
   `handle_server_request_with_capabilities` routes terminals only when a bridge is supplied
   (`terminal_unavailable` otherwise). `SessionUpdateProjection` folds streamed text/thought/tool
   calls, user message chunks, native plan entries, command catalog, mode/config/title/updatedAt/
@@ -158,6 +185,24 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
 - **OpenAI bridge** (`crates/acp/src/bridge.rs`): tool spec flattening with allowlist, tool
   contract + schema sections, tool-choice hint, `<tool_call>`/bare-JSON extraction with span
   cleanup, missing-id synthesis, malformed-input tolerance, and prompt transcript formatting.
+- **Subprocess ACP client / provider facade** (`crates/acp/src/provider_client.rs`):
+  `AcpClient` resolves launch command/args from profile defaults and env-code fallbacks
+  (`resolve_launch`, shell-word splitting, child `HOME` resolution), probes `--acp` support
+  tri-state with a cached help probe, and runs each request in a short-lived `initialize` →
+  `session/new` → request session over the injectable `AcpProcess`/`AcpProcessSpawner` seam
+  (production `SystemProcessSpawner` pipes stdio, pumps a bounded stderr tail, enforces the
+  whole-session deadline, reports crash text/early-exit vendor hooks, enforces a 16 MiB line cap,
+  and kills/reaps the child on every exit path). Server→client requests are answered fail-closed
+  (`session/request_permission` cancelled, unknown methods `-32601`, `fs/*` confined/redacted via
+  the shared fs bridge and denied during model discovery). `list_models`/`session_model_ids`
+  parse v1 `configOptions` model options and legacy `models.availableModels` with vendor
+  `model_entry_disabled` filtering; `model_selection_request_with` sends stable
+  `session/set_config_option` or legacy `session/set_model` (rejecting unknown/disabled ids and
+  the placeholder, degrading malformed payloads to the session default). The OpenAI facade
+  (`complete`, `create_chat_completion`) forwards tools through the bridge, extracts tool calls,
+  and returns completion JSON or the two-chunk stream shape. The facade is exported from
+  `hermes-acp`; wiring a concrete `external_process` profile into `hermes-providers` remains a
+  host/config integration step.
 - **Logging** (`crates/acp/src/logging.rs`): stderr-only `AcpLogger` with timestamped levels and
   shared credential redaction (`redact_sensitive_text(..., force=true)`); server diagnostics never
   write to stdout.
@@ -222,7 +267,14 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   follow-up/idle `/steer`, mutating command gate + queued drain, `/compress` success/refusal and
   runner seam, alias hook payloads, reset hook, title/undo/retry/MCP-tools fidelity, live list
   title); `crates/acp/tests/native_loop.rs` also covers persisted mode/model/config/title across a
-  fresh server load;
+  fresh server load; `crates/acp/tests/edit_approval.rs` (default ask card diff/options and
+  allow-once write, accept_edits auto-approval, sensitive-path ask + denial transcript);
+  `crates/acp/tests/model_usage.rs` (live/custom catalog rows, validation rejections, switched
+  turn route, context-window usage_update); `crates/acp/tests/client_facade.rs` (launch/probe/
+  model-selection contracts, list_models filtering + fs discovery denial, prompt permission/fs
+  handling, OpenAI completion/stream tool deltas, concurrent session reaping, spawn/auth/exit/
+  timeout errors); `crates/acp/tests/terminal.rs` also covers Unix process-group descendant
+  reaping;
   `crates/gateway/src/api_server/dashboard/acp.rs` loopback WS/HTTP (ticket scoping both ways,
   handshake, invalid/valid MCP, snapshot, paginated query limits/invalid query, session detail/
   404/auth, viewer detach, auth gate).
@@ -244,6 +296,11 @@ sleeps) and cross-platform path helpers.
 - `crates/acp/tests/seams.rs`: fs confinement/redaction/slicing/safe-root/protected writes/symlink
   escape, client request handler invariants, stream collector, OpenAI bridge prompt/parse tests,
   declared-MIME image OpenAI shape, logging redaction.
+- `crates/acp/src/model_catalog.rs` / `crates/tools/src/edit_approval.rs` unit tests: catalog
+  merge/dedupe/custom slug roundtrip/validation/context window; proposal building, workspace/temp/
+  sensitive/multi-file/symlink/literal `.git` auto-approval policy, malformed patch fail-closed.
+- `crates/acp/tests/edit_approval.rs`, `model_usage.rs`, `client_facade.rs`, and the Unix
+  descendant-reaping case in `terminal.rs` as listed above.
 - `crates/acp/tests/native_loop.rs`: real `ProfileTurnRunner` + fixture native turn streaming,
   SQLite persistence `source=acp`, disconnect `acp_disconnect` stamp, fresh-server
   `session/load` history replay before response and reopen, persisted `session/list`.
@@ -255,9 +312,11 @@ Commands run with `CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/t
 touching crate sources:
 
 - `cargo test -p hermes-acp`
+- `cargo test -p hermes-tools --lib edit_approval`
 - `cargo test -p hermes-cli --test acp_cli --test command_parity`
 - `cargo test -p hermes-rpc`
 - `cargo test -p hermes-sqlite --lib`
+- `cargo fmt --check` and workspace `cargo clippy` (with `CARGO_INCREMENTAL=0`).
 
 ## Parity notes and documented gaps
 
@@ -275,41 +334,46 @@ touching crate sources:
   fenced, and passed through to the runner/native backend as session-local MCP selections for the
   turn (respecting `disabled_toolsets`); background/late MCP discovery, credential-reference
   persistence and OAuth flows for editor-supplied servers are not ported. Editor edit-approval
-  mode is stored/displayed but auto-approval policies are not enforced inside native tools (the
-  mode is a session setting only). `hermes acp --accept-hooks` is propagated through
-  `ProfileTurnRunner` into the plugin/shell-hook runtime; live allowlist sync remains a gap
-  across CLI/gateway.
+  policies (`ask`/`accept_edits`/`dont_ask`) are enforced before native `write_file`/`patch`
+  dispatch through the ACP edit approval seam (sensitive paths always ask). `hermes acp
+  --accept-hooks` is propagated through `ProfileTurnRunner` into the plugin/shell-hook runtime;
+  live allowlist sync remains a gap across CLI/gateway.
 - **Images/media**: normalization/sniffing/limits and OpenAI-shape parts are implemented, but the
   native turn loop is text-only, so runner prompts receive attachment headers/omission notes rather
   than multimodal model parts; image staging into the profile cache, remote image SSRF-guarded
   fetch and admission limits are not ported. Audio/other block types are rejected as unsupported.
-- **Model picker**: `session/new`/`load` expose the current route plus the provider's static
-  catalog (capped at 200 rows) with the service-tier picker on fast-capable routes; live provider
-  inventory, named custom-provider catalog rows, gated model filters, Codex account-discovery
-  gating and provider-validated `session/set_model` switching are not ported. Model/reasoning/tier
-  selections are session-scoped and passed as the model/provider label to the runner; the
-  service-tier value is not yet fed into model request parameters or persisted to profile config.
+- **Model picker**: `session/new`/`load` expose the current route plus static/cached-injected live
+  provider catalogs (capped at 200 rows per provider), named custom endpoints, semantic
+  `ollama`/`custom:ollama` dedupe, Codex account-discovery gating and provider-validated switching;
+  the default catalog source is cache-only, so a host wanting freshly fetched live `/models` must
+  inject a `ModelCatalogSource` (network discovery is not performed inside `hermes-acp`). Model,
+  reasoning and service-tier selections are session-scoped and passed as the model/provider label
+  to the runner; the service-tier value is not yet fed into model request parameters or persisted
+  to profile config. Model catalog rows from upstream's full inventory (pricing/capability
+  decoration, provider enablement filters beyond configured entries) remain bounded.
 - **Session provenance/title/compression**: provenance meta is the minimal root shape (no
   compression-chain walk or head rotation events); `available_commands_update`,
-  `session_info_update` (for `/title`) and `config_option_update` are emitted, while
-  `usage_update`/context-window figures remain unported (`/tools` lists the compiled registry plus
-  editor MCP names rather than per-session toolsets). Fork works for live in-memory sessions.
-  `/compress` delegates to the runner's shared manual compression implementation and does not
-  refresh a context indicator.
+  `session_info_update` (for `/title`), `config_option_update` and prompt-time context
+  `usage_update` are emitted (`/tools` lists the compiled registry plus editor MCP names rather
+  than per-session toolsets). Fork works for live in-memory sessions. `/compress` delegates to the
+  runner's shared manual compression implementation and does not refresh a context indicator;
+  attach-time (`session/new`/`load`) `usage_update` scheduling is not emitted, only completed
+  prompts report the context indicator.
 - **Lost-turn/unacked persistence**: retained prompt identities and lost-turn markers are
   in-memory (bounded), not persisted to the gateway authority; `session/load` replays SQLite
   history and reopens ended rows, but cross-process unknown-turn receipts are limited to the
   in-process marker plus persisted transcript.
-- **Client/provider facade**: OpenAI bridge helpers, client request/stream seams, richer
-  `SessionUpdateProjection`, typed unsupported-method errors and the bounded `TerminalBridge`
-  capability handler are present, but the subprocess-spawning `ACPClient` OpenAI facade, provider
-  profile registration, model-selection wire parsing and process lifecycle/reaping are not wired
-  into `hermes-providers`; terminal bridge process-group tree reaping is not implemented (child
-  kill/reap only). Plugin lifecycle hooks (`on_session_open`, `pre_command`,
-  `on_session_reset`, `on_session_finalize`) are wired on the ACP server; other plugin hooks remain
-  via the shared `TurnHooks`/`ProfileHookRuntime` layers documented in `plugins/GAPS.md`. Editor
-  edit-approval policies are still a session setting only (native tool writes do not yet consult
-  `accept_edits`/`dont_ask` auto-approval).
+- **Client/provider facade**: the subprocess-spawning `AcpClient` facade, injectable
+  process/probe seams, model-selection wire parsing, OpenAI completion/stream projection and
+  per-session process reaping live in `crates/acp/src/provider_client.rs`; concrete
+  `external_process` provider profile registration/wiring into `hermes-providers` (and its
+  OpenAI-client trait adapter) remains a host integration gap. Terminal bridge process-group tree
+  reaping is implemented on Unix (and `taskkill /T /F` fallback on Windows); terminal output/exit
+  polling uses small bounded sleeps shared with the existing bridge. Plugin lifecycle hooks
+  (`on_session_open`, `pre_command`, `on_session_reset`, `on_session_finalize`) are wired on the
+  ACP server; other plugin hooks remain via the shared `TurnHooks`/`ProfileHookRuntime` layers
+  documented in `plugins/GAPS.md`. ACP edit-approval policies are enforced for native
+  `write_file`/`patch`; subagent/nested tool dispatch inherits its host dispatcher policy.
 - **Setup**: `--setup` invokes the existing `hermes model` picker on a TTY; `--setup-browser`
   (pinned Chromium install) remains an explicit parity error because browser_exec setup is not
   ported.
