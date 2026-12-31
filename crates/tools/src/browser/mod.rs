@@ -2434,7 +2434,7 @@ mod tests {
                     &json!({
                         "address_line1": "1 Main St",
                         "city": "Springfield",
-                        "postal_code": "12345",
+                        "postal_code": "ZIP9X8Q",
                         "country": "US"
                     }),
                     Some("https://shop.example.com"),
