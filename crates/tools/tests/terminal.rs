@@ -915,3 +915,162 @@ async fn verification_ledger_records_pipeline_evidence_and_persists_status() {
         "{failed}"
     );
 }
+
+struct ScriptedRunner {
+    responses: std::sync::Mutex<std::collections::VecDeque<(String, i64)>>,
+    requests: std::sync::Mutex<Vec<hermes_exec::RemoteRequest>>,
+}
+
+impl ScriptedRunner {
+    fn new(responses: Vec<(&str, i64)>) -> Self {
+        Self {
+            responses: std::sync::Mutex::new(
+                responses
+                    .into_iter()
+                    .map(|(output, code)| (output.to_owned(), code))
+                    .collect(),
+            ),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl hermes_exec::SandboxRunner for ScriptedRunner {
+    async fn execute(
+        &self,
+        request: &hermes_exec::RemoteRequest,
+    ) -> std::io::Result<hermes_exec::RemoteOutput> {
+        self.requests.lock().unwrap().push(request.clone());
+        let (output, exit_code) = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| (String::new(), 0));
+        Ok(hermes_exec::RemoteOutput { output, exit_code })
+    }
+}
+
+struct QueueSudoPrompt {
+    outcomes: std::sync::Mutex<std::collections::VecDeque<hermes_exec::SudoPromptOutcome>>,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl QueueSudoPrompt {
+    fn new(outcomes: Vec<hermes_exec::SudoPromptOutcome>) -> Self {
+        Self {
+            outcomes: std::sync::Mutex::new(outcomes.into()),
+            calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl hermes_exec::SudoPrompt for QueueSudoPrompt {
+    fn prompt(&self, command: &str, _timeout_seconds: u64) -> hermes_exec::SudoPromptOutcome {
+        self.calls.lock().unwrap().push(command.to_owned());
+        self.outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(hermes_exec::SudoPromptOutcome::Skipped)
+    }
+}
+
+#[tokio::test]
+async fn sudo_prompt_cache_reuses_password_and_clears_on_rejected_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "terminal:\n  backend: modal\n  modal_mode: direct\n  modal_image: modal/test:1\n",
+    )
+    .unwrap();
+    let runner = Arc::new(ScriptedRunner::new(vec![
+        ("", 0),
+        ("ok", 0),
+        ("sudo: 1 incorrect password attempt", 1),
+        ("sudo: a password is required", 1),
+    ]));
+    let prompt = Arc::new(QueueSudoPrompt::new(vec![
+        hermes_exec::SudoPromptOutcome::Provided("hunter2".to_owned()),
+        hermes_exec::SudoPromptOutcome::Skipped,
+    ]));
+    let mut terminal = terminal(&workspace, &profile).with_sudo_prompt(prompt.clone());
+    terminal.use_backend_runner("modal", runner.clone());
+    let session = SessionId::try_from("sess-sudo".to_owned()).unwrap();
+
+    let first = run(&terminal, &session, "sd1", json!({"command": "sudo id"})).await;
+    assert_eq!(first["exit_code"], 0, "{first}");
+    assert!(first.get("sudo_cache_cleared").is_none(), "{first}");
+    let second = run(&terminal, &session, "sd2", json!({"command": "sudo ls"})).await;
+    assert_eq!(second["exit_code"], 1, "{second}");
+    assert_eq!(second["sudo_cache_cleared"], true, "{second}");
+    let third = run(
+        &terminal,
+        &session,
+        "sd3",
+        json!({"command": "sudo whoami"}),
+    )
+    .await;
+    assert_eq!(third["exit_code"], 1, "{third}");
+    assert!(third.get("sudo_cache_cleared").is_none(), "{third}");
+
+    assert_eq!(
+        prompt.calls.lock().unwrap().as_slice(),
+        ["sudo id".to_owned(), "sudo whoami".to_owned()]
+    );
+    let requests = runner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4, "bootstrap + three commands");
+    assert!(
+        requests[1].stdin_data.as_deref() == Some("hunter2\n"),
+        "{:?}",
+        requests[1].stdin_data
+    );
+    assert!(
+        requests[2].stdin_data.as_deref() == Some("hunter2\n"),
+        "{:?}",
+        requests[2].stdin_data
+    );
+    assert!(!requests[1].command.contains("hunter2"));
+    assert!(!requests[2].command.contains("hunter2"));
+    assert!(requests[1].command.contains("__hermes_sudo_pw"));
+    assert!(requests[3].stdin_data.is_none());
+    assert!(requests[3].command.contains("sudo whoami"));
+    assert!(!requests[3].command.contains("__hermes_sudo_pw"));
+}
+
+#[tokio::test]
+async fn configured_sudo_password_wins_over_cache_and_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "terminal:\n  backend: modal\n  modal_mode: direct\n  modal_image: modal/test:1\n",
+    )
+    .unwrap();
+    std::fs::write(profile.join(".env"), "SUDO_PASSWORD=env-pw\n").unwrap();
+    let runner = Arc::new(ScriptedRunner::new(vec![("", 0), ("ok", 0)]));
+    let prompt = Arc::new(QueueSudoPrompt::new(vec![
+        hermes_exec::SudoPromptOutcome::Provided("typed-pw".to_owned()),
+    ]));
+    let mut terminal = terminal(&workspace, &profile).with_sudo_prompt(prompt.clone());
+    terminal.use_backend_runner("modal", runner.clone());
+    let session = SessionId::try_from("sess-sudo-env".to_owned()).unwrap();
+    let result = run(&terminal, &session, "se1", json!({"command": "sudo id"})).await;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(prompt.calls.lock().unwrap().is_empty());
+    let requests = runner.requests.lock().unwrap();
+    assert!(
+        requests[1].stdin_data.as_deref() == Some("env-pw\n"),
+        "{:?}",
+        requests[1].stdin_data
+    );
+    assert!(!requests[1].command.contains("env-pw"));
+}
