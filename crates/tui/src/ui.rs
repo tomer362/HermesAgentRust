@@ -14,8 +14,9 @@ use crate::app::{
     StatusBarPlacement, SubagentTailView, TranscriptSearchState, short_id,
 };
 use crate::dock::{
-    AGENTS_DOCK_MAX_ROWS, activity_indicator, agent_status_glyph, compact_number, context_bar,
-    format_duration, queue_window, short_agent_id,
+    AGENTS_DOCK_MAX_ROWS, activity_indicator_for, agent_status_glyph, battery_label,
+    compact_number, context_bar, format_duration, picker_window, prompt_cache_status, queue_window,
+    short_agent_id,
 };
 use crate::markdown;
 use crate::protocol::{ToolStatus, ToolTrace, truncate_chars};
@@ -1362,11 +1363,11 @@ fn render_transcript_search(
             .skip(start)
             .take(available)
         {
-            let Some(entry) = app.transcript.get(*entry_index) else {
+            let Some((role, text)) = app.search_match_content(*entry_index) else {
                 continue;
             };
             let marker = if offset == selected { "▸ " } else { "  " };
-            let role = match entry.role {
+            let role = match role {
                 Role::User => "you",
                 Role::Assistant => "hermes",
                 Role::System => "sys",
@@ -1374,7 +1375,7 @@ fn render_transcript_search(
                 Role::Error => "err",
             };
             let preview = truncate_chars(
-                &entry.text.split_whitespace().collect::<Vec<_>>().join(" "),
+                &text.split_whitespace().collect::<Vec<_>>().join(" "),
                 inner_width.saturating_sub(14),
             );
             let text = format!("{marker}{}. [{role}] {preview}", offset + 1);
@@ -1442,7 +1443,7 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
     let inner_height = area.height.saturating_sub(2).max(1) as usize;
     let mut lines = Vec::new();
-    let visible = picker.visible_indices();
+    let visible_total = picker.visible_count();
     let mut header = if picker.search_mode {
         format!("Search: {}▌", picker.query)
     } else if !picker.query.trim().is_empty() {
@@ -1454,7 +1455,7 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app
     } else if picker.include_hidden {
         "Showing hidden sessions too".to_owned()
     } else {
-        format!("{} session(s)", visible.len())
+        format!("{visible_total} session(s)")
     };
     if picker.group_lineage {
         header.push_str(" · lineage grouped");
@@ -1487,18 +1488,19 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app
             "No stored sessions. Press n for a new session, Esc to cancel.",
             Style::default().fg(Color::Gray),
         )));
-    } else if visible.is_empty() {
+    } else if visible_total == 0 {
         lines.push(Line::from(Span::styled(
             "No matching sessions. Backspace search, o archived, h hidden, g group, Esc cancel.",
             Style::default().fg(Color::Gray),
         )));
     } else {
-        let selected = picker.selected.min(visible.len().saturating_sub(1));
-        let start = (selected + 1)
-            .saturating_sub(available)
-            .min(visible.len().saturating_sub(available));
-        for (slot, row_index) in visible.iter().enumerate().skip(start).take(available) {
-            let row = &picker.rows[*row_index];
+        let selected = picker.selected.min(visible_total.saturating_sub(1));
+        let (start, end) = picker_window(visible_total, selected, available);
+        for slot in start..end {
+            let Some(row_index) = picker.visible_at(slot) else {
+                continue;
+            };
+            let row = &picker.rows[row_index];
             let title = if row.title.trim().is_empty() {
                 "(untitled)".to_owned()
             } else {
@@ -1881,6 +1883,26 @@ fn context_footer_span(app: &App) -> Option<(String, Color)> {
     Some((text, color))
 }
 
+fn push_pause_footer_spans(app: &App, spans: &mut Vec<Span<'static>>) {
+    if !app.running
+        && let Some(ended_at) = app.last_turn_ended_ms
+    {
+        let elapsed = app.now_ms.saturating_sub(ended_at) as f64 / 1000.0;
+        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!("✓ {}", format_duration(elapsed)),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    if let Some((label, live)) = prompt_cache_status(app.prompt_cache_warm_until, app.now_ms) {
+        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            label,
+            Style::default().fg(if live { Color::Green } else { Color::Yellow }),
+        ));
+    }
+}
+
 fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -1896,12 +1918,33 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
         ConnectionState::Disconnected { .. } => ("○", "disconnected".to_owned(), Color::Red),
     };
     let mut spans = Vec::new();
-    let activity = activity_indicator(app.now_ms, app.turn_started_ms, app.running);
+    let activity = activity_indicator_for(
+        app.indicator_style,
+        app.now_ms,
+        app.turn_started_ms,
+        app.running,
+    );
     if matches!(app.status_bar, StatusBarMode::Full) {
         spans.push(Span::styled(
             format!("{conn_glyph} {conn_label}"),
             Style::default().fg(conn_color).add_modifier(Modifier::BOLD),
         ));
+        if app.battery_enabled
+            && let Some(info) = app.battery.as_ref().filter(|info| info.available)
+        {
+            let color = match info.category.as_str() {
+                "good" => Color::Green,
+                "warn" => Color::Yellow,
+                "bad" => Color::Red,
+                "critical" => Color::Red,
+                _ => Color::DarkGray,
+            };
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                battery_label(info.percent, info.plugged),
+                Style::default().fg(color),
+            ));
+        }
         spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         let session_label = app
             .session_title()
@@ -1971,6 +2014,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             spans.push(Span::styled(context, Style::default().fg(color)));
         }
+        push_pause_footer_spans(app, &mut spans);
         if let Some(control) = &app.control {
             if let Some(goal) = control.goal_line() {
                 spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
@@ -2013,6 +2057,21 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
             format!("{conn_glyph} {conn_label}"),
             Style::default().fg(conn_color).add_modifier(Modifier::BOLD),
         ));
+        if app.battery_enabled
+            && let Some(info) = app.battery.as_ref().filter(|info| info.available)
+        {
+            let color = match info.category.as_str() {
+                "good" => Color::Green,
+                "warn" => Color::Yellow,
+                "bad" | "critical" => Color::Red,
+                _ => Color::DarkGray,
+            };
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                battery_label(info.percent, info.plugged),
+                Style::default().fg(color),
+            ));
+        }
         spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         spans.push(Span::styled(
             activity,
@@ -2041,6 +2100,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             spans.push(Span::styled(context, Style::default().fg(color)));
         }
+        push_pause_footer_spans(app, &mut spans);
         if !app.queued.is_empty() {
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             spans.push(Span::styled(

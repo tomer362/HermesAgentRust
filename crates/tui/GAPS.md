@@ -224,17 +224,20 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   mouse hit-testing/selection/copy, hyperlinks, focus graph, resize coalescing,
   and terminal-keyboard setup (bracketed-paste input and OSC 52 clipboard
   copy/paste fallback are wired).
-- Full theming pipeline extras: live OSC 10/11 terminal probes with timeouts,
-  actual truecolor env forcing / Apple Terminal ansi256 quantization, user skin
-  YAML engine, and i18n catalogs/locale selection. Gateway skin colors/branding
+- Full theming pipeline extras still unported: process-env truecolor forcing
+  (impossible without `unsafe`; pure plans remain), built-in skin derivation
+  engine, user skin YAML engine, and i18n catalogs/locale selection. Live OSC
+  10/11 probes with bounded timeouts and foreground polarity tiebreak, Apple
+  Terminal ANSI-256 foreground quantization, gateway skin colors/branding
   parsing, paired light/dark overlays, OSC 10/11 default painting with
   restore-on-exit, pure truecolor policy/plans, local `tui-state.json`
   persistence and `display.tui_theme`/`display.skin` config sync are wired.
 - Advanced markdown/terminal media beyond the bounded subset: ANSI color
   passthrough, inline images/kitty/sixel/
   terminal graphics, file/image attachments, clipboard images, startup images;
-  transcript search covers rendered entries only and panels are not scrollable.
-  Emoji presentation normalization (VS16 after text-default emoji) is wired.
+  panels are not scrollable. Emoji presentation normalization (VS16 after
+  text-default emoji) is wired; transcript search covers rendered entries,
+  tool args/details and streaming deltas.
 - Full slash ecosystem: plugin command discovery/execution (client handles
   `plugin` dispatch payloads, but `hermes-rpc` has no plugin-command backend),
   bundles, skills/plugins hubs, reasoning/fast controls, `/billing` / credits /
@@ -248,18 +251,20 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   path alongside `/fork`'s direct `session.branch` seam. `/help` reflects local
   commands and branding headers; the local `/models` picker covers only the
   flat `model.options` -> `config.set model` path.
-- Agent activity charms/kaomoji faces (the bounded ASCII/braille spinner +
-  rotating verbs and goal/loop bars are wired), prompt-cache timers, battery
-  indicator (`system.battery` RPC is unported), server-queued `prompt.cancel`
-  rows and admission destinations, inline `{!cmd}` shell interpolation, `!cmd`
-  execution (client sends `shell.exec`, unported in `hermes-rpc`), destructive-
-  command confirmations for slash commands, full active-session switcher
-  controls beyond the picker live rows/background cards, usage tick
-  notifications, protocol-error diagnostics beyond the notice, and RPC-side
+- Remaining activity/command chrome: server-queued `prompt.cancel` rows and
+  admission destinations, inline `{!cmd}` shell interpolation, `!cmd` execution
+  (client sends `shell.exec`, unported in `hermes-rpc`), destructive-command
+  confirmations for slash commands, full active-session switcher controls
+  beyond the picker live rows/background cards, usage tick notifications,
+  protocol-error diagnostics beyond the notice, and RPC-side
   compression-lineage/parent projection in `session.list` (client grouping
   works when rows carry `parent_session_id`/`_lineage_root_id`). Live todo
   updates are emitted at turn completion (`todo.updated`), not per tool call
-  mid-turn.
+  mid-turn. Kaomoji/emoji/ASCII/braille indicator styles, `/statusbar
+  indicator`, battery polling (`system.battery`) with `/statusbar battery`,
+  prompt-cache live/cold timers and the idle-since-response clock are wired;
+  goal/loop bars, todo/agents/queue docks and background-session cards remain
+  wired.
 - Approval extras still absent: server-side approval queue coalescing, `/approve
   all` queue handling, durable decision history (client history is local per
   session), and non-command approval kinds beyond the gateway payload. Command
@@ -273,16 +278,19 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   server requests are declined `-32601`; secret/sudo batch variants and prompt
   bell/sound are absent. `vault.save_login` is answered with the structured
   JSON string expected by the backend.
-- Session picker extras: large-list virtualization beyond the rendered window
-  (1-9 quick pick and rendered window scroll are bounded), canonical
-  revision-fenced `session.mutate` delete, and server-side compression lineage
-  projection (the client can group rows when fields are present, while
-  `hermes-rpc` still emits `_lineage_root_id: null`). Live-row closing, hidden
-  store toggle/hide RPC, archived toggle and bulk actions are wired.
+- Session picker extras still unported: canonical revision-fenced
+  `session.mutate` delete (picker delete still sends `session.delete`), and
+  server-side compression lineage projection (the client can group rows when
+  fields are present, while `hermes-rpc` still emits `_lineage_root_id: null`).
+  Large non-grouped lists use lazy windowed access and a bounded
+  `picker_window`; 1-9 quick pick, rendered window scroll, live-row closing,
+  hidden store toggle/hide RPC, archived toggle and bulk actions are wired.
 - Clipboard/export extras: clipboard-image attachment (`clipboard.paste`
-  server RPC and image tokens), JSON/HTML `/save` formats and redaction flags.
-  OSC 52 copy fallback and `/paste` text clipboard (including OSC 52 query)
-  are wired.
+  server RPC and image tokens) and startup images remain unported; JSON/HTML
+  `/save` formats with `[filename]` and `[redact]` now route through
+  `session.export` and write locally (legacy `/save <path>` markdown and
+  `/export` remain). OSC 52 copy fallback and `/paste` text clipboard
+  (including OSC 52 query) are wired.
 
 ## Behavioral simplifications and deviations
 
@@ -354,12 +362,20 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   with locked answers beside the active question.
 - **Status indicators**: dedicated goal/loop bars and todo/agents/queue docks
   sit above the composer within a bounded height; the footer carries compact
-  spans plus the context gauge/activity spinner and supports full/compact/off
-  modes with top/bottom placement, git branch, connected MCP count and update
-  badge; battery/kaomoji/prompt-cache extras remain unported. Subagent polling
-  runs on the 250 ms ticker (1.5 s list interval, 5 s stats/active-session
-  interval) and is suspendable in pure tests via explicit `on_tick(now_ms)`
-  calls.
+  spans plus the context gauge/activity indicator and supports full/compact/off
+  modes with top/bottom placement, git branch, connected MCP count, update
+  badge, style-aware busy indicator (kaomoji/emoji/ascii/unicode, default
+  retained as unicode to keep the original port output stable), optional
+  battery badge, prompt-cache live/cold timer and idle-since-response clock.
+  Subagent polling runs on the 250 ms ticker (1.5 s list interval, 5 s
+  stats/active-session interval) and is suspendable in pure tests via explicit
+  `on_tick(now_ms)` calls.
+- **Save formats**: `/save [json|md|html] [filename] [redact|--redact]` calls
+  `session.export`, resolves the local destination against the session cwd or
+  profile state root (`sessions/saved/`), and writes atomically; a non-format
+  argument keeps the legacy `/save <path>` markdown export. `tui-state.json`
+  also persists indicator/battery display preferences alongside theme, queues
+  and statusbar mode/placement.
 
 ## Protocol gaps inherited from / interacting with `hermes-rpc`
 
