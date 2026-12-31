@@ -40,18 +40,22 @@ use serde_json::Value;
 use crate::file_lock::FileLock;
 
 pub mod backends;
+pub mod exact_stream;
 pub mod items;
 mod keychain;
 pub mod login_controls;
 pub mod preview;
 
 pub use backends::{VaultLoginSource, VaultRuntime, VaultSourceStatus};
+pub use exact_stream::{ExactValueStreamScrubber, redact_exact_values};
 pub use items::{
     ADDRESS_FIELDS, AutofillItem, LOGIN_IDENTIFIER_TYPES, PAYMENT_FIELDS, VAULT_KINDS,
     VaultItemMeta, login_fill_script, normalize_origin, normalize_otp_secret,
     scrub_secret_from_text, totp_now,
 };
-pub use keychain::{CommandKeychain, KEYCHAIN_SERVICE, KEYREF_FILE, KeychainBackend};
+pub use keychain::{
+    CommandKeychain, KEYCHAIN_SERVICE, KEYREF_FILE, KeychainBackend, KeychainHandle,
+};
 pub use login_controls::{
     ADDRESS_AUTOFILL_TOKENS, ADDRESS_FIELD_TOKENS, ClassifiedLoginControl, Fill,
     INSPECTION_STAMP_ATTR, LOGIN_AUTOFILL_TOKENS, LoginControl, PAYMENT_AUTOFILL_TOKENS,
@@ -822,6 +826,100 @@ impl VaultStore {
         Ok(key)
     }
 
+    /// Adopt a `vault.keyref` copied from another directory (profile clone/rename) under a new
+    /// keychain entry owned by `self.base`, never deleting the entry the pointer came from.
+    fn adopt_foreign_ref(
+        &self,
+        reference: &keychain::KeyRef,
+        key: &[u8],
+    ) -> Option<keychain::KeyRef> {
+        if keychain::owns_ref(reference, &self.base) || !self.decrypts(key) {
+            return None;
+        }
+        let mine = keychain::new_ref(&self.base);
+        let key_hex = hex::encode(key);
+        if self
+            .keychain
+            .store_key(mine.service(), &mine.account, &key_hex)
+            .is_err()
+        {
+            return None;
+        }
+        if keychain::write_ref(&self.keyref_path(), &mine).is_ok() {
+            return Some(mine);
+        }
+        // The replace can land before an error; then the saved pointer already names the new
+        // entry, which must survive. Otherwise delete the orphan and keep using the shared one.
+        if keychain::read_ref(&self.keyref_path())
+            .ok()
+            .flatten()
+            .is_some_and(|current| current.account == mine.account)
+        {
+            return Some(mine);
+        }
+        let _ = self.keychain.delete_password(mine.service(), &mine.account);
+        None
+    }
+
+    /// A `--clone-all` copy carries the source's `vault.keyref`, which names the source's entry;
+    /// give the staged clone an entry of its own before publication. Returns the handle to delete
+    /// if publication fails, or `None` when no keychain entry was shared.
+    pub fn own_copied_key(
+        &self,
+        published_profile_root: &Path,
+    ) -> Result<Option<KeychainHandle>, VaultError> {
+        let Some(reference) = keychain::read_ref(&self.keyref_path())? else {
+            return Ok(None);
+        };
+        if self.key_path().exists() {
+            return Ok(None);
+        }
+        let value = match self
+            .keychain
+            .get_password(reference.service(), &reference.account)
+        {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                return Err(VaultError::Keychain(format!(
+                    "its key is in the OS keychain, which this session cannot use ({error}). Clone from a session that can reach the keychain, or run `hermes vault key migrate --to file` on the source first."
+                )));
+            }
+        };
+        let Ok(key) = Self::decode_key_hex(&value) else {
+            return Ok(None);
+        };
+        if !self.decrypts(&key) {
+            return Ok(None);
+        }
+        let published_base = published_profile_root.join(VAULT_DIR);
+        let mine = keychain::new_ref(&published_base);
+        let key_hex = hex::encode(&key);
+        if let Err(error) = self
+            .keychain
+            .store_key(mine.service(), &mine.account, &key_hex)
+        {
+            return Err(VaultError::Keychain(format!(
+                "its key is in the OS keychain, which this session cannot use ({error}). Clone from a session that can reach the keychain, or run `hermes vault key migrate --to file` on the source first."
+            )));
+        }
+        if let Err(error) = keychain::write_ref(&self.keyref_path(), &mine) {
+            let _ = self.keychain.delete_password(mine.service(), &mine.account);
+            return Err(error);
+        }
+        Ok(Some(KeychainHandle {
+            service: mine.service().to_owned(),
+            account: mine.account,
+        }))
+    }
+
+    /// Delete a keychain entry created by [`Self::own_copied_key`] after a failed publication.
+    pub fn discard_keychain_entry(&self, handle: &KeychainHandle) {
+        let _ = self
+            .keychain
+            .delete_password(&handle.service, &handle.account);
+    }
+
     fn read_key(&self) -> Result<Vec<u8>, VaultError> {
         if self.key_path().exists() {
             return self.read_key_file();
@@ -842,7 +940,13 @@ impl VaultStore {
                 )));
             }
         };
-        Self::decode_key_hex(&value)
+        let key = Self::decode_key_hex(&value)?;
+        // A moved profile (rename or legacy clone copy) gets its own keychain entry on first
+        // read; the old entry is never deleted because another copy may still depend on it.
+        if !keychain::owns_ref(&reference, &self.base) {
+            let _ = self.adopt_foreign_ref(&reference, &key);
+        }
+        Ok(key)
     }
 
     fn key_for_write(&self) -> Result<Vec<u8>, VaultError> {
@@ -1620,6 +1724,23 @@ fn scoped_values(scope: &str) -> Vec<String> {
     values
 }
 
+fn all_registered_values() -> Vec<String> {
+    let mut values = Vec::new();
+    if let Ok(registry) = REDACTION_VALUES.lock() {
+        values.extend(registry.values().flatten().cloned());
+    }
+    if let Ok(registry) = SECRET_SOURCE_VALUES.lock() {
+        values.extend(
+            registry
+                .values()
+                .flat_map(|origins| origins.values().flatten().cloned()),
+        );
+    }
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values.dedup();
+    values
+}
+
 fn replace_values(mut text: String, values: &[String]) -> String {
     for value in values {
         if !value.is_empty() && text.contains(value.as_str()) {
@@ -1634,19 +1755,7 @@ pub fn redact_registered_values(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let mut values = Vec::new();
-    if let Ok(registry) = REDACTION_VALUES.lock() {
-        values.extend(registry.values().flatten().cloned());
-    }
-    if let Ok(registry) = SECRET_SOURCE_VALUES.lock() {
-        values.extend(
-            registry
-                .values()
-                .flat_map(|origins| origins.values().flatten().cloned()),
-        );
-    }
-    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    values.dedup();
+    let values = all_registered_values();
     replace_values(text.to_owned(), &values)
 }
 
@@ -1659,14 +1768,18 @@ pub fn redact_registered_values_for(scope: &str, text: &str) -> String {
     replace_values(text.to_owned(), &values)
 }
 
+fn active_redaction_scope() -> Option<String> {
+    crate::credentials::active_root().map(|path| scope_key(&path))
+}
+
 /// Scrub the active profile's exact values. When no profile is activated (unit tests and
 /// standalone library users), fall back to the legacy union registry.
 pub fn redact_registered_values_for_active(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    match crate::credentials::active_root() {
-        Some(_) => redact_registered_values_for(&redaction_scope(), text),
+    match active_redaction_scope() {
+        Some(scope) => redact_registered_values_for(&scope, text),
         None => redact_registered_values(text),
     }
 }
@@ -2198,6 +2311,88 @@ mod tests {
         let error = store3.list_items().unwrap_err();
         assert!(error.to_string().contains("hermes vault key"), "{error}");
         assert!(!store3.key_path().exists());
+    }
+
+    #[test]
+    fn keychain_clone_and_rename_adopt_entries_without_deleting_the_shared_source() {
+        let _guard = test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let keychain = MemoryKeychain::new();
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        let store = VaultStore::with_keychain(&source, keychain.clone(), Some("keychain"));
+        let secret = serde_json::json!({"identifier_type": "email", "identifier": "u@example.com", "password": "keychain-pw"});
+        let item = store
+            .add_item("login", "Example", &secret, Some("https://example.com"))
+            .unwrap();
+        let source_ref = keychain::read_ref(&store.keyref_path())
+            .unwrap()
+            .expect("source keyref");
+        assert_eq!(keychain.entries.lock().unwrap().len(), 1);
+
+        let copy_vault = |target: &Path| {
+            fs::create_dir_all(target.join(VAULT_DIR)).unwrap();
+            fs::copy(store.vault_path(), target.join(VAULT_DIR).join(VAULT_FILE)).unwrap();
+            fs::copy(
+                store.keyref_path(),
+                target.join(VAULT_DIR).join(KEYREF_FILE),
+            )
+            .unwrap();
+        };
+
+        // A --clone-all copy gets its own keychain entry; discarding it leaves the source entry.
+        let clone = temp.path().join("clone");
+        copy_vault(&clone);
+        let clone_store = VaultStore::with_keychain(&clone, keychain.clone(), Some("keychain"));
+        let handle = clone_store
+            .own_copied_key(&clone)
+            .unwrap()
+            .expect("adopted entry");
+        assert_ne!(handle.account, source_ref.account);
+        assert_eq!(keychain.entries.lock().unwrap().len(), 2);
+        let clone_ref = keychain::read_ref(&clone_store.keyref_path())
+            .unwrap()
+            .expect("clone keyref");
+        assert_eq!(clone_ref.account, handle.account);
+        assert_eq!(
+            clone_ref.vault_dir,
+            keychain::normalize_dir(&clone.join(VAULT_DIR))
+        );
+        assert_eq!(
+            clone_store.resolve_secret(&item.id).unwrap()["password"],
+            "keychain-pw"
+        );
+        clone_store.discard_keychain_entry(&handle);
+        assert_eq!(keychain.entries.lock().unwrap().len(), 1);
+        assert_eq!(
+            store.resolve_secret(&item.id).unwrap()["password"],
+            "keychain-pw"
+        );
+
+        // A cloned/copied vault whose directory moved gets its own entry on first read; the
+        // entry named by the copied pointer is never deleted because another copy may use it.
+        let moved = temp.path().join("moved");
+        let staged = temp.path().join("staged");
+        copy_vault(&staged);
+        fs::rename(&staged, &moved).unwrap();
+        let moved_store = VaultStore::with_keychain(&moved, keychain.clone(), Some("keychain"));
+        assert_eq!(
+            moved_store.resolve_secret(&item.id).unwrap()["password"],
+            "keychain-pw"
+        );
+        let moved_ref = keychain::read_ref(&moved_store.keyref_path())
+            .unwrap()
+            .expect("moved keyref");
+        assert_ne!(moved_ref.account, source_ref.account);
+        assert_eq!(
+            moved_ref.vault_dir,
+            keychain::normalize_dir(&moved.join(VAULT_DIR))
+        );
+        let entries = keychain.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries.contains_key(&(source_ref.service().to_owned(), source_ref.account.clone()))
+        );
     }
 
     #[test]

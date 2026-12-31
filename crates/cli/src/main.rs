@@ -99,7 +99,6 @@ mod release_verify;
 mod save_transcript;
 mod secrets_cmd;
 mod security_cmd;
-mod security_posture;
 mod send_cmd;
 mod sessions_cmd;
 mod sessions_export;
@@ -2992,6 +2991,17 @@ async fn run() -> Result<()> {
             }
             let explicit_toolsets = !toolsets.is_empty();
             let config_source = profiles::read_config(&root)?;
+            let posture_config =
+                hermes_config::document::merged_config_for_profile(&root, &config_source)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+            hermes_config::security_posture::log_startup_security_warnings(
+                &root,
+                &posture_config,
+                false,
+                &mut |line| {
+                    let _ = crate::logs_cmd::append(&root, "WARNING", "security", "", line);
+                },
+            );
             let _ = hermes_tools::checkpoints::auto_prune_from_config(
                 &root,
                 &config_source,
@@ -4068,7 +4078,7 @@ async fn run() -> Result<()> {
                         hermes_config::document::merged_config_for_profile(&root, &config_source)
                             .unwrap_or_else(|_| serde_json::json!({}));
                     let log_root = root.clone();
-                    crate::security_posture::log_startup_security_warnings(
+                    hermes_config::security_posture::log_startup_security_warnings(
                         &root,
                         &posture_config,
                         false,

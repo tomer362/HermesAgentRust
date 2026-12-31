@@ -92,17 +92,19 @@ file-write refusals are unchanged when no new option/config is used.
 - `security audit` parses every exact pin in `pyproject.toml` dependency/optional-dependency
   arrays and chunks OSV batch queries at 1000 like upstream (injectable loopback endpoints and
   existing tests preserved).
-- **Startup security posture** (`crates/cli/src/security_posture.rs`, port of
-  `hermes_cli/security_audit_startup.py`): advisory checks for effective uid 0 (safe `rustix`
-  uid lookup on Unix, always off on Windows), last-wins `PasswordAuthentication` in
-  `sshd_config` + sorted `sshd_config.d/*.conf`, container detection (`/.dockerenv`,
+- **Startup security posture** (`crates/config/src/security_posture.rs`, moved from the CLI
+  crate, port of `hermes_cli/security_audit_startup.py`): advisory checks for effective uid 0
+  (safe `rustix` uid lookup on Unix, always off on Windows), last-wins `PasswordAuthentication`
+  in `sshd_config` + sorted `sshd_config.d/*.conf`, container detection (`/.dockerenv`,
   `HERMES_DESKTOP_CHILD_PID`, `/proc/1/cgroup`) with `/proc/mounts` longest-mountpoint
   persistent-volume classification, and network-accessible `platforms.api_server` without
   `extra.key`/`API_SERVER_KEY` (loopback literals incl. IPv4-mapped IPv6 stay local; DNS failure
   fails closed). Pure inputs/evaluator are deterministic for tests. Wired into `hermes doctor`
-  (new `◆ Security Posture` section, warnings are advisories and never add doctor failures) and
+  (new `◆ Security Posture` section, warnings are advisories and never add doctor failures),
   `hermes security audit` (human warnings plus `posture_warnings` in every JSON report,
-  including when no supply-chain components are discovered).
+  including when no supply-chain components are discovered), CLI chat startup, ACP server
+  startup (both log to `agent.log` through the redacting CLI log sink) and the TUI entry point
+  with `--profile-root` (`log_startup_security_warnings_to_agent_log`).
 - **`approvals test` permanent grants**: a new read-only
   `hermes_sqlite::read_permanent_approvals(root)` queries an existing `sessions.sqlite3`
   without creating the database/table and tolerates a missing store/table. `approvals test`
@@ -141,7 +143,13 @@ file-write refusals are unchanged when no new option/config is used.
     pre-append cap-crossing rotation with three bounded backups, and `session_verify_failure`
     audit rows alongside `session_rejected` for expired/unverifiable cookie sessions. The login
     rate limiter exposes an injectable-clock `login_rate_limited_at` seam, shares one bucket for
-    empty client IPs, expires attempts on the sliding window, and caps buckets.
+    empty client IPs, expires attempts on the sliding window, and caps buckets by evicting the
+    least-recently-active bucket. A token-provider route seam
+    (`DashboardState::register_token_route` / `register_token_provider`) checks exact opt-in
+    paths, stacks providers with first-match wins (internal provider bugs skipped, unreachable
+    providers yield 503 only if none accepts), and audits `token_auth_success` /
+    `token_auth_failure` without credentials. `/api/status` advertises `peer_access` contract 1
+    while a registered provider supports peer passes.
   - **Approval-display and structured redaction hardening**:
     `redact_approval_display` / `sanitize_command_for_display`
     (`crates/tools/src/redact/approval.rs`, port of `agent/redact_approval_display.py`) escape
@@ -153,9 +161,14 @@ file-write refusals are unchanged when no new option/config is used.
     `agent/redact_structured.py`) walks JSON-shaped values with key context, reaches a fixed
     point of forced redaction, falls back to a hard mask, then a content-free
     `[redaction-unverified]` sentinel; mapping keys are scrubbed too.
-  - **Pre-truncation capture redaction** (`crates/tools/src/terminal.rs`): terminal capture is
-    ANSI-stripped and redacted before the 40/60 head/tail cut, so an opaque registered secret
-    crossing the final truncation boundary is not emitted as two unmatchable fragments.
+  - **Pre-truncation capture redaction** (`crates/tools/src/terminal.rs`,
+    `crates/config/src/vault/exact_stream.rs`, `crates/exec/src/{capture,registry}.rs`):
+    terminal capture is ANSI-stripped and redacted before the 40/60 head/tail cut; the ported
+    `ExactValueStreamScrubber` masks registered exact values chunk-by-chunk while holding back
+    a partial value prefix until the next chunk or flush. The exec foreground `Collector` scrubs
+    before its 80k/120k head/tail split and spill tee, and background `Process` append masks
+    before the rolling 200k buffer cut and flushes on exit, so a secret split across chunks or
+    the final truncation boundary is never emitted as unmatchable fragments.
   - **Plugin host capability probing and unload cleanup** (`crates/tools/src/plugins/`):
     `ctx.has_capability` probes host config (`granted_capabilities`, deprecated legacy
     `allow_*` paths, bundled `tools.override` trust; unknown/error fail closed);
@@ -164,9 +177,11 @@ file-write refusals are unchanged when no new option/config is used.
     runs worker `on_unload` callbacks, drops all host registrations and removes that plugin's
     redaction patterns; plugin reloads/restarts and shutdown also clear stale patterns before
     re-registering.
-  - **Startup posture logging** (`crates/cli/src/security_posture.rs`): once-per-process
-    `log_startup_security_warnings`/`emit_startup_warnings` (force override for tests) now wired
-    into gateway boot through `gateway.log` warnings without blocking startup.
+  - **Startup posture logging** (`crates/config/src/security_posture.rs`): once-per-process
+    `log_startup_security_warnings`/`emit_startup_warnings` (force override for tests) wired
+    into gateway boot through `gateway.log` warnings, CLI chat and ACP startup through
+    `agent.log`/`errors.log` redacting sink, and the TUI `--profile-root` entry point, without
+    blocking startup.
   - **Static plugin isolation audit** (`crates/tools/src/plugins/isolation.rs`, port of
     `hermes_cli/plugin_isolation_audit.py`): host/in_process/portable verdict without importing
     code, manifest `kind: platform`, dashboard streaming markers vs buffered note, Hermes-module
@@ -216,22 +231,24 @@ file-write refusals are unchanged when no new option/config is used.
 - Routed-profile logging policies are resolved per root on write/append for both `agent.log` and
   gateway logs; there is no long-lived in-memory per-profile policy cache like upstream's logging
   router notes, and detached gateway stdio / ACP logs remain forced-redacted.
-- Dashboard auth audit does not model upstream's peer-pass/control (`peer_control`), native-app
-  PKCE flow (`native_*`), or non-interactive token-provider (`token_auth_*`) events because those
-  routes are not ported; `session_verify_failure`, refresh/logout/login/login_failure,
-  session_rejected, ws_ticket_* and ops/env reveal audit rows are present.
-- Startup security posture checks are surfaced by `doctor`/`security audit` (and pure functions
-  are ready for a startup logger), but not logged automatically at every CLI/gateway process
-  start; the Python venv scan stays not applicable to the standalone Rust binary.
+- Dashboard auth has a token-provider route seam and `token_auth_*` audit rows, but no
+  production route is registered through it and there is no provider plugin registry;
+  peer-pass verification/`/api/peer` routes and `peer_control` audit rows are not ported (only
+  the `/api/status` `peer_access` contract advertisement is modeled). Native-app PKCE flow
+  (`native_*`) events remain partial; `session_verify_failure`, refresh/logout/login/
+  login_failure, session_rejected, ws_ticket_* and ops/env reveal audit rows are present.
+- Startup security posture checks are surfaced by `doctor`/`security audit` and logged at
+  gateway boot, CLI chat startup, ACP startup and TUI `--profile-root` startup; short-lived
+  commands intentionally do not run/log the startup audit, and the Python venv scan stays not
+  applicable to the standalone Rust binary.
 - Plugin static isolation audit is line-based (no Python AST): it is conservative for the
   documented rules, may miss non-`ctx` aliases or unusual multiline expressions, and does not
   flag unparseable Python files the way upstream's `SyntaxError` note does. Python worker
   `ctx.has_capability` probing and plugin unload/reload redaction-pattern cleanup are ported;
   plugin provider objects are still bounded worker-side descriptors without live class/ABC
   adaptation, and the host still has no full in-process Python plugin runtime.
-- Startup security posture warnings are logged once on gateway boot (via `gateway.log`), plus
-  surfaced by `doctor`/`security audit`; other long-running CLI/TUI/ACP entry points do not yet
-  call the once-per-process logger, and the exact upstream logger name/format is not used for
-  stderr verbosity routing.
+- Startup security posture warnings are logged once on gateway boot, CLI chat, ACP and TUI
+  startup, plus surfaced by `doctor`/`security audit`; the exact upstream logger name/format is
+  not used for stderr verbosity routing.
 - Protected-instruction writes remain hard-denied/extra-pattern denied rather than prompting per
   operation; ordinary workspace writes stay fail-closed as in the prior slice.

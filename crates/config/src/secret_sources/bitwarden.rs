@@ -14,10 +14,16 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use regex::Regex;
-use serde_json::Value;
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use ring::hkdf::{HKDF_SHA256, Salt};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::cache::{CachedFetch, SecretCache};
+use super::cache::{
+    CachedFetch, DiskCache, SecretCache, current_cache_path, entry_from_payload, remove_cache_file,
+    write_cache_bytes,
+};
 use super::command::{
     CommandOutput, CommandRequest, CommandRunner, SystemCommandRunner, build_minimal_provider_env,
     scrub_ansi,
@@ -28,6 +34,10 @@ const BWS_ENV_ALLOW: [&str; 3] = ["BWS_SERVER_URL", "BWS_CONFIG_FILE", "BWS_PROF
 const BWS_RUN_TIMEOUT_SECS: f64 = 30.0;
 const RATE_LIMIT_RETRIES: u32 = 2;
 const RETRY_MAX_DELAY: f64 = 5.0;
+const DISK_CACHE_BASENAME: &str = "bws_cache.json";
+const ENCRYPTED_CACHE_BASENAME: &str = "bws_cache.enc.json";
+const ENCRYPTED_CACHE_INFO: &[u8] = b"hermes-bws-encrypted-cache-v1";
+const ENCRYPTED_CACHE_VERSION: u32 = 1;
 
 static PROJECT_ID: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -268,6 +278,124 @@ fn redact_token(text: &str, token: &str) -> String {
     }
 }
 
+/// HKDF the local cache key from the bootstrap BWS token (never persisted or logged).
+fn derive_encrypted_cache_key(access_token: &str, salt: &[u8]) -> Option<[u8; 32]> {
+    if salt.is_empty() {
+        return None;
+    }
+    let salt = Salt::new(HKDF_SHA256, salt);
+    let prk = salt.extract(access_token.as_bytes());
+    let okm = prk.expand(&[ENCRYPTED_CACHE_INFO], HKDF_SHA256).ok()?;
+    let mut key = [0u8; 32];
+    okm.fill(&mut key).ok()?;
+    Some(key)
+}
+
+fn encrypted_cache_path(home_path: &Path) -> PathBuf {
+    current_cache_path(home_path, ENCRYPTED_CACHE_BASENAME)
+}
+
+/// Persist an AES-GCM (ChaCha20-Poly1305 here; same authenticated envelope shape) encrypted
+/// last-good entry atomically (best-effort). The raw token only derives the key; a successful
+/// write removes the legacy plaintext cache.
+fn write_encrypted_disk_cache(
+    cache_key: &str,
+    access_token: &str,
+    entry: &CachedFetch,
+    home_path: &Path,
+) -> bool {
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    let random = SystemRandom::new();
+    if random.fill(&mut salt).is_err() || random.fill(&mut nonce).is_err() {
+        return false;
+    }
+    let Some(key) = derive_encrypted_cache_key(access_token, &salt) else {
+        return false;
+    };
+    let Ok(unbound) = UnboundKey::new(&CHACHA20_POLY1305, &key) else {
+        return false;
+    };
+    let sealing = LessSafeKey::new(unbound);
+    let Ok(plaintext) = serde_json::to_vec(&json!({
+        "secrets": entry.secrets,
+        "fetched_at": entry.fetched_at,
+    })) else {
+        return false;
+    };
+    let mut in_out = plaintext;
+    if sealing
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(cache_key.as_bytes()),
+            &mut in_out,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let payload = json!({
+        "version": ENCRYPTED_CACHE_VERSION,
+        "key": cache_key,
+        "salt": hex::encode(salt),
+        "nonce": hex::encode(nonce),
+        "ciphertext": hex::encode(in_out),
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return false;
+    };
+    if write_cache_bytes(&encrypted_cache_path(home_path), &bytes).is_err() {
+        return false;
+    }
+    DiskCache::new(DISK_CACHE_BASENAME).clear(home_path);
+    true
+}
+
+/// Decrypt an encrypted-cache entry if it matches `cache_key`, authenticates, and is in-window.
+fn read_encrypted_disk_cache(
+    cache_key: &str,
+    access_token: &str,
+    max_age_seconds: f64,
+    now_unix: f64,
+    home_path: &Path,
+) -> Option<CachedFetch> {
+    if max_age_seconds <= 0.0 {
+        return None;
+    }
+    let text = std::fs::read_to_string(encrypted_cache_path(home_path)).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let payload: Value = serde_json::from_str(text).ok()?;
+    let object = payload.as_object()?;
+    if object.get("version").and_then(Value::as_u64) != Some(u64::from(ENCRYPTED_CACHE_VERSION))
+        || object.get("key").and_then(Value::as_str) != Some(cache_key)
+    {
+        return None;
+    }
+    let salt = hex::decode(object.get("salt")?.as_str()?).ok()?;
+    let nonce: [u8; 12] = hex::decode(object.get("nonce")?.as_str()?)
+        .ok()?
+        .try_into()
+        .ok()?;
+    let mut ciphertext = hex::decode(object.get("ciphertext")?.as_str()?).ok()?;
+    let key = derive_encrypted_cache_key(access_token, &salt)?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key).ok()?;
+    let opening = LessSafeKey::new(unbound);
+    let plaintext = opening
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(cache_key.as_bytes()),
+            &mut ciphertext,
+        )
+        .ok()?;
+    let decoded: Value = serde_json::from_slice(plaintext).ok()?;
+    let entry = entry_from_payload(&decoded)?;
+    let age = now_unix - entry.fetched_at;
+    if age < 0.0 || age > max_age_seconds {
+        return None;
+    }
+    Some(entry)
+}
+
 fn stdout_str(output: &CommandOutput) -> String {
     output.stdout_lossy()
 }
@@ -418,6 +546,7 @@ impl BitwardenSource {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear(home_path);
+        remove_cache_file(home_path, ENCRYPTED_CACHE_BASENAME);
     }
 
     fn binary_path(&self, cfg: &Value) -> Option<PathBuf> {
@@ -605,15 +734,47 @@ impl BitwardenSource {
                 .collect::<String>()
         };
         let cache_key = format!("{token_fp}|{project_id}|{server_url}");
-        if ttl > 0.0
-            && let Some(cached) = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .lookup(&cache_key, ttl, ctx.now_unix, &ctx.home_path)
-        {
-            result.secrets = cached.secrets;
-            return result;
+        let encrypted_cfg = cfg
+            .as_object()
+            .and_then(|map| map.get("encrypted_cache"))
+            .and_then(Value::as_object);
+        let encrypted_enabled = encrypted_cfg
+            .and_then(|map| map.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let encrypted_max_stale = encrypted_cfg
+            .and_then(|map| map.get("max_stale_seconds"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if ttl > 0.0 {
+            let memory = if encrypted_enabled {
+                self.cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .memory_lookup(&cache_key, ttl, ctx.now_unix)
+            } else {
+                self.cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lookup(&cache_key, ttl, ctx.now_unix, &ctx.home_path)
+            };
+            let cached = memory.or_else(|| {
+                if encrypted_enabled {
+                    read_encrypted_disk_cache(&cache_key, &token, ttl, ctx.now_unix, &ctx.home_path)
+                } else {
+                    None
+                }
+            });
+            if let Some(cached) = cached {
+                if encrypted_enabled {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .memory_store(&cache_key, cached.clone());
+                }
+                result.secrets = cached.secrets;
+                return result;
+            }
         }
         let Some(binary) = self.binary_path(cfg) else {
             return result.fail(
@@ -630,29 +791,56 @@ impl BitwardenSource {
                     secrets,
                     fetched_at: ctx.now_unix,
                 };
-                self.cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .store(&cache_key, entry, ttl, &ctx.home_path, true);
+                if encrypted_enabled {
+                    if ttl > 0.0 {
+                        self.cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .memory_store(&cache_key, entry.clone());
+                    }
+                    write_encrypted_disk_cache(&cache_key, &token, &entry, &ctx.home_path);
+                } else {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .store(&cache_key, entry, ttl, &ctx.home_path, true);
+                }
                 result
             }
             Err((message, kind, _detail)) => {
                 let stale = if matches!(
                     kind,
                     ErrorKind::Network | ErrorKind::Timeout | ErrorKind::RateLimited
-                ) && ttl > 0.0
-                {
-                    self.cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .read_disk(&cache_key, f64::INFINITY, ctx.now_unix, &ctx.home_path)
+                ) {
+                    if encrypted_enabled {
+                        read_encrypted_disk_cache(
+                            &cache_key,
+                            &token,
+                            encrypted_max_stale,
+                            ctx.now_unix,
+                            &ctx.home_path,
+                        )
+                        .map(|entry| (entry, "stale ENCRYPTED disk cache"))
+                    } else if ttl > 0.0 {
+                        self.cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .read_disk(&cache_key, f64::INFINITY, ctx.now_unix, &ctx.home_path)
+                            .map(|entry| (entry, "stale disk cache"))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                if let Some(stale) = stale {
+                if let Some((stale, label)) = stale {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .memory_store(&cache_key, stale.clone());
                     result.secrets = stale.secrets;
                     result.warnings.push(format!(
-                        "bws live fetch failed ({message}); falling back to stale disk cache ({}s old)",
+                        "bws live fetch failed ({message}); falling back to {label} ({}s old)",
                         (ctx.now_unix - stale.fetched_at).max(0.0) as i64
                     ));
                     return result;
@@ -963,6 +1151,170 @@ mod tests {
         assert_eq!(auth.error_kind, Some(ErrorKind::AuthFailed));
         assert!(auth.secrets.is_empty());
         let _ = &mut ctx;
+    }
+
+    #[test]
+    fn encrypted_cache_writes_without_plaintext_and_reads_fresh_without_runner() {
+        let home = tempfile::tempdir().unwrap();
+        let project = "12345678-1234-1234-1234-123456789abc";
+        let runner = FakeRunner::new(vec![output(
+            0,
+            r#"[{"key":"K1","value":"secret-value"}]"#,
+            "",
+        )]);
+        let source = BitwardenSource::with_seams(
+            runner.clone(),
+            Some(PathBuf::from("/fake/bws")),
+            Arc::new(|_| {}),
+        );
+        let env = BTreeMap::from([("BWS_ACCESS_TOKEN".to_owned(), "0.t".to_owned())]);
+        let ctx = FetchContext::new(home.path(), env.clone(), 1000.0);
+        let legacy = home.path().join("bws_cache.json");
+        std::fs::write(
+            &legacy,
+            r#"{"key":"legacy","secrets":{"K1":"legacy"},"fetched_at":1000}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.path().join("cache")).unwrap();
+        let planted = home.path().join("cache/bws_cache.enc.json");
+        std::fs::write(&planted, r#"{"secret":"planted"}"#).unwrap();
+        let cfg = json!({
+            "enabled": true,
+            "project_id": project,
+            "cache_ttl_seconds": 0,
+            "encrypted_cache": {"enabled": true, "max_stale_seconds": 604800}
+        });
+        let result = source.fetch(&cfg, &ctx);
+        assert!(result.ok(), "{result:?}");
+        assert_eq!(result.secrets["K1"], "secret-value");
+        assert!(!legacy.exists());
+        assert!(!planted.exists(), "legacy cache copy is removed unread");
+        let cache_path = home.path().join("bws_cache.enc.json");
+        let raw = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(!raw.contains("secret-value"));
+        assert!(!raw.contains("0.t"));
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        let keys: BTreeSet<String> = parsed.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["version", "key", "salt", "nonce", "ciphertext"].map(str::to_owned))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // With a positive TTL the encrypted cache serves a fresh entry with no CLI call.
+        let mut fresh_ctx = FetchContext::new(home.path(), env, 1100.0);
+        let fresh_runner = FakeRunner::new(Vec::new());
+        let fresh = BitwardenSource::with_seams(
+            fresh_runner.clone(),
+            Some(PathBuf::from("/fake/bws")),
+            Arc::new(|_| {}),
+        );
+        let cfg = json!({
+            "enabled": true,
+            "project_id": project,
+            "cache_ttl_seconds": 300,
+            "encrypted_cache": {"enabled": true, "max_stale_seconds": 604800}
+        });
+        // Seed the fresh instance's encrypted cache with a matching fetched_at first.
+        let seeder = BitwardenSource::with_seams(
+            FakeRunner::new(vec![output(
+                0,
+                r#"[{"key":"K1","value":"secret-value"}]"#,
+                "",
+            )]),
+            Some(PathBuf::from("/fake/bws")),
+            Arc::new(|_| {}),
+        );
+        let seeded = seeder.fetch(
+            &cfg,
+            &FetchContext::new(home.path(), fresh_ctx.env.clone(), 1100.0),
+        );
+        assert!(seeded.ok(), "{seeded:?}");
+        let cached = fresh.fetch(&cfg, &fresh_ctx);
+        assert!(cached.ok(), "{cached:?}");
+        assert_eq!(cached.secrets["K1"], "secret-value");
+        assert!(fresh_runner.requests.lock().unwrap().is_empty());
+        // A tampered credential/cache fails closed (never falls back to plaintext or stale on auth).
+        let tampered = std::fs::read_to_string(&cache_path)
+            .unwrap()
+            .replace("ciphertext\":\"", "ciphertext\":\"00");
+        std::fs::write(&cache_path, tampered).unwrap();
+        let auth_runner = FakeRunner::new(vec![output(1, "", "[401 Unauthorized] invalid_token")]);
+        let auth = BitwardenSource::with_seams(
+            auth_runner,
+            Some(PathBuf::from("/fake/bws")),
+            Arc::new(|_| {}),
+        );
+        fresh_ctx.now_unix = 1200.0;
+        let failed = auth.fetch(&cfg, &fresh_ctx);
+        assert_eq!(failed.error_kind, Some(ErrorKind::AuthFailed));
+        assert!(failed.secrets.is_empty());
+    }
+
+    #[test]
+    fn encrypted_cache_stale_fallback_is_transport_only() {
+        let home = tempfile::tempdir().unwrap();
+        let project = "12345678-1234-1234-1234-123456789abc";
+        let env = BTreeMap::from([("BWS_ACCESS_TOKEN".to_owned(), "0.t".to_owned())]);
+        let cfg = json!({
+            "enabled": true,
+            "project_id": project,
+            "cache_ttl_seconds": 0,
+            "encrypted_cache": {"enabled": true, "max_stale_seconds": 604800}
+        });
+        let first = BitwardenSource::with_seams(
+            FakeRunner::new(vec![output(0, r#"[{"key":"K1","value":"cached"}]"#, "")]),
+            Some(PathBuf::from("/fake/bws")),
+            Arc::new(|_| {}),
+        );
+        let first_result = first.fetch(&cfg, &FetchContext::new(home.path(), env.clone(), 1000.0));
+        assert!(first_result.ok(), "{first_result:?}");
+        assert_eq!(first_result.secrets["K1"], "cached");
+
+        let offline = BitwardenSource::with_seams(
+            FakeRunner::new(vec![output(
+                1,
+                "",
+                "[500 Internal Server Error] network is unreachable",
+            )]),
+            Some(PathBuf::from("/fake/bws")),
+            Arc::new(|_| {}),
+        );
+        let fallback = offline.fetch(&cfg, &FetchContext::new(home.path(), env.clone(), 1100.0));
+        assert!(fallback.ok(), "{fallback:?}");
+        assert_eq!(fallback.secrets["K1"], "cached");
+        assert!(
+            fallback
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("stale ENCRYPTED disk cache")),
+            "{fallback:?}"
+        );
+
+        // Beyond max_stale_seconds the encrypted cache is not served.
+        let expired = offline.fetch(
+            &cfg,
+            &FetchContext::new(home.path(), env.clone(), 1_000_000.0),
+        );
+        assert!(!expired.ok());
+        assert!(expired.secrets.is_empty());
+
+        // Auth failures never use the encrypted stale cache.
+        let auth = BitwardenSource::with_seams(
+            FakeRunner::new(vec![output(1, "", "[401 Unauthorized] invalid_token")]),
+            Some(PathBuf::from("/fake/bws")),
+            Arc::new(|_| {}),
+        );
+        let denied = auth.fetch(&cfg, &FetchContext::new(home.path(), env, 1100.0));
+        assert_eq!(denied.error_kind, Some(ErrorKind::AuthFailed));
+        assert!(denied.secrets.is_empty());
     }
 
     #[test]

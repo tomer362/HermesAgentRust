@@ -35,7 +35,7 @@ impl CachedFetch {
     }
 }
 
-fn entry_from_payload(payload: &Value) -> Option<CachedFetch> {
+pub fn entry_from_payload(payload: &Value) -> Option<CachedFetch> {
     let object = payload.as_object()?;
     let secrets = object.get("secrets")?.as_object()?;
     let fetched_at = object.get("fetched_at")?.as_f64()?;
@@ -109,6 +109,25 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&temp, path)
 }
 
+/// `<home>/<basename>`. A copy at `<home>/cache/<basename>` (where earlier releases kept the
+/// secret caches) is deleted first without being read: the agent can write that folder.
+pub fn current_cache_path(home_path: &Path, basename: &str) -> PathBuf {
+    let legacy = home_path.join("cache").join(basename);
+    let _ = fs::remove_file(legacy);
+    home_path.join(basename)
+}
+
+/// Delete `<home>/<basename>` and an old `<home>/cache/<basename>` copy if present (idempotent).
+pub fn remove_cache_file(home_path: &Path, basename: &str) {
+    let _ = fs::remove_file(home_path.join(basename));
+    let _ = fs::remove_file(home_path.join("cache").join(basename));
+}
+
+/// Atomic owner-only cache write (best-effort callers decide whether errors matter).
+pub fn write_cache_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private(path, bytes)
+}
+
 /// Best-effort, profile-aware on-disk cache for fetched secret values.
 #[derive(Clone, Debug)]
 pub struct DiskCache {
@@ -123,11 +142,7 @@ impl DiskCache {
     }
 
     pub fn path(&self, home_path: &Path) -> PathBuf {
-        // A legacy copy under `<home>/cache/` is deleted without being read: that folder is
-        // writable by the agent, so a file hidden there could be planted.
-        let legacy = home_path.join("cache").join(&self.basename);
-        let _ = fs::remove_file(legacy);
-        home_path.join(&self.basename)
+        current_cache_path(home_path, &self.basename)
     }
 
     pub fn read(
@@ -165,8 +180,7 @@ impl DiskCache {
     }
 
     pub fn clear(&self, home_path: &Path) {
-        let _ = fs::remove_file(home_path.join(&self.basename));
-        let _ = fs::remove_file(home_path.join("cache").join(&self.basename));
+        remove_cache_file(home_path, &self.basename);
     }
 }
 
@@ -186,6 +200,17 @@ impl SecretCache {
         }
     }
 
+    pub fn memory_lookup(&self, key: &str, ttl_seconds: f64, now_unix: f64) -> Option<CachedFetch> {
+        self.memory
+            .get(key)
+            .filter(|cached| cached.is_fresh(ttl_seconds, now_unix))
+            .cloned()
+    }
+
+    pub fn memory_store(&mut self, key: &str, entry: CachedFetch) {
+        self.memory.insert(key.to_owned(), entry);
+    }
+
     pub fn lookup(
         &mut self,
         key: &str,
@@ -193,10 +218,8 @@ impl SecretCache {
         now_unix: f64,
         home_path: &Path,
     ) -> Option<CachedFetch> {
-        if let Some(cached) = self.memory.get(key)
-            && cached.is_fresh(ttl_seconds, now_unix)
-        {
-            return Some(cached.clone());
+        if let Some(cached) = self.memory_lookup(key, ttl_seconds, now_unix) {
+            return Some(cached);
         }
         let disk = self.disk.read(key, ttl_seconds, now_unix, home_path)?;
         self.memory.insert(key.to_owned(), disk.clone());

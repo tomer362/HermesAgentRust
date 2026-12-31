@@ -33,6 +33,7 @@ pub struct Profiles {
     pub(crate) root: PathBuf,
     pub(crate) pinned: Option<String>,
     pub(crate) lifecycle_hook: Option<Arc<dyn crate::profile_memory_config::ProfileLifecycleHook>>,
+    pub(crate) keychain: Option<Arc<dyn crate::vault::KeychainBackend>>,
 }
 
 pub struct ProfileShowDetails {
@@ -53,6 +54,15 @@ impl Profiles {
         hook: Arc<dyn crate::profile_memory_config::ProfileLifecycleHook>,
     ) -> Self {
         self.lifecycle_hook = Some(hook);
+        self
+    }
+
+    /// Use an explicit keychain backend for clone key adoption (tests and embedders).
+    pub fn with_keychain_backend(
+        mut self,
+        keychain: Arc<dyn crate::vault::KeychainBackend>,
+    ) -> Self {
+        self.keychain = Some(keychain);
         self
     }
 
@@ -106,12 +116,14 @@ impl Profiles {
                 },
                 pinned: Some(name),
                 lifecycle_hook: None,
+                keychain: None,
             });
         }
         Ok(Self {
             root: launch,
             pinned: None,
             lifecycle_hook: None,
+            keychain: None,
         })
     }
 

@@ -48,6 +48,13 @@ pub async fn run(profile_root: PathBuf, options: AcpOptions) -> Result<()> {
         );
     }
 
+    hermes_config::security_posture::log_startup_security_warnings_for_profile(
+        &profile_root,
+        false,
+        &mut |line| {
+            let _ = crate::logs_cmd::append(&profile_root, "WARNING", "security", "", line);
+        },
+    );
     let logger = AcpLogger::default();
     logger.info("Starting hermes-agent ACP adapter");
     let runner = Arc::new(

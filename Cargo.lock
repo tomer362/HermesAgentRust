@@ -1296,6 +1296,7 @@ dependencies = [
  "async-trait",
  "crossterm",
  "futures-util",
+ "hermes-config",
  "hermes-contracts",
  "hermes-rpc",
  "hermes-runtime",

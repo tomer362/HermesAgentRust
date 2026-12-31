@@ -6,6 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use hermes_config::vault::ExactValueStreamScrubber;
+
 const HEAD_BYTES: usize = 80_000;
 const TAIL_BYTES: usize = 120_000;
 /// Hard ceiling on a foreground spill file (upstream `_SPILL_CAP_CHARS`).
@@ -120,6 +122,7 @@ pub struct Collector {
     total: usize,
     chars: usize,
     spill: Option<Spill>,
+    scrubber: ExactValueStreamScrubber,
 }
 
 impl Collector {
@@ -130,7 +133,29 @@ impl Collector {
         }
     }
 
+    /// Collector with an explicit exact-value stream scrubber bound to a profile scope.
+    pub fn with_scrubber(path: Option<PathBuf>, scrubber: ExactValueStreamScrubber) -> Self {
+        Self {
+            spill: path.map(Spill::new),
+            scrubber,
+            ..Self::default()
+        }
+    }
+
+    /// Scrub registered exact values on the way in, before any head/tail cut can split one.
     pub fn push(&mut self, chunk: &[u8]) {
+        if self.scrubber.has_values() || self.scrubber.held_back_len() > 0 {
+            let text = String::from_utf8_lossy(chunk);
+            let scrubbed = self.scrubber.feed(&text);
+            if !scrubbed.is_empty() {
+                self.push_raw(scrubbed.as_bytes());
+            }
+            return;
+        }
+        self.push_raw(chunk);
+    }
+
+    fn push_raw(&mut self, chunk: &[u8]) {
         if let Some(spill) = self.spill.as_mut()
             && !spill.capped
             && !spill.failed
@@ -171,7 +196,11 @@ impl Collector {
     }
 
     /// The captured text plus `suffix`, and the characters dropped between head and tail.
-    pub fn render(&self, suffix: &str) -> (String, usize) {
+    pub fn render(&mut self, suffix: &str) -> (String, usize) {
+        let flushed = self.scrubber.flush();
+        if !flushed.is_empty() {
+            self.push_raw(flushed.as_bytes());
+        }
         let kept = self.head.len() + self.tail.len();
         // Bytes stand in for characters across the gap.
         let dropped_chars = self.total - kept;
@@ -250,6 +279,26 @@ pub fn strip_ansi(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collector_scrubs_exact_values_before_head_tail_boundaries() {
+        let scope = "exec-collector-boundary-test";
+        hermes_config::vault::clear_secret_values_for(scope);
+        let secret = "boundary-secret-abcdef";
+        hermes_config::vault::register_secret_value_for(scope, secret);
+        let mut collector =
+            Collector::with_scrubber(None, ExactValueStreamScrubber::for_scope(scope));
+        // Put the value across both a chunk boundary and the head/tail cut points.
+        collector.push(&vec![b'x'; 79_990]);
+        collector.push(b"boundary-sec");
+        collector.push(b"ret-abcdef");
+        collector.push(&vec![b'z'; 250_000]);
+        let (rendered, _) = collector.render("");
+        assert!(!rendered.contains("boundary-sec"), "leaked fragment");
+        assert!(!rendered.contains(secret), "leaked secret");
+        assert!(rendered.contains("«redacted"), "{rendered:.200}");
+        hermes_config::vault::clear_secret_values_for(scope);
+    }
 
     #[test]
     fn spill_is_lazy_and_keeps_full_stream() {
