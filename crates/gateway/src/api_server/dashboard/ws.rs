@@ -34,7 +34,16 @@ use super::{
 pub(super) fn is_ws_path(path: &str) -> bool {
     matches!(
         path,
-        "/api/ws" | "/api/acp" | "/api/pty" | "/api/console" | "/api/pub" | "/api/events"
+        "/api/ws"
+            | "/api/acp"
+            | "/api/pty"
+            | "/api/console"
+            | "/api/pub"
+            | "/api/events"
+            | "/api/host-terminal"
+            | "/api/display/ws"
+            | "/api/audio/speak-stream"
+            | "/api/audio/transcribe-stream"
     )
 }
 
@@ -244,8 +253,125 @@ pub(super) fn ws_authenticate(
     }
 }
 
-fn reject_auth(reason: &'static str) -> Response {
+pub(super) fn reject_auth(reason: &'static str) -> Response {
     unauthorized(reason)
+}
+
+/// Origin guard for WebSocket upgrades: when an `Origin` header is present it must match the
+/// listener authority; non-web origins (packaged Electron `file://`, `app://`, `null`) are trusted
+/// because the credential check is the auth boundary there.
+pub(super) fn websocket_origin_allowed(headers: &HeaderMap) -> bool {
+    let origins: Vec<&str> = headers
+        .get_all(header::ORIGIN)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    if origins.is_empty() {
+        return true;
+    }
+    if origins.len() != 1 {
+        return false;
+    }
+    let origin = origins[0].trim();
+    let lower = origin.to_ascii_lowercase();
+    if lower == "null" || (!lower.starts_with("http://") && !lower.starts_with("https://")) {
+        return true;
+    }
+    let Some(parsed) = super::parse_origin(origin) else {
+        return false;
+    };
+    super::request_authority(headers).is_some_and(|target| parsed == target)
+}
+
+/// Accept only a one-use socket ticket minted for *route_kind* (`host-terminal` never accepts a
+/// standing token/cookie credential or an unnamed ticket).
+pub(super) fn ws_authenticate_ticket_only(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    route_kind: &str,
+) -> Result<AuthenticatedWs, &'static str> {
+    let protocol_ticket = ticket_from_subprotocol(headers)?;
+    let query_ticket = query
+        .get("ticket")
+        .map(String::as_str)
+        .filter(|ticket| !ticket.is_empty());
+    let Some(ticket) = protocol_ticket.as_deref().or(query_ticket) else {
+        audit::log(
+            &state.profile_root,
+            "ws_ticket_rejected",
+            &[
+                ("reason", json!("no_credential")),
+                ("socket", json!(route_kind)),
+            ],
+        );
+        return Err("no_credential");
+    };
+    let claims = match state.dashboard.consume_ticket(ticket) {
+        Ok(claims) => claims,
+        Err(reason) => {
+            audit::log(
+                &state.profile_root,
+                "ws_ticket_rejected",
+                &[("reason", json!(reason)), ("socket", json!(route_kind))],
+            );
+            return Err(reason);
+        }
+    };
+    if claims.socket.as_deref() != Some(route_kind) {
+        audit::log(
+            &state.profile_root,
+            "ws_ticket_rejected",
+            &[
+                ("reason", json!("ticket_socket_mismatch")),
+                ("socket", json!(route_kind)),
+            ],
+        );
+        return Err("ticket_invalid");
+    }
+    if let Some(ticket_profile) = claims.profile.as_deref() {
+        let Ok(ticket_scope) = scope::resolve_requested(state, Some(ticket_profile), false) else {
+            audit::log(
+                &state.profile_root,
+                "ws_ticket_rejected",
+                &[
+                    ("reason", json!("ticket_profile_invalid")),
+                    ("socket", json!(route_kind)),
+                ],
+            );
+            return Err("ticket_invalid");
+        };
+        if let Some(requested) = query
+            .get("profile")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("current"))
+        {
+            let matches = scope::resolve_requested(state, Some(requested), false)
+                .is_ok_and(|resolved| resolved.name.eq_ignore_ascii_case(&ticket_scope.name));
+            if !matches {
+                audit::log(
+                    &state.profile_root,
+                    "ws_ticket_rejected",
+                    &[
+                        ("reason", json!("ticket_profile_mismatch")),
+                        ("socket", json!(route_kind)),
+                    ],
+                );
+                return Err("ticket_profile_mismatch");
+            }
+        }
+    }
+    let protocol = protocol_ticket.as_ref().map(|_| GATEWAY_WS_PROTOCOL);
+    Ok(AuthenticatedWs {
+        principal: Principal {
+            provider: claims.provider,
+            via_cookie: false,
+            identity: claims.identity,
+            session_id: claims.session_id,
+        },
+        protocol,
+    })
 }
 
 pub(super) fn ws_profile_scope(
@@ -466,7 +592,7 @@ enum PtyInput {
     Oversize,
 }
 
-fn parse_resize_escape(bytes: &[u8]) -> Option<(u16, u16)> {
+pub(super) fn parse_resize_escape(bytes: &[u8]) -> Option<(u16, u16)> {
     let rest = bytes.strip_prefix(b"\x1b[RESIZE:")?.strip_suffix(b"]")?;
     let text = std::str::from_utf8(rest).ok()?;
     let (cols, rows) = text.split_once(';')?;

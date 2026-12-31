@@ -17,6 +17,8 @@ const MAX_REGULAR_SECTOR: u32 = 0xffff_fffa;
 const END_OF_CHAIN: u32 = 0xffff_fffe;
 const FREE_SECT: u32 = 0xffff_ffff;
 const MAX_OUTPUT_CHARS: usize = 8 * 1024 * 1024;
+const MAX_DIRECTORY_ENTRIES: usize = 4_096;
+const MAX_FAT_SECTORS: usize = 65_536;
 
 fn u16_at(data: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
@@ -153,7 +155,10 @@ impl<'a> CompoundFile<'a> {
         }
 
         let mut fat = Vec::new();
-        for sector_id in fat_sectors.into_iter().take(num_fat_sectors.max(1)) {
+        for sector_id in fat_sectors
+            .into_iter()
+            .take(num_fat_sectors.clamp(1, MAX_FAT_SECTORS))
+        {
             let Some(sector) = Self::sector_slice(data, sector_size, sector_id) else {
                 continue;
             };
@@ -177,6 +182,11 @@ impl<'a> CompoundFile<'a> {
                 let kind = chunk[0x42];
                 if kind == 0 {
                     continue;
+                }
+                if entries.len() >= MAX_DIRECTORY_ENTRIES {
+                    return Err(extraction_error(
+                        "Not a valid OLE Office document: too many directory entries",
+                    ));
                 }
                 let name_len = u16_at(chunk, 0x40).unwrap_or(0) as usize;
                 let name_bytes = name_len.saturating_sub(2).min(64);

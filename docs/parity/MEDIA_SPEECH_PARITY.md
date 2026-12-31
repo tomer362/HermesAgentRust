@@ -140,13 +140,35 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   profiles keep the legacy six-toolset snapshot; explicit `platform_toolsets.cli` lists remain
   allowlists. Media toolset labels were updated and the provider picker gained Mistral Voxtral
   TTS, DeepInfra TTS and STT Local command rows beside the existing providers.
+- **Media chokepoint and download retry seams** (`media.rs`, `vision_analyze.rs`): type sniffing
+  now rejects cross-kind sources (an image passed as video, video/AVIF/HEIC bytes passed as
+  image), classifies ISO-BMFF still-image brands before video `ftyp`, strips URL query/fragment
+  before video/extension sniffing, and resolves image/video downloads through an injectable
+  `MediaSleeper` retry seam (`DownloadPolicy`: images retry only 429/5xx/transport with 2s/4s
+  backoff; videos retry all non-fatal failures; SSRF/size/redirect failures remain fail-fast).
+  `auxiliary.vision.temperature` (default 0.1) is forwarded on OpenAI, Anthropic and Gemini
+  request shapes, and `HERMES_VISION_DOWNLOAD_TIMEOUT` overrides
+  `auxiliary.vision.download_timeout` with positive-finite validation.
+- **OpenRouter video catalog depth** (`video_generate.rs`): `GET {base}/videos/models` is fetched
+  with a 300s TTL cache and injectable clock, falling back to the upstream offline
+  `minimax/hailuo-3-max` snapshot when unreachable. The active model's live limits drive the
+  dynamic `video_generate` schema and payload clamping (nearest duration/resolution/aspect ratio,
+  `generate_audio`/`seed` dropped when the model does not support them; unknown models pass
+  through unclamped), requests carry upstream `HTTP-Referer`/`X-Title` headers, content downloads
+  are bounded at 200 MB and reject non-video content types, and completed jobs expose
+  `usage.cost`. External image providers now advertise declared `creative_controls` and
+  `source_image_role: "style"` in the dynamic schema, and provider error types such as
+  `no_model_available`/`missing_dependency` are preserved.
 - **Tests**: loopback/sequence/fake-provider/fixture tests in
   `crates/tools/tests/media_tools.rs` (22 tests covering native vision shapes, crop/scale notes,
   video metadata/frames, registry/plugin discovery/fake dispatch, managed FAL retry/billing/4xx
   and strict selection, managed Krea submit/poll/FAL fallback, local TTS/STT runtime commands
   and xAI tag rewrite fallback, xAI video edit/extend shapes/validation, dynamic provider
   schema/budget, command/Edge/local speech, Mistral and DeepInfra wires, managed OpenAI audio,
-  inline budget downscale, FAL/xAI output download), plus module tests in `image_codec.rs`,
+  inline budget downscale, FAL/xAI output download, injected-sleeper vision download retry and
+  cross-kind rejection, vision temperature on all wire shapes and OpenRouter live-catalog
+  clamping/cache/cost), plus module tests in `image_codec.rs`, `media.rs`, `vision_analyze.rs`,
+  `video_generate.rs`,
   `media_providers.rs`, `speech_command.rs`, `speech_local.rs`, `speech_tags.rs`, `video_xai.rs`,
   `video_probe.rs`, `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs`
   and `post_setup.rs`.
