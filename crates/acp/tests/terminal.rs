@@ -7,6 +7,7 @@ use hermes_acp::client::{
 use hermes_acp::protocol::{acp_client_method_not_found, acp_method_not_found, acp_session_busy};
 use hermes_acp::terminal::TerminalBridge;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
