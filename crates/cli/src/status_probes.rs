@@ -23,6 +23,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
+use hermes_providers::oauth::nous;
 use hermes_providers::pool::{AUTH_TYPE_OAUTH, Pool, Strategy};
 use serde_json::Value;
 
@@ -1051,6 +1052,293 @@ pub(crate) async fn probe_lmstudio(
     }
 }
 
+/// One configured API-key provider probed by `hermes status --deep` (the status section's
+/// providers; upstream `doctor_connectivity._APIKEY_PROVIDERS` list, restricted to the rows the
+/// status `API-Key Providers` section renders). `base_env` overrides the endpoint base URL so
+/// tests/staging can point at a loopback server.
+struct ApiKeyProviderSpec {
+    label: &'static str,
+    env_vars: &'static [&'static str],
+    pool_provider: &'static str,
+    default_url: &'static str,
+    base_env: Option<&'static str>,
+    supports_health_check: bool,
+}
+
+const APIKEY_PROBES: [ApiKeyProviderSpec; 6] = [
+    ApiKeyProviderSpec {
+        label: "Z.AI / GLM",
+        env_vars: &["GLM_API_KEY", "ZAI_API_KEY", "Z_AI_API_KEY"],
+        pool_provider: "zai",
+        default_url: "https://api.z.ai/api/paas/v4/models",
+        base_env: Some("GLM_BASE_URL"),
+        supports_health_check: true,
+    },
+    ApiKeyProviderSpec {
+        label: "Kimi / Moonshot",
+        env_vars: &["KIMI_API_KEY"],
+        pool_provider: "kimi-coding",
+        default_url: "https://api.moonshot.ai/v1/models",
+        base_env: Some("KIMI_BASE_URL"),
+        supports_health_check: true,
+    },
+    ApiKeyProviderSpec {
+        label: "StepFun Step Plan",
+        env_vars: &["STEPFUN_API_KEY"],
+        pool_provider: "stepfun",
+        default_url: "https://api.stepfun.ai/step_plan/v1/models",
+        base_env: Some("STEPFUN_BASE_URL"),
+        supports_health_check: true,
+    },
+    ApiKeyProviderSpec {
+        label: "MiniMax",
+        env_vars: &["MINIMAX_API_KEY"],
+        pool_provider: "minimax",
+        default_url: "https://api.minimax.io/v1/models",
+        base_env: Some("MINIMAX_BASE_URL"),
+        supports_health_check: true,
+    },
+    ApiKeyProviderSpec {
+        label: "MiniMax (China)",
+        env_vars: &["MINIMAX_CN_API_KEY"],
+        pool_provider: "minimax-cn",
+        default_url: "https://api.minimaxi.com/v1/models",
+        base_env: Some("MINIMAX_CN_BASE_URL"),
+        supports_health_check: false,
+    },
+    ApiKeyProviderSpec {
+        label: "DeepInfra",
+        env_vars: &["DEEPINFRA_API_KEY"],
+        pool_provider: "deepinfra",
+        default_url: "https://api.deepinfra.com/v1/openai/models",
+        base_env: Some("DEEPINFRA_BASE_URL"),
+        supports_health_check: true,
+    },
+];
+
+fn api_key_provider_secret(
+    root: &Path,
+    env: &ProfileEnv,
+    spec: &ApiKeyProviderSpec,
+) -> Option<String> {
+    spec.env_vars
+        .iter()
+        .find_map(|name| env_value(env, name))
+        .or_else(|| pool_secret(root, spec.pool_provider))
+}
+
+fn api_key_provider_url(env: &ProfileEnv, spec: &ApiKeyProviderSpec) -> String {
+    let base = spec
+        .base_env
+        .and_then(|name| env_value(env, name))
+        .filter(|base| base.starts_with("http://") || base.starts_with("https://"));
+    match base {
+        Some(base) => {
+            let base = base.trim_end_matches('/');
+            if base.ends_with("/models") {
+                base.to_owned()
+            } else {
+                format!("{base}/models")
+            }
+        }
+        None => spec.default_url.to_owned(),
+    }
+}
+
+async fn probe_api_key_provider(
+    root: &Path,
+    env: &ProfileEnv,
+    spec: &ApiKeyProviderSpec,
+    runner: &dyn ProbeRunner,
+    timeout: Duration,
+) -> Option<ProbeRow> {
+    let key = api_key_provider_secret(root, env, spec)?;
+    if !spec.supports_health_check {
+        return Some(ProbeRow::new(
+            spec.label,
+            ProbeStatus::Ok,
+            "configured (key present)",
+        ));
+    }
+    let url = api_key_provider_url(env, spec);
+    let request = ProbeRequest::get(url)
+        .header("Authorization", format!("Bearer {key}"))
+        .header("Accept", "application/json")
+        .header("User-Agent", status_user_agent());
+    let secrets = vec![key];
+    let row = match execute_bounded(runner, request, timeout).await {
+        Ok(response) if (200..300).contains(&response.status) => {
+            ProbeRow::new(spec.label, ProbeStatus::Ok, "reachable")
+        }
+        Ok(response) if response.status == 401 => {
+            ProbeRow::new(spec.label, ProbeStatus::Fail, "invalid API key")
+        }
+        Ok(response) if response.status == 403 => ProbeRow::new(
+            spec.label,
+            ProbeStatus::Fail,
+            format!("access denied (HTTP {})", response.status),
+        ),
+        Ok(response) => ProbeRow::new(
+            spec.label,
+            ProbeStatus::Fail,
+            format!("error (HTTP {})", response.status),
+        ),
+        Err(error) => ProbeRow::new(
+            spec.label,
+            ProbeStatus::Fail,
+            error_detail(&error, &secrets),
+        ),
+    };
+    Some(row)
+}
+
+/// Probe every configured API-key provider row for `hermes status --deep`, bounded by the shared
+/// timeout and redaction pass. Unconfigured providers are omitted (the renderer keeps their
+/// static `not configured` row).
+pub(crate) async fn probe_apikey_providers(
+    root: &Path,
+    env: &ProfileEnv,
+    runner: &dyn ProbeRunner,
+    timeout: Duration,
+) -> Vec<ProbeRow> {
+    let mut rows = Vec::new();
+    for spec in &APIKEY_PROBES {
+        if let Some(row) = probe_api_key_provider(root, env, spec, runner, timeout).await {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn json_string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn oauth_state_has_refresh(state: &Value) -> bool {
+    json_string_field(state, "refresh_token").is_some()
+        || state
+            .get("tokens")
+            .and_then(|tokens| json_string_field(tokens, "refresh_token"))
+            .is_some()
+}
+
+fn oauth_state_has_access(state: &Value) -> bool {
+    ["access_token", "agent_key"]
+        .iter()
+        .any(|key| json_string_field(state, key).is_some())
+        || state
+            .get("tokens")
+            .and_then(|tokens| json_string_field(tokens, "access_token"))
+            .is_some()
+}
+
+fn oauth_pool_refresh_present(root: &Path, provider: &str) -> bool {
+    read_auth_store(root)
+        .and_then(|store| {
+            store
+                .get("credential_pool")?
+                .get(provider)?
+                .as_array()
+                .cloned()
+        })
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| json_string_field(entry, "refresh_token").is_some())
+        })
+}
+
+fn oauth_expiry_expired(state: &Value, keys: &[&str], now_ms: i64) -> Option<bool> {
+    for key in keys {
+        if let Some(ms) = state.get(*key).and_then(Value::as_f64) {
+            return Some(ms < now_ms as f64);
+        }
+        if let Some(text) = json_string_field(state, key)
+            && let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(text)
+        {
+            return Some(stamp.timestamp_millis() < now_ms);
+        }
+    }
+    None
+}
+
+/// Read-only OAuth refresh readiness rows for `hermes status --deep`: reports token expiry and
+/// refresh-token presence from the auth store/pool without ever swapping a refresh token.
+pub(crate) fn oauth_refresh_rows(root: &Path) -> Vec<ProbeRow> {
+    let store = read_auth_store(root).unwrap_or(Value::Null);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut rows = Vec::new();
+    for (provider, label, expiry_keys) in [
+        (
+            "openai-codex",
+            "OpenAI Codex",
+            &["expires_at", "expires_at_ms"][..],
+        ),
+        ("qwen-oauth", "Qwen OAuth", &["expires_at_ms"][..]),
+        (
+            "minimax-oauth",
+            "MiniMax OAuth",
+            &["expires_at", "access_expires_at"][..],
+        ),
+        ("xai-oauth", "xAI OAuth", &["expires_at"][..]),
+        (
+            "nous",
+            "Nous Portal",
+            &["access_expires_at", "expires_at"][..],
+        ),
+    ] {
+        let state = store
+            .get("providers")
+            .and_then(|providers| providers.get(provider))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let has_access = oauth_state_has_access(&state);
+        let has_refresh =
+            oauth_state_has_refresh(&state) || oauth_pool_refresh_present(root, provider);
+        if !has_access && !has_refresh {
+            rows.push(ProbeRow::new(label, ProbeStatus::Skip, "not logged in"));
+            continue;
+        }
+        let expired = oauth_expiry_expired(&state, expiry_keys, now_ms);
+        let grant_expiring = provider == "nous" && nous::grant_expiring(&state);
+        let row = if expired == Some(true) {
+            if has_refresh {
+                ProbeRow::new(
+                    label,
+                    ProbeStatus::Warn,
+                    "access token expired; refresh token present",
+                )
+            } else {
+                ProbeRow::new(
+                    label,
+                    ProbeStatus::Fail,
+                    "access token expired; no refresh token (re-login required)",
+                )
+            }
+        } else if provider == "nous" && grant_expiring {
+            ProbeRow::new(
+                label,
+                ProbeStatus::Warn,
+                "device-code grant expires soon (re-login soon)",
+            )
+        } else if has_refresh {
+            ProbeRow::new(label, ProbeStatus::Ok, "refresh token present")
+        } else {
+            ProbeRow::new(
+                label,
+                ProbeStatus::Warn,
+                "no refresh token (re-login required)",
+            )
+        };
+        rows.push(row);
+    }
+    rows
+}
+
 /// Complete local + optional deep probe report consumed by `status_cmd`.
 #[derive(Clone, Debug)]
 pub(crate) struct ProbeReport {
@@ -1059,6 +1347,7 @@ pub(crate) struct ProbeReport {
     pub nous_managed_tools: String,
     pub nous_gateway: ProbeRow,
     pub platforms: Vec<ProbeRow>,
+    pub apikeys: Vec<ProbeRow>,
 }
 
 /// Local-only report for `hermes status --full` (no network I/O).
@@ -1070,6 +1359,7 @@ pub(crate) fn local_report(root: &Path, config: &Value, env: &ProfileEnv) -> Pro
         nous_managed_tools: nous.managed_tools.clone(),
         nous_gateway: nous.gateway_skipped("not probed (run `hermes status --deep`)"),
         platforms: Vec::new(),
+        apikeys: Vec::new(),
     }
 }
 
@@ -1097,12 +1387,14 @@ pub(crate) async fn deep_report_with_runner(
     let nous = nous_local_state(root, config, env);
     let nous_gateway = probe_nous_gateway(&nous, runner, timeout).await;
     let platform_rows = probe_platforms(root, config, env, platforms, runner, timeout).await;
+    let apikeys = probe_apikey_providers(root, env, runner, timeout).await;
     ProbeReport {
         openrouter: Some(openrouter),
         nous_identity: nous.identity.clone(),
         nous_managed_tools: nous.managed_tools.clone(),
         nous_gateway,
         platforms: platform_rows,
+        apikeys,
     }
 }
 
@@ -1776,5 +2068,91 @@ mod tests {
         assert_eq!(row.status, ProbeStatus::Fail);
         assert_eq!(row.detail, "unreachable at http://127.0.0.1:1234/v1");
         assert!(!row.rendered().contains("lm-secret-key"));
+    }
+
+    #[tokio::test]
+    async fn apikey_provider_probes_report_configured_rows_and_redact_secrets() {
+        let dir = profile(
+            "{}",
+            "GLM_API_KEY=glm-probe-secret\n\
+             GLM_BASE_URL=http://glm.loopback/v4\n\
+             MINIMAX_CN_API_KEY=minimax-cn-secret\n\
+             DEEPINFRA_API_KEY=deepinfra-secret\n\
+             DEEPINFRA_BASE_URL=http://deepinfra.loopback/v1/openai\n",
+            None,
+        );
+        let env = ProfileEnv::load(dir.path());
+        let runner = ScriptedRunner::with(vec![
+            ok(200, json!({"data": []})),
+            Ok(ProbeResponse {
+                status: 401,
+                body: "bad deepinfra-secret".to_owned(),
+            }),
+        ]);
+        let rows = probe_apikey_providers(dir.path(), &env, &runner, Duration::from_secs(1)).await;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0].label, "Z.AI / GLM");
+        assert_eq!(rows[0].status, ProbeStatus::Ok);
+        assert_eq!(rows[0].detail, "reachable");
+        assert_eq!(rows[1].label, "MiniMax (China)");
+        assert_eq!(rows[1].detail, "configured (key present)");
+        assert_eq!(rows[2].label, "DeepInfra");
+        assert_eq!(rows[2].status, ProbeStatus::Fail);
+        assert_eq!(rows[2].detail, "invalid API key");
+        for row in &rows {
+            assert!(!row.rendered().contains("secret"), "{row:?}");
+        }
+        let requests = runner.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0].url, "http://glm.loopback/v4/models");
+        assert!(
+            requests[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value == "Bearer glm-probe-secret")
+        );
+        assert_eq!(
+            requests[1].url,
+            "http://deepinfra.loopback/v1/openai/models"
+        );
+    }
+
+    #[test]
+    fn oauth_refresh_rows_never_refresh_and_report_expiry_and_refresh_presence() {
+        let dir = profile(
+            "{}",
+            "",
+            Some(json!({
+                "providers": {
+                    "openai-codex": {"access_token": "expired-token", "refresh_token": "refresh-secret", "expires_at": "2000-01-01T00:00:00Z"},
+                    "xai-oauth": {"access_token": "valid-token"},
+                    "qwen-oauth": {"access_token": "expired-no-refresh", "expires_at_ms": 1}
+                }
+            })),
+        );
+        let before = std::fs::read(dir.path().join("auth.json")).unwrap();
+        let rows = oauth_refresh_rows(dir.path());
+        let by_label = |label: &str| {
+            rows.iter()
+                .find(|row| row.label == label)
+                .unwrap_or_else(|| panic!("missing {label}: {rows:?}"))
+        };
+        assert_eq!(by_label("OpenAI Codex").status, ProbeStatus::Warn);
+        assert_eq!(
+            by_label("OpenAI Codex").detail,
+            "access token expired; refresh token present"
+        );
+        assert_eq!(by_label("xAI OAuth").status, ProbeStatus::Warn);
+        assert_eq!(
+            by_label("xAI OAuth").detail,
+            "no refresh token (re-login required)"
+        );
+        assert_eq!(by_label("Qwen OAuth").status, ProbeStatus::Fail);
+        assert_eq!(by_label("MiniMax OAuth").status, ProbeStatus::Skip);
+        for row in &rows {
+            assert!(!row.rendered().contains("secret"), "{row:?}");
+            assert!(!row.rendered().contains("expired-token"), "{row:?}");
+        }
+        assert_eq!(std::fs::read(dir.path().join("auth.json")).unwrap(), before);
     }
 }

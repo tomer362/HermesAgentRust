@@ -118,13 +118,17 @@ pub fn is_remote_session() -> bool {
         .any(|name| hermes_config::credentials::get(name).is_some_and(|value| !value.is_empty()))
 }
 
-/// Per-login knobs (`--timeout`, `--no-browser`, `--client-id`, `--scope`).
-#[derive(Clone, Debug)]
+/// Per-login knobs (`--timeout`, `--no-browser`, `--client-id`, `--scope`, TLS overrides).
+#[derive(Clone, Debug, PartialEq)]
 pub struct LoginOptions {
     pub timeout_seconds: f64,
     pub open_browser: bool,
     pub client_id: Option<String>,
     pub scope: Option<String>,
+    /// Custom CA bundle PEM path (`--ca-bundle`); ignored when `insecure` is set.
+    pub ca_bundle: Option<String>,
+    /// Disable TLS verification (`--insecure`, testing only; upstream marks it testing-only).
+    pub insecure: bool,
 }
 
 impl Default for LoginOptions {
@@ -134,6 +138,8 @@ impl Default for LoginOptions {
             open_browser: false,
             client_id: None,
             scope: None,
+            ca_bundle: None,
+            insecure: false,
         }
     }
 }
@@ -143,15 +149,69 @@ fn http_client() -> Result<reqwest::Client, AuthError> {
 }
 
 fn http_client_with(timeout_seconds: f64) -> Result<reqwest::Client, AuthError> {
+    http_client_for(timeout_seconds, None, false)
+}
+
+/// Build the bounded OAuth HTTP client, honouring the explicit `--ca-bundle` / `--insecure`
+/// flags forwarded by `hermes model` and `hermes auth add` (`auth_device_flow._resolve_verify`).
+/// `insecure` wins over a CA bundle; an unreadable/missing bundle falls back to the default trust
+/// store like upstream, while an invalid PEM fails closed with an actionable error.
+fn http_client_for(
+    timeout_seconds: f64,
+    ca_bundle: Option<&str>,
+    insecure: bool,
+) -> Result<reqwest::Client, AuthError> {
     let seconds = if timeout_seconds.is_finite() && timeout_seconds > 0.0 {
         timeout_seconds
     } else {
         15.0
     };
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs_f64(seconds))
-        .build()
-        .map_err(|error| transport(&error))
+        .connect_timeout(Duration::from_secs_f64(seconds));
+    if insecure {
+        builder = builder.danger_accept_invalid_certs(true);
+    } else if let Some(path) = ca_bundle.map(str::trim).filter(|path| !path.is_empty()) {
+        let path_ref = std::path::Path::new(path);
+        if path_ref.is_file() {
+            let pem = std::fs::read(path_ref).map_err(|error| {
+                AuthError::new(format!("Could not read CA bundle {path}: {error}"))
+            })?;
+            if !pem.windows(15).any(|window| window == b"BEGIN CERTIFICATE") {
+                return Err(AuthError::new(format!(
+                    "Invalid CA bundle {path}: no PEM certificate found"
+                )));
+            }
+            let certificate = reqwest::Certificate::from_pem(&pem)
+                .map_err(|error| AuthError::new(format!("Invalid CA bundle {path}: {error}")))?;
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    builder.build().map_err(|error| transport(&error))
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[test]
+    fn tls_flags_build_clients_and_reject_invalid_ca_bundles() {
+        let default = http_client_for(5.0, None, false).unwrap();
+        drop(default);
+        let insecure = http_client_for(5.0, Some("/missing/pem"), true).unwrap();
+        drop(insecure);
+        let missing = http_client_for(5.0, Some("/definitely/missing/ca.pem"), false).unwrap();
+        drop(missing);
+        let temp = tempfile::tempdir().unwrap();
+        let bad = temp.path().join("bad.pem");
+        std::fs::write(&bad, "not a certificate").unwrap();
+        let error = http_client_for(5.0, Some(bad.to_str().unwrap()), false).unwrap_err();
+        assert!(
+            error.message.contains("Invalid CA bundle"),
+            "{}",
+            error.message
+        );
+    }
 }
 
 fn field_text(data: &Value, key: &str) -> String {
@@ -593,7 +653,11 @@ pub async fn nous_device_login_with(
     options: LoginOptions,
 ) -> Result<Credential, AuthError> {
     let portal = portal.trim_end_matches('/');
-    let client = http_client_with(options.timeout_seconds)?;
+    let client = http_client_for(
+        options.timeout_seconds,
+        options.ca_bundle.as_deref(),
+        options.insecure,
+    )?;
     let client_id = options
         .client_id
         .as_deref()

@@ -472,6 +472,39 @@ fn full_status_reports_apikey_providers_messaging_verdicts_oauth_details_and_foo
 }
 
 #[test]
+fn full_status_includes_gateway_service_and_deep_apikey_probes() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    let (base, handle) = spawn_status_loopback(vec![(200, r#"{"data":[]}"#)]);
+    std::fs::write(
+        profile.join(".env"),
+        format!(
+            "GLM_API_KEY=glm-deep-secret\n\
+             GLM_BASE_URL={base}/glm\n"
+        ),
+    )
+    .unwrap();
+    let full = stdout(&cli(&state, &["status", "--full"]));
+    assert!(full.contains("◆ Gateway Service"), "{full}");
+    assert!(full.contains("Status:"), "{full}");
+    assert!(full.contains("Manager:"), "{full}");
+    assert!(full.contains("◆ API-Key Providers"), "{full}");
+    assert!(!full.contains("glm-deep-secret"), "{full}");
+
+    let deep = stdout(&cli(&state, &["status", "--deep"]));
+    assert!(deep.contains("◆ Gateway Service"), "{deep}");
+    assert!(deep.contains("◆ OAuth Refresh Probes"), "{deep}");
+    assert!(
+        deep.lines()
+            .any(|line| line.contains("Z.AI / GLM") && line.contains("reachable")),
+        "{deep}"
+    );
+    assert!(!deep.contains("glm-deep-secret"), "{deep}");
+    handle.join().unwrap();
+}
+
+#[test]
 fn full_status_probes_lmstudio_via_bounded_loopback_request_when_active() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");

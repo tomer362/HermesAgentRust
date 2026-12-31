@@ -339,7 +339,7 @@ fn model_picker_custom_endpoint_validates_url_and_cancels() {
     assert!(config(&profile).get("custom_providers").is_none());
 
     let (base, server) = not_found_server();
-    let input = format!("custom\n{base}\n\ny\n2\nllama3\n4k\nLocal Box\n9\n");
+    let input = format!("custom\n{base}\n\ny\n2\ngpt-4o-mini\n\nLocal Box\n9\n");
     let local = hermes_in(&state, &["model"], &input);
     server.join().unwrap();
     let text = ok(&local);
@@ -349,14 +349,20 @@ fn model_picker_custom_endpoint_validates_url_and_cancels() {
     );
     assert!(text.contains(&format!("Updated URL: {base}/v1")), "{text}");
     assert!(
-        text.contains("Saved default model: llama3 (custom)"),
+        text.contains("Context length auto-detected: 128K tokens"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Saved default model: gpt-4o-mini (custom)"),
         "{text}"
     );
     let stored = config(&profile);
     assert_eq!(stored["model"]["base_url"], format!("{base}/v1"));
-    assert_eq!(
-        stored["custom_providers"][0]["models"]["llama3"]["context_length"],
-        4000
+    assert!(
+        stored["custom_providers"][0]["models"]["gpt-4o-mini"]
+            .get("context_length")
+            .is_none(),
+        "{stored}"
     );
 }
 

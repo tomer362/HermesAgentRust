@@ -162,9 +162,15 @@ without changing its validation, comment-preserving writes or per-runtime defaul
 
 ## Open gaps
 
-- Upstream's separate MCP server filter menu remains open; the per-server tool checklist above
-  edits `tools.include`/`tools.exclude` interactively (probe/test seam included), and MCP
-  catalog/picker tool checklist editing remains open.
+- Upstream's separate curses MCP server picker is bounded to a numbered catalog picker
+  (`hermes mcp` / `hermes mcp picker` in `crates/cli/src/mcp_picker.rs`: catalog + custom rows,
+  install/enable/disable/configure tools/remove/uninstall actions, text table when non-TTY).
+  `hermes mcp install` now runs a TTY-only probe + numbered tool checklist (injectable
+  `catalog_install_checklist` seam covering prior include, manifest defaults, empty block-all,
+  probe failure/no-op and redaction); non-TTY installs keep the no-spawn manifest-filter path.
+  `hermes mcp configure` shares the include/exclude/glob selection helper
+  (`crates/cli/src/mcp_tool_filters.rs`) with the tools UI. Full curses arrow-key interaction and
+  git-bootstrap catalog installs remain open.
 - Full upstream `TOOL_CATEGORIES`/plugin provider catalogs, Nous subscription managed rows,
   provider model pickers (image/video/STT/vision model catalogs), voice/model configuration
   panels and plugin-registered provider rows. Media plugin-provider rows are not injected into

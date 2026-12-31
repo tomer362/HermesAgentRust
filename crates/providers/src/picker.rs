@@ -195,6 +195,89 @@ pub fn render_numbered_menu_with_pricing(
     out
 }
 
+/// Split Nous models into `(selectable, unavailable)` for a free-tier account
+/// (`models.partition_nous_models_by_tier`): when cached pricing is present, rows that are not
+/// explicitly free render grayed out/unselectable with an upgrade link. Without pricing every
+/// row stays selectable (unknown/error never blocks users).
+pub fn partition_models_by_tier(
+    models: &[String],
+    pricing: &Value,
+    free_tier: bool,
+) -> (Vec<String>, Vec<String>) {
+    let Some(rows) = pricing.as_object().filter(|rows| !rows.is_empty()) else {
+        return (models.to_vec(), Vec::new());
+    };
+    if !free_tier {
+        return (models.to_vec(), Vec::new());
+    }
+    let is_free = |model: &str| {
+        rows.get(model)
+            .and_then(|row| row.get("free"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    let mut selectable = Vec::new();
+    let mut unavailable = Vec::new();
+    for model in models {
+        if is_free(model) {
+            selectable.push(model.clone());
+        } else {
+            unavailable.push(model.clone());
+        }
+    }
+    (selectable, unavailable)
+}
+
+/// [`render_numbered_menu_with_pricing`] plus the upstream free-tier unavailable block: a dim
+/// footer (`Unavailable models (requires paid tier — upgrade at <portal>)`) followed by the
+/// unnumbered rows (`auth_model_picker._prompt_model_selection`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_numbered_menu_with_pricing_and_unavailable(
+    models: &[String],
+    current: &str,
+    title: &str,
+    pricing: Option<&Value>,
+    unavailable: &[String],
+    portal_url: &str,
+    unavailable_message: &str,
+) -> String {
+    let mut out = render_numbered_menu_with_pricing(models, current, title, pricing);
+    if unavailable.is_empty() {
+        return out;
+    }
+    let portal = if portal_url.trim().is_empty() {
+        "https://portal.nousresearch.com"
+    } else {
+        portal_url.trim().trim_end_matches('/')
+    };
+    let footer = if unavailable_message.trim().is_empty() {
+        format!("Unavailable models (requires paid tier \u{2014} upgrade at {portal})")
+    } else {
+        unavailable_message.trim().to_owned()
+    };
+    out.push('\n');
+    out.push_str(&format!("  \u{2500}\u{2500} {footer} \u{2500}\u{2500}\n"));
+    for model in unavailable {
+        let price = pricing
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(model));
+        let input = price
+            .and_then(|row| row.get("input"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let output = price
+            .and_then(|row| row.get("output"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if input.is_empty() && output.is_empty() {
+            out.push_str(&format!("      {model}\n"));
+        } else {
+            out.push_str(&format!("      {model}  {input}  {output}\n"));
+        }
+    }
+    out
+}
+
 /// Resolve one picker interaction from a request + an injected answer line. `requested_model`
 /// is the non-interactive `--model` value; `input` is `None` for a non-interactive run and
 /// otherwise the line read from the prompt.
