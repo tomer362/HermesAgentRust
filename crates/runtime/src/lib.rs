@@ -275,6 +275,8 @@ pub enum ToolEffect {
 pub enum ApprovalDecision {
     Approved,
     Denied,
+    /// ACP pre-edit approval was rejected or could not be prepared.
+    EditDenied,
     Unavailable,
     TimedOut,
     StorageUnavailable,
@@ -285,6 +287,7 @@ impl ApprovalDecision {
         match self {
             Self::Approved => None,
             Self::Denied => Some("The user denied approval for this tool call."),
+            Self::EditDenied => Some("Edit approval denied by ACP client; file was not modified."),
             Self::Unavailable => Some(
                 "This tool call requires human approval, but no approval channel is available.",
             ),

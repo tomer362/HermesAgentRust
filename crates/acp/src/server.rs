@@ -41,6 +41,10 @@ use crate::elicitation::{
 };
 use crate::fs::{FsCapability, LocalFsCapability};
 use crate::logging::{AcpLogger, redact_log_line};
+use crate::model_catalog::{
+    ModelCatalogSource, context_window, estimate_context_tokens, model_state_with_source,
+    validate_model_choice,
+};
 use crate::permissions::{
     ApprovalPrompt, PermissionOutcome, PermissionRequest, build_permission_tool_call,
     build_request_permission_params, close_permission_tool_call, map_outcome_to_choice,
@@ -54,12 +58,12 @@ use crate::protocol::{
 use crate::runner::{AcpRunner, AcpTurnRequest, ProfileTurnRunner};
 use crate::session_config::{
     EDIT_APPROVAL_POLICY_CONFIG_ID, REASONING_CONFIG_ID, SERVICE_TIER_CONFIG_ID,
-    config_options as build_config_options, mode_for_policy, model_state as build_model_state,
-    reasoning_value, service_tier_supported, service_tier_value,
+    config_options as build_config_options, mode_for_policy, reasoning_value,
+    service_tier_supported, service_tier_value,
 };
 use crate::updates::{
     AssistantMessageIdAllocator, agent_message_update, history_updates, session_info_update,
-    thought_update, tool_complete_update, tool_start_update, user_message_update,
+    thought_update, tool_complete_update, tool_start_update, usage_update, user_message_update,
 };
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -222,6 +226,8 @@ pub struct AcpServerConfig {
     /// Whether editor-supplied `mcpServers` selections are accepted (validated and fingerprinted).
     pub allow_editor_mcp: bool,
     pub replay_limits: RelayReplayLimits,
+    /// Optional live/cached model catalog seam; `None` uses the profile's on-disk cache only.
+    pub model_catalog: Option<Arc<dyn ModelCatalogSource>>,
 }
 
 impl Default for AcpServerConfig {
@@ -235,6 +241,7 @@ impl Default for AcpServerConfig {
             logger: AcpLogger::default(),
             allow_editor_mcp: true,
             replay_limits: RelayReplayLimits::default(),
+            model_catalog: None,
         }
     }
 }
@@ -279,6 +286,11 @@ impl AcpServerConfig {
         self.replay_limits = limits;
         self
     }
+
+    pub fn with_model_catalog(mut self, catalog: Arc<dyn ModelCatalogSource>) -> Self {
+        self.model_catalog = Some(catalog);
+        self
+    }
 }
 
 #[derive(Clone, Default)]
@@ -316,6 +328,7 @@ struct SessionInner {
     history: Vec<Message>,
     title: Option<String>,
     usage: TokenUsage,
+    last_context_tokens: u64,
     running: bool,
     cancel: Option<CancellationToken>,
     current_prompt_text: String,
@@ -342,6 +355,7 @@ impl SessionInner {
             history: Vec::new(),
             title: None,
             usage: TokenUsage::default(),
+            last_context_tokens: 0,
             running: false,
             cancel: None,
             current_prompt_text: String::new(),
@@ -1130,7 +1144,32 @@ impl AcpServer {
         } else {
             provider.trim()
         };
-        build_model_state(model, provider, self.inner.config.profile_root.as_deref())
+        model_state_with_source(
+            model,
+            provider,
+            self.inner.config.profile_root.as_deref(),
+            self.inner.config.model_catalog.as_deref(),
+        )
+    }
+
+    /// Broadcast the Zed context indicator (`usage_update`) for the session's current route.
+    fn send_usage_update(&self, session: &SessionState) {
+        let (model, provider, history, last_context_tokens) = {
+            let inner = lock(&session.inner);
+            (
+                inner.model.clone(),
+                inner.provider.clone(),
+                inner.history.clone(),
+                inner.last_context_tokens,
+            )
+        };
+        let Some(size) =
+            context_window(self.inner.config.profile_root.as_deref(), &model, &provider)
+        else {
+            return;
+        };
+        let used = estimate_context_tokens(&history).max(last_context_tokens);
+        self.broadcast_session_update(&session.id, usage_update(size, used));
     }
 
     fn session_config_options(&self, session: &SessionState) -> Vec<Value> {
@@ -2009,7 +2048,7 @@ impl AcpServer {
                         "invalid params: model config value must be a non-empty string",
                     ));
                 };
-                self.apply_model_choice(&session, model_id).await;
+                self.apply_model_choice(&session, model_id).await?;
             }
             REASONING_CONFIG_ID => {
                 let Some(level) = value.as_str() else {
@@ -2083,36 +2122,47 @@ impl AcpServer {
         Ok(json!({ "configOptions": options }))
     }
 
-    async fn apply_model_choice(&self, session: &SessionState, model_id: &str) {
-        let model_id = model_id.trim();
+    async fn apply_model_choice(
+        &self,
+        session: &SessionState,
+        model_id: &str,
+    ) -> Result<(), RpcError> {
+        let current_provider = lock(&session.inner).provider.clone();
+        let (provider, model) = validate_model_choice(
+            model_id,
+            &current_provider,
+            self.inner.config.profile_root.as_deref(),
+        )
+        .map_err(|detail| {
+            acp_invalid_params(detail.clone()).with_data(json!({"details": detail}))
+        })?;
         {
             let mut inner = lock(&session.inner);
-            if let Some((provider, model)) = model_id.split_once(':')
-                && !provider.trim().is_empty()
-                && !model.trim().is_empty()
-            {
-                inner.provider = provider.trim().to_owned();
-                inner.model = model.trim().to_owned();
-            } else {
-                inner.model = model_id.to_owned();
+            inner.model = model;
+            if !provider.trim().is_empty() {
+                inner.provider = provider;
             }
         }
         self.retire_unacked(&session.id);
         self.persist_session_state(session).await;
+        Ok(())
     }
 
     async fn session_set_model(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session_id = required_string(params, "sessionId")?;
         if let Some(session) = self.get_session(session_id) {
-            if lock(&session.inner).running {
-                return Err(acp_typed_error(
-                    -32603,
-                    ERROR_KIND_SESSION_BUSY,
-                    "Session is busy; switch models while the session is idle",
-                ));
+            {
+                let inner = lock(&session.inner);
+                if inner.running || inner.command_op {
+                    return Err(acp_typed_error(
+                        -32603,
+                        ERROR_KIND_SESSION_BUSY,
+                        "Session is busy; switch models while the session is idle",
+                    ));
+                }
             }
             let model_id = required_string(params, "modelId")?;
-            self.apply_model_choice(&session, model_id).await;
+            self.apply_model_choice(&session, model_id).await?;
             self.broadcast_config_update(session_id);
             Ok(json!({}))
         } else {
@@ -2188,6 +2238,28 @@ impl AcpServer {
         if permission_request.description.trim().is_empty() {
             permission_request.description = request.tool_name.to_owned();
         }
+        self.ask_permission_request(permission_request, timeout)
+            .await
+    }
+
+    async fn ask_edit_approval(
+        &self,
+        session_id: &str,
+        proposal: &hermes_tools::edit_approval::EditProposal,
+        timeout: Duration,
+    ) -> PromptChoice {
+        let permission_request = PermissionRequest::edit(session_id, proposal);
+        self.ask_permission_request(permission_request, timeout)
+            .await
+    }
+
+    async fn ask_permission_request(
+        &self,
+        permission_request: PermissionRequest,
+        timeout: Duration,
+    ) -> PromptChoice {
+        let session_id_owned = permission_request.session_id.clone();
+        let session_id = session_id_owned.as_str();
         if let Some(prompt) = self.inner.config.approval_prompt.clone() {
             return match tokio::time::timeout(
                 timeout,
@@ -2772,7 +2844,7 @@ impl AcpServer {
             inner.message_ids.close();
             inner.steer.clone()
         };
-        let (model, provider, reasoning_effort, title, editor_mcp_servers) = {
+        let (model, provider, reasoning_effort, title, editor_mcp_servers, mode) = {
             let inner = lock(&session.inner);
             (
                 inner.model.clone(),
@@ -2780,6 +2852,7 @@ impl AcpServer {
                 inner.config.get(REASONING_CONFIG_ID).cloned(),
                 inner.title.clone(),
                 inner.editor_mcp_servers.clone(),
+                inner.mode.clone(),
             )
         };
         lock(&self.inner.prompt_connections).insert(session_id.clone(), Arc::clone(connection));
@@ -2810,6 +2883,9 @@ impl AcpServer {
             steer,
             prompts: Some(prompts),
             mcp_servers: editor_mcp_servers,
+            edit_approval: Some(hermes_tools::edit_approval::EditApprovalPolicy::parse(
+                mode_for_policy(&mode),
+            )),
         };
         let (events_tx, mut events_rx) = mpsc::channel::<TurnEvent>(256);
         let runner = Arc::clone(&self.inner.runner);
@@ -2945,6 +3021,11 @@ impl AcpServer {
             inner.cancel = None;
             inner.active_input_id = None;
             inner.usage = accumulate_usage(inner.usage, usage);
+            inner.last_context_tokens = if token_usage_nonzero(usage) {
+                usage.input_tokens.saturating_add(usage.output_tokens)
+            } else {
+                0
+            };
             if was_cancelled && inner.interrupted_prompt_text.is_empty() {
                 inner.interrupted_prompt_text = inner.current_prompt_text.clone();
             }
@@ -2980,6 +3061,7 @@ impl AcpServer {
         if error_text.is_some() {
             final_text = error_text;
         }
+        self.send_usage_update(&session);
         self.persist_session_state(&session).await;
         let mut result = Map::new();
         result.insert("stopReason".to_owned(), json!(stop_reason));
@@ -3174,7 +3256,9 @@ impl AcpServer {
                         }
                     ));
                 }
-                self.apply_model_choice(session, arg).await;
+                if let Err(error) = self.apply_model_choice(session, arg).await {
+                    return SlashOutcome::Answer(format!("Model switch failed: {}", error.message));
+                }
                 self.broadcast_config_update(&session.id);
                 let (new_model, new_provider) = {
                     let inner = lock(&session.inner);
@@ -3197,6 +3281,7 @@ impl AcpServer {
                 {
                     let mut inner = lock(&session.inner);
                     inner.history.clear();
+                    inner.last_context_tokens = 0;
                     inner.message_ids.close();
                 }
                 self.retire_unacked(&session.id);
@@ -3848,6 +3933,17 @@ impl PromptClient for AcpPromptBridge {
         timeout: Option<Duration>,
     ) -> ClarifyReply {
         self.server.ask_clarify(questions, timeout).await
+    }
+
+    async fn edit_approval(
+        &self,
+        session: &SessionId,
+        proposal: &hermes_tools::edit_approval::EditProposal,
+        timeout: Duration,
+    ) -> PromptChoice {
+        self.server
+            .ask_edit_approval(session.as_str(), proposal, timeout)
+            .await
     }
 }
 

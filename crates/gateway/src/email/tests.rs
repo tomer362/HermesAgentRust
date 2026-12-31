@@ -1133,3 +1133,59 @@ async fn poll_failure_notifies_fatal_handler_and_reconnect_restores_seen_snapsho
     );
     imap.fail_unseen.store(false, Ordering::Relaxed);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_multiple_images_attaches_locals_links_urls_in_one_email() {
+    let imap = Arc::new(FakeImap::default());
+    let smtp = Arc::new(FakeSmtp::default());
+    let imap_port = serve_imap(imap).await;
+    let smtp_port = serve_smtp(smtp.clone()).await;
+    let platform = EmailPlatform::new(config(imap_port, smtp_port));
+    let temp = tempfile::tempdir().unwrap();
+    let one = temp.path().join("one.png");
+    let two = temp.path().join("two.png");
+    std::fs::write(&one, b"png-one").unwrap();
+    std::fs::write(&two, b"png-two").unwrap();
+    let images = vec![
+        (
+            format!("file://{}", one.to_string_lossy()),
+            "first".to_owned(),
+        ),
+        (
+            "https://example.test/remote.png".to_owned(),
+            "remote".to_owned(),
+        ),
+        (
+            format!("file://{}", two.to_string_lossy()),
+            "second".to_owned(),
+        ),
+    ];
+    let result = crate::platform::Platform::send_multiple_images(
+        &platform,
+        "alice@example.com",
+        &images,
+        None,
+    )
+    .await;
+    assert!(result.success, "{:?}", result.error);
+    let messages = smtp.messages.lock().unwrap().clone();
+    assert_eq!(messages.len(), 1);
+    let mail = &messages[0];
+    assert_eq!(mail.to, "alice@example.com");
+    assert!(mail.data.contains("multipart/mixed"));
+    assert!(mail.data.contains("filename=\"one.png\""));
+    assert!(mail.data.contains("filename=\"two.png\""));
+    let (headers_raw, body_raw) = split_headers_body(mail.data.as_bytes());
+    let headers = parse_headers(headers_raw);
+    let text = extract_text_from_entity(&headers, body_raw);
+    assert!(text.contains("first"));
+    assert!(text.contains("Image: https://example.test/remote.png"));
+    assert!(text.contains("remote"));
+    assert!(text.contains("second"));
+
+    let empty =
+        crate::platform::Platform::send_multiple_images(&platform, "alice@example.com", &[], None)
+            .await;
+    assert!(!empty.success);
+    assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+}

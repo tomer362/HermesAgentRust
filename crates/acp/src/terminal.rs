@@ -131,6 +131,9 @@ struct TerminalProcess {
     child: Mutex<Option<Child>>,
     exit: Mutex<Option<ExitInfo>>,
     readers: Mutex<Vec<JoinHandle<()>>>,
+    /// Child process id. On Unix the child is spawned as its own process-group leader, so its
+    /// pid is also the process-group id used to reap descendants that outlive the leader.
+    pid: u32,
 }
 
 impl TerminalProcess {
@@ -180,23 +183,69 @@ impl TerminalProcess {
         found
     }
 
+    #[cfg(unix)]
+    fn signal_group(&self, signal: nix::sys::signal::Signal) {
+        use nix::unistd::Pid;
+        let pgid = self.pid as i32;
+        if pgid > 0 {
+            // The group may already be gone when only the reaped leader existed; ESRCH is benign.
+            let _ = nix::sys::signal::killpg(Pid::from_raw(pgid), signal);
+        }
+    }
+
+    #[cfg(windows)]
+    fn kill_windows_tree(&self) {
+        let pid = self.pid.to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     fn kill(&self) {
+        #[cfg(unix)]
+        self.signal_group(nix::sys::signal::Signal::SIGTERM);
         let mut child_guard = lock(&self.child);
         if let Some(child) = child_guard.as_mut() {
+            #[cfg(windows)]
+            self.kill_windows_tree();
             let _ = child.kill();
+        }
+        #[cfg(windows)]
+        if child_guard.is_none() {
+            self.kill_windows_tree();
+        }
+        #[cfg(unix)]
+        {
+            drop(child_guard);
+            self.signal_group(nix::sys::signal::Signal::SIGKILL);
         }
     }
 
     fn terminate_and_reap(&self) {
+        // Kill the whole process group first so grandchildren started by the terminal command
+        // cannot survive a release/registry drop after the direct child is reaped.
+        #[cfg(unix)]
+        self.signal_group(nix::sys::signal::Signal::SIGKILL);
         let mut child_guard = lock(&self.child);
         if let Some(mut child) = child_guard.take() {
+            #[cfg(windows)]
+            self.kill_windows_tree();
             let _ = child.kill();
             let status = child.wait();
             if let Ok(status) = status {
                 *lock(&self.exit) = Some(exit_info(status));
             }
+        } else {
+            #[cfg(windows)]
+            self.kill_windows_tree();
         }
         drop(child_guard);
+        // A descendant may have forked between the first signal and the leader's wait.
+        #[cfg(unix)]
+        self.signal_group(nix::sys::signal::Signal::SIGKILL);
         self.join_readers();
     }
 }
@@ -542,9 +591,16 @@ impl TerminalBridge {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Own process group: a later kill/release can signal the leader and every descendant.
+            process.process_group(0);
+        }
         let mut child = process.spawn().map_err(|error| {
             acp_invalid_params(format!("terminal/create failed to start command: {error}"))
         })?;
+        let pid = child.id();
         let output = Arc::new(Mutex::new(TerminalOutput {
             bytes: Vec::new(),
             limit: output_limit,
@@ -557,7 +613,7 @@ impl TerminalBridge {
         if let Some(stderr) = child.stderr.take() {
             readers.push(spawn_reader(stderr, Arc::clone(&output)));
         }
-        finish_create(self, child, output, readers)
+        finish_create(self, child, pid, output, readers)
     }
 
     fn terminal(&self, params: &Map<String, Value>) -> Result<Arc<TerminalProcess>, RpcError> {
@@ -673,6 +729,7 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
 fn finish_create(
     bridge: &TerminalBridge,
     child: Child,
+    pid: u32,
     output: Arc<Mutex<TerminalOutput>>,
     readers: Vec<JoinHandle<()>>,
 ) -> Result<Value, RpcError> {
@@ -686,6 +743,7 @@ fn finish_create(
             child: Mutex::new(Some(child)),
             exit: Mutex::new(None),
             readers: Mutex::new(readers),
+            pid,
         }),
     );
     Ok(json!({ "terminalId": terminal_id }))

@@ -1,8 +1,10 @@
-//! `hermes browser` — live CDP connect/status helpers plus real-profile parity errors.
+//! `hermes browser` — live CDP connect/status helpers plus real-profile close/export helpers.
 //!
-//! Upstream `hermes_cli/subcommands/browser.py` only exposes `close-profile`/`export-signins`
-//! (still unported: platform/desktop specific). This port adds bounded operator commands for
-//! the live `/browser connect` override registry:
+//! Mirrors upstream `hermes_cli/subcommands/browser.py`: `close-profile` terminates the
+//! browser process tree holding the user's real profile (explicit consent required), and
+//! `export-signins --json` prints the real-profile browser's portable cookies to a pipe for
+//! Hermes Desktop. This port also adds bounded operator commands for the live
+//! `/browser connect` override registry:
 //! - `hermes browser connect [url]` validates/probes a CDP endpoint, publishes the profile's
 //!   live override and persists `browser.cdp_url` for later processes.
 //! - `hermes browser disconnect` clears the live override and `browser.cdp_url`.
@@ -52,12 +54,58 @@ pub enum BrowserAction {
 
 pub async fn run(profile: &Path, action: Option<BrowserAction>) -> Result<()> {
     match action {
-        Some(BrowserAction::CloseProfile { .. }) => bail!(
-            "hermes browser close-profile is not supported by this port yet: terminating a browser process holding the real profile is not ported."
-        ),
-        Some(BrowserAction::ExportSignins { .. }) => bail!(
-            "hermes browser export-signins is not supported by this port yet: exporting desktop preview sign-ins requires the desktop browser plumbing."
-        ),
+        Some(BrowserAction::CloseProfile { browser }) => {
+            let settings = load_browser_settings(profile);
+            let env = browser::real_profile::RealProfileEnv::from_process_env();
+            let platform = browser::real_profile::host_platform();
+            let detected =
+                browser.or_else(|| browser::real_profile::detect_default_chromium(platform));
+            let Some(name) =
+                detected.filter(|value| value != browser::real_profile::UNSUPPORTED_CHANNEL)
+            else {
+                eprintln!("✗ No supported Chromium default browser detected.");
+                std::process::exit(1);
+            };
+            let Some(source) = browser::real_profile::real_profile_data_dir(&name, platform, &env)
+            else {
+                eprintln!("✗ Could not resolve the {name} profile directory.");
+                std::process::exit(1);
+            };
+            let pin = settings.real_profile_pin.trim();
+            let pin = (!pin.is_empty()).then_some(pin);
+            match browser::real_profile_lifecycle::close_browser_holding_profile(
+                &source,
+                browser::real_profile_lifecycle::close_profile_timeout(),
+                pin,
+            ) {
+                Ok(message) => {
+                    println!("✓ {message}");
+                    Ok(())
+                }
+                Err(message) => {
+                    eprintln!("✗ {message}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(BrowserAction::ExportSignins { json }) => {
+            use std::io::{IsTerminal as _, Write as _};
+            if !json || std::io::stdout().is_terminal() {
+                eprintln!(
+                    "✗ export-signins is used by Hermes Desktop; it prints cookie values and needs --json with stdout redirected to a pipe."
+                );
+                std::process::exit(2);
+            }
+            let result = browser::real_profile_lifecycle::export_signins_for_profile(profile).await;
+            let line = browser::real_profile_lifecycle::render_export_signins(&result);
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{line}")?;
+            stdout.flush()?;
+            if result.get("status").and_then(Value::as_str) == Some("error") {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Some(BrowserAction::Connect { url, json }) => {
             let raw = url.unwrap_or_else(|| DEFAULT_BROWSER_CDP_URL.to_owned());
             let effective = browser::connect_live_endpoint(profile, &raw)
@@ -119,9 +167,14 @@ pub async fn run(profile: &Path, action: Option<BrowserAction>) -> Result<()> {
             Ok(())
         }
         None => bail!(
-            "hermes browser requires a subcommand: `connect`, `disconnect`, `status`, `close-profile` or `export-signins` (real-profile close-profile/export-signins helpers are not supported by this port yet)."
+            "hermes browser requires a subcommand: `connect`, `disconnect`, `status`, `close-profile` or `export-signins`."
         ),
     }
+}
+
+fn load_browser_settings(profile: &Path) -> hermes_config::browser::BrowserSettings {
+    let raw = hermes_tools::profile_config::read_config(profile).unwrap_or_default();
+    hermes_config::browser::BrowserSettings::parse(&raw).unwrap_or_default()
 }
 
 async fn persist_config_url(profile: &Path, url: Option<&str>) -> Result<()> {
