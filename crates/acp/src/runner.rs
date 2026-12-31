@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::editor_mcp::EditorMcpServer;
+use hermes_tools::edit_approval::EditApprovalPolicy;
 
 /// One ACP prompt handed to a runner.
 pub struct AcpTurnRequest {
@@ -40,6 +41,8 @@ pub struct AcpTurnRequest {
     pub prompts: Option<Arc<dyn PromptClient>>,
     /// Validated editor MCP server specs attached to this session (credential-redacted Debug).
     pub mcp_servers: Vec<EditorMcpServer>,
+    /// Editor edit-approval policy (`ask` / workspace-session / session) enforced before writes.
+    pub edit_approval: Option<EditApprovalPolicy>,
 }
 
 #[async_trait]
@@ -168,6 +171,7 @@ impl AcpRunner for ProfileTurnRunner {
             steer: request.steer,
             prompts: request.prompts,
             mcp_servers,
+            edit_approval: request.edit_approval,
         };
         self.backend.run(rpc_request, events, cancel).await
     }

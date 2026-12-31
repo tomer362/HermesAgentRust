@@ -777,7 +777,7 @@ impl Terminal {
                         "Command required approval ({description}) and was approved by the user."
                     )),
                 },
-                ApprovalDecision::Denied => Verdict::Block(format!(
+                ApprovalDecision::Denied | ApprovalDecision::EditDenied => Verdict::Block(format!(
                     "Command denied: {description}. Use the approval prompt to allow it, or rephrase the command."
                 )),
                 ApprovalDecision::TimedOut => {

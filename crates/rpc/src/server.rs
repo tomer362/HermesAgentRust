@@ -7929,6 +7929,7 @@ impl RpcServer {
                 steer,
                 prompts,
                 mcp_servers: Vec::new(),
+                edit_approval: None,
             },
             cancel,
         ))
@@ -8398,6 +8399,7 @@ impl RpcServer {
             steer,
             prompts,
             mcp_servers: Vec::new(),
+            edit_approval: None,
         };
         let server = self.clone();
         let session_for_task = Arc::clone(&session);
@@ -8662,6 +8664,7 @@ impl RpcServer {
                 steer,
                 prompts,
                 mcp_servers: Vec::new(),
+                edit_approval: None,
             },
             cancel,
         ))
@@ -8830,6 +8833,7 @@ impl RpcServer {
                 steer,
                 prompts,
                 mcp_servers: Vec::new(),
+                edit_approval: None,
             },
             cancel,
         ))

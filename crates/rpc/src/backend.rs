@@ -31,6 +31,7 @@ use hermes_runtime::{
 use hermes_sqlite::{SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
 use hermes_tools::dispatcher::platform_default_toolsets;
+use hermes_tools::edit_approval::{EditApprovalPolicy, EditProposal};
 use hermes_tools::terminal::background::Registry as ProcessRegistry;
 use hermes_tools::workspace::Workspace;
 use hermes_tools::{PromptIdentity, Tools, Toolset};
@@ -81,6 +82,16 @@ pub trait PromptClient: Send + Sync {
 
     /// Best-effort MCP `notifications/progress` relay for tools running inside a turn.
     fn mcp_progress(&self, _update: &hermes_tools::mcp::ProgressUpdate) {}
+
+    /// ACP pre-execution edit approval prompt. Hosts without an editor channel fail closed.
+    async fn edit_approval(
+        &self,
+        _session: &SessionId,
+        _proposal: &EditProposal,
+        _timeout: Duration,
+    ) -> PromptChoice {
+        PromptChoice::Unavailable
+    }
 }
 
 pub struct TurnRunRequest {
@@ -97,6 +108,8 @@ pub struct TurnRunRequest {
     /// Session-local MCP server specs (for example ACP editor `mcpServers`) merged into this
     /// turn's MCP selection without persisting them to profile config.
     pub mcp_servers: Vec<(String, hermes_tools::mcp::ServerConfig)>,
+    /// ACP edit-approval mode for this turn; `None` leaves ordinary host approval behavior.
+    pub edit_approval: Option<EditApprovalPolicy>,
 }
 
 /// Manual `session.compress` request passed to [`TurnRunner::compress`]. The transcript is the
@@ -477,6 +490,7 @@ impl TurnRunner for ProfileBackend {
             steer: SteerQueue::default(),
             prompts: None,
             mcp_servers: Vec::new(),
+            edit_approval: None,
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = self
@@ -751,6 +765,8 @@ impl TurnRunner for ProfileBackend {
             approvals,
             prompt: request.prompts.clone(),
             timeout: approval_timeout,
+            cwd: request.cwd.clone(),
+            edit_approval: request.edit_approval,
         };
         let result = run_turn_steered_with_policy(
             &mut session,
@@ -864,6 +880,8 @@ struct ProfileTools {
     approvals: SessionApprovals<'static>,
     prompt: Option<Arc<dyn PromptClient>>,
     timeout: Duration,
+    cwd: String,
+    edit_approval: Option<EditApprovalPolicy>,
 }
 
 #[async_trait]
@@ -877,6 +895,39 @@ impl ToolDispatcher for ProfileTools {
         session: &SessionId,
         call: &hermes_contracts::ToolCall,
     ) -> ApprovalDecision {
+        if let Some(policy) = self.edit_approval {
+            match hermes_tools::edit_approval::build_edit_proposal(
+                &call.name,
+                &call.arguments,
+                Path::new(&self.cwd),
+            ) {
+                Ok(Some(proposal)) => {
+                    if hermes_tools::edit_approval::should_auto_approve(
+                        &proposal,
+                        policy.into(),
+                        Path::new(&self.cwd),
+                    ) {
+                        return ApprovalDecision::Approved;
+                    }
+                    let Some(prompt) = self.prompt.as_ref() else {
+                        return ApprovalDecision::EditDenied;
+                    };
+                    let choice = tokio::time::timeout(
+                        self.timeout,
+                        prompt.edit_approval(session, &proposal, self.timeout),
+                    )
+                    .await;
+                    return match choice {
+                        Ok(PromptChoice::Once | PromptChoice::Session | PromptChoice::Always) => {
+                            ApprovalDecision::Approved
+                        }
+                        _ => ApprovalDecision::EditDenied,
+                    };
+                }
+                Ok(None) => {}
+                Err(_) => return ApprovalDecision::EditDenied,
+            }
+        }
         let Some(prompt) = self.prompt.as_ref() else {
             return self.inner.approve_external(session, call).await;
         };
@@ -1483,6 +1534,7 @@ def register(ctx):
             steer: SteerQueue::default(),
             prompts: None,
             mcp_servers: Vec::new(),
+            edit_approval: None,
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = backend.prepare(&request, &mcp_context).await.unwrap();

@@ -28,5 +28,8 @@ tokio-util.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util"] }
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", features = ["process", "signal"] }
+
 [dev-dependencies]
 tempfile.workspace = true
