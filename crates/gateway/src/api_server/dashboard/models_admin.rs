@@ -15,11 +15,12 @@
 //! All writes go through the comment-preserving config editor under the shared profile write
 //! lock; literal API keys are rejected and never persisted.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use hermes_config::auxiliary_task::{
@@ -39,7 +40,7 @@ use hermes_tools::plugins::PluginHost;
 use serde_json::{Map, Value, json};
 
 use super::super::GatewayState;
-use super::{json_error, query_bool, query_value, state_write_lock, write_profile_config};
+use super::{json_error, query_bool, query_value, scope, state_write_lock, write_profile_config};
 
 const MAX_MODEL_ASSIGNMENT_BODY_BYTES: usize = 64 * 1024;
 const MAX_MOA_BODY_BYTES: usize = 256 * 1024;
@@ -49,6 +50,13 @@ const MAX_BASE_URL_CHARS: usize = 2048;
 
 fn now_epoch() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+fn resolve_model_root(
+    state: &GatewayState,
+    query: &HashMap<String, String>,
+) -> Result<PathBuf, Response> {
+    scope::resolve_query(state, query, true).map(|scoped| scoped.root)
 }
 
 fn has_control(text: &str) -> bool {
@@ -119,8 +127,15 @@ fn auto_context_length(
 }
 
 /// `GET /api/model/info` (public dashboard path, matching upstream).
-pub(super) async fn model_info(State(state): State<GatewayState>) -> Json<Value> {
-    let root = state.profile_root.as_path();
+pub(super) async fn model_info(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let root = match resolve_model_root(&state, &query) {
+        Ok(root) => root,
+        Err(response) => return response,
+    };
+    let root = root.as_path();
     let raw = read_config(root).unwrap_or_default();
     let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
     let (model, provider, base_url, config_context_length) = model_fields(&config);
@@ -132,7 +147,8 @@ pub(super) async fn model_info(State(state): State<GatewayState>) -> Json<Value>
             "config_context_length": 0,
             "effective_context_length": 0,
             "capabilities": {},
-        }));
+        }))
+        .into_response();
     }
     let now = now_epoch();
     let registry = registry_for(root, &config, now, false);
@@ -165,6 +181,7 @@ pub(super) async fn model_info(State(state): State<GatewayState>) -> Json<Value>
         "effective_context_length": effective_context_length,
         "capabilities": capabilities,
     }))
+    .into_response()
 }
 
 fn credential_present(name: &str) -> bool {
@@ -269,18 +286,23 @@ fn row_metadata_fields(
 }
 
 /// `GET /api/model/options`: authenticated provider/model rows enriched with metadata.
-pub(super) async fn model_options(State(state): State<GatewayState>, uri: Uri) -> Json<Value> {
+pub(super) async fn model_options(State(state): State<GatewayState>, uri: Uri) -> Response {
     let query = uri.query();
     let include_unconfigured = query_bool(query, "include_unconfigured", false);
     let explicit_only = query_bool(query, "explicit_only", false);
     let refresh = query_bool(query, "refresh", false);
-    let root = state.profile_root.as_path();
+    let requested_profile = query_value(query, "profile");
+    let scoped = match scope::resolve_requested(&state, requested_profile.as_deref(), true) {
+        Ok(scoped) => scoped,
+        Err(error) => return json_error(error.status(), error.detail()),
+    };
+    let root = scoped.root.as_path();
     let raw = read_config(root).unwrap_or_default();
     let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
     let now = now_epoch();
     let live = collect_live_pricing_for_dashboard(root, &config, now, refresh).await;
     let payload = model_options_payload_full_with_live(
-        &state,
+        root,
         include_unconfigured,
         explicit_only,
         refresh,
@@ -310,7 +332,7 @@ pub(super) async fn model_options(State(state): State<GatewayState>, uri: Uri) -
             let _ = warmer.refresh_entries_async(&requests);
         }
     }
-    Json(payload)
+    Json(payload).into_response()
 }
 
 pub(super) fn model_options_payload(
@@ -328,7 +350,7 @@ pub(super) fn model_options_payload_full(
     refresh: bool,
 ) -> Value {
     model_options_payload_full_with_live(
-        state,
+        &state.profile_root,
         include_unconfigured,
         explicit_only,
         refresh,
@@ -428,7 +450,7 @@ pub(super) async fn collect_live_pricing_for_dashboard(
 }
 
 pub(super) fn model_options_payload_full_with_live(
-    state: &GatewayState,
+    root: &Path,
     include_unconfigured: bool,
     explicit_only: bool,
     refresh: bool,
@@ -437,7 +459,6 @@ pub(super) fn model_options_payload_full_with_live(
         std::collections::BTreeMap<String, pricing::PricingEntry>,
     >,
 ) -> Value {
-    let root = state.profile_root.as_path();
     let profile_env = hermes_config::credentials::ProfileEnv::load(root);
     let credential_is_set = |name: &str| {
         profile_env
@@ -713,15 +734,17 @@ pub(super) fn model_options_payload_full_with_live(
 }
 
 /// `GET /api/model/recommended-default`.
-pub(super) async fn recommended_default(
-    State(state): State<GatewayState>,
-    uri: Uri,
-) -> Json<Value> {
+pub(super) async fn recommended_default(State(state): State<GatewayState>, uri: Uri) -> Response {
     let provider = query_value(uri.query(), "provider")
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let root = state.profile_root.as_path();
+    let requested_profile = query_value(uri.query(), "profile");
+    let scoped = match scope::resolve_requested(&state, requested_profile.as_deref(), true) {
+        Ok(scoped) => scoped,
+        Err(error) => return json_error(error.status(), error.detail()),
+    };
+    let root = scoped.root.as_path();
     let config = merged_config_for(root);
     let (current_model, current_provider, _, _) = model_fields(&config);
     let slug = if provider.is_empty() {
@@ -752,6 +775,7 @@ pub(super) async fn recommended_default(
         "model": model,
         "free_tier": null,
     }))
+    .into_response()
 }
 
 /// Discover plugin-registered auxiliary tasks for the profile. Only the external worker
@@ -816,8 +840,15 @@ fn auxiliary_slot_row(slot: &str, slot_cfg: Option<&Map<String, Value>>) -> Valu
 }
 
 /// `GET /api/model/auxiliary`.
-pub(super) async fn get_auxiliary(State(state): State<GatewayState>) -> Json<Value> {
-    let root = state.profile_root.as_path();
+pub(super) async fn get_auxiliary(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let root = match resolve_model_root(&state, &query) {
+        Ok(root) => root,
+        Err(response) => return response,
+    };
+    let root = root.as_path();
     let config = merged_config_for(root);
     let aux = config
         .get("auxiliary")
@@ -891,15 +922,22 @@ pub(super) async fn get_auxiliary(State(state): State<GatewayState>) -> Json<Val
         "tasks": tasks,
         "main": {"provider": provider, "model": model},
     }))
+    .into_response()
 }
 
 /// `GET /api/model/moa`.
-pub(super) async fn get_moa(State(state): State<GatewayState>) -> Json<Value> {
-    let root = state.profile_root.as_path();
-    let raw = read_config(root).unwrap_or_default();
-    let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
+pub(super) async fn get_moa(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let root = match resolve_model_root(&state, &query) {
+        Ok(root) => root,
+        Err(response) => return response,
+    };
+    let raw = read_config(&root).unwrap_or_default();
+    let config = document::merged_config_for_profile(&root, &raw).unwrap_or_else(|_| json!({}));
     let moa = config.get("moa").cloned().unwrap_or(Value::Null);
-    Json(normalize_moa_config(&moa))
+    Json(normalize_moa_config(&moa)).into_response()
 }
 
 fn validate_base_url(url: &str) -> Result<(), String> {
@@ -1356,6 +1394,7 @@ fn catalog_probe_base_loopback(base_url: &str) -> bool {
 
 async fn validate_main_catalog(
     state: &GatewayState,
+    root: &Path,
     provider: &str,
     model: &str,
     assignment: &MainAssignment,
@@ -1372,8 +1411,7 @@ async fn validate_main_catalog(
     {
         return Ok(());
     }
-    let (resolved_base, _key, _) =
-        live_catalog::catalog_credentials(&state.profile_root, &canonical);
+    let (resolved_base, _key, _) = live_catalog::catalog_credentials(root, &canonical);
     let base = if !assignment.base_url.is_empty() {
         assignment.base_url.as_str()
     } else {
@@ -1383,13 +1421,8 @@ async fn validate_main_catalog(
         return Ok(());
     }
     let probe = state.dashboard.model_listing_probe();
-    let result = live_catalog::provider_model_ids_with_probe(
-        &state.profile_root,
-        &canonical,
-        false,
-        probe.as_ref(),
-    )
-    .await;
+    let result =
+        live_catalog::provider_model_ids_with_probe(root, &canonical, false, probe.as_ref()).await;
     let live_backed = result.source == live_catalog::CatalogSource::Live
         || (result.source == live_catalog::CatalogSource::Cache && !result.fallback);
     if live_backed && !result.models.is_empty() {
@@ -1411,7 +1444,11 @@ async fn validate_main_catalog(
 }
 
 /// `POST /api/model/set` (main + auxiliary scopes).
-pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) -> Response {
+pub(super) async fn model_set(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
     if body.len() > MAX_MODEL_ASSIGNMENT_BODY_BYTES {
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1421,6 +1458,23 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
     let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&body) else {
         return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
     };
+    let requested_profile = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .get("profile")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        });
+    let scoped = match scope::resolve_requested(&state, requested_profile.as_deref(), true) {
+        Ok(scoped) => scoped,
+        Err(error) => return json_error(error.status(), error.detail()),
+    };
+    let root = scoped.root;
     let scope = body
         .get("scope")
         .and_then(Value::as_str)
@@ -1443,8 +1497,7 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
             "api_key updates are not supported; set credentials in the profile .env",
         );
     }
-    let plugin_tasks = discover_plugin_aux_tasks(&state.profile_root).await;
-    let root = state.profile_root.clone();
+    let plugin_tasks = discover_plugin_aux_tasks(&root).await;
     if scope == "auxiliary" {
         let plugin_tasks_for_write = plugin_tasks.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -1491,13 +1544,13 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
     if let Err(message) = validate_base_url(&raw_base_url) {
         return json_error(StatusCode::BAD_REQUEST, message);
     }
-    let merged = merged_config_for(&state.profile_root);
-    let model_config = read_config(&state.profile_root)
+    let merged = merged_config_for(&root);
+    let model_config = read_config(&root)
         .ok()
-        .map(|raw| ModelConfig::parse_for_profile(&state.profile_root, &raw).unwrap_or_default())
+        .map(|raw| ModelConfig::parse_for_profile(&root, &raw).unwrap_or_default())
         .unwrap_or_default();
     let assignment = normalize_main_assignment(
-        &state.profile_root,
+        &root,
         &merged,
         &model_config,
         &raw_provider,
@@ -1535,7 +1588,8 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
             ),
         );
     }
-    if let Err(message) = validate_main_catalog(&state, &provider, &model, &assignment).await {
+    if let Err(message) = validate_main_catalog(&state, &root, &provider, &model, &assignment).await
+    {
         return json_error(StatusCode::BAD_REQUEST, message);
     }
     let confirm_expensive = body
@@ -1543,7 +1597,7 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !confirm_expensive {
-        let root_for_warning = state.profile_root.clone();
+        let root_for_warning = root.clone();
         let model_for_warning = model.clone();
         let provider_for_warning = provider.clone();
         let warning = tokio::task::spawn_blocking(move || {
@@ -1578,7 +1632,7 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
             .into_response();
         }
     }
-    let root = state.profile_root.clone();
+    let response_root = root.clone();
     let model_for_write = model.clone();
     let provider_for_write = provider.clone();
     let base_url_for_write = base_url.clone();
@@ -1645,7 +1699,7 @@ pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) ->
     .await;
     match result {
         Ok(Ok(Ok(()))) => {
-            let config = merged_config_for(&state.profile_root);
+            let config = merged_config_for(&response_root);
             let new_provider = if provider.is_empty() {
                 let (_, configured_provider, base_url, _) = model_fields(&config);
                 if !configured_provider.is_empty() {
@@ -1720,7 +1774,11 @@ fn moa_flat_preset(payload: &Map<String, Value>) -> Map<String, Value> {
 }
 
 /// `PUT /api/model/moa`.
-pub(super) async fn put_moa(State(state): State<GatewayState>, body: Bytes) -> Response {
+pub(super) async fn put_moa(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
     if body.len() > MAX_MOA_BODY_BYTES {
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1740,7 +1798,23 @@ pub(super) async fn put_moa(State(state): State<GatewayState>, body: Bytes) -> R
             "api_key updates are not supported; set credentials in the profile .env",
         );
     }
-    let root = state.profile_root.clone();
+    let requested_profile = payload
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .get("profile")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        });
+    let scoped = match scope::resolve_requested(&state, requested_profile.as_deref(), true) {
+        Ok(scoped) => scoped,
+        Err(error) => return json_error(error.status(), error.detail()),
+    };
+    let root = scoped.root;
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let _guard = state_write_lock();
         let raw = read_config(&root)

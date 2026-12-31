@@ -938,23 +938,207 @@ fn update_payload(
     Ok(updates)
 }
 
+fn row_sort_timestamp(row: &Value) -> f64 {
+    row.get("started_at")
+        .and_then(Value::as_f64)
+        .or_else(|| row.get("claimed_at").and_then(Value::as_f64))
+        .unwrap_or(0.0)
+}
+
+fn collapse_preview(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut truncated: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    truncated = truncated.trim_end().to_owned();
+    truncated.push('\u{2026}');
+    truncated
+}
+
+fn output_doc_rows(root: &Path, canonical_id: &str, limit: i64) -> Vec<Value> {
+    if canonical_id.contains(['/', '\\']) || canonical_id.contains("..") || canonical_id.is_empty()
+    {
+        return Vec::new();
+    }
+    let dir = root.join("cron").join("output").join(canonical_id);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().and_then(|ext| ext.to_str()) == Some("md")
+                && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+        })
+        .collect();
+    files.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
+    files.truncate(limit.max(0) as usize);
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let stem = path.file_stem()?.to_str()?.to_owned();
+            let started_at = chrono::NaiveDateTime::parse_from_str(&stem, "%Y-%m-%d_%H-%M-%S")
+                .ok()
+                .and_then(|naive| {
+                    naive
+                        .and_local_timezone(chrono::Local)
+                        .single()
+                        .map(|local| local.timestamp() as f64)
+                })
+                .or_else(|| {
+                    fs::metadata(&path)
+                        .ok()
+                        .and_then(|meta| meta.modified().ok())
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_secs_f64())
+                })
+                .unwrap_or(0.0);
+            let raw = fs::read_to_string(&path).unwrap_or_default();
+            let preview = collapse_preview(&raw, 180);
+            let preview_value = (!preview.is_empty()).then(|| preview.clone());
+            Some(json!({
+                "id": format!("cron_output:{canonical_id}:{stem}"),
+                "job_id": canonical_id,
+                "title": if preview.is_empty() { "Script-only run".to_owned() } else { preview },
+                "preview": preview_value,
+                "source": "cron_output",
+                "started_at": started_at,
+                "last_active": started_at,
+                "ended_at": started_at,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "message_count": 0,
+                "tool_call_count": 0,
+                "model": null,
+                "cwd": null,
+                "archived": false,
+                "is_active": false,
+                "scheduler_owned": false,
+            }))
+        })
+        .collect()
+}
+
+fn session_run_rows(root: &Path, canonical_id: &str, limit: i64) -> Vec<Value> {
+    let query = hermes_sqlite::DashboardListQuery {
+        limit: limit.clamp(1, 500) as usize,
+        offset: 0,
+        order_recent: true,
+        archived: "include".to_owned(),
+        source: Some("cron".to_owned()),
+        sources: Vec::new(),
+        exclude_sources: Vec::new(),
+        cwd_prefix: None,
+        title: None,
+        pinned: None,
+        include_children: true,
+        include_subagents: true,
+        include_hidden: true,
+        min_messages: 0,
+        full: true,
+    };
+    let Ok(page) = hermes_sqlite::dashboard_list_sessions(root, &query, "default") else {
+        return Vec::new();
+    };
+    let prefix = format!("cron_{canonical_id}_");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+    page.sessions
+        .into_iter()
+        .filter(|session| {
+            session.id == canonical_id
+                || session.id.starts_with(&prefix)
+                || session.id.strip_prefix("cron_").is_some_and(|rest| {
+                    rest == canonical_id || rest.starts_with(&format!("{canonical_id}_"))
+                })
+        })
+        .map(|session| {
+            let ended_at = session.ended_at;
+            let is_active = ended_at.is_none() && (now - session.last_active) < 300.0;
+            json!({
+                "id": session.id,
+                "job_id": canonical_id,
+                "title": session.title,
+                "preview": session.preview,
+                "source": "cron",
+                "started_at": session.started_at,
+                "last_active": session.last_active,
+                "ended_at": ended_at,
+                "input_tokens": session.input_tokens,
+                "output_tokens": session.output_tokens,
+                "message_count": session.message_count,
+                "tool_call_count": session.tool_call_count,
+                "model": session.model,
+                "cwd": session.cwd,
+                "archived": session.archived,
+                "is_active": is_active,
+                "scheduler_owned": false,
+                "cron_job_id": canonical_id,
+            })
+        })
+        .collect()
+}
+
+fn doc_matches_session(doc_ts: f64, sessions: &[Value]) -> bool {
+    sessions.iter().any(|session| {
+        let start = session
+            .get("started_at")
+            .and_then(Value::as_f64)
+            .or_else(|| session.get("last_active").and_then(Value::as_f64))
+            .unwrap_or(0.0);
+        let end = session
+            .get("ended_at")
+            .and_then(Value::as_f64)
+            .or_else(|| session.get("last_active").and_then(Value::as_f64))
+            .unwrap_or(start);
+        start - 300.0 <= doc_ts && doc_ts <= end + 300.0
+    })
+}
+
 fn run_history_rows(root: &Path, canonical_id: &str, limit: i64) -> Result<Vec<Value>, String> {
     let records = hermes_sqlite::cron_run_history(root, Some(canonical_id), limit as u32)
         .map_err(|error| error.to_string())?;
-    Ok(records
-        .into_iter()
-        .map(|record| {
-            json!({
-                "id": format!("cron_run:{}:{}", record.job_id, record.occurrence),
-                "job_id": record.job_id,
-                "occurrence": record.occurrence,
-                "status": record.status,
-                "claimed_at": record.claimed_at,
-                "started_at": record.claimed_at.map(|value| value as f64),
-                "reason": record.reason,
+    let sessions = session_run_rows(root, canonical_id, limit);
+    let mut merged: Vec<Value> = sessions.clone();
+    for doc in output_doc_rows(root, canonical_id, limit) {
+        let doc_ts = doc.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+        if !doc_matches_session(doc_ts, &sessions) {
+            merged.push(doc);
+        }
+    }
+    for record in records {
+        // A claim/outcome represented by a session run row (same job, close timestamp) is
+        // folded into that richer session row rather than listed twice.
+        if let Some(claimed_at) = record.claimed_at
+            && sessions.iter().any(|session| {
+                let started = session
+                    .get("started_at")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                (started - claimed_at as f64).abs() <= 300.0
             })
-        })
-        .collect())
+        {
+            continue;
+        }
+        merged.push(json!({
+            "id": format!("cron_run:{}:{}", record.job_id, record.occurrence),
+            "job_id": record.job_id,
+            "occurrence": record.occurrence,
+            "status": record.status,
+            "claimed_at": record.claimed_at,
+            "started_at": record.claimed_at.map(|value| value as f64),
+            "reason": record.reason,
+        }));
+    }
+    merged.sort_by(|left, right| row_sort_timestamp(right).total_cmp(&row_sort_timestamp(left)));
+    merged.truncate(limit.max(0) as usize);
+    Ok(merged)
 }
 
 /// `GET /api/cron/jobs?profile=all`.
@@ -1240,7 +1424,9 @@ pub(super) async fn delete_job(
     job_action(state, job_id, query.get("profile").cloned(), "delete").await
 }
 
-/// `POST /api/cron/jobs/{job_id}/cancel` (live run cancellation is not tracked in this port).
+/// `POST /api/cron/jobs/{job_id}/cancel` — release the job's durable in-flight claim with a
+/// `cancelled on request (Stop)` reason so the running scheduler/session stops at its next
+/// cancel check (`cancel_cron_run`). A job with nothing claimed reports `cancelled: false`.
 pub(super) async fn cancel_job(
     State(state): State<GatewayState>,
     AxumPath(job_id): AxumPath<String>,
@@ -1251,23 +1437,47 @@ pub(super) async fn cancel_job(
         Err(response) => return response,
     };
     let requested = job_id.clone();
-    let result = tokio::task::spawn_blocking(move || resolve_job(&candidates, &requested)).await;
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<Option<(String, Option<String>)>, String> {
+            match resolve_job(&candidates, &requested)? {
+                Some((_, root, job)) => {
+                    let canonical = job
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&requested)
+                        .to_owned();
+                    let token = hermes_sqlite::cancel_cron_run(
+                        &root,
+                        &canonical,
+                        Some("cancelled on request (Stop)"),
+                    )
+                    .map_err(|error| error.to_string())?;
+                    Ok(Some((canonical, token)))
+                }
+                None => Ok(None),
+            }
+        },
+    )
+    .await;
     match result {
-        Ok(Ok(Some((_, _, job)))) => {
-            let canonical = job
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or(&job_id)
-                .to_owned();
-            Json(json!({
-                "success": true,
-                "cancelled": false,
-                "execution_id": null,
-                "detail": "No run of this job is in flight — nothing to cancel.",
-                "job_id": canonical,
-            }))
-            .into_response()
-        }
+        Ok(Ok(Some((canonical, Some(token))))) => Json(json!({
+            "success": true,
+            "cancelled": true,
+            "execution_id": format!("cron-{token}"),
+            "status": "running",
+            "pid": null,
+            "detail": "Cancel requested; the run stops at its next cancel check.",
+            "job_id": canonical,
+        }))
+        .into_response(),
+        Ok(Ok(Some((canonical, None)))) => Json(json!({
+            "success": true,
+            "cancelled": false,
+            "execution_id": null,
+            "detail": "No run of this job is in flight — nothing to cancel.",
+            "job_id": canonical,
+        }))
+        .into_response(),
         Ok(Ok(None)) => error_response(StatusCode::NOT_FOUND, "Job not found"),
         Ok(Err(message)) => error_response(StatusCode::BAD_REQUEST, message),
         Err(_) => error_response(

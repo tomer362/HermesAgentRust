@@ -17,12 +17,12 @@
 //! All writes run under the shared profile write lock and use the comment-preserving editor;
 //! literal API keys are stored in the profile `.env` behind `key_env`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use hermes_config::document;
@@ -33,7 +33,9 @@ use hermes_providers::capabilities::EFFORT_LADDER;
 use serde_json::{Map, Value, json};
 
 use super::super::GatewayState;
-use super::{is_redacted_credential_preview, json_error, state_write_lock, write_profile_config};
+use super::{
+    is_redacted_credential_preview, json_error, scope, state_write_lock, write_profile_config,
+};
 
 const MAX_ENDPOINT_BODY_BYTES: usize = 128 * 1024;
 const MAX_NAME_CHARS: usize = 128;
@@ -388,8 +390,14 @@ fn response_payload(root: &Path) -> Value {
 }
 
 /// `GET /api/providers/custom-endpoints`.
-pub(super) async fn list_custom_endpoints(State(state): State<GatewayState>) -> Response {
-    let root = state.profile_root.clone();
+pub(super) async fn list_custom_endpoints(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let root = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped.root,
+        Err(response) => return response,
+    };
     match tokio::task::spawn_blocking(move || response_payload(&root)).await {
         Ok(payload) => Json(payload).into_response(),
         Err(_) => json_error(
@@ -1132,6 +1140,7 @@ fn apply_endpoint_changes(
 /// `POST /api/providers/custom-endpoints`.
 pub(super) async fn upsert_custom_endpoint(
     State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
     if body.len() > MAX_ENDPOINT_BODY_BYTES {
@@ -1147,7 +1156,22 @@ pub(super) async fn upsert_custom_endpoint(
         Ok(parsed) => parsed,
         Err((status, message)) => return json_error(status, message),
     };
-    let root = state.profile_root.clone();
+    let requested_profile = payload
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .get("profile")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        });
+    let root = match scope::resolve_requested(&state, requested_profile.as_deref(), true) {
+        Ok(scoped) => scoped.root,
+        Err(error) => return json_error(error.status(), error.detail()),
+    };
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let _guard = state_write_lock();
         let raw = read_config(&root)
@@ -1178,8 +1202,12 @@ pub(super) async fn upsert_custom_endpoint(
 pub(super) async fn activate_custom_endpoint(
     State(state): State<GatewayState>,
     AxumPath(endpoint_id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let root = state.profile_root.clone();
+    let root = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped.root,
+        Err(response) => return response,
+    };
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let _guard = state_write_lock();
         let raw = read_config(&root)
@@ -1296,8 +1324,12 @@ pub(super) async fn activate_custom_endpoint(
 pub(super) async fn delete_custom_endpoint(
     State(state): State<GatewayState>,
     AxumPath(endpoint_id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let root = state.profile_root.clone();
+    let root = match scope::resolve_query(&state, &query, true) {
+        Ok(scoped) => scoped.root,
+        Err(response) => return response,
+    };
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let _guard = state_write_lock();
         let raw = read_config(&root)

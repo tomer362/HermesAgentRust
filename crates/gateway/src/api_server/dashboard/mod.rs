@@ -6,8 +6,9 @@
 //! `hermes_cli/web_routers/{status,sessions,models,config_env,tools,skills,dashboard_ui}.py`,
 //! and the gateway session routes in `gateway/platforms/api_server.py`, plus the remaining
 //! routers slices (`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md`,
-//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md` and
-//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md` and
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`,
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`,
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE5_PARITY.md` and
 //! `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md`). Remaining gaps
 //! are recorded in `crates/gateway/DASHBOARD_PARITY.md`.
 
@@ -103,6 +104,7 @@ pub(super) use session_depth::{
     compat_session_messages_around, compat_session_timeline, compat_sessions_search,
 };
 mod skills_admin;
+mod static_admin;
 mod themes_admin;
 mod tools_admin;
 mod update_admin;
@@ -285,6 +287,8 @@ pub(super) struct DashboardState {
     import_runner: Mutex<Arc<dyn import_admin::ImportRunner>>,
     /// Injectable open-terminal launcher seam (`/api/profiles/{name}/open-terminal`).
     profile_terminal: Mutex<Arc<dyn profiles_extras::ProfileTerminalLauncher>>,
+    /// Injectable automatic profile-description generator seam.
+    profile_describer: Mutex<Arc<dyn profiles_extras::ProfileDescriber>>,
     /// Injectable computer-use permission grant launcher seam.
     computer_use_grant: Mutex<Arc<dyn browser_admin::ComputerUseGrantLauncher>>,
     /// Shared vault runtime (external manager sessions + injectable CLI runner seam).
@@ -331,6 +335,8 @@ pub(super) struct DashboardState {
     window_ticket_generation: AtomicU64,
     /// Serving surface (`gateway`/`dashboard`/`serve`/`webapp`) policy selector.
     ui_surface: Mutex<String>,
+    /// Optional test/embedder override for the dashboard web dist root (`/fonts`, `/ds-assets`).
+    web_dist: Mutex<Option<std::path::PathBuf>>,
     /// Injectable owner check for launcher-carried (`launch=true`) window tickets.
     launch_peer_owner: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Bounded host-terminal socket slots.
@@ -425,6 +431,7 @@ impl DashboardState {
             lifecycle: Mutex::new(health_admin::default_lifecycle_controller()),
             import_runner: Mutex::new(import_admin::default_import_runner()),
             profile_terminal: Mutex::new(profiles_extras::default_profile_terminal_launcher()),
+            profile_describer: Mutex::new(profiles_extras::default_profile_describer()),
             computer_use_grant: Mutex::new(browser_admin::default_computer_use_grant_launcher()),
             vault_runtime: Mutex::new(Arc::new(hermes_config::vault::VaultRuntime::new())),
             vault_preview: Mutex::new(Arc::new(hermes_config::vault::UnavailablePreviewBackend)),
@@ -450,6 +457,7 @@ impl DashboardState {
             window_tickets: Mutex::default(),
             window_ticket_generation: AtomicU64::new(1),
             ui_surface: Mutex::new("gateway".to_owned()),
+            web_dist: Mutex::default(),
             launch_peer_owner: Mutex::new(webapp_admin::default_launch_peer_owner()),
             host_terminal_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             display_slots: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -605,6 +613,21 @@ impl DashboardState {
             .ui_surface
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = surface.to_ascii_lowercase();
+    }
+
+    pub(super) fn web_dist_override(&self) -> Option<std::path::PathBuf> {
+        self.web_dist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_web_dist(&self, root: Option<std::path::PathBuf>) {
+        *self
+            .web_dist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = root;
     }
 
     pub(in crate::api_server::dashboard) fn launch_peer_owner(
@@ -912,6 +935,26 @@ impl DashboardState {
             .profile_terminal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = launcher;
+    }
+
+    pub(in crate::api_server::dashboard) fn profile_describer(
+        &self,
+    ) -> Arc<dyn profiles_extras::ProfileDescriber> {
+        self.profile_describer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_profile_describer(
+        &self,
+        describer: Arc<dyn profiles_extras::ProfileDescriber>,
+    ) {
+        *self
+            .profile_describer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = describer;
     }
 
     pub(in crate::api_server::dashboard) fn computer_use_grant_launcher(
@@ -1697,6 +1740,9 @@ fn is_public_path(path: &str) -> bool {
         )
         || path.starts_with("/assets/")
         || path.starts_with("/dashboard-plugins/")
+        || path.starts_with("/fonts/")
+        || path.starts_with("/fonts-terminal/")
+        || path.starts_with("/ds-assets/")
         || path.starts_with("/api/mcp/oauth/callback/")
         || path == "/webapp/gateway-connections/oauth/callback"
         || matches!(
@@ -2609,6 +2655,7 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/", get(index_page))
         .route("/login", get(login_page))
         .route("/assets/{*path}", get(asset))
+        .fallback(fallback_route)
         .route("/favicon.ico", get(favicon))
         .route("/favicon.svg", get(favicon))
         .route("/api/health", get(api_health))
@@ -2831,6 +2878,7 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(transfer_admin::router())
         .merge(local_models_admin::router())
         .merge(update_admin::router())
+        .merge(static_admin::router())
         .merge(webapp_access_admin::router())
         .merge(webapp_admin::router())
         .merge(gateway_control_admin::router())
@@ -2839,7 +2887,8 @@ pub(super) fn router(state: GatewayState) -> Router {
         .with_state(state)
 }
 
-fn html_response(body: &'static str) -> Response {
+fn html_response(body: impl Into<String>) -> Response {
+    let body = body.into();
     let mut response = (StatusCode::OK, body).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -2852,8 +2901,47 @@ fn html_response(body: &'static str) -> Response {
     response
 }
 
-async fn index_page() -> Response {
-    html_response(INDEX_HTML)
+async fn index_page(State(state): State<GatewayState>) -> Response {
+    index_response(&state)
+}
+
+/// Embedded index HTML with the active user-theme critical-CSS bootstrap injected.
+fn index_response(state: &GatewayState) -> Response {
+    let bootstrap = themes_admin::active_theme_bootstrap_css(&state.profile_root);
+    let html = if bootstrap.is_empty() {
+        INDEX_HTML.to_owned()
+    } else if let Some(index) = INDEX_HTML.find("</head>") {
+        format!(
+            "{}{}{}",
+            &INDEX_HTML[..index],
+            bootstrap,
+            &INDEX_HTML[index..]
+        )
+    } else {
+        INDEX_HTML.to_owned()
+    };
+    html_response(html)
+}
+
+/// Catch-all for unmatched dashboard paths: unknown `/api/*` routes answer a JSON 404 rather
+/// than the HTML shell, missing static asset paths answer a JSON 404, and other GET/HEAD paths
+/// get the embedded dashboard shell for client-side routing (upstream SPA fallback).
+async fn fallback_route(State(state): State<GatewayState>, request: Request) -> Response {
+    let path = request.uri().path();
+    if path == "/api" || path.starts_with("/api/") {
+        let trimmed = path.trim_start_matches('/');
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("No such API endpoint: /{trimmed}"),
+        );
+    }
+    if static_admin::is_static_asset_path(path.trim_start_matches('/')) {
+        return static_admin::not_found();
+    }
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return json_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+    }
+    index_response(&state)
 }
 
 async fn login_page() -> Response {
@@ -3882,6 +3970,8 @@ mod slice2_tests;
 mod slice3_tests;
 #[cfg(test)]
 mod slice4_tests;
+#[cfg(test)]
+mod slice5_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
