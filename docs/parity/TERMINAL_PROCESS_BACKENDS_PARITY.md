@@ -364,6 +364,34 @@ vendor SDK is bundled, no `unsafe` is used, and no `PORT_SPEC` was edited.
   requested (no pseudo-terminal allocation on those targets). The shell-shape helper is pure and
   unit-tested cross-platform; Unix PTY/query-responder behavior is unchanged.
 
+### Extension: interactive sudo prompt seam, scoped cache, auth-failure invalidation and headless tips
+
+- **Sudo password prompt/cache edges** (`crates/exec/src/sudo_prompt.rs`, exported from
+  `hermes-exec`): `SudoPasswordCache` stores interactive passwords in memory keyed by scope
+  (`session:<key>` or profile scope; never persisted), `SudoPrompt`/`SudoPromptOutcome` is the
+  injectable interactive prompt seam (`Provided`/`Skipped`/`Timeout`/`Cancelled`/`Error`), and
+  `resolve_sudo_password` applies upstream source precedence: configured `SUDO_PASSWORD` (never
+  cached) > scoped cache > prompt (successful typed passwords are cached). `wrong_password_failure`
+  ports the anchored sudo/sudo-rs rejection regex (counted attempts, `Sorry, try again`,
+  `Authentication failed, try again`, prompt-prefixed lines) and
+  `invalidate_cached_sudo_on_auth_failure` drops only a cached (never env-configured) password
+  after a real sudo invocation is rejected. `append_sudo_headless_tip` adds the gateway /
+  no-user `SUDO_PASSWORD` guidance for headless failure substrings, and
+  `register_sudo_password_for_redaction` registers typed/configured passwords as exact
+  profile-scoped secret-source values before they reach stdin.
+- **Terminal wiring** (`crates/tools/src/terminal.rs`): `Terminal::with_sudo_prompt` injects the
+  interactive prompt (host CLI/TUI glue or tests) and the terminal keeps a scoped
+  `SudoPasswordCache`. Foreground execution now resolves configured/cached/prompted passwords,
+  registers them for redaction, keeps the password only on stdin (`-S`/askpass forms unchanged),
+  marks `sudo_cache_cleared: true` on the result when a rejected cached password is dropped, and
+  appends the gateway headless sudo tip when applicable. Configured `SUDO_PASSWORD` precedence
+  and background-spawn/secret-restore skip behavior are preserved.
+- **Tests**: `crates/exec/src/sudo_prompt.rs` (cache/precedence/prompt outcomes, rejection regex
+  shapes/line anchoring, invalidation gates, headless tips, redaction registration) and
+  `crates/tools/tests/terminal.rs` (scripted runner: prompt once + cache reuse + rejection clears
+  cache + next prompt skip; configured `.env` password wins with no prompt; password never in
+  command text and only on stdin).
+
 ## Deterministic tests
 
 All new tests avoid wall-clock sleeps for correctness; fake clocks/probes/backends/runners and
@@ -467,10 +495,13 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
   gateway per-turn scope installation are not wired (Terminal reads the profile directly unless
   a scope is explicitly bound). `degraded_mode=fail` now returns the fatal error envelope;
   `auto_source_bashrc`/`shell_init_files` are consumed by the local bootstrap and login PATH
-  entries dropped by user profiles are restored before the snapshot. Interactive sudo password
-  prompting/caching and the `/dev/tty` hidden reader are not ported: only configured
-  `SUDO_PASSWORD` triggers the askpass/stdin transform, and askpass rewriting is skipped when the
-  persistent shell's secret-declaration restore already owns stdin or for background spawns.
+  entries dropped by user profiles are restored before the snapshot. Interactive sudo
+  prompting/caching now has an injectable `SudoPrompt` seam with scoped in-memory cache,
+  wrong-password invalidation and headless tips, but no default `/dev/tty` hidden reader or CLI
+  approval human-input hook is wired yet (hosts must inject a prompt), and the sudoers
+  `sudo -n true` NOPASSWD probe before prompting is still not ported. Askpass rewriting is skipped
+  when the persistent shell's secret-declaration restore already owns stdin or for background
+  spawns.
 - **Shell state**: bash-specific snapshot wrapper; secret exports now travel through the
   in-memory generation handoff over command stdin and local snapshots are disk-durable per
   profile/backend/session key. Session cwd writeback is now also disk-durable per profile/session
@@ -578,3 +609,9 @@ Moved/deleted: none. Modified `crates/exec/src/lib.rs`, `crates/exec/src/local.r
 `crates/exec/src/shell_state.rs`, `crates/exec/src/remote/mod.rs`,
 `crates/exec/src/remote/{modal,daytona,vercel}.rs`, `crates/tools/src/terminal.rs`, and this
 document. No `PORT_SPEC` files were edited.
+
+Latest interactive-sudo pass added:
+- `crates/exec/src/sudo_prompt.rs`
+
+Moved/deleted: none. Modified `crates/exec/src/lib.rs`, `crates/tools/src/terminal.rs`,
+`crates/tools/tests/terminal.rs`, and this document. No `PORT_SPEC` files were edited.

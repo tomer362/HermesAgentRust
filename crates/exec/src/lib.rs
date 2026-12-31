@@ -21,6 +21,7 @@ pub mod session_cwd;
 pub mod shell_secrets;
 pub mod shell_state;
 pub mod sudo_askpass;
+pub mod sudo_prompt;
 
 pub use backend::{
     BACKEND_NAMES, BackendRegistry, CommandSpec, ExecBackend, ExecError, PtyControl, RawOutcome,
@@ -95,4 +96,10 @@ pub use sudo_askpass::{
     build_prologue, count_real_sudo_invocations, fill_timeout_token, has_background_sudo,
     has_own_stdin_or_askpass, rewrite_real_sudo_invocations, sudo_command_words,
     transform_sudo_command,
+};
+pub use sudo_prompt::{
+    SUDO_HEADLESS_FAILURES, SUDO_PROMPT_TIMEOUT_SECONDS, SudoPasswordCache, SudoPrompt,
+    SudoPromptOutcome, append_sudo_headless_tip, headless_sudo_failure,
+    invalidate_cached_sudo_on_auth_failure, redaction_scope_for_profile,
+    register_sudo_password_for_redaction, resolve_sudo_password, wrong_password_failure,
 };
