@@ -130,6 +130,60 @@ fn browser_connect_status_and_disconnect_roundtrip_config_and_live_override() {
 }
 
 #[test]
+fn browser_export_signins_refuses_tty_and_reports_disabled_when_consent_off() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    let refused = cli(&state, &["browser", "export-signins"]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(stdout(&refused).is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Hermes Desktop"));
+
+    let disabled = cli(&state, &["browser", "export-signins", "--json"]);
+    assert_eq!(disabled.status.code(), Some(0));
+    let line = stdout(&disabled);
+    let body: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(body, serde_json::json!({"status": "disabled"}));
+}
+
+#[cfg(unix)]
+#[test]
+fn browser_close_profile_rejects_unresolvable_and_missing_holders() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    let unsupported = cli(
+        &state,
+        &["browser", "close-profile", "--browser", "firefox"],
+    );
+    assert_eq!(unsupported.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&unsupported.stderr)
+            .contains("Could not resolve the firefox profile directory")
+    );
+
+    let fake_home = temp.path().join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let missing = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .args(["browser", "close-profile", "--browser", "chrome"])
+        .env("HOME", &fake_home)
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("no matching browser process found holding the profile"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[test]
 fn computer_use_status_and_permissions_report_missing_driver() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");

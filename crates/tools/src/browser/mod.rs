@@ -6,8 +6,10 @@
 //! timeouts and cancellation. Bounded seams cover local Chromium/Lightpanda launch + lifecycle
 //! (`launch`), injectable cloud provider APIs (`cloud`), live `/browser connect` overrides
 //! (`overrides`), and the `browser_exec` helper parser/expression/session/screenshot harness
-//! (`harness`). Upstream's packaged browser auto-install, real-profile copy/consent flow,
-//! Browser Use Python daemon and OAuth/keychain vaults remain unported.
+//! (`harness`) and the real-profile launch/close/export-signins lifecycle
+//! (`real_profile_lifecycle`). Upstream's packaged browser auto-install, fresh local Chromium
+//! auto-launch from the session layer, hybrid local sidecar routing, Browser Use Python daemon
+//! and OAuth/keychain vaults remain unported.
 
 pub mod cdp;
 pub mod cloud;
@@ -18,6 +20,7 @@ pub mod launch;
 pub mod overrides;
 pub mod policy;
 pub mod real_profile;
+pub mod real_profile_lifecycle;
 pub mod vault;
 
 use std::collections::HashMap;
@@ -232,10 +235,16 @@ struct Runtime {
     profile: PathBuf,
     settings: BrowserSettings,
     policy: PolicyContext,
+    cloud_api: Arc<dyn cloud::CloudApi>,
+    cloud_lifecycle: Arc<cloud::CloudSessionLifecycle>,
 }
 
 impl Runtime {
-    fn load(profile: &Path) -> Self {
+    fn load(
+        profile: &Path,
+        cloud_api: Arc<dyn cloud::CloudApi>,
+        cloud_lifecycle: Arc<cloud::CloudSessionLifecycle>,
+    ) -> Self {
         let source = crate::profile_config::read_config(profile).unwrap_or_default();
         let settings = BrowserSettings::parse(&source).unwrap_or_default();
         let mut allow_private = settings.allow_private_urls;
@@ -257,6 +266,8 @@ impl Runtime {
                 allow_private,
                 website,
             },
+            cloud_api,
+            cloud_lifecycle,
         }
     }
 
@@ -265,15 +276,35 @@ impl Runtime {
         Duration::from_secs(self.settings.command_timeout.clamp(5, 300) as u64)
     }
 
-    async fn endpoint(&self) -> Result<String, String> {
+    async fn endpoint(&self, task_id: Option<&str>) -> Result<String, String> {
         let raw = configured_cdp_url(&self.profile).unwrap_or_default();
-        if raw.trim().is_empty() {
-            return Err(
+        if !raw.trim().is_empty() {
+            return resolve_endpoint(&raw).await;
+        }
+        let profile = self.profile.clone();
+        let task = task_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("browser")
+            .to_owned();
+        let api = Arc::clone(&self.cloud_api);
+        let lifecycle = Arc::clone(&self.cloud_lifecycle);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0);
+        let ensured = tokio::task::spawn_blocking(move || {
+            lifecycle.ensure(&profile, &task, api.as_ref(), now)
+        })
+        .await
+        .map_err(|error| format!("cloud browser session task failed: {error}"))?;
+        match ensured? {
+            Some(session) => Ok(session.cdp_url),
+            None => Err(
                 "No CDP endpoint is available. Run `/browser connect` to attach a running Chromium-family browser, or set `browser.cdp_url` / `BROWSER_CDP_URL`."
                     .to_owned(),
-            );
+            ),
         }
-        resolve_endpoint(&raw).await
     }
 }
 
@@ -417,6 +448,8 @@ pub struct Browser {
     screenshot_sequence: AtomicU64,
     vault_runtime: Option<Arc<VaultRuntime>>,
     vault_prompts: Arc<dyn VaultPromptSurface>,
+    cloud_api: Arc<dyn cloud::CloudApi>,
+    cloud_lifecycle: Arc<cloud::CloudSessionLifecycle>,
 }
 
 impl Browser {
@@ -428,6 +461,8 @@ impl Browser {
             screenshot_sequence: AtomicU64::new(1),
             vault_runtime: None,
             vault_prompts: Arc::new(UnavailableVaultPrompts),
+            cloud_api: Arc::new(cloud::ReqwestCloudApi),
+            cloud_lifecycle: Arc::new(cloud::CloudSessionLifecycle::new()),
         }
     }
 
@@ -444,12 +479,29 @@ impl Browser {
         self
     }
 
+    /// Inject the cloud browser provider REST client used when no CDP override/endpoint is
+    /// configured (tests use [`cloud::FakeCloudApi`]; production defaults to reqwest).
+    pub fn with_cloud_api(mut self, api: Arc<dyn cloud::CloudApi>) -> Self {
+        self.cloud_api = api;
+        self
+    }
+
+    /// Release any cached cloud browser session through the configured provider.
+    pub fn release_cloud_session(&self) -> Result<bool, String> {
+        self.cloud_lifecycle
+            .release(&self.profile, self.cloud_api.as_ref())
+    }
+
     pub fn profile(&self) -> &Path {
         &self.profile
     }
 
     fn runtime(&self) -> Runtime {
-        Runtime::load(&self.profile)
+        Runtime::load(
+            &self.profile,
+            Arc::clone(&self.cloud_api),
+            Arc::clone(&self.cloud_lifecycle),
+        )
     }
 
     pub async fn browser_cdp(
@@ -491,7 +543,7 @@ impl Browser {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty());
         let guard_target = target_id.or(frame_id);
-        let endpoint = match runtime.endpoint().await {
+        let endpoint = match runtime.endpoint(None).await {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 return error_json(&error, json!({"method": method, "cdp_docs": CDP_DOCS_URL}));
@@ -695,7 +747,10 @@ impl Browser {
         if let Some(blocked) = policy::check_text_literals(code, &runtime.policy, true).await {
             return error_json(&blocked, json!({}));
         }
-        let endpoint = match runtime.endpoint().await {
+        let endpoint = match runtime
+            .endpoint((!session.is_empty()).then_some(session.as_str()))
+            .await
+        {
             Ok(endpoint) => endpoint,
             Err(error) => return error_json(&error, json!({})),
         };
@@ -1433,7 +1488,7 @@ impl Browser {
         if !matches!(action.as_str(), "accept" | "dismiss") {
             return error_json("action must be 'accept' or 'dismiss'", json!({}));
         }
-        let endpoint = match runtime.endpoint().await {
+        let endpoint = match runtime.endpoint(None).await {
             Ok(endpoint) => endpoint,
             Err(error) => return error_json(&error, json!({})),
         };
@@ -1574,7 +1629,7 @@ impl Browser {
                 }
             };
         }
-        let endpoint = match runtime.endpoint().await {
+        let endpoint = match runtime.endpoint(None).await {
             Ok(endpoint) => Some(endpoint),
             Err(error) => {
                 if action == "fill" {
@@ -1612,6 +1667,22 @@ impl Browser {
                 .await
             }
         }
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        if !self.cloud_lifecycle.has_session() {
+            return;
+        }
+        let profile = self.profile.clone();
+        let api = Arc::clone(&self.cloud_api);
+        let lifecycle = Arc::clone(&self.cloud_lifecycle);
+        let _ = std::thread::Builder::new()
+            .name("hermes-browser-cloud-release".to_owned())
+            .spawn(move || {
+                let _ = lifecycle.release(&profile, api.as_ref());
+            });
     }
 }
 
@@ -2588,6 +2659,87 @@ mod tests {
             assert_eq!(prompts.calls.lock().unwrap().len(), 1);
             drop(temp);
             server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_exec_wires_cloud_session_lifecycle_into_endpoint() {
+            let (endpoint, server) = spawn(Arc::new(|_message| {
+                (json!({"result": {"targetInfos": []}}), Vec::new())
+            }))
+            .await;
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                "browser:\n  cloud_provider: browser-use\n",
+            )
+            .unwrap();
+            std::fs::write(profile.join(".env"), "BROWSER_USE_API_KEY=bu-key\n").unwrap();
+            let api = Arc::new(cloud::FakeCloudApi::new(vec![
+                cloud::ApiResponse::ok_json(json!({
+                    "id": "bu-1",
+                    "cdpUrl": endpoint,
+                    "timeoutAt": "2999-01-01T00:00:00Z"
+                })),
+                cloud::ApiResponse::ok_json(json!({})),
+            ]));
+            let browser = Browser::new(&profile).with_cloud_api(api.clone());
+            let first: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(&json!({"code": "print('ok')", "session": "cloud"}), None)
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(first["success"], true, "{first}");
+            assert_eq!(first["output"], "ok");
+            assert_eq!(api.requests().len(), 1);
+            assert_eq!(api.requests()[0].method, "POST");
+            let second: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(&json!({"code": "print('again')"}), None)
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(second["success"], true, "{second}");
+            assert_eq!(api.requests().len(), 1);
+            assert!(browser.release_cloud_session().unwrap());
+            assert!(!browser.release_cloud_session().unwrap());
+            assert_eq!(api.requests().len(), 2);
+            assert_eq!(api.requests()[1].method, "PATCH");
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_exec_without_endpoint_or_cloud_provider_keeps_error() {
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                "browser:\n  cloud_provider: local\n",
+            )
+            .unwrap();
+            let api = Arc::new(cloud::FakeCloudApi::new(vec![cloud::ApiResponse::ok_json(
+                json!({}),
+            )]));
+            let browser = Browser::new(&profile).with_cloud_api(api.clone());
+            let result: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(&json!({"code": "print(1)"}), None)
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(result["success"], false);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("No CDP endpoint is available")
+            );
+            assert!(api.requests().is_empty());
+            drop(temp);
         }
 
         #[tokio::test]

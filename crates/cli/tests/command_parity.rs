@@ -239,19 +239,20 @@ fn connectors_browser_and_acp_fail_with_explicit_parity_errors() {
             stdout(&browser_help)
         );
     }
-    for arguments in [
-        vec!["browser"],
-        vec!["browser", "close-profile"],
-        vec!["browser", "export-signins"],
-    ] {
-        let output = cli(&state, "coder", &arguments);
-        assert!(!output.status.success(), "{arguments:?}");
-        assert!(
-            stderr(&output).contains("not supported by this port yet"),
-            "{arguments:?}: {}",
-            stderr(&output)
-        );
-    }
+    let bare_browser = cli(&state, "coder", &["browser"]);
+    assert!(!bare_browser.status.success());
+    assert!(
+        stderr(&bare_browser).contains("requires a subcommand"),
+        "{}",
+        stderr(&bare_browser)
+    );
+    let export_signins = cli(&state, "coder", &["browser", "export-signins"]);
+    assert_eq!(export_signins.status.code(), Some(2));
+    assert!(
+        stderr(&export_signins).contains("export-signins"),
+        "{}",
+        stderr(&export_signins)
+    );
 
     let version = cli(&state, "coder", &["acp", "--version"]);
     assert!(version.status.success(), "{}", stderr(&version));

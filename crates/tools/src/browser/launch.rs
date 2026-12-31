@@ -970,6 +970,36 @@ pub fn list_launch_records(profile: &Path) -> Vec<LaunchRecord> {
     records
 }
 
+/// Find a live launch record for `key` using an injectable process probe: the recorded PID
+/// must still be alive and its start-time fingerprint must match (when available). Stale or
+/// recycled records are ignored so callers can fall through to a fresh launch.
+pub fn live_launch_record(
+    profile: &Path,
+    key: &str,
+    probe: &dyn ProcessProbe,
+) -> Option<LaunchRecord> {
+    for record in list_launch_records(profile) {
+        if record.key != key {
+            continue;
+        }
+        let Some(pid) = record.pid else {
+            continue;
+        };
+        if !probe.is_alive(pid) {
+            continue;
+        }
+        let matches = match (record.start_time, probe.start_time(pid)) {
+            (None, _) => true,
+            (Some(wanted), Some(actual)) => wanted == actual,
+            (Some(_), None) => false,
+        };
+        if matches {
+            return Some(record);
+        }
+    }
+    None
+}
+
 /// JSON snapshot of launch records for status endpoints.
 pub fn launch_records_json(profile: &Path) -> serde_json::Value {
     serde_json::to_value(list_launch_records(profile)).unwrap_or_else(|_| json!([]))
