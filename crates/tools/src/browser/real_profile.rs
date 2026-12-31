@@ -1318,8 +1318,8 @@ mod tests {
         let win_env = RealProfileEnv {
             home: temp.path().join("home"),
             local_appdata: Some(local),
-            program_files: None,
-            program_files_x86: None,
+            program_files: Some(temp.path().join("pf")),
+            program_files_x86: Some(temp.path().join("pf86")),
             path: None,
             ..RealProfileEnv::default()
         };
