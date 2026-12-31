@@ -417,6 +417,10 @@ pub struct Terminal {
     shell: Mutex<Option<(String, Arc<ShellState>)>>,
     /// Injectable cloud-sandbox runners (SDK adapter or test fake), by backend name.
     runners: Mutex<HashMap<String, Arc<dyn SandboxRunner>>>,
+    /// Session-scoped interactive sudo password cache (memory only; never persisted).
+    sudo_cache: hermes_exec::SudoPasswordCache,
+    /// Injectable interactive sudo prompt seam (host CLI or tests); `None` is headless.
+    sudo_prompt: Option<Arc<dyn hermes_exec::SudoPrompt>>,
 }
 
 fn parse_terminal_config(source: &str) -> TerminalConfig {
@@ -547,7 +551,31 @@ impl Terminal {
             backend: Mutex::default(),
             shell: Mutex::default(),
             runners: Mutex::default(),
+            sudo_cache: hermes_exec::SudoPasswordCache::new(),
+            sudo_prompt: None,
         }
+    }
+
+    /// Inject an interactive sudo password prompt (the CLI glue or a test double).
+    pub fn with_sudo_prompt(mut self, prompt: Arc<dyn hermes_exec::SudoPrompt>) -> Self {
+        self.sudo_prompt = Some(prompt);
+        self
+    }
+
+    fn sudo_scope(&self) -> String {
+        let session = self
+            .session_key
+            .lock()
+            .ok()
+            .map(|key| key.clone())
+            .unwrap_or_default();
+        if !session.is_empty() {
+            return format!("session:{session}");
+        }
+        format!(
+            "profile:{}",
+            hermes_exec::redaction_scope_for_profile(&self.profile)
+        )
     }
 
     /// Bind the durable session cwd to a chat session id (or clear/load it on resume).
@@ -777,7 +805,7 @@ impl Terminal {
                         "Command required approval ({description}) and was approved by the user."
                     )),
                 },
-                ApprovalDecision::Denied => Verdict::Block(format!(
+                ApprovalDecision::Denied | ApprovalDecision::EditDenied => Verdict::Block(format!(
                     "Command denied: {description}. Use the approval prompt to allow it, or rephrase the command."
                 )),
                 ApprovalDecision::TimedOut => {
@@ -1129,15 +1157,28 @@ impl Terminal {
         } else {
             (request.command.clone(), None)
         };
-        // Configured SUDO_PASSWORD: rewrite literal sudo words to the askpass prologue or the
-        // stdin form and carry the password lines only over command stdin. Skipped when the
-        // persistent shell already owns stdin for its secret-declaration restore, and for
-        // background spawns (which use their own stdin channel).
+        // Configured SUDO_PASSWORD / scoped cached / interactively prompted password: rewrite
+        // literal sudo words to the askpass prologue or the stdin form and carry the password
+        // lines only over command stdin. Skipped when the persistent shell already owns stdin
+        // for its secret-declaration restore, and for background spawns (their own stdin channel).
+        let mut sudo_password_used = false;
+        let mut configured_sudo_password = false;
         if !cfg!(windows) && secret_stdin.is_none() {
-            let sudo_password = hermes_config::credentials::ProfileEnv::load(&self.profile)
+            let configured = hermes_config::credentials::ProfileEnv::load(&self.profile)
                 .resolve("SUDO_PASSWORD", |name| std::env::var(name).ok())
                 .filter(|value| !value.is_empty());
+            configured_sudo_password = configured.is_some();
+            let scope = self.sudo_scope();
+            let sudo_password = hermes_exec::resolve_sudo_password(
+                configured.as_deref(),
+                &self.sudo_cache,
+                &scope,
+                self.sudo_prompt.as_deref(),
+                &request.command,
+                hermes_exec::SUDO_PROMPT_TIMEOUT_SECONDS,
+            );
             if let Some(password) = sudo_password {
+                hermes_exec::register_sudo_password_for_redaction(&self.profile, &password);
                 let (transformed, sudo_stdin) =
                     hermes_exec::transform_sudo_command(&request.command, &password, true);
                 if let Some(sudo_stdin) = sudo_stdin {
@@ -1150,10 +1191,12 @@ impl Terminal {
                         if restore.is_none() {
                             command = wrapped;
                             secret_stdin = Some(sudo_stdin);
+                            sudo_password_used = true;
                         }
                     } else {
                         command = transformed;
                         secret_stdin = Some(sudo_stdin);
+                        sudo_password_used = true;
                     }
                 }
             }
@@ -1203,6 +1246,31 @@ impl Terminal {
                     pipeline_status = parsed.pipeline_status;
                 }
                 let session_id = self.evidence_session_id();
+                let mut sudo_cache_cleared = false;
+                if sudo_password_used && !configured_sudo_password {
+                    let scope = self.sudo_scope();
+                    sudo_cache_cleared = hermes_exec::invalidate_cached_sudo_on_auth_failure(
+                        &request.command,
+                        &outcome.output,
+                        configured_sudo_password,
+                        &self.sudo_cache,
+                        &scope,
+                    );
+                }
+                let gateway_session = std::env::var("HERMES_GATEWAY_SESSION")
+                    .map(|value| {
+                        matches!(
+                            value.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    })
+                    .unwrap_or(false);
+                outcome.output = hermes_exec::append_sudo_headless_tip(
+                    &outcome.output,
+                    gateway_session,
+                    false,
+                    &self.profile.display().to_string(),
+                );
                 finalize(
                     &request.command,
                     outcome,
@@ -1210,6 +1278,7 @@ impl Terminal {
                     changed_cwd,
                     pipeline_status,
                     Some((&self.profile, &session_id, &host_cwd)),
+                    sudo_cache_cleared,
                 )
             }
             Err(error) => {
@@ -1797,6 +1866,7 @@ fn finalize(
     changed_cwd: Option<String>,
     pipeline_status: Option<Vec<i64>>,
     verification: Option<(&Path, &str, &Path)>,
+    sudo_cache_cleared: bool,
 ) -> String {
     // Strip ANSI and redact the entire capture before cutting head/tail: cutting an opaque
     // registered secret at the truncation boundary would leave fragments that match no rule.
@@ -1878,6 +1948,9 @@ fn finalize(
     }
     if let Some(hint) = failure_hint {
         result["hint"] = json!(hint);
+    }
+    if sudo_cache_cleared {
+        result["sudo_cache_cleared"] = json!(true);
     }
     result.to_string()
 }

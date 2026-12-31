@@ -2316,6 +2316,15 @@ impl Platform for SignalPlatform {
         self.media_with(chat_id, attachment, caption).await
     }
 
+    async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        SignalPlatform::send_multiple_images(self, chat_id, images, metadata).await
+    }
+
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
         let Some((author, timestamp)) = self.reaction_target(chat_id, message_id) else {
             return SendResult::failed(

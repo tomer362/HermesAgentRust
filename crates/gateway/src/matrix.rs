@@ -8,9 +8,11 @@
 //! (`m.replace`), reactions (`m.annotation`) with redaction for removal, typing, authenticated
 //! media upload/download cached under `<profile>/cache/...`, and processing lifecycle reactions.
 //!
-//! Remaining gaps: end-to-end encryption (Olm/Megolm), invite auto-join, cross-signing/key
-//! verification, model/picker/approval reaction prompts, catch-up replay windows, proxies,
-//! formatted HTML/markdown rendering beyond plain body, and encrypted media decryption.
+//! Extended with HTML/LaTeX rendering, room names, authorized invite auto-join, reaction-driven
+//! approval prompts and model/choice pickers.
+//!
+//! Remaining gaps: end-to-end encryption (Olm/Megolm), cross-signing/key verification, encrypted
+//! media decryption, catch-up replay windows and proxies beyond `proxy_url`/env.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -34,7 +36,12 @@ use crate::platform::{
 use crate::registry::{PlatformEntry, PlatformSource};
 
 mod html;
+mod picker;
 pub use html::{markdown_to_matrix_html, render_matrix_html, sanitize_matrix_html};
+pub use picker::{
+    ChoiceSelectedCallback, MATRIX_CHOICE_PICKER_REACTIONS, MATRIX_MODEL_PICKER_REACTIONS,
+    MODEL_PICKER_EXPIRED, MODEL_PICKER_TITLE, ModelSelectedCallback, PickerSelectedFuture,
+};
 
 pub const DEFAULT_MAX_MESSAGE_LENGTH: usize = 15_000;
 const MAX_MESSAGE_LENGTH_CEILING: usize = 15_000;
@@ -62,6 +69,7 @@ struct MatrixApprovalPrompt {
     message_id: String,
     request_id: String,
     offered: Vec<String>,
+    requester_id: Option<String>,
 }
 
 /// Emoji controls used by Matrix reaction-driven approval prompts.
@@ -399,6 +407,8 @@ pub struct MatrixPlatform {
     pending_reactions: Mutex<HashMap<(String, String), String>>,
     approval_registry: Mutex<Option<std::sync::Arc<crate::approval::ApprovalRegistry>>>,
     approval_prompts: Mutex<HashMap<String, MatrixApprovalPrompt>>,
+    picker_prompts: Mutex<HashMap<String, picker::MatrixPickerPrompt>>,
+    picker_timeout: Duration,
     authz_env: Option<AuthzEnv>,
     stop: Mutex<Option<CancellationToken>>,
 }
@@ -435,9 +445,30 @@ impl MatrixPlatform {
             pending_reactions: Mutex::default(),
             approval_registry: Mutex::default(),
             approval_prompts: Mutex::default(),
+            picker_prompts: Mutex::default(),
+            picker_timeout: Duration::from_secs(300),
             authz_env: None,
             stop: Mutex::default(),
         })
+    }
+
+    /// Override the lazy expiry window for reaction pickers (default 300s, `ZERO` expires at once).
+    #[must_use]
+    pub fn with_picker_timeout(mut self, timeout: Duration) -> Self {
+        self.picker_timeout = timeout;
+        self
+    }
+
+    fn approval_require_sender(&self) -> bool {
+        match self.extra.get("approval_require_sender") {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(text)) => !matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            ),
+            Some(Value::Number(number)) => number.as_f64() != Some(0.0),
+            _ => true,
+        }
     }
 
     #[must_use]
@@ -597,6 +628,7 @@ impl MatrixPlatform {
                     message_id: message_id.clone(),
                     request_id: card.request_id.clone(),
                     offered: offered.clone(),
+                    requester_id: Self::picker_requester(metadata),
                 },
             );
         }
@@ -694,6 +726,8 @@ impl MatrixPlatform {
                     prompts.get(target).cloned()
                 };
                 let Some(prompt) = prompt else {
+                    self.handle_picker_reaction(room_id, target, emoji, sender)
+                        .await;
                     continue;
                 };
                 if prompt.room_id != *room_id {
@@ -718,6 +752,20 @@ impl MatrixPlatform {
                         .send(
                             &prompt.room_id,
                             "You are not authorized to answer this approval.",
+                            Some(target),
+                            None,
+                        )
+                        .await;
+                    continue;
+                }
+                if self.approval_require_sender()
+                    && let Some(requester) = prompt.requester_id.as_deref()
+                    && requester != sender
+                {
+                    let _ = self
+                        .send(
+                            &prompt.room_id,
+                            picker::PICKER_NOT_REQUESTER,
                             Some(target),
                             None,
                         )
@@ -1205,6 +1253,52 @@ impl MatrixPlatform {
         }
         Self::apply_relations(&mut content, reply_to, metadata);
         self.send_result(self.send_event(room_id, "m.room.message", &content).await)
+    }
+
+    /// Send a batch of `(location, alt)` images one message at a time, adding an `(i/n)`
+    /// suffix to non-empty captions when the batch has more than one image.
+    pub async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if images.is_empty() {
+            return SendResult::failed("no images to send", SendErrorKind::BadFormat);
+        }
+        let total = images.len();
+        let mut delivered = false;
+        for (index, (location, alt_text)) in images.iter().enumerate() {
+            let alt = alt_text.trim();
+            let caption = if !alt.is_empty() && total > 1 {
+                format!("{alt} ({}/{total})", index + 1)
+            } else if !alt.is_empty() {
+                alt.to_owned()
+            } else {
+                String::new()
+            };
+            let attachment = MediaAttachment {
+                kind: MessageType::Photo,
+                location: location.clone(),
+                mime_type: None,
+                file_name: None,
+            };
+            let result = self
+                .send_media_with(
+                    chat_id,
+                    &attachment,
+                    (!caption.is_empty()).then_some(caption.as_str()),
+                    None,
+                    metadata,
+                )
+                .await;
+            delivered |= result.success;
+        }
+        if delivered {
+            SendResult::ok(None)
+        } else {
+            SendResult::failed("all images failed to send", SendErrorKind::Unknown)
+        }
     }
 
     /// Download and cache an event's `mxc://` attachments into `<profile>/cache/...`.
@@ -2102,6 +2196,7 @@ impl Platform for MatrixPlatform {
         {
             stop.cancel();
         }
+        self.clear_picker_prompts();
         Ok(())
     }
 
@@ -2348,6 +2443,15 @@ impl Platform for MatrixPlatform {
     ) -> SendResult {
         self.send_media_with(chat_id, attachment, caption, reply_to, metadata)
             .await
+    }
+
+    async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        MatrixPlatform::send_multiple_images(self, chat_id, images, metadata).await
     }
 
     async fn on_processing_start(&self, event: &MessageEvent) {

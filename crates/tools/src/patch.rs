@@ -256,7 +256,18 @@ pub(crate) struct TextPatch {
     pub note: Option<String>,
 }
 
-/// Upstream `fuzzy_find_and_replace` for text that is not a workspace file: the same
+/// Preview the in-memory result of a find-and-replace edit (used by ACP edit approval to show
+/// the proposed diff before the write executes; never mutates disk).
+pub fn preview_replacement(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<String, String> {
+    patch_text(content, old, new, replace_all).map(|patch| patch.text)
+}
+
+/// `fuzzy_find_and_replace` for text that is not a workspace file: the same
 /// strategy chain, error texts and no-match hints as the `patch` tool.
 pub(crate) fn patch_text(
     content: &str,

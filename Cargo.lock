@@ -993,6 +993,7 @@ dependencies = [
  "hermes-runtime",
  "hermes-sqlite",
  "hermes-tools",
+ "nix",
  "regex",
  "serde",
  "serde_json",

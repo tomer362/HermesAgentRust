@@ -26,6 +26,7 @@ pub mod desktop_ui;
 pub mod directory;
 pub mod dispatcher;
 pub mod documents;
+pub mod edit_approval;
 pub mod execute_code;
 pub mod image_codec;
 pub mod image_generate;

@@ -698,6 +698,14 @@ impl CloudSessionLifecycle {
         }
     }
 
+    /// Whether a cached handle exists (even if its provider deadline passed).
+    pub fn has_session(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
     /// Drop the cached handle without calling the provider (best-effort recovery path).
     pub fn forget(&self) {
         *self

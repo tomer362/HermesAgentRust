@@ -179,26 +179,89 @@ with deterministic loopback fake-CDP/fake-driver/fake-process tests.
   driver through the injectable runner (exit 64 off macOS, 2 when missing). Unit tests plus a
   CLI integration test with a fake `cua-driver mcp` script cover both commands.
 
+### Extension: real-profile launch/close/export-signins, process-tree close and cloud browser_exec wiring
+
+- **Real-profile executable resolution and default detection** (`crates/tools/src/browser/real_profile.rs`):
+  `chromium_executable` resolves the user's REAL binary per platform (Darwin app bundle paths,
+  Windows `PROGRAMFILES`/`PROGRAMFILES(X86)`/`LOCALAPPDATA` install tables, Linux PATH lookup then
+  known absolute paths, stable keys only), `host_platform` names the host key, `RealProfileEnv`
+  carries program-files/PATH inputs, and Windows default-browser detection falls back to the
+  `UserChoiceLatest\ProgId` then `UserChoice` registry query parsed by `parse_reg_progid`
+  (pre-release channels still fail closed via `UNSUPPORTED_CHANNEL`). `REAL_PROFILE_EXTRA_FLAGS`
+  adds the unattended flags and disables Chrome's per-user-data-dir Keychain key protection.
+- **Real-profile launch** (`crates/tools/src/browser/real_profile_lifecycle.rs`): injectable
+  `RealProfileRuntime`/`SystemRealProfileRuntime` (platform, home key, default detection, source
+  root, executable, lock probe, live cookie count) drives `real_profile_cdp`/`real_profile_cdp_with`.
+  Consent off cleans the snapshot store and returns `None`; `browser.engine=lightpanda`,
+  pre-release/non-Chromium defaults, missing binary and locked profiles fail closed with the
+  upstream messages (locked adds the `close-profile` hint). A per-profile launch lock serializes
+  snapshot+launch; a live launch record (`launch::live_launch_record`, PID + start-time matched)
+  is attached to without re-snapshotting, while stale/recycled records fall through. The snapshot
+  overlay runs under the lock into `browser-profile/<browser>`, and `launch_chromium` spawns the
+  user's real binary headless on the copy (`packaged=false`: no `--password-store=basic` or
+  `--use-mock-keychain`, no sandbox bypass, merged `--disable-features`). Persistent snapshot
+  cookies are counted from the SQLite `Cookies` DB; after readiness the live jar is read over CDP
+  (`Storage.getCookies`) and if fewer than 10% survived, the snapshot marker is dropped, the
+  browser is stopped and the launch returns the signed-out error.
+- **`close-profile`** (`crates/tools/src/browser/real_profile_lifecycle.rs`,
+  `crates/cli/src/browser_cmd.rs`): `ProcessEntry`/`process_holds_profile` bind a
+  Chromium-family browser binary to the exact normalized `--user-data-dir` (path boundary, not
+  prefix), `process_tree_pids` expands descendants, and `close_browser_holding_profile_with`
+  runs over the injectable `ProfileProcessSystem` (terminate, bounded wait with `min(timeout, 8s)`,
+  kill fallback, bounded 3s wait, profile-lock release wait). Production
+  `SystemProfileProcessSystem` uses `ps`/`kill` on Unix (raw command lines preserving paths with
+  spaces) and PowerShell `Get-CimInstance`/`taskkill` on Windows; other targets report no
+  processes (fail closed). `hermes browser close-profile [--browser KEY]` resolves the default /
+  override browser, data dir and configured pin, prints the upstream success/error lines and
+  exits 1 on failure.
+- **`export-signins`** (`crates/tools/src/browser/real_profile_lifecycle.rs`,
+  `crates/cli/src/browser_cmd.rs`): re-checks consent through `real_profile_cdp_with`, reads
+  `Storage.getCookies` over CDP, keeps only Electron's portable field subset
+  (`SIGNIN_COOKIE_FIELDS`), skips partitioned (CHIPS) and nameless/domainless cookies, and
+  returns `{status: disabled|error|ok, cookies, skipped}`; the launched browser is stopped before
+  returning (attached survivors are left running). `hermes browser export-signins --json` refuses
+  a TTY or missing `--json` with exit 2, prints the compact JSON line, and exits 1 on error.
+- **Cloud session wiring for `browser_exec`** (`crates/tools/src/browser/{mod,cloud}.rs`):
+  `Browser::with_cloud_api` injects a `CloudApi` (production defaults to `ReqwestCloudApi`) and
+  owns a `CloudSessionLifecycle`. Endpoint resolution keeps configured/live CDP overrides first;
+  when none is set, `CloudSessionLifecycle::ensure` runs on a blocking task (task id from the
+  `browser_exec` session name, else `"browser"`) and its `cdp_url` serves the tool (cached live
+  sessions reuse without provider calls; expiry releases/rotates). `Browser::release_cloud_session`
+  and a best-effort drop-time release tear the session down; local/no-provider profiles keep the
+  existing missing-endpoint error with zero provider requests.
+- **Tests**: `crates/tools/src/browser/real_profile_lifecycle.rs` (17 tests: launch argv/copy/
+  flags/cookie-survival, purged copy marker+stop, zero-persistent-cookie skip, attach and stale
+  recycled record handling, consent cleanup, lightpanda/channel fail-closed, locked-profile hint,
+  cookie-epoch counting, matcher identity/boundary, ps parser with spaces, close tree/kill
+  fallback/lock release/missing/lingering, portable cookie filtering, loopback CDP export success/
+  read-error/disabled, render), `crates/tools/src/browser/real_profile.rs` (executable platform
+  tables, reg ProgId parser), `crates/tools/src/browser/mod.rs` loopback (cloud session create/
+  reuse/release through `browser_exec`, no-provider error), and
+  `crates/cli/tests/browser_computer_use_cli.rs` (export TTY refusal/disabled envelope,
+  close-profile unresolvable/missing-holder paths).
+
 ## Remaining gaps
 
-- **Browser launcher/backends**: launcher seams plus holder leases/handover exist, but
-  `browser_exec` does not yet auto-launch Chromium/Lightpanda from the session layer, auto-install
-  PM Chromium, harvest `DevToolsActivePort` from a real browser during doctor `--live` (the
-  parser/probe helper is used by launches), copy/consent the real profile into the live browser
-  session layer, or wire cloud provider `CloudSessionLifecycle` sessions into `browser_exec`
-  endpoint precedence (managed Nous gateway auth/idempotency keys and hybrid local sidecar
-  routing remain unported). `/browser connect` validates/probes an existing endpoint but does
-  not launch a local debug browser when the default port is unreachable. Proxy support is HTTP
-  CONNECT only (no TLS-to-proxy, system proxy discovery or client certs); Lightpanda's
-  `--http-cache-dir` support probe and orphan reaper are not ported. Browser Use Python
-  harness/daemon and `BU_*` env contract are absent.
-- **Real profile**: snapshot/classification/Local-State/login-metadata seams are implemented and
-  tested, but `browser.use_real_profile` does not yet auto-launch the user's real browser binary
-  on the copy, `hermes browser close-profile`/`export-signins` remain explicit parity errors, and
-  cookie-survival/autofill password resolution over the real-profile CDP browser is not wired.
-  The snapshot copies SQLite auth DBs as private files rather than SQLite online-backup, so a
-  live-browser write lock is surfaced by the injectable lock probe instead of per-file backup
-  deadlines.
+- **Browser launcher/backends**: launcher seams plus holder leases/handover exist, and
+  `browser_exec` now resolves cloud provider sessions through `CloudSessionLifecycle` when no CDP
+  endpoint is configured; it still does not auto-launch fresh local Chromium/Lightpanda or the
+  consented real profile from the session layer (the real-profile launch seam is used by
+  `export-signins`), auto-install PM Chromium, harvest `DevToolsActivePort` during doctor
+  `--live`, on-demand retry a closed cloud session, or route private URLs to a hybrid local
+  sidecar (`browser.auto_local_for_private_urls` sidecar creation is absent; managed Nous gateway
+  auth/idempotency keys also remain unported). `/browser connect` validates/probes an existing
+  endpoint but does not launch a local debug browser when the default port is unreachable. Proxy
+  support is HTTP CONNECT only (no TLS-to-proxy, system proxy discovery or client certs);
+  Lightpanda's `--http-cache-dir` support probe and orphan reaper are not ported. Browser Use
+  Python harness/daemon and `BU_*` env contract are absent.
+- **Real profile**: snapshot/classification/Local-State/login-metadata seams plus the real-binary
+  launch seam, cookie-survival verification, `hermes browser close-profile` process-tree close
+  and `hermes browser export-signins --json` cookie pipe are implemented and tested. Still
+  unported: automatic real-profile launch from the `browser_exec` session layer (with fresh-browser
+  fallback + `real_profile_unavailable` note), autofill-based saved-password resolution over the
+  real-profile browser (`browser/real_profile_logins.py` resolve half), SQLite online-backup for
+  auth DBs (snapshots still copy private files and rely on the injectable lock probe), and
+  host-side integration of `export-signins` into the Desktop process.
 - **`browser_exec`**: still a bounded line-oriented subset (no embedded Python/daemon): target
   persistence is a workspace manifest (targets are shared across processes by session name,
   which is weaker than daemon-private sessions); imports are allowlisted no-ops and expressions
@@ -246,3 +309,12 @@ Modified (narrow central edits): `crates/tools/src/browser/{launch,mod,cloud,vau
 `crates/tools/src/computer_use/{mod,permissions}.rs`, `crates/cli/src/computer_use_cmd.rs`,
 `crates/cli/tests/browser_computer_use_cli.rs`, and this document. No files were moved or
 deleted and no `PORT_SPEC` file was edited.
+
+## Added / moved / deleted files (real-profile/cloud slice)
+
+Added:
+- `crates/tools/src/browser/real_profile_lifecycle.rs`
+
+Modified (narrow central edits): `crates/tools/src/browser/{mod,launch,real_profile}.rs`,
+`crates/cli/src/browser_cmd.rs`, `crates/cli/tests/browser_computer_use_cli.rs`, and this
+document. No files were moved or deleted and no `PORT_SPEC` file was edited.

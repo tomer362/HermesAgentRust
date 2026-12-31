@@ -69,16 +69,6 @@ pub fn service_tier_supported(model: &str, provider: &str) -> bool {
     false
 }
 
-fn model_choice(provider: &str, model: &str) -> String {
-    let provider = provider.trim();
-    let model = model.trim();
-    if provider.is_empty() || provider == "fixture" {
-        model.to_owned()
-    } else {
-        format!("{provider}:{model}")
-    }
-}
-
 fn split_choice(choice: &str) -> (String, String) {
     match choice.split_once(':') {
         Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
@@ -88,48 +78,10 @@ fn split_choice(choice: &str) -> (String, String) {
     }
 }
 
-/// Build the ACP `models` state (`currentModelId` + bounded `availableModels`).
-pub fn model_state(model: &str, provider: &str, _profile_root: Option<&Path>) -> Option<Value> {
-    let model = model.trim();
-    if model.is_empty() {
-        return None;
-    }
-    let provider = provider.trim();
-    let current = model_choice(provider, model);
-    let mut seen = std::collections::HashSet::new();
-    let mut rows = Vec::new();
-    let provider_label = if provider.is_empty() {
-        "model".to_owned()
-    } else {
-        hermes_providers::catalog::provider_label(provider)
-    };
-    rows.push(json!({
-        "modelId": current,
-        "name": model,
-        "description": format!("Provider: {provider_label} • current"),
-    }));
-    seen.insert(current.clone());
-    if !provider.is_empty() && !matches!(provider, "fixture" | "fake") {
-        let normalized = hermes_providers::catalog::normalize_provider(provider);
-        for catalog_model in hermes_providers::catalog::static_catalog(&normalized)
-            .iter()
-            .take(MAX_MODELS_PER_PROVIDER.saturating_sub(1))
-        {
-            let row_choice = model_choice(provider, catalog_model);
-            if !seen.insert(row_choice.clone()) {
-                continue;
-            }
-            rows.push(json!({
-                "modelId": row_choice,
-                "name": catalog_model,
-                "description": format!("Provider: {provider_label}"),
-            }));
-        }
-    }
-    Some(json!({
-        "currentModelId": current,
-        "availableModels": rows,
-    }))
+/// Build the ACP `models` state (`currentModelId` + bounded `availableModels`) from the
+/// profile's static/cached provider catalog and named custom endpoints (see [`crate::model_catalog`]).
+pub fn model_state(model: &str, provider: &str, profile_root: Option<&Path>) -> Option<Value> {
+    crate::model_catalog::model_state_with_source(model, provider, profile_root, None)
 }
 
 fn select_option(
