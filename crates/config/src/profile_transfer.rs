@@ -8,7 +8,7 @@
 //! guards, drops machine runtime trees, tightens `config.yaml`/`.env`, repairs missing identity
 //! files and publishes with one rename (a racing publish wins cleanly).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -943,6 +943,18 @@ pub fn export_profile(
     output: Option<&Path>,
     scrub: &dyn Fn(&str) -> String,
 ) -> Result<PathBuf> {
+    export_profile_with_extra(profiles, name, output, scrub, &BTreeMap::new())
+}
+
+/// `export_profile` with caller-supplied extra text files written into the archive copy before
+/// redaction (upstream `ProfileExport.extra_files`: relative archive path -> text content).
+pub fn export_profile_with_extra(
+    profiles: &Profiles,
+    name: &str,
+    output: Option<&Path>,
+    scrub: &dyn Fn(&str) -> String,
+    extra_files: &BTreeMap<String, String>,
+) -> Result<PathBuf> {
     let canon = normalize(name)?;
     let profile_dir = profiles.meta_dir(&canon)?;
     ensure!(
@@ -978,8 +990,49 @@ pub fn export_profile(
         mode: root_mode,
     });
     collector.walk(&source_root, &[], 0)?;
+    for (raw_path, content) in extra_files {
+        let parts = extra_file_parts(raw_path)?;
+        let name = format!("{}/{}", collector.canon, parts.join("/"));
+        if collector
+            .entries
+            .iter()
+            .any(|entry| entry.name == name && matches!(entry.kind, TarKind::Dir))
+        {
+            bail!("Extra file '{raw_path}' collides with a directory in the profile archive");
+        }
+        collector.entries.retain(|entry| entry.name != name);
+        let basename = parts.last().map(String::as_str).unwrap_or(raw_path);
+        let data = if should_redact_export_file(basename) {
+            let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
+            scrub_text(stripped, scrub).into_bytes()
+        } else {
+            content.as_bytes().to_vec()
+        };
+        collector.entries.push(ArchiveEntry {
+            name,
+            kind: TarKind::File(data),
+            mode: 0o644,
+        });
+    }
     write_archive_atomic(&destination, &collector.entries)?;
     Ok(destination)
+}
+
+fn extra_file_parts(raw: &str) -> Result<Vec<String>> {
+    ensure!(!raw.contains('\0'), "Invalid extra file path: contains NUL");
+    ensure!(
+        !raw.contains('\\') && !raw.starts_with('/'),
+        "Invalid extra file path: must be a relative POSIX path: {raw}"
+    );
+    let parts: Vec<String> = raw.split('/').map(str::to_owned).collect();
+    ensure!(
+        !parts.is_empty()
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part != "." && part != ".."),
+        "Invalid extra file path: {raw}"
+    );
+    Ok(parts)
 }
 
 fn apply_mode(path: &Path, mode: u32) {

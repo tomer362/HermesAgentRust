@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::GatewayState;
 use super::{audit, json_error, scope, state_write_lock};
+use hermes_config::profile_meta::{MetaUpdate, read_meta, write_meta};
 use hermes_config::profile_provision;
 use hermes_config::profiles::Profiles;
 
@@ -47,6 +48,49 @@ impl ProfileTerminalLauncher for UnavailableProfileTerminalLauncher {
 pub(in crate::api_server::dashboard) fn default_profile_terminal_launcher()
 -> std::sync::Arc<dyn ProfileTerminalLauncher> {
     std::sync::Arc::new(UnavailableProfileTerminalLauncher)
+}
+
+/// Outcome of an automatic profile-description generation attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::api_server::dashboard) enum ProfileDescribeOutcome {
+    #[allow(dead_code)]
+    Described(String),
+    Failed(String),
+}
+
+/// Injectable profile description generator seam for `POST /api/profiles/{name}/describe-auto`.
+/// The default build has no auxiliary LLM client and fails with the bounded message below;
+/// hosts/tests can inject a deterministic describer.
+pub(in crate::api_server::dashboard) trait ProfileDescriber:
+    Send + Sync
+{
+    fn describe(
+        &self,
+        profile_name: &str,
+        profile_dir: &std::path::Path,
+        overwrite: bool,
+    ) -> ProfileDescribeOutcome;
+}
+
+pub(in crate::api_server::dashboard) struct UnavailableProfileDescriber;
+
+impl ProfileDescriber for UnavailableProfileDescriber {
+    fn describe(
+        &self,
+        _profile_name: &str,
+        _profile_dir: &std::path::Path,
+        _overwrite: bool,
+    ) -> ProfileDescribeOutcome {
+        ProfileDescribeOutcome::Failed(
+            "Automatic profile description generation requires an auxiliary LLM round trip, which is not available in this dashboard build."
+                .to_owned(),
+        )
+    }
+}
+
+pub(in crate::api_server::dashboard) fn default_profile_describer()
+-> std::sync::Arc<dyn ProfileDescriber> {
+    std::sync::Arc::new(UnavailableProfileDescriber)
 }
 
 fn state_root(profile_root: &std::path::Path) -> std::path::PathBuf {
@@ -221,9 +265,10 @@ pub(super) async fn update_profile_model(
 
 /// `POST /api/profiles/{name}/describe-auto`.
 ///
-/// Resolution still answers the upstream 400/404; automatic auxiliary-LLM generation is not
-/// available in this build, so the bounded response mirrors an upstream failed generation
-/// (`ok: false` with a reason, leaving any existing description untouched).
+/// Resolution answers the upstream 400/404. A user-authored (non-auto) description is preserved
+/// unless `overwrite` is true; a successful describer outcome persists `description` +
+/// `description_auto: true` through the comment-preserving profile meta writer, while failures
+/// answer `ok: false` with a reason and leave existing metadata untouched.
 pub(super) async fn describe_profile_auto(
     State(state): State<GatewayState>,
     AxumPath(raw_name): AxumPath<String>,
@@ -233,22 +278,77 @@ pub(super) async fn describe_profile_auto(
         Ok(object) => object,
         Err(response) => return response,
     };
-    let overwrite = object
-        .get("overwrite")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let (_name, _dir) = match resolve_profile(&state, &raw_name) {
+    let overwrite = match object.get("overwrite") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "overwrite must be a boolean"),
+    };
+    let (name, dir) = match resolve_profile(&state, &raw_name) {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    let _ = overwrite;
-    Json(json!({
-        "ok": false,
-        "reason": "Automatic profile description generation requires an auxiliary LLM round trip, which is not available in this dashboard build.",
-        "description": "",
-        "description_auto": false,
-    }))
-    .into_response()
+    let describer = state.dashboard.profile_describer();
+    let name_for_task = name.clone();
+    let result = tokio::task::spawn_blocking(move || -> Value {
+        let existing = read_meta(&dir);
+        if !existing.description.is_empty() && !existing.description_auto && !overwrite {
+            return json!({
+                "ok": false,
+                "reason": "profile already has a user-authored description (use --overwrite to replace)",
+                "description": "",
+                "description_auto": false,
+            });
+        }
+        match describer.describe(&name_for_task, &dir, overwrite) {
+            ProfileDescribeOutcome::Described(raw) => {
+                let description: String = raw.trim().chars().take(280).collect();
+                if description.is_empty() {
+                    return json!({
+                        "ok": false,
+                        "reason": "LLM returned an empty response",
+                        "description": "",
+                        "description_auto": false,
+                    });
+                }
+                let _guard = state_write_lock();
+                if let Err(error) = write_meta(
+                    &dir,
+                    &MetaUpdate {
+                        description: Some(&description),
+                        description_auto: Some(true),
+                        ..MetaUpdate::default()
+                    },
+                ) {
+                    return json!({
+                        "ok": false,
+                        "reason": format!("failed to write profile.yaml: {error:#}"),
+                        "description": "",
+                        "description_auto": false,
+                    });
+                }
+                json!({
+                    "ok": true,
+                    "reason": "described",
+                    "description": description,
+                    "description_auto": true,
+                })
+            }
+            ProfileDescribeOutcome::Failed(reason) => json!({
+                "ok": false,
+                "reason": reason,
+                "description": "",
+                "description_auto": false,
+            }),
+        }
+    })
+    .await;
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to describe profile",
+        ),
+    }
 }
 
 /// `POST /api/profiles/{name}/open-terminal`.

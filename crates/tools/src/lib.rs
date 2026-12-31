@@ -39,6 +39,7 @@ pub mod lsp;
 pub mod lsp_diagnostics;
 pub mod mcp;
 pub mod media;
+pub mod media_model_catalog;
 pub mod media_providers;
 pub mod memory_context;
 pub mod memory_provider;

@@ -785,16 +785,39 @@ pub(super) async fn export_profile(
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(PathBuf::from);
+    let mut extra_files = std::collections::BTreeMap::new();
+    if let Some(value) = object.as_ref().and_then(|object| object.get("extra_files")) {
+        let Some(map) = value.as_object() else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "extra_files must be an object mapping paths to strings",
+            );
+        };
+        for (path, content) in map {
+            let Some(text) = content.as_str() else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "extra_files must be an object mapping paths to strings",
+                );
+            };
+            extra_files.insert(path.clone(), text.to_owned());
+        }
+    }
     let root = state.profile_root.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let profiles = profiles_for_state_root(&root)?;
         let scrub = |text: &str| hermes_tools::redact::redact_sensitive_text(text, true);
-        let archive =
-            profile_transfer::export_profile(&profiles, &raw_name, output.as_deref(), &scrub)
-                .map_err(|error| {
-                    let message = format!("{error:#}");
-                    (transfer_error_status(&message), message)
-                })?;
+        let archive = profile_transfer::export_profile_with_extra(
+            &profiles,
+            &raw_name,
+            output.as_deref(),
+            &scrub,
+            &extra_files,
+        )
+        .map_err(|error| {
+            let message = format!("{error:#}");
+            (transfer_error_status(&message), message)
+        })?;
         Ok(json!({"ok": true, "archive": archive.display().to_string()}))
     })
     .await;

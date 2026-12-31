@@ -161,6 +161,11 @@ const OPENROUTER_KEY: EnvPrompt = EnvPrompt {
     label: "OpenRouter API key",
     url: "https://openrouter.ai/keys",
 };
+const KREA_KEY: EnvPrompt = EnvPrompt {
+    key: "KREA_API_KEY",
+    label: "Krea API key",
+    url: "https://www.krea.ai/settings/api-tokens",
+};
 
 const WEB_ROWS: [ProviderRow; 7] = [
     row(
@@ -221,7 +226,7 @@ const WEB_ROWS: [ProviderRow; 7] = [
     ),
 ];
 
-const IMAGE_ROWS: [ProviderRow; 2] = [
+const IMAGE_ROWS: [ProviderRow; 3] = [
     row(
         "FAL.ai",
         "paid",
@@ -236,6 +241,14 @@ const IMAGE_ROWS: [ProviderRow; 2] = [
         "OpenAI GPT Image",
         &[OPENAI_KEY],
         &[("image_gen.provider", "openai")],
+        None,
+    ),
+    row(
+        "Krea",
+        "paid",
+        "Krea 3 and Krea 2 image generation",
+        &[KREA_KEY],
+        &[("image_gen.provider", "krea")],
         None,
     ),
 ];

@@ -624,9 +624,130 @@ fn no_models(name: &str) -> Value {
     })
 }
 
-/// `GET /api/tools/toolsets/{name}/models`.
-pub(super) async fn get_toolset_models(Path(name): Path<String>) -> Json<Value> {
-    Json(no_models(&name))
+fn model_catalog_section(name: &str) -> Option<&'static str> {
+    match name {
+        "image_gen" => Some("image_gen"),
+        "video_gen" => Some("video_gen"),
+        _ => None,
+    }
+}
+
+/// Map a resolved provider picker row to the built-in catalog plugin id that backs it.
+fn catalog_plugin_for_row(
+    name: &str,
+    row: &hermes_tools::post_setup::ProviderRow,
+) -> Option<String> {
+    let expected = match name {
+        "image_gen" => "image_gen.provider",
+        "video_gen" => "video_gen.provider",
+        _ => return None,
+    };
+    row.config
+        .iter()
+        .find(|(path, _)| *path == expected)
+        .map(|(_, value)| (*value).to_owned())
+}
+
+fn resolve_catalog_row(
+    root: &std::path::Path,
+    name: &str,
+    requested_provider: Option<&str>,
+) -> Option<(hermes_tools::post_setup::ProviderRow, String)> {
+    let category = hermes_tools::post_setup::category(name)?;
+    let row = match requested_provider
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(provider) => category
+            .providers
+            .iter()
+            .find(|row| row.name.eq_ignore_ascii_case(provider))
+            .copied()?,
+        None => category
+            .providers
+            .iter()
+            .find(|row| hermes_tools::post_setup::provider_active(root, row))
+            .copied()?,
+    };
+    let plugin = catalog_plugin_for_row(name, &row)?;
+    Some((row, plugin))
+}
+
+fn config_section_string(root: &std::path::Path, section: &str, key: &str) -> Option<String> {
+    let raw = read_config(root).ok()?;
+    let config = document::parse_document(&raw).ok()?;
+    document::get_path(&config, &format!("{section}.{key}"))
+        .ok()
+        .flatten()
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn toolset_models_payload(
+    root: &std::path::Path,
+    name: &str,
+    requested_provider: Option<&str>,
+) -> Value {
+    let Some(section) = model_catalog_section(name) else {
+        return no_models(name);
+    };
+    let Some((row, plugin)) = resolve_catalog_row(root, name, requested_provider) else {
+        return no_models(name);
+    };
+    let Some((models, default_model)) =
+        hermes_tools::media_model_catalog::model_catalog(name, &plugin)
+    else {
+        return no_models(name);
+    };
+    let current = config_section_string(root, section, "model").filter(|current| {
+        models
+            .iter()
+            .any(|row| row.get("id").and_then(Value::as_str) == Some(current.as_str()))
+    });
+    let current = current.or_else(|| {
+        models
+            .iter()
+            .any(|row| row.get("id").and_then(Value::as_str) == Some(default_model.as_str()))
+            .then(|| default_model.clone())
+    });
+    json!({
+        "name": name,
+        "has_models": !models.is_empty(),
+        "provider": row.name,
+        "plugin": plugin,
+        "models": models,
+        "current": current,
+        "default": default_model,
+    })
+}
+
+/// `GET /api/tools/toolsets/{name}/models?provider=&profile=`.
+pub(super) async fn get_toolset_models(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let scope = match resolve_target_scope(&state, &query, None) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let root = scope.root;
+    let requested_provider = query.get("provider").map(String::as_str);
+    let name_for_task = name.clone();
+    let provider_for_task = requested_provider.map(str::to_owned);
+    let result = tokio::task::spawn_blocking(move || {
+        toolset_models_payload(&root, &name_for_task, provider_for_task.as_deref())
+    })
+    .await;
+    match result {
+        Ok(payload) => Json(payload).into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to read toolset models",
+        ),
+    }
 }
 
 /// `PUT /api/tools/toolsets/{name}/model`.
@@ -640,28 +761,88 @@ pub(super) async fn select_toolset_model(
         Ok(payload) => payload,
         Err(response) => return response,
     };
-    let _ = match resolve_target_scope(&state, &query, Some(&payload)) {
+    let scope = match resolve_target_scope(&state, &query, Some(&payload)) {
         Ok(scope) => scope,
         Err(response) => return response,
     };
-    if !matches!(name.as_str(), "image_gen" | "video_gen") {
+    let Some(section) = model_catalog_section(&name) else {
         return json_error(
             StatusCode::BAD_REQUEST,
             format!("Toolset has no model catalog: {name}"),
         );
-    }
+    };
     let model = payload
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
     if model.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "model is required");
     }
-    json_error(
-        StatusCode::BAD_REQUEST,
-        format!("No model-capable backend is active for {name}"),
-    )
+    let requested_provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let root = scope.root;
+    let name_for_task = name.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let Some((row, plugin)) =
+            resolve_catalog_row(&root, &name_for_task, requested_provider.as_deref())
+        else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("No model-capable backend is active for {name_for_task}"),
+            ));
+        };
+        let Some((models, _default)) =
+            hermes_tools::media_model_catalog::model_catalog(&name_for_task, &plugin)
+        else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("No model-capable backend is active for {name_for_task}"),
+            ));
+        };
+        if !models
+            .iter()
+            .any(|row| row.get("id").and_then(Value::as_str) == Some(model.as_str()))
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unknown model '{model}' for backend '{plugin}'"),
+            ));
+        }
+        let _guard = state_write_lock();
+        let raw = read_config(&root)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+        let updated = document::set_text(
+            &raw,
+            &format!("{section}.model"),
+            &Value::String(model.clone()),
+            false,
+        )
+        .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+        hermes_tools::profile_store::write_config(&root, &updated)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+        Ok(json!({
+            "ok": true,
+            "name": name_for_task,
+            "provider": row.name,
+            "plugin": plugin,
+            "model": model,
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save toolset model",
+        ),
+    }
 }
 
 /// `POST /api/tools/toolsets/{name}/post-setup`.
