@@ -29,6 +29,16 @@ impl PermissionOption {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditApprovalDisplay {
+    pub tool_name: String,
+    pub path: String,
+    pub old_text: Option<String>,
+    pub new_text: String,
+    /// Original tool arguments serialized as JSON (kept as a string so this struct remains `Eq`).
+    pub arguments_json: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionRequest {
     pub session_id: String,
     pub tool_name: Option<String>,
@@ -37,6 +47,7 @@ pub struct PermissionRequest {
     pub allow_permanent: bool,
     pub allow_session: bool,
     pub smart_denied: bool,
+    pub edit: Option<EditApprovalDisplay>,
 }
 
 impl PermissionRequest {
@@ -49,6 +60,33 @@ impl PermissionRequest {
             allow_permanent: true,
             allow_session: true,
             smart_denied: false,
+            edit: None,
+        }
+    }
+
+    /// Pre-execution file-edit approval request (upstream `build_acp_edit_tool_call`): always the
+    /// stable two-option `allow_once` / `deny` menu with `kind: edit` and diff content.
+    pub fn edit(
+        session_id: impl Into<String>,
+        proposal: &hermes_tools::edit_approval::EditProposal,
+    ) -> Self {
+        let title_path = proposal.path.clone();
+        Self {
+            session_id: session_id.into(),
+            tool_name: Some(proposal.tool_name.clone()),
+            description: format!("Approve edit: {title_path}"),
+            command: None,
+            allow_permanent: false,
+            allow_session: false,
+            smart_denied: false,
+            edit: Some(EditApprovalDisplay {
+                tool_name: proposal.tool_name.clone(),
+                path: proposal.path.clone(),
+                old_text: proposal.old_text.clone(),
+                new_text: proposal.new_text.clone(),
+                arguments_json: serde_json::to_string(&proposal.arguments)
+                    .unwrap_or_else(|_| "{}".to_owned()),
+            }),
         }
     }
 
@@ -82,6 +120,20 @@ impl PermissionRequest {
     }
 
     pub fn options(&self) -> Vec<PermissionOption> {
+        if self.edit.is_some() {
+            return vec![
+                PermissionOption {
+                    option_id: "allow_once".to_owned(),
+                    kind: "allow_once".to_owned(),
+                    name: "Allow edit".to_owned(),
+                },
+                PermissionOption {
+                    option_id: "deny".to_owned(),
+                    kind: "reject_once".to_owned(),
+                    name: "Deny".to_owned(),
+                },
+            ];
+        }
         permission_options(self.allow_permanent, self.allow_session, self.smart_denied)
     }
 }
@@ -135,6 +187,32 @@ pub fn next_permission_tool_call_id() -> String {
 }
 
 pub fn build_permission_tool_call(request: &PermissionRequest, tool_call_id: &str) -> Value {
+    if let Some(edit) = &request.edit {
+        let mut raw_input = serde_json::Map::new();
+        raw_input.insert("tool".to_owned(), json!(edit.tool_name));
+        raw_input.insert(
+            "arguments".to_owned(),
+            serde_json::from_str(&edit.arguments_json).unwrap_or(Value::Null),
+        );
+        let mut diff = serde_json::Map::new();
+        diff.insert("type".to_owned(), json!("diff"));
+        diff.insert("path".to_owned(), json!(edit.path));
+        if let Some(old_text) = &edit.old_text {
+            diff.insert("oldText".to_owned(), json!(old_text));
+        } else {
+            diff.insert("oldText".to_owned(), Value::Null);
+        }
+        diff.insert("newText".to_owned(), json!(edit.new_text));
+        return json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": tool_call_id,
+            "title": request.description,
+            "kind": "edit",
+            "status": "pending",
+            "content": [Value::Object(diff)],
+            "rawInput": Value::Object(raw_input),
+        });
+    }
     let title = match &request.command {
         Some(command) if !request.description.trim().is_empty() => {
             format!("{}: {command}", request.description)

@@ -251,8 +251,18 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 - `crates/config/src/vault/backends.rs`: injected `CommandRunner` Bitwarden/1Password unlock/list/
   resolve/lock flows (password only in child env/stdin, never argv), TOTP/handle validation,
   source toggles + scalar-section coercion.
+- `crates/config/src/vault/mod.rs`, `profile_create.rs`: keychain clone entry adoption
+  (`own_copied_key`), discard-on-failed-publication guard, moved/renamed vault lazy adoption
+  without deleting the shared source entry, and clone failure when the keychain is unreachable.
+- `crates/config/src/secret_sources/bitwarden.rs`: encrypted cache write/read/fallback semantics
+  (plaintext removal, mode 0600, tamper/wrong-key/expired rejection, transport-only stale
+  fallback, token rotation cache clearing).
 - `crates/config/src/vault/preview.rs`: injected `PreviewPageBackend` origin guard before
   evaluation/secret resolution, metadata-only result, fixed unavailable errors.
+- `crates/tools/src/browser/mod.rs` and `vault.rs`: payment/address fills with origin guard,
+  confirmation decline/accept and sealed-field redaction; address fill requires no card prompt;
+  external-manager unlock prompt success/unavailable, auto-unlock on fill, and master password
+  child-env-only transport.
 - `crates/gateway/src/api_server/dashboard/vault_tests.rs`: loopback dashboard route lifecycle
   (auth gate, add/list/remove, sources toggle, local lock/unlock, external unlock with fake runner,
   preview fill, audit rows with no secrets).
@@ -292,19 +302,23 @@ roundtrip check and real `ring` randomness for storage operations. No network is
   differs.
 - **Vault item model**: login/payment/address items, origin normalization, identifier metadata,
   allowed origins, TOTP seeds + `enter_code`, the login-control classifier, multi-step stamped
-  fill verification, and trusted CDP identifier typing are ported. Remaining gaps: the browser
-  tool still fills saved logins only (the checkout classifier/selection helpers are ported, but
-  payment/address fill with user confirmation and plugin login backends are not wired into the
-  tool), external managers are listed/filled via `VaultRuntime` in RPC/dashboard while
-  `browser_vault action=unlock` still requires a prompt surface, and there is no interactive
-  payment confirmation dialog.
+  fill verification, and trusted CDP identifier typing are ported. The browser tool now fills
+  saved cards and addresses through the guarded stamped JS path after the exact-origin guard;
+  card fills require an explicit human confirmation and external-manager unlock/fill use an
+  injectable `VaultPromptSurface` (`UnavailableVaultPrompts` fails closed headlessly; prompts
+  never guess a master password, and `browser_vault action=unlock` shares the surface). Payment
+  writers register every card value for exact-value redaction. Remaining gaps: the prompt
+  surface is a trait seam rather than wired interactive TUI/Desktop/dashboard approval cards,
+  and `save_login` / plugin login backends remain prompt-unavailable/not ported.
 - **Key storage**: opt-in `vault.key_storage: keychain` with `vault.keyref` and
   `vault key migrate --to keychain|file` is ported behind the injectable `KeychainBackend` seam.
   Default command backend uses macOS `security` (which accepts `-w <key>` in argv as its CLI
   contract) or Linux `secret-tool` (key on stdin); Windows and headless/unavailable keychains fall
-  back to the `0600` file. Not ported: Python `keyring` package/extra plumbing, profile
-  clone/rename keychain entry adoption/custody rollback (`profile_transfer` still excludes the
-  whole vault directory), and keychain UI prompts.
+  back to the `0600` file. Profile clones give a copied keychain vault its own entry before
+  publication (`own_copied_key`, returning a handle discarded on failure), and a moved/renamed
+  vault lazily adopts a new entry on first read without ever deleting the shared source entry.
+  `profile_transfer` still excludes the vault directory from export/import. Not ported: Python
+  `keyring` package/extra plumbing and keychain UI prompts.
 - **Lock semantics**: `vault lock` is a persistent marker file and `vault unlock` verifies the
   key; there is no process-session unlock token or interactive master-password prompt. A user with
   file access to `vault.key` can remove the marker; this matches upstream's "0600 files OK" local
@@ -312,11 +326,17 @@ roundtrip check and real `ring` randomness for storage operations. No network is
 - **External secret sources (remaining gaps)**: Bitwarden/1Password/command backends, apply
   orchestrator, profile overlay/redaction integration, CLI selectors, doctor diagnostics and
   bounded non-interactive `hermes secrets bitwarden|onepassword` status/setup/token/sync/disable/
-  set/remove flows are ported above. Not ported: interactive TTY wizards/prompts (non-interactive
-  flags and existing env/token config are required), Bitwarden `bws` auto-download/PM install
-  (`install` only verifies/reports an existing binary) and AES-GCM encrypted cache, progress
-  startup status line provenance formatting, plugin-provided secret sources, and gateway multiplex
-  per-profile hydration/reconciliation/revocation bookkeeping beyond the active-profile overlay.
+  set/remove flows are ported above. `secrets.bitwarden.encrypted_cache` is honored: with
+  `enabled: true` fresh entries and the last-good outage cache are written to
+  `bws_cache.enc.json` (HKDF-SHA256 key from the access token, ChaCha20-Poly1305 authenticated
+  envelope with the serialized cache key as AAD; legacy plaintext `bws_cache.json` and `cache/`
+  copies are removed unread), stale fallback is bounded by `max_stale_seconds` and only applies
+  to network/timeout/rate-limit failures, and token rotation clears both plaintext and encrypted
+  cache files. Not ported: interactive TTY wizards/prompts (non-interactive flags and existing
+  env/token config are required), Bitwarden `bws` auto-download/PM install (`install` only
+  verifies/reports an existing binary), progress startup status line provenance formatting,
+  plugin-provided secret sources, and gateway multiplex per-profile
+  hydration/reconciliation/revocation bookkeeping beyond the active-profile overlay.
   The upstream backends are subprocess-driven (`bws`/`op`/`/bin/sh`); the injectable executable
   runner seam is used for deterministic tests, with no direct HTTP secret-manager client.
   `${bws:...}`/`${op:...}` placeholders in `config.yaml` remain verbatim during config expansion
@@ -338,7 +358,8 @@ roundtrip check and real `ring` randomness for storage operations. No network is
   panel passes the master password directly to `vault.unlock` / `POST /api/vault/unlock`), or
   gateway multiplex per-profile secret scope isolation beyond the active-profile resolver are
   ported. Manager session tokens are per process runtime instance (the dashboard state and embedded
-  `RpcServer` do not share manager unlock state across separate server instances), and the browser
-  tool does not resolve external-manager handles.
+  `RpcServer` do not share manager unlock state across separate server instances); the browser
+  tool lists locked enabled managers under `locked` and resolves external-manager handles once
+  unlocked (prompting through the injected `VaultPromptSurface`).
 - **`security` subcommand**: upstream `hermes security` is the OSV supply-chain audit; no vault
   command is attached there. The existing Rust `security audit` behavior is unchanged.
