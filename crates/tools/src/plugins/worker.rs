@@ -632,11 +632,19 @@ impl WorkerConnection {
                                             json!({"host_response": host_id, "result": result})
                                         }
                                         Err(error) => {
+                                            let (error_type, raw_message) = match error {
+                                                WorkerError::Remote { type_name, message } => {
+                                                    (type_name, message)
+                                                }
+                                                other => {
+                                                    ("HostError".to_owned(), other.to_string())
+                                                }
+                                            };
                                             let message: String =
-                                                error.to_string().chars().take(512).collect();
+                                                raw_message.chars().take(512).collect();
                                             json!({
                                                 "host_response": host_id,
-                                                "error": {"type": "HostError", "message": message},
+                                                "error": {"type": error_type, "message": message},
                                             })
                                         }
                                     }

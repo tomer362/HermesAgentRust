@@ -62,10 +62,14 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   (including `providers.register_provider` for `kind: model-provider`), `no core override` static
   audit and private-core-import/attribute warnings. Empty `__init__.py` files skip the probe to
   keep manifest-only fixtures admissible.
-- `hermes pm plan|install|remove|admit|verify` — bounded Python package manager over
-  `<profile>/pm/venv` and `<profile>/pm/state.json` (`crates/cli/src/pm_cmd.rs`). `plan` shows
-  deterministic steps without executing; `install`/`remove` require `--yes` (or interactive TTY
-  confirmation); `--offline`/`HERMES_PM_OFFLINE=1`/`plugins.pm.offline: true` disable network
+- `hermes pm plan|install|update|remove|uninstall|list|admit|verify` — bounded Python package
+  manager over `<profile>/pm/venv`, `<profile>/pm/state.json` and `<profile>/pm/lock.json`
+  (`crates/cli/src/pm_cmd.rs`). `plan` shows deterministic steps without executing;
+  `install`/`update`/`remove` (`uninstall` alias) require `--yes` (or interactive TTY
+  confirmation); `update` passes pip `--upgrade` and refreshes the deterministic SHA-256
+  requirement lock hash; repeated `install` calls merge requirements per owner and explicit
+  removes prune only matching specs; `list [--plugin] [--json]` prints recorded owners/requirements
+  and hashes; `--offline`/`HERMES_PM_OFFLINE=1`/`plugins.pm.offline: true` disable network
   resolution (`PIP_NO_INDEX=1`, fail-closed when requirements need network); `admit` validates
   requirement policy without running commands; `verify` checks the interpreter's distribution
   metadata through a sentinel probe. Plugins can be targeted with `--plugin <dir|id>` and/or
@@ -146,10 +150,12 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   `in-process-python` feature is only the backend seam; default discovery-only `in_process`
   behavior is unchanged). `plugins.load_timeout_seconds: 0` and
   `plugins.hook_callback_timeout: 0` disable those deadlines; negative values keep defaults.
-- **Object providers / state / events**: bidirectional worker protocol ops `provider_call`,
-  `state_get`, `state_set`, `state_delete`, `state_keys` and `emit_event`; tests drive real
-  Python plugins in a tempdir and assert object-provider descriptors/method calls, built-in
-  collision rejection, durable state files and host/worker events. The fake worker fixture adds
+- **Object providers / state / events / facades**: bidirectional worker protocol ops
+  `provider_call`, `state_get`, `state_set`, `state_delete`, `state_keys`, `emit_event`,
+  `set_config` and `llm_complete`; tests drive real Python plugins in a tempdir and assert
+  object-provider descriptors/method calls, built-in collision rejection, durable state files,
+  host/worker events, native media registry bridging, plugin config round-trips/locking/fail-closed
+  parse, and trust-gated LLM completion/structured parsing via an injected fake backend. The fake worker fixture adds
   `load_delayed`, `hook_delayed`, `load_slow_child` (with pid file) for deterministic timeout and
   process-group cleanup tests.
 
@@ -188,7 +194,13 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
 - `crates/tools/src/plugins/pm.rs` unit tests: declaration parsing (manifest/pyproject/external),
   requirement policy refusals/markers, admission errors/warnings, deterministic plan/install/
   remove gates with fake runner, offline env/plan, verification missing-report handling and safe
-  env scrub. `crates/tools/src/plugins/in_process.rs` tests cover the refusal status/message and
+  env scrub. `crates/tools/src/plugins/llm.rs` unit tests cover trust policy defaults,
+  independent override gates, allowlist `*`, task ownership and call-shape validation.
+- `crates/tools/tests/plugins_facades.rs`: `ctx.set_config`/`ctx.get_config` round trip,
+  path/reserved-root refusal, persistence + concurrent locked writes, malformed-config fail-closed,
+  `ctx.llm` trust gates/structured output/image data URLs/async siblings/task routing/injected
+  backend and unavailable backend, media registry bridging for image/video/TTS/transcription
+  providers plus failure/collision handling, and direct `*.dist-info` entry-point loading. `crates/tools/src/plugins/in_process.rs` tests cover the refusal status/message and
   safe in-process env contract.
 - `crates/cli/tests/plugins_runtime_depth.rs`: capability probe (declared/undeclared/crashing
   register, socket block, staged doctor home, hook `**kwargs`, model-provider registration),
@@ -276,9 +288,12 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   `pre_command` for local slash commands, `on_session_finalize` on disconnect) via
   `AcpRunner::invoke_hook`/`ProfileTurnRunner`; `hermes acp --accept-hooks` propagated through
   `ProfileTurnRunner` into `ProfileBackend`. Object-taking provider registrars stay as validated
-  descriptors in `object_provider_registrations()` and can be called via `call_object_provider()`;
-  wiring them into native media/web/browser/secret/memory/delegation registries (ABC adaptation)
-  remains a gap, as do `ctx.set_config`, `ctx.llm`, session RPC, callable references and remote
-  facades. Remaining hooks listed in `crates/tools/src/plugins/GAPS.md` (API-request, streaming,
+  descriptors in `object_provider_registrations()`, can be called via `call_object_provider()`,
+  and media providers bridge into the native `MediaProviderRegistry` through
+  `PluginHost::register_media_providers`; wiring web/browser/secret/memory/delegation native
+  registries (synchronous/closed-enum adapters), session RPC, callable references and remote
+  facades remain gaps. `ctx.set_config` persists plugin-relative settings under the profile config
+  lock and `ctx.llm` routes through the host trust gate with an injectable
+  `PluginLlmBackend`. Remaining hooks listed in `crates/tools/src/plugins/GAPS.md` (API-request, streaming,
   approval, kanban, cron, auxiliary-call, platform events) and gateway API per-turn host reload
   remain bounded gaps.
