@@ -9,11 +9,13 @@ mod backends;
 mod cache;
 mod ddgs;
 mod debug;
+mod entitlement;
 mod keyless;
 mod managed;
 pub mod policy;
 pub mod safety;
 mod text;
+mod version;
 mod xai;
 
 use std::future::Future;
@@ -137,6 +139,18 @@ pub struct Settings {
     pub nous_token: Option<String>,
     pub firecrawl_gateway_url: Option<String>,
     pub perplexity_gateway_url: Option<String>,
+    /// Billed managed-gateway entitlement resolved from the Nous Portal account snapshot.
+    /// `None` lets `Web` resolve it from the profile (local JWT claims or `/api/oauth/account`);
+    /// explicit `Some(false)` models an unentitled free/guest identity, which still keeps free
+    /// Perplexity fast search but blocks billed managed Firecrawl routes/fallbacks.
+    pub nous_entitlement: Option<bool>,
+    /// Outbound Perplexity `User-Agent` base version override (install-stamp/git resolver seam).
+    pub user_agent_version: Option<String>,
+    /// Lazy-SDK import-failure detail seams for Exa / Parallel (`<vendor> SDK not installed: ...`).
+    pub exa_sdk_missing: Option<String>,
+    pub parallel_sdk_missing: Option<String>,
+    /// Backoff between the bounded Exa/Parallel transient retries (default 250ms; tests use 0).
+    pub sdk_retry_delay_ms: Option<u64>,
     /// `HERMES_ALLOW_PRIVATE_URLS` or `security.allow_private_urls`: lifts private-address
     /// blocking (never the metadata floor).
     pub allow_private: bool,
@@ -204,6 +218,11 @@ impl Settings {
             nous_token: managed::nous_token(profile),
             firecrawl_gateway_url: Some(managed::gateway_url("firecrawl")),
             perplexity_gateway_url: Some(managed::gateway_url("perplexity")),
+            nous_entitlement: None,
+            user_agent_version: None,
+            exa_sdk_missing: None,
+            parallel_sdk_missing: None,
+            sdk_retry_delay_ms: None,
             policy: profile.and_then(policy::Policy::load_cached),
             cache_dir: profile.map(cache::cache_dir),
             allow_private: resolve_allow_private(
@@ -277,8 +296,8 @@ impl Web {
         if self.debug_log_dir.is_some() {
             return true;
         }
-        std::env::var("WEB_TOOLS_DEBUG")
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"))
+        // Upstream snapshots WEB_TOOLS_DEBUG when the debug session is constructed at import.
+        debug::env_debug_enabled()
     }
 
     fn debug_directory(&self) -> Option<PathBuf> {
@@ -324,6 +343,18 @@ impl Web {
             .unwrap_or_else(|| Settings::from_env(self.profile.as_deref()))
     }
 
+    /// Settings with the billed managed-gateway entitlement resolved (explicit override, local
+    /// JWT claims, else one bounded portal probe).
+    async fn resolved_settings(&self) -> Settings {
+        let mut settings = self.settings();
+        if settings.nous_entitlement.is_none() {
+            settings.nous_entitlement = Some(
+                entitlement::resolve_profile_entitlement(settings.profile.as_deref(), None).await,
+            );
+        }
+        settings
+    }
+
     pub async fn search(&self, arguments: &Value) -> String {
         self.search_cancelled(arguments, None).await
     }
@@ -335,7 +366,7 @@ impl Web {
         arguments: &Value,
         cancel: Option<&CancellationToken>,
     ) -> String {
-        let settings = self.settings();
+        let settings = self.resolved_settings().await;
         let query = arguments.get("query").and_then(Value::as_str);
         let limit = search_limit(arguments.get("limit"));
         let Some(query) = query.filter(|query| !query.trim().is_empty()) else {
@@ -422,7 +453,7 @@ impl Web {
         arguments: &Value,
         cancel: Option<&CancellationToken>,
     ) -> String {
-        let settings = self.settings();
+        let settings = self.resolved_settings().await;
         let items: Vec<Value> = arguments
             .get("urls")
             .and_then(Value::as_array)

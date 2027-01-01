@@ -179,14 +179,36 @@ pub(super) fn firecrawl_uses_keyless_ring(settings: &Settings, capability: Optio
     settings.config.use_keyless("firecrawl", false)
 }
 
+/// `managed_nous_tools_enabled()` / `tool_gateway_entitled`: paid Portal access or a live free
+/// tool pool funds billed managed routes. Explicit settings seam wins; otherwise a valid JWT
+/// snapshot is checked locally and anything unknown fails closed (Web resolves the full portal
+/// snapshot before dispatch).
+pub(super) fn nous_gateway_entitled(settings: &Settings) -> bool {
+    if let Some(flag) = settings.nous_entitlement {
+        return flag;
+    }
+    settings
+        .nous_token
+        .as_deref()
+        .and_then(|token| {
+            super::entitlement::claims_entitlement(token, super::entitlement::now_epoch())
+        })
+        .unwrap_or(false)
+}
+
+/// Billed managed Firecrawl route readiness: gateway origin + token + entitlement
+/// (`resolve_managed_tool_gateway`).
 pub(super) fn firecrawl_gateway_ready(settings: &Settings) -> bool {
     settings.nous_token.is_some()
         && settings
             .firecrawl_gateway_url
             .as_deref()
             .is_some_and(|url| !url.is_empty())
+        && nous_gateway_entitled(settings)
 }
 
+/// Free Perplexity `search_type: "fast"` gateway readiness: any usable Nous identity (guest,
+/// free, or paid), with no funding check (`resolve_free_search_gateway`).
 pub(super) fn perplexity_gateway_ready(settings: &Settings) -> bool {
     settings.nous_token.is_some()
         && settings

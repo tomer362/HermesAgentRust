@@ -100,22 +100,78 @@ and the matching upstream tests. Existing web behavior, redaction and SSRF tests
   real reqwest pinned-connect test preserving `Host`.
 - `crates/tools/src/web/policy.rs`: `fnmatch` character classes/ranges, profile-scoped 30s policy
   cache TTL/edit refresh and malformed-config non-caching.
-- `crates/tools/src/web/debug.rs`: debug manifest shape, empty-session save and log path.
+- `crates/tools/src/web/debug.rs`: debug manifest shape, empty-session save, log path and
+  one-shot env snapshot semantics.
+- `crates/tools/src/web/entitlement.rs` + `web/backend_tests.rs`: local JWT paid/tool-pool
+  claims and TTL floor, portal payload shapes/fail-closed, injectable portal probe/cache, free
+  fast search vs unentitled billed Firecrawl fallback/extract, profile JWT entitlement, opaque
+  token portal probe, negative probe fail-closed, guest-disabled identity hiding.
+- `crates/tools/src/web/version.rs` + `web/backend_tests.rs`: install-stamp validation/precedence,
+  git stable-tag + CalVer resolution, HERMES_INSTALL_ROOT stamp, direct/managed Perplexity
+  `User-Agent` injected version.
+- `crates/tools/src/web/backend_tests.rs`: Exa/Parallel injected SDK-missing wording, bounded
+  transient 5xx retry with 401 no-retry, xAI pool round-robin rotation, failed-refresh rotation
+  to the next healthy xAI OAuth pool row with dead-row persistence.
 - `crates/config/src/web.rs`: `extract_char_limit`/`extract_timeout` parsing/clamping/defaults and
   netmask-form CIDR parsing.
 
+### Depth slice 2: entitlement probing, version UA, xAI pool, SDK errors, debug snapshot
+
+- **Managed search/extract entitlement probing** (`web/entitlement.rs`, `web/managed.rs`, `web.rs`,
+  `web/keyless.rs`): billed managed Firecrawl route readiness now requires the portal account
+  entitlement (`managed_nous_tools_enabled` / `tool_gateway_entitled`), while free Perplexity
+  `search_type: "fast"` only needs a usable Nous identity (`resolve_free_search_gateway`). A valid
+  unexpired access JWT (60s TTL floor) is read as a local claims snapshot (`paid_access` or
+  `tool_access.enabled === true`); opaque/expired tokens probe `GET /api/oauth/account` with an
+  injectable reqwest client, 8s timeout, 60s process cache, portal-base override and fail-closed
+  errors. `Settings.nous_entitlement` is the explicit test/embed seam; `Web` resolves the profile
+  snapshot before dispatch. An unentitled Nous identity still gets free fast search, never the
+  billed Firecrawl fallback or managed extract. `nous.guest: false` hides anonymous guest tokens
+  from both gateway probes (`managed::nous_state`), matching `guest_allowed`.
+- **Perplexity User-Agent resolver** (`web/version.rs`, `web/backends.rs`): direct and managed
+  Perplexity requests send `HermesAgent/<base_version>` resolved from `install-stamp.json`
+  (`baseVersion`, validated `updateMechanism`/payload/commit), then live git's latest stable tag
+  (with CalVer pyproject fallback), else `unknown`, matching `hermes_user_agent`. Resolution is
+  cached process-wide and injectable through `Settings.user_agent_version`, stamp root, env and
+  git seams.
+- **xAI OAuth pool parity** (`web/managed.rs`): OAuth selection now goes through
+  `credential_pool.xai-oauth` (`Pool::select`), honoring `credential_pool_strategies` (including
+  `round_robin` rotation and priority order), exhausted-cooldown skips, dead rows and singleton
+  seeding. A 401 refresh looks up the issuing row (`api_key_hint` semantics), forces the
+  cross-process locked refresh (`refresh_credential_for_root`), writes the rotated row back to the
+  pool, and on a failed refresh quarantines/benches the row and falls through to the next healthy
+  pool entry (mid-window recovery). `XAI_API_KEY` remains non-refreshable and never retries.
+- **Exa/Parallel lazy-SDK wording and retry edge** (`web/backends.rs`): SDK import failures can be
+  injected (`Settings.exa_sdk_missing` / `parallel_sdk_missing`) and produce upstream's verbatim
+  `<Vendor> SDK not installed: <detail>` failure on search and per-URL extract (after the missing
+  key check). One bounded retry is applied to transient transport failures and HTTP 429/5xx
+  (`Settings.sdk_retry_delay_ms`, default 250ms), while 401/4xx fail immediately; timeout wording
+  stays `request timed out` under the `<Vendor> <kind> failed:` envelope.
+- **`WEB_TOOLS_DEBUG` snapshot-at-import** (`web/debug.rs`, `web.rs`): the env flag is read once
+  into a process `OnceLock` (not per call), matching upstream's import-time `DebugSession`;
+  `with_debug_log_dir` remains the explicit test/embed override.
+- **Gateway shared media pinning**: verified the shared-media follow-up's connect-time pinned
+  client (`gateway::media::fetch_media` / `build_download_client` with the injectable
+  `FetchPolicy.dns_lookup` seam, manual per-hop redirect validation and proxy application) is the
+  path used by the Discord, Slack, Telegram, Matrix, Mattermost, Signal, Teams, WhatsApp, Google
+  Chat and Slack/Discord batch adapters; those adapters never download arbitrary media through
+  their own API client. `/api/media/proxy` remains host-allowlisted with its injectable fetcher
+  seam.
+
 ## Remaining gaps
 
-- `WEB_TOOLS_DEBUG` reads the env var per call (upstream snapshots at import) and redacts nothing
-  from call parameters (matching upstream); gateway shared-media adapters still build their own
-  reqwest clients without connect-time DNS pinning (tools media/Kanban paths are pinned; target
-  page fetches for web_extract happen at the configured vendor/self-hosted backend).
-- Exa/Parallel SDK wording for transport/SDK-missing errors still differs from the lazy Python
-  SDK paths; the REST wire shapes and normalized results match.
-- Free-fast-search vs billed managed Firecrawl entitlement probing is simplified to
-  token+gateway availability; full Portal account-tier probing is not ported.
-- Perplexity direct/managed search `User-Agent` uses the crate version rather than the upstream
-  install-stamp/git version resolver.
-- xAI OAuth refresh covers the stored singleton and direct pool-row refresh; multi-row pool
-  selection/round-robin mid-window recovery and token refresh from `XAI_API_KEY` (not refreshable)
-  are bounded as described above.
+- Managed entitlement probing reads the `providers.nous` login state (local JWT or portal account
+  endpoint); upstream's `get_nous_portal_account_info` also falls back to `credential_pool.nous`
+  OAuth rows and an inference-key-only snapshot, and caches error snapshots for UI copy.
+- Exa/Parallel are REST clients rather than lazy Python SDKs: the SDK-missing path is an injected
+  error seam, and only one bounded transient retry is performed instead of the vendors' full SDK
+  retry/timeout policy.
+- xAI OAuth refresh recovers to the next pool row through `Pool::mark_exhausted_and_rotate`; the
+  full upstream `try_refresh_matching` adopt-peer-rotation-without-spend path and non-xAI pool
+  providers are outside this web slice.
+- `WEB_TOOLS_DEBUG` still records call parameters verbatim (matching upstream) and the env
+  snapshot is per-process first use rather than literally at module import.
+- The gateway dashboard `/api/media/proxy` uses a host allowlist plus its injectable fetcher but
+  not connect-time DNS pinning; adapter API clients (fixed vendor endpoints) are also unpinned,
+  and the Buzz adapter's allowed-host NIP-94 attachment fetch still uses its own reqwest client
+  rather than the shared pinned media downloader.
