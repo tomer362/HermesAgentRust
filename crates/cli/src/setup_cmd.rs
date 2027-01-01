@@ -108,6 +108,9 @@ pub async fn run_with_console(
     console.line(format!("Secrets file: {}", root.join(".env").display()));
     console.line(format!("Data folder:  {}", root.display()));
     console.blank();
+    if console.is_tty() {
+        crate::migrate_agent_setup::offer_agent_import(root, console, true)?;
+    }
     run_section(root, "model", console).await?;
     if let Some(path) = &backup
         && path.exists()

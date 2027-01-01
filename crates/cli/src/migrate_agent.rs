@@ -7,7 +7,8 @@
 //! MCP servers (secret-looking env/headers stripped), permission allow/deny rules, a main model
 //! pin, OpenClaw's allowlisted secrets behind `--migrate-secrets`, and an `import-sync.json`
 //! registration for Claude Code / Codex / Cursor, plus Grok Bot's scheduled/event routine
-//! import. OpenBot's SQLite database remains an explicit gap.
+//! import. OpenBot imports its read-only `openbot.db` agents/memories/routines alongside the
+//! `Agents/` workspaces; chats and provider accounts stay in OpenBot.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -175,14 +176,14 @@ pub fn detect_import_sources() -> Vec<(&'static ImportSource, PathBuf)> {
     found
 }
 
-fn is_noninteractive() -> bool {
+pub(crate) fn is_noninteractive() -> bool {
     std::env::var("HERMES_NONINTERACTIVE")
         .ok()
         .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
         || !io::stdin().is_terminal()
 }
 
-fn display_home_path(path: &Path) -> String {
+pub(crate) fn display_home_path(path: &Path) -> String {
     let shown = path.display().to_string();
     if let Some(home) = home_dir() {
         let home = home.display().to_string();
@@ -193,10 +194,18 @@ fn display_home_path(path: &Path) -> String {
     shown
 }
 
-/// Bare `hermes migrate`: detect other agent setups and report them (interactive setup offers
-/// live in `hermes setup`; this slice reports what is present and the named command to run).
-pub fn run_bare(_root: &Path) -> Result<i32> {
+/// Bare `hermes migrate`: detect other agent setups and either run the interactive setup offer
+/// (on a TTY) or report them with the named command to run (non-interactive).
+pub fn run_bare(root: &Path) -> Result<i32> {
     let found = detect_import_sources();
+    run_bare_with(root, &found, is_noninteractive())
+}
+
+pub(crate) fn run_bare_with(
+    root: &Path,
+    found: &[(&'static ImportSource, PathBuf)],
+    non_interactive: bool,
+) -> Result<i32> {
     if found.is_empty() {
         println!(
             "No other agent setup found on this computer. Import one with: {}",
@@ -208,27 +217,24 @@ pub fn run_bare(_root: &Path) -> Result<i32> {
         );
         return Ok(0);
     }
+    if !non_interactive {
+        let mut console = crate::prompt::Console::stdio();
+        crate::migrate_agent_setup::offer_agent_import(root, &mut console, false)?;
+        return Ok(0);
+    }
     let labels = found
         .iter()
         .map(|(source, path)| format!("{} ({})", source.label, display_home_path(path)))
         .collect::<Vec<_>>()
         .join(", ");
-    if is_noninteractive() {
-        println!(
-            "Found: {labels}. Import one with: {}",
-            found
-                .iter()
-                .map(|(source, _)| format!("hermes migrate {}", source.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        return Ok(0);
-    }
-    println!("Found on this computer: {labels}.");
-    println!("Run `hermes migrate <agent>` to preview and import one:");
-    for (source, _) in &found {
-        println!("  hermes migrate {}   Import {}", source.name, source.label);
-    }
+    println!(
+        "Found: {labels}. Import one with: {}",
+        found
+            .iter()
+            .map(|(source, _)| format!("hermes migrate {}", source.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok(0)
 }
 
@@ -260,7 +266,7 @@ struct ScheduledRoutine {
 }
 
 #[derive(Default)]
-struct ImportPlan {
+pub(crate) struct ImportPlan {
     label: &'static str,
     agent: &'static str,
     source: PathBuf,
@@ -291,6 +297,10 @@ impl ImportPlan {
             source,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn digest(&self) -> Option<&str> {
+        self.digest.as_deref()
     }
 
     fn add_memory(&mut self, text: &str) {
@@ -1456,7 +1466,7 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn routine_schedule_value(value: &Value) -> Option<String> {
+pub(crate) fn routine_schedule_value(value: &Value) -> Option<String> {
     match value {
         Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
         Value::Object(map) => {
@@ -1735,73 +1745,229 @@ fn build_grok_bot(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
 }
 
 fn build_openbot(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
+    build_openbot_with_store(plan, args, &crate::migrate_openbot_db::SqliteOpenBotStore)
+}
+
+fn openbot_bot_matches(bots: &[String], name: Option<&str>, id: Option<&str>) -> bool {
+    bots.is_empty()
+        || bots.iter().any(|wanted| {
+            name.is_some_and(|name| wanted.eq_ignore_ascii_case(name))
+                || id.is_some_and(|id| wanted.eq_ignore_ascii_case(id))
+        })
+}
+
+/// OpenBot import with an injectable database store seam (`openbot.db` reads SQLite by default).
+pub(crate) fn build_openbot_with_store(
+    plan: &mut ImportPlan,
+    args: &AgentImportArgs,
+    store: &dyn crate::migrate_openbot_db::OpenBotStore,
+) -> Result<()> {
     let source = plan.source.clone();
-    let agents_root = if source.join("Agents").is_dir() {
-        source.join("Agents")
-    } else if source.join("openbot.db").is_file() {
-        bail!(
-            "OpenBot database import is not ported; point --source at an exported OpenBot Agents workspace directory"
-        );
+    let mut agents_root: Option<PathBuf> = None;
+    let mut db_path: Option<PathBuf> = None;
+    if source.is_file() {
+        let is_db = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("openbot.db"))
+            || source
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("db"));
+        if !is_db {
+            bail!(
+                "OpenBot source {} is not a directory or openbot.db",
+                source.display()
+            );
+        }
+        db_path = Some(source.clone());
+        if let Some(parent) = source.parent() {
+            let sibling = parent.join("Agents");
+            if sibling.is_dir() {
+                agents_root = Some(sibling);
+            }
+        }
     } else {
-        source.clone()
+        let agents_child = source.join("Agents");
+        let db_child = source.join("openbot.db");
+        if agents_child.is_dir() {
+            agents_root = Some(agents_child);
+        }
+        if db_child.is_file() {
+            db_path = Some(db_child);
+        }
+        if agents_root.is_none() && db_path.is_none() {
+            // An explicit `Agents/` directory (or a bare workspace collection) is its own root.
+            agents_root = Some(source.clone());
+        }
+    }
+    let db_state = if let Some(path) = &db_path {
+        match store.load(path) {
+            Ok(state) => Some(state),
+            Err(error) => {
+                let has_workspace = agents_root.as_ref().is_some_and(|root| {
+                    root.read_dir()
+                        .ok()
+                        .is_some_and(|mut entries| entries.next().is_some())
+                });
+                if has_workspace {
+                    plan.warnings
+                        .push(format!("OpenBot database could not be read: {error}"));
+                    None
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+    } else {
+        None
     };
-    let entries =
-        fs::read_dir(&agents_root).with_context(|| format!("read {}", agents_root.display()))?;
-    let mut agents: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    agents.sort();
-    if agents.is_empty() {
+    let mut workspace_agents = 0usize;
+    if let Some(root) = &agents_root {
+        let entries = fs::read_dir(root).with_context(|| format!("read {}", root.display()))?;
+        let mut agents: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        agents.sort();
+        for agent in agents {
+            let Some(name) = agent.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !args.bots.is_empty()
+                && !args
+                    .bots
+                    .iter()
+                    .any(|wanted| wanted.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            workspace_agents += 1;
+            if let Ok(text) = fs::read_to_string(agent.join("AGENTS.md"))
+                .or_else(|_| fs::read_to_string(agent.join("SOUL.md")))
+            {
+                if plan.soul.is_none() {
+                    plan.soul = Some(text);
+                } else {
+                    plan.add_memory(&text);
+                }
+            }
+            for relative in ["MEMORY.md", "memories/MEMORY.md"] {
+                if let Ok(text) = fs::read_to_string(agent.join(relative)) {
+                    plan.add_memory(&text);
+                }
+            }
+            if let Ok(text) = fs::read_to_string(agent.join("USER.md")) {
+                plan.add_user(&text);
+            }
+            collect_skills_from(plan, &agent.join("skills"), None);
+            if let Some(config) = read_json_optional(&agent.join("config.json"), plan)
+                && let Some(map) = config.get("mcpServers").and_then(Value::as_object)
+            {
+                add_mcp_map(plan, map);
+            }
+        }
+    }
+    plan.activate_routines = args.activate_routines;
+    if let Some(state) = db_state {
+        let mut selected_identities: Vec<String> = Vec::new();
+        for agent in &state.agents {
+            let name = agent.name.as_deref();
+            let id = agent.id.as_deref();
+            if !openbot_bot_matches(&args.bots, name, id) {
+                continue;
+            }
+            for value in [name, id].into_iter().flatten() {
+                if !selected_identities
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(value))
+                {
+                    selected_identities.push(value.to_owned());
+                }
+            }
+            if let Some(instructions) = &agent.instructions {
+                if plan.soul.is_none() {
+                    plan.soul = Some(instructions.clone());
+                } else {
+                    plan.add_memory(instructions);
+                }
+            }
+            if let Some(description) = &agent.description {
+                if plan.soul.is_none() {
+                    plan.soul = Some(description.clone());
+                } else {
+                    plan.add_memory(description);
+                }
+            }
+            for memory in &agent.memories {
+                plan.add_memory(memory);
+            }
+            for fact in &agent.user_facts {
+                plan.add_user(fact);
+            }
+            if !agent.mcp_servers.is_empty() {
+                add_mcp_map(plan, &agent.mcp_servers);
+            }
+        }
+        for routine in &state.routines {
+            if !args.bots.is_empty() {
+                let has_agent = routine.agent_id.is_some() || routine.agent_name.is_some();
+                if has_agent {
+                    let matched = [routine.agent_id.as_deref(), routine.agent_name.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|value| {
+                            selected_identities
+                                .iter()
+                                .any(|known| known.eq_ignore_ascii_case(value))
+                                || args
+                                    .bots
+                                    .iter()
+                                    .any(|wanted| wanted.eq_ignore_ascii_case(value))
+                        });
+                    if !matched {
+                        continue;
+                    }
+                }
+            }
+            let Some(schedule) = routine
+                .schedule_value
+                .as_ref()
+                .and_then(routine_schedule_value)
+            else {
+                plan.warnings.push(format!(
+                    "OpenBot routine '{}' has no schedule; skipped",
+                    routine.name
+                ));
+                continue;
+            };
+            plan.routines.push(ScheduledRoutine {
+                name: routine.name.clone(),
+                schedule,
+                prompt: routine.prompt.clone(),
+                timezone: routine.timezone.clone(),
+            });
+        }
+        if state.chat_count > 0 || state.message_count > 0 {
+            plan.warnings.push(format!(
+                "OpenBot chats and provider accounts stay in OpenBot; {} chat(s) and {} message(s) were not imported",
+                state.chat_count, state.message_count
+            ));
+        }
+        if state.agents.is_empty() && state.routines.is_empty() && workspace_agents == 0 {
+            plan.warnings
+                .push("OpenBot database contains no agents or scheduled routines".to_owned());
+        }
+    }
+    if workspace_agents == 0 && db_path.is_none() {
         bail!(
             "No OpenBot agent workspaces found under {}",
-            agents_root.display()
+            agents_root
+                .as_ref()
+                .map(|root| root.display().to_string())
+                .unwrap_or_else(|| source.display().to_string())
         );
-    }
-    for agent in agents {
-        let Some(name) = agent.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !args.bots.is_empty()
-            && !args
-                .bots
-                .iter()
-                .any(|wanted| wanted.eq_ignore_ascii_case(name))
-        {
-            continue;
-        }
-        if let Ok(text) = fs::read_to_string(agent.join("AGENTS.md"))
-            .or_else(|_| fs::read_to_string(agent.join("SOUL.md")))
-        {
-            if plan.soul.is_none() {
-                plan.soul = Some(text);
-            } else {
-                plan.add_memory(&text);
-            }
-        }
-        for relative in ["MEMORY.md", "memories/MEMORY.md"] {
-            if let Ok(text) = fs::read_to_string(agent.join(relative)) {
-                plan.add_memory(&text);
-            }
-        }
-        if let Ok(text) = fs::read_to_string(agent.join("USER.md")) {
-            plan.add_user(&text);
-        }
-        collect_skills_from(plan, &agent.join("skills"), None);
-        if let Some(config) = read_json_optional(&agent.join("config.json"), plan)
-            && let Some(map) = config.get("mcpServers").and_then(Value::as_object)
-        {
-            add_mcp_map(plan, map);
-        }
-    }
-    if args.activate_routines {
-        plan.warnings
-            .push("OpenBot routine activation is not imported by this bounded port".to_owned());
-    }
-    if source.join("openbot.db").is_file() {
-        plan.warnings
-            .push("OpenBot database chats and schedules are not imported".to_owned());
     }
     Ok(())
 }
@@ -1833,7 +1999,11 @@ fn safe_relative_path(path: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-fn plan_for(root: &Path, agent: &'static str, args: &AgentImportArgs) -> Result<ImportPlan> {
+pub(crate) fn plan_for(
+    root: &Path,
+    agent: &'static str,
+    args: &AgentImportArgs,
+) -> Result<ImportPlan> {
     let source = IMPORT_SOURCES
         .iter()
         .find(|source| source.name == agent)
@@ -1887,7 +2057,7 @@ fn plan_for(root: &Path, agent: &'static str, args: &AgentImportArgs) -> Result<
     Ok(plan)
 }
 
-fn print_preview(plan: &ImportPlan) {
+pub(crate) fn print_preview(plan: &ImportPlan) {
     println!("\n\u{25c6} Import preview ({})", plan.label);
     println!("  Source: {}", display_home_path(&plan.source));
     if !plan.memory.is_empty() {
@@ -2044,7 +2214,40 @@ fn write_inline_skill(destination: &Path, files: &BTreeMap<String, String>) -> R
     Ok(())
 }
 
-fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
+fn digest_skill_tree(root: &Path) -> Option<String> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hash_tree(&mut hasher, root, "skill");
+    Some(hex_string(&hasher.finalize()))
+}
+
+fn digest_skill_source(source: &SkillSource) -> Option<String> {
+    match source {
+        SkillSource::Dir(dir) => digest_skill_tree(dir),
+        SkillSource::Files(files) => {
+            let mut hasher = Sha256::new();
+            for (relative, content) in files {
+                let Some(relative) = safe_relative_path(relative) else {
+                    continue;
+                };
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                hasher.update(format!("skill/{relative}\0").as_bytes());
+                hasher.update(content.as_bytes());
+                hasher.update(b"\0");
+            }
+            Some(hex_string(&hasher.finalize()))
+        }
+    }
+}
+
+fn apply_plan_with_sync(
+    root: &Path,
+    plan: &ImportPlan,
+    overwrite: bool,
+    sync_skill_digests: Option<&BTreeMap<String, String>>,
+) -> Result<()> {
     fs::create_dir_all(root)?;
     let mut warnings = Vec::new();
     let added_memory = merge_memory_file(&root.join("memories/MEMORY.md"), &plan.memory)?;
@@ -2063,14 +2266,22 @@ fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
             merge_memory_file(&root.join("memories/MEMORY.md"), &[soul.trim().to_owned()])?;
         }
     }
-    // Skills.
+    // Skills. A sync refreshes a previously imported skill in place only while its destination
+    // still matches the digest recorded at import time (user-modified/new skills keep normal
+    // conflict semantics).
     let mut imported_skills = Vec::new();
+    let mut imported_skill_digests: BTreeMap<String, String> = BTreeMap::new();
     for skill in &plan.skills {
         let destination = root
             .join("skills")
             .join(format!("{}-imports", plan.agent))
             .join(&skill.name);
-        if destination.exists() && !overwrite {
+        let refresh_imported = sync_skill_digests.is_some_and(|recorded| {
+            recorded.get(&skill.name).is_some_and(|old| {
+                digest_skill_tree(&destination).is_some_and(|current| current == *old)
+            })
+        });
+        if destination.exists() && !overwrite && !refresh_imported {
             warnings.push(format!(
                 "skill '{}' already exists; kept (use --overwrite to replace)",
                 skill.name
@@ -2078,11 +2289,17 @@ fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
             continue;
         }
         if destination.exists() {
-            fs::remove_dir_all(&destination)?;
+            hermes_config::profile_remove::remove_tree(&destination)?;
         }
         match &skill.source {
             SkillSource::Dir(source) => copy_tree(source, &destination)?,
             SkillSource::Files(files) => write_inline_skill(&destination, files)?,
+        }
+        let digest = digest_skill_source(&skill.source)
+            .or_else(|| digest_skill_tree(&destination))
+            .unwrap_or_default();
+        if !digest.is_empty() {
+            imported_skill_digests.insert(skill.name.clone(), digest);
         }
         imported_skills.push(skill.name.clone());
     }
@@ -2199,6 +2416,41 @@ fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
         if let Some(agents) = agents.as_object_mut() {
+            let previous = agents.get(plan.agent).and_then(Value::as_object);
+            let same_source = previous
+                .and_then(|record| record.get("source"))
+                .and_then(Value::as_str)
+                == Some(source.as_str());
+            if same_source && let Some(previous) = previous {
+                for name in previous
+                    .get("imported_skills")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if !imported_skills.iter().any(|existing| existing == name) {
+                        imported_skills.push(name.to_owned());
+                    }
+                }
+                for (name, digest) in previous
+                    .get("skill_digests")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(|map| map.iter())
+                    .filter_map(|(name, value)| {
+                        value
+                            .as_str()
+                            .map(|digest| (name.clone(), digest.to_owned()))
+                    })
+                {
+                    imported_skill_digests.entry(name).or_insert(digest);
+                }
+            }
+            let skill_digests: Map<String, Value> = imported_skill_digests
+                .iter()
+                .map(|(name, digest)| (name.clone(), Value::String(digest.clone())))
+                .collect();
             agents.insert(
                 plan.agent.to_owned(),
                 json!({
@@ -2207,6 +2459,7 @@ fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
                     "overwrite": overwrite,
                     "last_import": last_import,
                     "imported_skills": imported_skills,
+                    "skill_digests": skill_digests,
                 }),
             );
         }
@@ -2241,7 +2494,7 @@ fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
             repeat: None,
             paused: !plan.activate_routines,
             paused_reason: (!plan.activate_routines)
-                .then(|| "Imported from Grok Bot; review before enabling.".to_owned()),
+                .then(|| format!("Imported from {}; review before enabling.", plan.label)),
             timezone: routine.timezone.clone(),
             grace_minutes: None,
             catch_up: None,
@@ -2281,6 +2534,49 @@ fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
     }
     println!();
     Ok(())
+}
+
+pub(crate) fn apply_plan(root: &Path, plan: &ImportPlan, overwrite: bool) -> Result<()> {
+    apply_plan_with_sync(root, plan, overwrite, None)
+}
+
+/// Apply an import during `--sync`, refreshing skills that were previously imported and remain
+/// unmodified at the destination.
+pub(crate) fn apply_plan_sync(
+    root: &Path,
+    plan: &ImportPlan,
+    overwrite: bool,
+    previous_skill_digests: &BTreeMap<String, String>,
+) -> Result<()> {
+    apply_plan_with_sync(root, plan, overwrite, Some(previous_skill_digests))
+}
+
+/// `hermes import-agent [<agent>]`: the plugin command spelled directly. Without an explicit
+/// agent, one detected source is selected; zero or several sources report the candidates.
+pub fn run_import_agent(root: &Path, agent: Option<&str>, args: AgentImportArgs) -> Result<i32> {
+    if let Some(agent) = agent {
+        return run_named(root, agent, args);
+    }
+    let found = detect_import_sources();
+    if found.is_empty() {
+        println!(
+            "{}",
+            crate::migrate_agent_setup::detected_or_empty_message()
+        );
+        return Ok(1);
+    }
+    if found.len() > 1 {
+        println!(
+            "Found: {}. Choose one: hermes import-agent <agent>",
+            found
+                .iter()
+                .map(|(source, _)| format!("{} ({})", source.label, source.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Ok(1);
+    }
+    run_named(root, found[0].0.name, args)
 }
 
 /// `hermes migrate <agent>`: preview, confirm (unless `--yes`) and apply a bounded local import.
@@ -2345,5 +2641,83 @@ mod tests {
         assert_eq!(split_memory_entries("a\n\u{00a7}\nb"), vec!["a", "b"]);
         assert_eq!(split_memory_entries("one\n\ntwo"), vec!["one", "two"]);
         assert!(split_memory_entries("  ").is_empty());
+    }
+
+    struct FakeOpenBotStore {
+        seen: std::cell::RefCell<Option<PathBuf>>,
+        state: crate::migrate_openbot_db::OpenBotDbState,
+    }
+
+    impl crate::migrate_openbot_db::OpenBotStore for FakeOpenBotStore {
+        fn load(&self, path: &Path) -> Result<crate::migrate_openbot_db::OpenBotDbState> {
+            *self.seen.borrow_mut() = Some(path.to_path_buf());
+            Ok(self.state.clone())
+        }
+    }
+
+    #[test]
+    fn openbot_injected_store_maps_agents_routines_and_chat_notice() {
+        use crate::migrate_openbot_db::{OpenBotAgent, OpenBotDbState, OpenBotRoutine};
+
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("openbot.db"), b"placeholder").unwrap();
+        let store = FakeOpenBotStore {
+            seen: std::cell::RefCell::new(None),
+            state: OpenBotDbState {
+                agents: vec![OpenBotAgent {
+                    id: Some("a1".to_owned()),
+                    name: Some("Scout".to_owned()),
+                    description: Some("Scout persona".to_owned()),
+                    instructions: None,
+                    memories: vec!["agent memory".to_owned()],
+                    user_facts: vec!["likes rust".to_owned()],
+                    mcp_servers: serde_json::from_value(json!({
+                        "demo": {"command": "npx"}
+                    }))
+                    .unwrap(),
+                }],
+                routines: vec![OpenBotRoutine {
+                    name: "Daily digest".to_owned(),
+                    prompt: "Summarize inbox".to_owned(),
+                    schedule_value: Some(json!({"cron": "0 9 * * *"})),
+                    timezone: Some("UTC".to_owned()),
+                    agent_id: Some("a1".to_owned()),
+                    agent_name: Some("Scout".to_owned()),
+                }],
+                chat_count: 1,
+                message_count: 2,
+            },
+        };
+        let args = AgentImportArgs {
+            source: None,
+            dry_run: false,
+            overwrite: false,
+            yes: true,
+            migrate_secrets: false,
+            activate_routines: true,
+            bots: Vec::new(),
+        };
+        let mut plan = ImportPlan::new("openbot", "OpenBot", temp.path().to_path_buf());
+        build_openbot_with_store(&mut plan, &args, &store).unwrap();
+        assert_eq!(
+            store.seen.borrow().as_deref(),
+            Some(temp.path().join("openbot.db").as_path())
+        );
+        assert_eq!(plan.soul.as_deref(), Some("Scout persona"));
+        assert_eq!(plan.memory, vec!["agent memory"]);
+        assert_eq!(plan.user, vec!["likes rust"]);
+        assert_eq!(plan.mcp_servers.len(), 1);
+        assert!(plan.activate_routines);
+        assert_eq!(plan.routines.len(), 1);
+        assert_eq!(plan.routines[0].schedule, "0 9 * * *");
+        assert_eq!(plan.routines[0].timezone.as_deref(), Some("UTC"));
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning
+                    .contains("OpenBot chats and provider accounts stay in OpenBot")),
+            "{:?}",
+            plan.warnings
+        );
     }
 }
