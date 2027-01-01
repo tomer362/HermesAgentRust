@@ -340,6 +340,20 @@ impl ToolDispatcher for InteractiveTools {
         self.inner.turn_hooks()
     }
 
+    fn supports_memory_pre_compress_checkpoint(&self) -> bool {
+        self.inner.supports_memory_pre_compress_checkpoint()
+    }
+
+    fn memory_pre_compress(
+        &self,
+        messages: &[serde_json::Value],
+        evidence: &[serde_json::Value],
+        require_checkpoint: bool,
+    ) -> Result<String, String> {
+        self.inner
+            .memory_pre_compress(messages, evidence, require_checkpoint)
+    }
+
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
         self.inner.invoke(call, history).await
     }
@@ -4017,7 +4031,34 @@ impl Repl {
                 );
                 return Ok(());
             }
-            crate::manual_compress::ManualPlan::Ready(prepared) => prepared,
+            crate::manual_compress::ManualPlan::Ready(mut prepared) => {
+                let memory_context = match crate::memory_host::manual_compress_memory_context(
+                    self.memory_manager.as_ref(),
+                    &transcript,
+                    policy.checkpoint_required,
+                ) {
+                    Ok(context) => context,
+                    Err(error) => {
+                        say(
+                            self.json,
+                            &format!("  \u{274c} Compression failed: {error}"),
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(error) = crate::manual_compress::apply_manual_memory_context(
+                    &mut prepared,
+                    &policy,
+                    &memory_context,
+                ) {
+                    say(
+                        self.json,
+                        &format!("  \u{274c} Compression failed: {error}"),
+                    );
+                    return Ok(());
+                }
+                prepared
+            }
         };
         let keep_last = request.keep_last_or_default();
         if prepared.partial {

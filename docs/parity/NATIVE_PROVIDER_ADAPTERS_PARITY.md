@@ -361,3 +361,65 @@ profile web-identity custom durations, Azure VS Code/broker interactive sources 
 certificates, Gemini external-account AWS `environment_id` / workforce options, Bedrock/Gemini
 advanced cache/reasoning policies, and auxiliary structured-output downgrade-to-`json_object`
 (the port strips the field like upstream).
+
+## Native credential and cache-policy depth (slice 4)
+
+- **AWS web-identity custom durations** (`crates/providers/src/native/aws.rs`):
+  `AssumeRoleWithWebIdentity` accepts `duration_seconds` /
+  `web_identity_duration_seconds` from the shared profile (or
+  `AWS_ROLE_DURATION_SECONDS` / `AWS_WEB_IDENTITY_DURATION_SECONDS`, with profile
+  first), validates the STS `900..=43200` range before any HTTP call, sends the
+  resolved `DurationSeconds` (default 3600), and includes it in the cache key so
+  changing the duration cannot reuse credentials cached for another lifetime.
+- **Google external-account AWS federation and workforce options**
+  (`crates/providers/src/native/google.rs`, shared signing helper in
+  `crates/providers/src/native/aws.rs`):
+  - ADC `external_account` credentials with `credential_source.environment_id:
+    "aws1"` (or a `regional_cred_verification_url`) resolve AWS credentials from
+    environment keys or a credential-source URL (JSON credentials or a role
+    listing followed by the role credential URL), resolve the region from
+    `AWS_REGION`/`AWS_DEFAULT_REGION`, `region_url` (availability-zone suffix
+    stripped), or the verification URL host, and sign a GET
+    `GetCallerIdentity` request with SigV4 (`sts` service, optional session
+    token, `x-goog-cloud-target-resource` audience header). The serialized AWS
+    request JSON becomes the subject token, with the default subject token type
+    `urn:ietf:params:aws:token-type:aws4_request`.
+  - `workforce_pool_user_project` forwards the Google STS `options` form field
+    (`{"userProject": ...}`); cache keys include the workforce option and token
+    type. AWS subject tokens are constructed lazily inside the cached-token
+    exchange, so repeat calls reuse the cached access token instead of
+    re-signing with a new timestamp. Unsupported `environment_id` values fail
+    closed without network I/O, and errors never echo tokens or secrets.
+- **Bedrock prompt-caching policy and server-verdict self-heal**
+  (`crates/providers/src/model/bedrock/cache_point.rs`,
+  `crates/providers/src/model/bedrock.rs`):
+  - `cachePoint: {"type": "default"}` markers are added for Claude and Nova
+    models (`anthropic.claude`, `amazon.nova`) on system, `toolConfig.tools`,
+    and the second-newest message (none for other families).
+  - A `ValidationException` naming a rejected cachePoint placement
+    (`#/toolConfig/tools/...`, `#/system/...`, `#/messages/...`) records the
+    verdict per model/placement in-process, strips only that placement from
+    the request body, and retries once; later requests for that model omit the
+    rejected placement while keeping the accepted markers. Unrelated
+    validation errors and rejections with no marker to strip are not retried.
+    `reset_bedrock_cache_point_rejections()` clears verdicts for tests.
+
+### Tests (slice 4)
+
+- `native::aws::tests::web_identity_custom_duration_is_validated_and_sent_to_sts`
+- `native::google::tests::external_account_aws_environment_id_signs_subject_and_forwards_workforce_options`,
+  `external_account_aws_credential_url_and_region_url_are_used`
+- `model::bedrock::cache_point::tests::*` and
+  `model::bedrock::tests::converse_prompt_cache_markers_apply_to_supported_families_only`
+- `crates/cli/tests/native_providers.rs`:
+  `bedrock_cache_point_rejection_drops_only_the_rejected_placement_and_retries`
+
+Remaining native gaps (slice 4): AWS SSO device-auth/token refresh write-back
+(cached CLI tokens are read; expired ones still require `aws sso login`) and
+`credential_process` rotation beyond expiry caching; Azure VS Code/broker
+interactive sources and PFX/PKCS#12 certificates; Gemini Interactions API,
+long-decode continuation, and full schema edge cases; Bedrock advanced
+`additionalModelRequestFields`/context-probe/inference-profile ARN resolution,
+AnthropicBedrock/Mantle routes, and guardrail refusal detail extraction; Azure
+live `/models` discovery and setup wizard; auxiliary routes still do not carry
+Bedrock guardrail settings.

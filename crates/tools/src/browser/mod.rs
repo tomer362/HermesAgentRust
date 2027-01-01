@@ -6,10 +6,12 @@
 //! timeouts and cancellation. Bounded seams cover local Chromium/Lightpanda launch + lifecycle
 //! (`launch`), injectable cloud provider APIs (`cloud`), live `/browser connect` overrides
 //! (`overrides`), and the `browser_exec` helper parser/expression/session/screenshot harness
-//! (`harness`) and the real-profile launch/close/export-signins lifecycle
-//! (`real_profile_lifecycle`). Upstream's packaged browser auto-install, fresh local Chromium
-//! auto-launch from the session layer, hybrid local sidecar routing, Browser Use Python daemon
-//! and OAuth/keychain vaults remain unported.
+//! (`harness`), the real-profile launch/close/export-signins lifecycle
+//! (`real_profile_lifecycle`), session-layer real-profile launch with fresh-browser fallback
+//! (`session_launch`), real-profile saved-login metadata + autofill resolution
+//! (`real_profile` / `real_profile_logins`) and online-backup snapshots. Upstream's packaged
+//! browser auto-install, general consent-off fresh Chromium auto-launch, hybrid local sidecar
+//! routing, Browser Use Python daemon and OAuth/keychain vaults remain unported.
 
 pub mod cdp;
 pub mod cloud;
@@ -21,6 +23,8 @@ pub mod overrides;
 pub mod policy;
 pub mod real_profile;
 pub mod real_profile_lifecycle;
+pub mod real_profile_logins;
+pub mod session_launch;
 pub mod vault;
 
 use std::collections::HashMap;
@@ -276,11 +280,7 @@ impl Runtime {
         Duration::from_secs(self.settings.command_timeout.clamp(5, 300) as u64)
     }
 
-    async fn endpoint(&self, task_id: Option<&str>) -> Result<String, String> {
-        let raw = configured_cdp_url(&self.profile).unwrap_or_default();
-        if !raw.trim().is_empty() {
-            return resolve_endpoint(&raw).await;
-        }
+    async fn cloud_endpoint(&self, task_id: Option<&str>) -> Result<Option<String>, String> {
         let profile = self.profile.clone();
         let task = task_id
             .map(str::trim)
@@ -298,14 +298,23 @@ impl Runtime {
         })
         .await
         .map_err(|error| format!("cloud browser session task failed: {error}"))?;
-        match ensured? {
-            Some(session) => Ok(session.cdp_url),
-            None => Err(
-                "No CDP endpoint is available. Run `/browser connect` to attach a running Chromium-family browser, or set `browser.cdp_url` / `BROWSER_CDP_URL`."
-                    .to_owned(),
-            ),
-        }
+        Ok(ensured?.map(|session| session.cdp_url))
     }
+
+    async fn endpoint(&self, task_id: Option<&str>) -> Result<String, String> {
+        let raw = configured_cdp_url(&self.profile).unwrap_or_default();
+        if !raw.trim().is_empty() {
+            return resolve_endpoint(&raw).await;
+        }
+        self.cloud_endpoint(task_id)
+            .await?
+            .ok_or_else(no_endpoint_error)
+    }
+}
+
+fn no_endpoint_error() -> String {
+    "No CDP endpoint is available. Run `/browser connect` to attach a running Chromium-family browser, or set `browser.cdp_url` / `BROWSER_CDP_URL`."
+        .to_owned()
 }
 
 /// Normalize a configured CDP endpoint: full ws URLs pass through; HTTP discovery roots and bare
@@ -429,14 +438,87 @@ struct PendingDialog {
     id: String,
     kind: String,
     message: String,
+    default_prompt: String,
     session_id: Option<String>,
+    frame_id: Option<String>,
     opened_at: Instant,
+    opened_wall: f64,
+}
+
+/// A closed dialog kept in the supervisor's `recent_dialogs` ring buffer (upstream
+/// `DialogRecord`): lets agents observe dialogs answered by auto policy, a timeout watchdog
+/// or a remote auto-dismiss backend.
+#[derive(Clone, Debug, PartialEq)]
+struct DialogRecord {
+    id: String,
+    kind: String,
+    message: String,
+    opened_at: f64,
+    closed_at: f64,
+    closed_by: String,
+    session_id: Option<String>,
+    frame_id: Option<String>,
+}
+
+impl DialogRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "type": self.kind,
+            "message": self.message,
+            "opened_at": self.opened_at,
+            "closed_at": self.closed_at,
+            "closed_by": self.closed_by,
+            "frame_id": self.frame_id,
+        })
+    }
+}
+
+const RECENT_DIALOGS_MAX: usize = 20;
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn trim_recent_dialogs(events: &mut Vec<DialogRecord>) {
+    if events.len() > RECENT_DIALOGS_MAX * 2 {
+        let drop_count = events.len() - RECENT_DIALOGS_MAX;
+        events.drain(..drop_count);
+    }
+}
+
+fn archive_dialog(recent: &Arc<Mutex<Vec<DialogRecord>>>, dialog: &PendingDialog, closed_by: &str) {
+    let mut events = recent.lock().unwrap_or_else(|p| p.into_inner());
+    events.push(DialogRecord {
+        id: dialog.id.clone(),
+        kind: dialog.kind.clone(),
+        message: dialog.message.clone(),
+        opened_at: dialog.opened_wall,
+        closed_at: unix_now(),
+        closed_by: closed_by.to_owned(),
+        session_id: dialog.session_id.clone(),
+        frame_id: dialog.frame_id.clone(),
+    });
+    trim_recent_dialogs(&mut events);
+}
+
+fn recent_dialogs_payload(recent: &Arc<Mutex<Vec<DialogRecord>>>) -> Vec<Value> {
+    recent
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(DialogRecord::to_json)
+        .collect()
 }
 
 struct Supervisor {
     endpoint: String,
     client: Arc<CdpClient>,
     pending: Arc<Mutex<Vec<PendingDialog>>>,
+    recent_dialogs: Arc<Mutex<Vec<DialogRecord>>>,
     frames: Arc<Mutex<frames::FrameTracker>>,
     frames_notify: Arc<tokio::sync::Notify>,
 }
@@ -450,6 +532,11 @@ pub struct Browser {
     vault_prompts: Arc<dyn VaultPromptSurface>,
     cloud_api: Arc<dyn cloud::CloudApi>,
     cloud_lifecycle: Arc<cloud::CloudSessionLifecycle>,
+    session_launcher: Arc<dyn session_launch::SessionBrowserLauncher>,
+    real_profile_endpoint: Mutex<Option<String>>,
+    local_endpoints: Mutex<HashMap<String, String>>,
+    session_notes: Mutex<HashMap<String, String>>,
+    local_keepalives: Mutex<Vec<Arc<dyn session_launch::SessionKeepalive>>>,
 }
 
 impl Browser {
@@ -463,7 +550,23 @@ impl Browser {
             vault_prompts: Arc::new(UnavailableVaultPrompts),
             cloud_api: Arc::new(cloud::ReqwestCloudApi),
             cloud_lifecycle: Arc::new(cloud::CloudSessionLifecycle::new()),
+            session_launcher: Arc::new(session_launch::SystemSessionLauncher),
+            real_profile_endpoint: Mutex::new(None),
+            local_endpoints: Mutex::new(HashMap::new()),
+            session_notes: Mutex::new(HashMap::new()),
+            local_keepalives: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Inject the local session launcher (real-profile launch + fresh fallback). Tests supply
+    /// a fake so no browser process is ever spawned; production defaults to
+    /// [`session_launch::SystemSessionLauncher`].
+    pub fn with_session_launcher(
+        mut self,
+        launcher: Arc<dyn session_launch::SessionBrowserLauncher>,
+    ) -> Self {
+        self.session_launcher = launcher;
+        self
     }
 
     /// Use an explicit vault runtime (local encrypted vault + configured external managers
@@ -494,6 +597,117 @@ impl Browser {
 
     pub fn profile(&self) -> &Path {
         &self.profile
+    }
+
+    fn remember_local_launch(
+        &self,
+        key: &str,
+        launch: session_launch::SessionLaunch,
+        note: Option<String>,
+    ) -> String {
+        let url = launch.cdp_url.clone();
+        if let Some(keepalive) = launch.keepalive {
+            self.local_keepalives
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(keepalive);
+        }
+        self.local_endpoints
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.to_owned(), url.clone());
+        if let Some(note) = note {
+            self.session_notes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.to_owned(), note);
+        }
+        url
+    }
+
+    /// Resolve the endpoint for a browser session: configured/live CDP override first, then a
+    /// cached local launch, then the cloud provider. When neither serves the task and
+    /// `browser.use_real_profile` is on, launch the consented real profile and fall back to a
+    /// fresh local browser (carrying the `real_profile_unavailable` note) if it cannot load.
+    async fn resolve_session_endpoint(
+        &self,
+        runtime: &Runtime,
+        task_id: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
+        let raw = configured_cdp_url(&runtime.profile).unwrap_or_default();
+        if !raw.trim().is_empty() {
+            return resolve_endpoint(&raw).await.map(|url| (url, None));
+        }
+        let key = task_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("browser")
+            .to_owned();
+        if let Some(url) = self
+            .local_endpoints
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok((url, None));
+        }
+        if let Some(url) = runtime.cloud_endpoint(Some(&key)).await? {
+            return Ok((url, None));
+        }
+        if !runtime.settings.use_real_profile {
+            return Err(no_endpoint_error());
+        }
+        if let Some(url) = self
+            .real_profile_endpoint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            self.local_endpoints
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.clone(), url.clone());
+            return Ok((url, None));
+        }
+        match self
+            .session_launcher
+            .launch_real_profile(&runtime.profile, &runtime.settings)
+            .await
+        {
+            Ok(Some(launch)) => {
+                *self
+                    .real_profile_endpoint
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(launch.cdp_url.clone());
+                let url = self.remember_local_launch(&key, launch, None);
+                Ok((url, None))
+            }
+            Ok(None) => Err(no_endpoint_error()),
+            Err(real_error) => {
+                let note = real_profile::real_profile_fallback_note(&real_error);
+                match self
+                    .session_launcher
+                    .launch_fresh(&runtime.profile, &runtime.settings, &key)
+                    .await
+                {
+                    Ok(launch) => {
+                        let url = self.remember_local_launch(&key, launch, Some(note.clone()));
+                        Ok((url, Some(note)))
+                    }
+                    Err(fresh_error) => Err(format!(
+                        "{real_error} Fresh browser fallback also failed: {fresh_error}"
+                    )),
+                }
+            }
+        }
+    }
+
+    fn take_session_note(&self, key: &str) -> Option<String> {
+        self.session_notes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key)
     }
 
     fn runtime(&self) -> Runtime {
@@ -558,6 +772,43 @@ impl Browser {
             );
         }
         let timeout = clamp_timeout(arguments.get("timeout"), 30.0);
+        if policy::cdp_private_page_probe_required(method, &runtime.policy) {
+            let probe_timeout = timeout.min(Duration::from_secs(5));
+            let probe = async {
+                let client = CdpClient::connect(&endpoint, probe_timeout).await?;
+                client
+                    .request("Target.getTargets", json!({}), None, probe_timeout, cancel)
+                    .await
+            }
+            .await;
+            match probe {
+                Ok(targets) => {
+                    let infos = targets
+                        .get("targetInfos")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(blocked_url) =
+                        policy::private_page_violation(&infos, guard_target, &runtime.policy).await
+                    {
+                        return error_json(
+                            &format!(
+                                "Blocked: page URL targets a private or internal address ({blocked_url}). Raw CDP method {method:?} could expose private page content or state."
+                            ),
+                            json!({"method": method, "cdp_docs": CDP_DOCS_URL}),
+                        );
+                    }
+                }
+                Err(_) => {
+                    return error_json(
+                        &format!(
+                            "Blocked: could not read the browser's targets to verify that raw CDP method {method:?} cannot reach a private or internal page."
+                        ),
+                        json!({"method": method, "cdp_docs": CDP_DOCS_URL}),
+                    );
+                }
+            }
+        }
         if let Some(frame_id) = frame_id {
             return self
                 .browser_cdp_via_supervisor(
@@ -747,11 +998,11 @@ impl Browser {
         if let Some(blocked) = policy::check_text_literals(code, &runtime.policy, true).await {
             return error_json(&blocked, json!({}));
         }
-        let endpoint = match runtime
-            .endpoint((!session.is_empty()).then_some(session.as_str()))
+        let endpoint = match self
+            .resolve_session_endpoint(&runtime, (!session.is_empty()).then_some(session.as_str()))
             .await
         {
-            Ok(endpoint) => endpoint,
+            Ok((endpoint, _note)) => endpoint,
             Err(error) => return error_json(&error, json!({})),
         };
         let timeout = clamp_timeout(
@@ -897,6 +1148,14 @@ impl Browser {
         }
         if let Some(workspace) = self.workspace_dir(&session) {
             payload["workspace"] = json!(workspace.display().to_string());
+        }
+        let note_key = if session.is_empty() {
+            "browser"
+        } else {
+            session.as_str()
+        };
+        if let Some(note) = self.take_session_note(note_key) {
+            payload["real_profile_unavailable"] = json!(note);
         }
         payload.to_string()
     }
@@ -1255,6 +1514,7 @@ impl Browser {
         let client = Arc::new(CdpClient::connect(endpoint, timeout).await?);
         let mut events = client.subscribe();
         let pending = Arc::new(Mutex::new(Vec::new()));
+        let recent_dialogs = Arc::new(Mutex::new(Vec::new()));
         let sequence = Arc::new(AtomicU64::new(1));
         let frames = Arc::new(Mutex::new(frames::FrameTracker::new()));
         let frames_notify = Arc::new(tokio::sync::Notify::new());
@@ -1262,6 +1522,7 @@ impl Browser {
             endpoint: endpoint.to_owned(),
             client: Arc::clone(&client),
             pending: Arc::clone(&pending),
+            recent_dialogs: Arc::clone(&recent_dialogs),
             frames: Arc::clone(&frames),
             frames_notify: Arc::clone(&frames_notify),
         });
@@ -1319,6 +1580,7 @@ impl Browser {
         let dialog_timeout = Duration::from_secs_f64(runtime.settings.dialog_timeout_s.max(1.0));
         let event_client = Arc::clone(&client);
         let event_pending = Arc::clone(&pending);
+        let event_recent = Arc::clone(&recent_dialogs);
         let event_sequence = Arc::clone(&sequence);
         let event_frames = Arc::clone(&frames);
         let event_frames_notify = Arc::clone(&frames_notify);
@@ -1412,6 +1674,26 @@ impl Browser {
                             }
                             continue;
                         }
+                        if method == "Page.javascriptDialogClosed" {
+                            // Carries only result/userInput: match the oldest pending native
+                            // dialog on that session (the JS thread blocks while one is up).
+                            let retired = {
+                                let mut queue = event_pending
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                queue
+                                    .iter()
+                                    .position(|dialog| {
+                                        event_session_id.is_none()
+                                            || dialog.session_id == event_session_id
+                                    })
+                                    .map(|index| queue.remove(index))
+                            };
+                            if let Some(dialog) = retired {
+                                archive_dialog(&event_recent, &dialog, "remote");
+                            }
+                            continue;
+                        }
                         if method != "Page.javascriptDialogOpening" {
                             continue;
                         }
@@ -1421,29 +1703,49 @@ impl Browser {
                             params.get("message").and_then(Value::as_str).unwrap_or(""),
                             true,
                         );
-                        let default_prompt = params
-                            .get("defaultPrompt")
+                        let default_prompt = crate::redact::redact_sensitive_text(
+                            params
+                                .get("defaultPrompt")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            true,
+                        );
+                        let frame_id = params
+                            .get("frameId")
                             .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let _ = &default_prompt;
+                            .map(str::to_owned);
                         let session_id = event_session_id.or_else(|| event_session.clone());
+                        let dialog = PendingDialog {
+                            id: format!("d-{}", event_sequence.fetch_add(1, Ordering::Relaxed)),
+                            kind,
+                            message: text,
+                            default_prompt: default_prompt.clone(),
+                            session_id,
+                            frame_id,
+                            opened_at: Instant::now(),
+                            opened_wall: unix_now(),
+                        };
                         match dialog_policy.as_str() {
                             "auto_accept" => {
-                                respond(true, (kind == "prompt").then(|| default_prompt.clone()), session_id).await;
+                                // Archive BEFORE responding so the Page.javascriptDialogClosed
+                                // event our response triggers is not re-archived as remote.
+                                archive_dialog(&event_recent, &dialog, "auto_policy");
+                                respond(
+                                    true,
+                                    (dialog.kind == "prompt").then(|| dialog.default_prompt.clone()),
+                                    dialog.session_id,
+                                )
+                                .await;
                             }
                             "auto_dismiss" => {
-                                respond(false, None, session_id).await;
+                                archive_dialog(&event_recent, &dialog, "auto_policy");
+                                respond(false, None, dialog.session_id).await;
                             }
                             _ => {
-                                let id = format!("d-{}", event_sequence.fetch_add(1, Ordering::Relaxed));
-                                event_pending.lock().unwrap_or_else(|p| p.into_inner()).push(PendingDialog {
-                                    id,
-                                    kind,
-                                    message: text,
-                                    session_id,
-                                    opened_at: Instant::now(),
-                                });
+                                event_pending
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(dialog);
                             }
                         }
                     }
@@ -1464,6 +1766,7 @@ impl Browser {
                             expired
                         };
                         for dialog in expired {
+                            archive_dialog(&event_recent, &dialog, "watchdog");
                             respond(false, None, dialog.session_id).await;
                         }
                     }
@@ -1531,18 +1834,27 @@ impl Browser {
             } else {
                 let ids: Vec<String> = queue.iter().map(|dialog| dialog.id.clone()).collect();
                 drop(queue);
-                return json!({
+                let mut payload = json!({
                     "success": false,
                     "error": format!("Multiple dialogs are pending ({}); pass dialog_id to choose one.", ids.join(", ")),
                     "dialog_ids": ids,
-                })
-                .to_string();
+                });
+                let recent = recent_dialogs_payload(&supervisor.recent_dialogs);
+                if !recent.is_empty() {
+                    payload["recent_dialogs"] = json!(recent);
+                }
+                return payload.to_string();
             }
         };
         let Some(dialog) = selected else {
+            let mut extra = json!({});
+            let recent = recent_dialogs_payload(&supervisor.recent_dialogs);
+            if !recent.is_empty() {
+                extra["recent_dialogs"] = json!(recent);
+            }
             return error_json(
                 "No pending JS dialog. If the page is blocked, call browser_cdp with Page.handleJavaScriptDialog directly.",
-                json!({}),
+                extra,
             );
         };
         let accept = action == "accept";
@@ -1562,23 +1874,43 @@ impl Browser {
                 None,
             )
             .await;
-        supervisor
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|candidate| candidate.id != dialog.id);
+        // Retire regardless of outcome (a CDP error usually means it already closed); only
+        // archive as agent when it was still pending, so a remote close isn't double-archived.
+        let retired = {
+            let mut queue = supervisor.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let before = queue.len();
+            queue.retain(|candidate| candidate.id != dialog.id);
+            before != queue.len()
+        };
+        if retired {
+            archive_dialog(&supervisor.recent_dialogs, &dialog, "agent");
+        }
         match response {
-            Ok(_) => json!({
-                "success": true,
-                "action": action,
-                "dialog": {
-                    "id": dialog.id,
-                    "type": dialog.kind,
-                    "message": dialog.message,
+            Ok(_) => {
+                let mut payload = json!({
+                    "success": true,
+                    "action": action,
+                    "dialog": {
+                        "id": dialog.id,
+                        "type": dialog.kind,
+                        "message": dialog.message,
+                        "default_prompt": dialog.default_prompt,
+                    }
+                });
+                let recent = recent_dialogs_payload(&supervisor.recent_dialogs);
+                if !recent.is_empty() {
+                    payload["recent_dialogs"] = json!(recent);
                 }
-            })
-            .to_string(),
-            Err(error) => error_json(&redact_cdp_url(&error), json!({})),
+                payload.to_string()
+            }
+            Err(error) => {
+                let mut extra = json!({});
+                let recent = recent_dialogs_payload(&supervisor.recent_dialogs);
+                if !recent.is_empty() {
+                    extra["recent_dialogs"] = json!(recent);
+                }
+                error_json(&redact_cdp_url(&error), extra)
+            }
         }
     }
 
@@ -1603,7 +1935,7 @@ impl Browser {
             .unwrap_or("");
         let runtime_ref = self.vault_runtime.as_deref();
         let prompts = self.vault_prompts.as_ref();
-        if matches!(action, "list" | "unlock" | "save_login") {
+        if matches!(action, "list" | "unlock") {
             return match runtime_ref {
                 Some(vault_runtime) => {
                     handle_vault_with_runtime_and_prompts(
@@ -1629,14 +1961,22 @@ impl Browser {
                 }
             };
         }
-        let endpoint = match runtime.endpoint(None).await {
-            Ok(endpoint) => Some(endpoint),
+        let endpoint = match self.resolve_session_endpoint(&runtime, None).await {
+            Ok((endpoint, _)) => Some(endpoint),
             Err(error) => {
                 if action == "fill" {
                     return json!({
                         "success": false,
                         "error_type": "supervisor_required",
                         "error": format!("Vault fill requires a reachable CDP endpoint: {error}")
+                    })
+                    .to_string();
+                }
+                if action == "save_login" {
+                    return json!({
+                        "success": false,
+                        "error_type": "supervisor_required",
+                        "error": format!("Vault save_login requires a reachable CDP endpoint: {error}")
                     })
                     .to_string();
                 }
@@ -1672,6 +2012,15 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        let keepalives: Vec<Arc<dyn session_launch::SessionKeepalive>> = self
+            .local_keepalives
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        for keepalive in keepalives {
+            keepalive.stop();
+        }
         if !self.cloud_lifecycle.has_session() {
             return;
         }
@@ -1742,6 +2091,7 @@ mod tests {
     mod loopback {
         use super::*;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -1824,6 +2174,81 @@ mod tests {
             std::fs::create_dir_all(&profile).unwrap();
             std::fs::write(profile.join("config.yaml"), config).unwrap();
             (temp, profile)
+        }
+
+        #[tokio::test]
+        async fn browser_cdp_private_page_guard_fails_closed_for_browser_level_calls() {
+            let evaluated = Arc::new(AtomicBool::new(false));
+            let evaluated_ref = Arc::clone(&evaluated);
+            let (endpoint, server) = spawn(Arc::new(move |message| {
+                let method = message["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [
+                        {"targetId": "t1", "type": "page", "url": "https://1.1.1.1/"},
+                        {"targetId": "t2", "type": "page", "url": "http://127.0.0.1:8080/secret"}
+                    ]}),
+                    "Runtime.evaluate" => {
+                        evaluated_ref.store(true, Ordering::SeqCst);
+                        json!({"result": {"value": "leaked", "type": "string"}})
+                    }
+                    "Page.navigate" => json!({"frameId": "f1"}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: false\n"
+            ));
+            let browser = Browser::new(&profile);
+            let blocked: Value = serde_json::from_str(
+                &browser
+                    .browser_cdp(
+                        &json!({"method": "Runtime.evaluate", "params": {"expression": "document.cookie"}}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(blocked["success"], false, "{blocked}");
+            assert!(
+                blocked["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("page URL targets a private or internal address"),
+                "{blocked}"
+            );
+            assert!(!evaluated.load(Ordering::SeqCst));
+
+            let worker_blocked: Value = serde_json::from_str(
+                &browser
+                    .browser_cdp(
+                        &json!({"method": "Runtime.evaluate", "target_id": "t1", "params": {"expression": "1"}}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            // Explicit public page target passes; this call goes through and evaluates.
+            assert_eq!(worker_blocked["success"], true, "{worker_blocked}");
+            assert!(evaluated.load(Ordering::SeqCst));
+
+            // Allowed navigation method bypasses the private-page probe (its URL is guarded by cdp_guard).
+            let nav: Value = serde_json::from_str(
+                &browser
+                    .browser_cdp(
+                        &json!({"method": "Page.navigate", "params": {"url": "https://1.1.1.1/"}}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(nav["success"], true, "{nav}");
+
+            // Probe failure (unreachable freshly) blocks fail closed with the unverified message.
+            drop(temp);
+            server.abort();
         }
 
         #[tokio::test]
@@ -2106,6 +2531,264 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn browser_vault_browser_profile_handles_guard_origin_and_fail_closed_without_consent()
+         {
+            let (endpoint, server) = spawn(Arc::new(|message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Runtime.evaluate" {
+                    let expression = message["params"]["expression"].as_str().unwrap_or("");
+                    return (
+                        json!({"result": {"result": {"value": vault_fake_evaluate(expression)}}}),
+                        Vec::new(),
+                    );
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/login"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\n"
+            ));
+            let browser = Browser::new(&profile);
+            let handle = vault::browser_login_handle("https://example.com/login", "me@example.com");
+            // enter_code knows the browser login has no saved authenticator key.
+            let code: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "enter_code", "handle": handle}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(code["success"], false, "{code}");
+            assert_eq!(code["error_type"], "no_otp", "{code}");
+            // Fill passes the origin guard, then refuses because consent is off (never launching
+            // a real-profile browser or cleaning snapshots from this path).
+            let filled: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "fill", "handle": handle}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(filled["success"], false, "{filled}");
+            assert_eq!(filled["error_type"], "browser_profile_disabled", "{filled}");
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_vault_save_login_prompts_masked_surface_stores_and_fills() {
+            use crate::browser::vault::{SavedLoginPrompt, VaultPromptOutcome};
+
+            let (endpoint, server) = spawn(Arc::new(|message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Runtime.evaluate" {
+                    let expression = message["params"]["expression"].as_str().unwrap_or("");
+                    return (
+                        json!({"result": {"result": {"value": vault_fake_evaluate(expression)}}}),
+                        Vec::new(),
+                    );
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/login"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\n"
+            ));
+
+            // No prompt surface: fail closed without touching the vault.
+            let headless = Browser::new(&profile);
+            let refused: Value = serde_json::from_str(
+                &headless
+                    .browser_vault(&json!({"action": "save_login", "label": "Example"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(refused["success"], false, "{refused}");
+            assert_eq!(refused["error_type"], "prompt_unavailable");
+            assert!(refused.to_string().contains("hermes vault add"));
+
+            let prompts = TestVaultPrompts::new(
+                VaultPromptOutcome::Unavailable,
+                VaultPromptOutcome::Unavailable,
+            );
+            prompts.set_save(VaultPromptOutcome::Answered(SavedLoginPrompt {
+                identifier: "alice@example.com".to_owned(),
+                password: "prompted-secret-pw".to_owned(),
+            }));
+            let browser = Browser::new(&profile).with_vault_prompts(prompts.clone());
+            let saved: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "save_login", "label": "Example"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(saved["success"], true, "{saved}");
+            assert_eq!(saved["origin"], "https://example.com");
+            assert_eq!(saved["identifier"], "alice@example.com");
+            assert_eq!(saved["identifier_type"], "email");
+            assert_eq!(saved["fill"]["success"], true, "{saved}");
+            assert_eq!(
+                saved["fill"]["filled_fields"],
+                json!(["identifier", "password"])
+            );
+            assert!(!saved.to_string().contains("prompted-secret-pw"));
+            let handle = saved["handle"].as_str().unwrap();
+            let listed = browser.browser_vault(&json!({"action": "list"})).await;
+            assert!(listed.contains(handle), "{listed}");
+            assert!(!listed.contains("prompted-secret-pw"));
+            assert_eq!(
+                *prompts.calls.lock().unwrap(),
+                vec!["save_login:https://example.com:example.com".to_owned()]
+            );
+
+            // A declined prompt stores nothing and returns save_declined.
+            prompts.set_save(VaultPromptOutcome::Declined);
+            let declined: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "save_login"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(declined["success"], false, "{declined}");
+            assert_eq!(declined["error_type"], "save_declined");
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_vault_selects_tab_matching_bound_origin_and_honors_human_lease() {
+            use crate::browser::vault::VaultPromptOutcome;
+
+            let sessions = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+            let sessions_for_server = Arc::clone(&sessions);
+            let detached = Arc::new(Mutex::new(Vec::<String>::new()));
+            let detached_for_server = Arc::clone(&detached);
+            let (endpoint, server) = spawn(Arc::new(move |message| {
+                let method = message["method"].as_str().unwrap_or("");
+                let session = message
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if method == "Runtime.evaluate" {
+                    sessions_for_server.lock().unwrap().push(session.clone());
+                    let expression = message["params"]["expression"].as_str().unwrap_or("");
+                    let value = if expression == "window.location.href" {
+                        if session.as_deref() == Some("s-want") {
+                            json!("https://example.com/login")
+                        } else {
+                            json!("https://other.example/")
+                        }
+                    } else {
+                        vault_fake_evaluate(expression)
+                    };
+                    return (json!({"result": {"result": {"value": value}}}), Vec::new());
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [
+                        {"targetId": "t-other", "type": "page", "url": "https://other.example/"},
+                        {"targetId": "t-want", "type": "page", "url": "https://example.com/login"}
+                    ]}),
+                    "Target.attachToTarget" => {
+                        let target = message["params"]["targetId"].as_str().unwrap_or("");
+                        if target == "t-want" {
+                            json!({"sessionId": "s-want"})
+                        } else {
+                            json!({"sessionId": "s-other"})
+                        }
+                    }
+                    "Target.detachFromTarget" => {
+                        detached_for_server.lock().unwrap().push(
+                            message["params"]["sessionId"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned(),
+                        );
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\n"
+            ));
+            vault::VaultStore::new(&profile)
+                .add_login(
+                    "login-1",
+                    "Example",
+                    "https://example.com",
+                    "me@example.com",
+                    "hunter2-secret",
+                )
+                .unwrap();
+
+            // Fill attaches the tab whose origin matches even when another tab is listed first.
+            let browser = Browser::new(&profile);
+            let filled: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "fill", "handle": "login-1"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(filled["success"], true, "{filled}");
+            assert_eq!(filled["origin"], "https://example.com");
+            assert_eq!(*detached.lock().unwrap(), vec!["s-other".to_owned()]);
+            {
+                let sessions = sessions.lock().unwrap();
+                assert_eq!(sessions[0].as_deref(), Some("s-other"));
+                assert!(
+                    sessions
+                        .iter()
+                        .skip(1)
+                        .all(|session| session.as_deref() == Some("s-want"))
+                );
+            }
+
+            // Human-control lease fence refuses before any secret-bearing script runs.
+            sessions.lock().unwrap().clear();
+            let prompts = TestVaultPrompts::new(
+                VaultPromptOutcome::Unavailable,
+                VaultPromptOutcome::Unavailable,
+            );
+            prompts.set_lease(Err(
+                "A human took over this desktop; retry once they hand back.".to_owned(),
+            ));
+            let fenced_browser = Browser::new(&profile).with_vault_prompts(prompts);
+            let refused: Value = serde_json::from_str(
+                &fenced_browser
+                    .browser_vault(&json!({"action": "fill", "handle": "login-1"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(refused["success"], false, "{refused}");
+            assert_eq!(refused["error_type"], "human_has_control");
+            assert!(
+                refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("human took over")
+            );
+            // Origin check attached a matching tab, then refused before inspecting/filling fields.
+            let sessions = sessions.lock().unwrap();
+            assert!(
+                sessions.len() <= 3,
+                "secret-bearing scripts must not run after lease refusal: {sessions:?}"
+            );
+            drop(sessions);
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
         async fn browser_cdp_frame_id_routes_through_live_supervisor_oopif_session() {
             let evaluate_sessions = Arc::new(Mutex::new(Vec::new()));
             let sessions_for_server = Arc::clone(&evaluate_sessions);
@@ -2311,6 +2994,10 @@ mod tests {
         struct TestVaultPrompts {
             payment: crate::browser::vault::VaultPromptOutcome<()>,
             unlock: crate::browser::vault::VaultPromptOutcome<String>,
+            save: Mutex<
+                crate::browser::vault::VaultPromptOutcome<crate::browser::vault::SavedLoginPrompt>,
+            >,
+            lease: Mutex<Result<(), String>>,
             calls: Mutex<Vec<String>>,
         }
 
@@ -2322,8 +3009,23 @@ mod tests {
                 Arc::new(Self {
                     payment,
                     unlock,
+                    save: Mutex::new(crate::browser::vault::VaultPromptOutcome::Unavailable),
+                    lease: Mutex::new(Ok(())),
                     calls: Mutex::new(Vec::new()),
                 })
+            }
+
+            fn set_save(
+                &self,
+                outcome: crate::browser::vault::VaultPromptOutcome<
+                    crate::browser::vault::SavedLoginPrompt,
+                >,
+            ) {
+                *self.save.lock().unwrap() = outcome;
+            }
+
+            fn set_lease(&self, outcome: Result<(), String>) {
+                *self.lease.lock().unwrap() = outcome;
             }
         }
 
@@ -2350,6 +3052,23 @@ mod tests {
                     .unwrap()
                     .push(format!("confirm_payment:{label}:{origin}"));
                 self.payment.clone()
+            }
+
+            fn save_login(
+                &self,
+                origin: &str,
+                host: &str,
+            ) -> crate::browser::vault::VaultPromptOutcome<crate::browser::vault::SavedLoginPrompt>
+            {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("save_login:{origin}:{host}"));
+                self.save.lock().unwrap().clone()
+            }
+
+            fn human_lease(&self) -> Result<(), String> {
+                self.lease.lock().unwrap().clone()
             }
         }
 
@@ -2711,6 +3430,202 @@ mod tests {
             server.abort();
         }
 
+        struct FakeSessionLauncher {
+            real_result: Mutex<
+                Option<Result<Option<crate::browser::session_launch::SessionLaunch>, String>>,
+            >,
+            fresh_result:
+                Mutex<Option<Result<crate::browser::session_launch::SessionLaunch, String>>>,
+            calls: Mutex<Vec<String>>,
+        }
+
+        struct FlagKeepalive(Arc<AtomicBool>);
+
+        impl crate::browser::session_launch::SessionKeepalive for FlagKeepalive {
+            fn stop(&self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl FakeSessionLauncher {
+            fn new(
+                real: Result<Option<crate::browser::session_launch::SessionLaunch>, String>,
+                fresh: Result<crate::browser::session_launch::SessionLaunch, String>,
+            ) -> Self {
+                Self {
+                    real_result: Mutex::new(Some(real)),
+                    fresh_result: Mutex::new(Some(fresh)),
+                    calls: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn with_keepalive(
+                endpoint: &str,
+                flag: &Arc<AtomicBool>,
+            ) -> crate::browser::session_launch::SessionLaunch {
+                crate::browser::session_launch::SessionLaunch {
+                    cdp_url: endpoint.to_owned(),
+                    keepalive: Some(Arc::new(FlagKeepalive(Arc::clone(flag)))),
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::browser::session_launch::SessionBrowserLauncher for FakeSessionLauncher {
+            async fn launch_real_profile(
+                &self,
+                _profile: &std::path::Path,
+                _settings: &BrowserSettings,
+            ) -> Result<Option<crate::browser::session_launch::SessionLaunch>, String> {
+                self.calls.lock().unwrap().push("real".to_owned());
+                self.real_result.lock().unwrap().take().unwrap_or(Ok(None))
+            }
+
+            async fn launch_fresh(
+                &self,
+                _profile: &std::path::Path,
+                _settings: &BrowserSettings,
+                _session_key: &str,
+            ) -> Result<crate::browser::session_launch::SessionLaunch, String> {
+                self.calls.lock().unwrap().push("fresh".to_owned());
+                match self.fresh_result.lock().unwrap().take() {
+                    Some(result) => result,
+                    None => Err("no scripted fresh launch".to_owned()),
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn browser_exec_launches_real_profile_session_once_and_reuses_endpoint() {
+            let (endpoint, server) = spawn(Arc::new(|_message| {
+                (json!({"result": {"targetInfos": []}}), Vec::new())
+            }))
+            .await;
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                "browser:\n  use_real_profile: true\n  allow_private_urls: true\n",
+            )
+            .unwrap();
+            let keepalive = Arc::new(AtomicBool::new(false));
+            let real = FakeSessionLauncher::with_keepalive(&endpoint, &keepalive);
+            let launcher = Arc::new(FakeSessionLauncher::new(
+                Ok(Some(real)),
+                Err("fresh browser must not be launched".to_owned()),
+            ));
+            let browser = Browser::new(&profile).with_session_launcher(launcher.clone());
+            let first: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(&json!({"code": "print('real')", "session": "work"}), None)
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(first["success"], true, "{first}");
+            assert_eq!(first["output"], "real");
+            assert!(first.get("real_profile_unavailable").is_none(), "{first}");
+            let second: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(&json!({"code": "print('again')", "session": "work"}), None)
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(second["success"], true, "{second}");
+            assert_eq!(*launcher.calls.lock().unwrap(), vec!["real".to_owned()]);
+            assert!(!keepalive.load(Ordering::SeqCst));
+            drop(browser);
+            assert!(keepalive.load(Ordering::SeqCst));
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_exec_real_profile_failure_falls_back_to_fresh_with_note_once() {
+            let (endpoint, server) = spawn(Arc::new(|_message| {
+                (json!({"result": {"targetInfos": []}}), Vec::new())
+            }))
+            .await;
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                "browser:\n  use_real_profile: true\n  allow_private_urls: true\n",
+            )
+            .unwrap();
+            let fresh_keepalive = Arc::new(AtomicBool::new(false));
+            let fresh = FakeSessionLauncher::with_keepalive(&endpoint, &fresh_keepalive);
+            let launcher = Arc::new(FakeSessionLauncher::new(
+                Err("browser.use_real_profile is on, but chrome is running and has its profile locked".to_owned()),
+                Ok(fresh),
+            ));
+            let browser = Browser::new(&profile).with_session_launcher(launcher.clone());
+            let first: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(
+                        &json!({"code": "print('fresh')", "session": "fallback"}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(first["success"], true, "{first}");
+            let note = first["real_profile_unavailable"].as_str().unwrap();
+            assert!(note.contains("profile locked"), "{note}");
+            assert!(
+                note.contains("Using a fresh browser without the user's logins"),
+                "{note}"
+            );
+            let second: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(
+                        &json!({"code": "print('fresh2')", "session": "fallback"}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(second["success"], true, "{second}");
+            assert!(second.get("real_profile_unavailable").is_none(), "{second}");
+            assert_eq!(
+                *launcher.calls.lock().unwrap(),
+                vec!["real".to_owned(), "fresh".to_owned()]
+            );
+            drop(browser);
+            assert!(fresh_keepalive.load(Ordering::SeqCst));
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_exec_reports_both_real_profile_and_fresh_fallback_failures() {
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                "browser:\n  use_real_profile: true\n",
+            )
+            .unwrap();
+            let launcher = Arc::new(FakeSessionLauncher::new(
+                Err("real profile unavailable".to_owned()),
+                Err("Chromium is not installed".to_owned()),
+            ));
+            let browser = Browser::new(&profile).with_session_launcher(launcher.clone());
+            let result: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(&json!({"code": "print(1)"}), None)
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(result["success"], false);
+            let error = result["error"].as_str().unwrap();
+            assert!(error.contains("real profile unavailable"), "{error}");
+            assert!(error.contains("Chromium is not installed"), "{error}");
+            drop(temp);
+        }
+
         #[tokio::test]
         async fn browser_exec_without_endpoint_or_cloud_provider_keeps_error() {
             let temp = tempfile::tempdir().unwrap();
@@ -2740,6 +3655,143 @@ mod tests {
             );
             assert!(api.requests().is_empty());
             drop(temp);
+        }
+
+        #[tokio::test]
+        async fn browser_dialog_auto_policy_and_remote_close_archive_recent_dialogs() {
+            let handled = Arc::new(Mutex::new(Vec::new()));
+            let handled_for_server = Arc::clone(&handled);
+            let (endpoint, server) = spawn(Arc::new(move |message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Page.enable" {
+                    return (
+                        json!({"result": {}}),
+                        vec![json!({
+                            "method": "Page.javascriptDialogOpening",
+                            "params": {"type": "prompt", "message": "hi", "defaultPrompt": "fallback", "frameId": "f1"}
+                        })],
+                    );
+                }
+                if method == "Page.handleJavaScriptDialog" {
+                    handled_for_server
+                        .lock()
+                        .unwrap()
+                        .push(message["params"].clone());
+                    return (json!({"result": {}}), Vec::new());
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  dialog_policy: auto_accept\n  dialog_timeout_s: 30\n"
+            ));
+            let browser = Browser::new(&profile);
+            // First call attaches the supervisor; the auto-policy dialog is answered and archived
+            // before the response so the page's javascriptDialogClosed is never double-archived.
+            let mut response: Value =
+                serde_json::from_str(&browser.browser_dialog(&json!({"action": "accept"})).await)
+                    .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if response
+                    .get("recent_dialogs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|events| !events.is_empty())
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                response = serde_json::from_str(
+                    &browser.browser_dialog(&json!({"action": "accept"})).await,
+                )
+                .unwrap();
+            }
+            assert_eq!(response["success"], false, "{response}");
+            let recent = response["recent_dialogs"].as_array().unwrap();
+            assert_eq!(recent.len(), 1, "{recent:?}");
+            assert_eq!(recent[0]["id"], "d-1");
+            assert_eq!(recent[0]["type"], "prompt");
+            assert_eq!(recent[0]["message"], "hi");
+            assert_eq!(recent[0]["closed_by"], "auto_policy");
+            assert_eq!(recent[0]["frame_id"], "f1");
+            {
+                let handled = handled.lock().unwrap();
+                assert_eq!(handled.len(), 1, "{handled:?}");
+                assert_eq!(handled[0]["accept"], true);
+                assert_eq!(handled[0]["promptText"], "fallback");
+            }
+            drop(temp);
+            server.abort();
+
+            // Remote close (browser/backend auto-dismissed) archives with closed_by=remote.
+            let handled = Arc::new(AtomicBool::new(false));
+            let handled_ref = Arc::clone(&handled);
+            let (endpoint, server) = spawn(Arc::new(move |message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Page.enable" {
+                    return (
+                        json!({"result": {}}),
+                        vec![
+                            json!({
+                                "method": "Page.javascriptDialogOpening",
+                                "params": {"type": "alert", "message": "blocked"}
+                            }),
+                            json!({
+                                "method": "Page.javascriptDialogClosed",
+                                "params": {"result": false}
+                            }),
+                        ],
+                    );
+                }
+                if method == "Page.handleJavaScriptDialog" {
+                    handled_ref.store(true, Ordering::SeqCst);
+                    return (json!({"result": {}}), Vec::new());
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  dialog_policy: must_respond\n  dialog_timeout_s: 30\n"
+            ));
+            let browser = Browser::new(&profile);
+            let mut response: Value =
+                serde_json::from_str(&browser.browser_dialog(&json!({"action": "accept"})).await)
+                    .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if response
+                    .get("recent_dialogs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|events| !events.is_empty())
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                response = serde_json::from_str(
+                    &browser.browser_dialog(&json!({"action": "accept"})).await,
+                )
+                .unwrap();
+            }
+            assert_eq!(response["success"], false, "{response}");
+            let recent = response["recent_dialogs"].as_array().unwrap();
+            assert_eq!(recent.len(), 1, "{recent:?}");
+            assert_eq!(recent[0]["closed_by"], "remote");
+            assert_eq!(recent[0]["type"], "alert");
+            assert!(!handled.load(Ordering::SeqCst));
+            drop(temp);
+            server.abort();
         }
 
         #[tokio::test]
@@ -2790,6 +3842,26 @@ mod tests {
             drop(temp);
             server.abort();
         }
+    }
+
+    #[test]
+    fn recent_dialog_ring_buffer_caps_to_max_entries() {
+        let mut events: Vec<DialogRecord> = (0..45)
+            .map(|index| DialogRecord {
+                id: format!("d-{index}"),
+                kind: "alert".to_owned(),
+                message: "m".to_owned(),
+                opened_at: 0.0,
+                closed_at: 1.0,
+                closed_by: "agent".to_owned(),
+                session_id: None,
+                frame_id: None,
+            })
+            .collect();
+        trim_recent_dialogs(&mut events);
+        assert_eq!(events.len(), RECENT_DIALOGS_MAX);
+        assert_eq!(events.first().unwrap().id, "d-25");
+        assert_eq!(events.last().unwrap().id, "d-44");
     }
 
     #[test]

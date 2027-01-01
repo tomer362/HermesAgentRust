@@ -532,6 +532,29 @@ pub async fn nous_policy_allowed_ids_with(
     (!ids.is_empty()).then_some(ids)
 }
 
+/// Fetch the Nous Portal catalog for the active profile with the default HTTP source and
+/// process pricing cache, returning the org allowlist only when the stored token carries
+/// `policy_present: true` (`nous_policy_allowed_ids`). Callers narrow picker model ids with
+/// [`restrict_to_nous_policy`].
+pub async fn nous_policy_allowed_ids(profile_root: &Path) -> Option<BTreeSet<String>> {
+    if nous_policy_present(profile_root) != Some(true) {
+        return None;
+    }
+    let (base_url, api_key, _) = crate::live_catalog::catalog_credentials(profile_root, "nous");
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    nous_policy_allowed_ids_with(
+        &HttpPricingJsonSource,
+        global_cache(),
+        profile_root,
+        &base_url,
+        &api_key,
+        DEFAULT_TIMEOUT_SECONDS,
+        false,
+        now,
+    )
+    .await
+}
+
 fn global_cache_cell() -> &'static Arc<PricingCache> {
     static CACHE: OnceLock<Arc<PricingCache>> = OnceLock::new();
     CACHE.get_or_init(|| Arc::new(PricingCache::new()))

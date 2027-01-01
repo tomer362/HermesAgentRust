@@ -374,3 +374,36 @@ model discovery, and Vertex/Azure live `/models` discovery.
 Remaining router/policy gaps: the Router HTTP background warmer on a stale mirror and picker wiring
 for `restrict_to_nous_policy` remain unported; the mirror is rewritten by the explicit live
 `/v1/models` listing only.
+
+## Cross-process cache locking and Nous policy picker wiring (slice 4)
+
+- **Cross-process cache write locks** (`crates/providers/src/models_dev.rs`,
+  `crates/providers/src/live_catalog.rs`): models.dev cache/ETag writes,
+  corrupt-cache quarantine, 304 freshness touches and cache clears take the
+  shared sibling `<cache>.lock` advisory lock (`auth_store::AuthStoreLock`), and
+  the provider-model cache `save`/`store_cache_entry`/`clear` paths lock
+  `provider_models_cache.json` across processes in addition to the existing
+  process-local mutex. Concurrent cache writers can no longer interleave a
+  body with its ETag sidecar or drop each other's provider rows.
+- **Picker `restrict_to_nous_policy` wiring**
+  (`crates/providers/src/live_pricing.rs`, `crates/cli/src/model_setup.rs`,
+  `crates/cli/src/model_cmd.rs`): `nous_policy_allowed_ids(profile_root)` is the
+  default HTTP/process-cache wrapper over `nous_policy_allowed_ids_with`
+  (returns `None` immediately unless the stored token carries
+  `policy_present: true`). The interactive `hermes model` provider model list
+  and the non-interactive `hermes model --json` row collection narrow Nous
+  models through `restrict_to_nous_policy(..., rescue_empty: true)`.
+
+### Tests (slice 4)
+
+- `crates/providers/tests/provider_refresh_depth.rs`:
+  `cache_writers_serialize_on_cross_process_lock_files` (concurrent provider
+  cache rows, lock-file presence for provider and models.dev caches, ETag
+  round-trip)
+
+Remaining catalog gaps (slice 4): the Router HTTP background warmer on a stale
+disk mirror remains unported (the mirror is still rewritten by the explicit
+live `/v1/models` listing only); models.dev's unset default remote URL stays
+cache-only on hot paths; Bedrock control-plane model discovery and
+Vertex/Azure live `/models` discovery remain unported; cross-process
+models.dev fetch dedupe remains process-local.

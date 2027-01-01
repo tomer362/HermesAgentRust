@@ -7,7 +7,7 @@
 //! Ports the core transport/discovery contract of upstream `tools/mcp/{client,transport,
 //! config,handlers,sampling}.py` without the Python `mcp` SDK.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,10 +21,10 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::blob_cache::McpBlobCache;
 use super::config::{LifecycleConfig, ServerConfig};
 use super::content::{
-    CallToolResult, sanitize_error, tool_error_json, truncate_mcp_text_result,
-    validate_resource_blob,
+    CallToolResult, render_resource_blob, sanitize_error, tool_error_json, truncate_mcp_text_result,
 };
 use super::elicitation_retry::{
     MAX_URL_ELICITATION_RETRIES, URL_ELICITATION_COMPLETION_TIMEOUT,
@@ -70,6 +70,8 @@ pub struct ClientOptions {
     pub progress: Option<Arc<dyn ProgressHandler>>,
     /// Shared per-connection slot used to bind each tool call's interactive session context.
     pub call_context: Option<Arc<CallContextSlot>>,
+    /// Optional cache for MCP image/audio/resource binary blobs.
+    pub blob_cache: Option<Arc<dyn McpBlobCache>>,
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -83,6 +85,7 @@ impl std::fmt::Debug for ClientOptions {
             .field("roots", &self.roots.is_some())
             .field("progress", &self.progress.is_some())
             .field("call_context", &self.call_context.is_some())
+            .field("blob_cache", &self.blob_cache.is_some())
             .finish()
     }
 }
@@ -106,6 +109,8 @@ pub struct ToolsListMeta {
 pub enum UtilityKind {
     ListResources,
     ReadResource,
+    SubscribeResource,
+    UnsubscribeResource,
     ListPrompts,
     GetPrompt,
     ListEventTypes,
@@ -118,6 +123,8 @@ impl UtilityKind {
         match self {
             Self::ListResources => "list_resources",
             Self::ReadResource => "read_resource",
+            Self::SubscribeResource => "subscribe_resource",
+            Self::UnsubscribeResource => "unsubscribe_resource",
             Self::ListPrompts => "list_prompts",
             Self::GetPrompt => "get_prompt",
             Self::ListEventTypes => "list_event_types",
@@ -132,6 +139,8 @@ impl UtilityKind {
         match name {
             "list_resources" => Some(Self::ListResources),
             "read_resource" => Some(Self::ReadResource),
+            "subscribe_resource" => Some(Self::SubscribeResource),
+            "unsubscribe_resource" => Some(Self::UnsubscribeResource),
             "list_prompts" => Some(Self::ListPrompts),
             "get_prompt" => Some(Self::GetPrompt),
             "list_event_types" => Some(Self::ListEventTypes),
@@ -307,6 +316,16 @@ impl ResourceReadResult {
     }
 
     pub fn render_for_model(&self, server_name: &str) -> String {
+        self.render_for_model_with_cache(server_name, None)
+    }
+
+    /// Render resource contents, materializing binary blobs through an optional cache.
+    pub fn render_for_model_with_cache(
+        &self,
+        server_name: &str,
+        blob_cache: Option<&dyn McpBlobCache>,
+    ) -> String {
+        let _ = server_name;
         let mut parts = Vec::new();
         for block in &self.contents {
             if let Some(text) = block.get("text").and_then(Value::as_str) {
@@ -325,29 +344,8 @@ impl ResourceReadResult {
                     .and_then(Value::as_str)
                     .map(strip_unicode_tags)
                     .unwrap_or_default();
-                let kind = if mime.is_empty() {
-                    "unknown type"
-                } else {
-                    &mime
-                };
-                match validate_resource_blob(blob) {
-                    Ok(raw) => parts.push(format!(
-                        "[MCP embedded resource received ({} bytes, {}, uri={}) but document caching is unavailable in this build]",
-                        raw.len(),
-                        kind,
-                        uri
-                    )),
-                    Err(error) if error.contains("too large") => parts.push(format!(
-                        "[MCP embedded resource rejected: {}]",
-                        sanitize_error(&error)
-                    )),
-                    Err(_) => parts.push(format!(
-                        "[MCP resource '{uri}' blob could not be decoded (invalid base64)]"
-                    )),
-                }
-                continue;
+                parts.push(render_resource_blob(blob, &uri, &mime, blob_cache));
             }
-            let _ = server_name;
         }
         json!({"result": truncate_mcp_text_result(&parts.join("\n"))}).to_string()
     }
@@ -555,6 +553,14 @@ impl InitializeResult {
 
     pub fn advertises_resources(&self) -> bool {
         self.advertises("resources")
+    }
+
+    /// True only when the server explicitly advertises `resources.subscribe: true`.
+    pub fn advertises_resource_subscribe(&self) -> bool {
+        self.capability_value("resources")
+            .and_then(|value| value.get("subscribe"))
+            .and_then(Value::as_bool)
+            == Some(true)
     }
 
     pub fn advertises_prompts(&self) -> bool {
@@ -1105,6 +1111,7 @@ pub struct McpClient {
     options: ClientOptions,
     notifications: broadcast::Sender<McpNotification>,
     tools_list_meta: Mutex<ToolsListMeta>,
+    subscribed_resources: Mutex<BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for McpClient {
@@ -1357,6 +1364,7 @@ impl McpClient {
             options,
             notifications,
             tools_list_meta: Mutex::new(ToolsListMeta::default()),
+            subscribed_resources: Mutex::new(BTreeSet::new()),
         };
         match client.initialize().await {
             Ok(_) => Ok(client),
@@ -1422,6 +1430,7 @@ impl McpClient {
             options,
             notifications,
             tools_list_meta: Mutex::new(ToolsListMeta::default()),
+            subscribed_resources: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -1484,6 +1493,11 @@ impl McpClient {
         &self.config
     }
 
+    /// Optional binary-blob cache configured for this connection.
+    pub fn blob_cache(&self) -> Option<&dyn McpBlobCache> {
+        self.options.blob_cache.as_deref()
+    }
+
     pub fn reconnect_policy(&self) -> ReconnectPolicy {
         ReconnectPolicy::from_lifecycle(&self.config.lifecycle)
     }
@@ -1495,6 +1509,12 @@ impl McpClient {
 
     /// Subscribe to updates for one resource URI (`resources/subscribe`).
     pub async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        let uri = uri.trim();
+        if uri.is_empty() || uri.chars().count() > 4096 || uri.chars().any(char::is_control) {
+            return Err(McpError::Config(
+                "resources/subscribe requires a non-empty, bounded resource URI".to_owned(),
+            ));
+        }
         if !self.ensure_initialized()?.advertises_resources() {
             return Err(McpError::Rpc {
                 code: JSONRPC_METHOD_NOT_FOUND,
@@ -1511,11 +1531,21 @@ impl McpClient {
                 "resources/subscribe result was not a JSON object".to_owned(),
             ));
         }
+        self.subscribed_resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(uri.to_owned());
         Ok(())
     }
 
     /// Cancel a resource subscription (`resources/unsubscribe`).
     pub async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        let uri = uri.trim();
+        if uri.is_empty() || uri.chars().count() > 4096 || uri.chars().any(char::is_control) {
+            return Err(McpError::Config(
+                "resources/unsubscribe requires a non-empty, bounded resource URI".to_owned(),
+            ));
+        }
         if !self.ensure_initialized()?.advertises_resources() {
             return Err(McpError::Rpc {
                 code: JSONRPC_METHOD_NOT_FOUND,
@@ -1532,7 +1562,21 @@ impl McpClient {
                 "resources/unsubscribe result was not a JSON object".to_owned(),
             ));
         }
+        self.subscribed_resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(uri);
         Ok(())
+    }
+
+    /// Resource URIs this connection currently holds `resources/subscribe` grants for.
+    pub fn subscribed_resources(&self) -> Vec<String> {
+        self.subscribed_resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// SEP-2549 cache hints from the last `tools/list` call.
@@ -1639,6 +1683,7 @@ impl McpClient {
             options,
             notifications,
             tools_list_meta: Mutex::new(ToolsListMeta::default()),
+            subscribed_resources: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -2447,7 +2492,42 @@ impl McpClient {
                         McpError::Config("Missing required parameter 'uri'".to_owned())
                     })?;
                 let result = self.read_resource(uri).await?;
-                return Ok(result.render_for_model(server_name));
+                return Ok(result
+                    .render_for_model_with_cache(server_name, self.options.blob_cache.as_deref()));
+            }
+            UtilityKind::SubscribeResource => {
+                let uri = arguments
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        McpError::Config("Missing required parameter 'uri'".to_owned())
+                    })?;
+                self.subscribe_resource(uri).await?;
+                json!({
+                    "ok": true,
+                    "uri": uri,
+                    "subscribed": true,
+                    "active": self.subscribed_resources(),
+                })
+            }
+            UtilityKind::UnsubscribeResource => {
+                let uri = arguments
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        McpError::Config("Missing required parameter 'uri'".to_owned())
+                    })?;
+                self.unsubscribe_resource(uri).await?;
+                json!({
+                    "ok": true,
+                    "uri": uri,
+                    "subscribed": false,
+                    "active": self.subscribed_resources(),
+                })
             }
             UtilityKind::ListPrompts => {
                 let prompts = self.list_prompts().await?;
@@ -2536,7 +2616,9 @@ impl McpClient {
         arguments: Value,
     ) -> String {
         match self.call_tool(tool_name, arguments).await {
-            Ok(result) => result.render_for_model(server_name),
+            Ok(result) => {
+                result.render_for_model_with_cache(server_name, self.options.blob_cache.as_deref())
+            }
             Err(error) => tool_error_json(&error.model_message()),
         }
     }

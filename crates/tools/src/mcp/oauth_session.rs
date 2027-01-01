@@ -25,6 +25,10 @@ use super::oauth::{
     self, AuthorizationPrompt, AuthorizationPromptFn, PasteCallbackFn, TokenStorage, now_unix,
 };
 use super::oauth_flow_store::{FileOAuthFlowStore, OAuthFlowRecord, OAuthFlowStore};
+use super::oauth_lease::{
+    FileOAuthFlowLeaseStore, FlowLeaseError, FlowLeaseGuard, OAuthFlowLease, OAuthFlowLeaseStore,
+    new_flow_lease_owner,
+};
 
 pub const FLOW_TTL_SECS: f64 = 900.0;
 pub const MAX_PENDING_FLOWS: usize = 12;
@@ -66,6 +70,7 @@ struct FlowEntry {
     snapshot: BTreeMap<String, Vec<u8>>,
     storage: TokenStorage,
     store: Arc<dyn OAuthFlowStore>,
+    lease: Mutex<Option<Arc<FlowLeaseGuard>>>,
 }
 
 impl FlowEntry {
@@ -101,7 +106,19 @@ impl FlowEntry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        self.release_lease();
         self.storage.restore(&self.snapshot, false);
+    }
+
+    fn release_lease(&self) {
+        if let Some(lease) = self
+            .lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            lease.release();
+        }
     }
 
     fn is_active(&self) -> bool {
@@ -170,6 +187,8 @@ impl Drop for FlowTable {
                 entry.set_error_if_pending(INTERRUPTED_FLOW_ERROR);
                 entry.abort_and_restore();
                 entry.persist();
+            } else {
+                entry.release_lease();
             }
         }
     }
@@ -185,14 +204,16 @@ pub struct OAuthFlowRegistry {
     ttl_secs: f64,
     max_pending: usize,
     store: Arc<dyn OAuthFlowStore>,
+    leases: Arc<dyn OAuthFlowLeaseStore>,
 }
 
 impl Default for OAuthFlowRegistry {
     fn default() -> Self {
-        Self::with_limits_and_store(
+        Self::with_limits_store_and_leases(
             FLOW_TTL_SECS,
             MAX_PENDING_FLOWS,
             Arc::new(FileOAuthFlowStore::new()),
+            Arc::new(FileOAuthFlowLeaseStore::new()),
         )
     }
 }
@@ -202,7 +223,7 @@ impl OAuthFlowRegistry {
         Self::default()
     }
 
-    /// Use an injectable flow-record store with the default TTL/cap.
+    /// Use an injectable flow-record store with the default TTL/cap and file-backed leases.
     pub fn with_store(store: Arc<dyn OAuthFlowStore>) -> Self {
         Self::with_limits_and_store(FLOW_TTL_SECS, MAX_PENDING_FLOWS, store)
     }
@@ -218,6 +239,21 @@ impl OAuthFlowRegistry {
         max_pending: usize,
         store: Arc<dyn OAuthFlowStore>,
     ) -> Self {
+        Self::with_limits_store_and_leases(
+            ttl_secs,
+            max_pending,
+            store,
+            Arc::new(FileOAuthFlowLeaseStore::new()),
+        )
+    }
+
+    /// Full construction with injectable flow-record and cross-process lease stores.
+    pub fn with_limits_store_and_leases(
+        ttl_secs: f64,
+        max_pending: usize,
+        store: Arc<dyn OAuthFlowStore>,
+        leases: Arc<dyn OAuthFlowLeaseStore>,
+    ) -> Self {
         Self {
             table: Arc::new(FlowTable {
                 flows: Mutex::new(HashMap::new()),
@@ -226,7 +262,20 @@ impl OAuthFlowRegistry {
             ttl_secs,
             max_pending,
             store,
+            leases,
         }
+    }
+
+    /// Inspect the active cross-process lease for a profile/server, if one is held.
+    pub fn active_flow_lease(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+    ) -> Option<OAuthFlowLease> {
+        self.leases
+            .active(profile_home, server_name, now_unix())
+            .ok()
+            .flatten()
     }
 
     fn flows(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<FlowEntry>>> {
@@ -252,6 +301,8 @@ impl OAuthFlowRegistry {
         for (key, entry) in expired {
             if entry.status().is_pending() {
                 entry.abort_and_restore();
+            } else {
+                entry.release_lease();
             }
             let _ = self.store.remove(&entry.profile_home, &key);
         }
@@ -328,6 +379,7 @@ impl OAuthFlowRegistry {
                 snapshot: BTreeMap::new(),
                 storage: TokenStorage::new(record.server_name.clone(), Some(profile_home)),
                 store: Arc::clone(&self.store),
+                lease: Mutex::new(None),
             });
             flows.insert(record.flow_id.clone(), Arc::clone(&entry));
             drop(flows);
@@ -417,6 +469,33 @@ impl OAuthFlowRegistry {
                 ));
             }
         }
+        let lease_owner = new_flow_lease_owner();
+        let lease = match self.leases.acquire(
+            profile_home,
+            server_name,
+            &lease_owner,
+            now_unix(),
+            self.ttl_secs.max(1.0),
+        ) {
+            Ok(lease) => lease,
+            Err(FlowLeaseError::Busy) => {
+                return Err(format!(
+                    "MCP OAuth for '{server_name}' is already in progress"
+                ));
+            }
+            Err(FlowLeaseError::Storage(message)) => {
+                return Err(format!(
+                    "could not reserve MCP OAuth flow for '{server_name}': {}",
+                    sanitize_error(&message)
+                ));
+            }
+        };
+        let lease_guard = Arc::new(FlowLeaseGuard::new(
+            Arc::clone(&self.leases),
+            profile_home,
+            server_name,
+            lease.owner.clone(),
+        ));
         let mut effective = oauth.clone();
         let bind_loopback = if let Some(uri) = callback_redirect_uri {
             effective.redirect_uri = Some(uri.to_owned());
@@ -461,6 +540,7 @@ impl OAuthFlowRegistry {
             snapshot: snapshot.clone(),
             storage: storage.clone(),
             store: Arc::clone(&self.store),
+            lease: Mutex::new(Some(lease_guard)),
         });
         self.flows().insert(session_id.clone(), Arc::clone(&entry));
         entry.persist();
@@ -501,11 +581,15 @@ impl OAuthFlowRegistry {
                     task_entry.persist();
                 }
                 Err(error) => {
-                    if task_entry.set_error_if_pending(sanitize_error(&error)) {
+                    let sanitized = sanitize_error(&error);
+                    let message = oauth::humanize_oauth_error(&task_server, &task_url, &sanitized)
+                        .unwrap_or(sanitized);
+                    if task_entry.set_error_if_pending(message) {
                         task_entry.persist();
                     }
                 }
             }
+            task_entry.release_lease();
         });
         *entry
             .task

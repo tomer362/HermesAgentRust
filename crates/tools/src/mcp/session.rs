@@ -385,6 +385,9 @@ fn connection_options(
         progress: Some(Arc::new(ContextProgressHandler::new(Arc::clone(
             &call_context,
         )))),
+        blob_cache: Some(Arc::new(super::blob_cache::FileBlobCache::new(
+            profile.to_path_buf(),
+        ))),
         ..ClientOptions::default()
     };
     if server.sampling.enabled {

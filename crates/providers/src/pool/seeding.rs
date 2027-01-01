@@ -644,6 +644,33 @@ fn upsert_entry(entries: &mut Vec<Credential>, source: &str, mut incoming: Crede
     true
 }
 
+/// Seed entries from a ROOT store's persisted singletons (`providers.<id>`, root
+/// `.anthropic_oauth.json`, borrowed Claude Code login) for a named profile that has neither
+/// local rows nor root pool rows. Returns entries only; writes nothing. The root's own next load
+/// persists them into root's pool.
+pub(crate) fn seed_root_singleton(
+    root_dir: &Path,
+    document: &Map<String, Value>,
+    provider: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Credential> {
+    let mut entries = Vec::new();
+    let mut seeder = Seeder::new(suppressed_for(document, provider));
+    let config = model_config(root_dir);
+    let raw_config = raw_config_document(root_dir);
+    seed_singletons(
+        root_dir,
+        provider,
+        document,
+        &mut entries,
+        &mut seeder,
+        env,
+        config.as_ref(),
+        raw_config.as_ref(),
+    );
+    entries
+}
+
 /// Seed `provider`'s entries from the profile document, environment and config. Returns whether
 /// the pool changed and should be persisted. `env` resolves a credential variable (normally
 /// `hermes_config::credentials::secret`).

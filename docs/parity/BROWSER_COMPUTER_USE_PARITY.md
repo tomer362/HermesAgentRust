@@ -240,7 +240,154 @@ with deterministic loopback fake-CDP/fake-driver/fake-process tests.
   `crates/cli/tests/browser_computer_use_cli.rs` (export TTY refusal/disabled envelope,
   close-profile unresolvable/missing-holder paths).
 
+### Extension: real-profile session/autofill/backup, vault save-login/lease/tab selection, dialog archive, private-page guard and CUA daemon/tokens/parse/dedup/install
+
+- **Real-profile session launch + fresh fallback** (`crates/tools/src/browser/session_launch.rs`,
+  `browser/mod.rs`): `SessionBrowserLauncher` injects real-profile + fresh local browser
+  launches (`SystemSessionLauncher` uses `real_profile_cdp` and `launch_chromium` /
+  `launch_lightpanda`; tests/`Browser::with_session_launcher` use a fake with no process
+  spawn). When no configured/live CDP or cloud session serves `browser_exec` and
+  `browser.use_real_profile` is on, the session layer launches the consented real profile once
+  and reuses its endpoint across sessions; on failure it launches a fresh local browser and
+  returns the upstream `real_profile_unavailable` note on the first result (dropping it after
+  delivery). Local launch keepalives are stopped on `Browser` drop. Consent-off profiles keep
+  the existing missing-endpoint behavior.
+- **Real-profile saved logins + autofill resolution** (`crates/tools/src/browser/real_profile_logins.rs`,
+  `browser/vault.rs`): `resolve_login_password(_with)` opens the saved sign-in URL in a fresh
+  tab over CDP, polls for the sign-in form, dispatches a trusted pointer click, polls for
+  Chrome's PasswordAutofillAgent fill and reads password/username/origin in one evaluate;
+  refuses redirected origins and username mismatches (including the blank-username identity),
+  always closes the tab, and has injectable deadlines/cancellation plus loopback fake-CDP
+  tests. `browser_vault` lists read-only `browser:<saved-url>\x1f<username>` handles from the
+  consented snapshot's plaintext `Login Data` metadata (only with `browser.use_real_profile`),
+  guards their origin like every vault fill, resolves through the real-profile browser, and
+  re-fills through the guarded login path; `enter_code` reports `no_otp` for them.
+- **SQLite online-backup auth snapshots** (`crates/tools/src/browser/real_profile.rs`):
+  `copy_auth_file(_with)` uses SQLite's online-backup API (256-page steps, progress/deadline
+  callback, injectable clock/pause) for `Cookies` / `Login Data` / `Login Data For Account` /
+  `Web Data`, writes into a private temp file, drops stale destination `-wal`/`-shm` sidecars,
+  and never raw-copies a locked database. Session-cookie DBs fail closed with the upstream
+  named lock/progress messages; optional password/autofill DBs get the 0.5s best-effort
+  budget and are skipped when locked. Committed WAL rows survive; non-SQLite placeholder files
+  retain the private atomic copy path.
+- **`browser_vault` prompt/lease/tab completion** (`crates/tools/src/browser/vault.rs`):
+  `save_login` now uses a masked `VaultPromptSurface::save_login(origin, host)` answer,
+  classifies email/phone/username identifiers, stores a local encrypted login bound to the
+  current page origin and fills it immediately (no value in the result); a new default
+  `VaultPromptSurface::human_lease` seam fences fills/enter_code/save_login before any
+  secret-bearing script with typed `human_has_control`; and vault fills attach the open page
+  tab whose origin matches the item's bound origins (detaching non-matching tabs) instead of
+  relying only on the first tab.
+- **`browser_cdp` private-page fail-closed guard + dialog archive**
+  (`crates/tools/src/browser/{policy,mod}.rs`): raw CDP methods outside the safe tab/allowlist
+  now probe `Target.getTargets` on the same endpoint and fail closed when the target list
+  cannot be read or when a browser-level/worker/iframe call could reach a private page (an
+  explicit public page target still passes; originless browser pages are ignored in the page
+  scan; `allow_private_urls` opts out). The dialog supervisor now keeps the upstream
+  `recent_dialogs` ring buffer (max 20) with `closed_by` = `agent` / `auto_policy` /
+  `watchdog` / `remote`, archives auto-policy dialogs before answering so the page's closed
+  event cannot double-archive, matches `Page.javascriptDialogClosed` to retire pending dialogs
+  as remote, and surfaces `recent_dialogs` (plus `default_prompt`) in `browser_dialog` results.
+- **Computer-use driver/daemon/capture depth** (`crates/tools/src/computer_use/{daemon,mcp,parse,mod,driver}.rs`,
+  `crates/cli/src/computer_use_cmd.rs`): `EmbeddedDaemon` models the private cua-driver daemon
+  (validated config/serve args, LaunchServices spawn command on macOS, sanitized env +
+  permission/bypass flags, injectable `DaemonSpawner`/`DaemonProcess`/`DriverRunner`/sleep
+  start readiness loop with early-exit stderr reporting, MCP proxy invocation and
+  stop/kill/socket-reap cleanup). `CuaDriverMcpBackend` discovers per-tool capabilities and
+  input schemas from `tools/list` when advertised, parses `element_token`s and attaches them
+  to element-index actions (honoring token-only strict schemas and refusing stale tokenless
+  indices), and falls back to AX-tree Markdown parsing (`parse_elements_from_tree` with all
+  upstream line forms/label precedence and `AXWindow` title fallback) when structured
+  elements are absent. `ComputerUse` deduplicates byte-identical repeated screenshots per
+  target with `screen_unchanged` + bounded omission streak and a reset hook. `hermes
+  computer-use install` now validates an explicit override or existing driver against the
+  0.20 runtime contract and, on macOS, validates/registers the signed `CuaDriver.app` (PM
+  package acquisition itself remains external).
+- **Tests**: `crates/tools/src/browser/real_profile.rs` (WAL online-backup, locked timeout
+  without raw copy, error messages), `browser/real_profile_logins.rs` (pure origin/account
+  checks + loopback autofill success/redirect refusal/timeout/cleanup), `browser/policy.rs`
+  (private-page fail-closed matrix), `browser/vault.rs` (browser handle/snapshot metadata),
+  `browser/mod.rs` loopback (real-profile launch reuse, fresh fallback note-once, both-fail
+  error, private-page guard, dialog auto-policy/remote archive, vault save_login prompt,
+  tab selection + human lease, browser-profile handle fail-closed), `computer_use/daemon.rs`
+  (spawn/ready/proxy/reap, early exit, timeout kill), `computer_use/mcp.rs` (capability
+  discovery/token-only/stale element, Markdown fallback), `computer_use/parse.rs`,
+  `computer_use/mod.rs` (screenshot dedup streak/reset) and `computer_use/driver.rs` (install
+  validation/override/macOS app bundle), plus updated CLI integration tests.
+
 ## Remaining gaps
+
+- **Browser launcher/backends**: launcher seams plus holder leases/handover exist, and
+  `browser_exec` resolves cloud provider sessions through `CloudSessionLifecycle` and now
+  auto-launches the consented real profile with a fresh local-browser fallback when
+  `browser.use_real_profile` is on; general consent-off local Chromium/Lightpanda auto-launch,
+  auto-install PM Chromium, `DevToolsActivePort` harvesting during doctor `--live`, on-demand
+  retry of a closed cloud session, cloud signed-URL refresh, and hybrid local sidecar routing
+  for private URLs (`browser.auto_local_for_private_urls` sidecar creation) remain absent;
+  managed Nous gateway auth/idempotency keys are also unported. `/browser connect` validates/
+  probes an existing endpoint but does not launch a local debug browser when the default port
+  is unreachable. Proxy support is HTTP CONNECT only (no TLS-to-proxy, system proxy discovery
+  or client certs); Lightpanda's `--http-cache-dir` support probe and orphan reaper are not
+  ported. Browser Use Python harness/daemon and `BU_*` env contract are absent.
+- **Real profile**: snapshot/classification/Local-State/login-metadata seams, SQLite
+  online-backup for auth DBs, the real-binary launch seam, cookie-survival verification,
+  session-layer real-profile launch with fresh fallback + `real_profile_unavailable` note,
+  autofill-based saved-password resolution over the real-profile seam (also exposed as
+  read-only `browser:` vault handles), `hermes browser close-profile` process-tree close and
+  `hermes browser export-signins --json` cookie pipe are implemented and tested. Still
+  unported: host-side integration of `export-signins` into the Desktop process, automatic
+  snapshot refresh from the vault listing path (listing reads the existing snapshot; fills
+  launch/refresh), and Windows autostart repair during `computer-use install`.
+- **`browser_exec`**: still a bounded line-oriented subset (no embedded Python/daemon): target
+  persistence is a workspace manifest (targets are shared across processes by session name,
+  which is weaker than daemon-private sessions); imports are allowlisted no-ops and expressions
+  cover only simple literals/variables/basic operators; screenshots use the pure-Rust PNG/BMP
+  codec (other raster formats pass through unresized) and attach as JSON data URLs rather than
+  native multimodal content blocks.
+- **`browser_cdp`**: `frame_id` routes OOPIFs through the live supervisor child session and
+  non-allowlisted methods now run the fail-closed private-page target probe; CDP event
+  streaming beyond the dialog/frame supervisor and cloud signed-URL refresh remain absent.
+- **`browser_dialog`**: the supervisor captures lazy/queued events during attach, archives
+  auto-policy/watchdog/remote/agent dialogs in the 20-entry `recent_dialogs` ring buffer and
+  exposes it in tool results; the OOPIF dialog bridge magic-host Fetch interception and
+  explicit page-side probe for a dialog already open before `Page.enable` are still absent.
+- **`browser_vault`**: encrypted local store plus unlocked external managers through the shared
+  `VaultRuntime`, masked `save_login`, payment confirmation, address/card fills, matching-tab
+  origin selection, human-lease fence and read-only `browser:` saved-login handles are
+  implemented; preview/plugin page backends, the interactive add wizard, human-lease epoch
+  fencing of in-flight results, and external-manager unlocks performed in another process
+  transferring to the tool's fresh runtime remain unported. Saved-login CLI flows beyond
+  `hermes vault add/list/rm` remain upstream-only.
+- **`computer_use`**: cua-driver stdio MCP transport, capability discovery + element-token
+  attach/stale refusal, AX-tree Markdown fallback, screenshot dedup/reset, daemon-ish
+  spawn/ready/proxy/reap lifecycle with injectable process seams, `doctor` and `permissions
+  grant` exist, and `install` validates an existing/override driver plus macOS app bundle
+  identity/registration; PM package acquisition, actually wiring the embedded daemon into the
+  default MCP backend for `bounded`/`unrestricted` modes, full screenshot persistence/
+  downscaling, cursor overlay tuning, plugin backend registry, Windows autostart repair and
+  some platform display/wayland doctor checks remain unported. The default backend still
+  fails closed; hosts/tests inject `CuaDriverMcpBackend` or a fake backend.
+- **Config/CLI surfaces**: `hermes tools` now has a numbered interactive picker for the
+  port-supported providers (see `docs/parity/TOOLS_CONFIG_UI_PARITY.md`); `browser.connect`
+  CLI/slash/dashboard commands, `computer-use status`, `computer-use install`, `computer-use
+  doctor` and `permissions grant` exist, while browser package downloads, static
+  browser/computer-use config validation beyond the schema, and saved-login CLI flows remain
+  upstream-only.
+
+## Added / moved / deleted files (depth-4 extension)
+
+Added:
+- `crates/tools/src/browser/real_profile_logins.rs`
+- `crates/tools/src/browser/session_launch.rs`
+- `crates/tools/src/computer_use/parse.rs`
+
+Modified (narrow central edits): `crates/tools/src/browser/{mod,policy,real_profile,vault}.rs`,
+`crates/tools/src/computer_use/{mod,daemon,driver,mcp}.rs`,
+`crates/cli/src/computer_use_cmd.rs`, `crates/cli/tests/browser_computer_use_cli.rs`,
+`crates/tools/tests/browser_computer_use.rs` and this document. No files were moved or deleted
+and no `PORT_SPEC` file was edited.
+
+## Added / moved / deleted files (latest extension)
 
 - **Browser launcher/backends**: launcher seams plus holder leases/handover exist, and
   `browser_exec` now resolves cloud provider sessions through `CloudSessionLifecycle` when no CDP

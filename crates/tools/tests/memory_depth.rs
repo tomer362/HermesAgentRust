@@ -1,12 +1,19 @@
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
+use hermes_config::secret_scope::{ProfileSecretScope, with_secret_scope};
 use hermes_runtime::TurnHooks;
+use hermes_tools::memory_bounds::{
+    GateLimits, ManualBackgroundExecutor, ManualClock, ManualPrefetchRunner, MemoryClock,
+    StuckCallGate, ThreadedBackgroundExecutor,
+};
 use hermes_tools::memory_provider::{
     MemoryManager, MemoryProvider, MemoryProviderInit, PRE_COMPRESS_CHECKPOINT_API_VERSION,
-    RecallStatus, TurnStartContext, sanitize_memory_context,
+    ProviderToolContext, RecallStatus, TurnStartContext, sanitize_memory_context,
 };
+use hermes_tools::memory_scope::{InstanceClaimRegistry, home_key};
 use serde_json::{Value, json};
 
 struct CheckpointProvider {
@@ -410,4 +417,500 @@ fn turn_hooks_forward_context_metadata_and_recall_indicator() {
     assert_eq!(first.previous_message, "earlier note");
     let seen_queries = queries.lock().unwrap().clone();
     assert_eq!(seen_queries, vec!["remember my tea".to_owned()]);
+}
+
+struct BoundedRecallProvider {
+    queries: Arc<Mutex<Vec<String>>>,
+    recall: String,
+}
+
+impl MemoryProvider for BoundedRecallProvider {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn prefetch(&mut self, query: &str, _session_id: &str) -> String {
+        self.queries.lock().unwrap().push(query.to_owned());
+        self.recall.clone()
+    }
+}
+
+#[test]
+fn prefetch_timeout_detaches_late_call_and_gate_skips_until_it_returns() {
+    let profile = tempfile::tempdir().unwrap();
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let runner = Arc::new(ManualPrefetchRunner::new());
+    let clock = Arc::new(ManualClock::new(100.0));
+    let clock_trait: Arc<dyn MemoryClock> = clock.clone();
+    let limits = GateLimits {
+        max_stuck_calls: 1,
+        probe_interval_seconds: 1e9,
+        max_inflight_calls: 16,
+    };
+    let prefetch_gate = Arc::new(StuckCallGate::with_limits(Arc::clone(&clock_trait), limits));
+    let background_gate = Arc::new(StuckCallGate::with_limits(Arc::clone(&clock_trait), limits));
+    let mut manager = MemoryManager::new()
+        .with_prefetch_runner(runner.clone())
+        .with_call_gates(Arc::clone(&prefetch_gate), background_gate)
+        .with_prefetch_timeout(Duration::from_secs(1));
+    manager
+        .add_provider(Box::new(BoundedRecallProvider {
+            queries: Arc::clone(&queries),
+            recall: "late recall".to_owned(),
+        }))
+        .unwrap();
+    manager.initialize_all("s1", &MemoryProviderInit::new(profile.path(), "s1", "cli"));
+    let key = manager.gate_key("slow");
+
+    assert_eq!(manager.prefetch_all("remember tea", "s1"), "");
+    assert_eq!(runner.pending(), 1);
+    assert_eq!(
+        runner.pending_details(),
+        vec![("slow".to_owned(), Duration::from_secs(1))]
+    );
+    assert_eq!(prefetch_gate.in_flight(&key), 1);
+    assert!(queries.lock().unwrap().is_empty());
+
+    clock.advance(2.0);
+    assert_eq!(manager.prefetch_all("second query", "s1"), "");
+    assert_eq!(
+        runner.pending(),
+        1,
+        "closed gate must not start another call"
+    );
+    assert_eq!(prefetch_gate.skips(&key), 1);
+    assert!(queries.lock().unwrap().is_empty());
+
+    assert_eq!(runner.run_next(), Some(Ok("late recall".to_owned())));
+    assert_eq!(prefetch_gate.in_flight(&key), 0);
+    assert_eq!(prefetch_gate.skips(&key), 0);
+    assert_eq!(&*queries.lock().unwrap(), &["remember tea".to_owned()]);
+
+    runner.set_complete_inline(true);
+    assert_eq!(manager.prefetch_all("third query", "s1"), "late recall");
+    assert_eq!(prefetch_gate.in_flight(&key), 0);
+    assert_eq!(
+        &*queries.lock().unwrap(),
+        &["remember tea".to_owned(), "third query".to_owned()]
+    );
+}
+
+struct OrderingProvider {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl MemoryProvider for OrderingProvider {
+    fn name(&self) -> &str {
+        "ordering"
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn sync_turn(
+        &mut self,
+        user: &str,
+        _assistant: &str,
+        _session_id: &str,
+        _messages: Option<&[Value]>,
+        _turn_author: Option<&Value>,
+    ) {
+        self.events.lock().unwrap().push(format!("sync:{user}"));
+    }
+    fn queue_prefetch(&mut self, query: &str, _session_id: &str) {
+        self.events.lock().unwrap().push(format!("queue:{query}"));
+    }
+    fn on_session_end(&mut self, messages: &[Value]) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("end:{}", messages.len()));
+    }
+    fn on_session_switch(
+        &mut self,
+        new_session_id: &str,
+        _parent_session_id: &str,
+        reset: bool,
+        _rewound: bool,
+    ) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("switch:{new_session_id}:{reset}"));
+    }
+    fn shutdown(&mut self) {
+        self.events.lock().unwrap().push("shutdown".to_owned());
+    }
+}
+
+#[test]
+fn background_executor_queues_sync_prefetch_and_boundary_fifo_then_drains() {
+    let profile = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let executor = Arc::new(ManualBackgroundExecutor::new());
+    let executor_trait: Arc<dyn hermes_tools::memory_bounds::BackgroundExecutor> =
+        Arc::clone(&executor) as Arc<dyn hermes_tools::memory_bounds::BackgroundExecutor>;
+    let mut manager = MemoryManager::new().with_background_executor(executor_trait);
+    manager
+        .add_provider(Box::new(OrderingProvider {
+            events: Arc::clone(&events),
+        }))
+        .unwrap();
+    manager.initialize_all("s1", &MemoryProviderInit::new(profile.path(), "s1", "cli"));
+    assert_eq!(
+        manager.shutdown_drain_state().status.as_str(),
+        "not_started"
+    );
+
+    manager.sync_all("turn", "reply", "s1", None, None);
+    manager.queue_prefetch_all("query", "s1");
+    manager.commit_session_boundary(
+        &[json!({"role": "user", "content": "old"})],
+        "new-sid",
+        "old-sid",
+        "new_session",
+    );
+    assert_eq!(executor.pending(), 3);
+    assert_eq!(
+        executor.pending_kinds(),
+        vec![
+            hermes_tools::memory_bounds::BackgroundTaskKind::Write,
+            hermes_tools::memory_bounds::BackgroundTaskKind::Prefetch,
+            hermes_tools::memory_bounds::BackgroundTaskKind::Write,
+        ]
+    );
+    assert!(events.lock().unwrap().is_empty());
+    assert!(!manager.flush_pending_timeout(Duration::ZERO));
+    assert_eq!(executor.run_all(), 3);
+    assert!(manager.flush_pending_timeout(Duration::from_secs(1)));
+    assert_eq!(
+        &*events.lock().unwrap(),
+        &[
+            "sync:turn".to_owned(),
+            "queue:query".to_owned(),
+            "end:1".to_owned(),
+            "switch:new-sid:true".to_owned(),
+        ]
+    );
+
+    manager.shutdown_all();
+    let state = manager.shutdown_drain_state();
+    assert_eq!(state.status.as_str(), "drained");
+    assert_eq!(state.abandoned_writes, 0);
+    assert_eq!(state.abandoned_prefetches, 0);
+    assert_eq!(state.active_tasks, 0);
+    assert_eq!(state.to_json()["status"], "drained");
+    assert_eq!(
+        events.lock().unwrap().last().map(String::as_str),
+        Some("shutdown")
+    );
+
+    // Late submissions after shutdown are rejected rather than queued.
+    manager.sync_all("late", "reply", "s1", None, None);
+    assert_eq!(executor.pending(), 0);
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "sync:late")
+    );
+}
+
+#[test]
+fn background_gate_skips_calls_stuck_past_deadline_and_recovers_after_success() {
+    let profile = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let executor = Arc::new(ManualBackgroundExecutor::new());
+    let clock = Arc::new(ManualClock::new(100.0));
+    let clock_trait: Arc<dyn MemoryClock> = clock.clone();
+    let prefetch_gate = Arc::new(StuckCallGate::with_clock(Arc::clone(&clock_trait)));
+    let background_gate = Arc::new(StuckCallGate::with_limits(
+        Arc::clone(&clock_trait),
+        GateLimits {
+            max_stuck_calls: 1,
+            probe_interval_seconds: 1e9,
+            max_inflight_calls: 16,
+        },
+    ));
+    let mut manager = MemoryManager::new()
+        .with_background_executor(executor.clone())
+        .with_call_gates(prefetch_gate, Arc::clone(&background_gate));
+    manager
+        .add_provider(Box::new(OrderingProvider {
+            events: Arc::clone(&events),
+        }))
+        .unwrap();
+    manager.initialize_all("s1", &MemoryProviderInit::new(profile.path(), "s1", "cli"));
+    let key = manager.gate_key("ordering");
+    assert!(background_gate.enter(&key, 999, 1.0).is_none());
+    clock.advance(2.0);
+
+    manager.sync_all("skipped", "reply", "s1", None, None);
+    assert_eq!(
+        executor.run_next(),
+        Some(hermes_tools::memory_bounds::BackgroundTaskKind::Write)
+    );
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(background_gate.skips(&key), 1);
+
+    background_gate.leave(&key, 999, true);
+    assert_eq!(background_gate.in_flight(&key), 0);
+    manager.sync_all("run", "reply", "s1", None, None);
+    assert_eq!(executor.run_all(), 1);
+    assert_eq!(&*events.lock().unwrap(), &["sync:run".to_owned()]);
+}
+
+#[test]
+fn threaded_shutdown_drain_is_bounded_and_reports_abandoned_work() {
+    struct BlockingProvider {
+        events: Arc<Mutex<Vec<String>>>,
+        started: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        finished: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl MemoryProvider for BlockingProvider {
+        fn name(&self) -> &str {
+            "wedge"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn sync_turn(
+            &mut self,
+            user: &str,
+            _assistant: &str,
+            _session_id: &str,
+            _messages: Option<&[Value]>,
+            _turn_author: Option<&Value>,
+        ) {
+            if user == "active" {
+                let (flag, cond) = &*self.started;
+                *flag.lock().unwrap() = true;
+                cond.notify_all();
+                let (flag, cond) = &*self.release;
+                let mut released = flag.lock().unwrap();
+                while !*released {
+                    released = cond.wait(released).unwrap();
+                }
+            }
+            self.events.lock().unwrap().push(user.to_owned());
+            if user == "active" {
+                let (flag, cond) = &*self.finished;
+                *flag.lock().unwrap() = true;
+                cond.notify_all();
+            }
+        }
+        fn shutdown(&mut self) {
+            self.events.lock().unwrap().push("shutdown".to_owned());
+        }
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let started = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let finished = Arc::new((Mutex::new(false), Condvar::new()));
+    let executor = Arc::new(ThreadedBackgroundExecutor::new());
+    let mut manager = MemoryManager::new()
+        .with_background_executor(executor)
+        .with_drain_timeout(Duration::from_millis(30));
+    manager
+        .add_provider(Box::new(BlockingProvider {
+            events: Arc::clone(&events),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        }))
+        .unwrap();
+    manager.initialize_all("s1", &MemoryProviderInit::new(profile.path(), "s1", "cli"));
+    manager.sync_all("active", "response", "s1", None, None);
+    {
+        let (flag, cond) = &*started;
+        let guard = flag.lock().unwrap();
+        let (guard, timeout) = cond
+            .wait_timeout_while(guard, Duration::from_secs(2), |flag| !*flag)
+            .unwrap();
+        assert!(*guard && !timeout.timed_out());
+    }
+    manager.sync_all("queued", "response", "s1", None, None);
+    let before = Instant::now();
+    manager.shutdown_all();
+    assert!(
+        before.elapsed() < Duration::from_secs(2),
+        "shutdown drain must be bounded"
+    );
+    let state = manager.shutdown_drain_state();
+    assert_eq!(state.status.as_str(), "timed_out");
+    assert_eq!(state.abandoned_writes, 1);
+    assert_eq!(state.abandoned_prefetches, 0);
+    assert_eq!(state.active_tasks, 1);
+    assert!(!events.lock().unwrap().iter().any(|event| event == "queued"));
+
+    {
+        let (flag, cond) = &*release;
+        *flag.lock().unwrap() = true;
+        cond.notify_all();
+    }
+    {
+        let (flag, cond) = &*finished;
+        let guard = flag.lock().unwrap();
+        let (guard, timeout) = cond
+            .wait_timeout_while(guard, Duration::from_secs(2), |flag| !*flag)
+            .unwrap();
+        assert!(*guard && !timeout.timed_out());
+    }
+    assert_eq!(&*events.lock().unwrap(), &["active".to_owned()]);
+}
+
+struct ScopedProvider {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl ScopedProvider {
+    fn new(calls: Arc<Mutex<Vec<String>>>) -> Self {
+        Self { calls }
+    }
+}
+
+impl MemoryProvider for ScopedProvider {
+    fn name(&self) -> &str {
+        "scoped"
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn get_tool_schemas(&self) -> Result<Vec<Value>, String> {
+        Ok(vec![json!({
+            "name": "scoped_tool",
+            "description": "Scoped tool",
+            "parameters": {"type": "object", "properties": {}}
+        })])
+    }
+    fn handle_tool_call(
+        &mut self,
+        tool_name: &str,
+        _args: &Value,
+        _context: &ProviderToolContext,
+    ) -> String {
+        self.calls.lock().unwrap().push(tool_name.to_owned());
+        json!({"handled": tool_name}).to_string()
+    }
+    fn on_session_end(&mut self, messages: &[Value]) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("end:{}", messages.len()));
+    }
+}
+
+#[test]
+fn caller_profile_scope_refuses_another_profile_and_allows_the_bound_profile() {
+    let profile_a = tempfile::tempdir().unwrap();
+    let profile_b = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut manager = MemoryManager::new();
+    manager
+        .add_provider(Box::new(ScopedProvider::new(Arc::clone(&calls))))
+        .unwrap();
+    manager.initialize_all(
+        "s1",
+        &MemoryProviderInit::new(profile_a.path(), "s1", "cli"),
+    );
+
+    let refused = manager.handle_tool_call(
+        "scoped_tool",
+        &json!({}),
+        &ProviderToolContext {
+            session_id: Some("s1".to_owned()),
+            hermes_home: Some(profile_b.path().to_path_buf()),
+            agent_identity: None,
+        },
+    );
+    let refused: Value = serde_json::from_str(&refused).unwrap();
+    let error = refused["error"].as_str().unwrap();
+    assert!(
+        error.contains("refused") && error.contains("hermes logs errors"),
+        "{error}"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    let allowed = manager.handle_tool_call(
+        "scoped_tool",
+        &json!({}),
+        &ProviderToolContext {
+            session_id: Some("s1".to_owned()),
+            hermes_home: Some(profile_a.path().to_path_buf()),
+            agent_identity: None,
+        },
+    );
+    let allowed: Value = serde_json::from_str(&allowed).unwrap();
+    assert_eq!(allowed["handled"], "scoped_tool");
+    assert_eq!(&*calls.lock().unwrap(), &["scoped_tool".to_owned()]);
+
+    let scope_b = ProfileSecretScope::from_profile(profile_b.path());
+    with_secret_scope(scope_b, || {
+        manager.on_session_end(&[json!({"role": "user", "content": "stray"})]);
+    });
+    assert_eq!(calls.lock().unwrap().len(), 1, "foreign hook refused");
+    let scope_a = ProfileSecretScope::from_profile(profile_a.path());
+    with_secret_scope(scope_a, || {
+        manager.on_session_end(&[json!({"role": "user", "content": "owner"})]);
+    });
+    assert_eq!(
+        &*calls.lock().unwrap(),
+        &["scoped_tool".to_owned(), "end:1".to_owned()]
+    );
+}
+
+#[test]
+fn instance_claim_guard_refuses_shared_instance_for_another_profile() {
+    let profile_a = tempfile::tempdir().unwrap();
+    let profile_b = tempfile::tempdir().unwrap();
+    let claims = Arc::new(InstanceClaimRegistry::new());
+    let provider = Box::new(ScopedProvider::new(Arc::new(Mutex::new(Vec::new()))));
+    let address = {
+        let reference: &dyn MemoryProvider = provider.as_ref();
+        reference as *const dyn MemoryProvider as *const () as usize
+    };
+    claims.claim(address, profile_b.path(), 999).unwrap();
+    let mut manager = MemoryManager::new().with_instance_claims(Arc::clone(&claims));
+    manager.add_provider(provider).unwrap();
+    let mut warnings = Vec::new();
+    let has_external = manager.initialize_for_agent(
+        "s1",
+        &MemoryProviderInit::new(profile_a.path(), "s1", "cli"),
+        Some(&mut |message| warnings.push(message.to_owned())),
+    );
+    assert!(!has_external);
+    assert!(manager.providers().is_empty());
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("disabled for this profile") && warnings[0].contains("scoped"),
+        "{warnings:?}"
+    );
+    assert_eq!(claims.owner_home(address), home_key(profile_b.path()));
+    drop(manager);
+    assert_eq!(
+        claims.owner_home(address),
+        home_key(profile_b.path()),
+        "the other profile's claim survives"
+    );
+
+    let claims = Arc::new(InstanceClaimRegistry::new());
+    let provider = Box::new(ScopedProvider::new(Arc::new(Mutex::new(Vec::new()))));
+    let address = {
+        let reference: &dyn MemoryProvider = provider.as_ref();
+        reference as *const dyn MemoryProvider as *const () as usize
+    };
+    let mut manager = MemoryManager::new().with_instance_claims(Arc::clone(&claims));
+    manager.add_provider(provider).unwrap();
+    manager.initialize_all(
+        "s1",
+        &MemoryProviderInit::new(profile_a.path(), "s1", "cli"),
+    );
+    assert_eq!(claims.owner_home(address), home_key(profile_a.path()));
+    assert_eq!(manager.providers(), vec!["scoped"]);
+    drop(manager);
+    assert_eq!(claims.owner_home(address), None);
 }
