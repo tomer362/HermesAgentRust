@@ -390,13 +390,13 @@ fn resolve_scoped_path(
         let rest = value
             .strip_prefix("${PLUGIN_ROOT}")
             .unwrap_or_default()
-            .trim_start_matches(|ch| ch == '/' || ch == '\\');
+            .trim_start_matches(['/', '\\']);
         normalize_join(root, rest)
     } else if value == "${PLUGIN_DATA}" || value.starts_with("${PLUGIN_DATA}/") {
         let rest = value
             .strip_prefix("${PLUGIN_DATA}")
             .unwrap_or_default()
-            .trim_start_matches(|ch| ch == '/' || ch == '\\');
+            .trim_start_matches(['/', '\\']);
         normalize_join(data_root, rest)
     } else {
         Err("path must start with ./, ${PLUGIN_ROOT}, or ${PLUGIN_DATA}".to_owned())
